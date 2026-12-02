@@ -20,6 +20,19 @@
             "社区后端与客户端全面升级至 AT Protocol XRPC 与 Jetstream 实时推送协议，同时完整兼容原有社区 REST API、Telegram Bot API、创作品审核上架与 OpenBot 工作区能力。",
             "部署与网关基础设施同步支持 `/.well-known/did.json`、`/.well-known/ozone-metadata.json`、`/xrpc/*` 与 Jetstream WebSocket 透明代理，已在生产环境 `https://connect.ombhrum.com` 正式上线。"
           ]
+        },
+        {
+          "type": "improved",
+          "items": [
+            "优化聊天页思考与执行状态视觉呈现：移除消息流底部重复的第二个动态 Bot 头像，仅保留顶部居中的单一动态头像；思考/工作指示器改为直接复用侧边栏同款三色毛毡圆点跳动胶囊动画（简洁清爽，并在有实时步骤或耗时详情时无缝展示进度与可展开步骤列表）。",
+            "升级全屏视图右下角悬浮消息按钮：将原先的通用消息气泡图标替换为当前对应 Bot 的实时动态头像，完整同步聊天顶部头像的表情、悬停互动、眼动追踪与执行状态，并在 Bot 工作中联动展示紧凑的实时活动状态胶囊（同时更新全屏顶部面包屑、悬浮输入栏与展开面板中的 Bot 头像与实时活动文案）。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "修复全屏模式下 Bot 操作内置浏览器时强制切走当前显示页面/标签页的问题：后台 Bot 自动化事件（`StepStarted` / `StepCompleted` / `FrameUpdated` / `ControlModeChanged` / `TakeoverRequested`）以及后台标签弹出的新窗口现在仅在后台静默同步对应标签页的 URL、标题、加载态与 CEF 映射，Bot 直接在所属后台页面（`AwakeBackground`）读取与操作，不再打断或切走用户当前正在浏览的网页、自定义标签或对话视图。"
+          ]
         }
       ]
     },
@@ -39,6 +52,19 @@
           "items": [
             "Upgraded the community server and client SDK to native AT Protocol XRPC and Jetstream real-time streaming while preserving full compatibility with legacy community REST endpoints, Telegram Bot API, Creations catalog review, and OpenBot workspace workflows.",
             "Updated production deployment and Cloudflare gateway routing for `/.well-known/did.json`, `/.well-known/ozone-metadata.json`, `/xrpc/*`, and Jetstream WebSockets on `https://connect.ombhrum.com`."
+          ]
+        },
+        {
+          "type": "improved",
+          "items": [
+            "Decluttered chat stage thinking and activity indicators: removed the duplicate animated bot avatar from the bottom of the message stream so only the centered top header avatar animates, replacing the bottom avatar with a pill reusing the sidebar's 3-dot hopping felt-ball animation while keeping expandable live steps and elapsed timers intact.",
+            "Upgraded the fullscreen floating message button from a generic chat icon to the active bot's live interactive avatar, mirroring the chat header's mood, step activity animation, hover reaction, pointer gaze, and a live frosted activity status pill when working (along with live activity sync for the fullscreen breadcrumb, floating bar, and expanded dock header)."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed fullscreen browser page/tab hijacking during background bot automation: bot browser events (`StepStarted`, `StepCompleted`, `FrameUpdated`, `ControlModeChanged`, `TakeoverRequested`) and background tab popups now synchronize their target tab silently in the background (`AwakeBackground`) without switching the user's active browser tab, custom tab, or fullscreen view."
           ]
         }
       ]

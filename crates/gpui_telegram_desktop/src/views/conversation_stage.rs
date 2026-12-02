@@ -4881,36 +4881,35 @@ impl Render for ConversationStage {
                         thinking_presentation == StageThinkingPresentation::BotActivity,
                         |el| {
                             let status_label = self.format_bot_activity_label();
+                            let is_dark = self.palette.mode.is_dark();
                             if is_apple {
                                 let ob = self.palette.openbot_palette();
-                                let (mood, act) =
-                                    activity_str_to_openbot_mood(&self.bot_activity_state);
-                                let chat_id_val = self.active_chat_id.unwrap_or(0);
-                                let seed = format!("bot_{}_{}", chat_id_val, self.chat_title);
                                 let elapsed_secs = self
                                     .bot_activity_started_at_ms
                                     .map(|s| stage_now.saturating_sub(s) / 1000)
                                     .unwrap_or(0);
                                 let has_live_steps = !self.live_agent_steps.is_empty();
+                                let has_specific_detail = self
+                                    .bot_activity_detail
+                                    .as_deref()
+                                    .is_some_and(|d| !d.trim().is_empty());
                                 let act_layout = compute_agent_activity_layout(
                                     true,
                                     elapsed_secs,
                                     !has_live_steps,
                                     self.reduced_motion,
                                 );
-                                let plush = super::stage::openbot_stage_chrome::render_fabushi_plush_avatar_interactive(
-                                    format!("stage-activity:{chat_id_val}"),
-                                    None,
-                                    self.active_fabushi_bot.as_ref(),
-                                    &seed,
-                                    act_layout.avatar_px,
-                                    mood,
-                                    act,
-                                    false,
-                                    crate::components::bloub_avatar::AvatarMotionMode::Hover,
-                                    false,
-                                    self.palette.mode.is_dark(),
-                                );
+                                // Keep ONLY the top header avatar animated; show the 3-dot felt-ball
+                                // hopping pill here (matching the sidebar working badge animation).
+                                let thinking_dots =
+                                    crate::components::bloub_avatar::render_live_working_balls_pill(
+                                        is_dark,
+                                        self.reduced_motion,
+                                        1.0,
+                                    )
+                                    .id("stage-bot-thinking-dots");
+                                let show_meta_row =
+                                    has_live_steps || act_layout.elapsed_visible || has_specific_detail;
                                 let steps_open = self.bot_activity_steps_expanded;
                                 let hover_bg = ob.hover();
                                 let shimmer_label: AnyElement = if let Some(alpha) = bot_activity_shimmer_opacity {
@@ -4946,71 +4945,73 @@ impl Render for ConversationStage {
                                                 .flex()
                                                 .items_center()
                                                 .gap(px(8.0))
-                                                .child(plush)
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap(px(6.0))
-                                                        .child(shimmer_label)
-                                                        .when(act_layout.elapsed_visible, |row| {
-                                                            row.child(
-                                                                div()
-                                                                    .text_size(px(12.0))
-                                                                    .text_color(ob.text_dim())
-                                                                    .child(format!(
-                                                                        "{}:{:02}",
-                                                                        elapsed_secs / 60,
-                                                                        elapsed_secs % 60
-                                                                    )),
-                                                            )
-                                                        })
-                                                        .when(has_live_steps, |row| {
-                                                            row.child(
-                                                                div()
-                                                                    .id("stage-live-steps-toggle")
-                                                                    .h(px(22.0))
-                                                                    .px(px(6.0))
-                                                                    .rounded(px(6.0))
-                                                                    .hover(move |s| s.bg(hover_bg))
-                                                                    .cursor_pointer()
-                                                                    .flex()
-                                                                    .items_center()
-                                                                    .gap(px(3.0))
-                                                                    .on_mouse_down(
-                                                                        MouseButton::Left,
-                                                                        cx.listener(|this, _, _, cx| {
-                                                                            cx.stop_propagation();
-                                                                            this.bot_activity_steps_expanded =
-                                                                                !this.bot_activity_steps_expanded;
-                                                                            cx.notify();
-                                                                        }),
-                                                                    )
-                                                                    .child(
-                                                                        div()
-                                                                            .text_size(px(11.5))
-                                                                            .text_color(ob.text_dim())
-                                                                            .child(format!(
-                                                                                "{}",
-                                                                                self.live_agent_steps.len()
-                                                                            )),
-                                                                    )
-                                                                    .child(openbot_stage_icon(
-                                                                        if steps_open {
-                                                                            OpenBotStageIcon::ChevronDown
-                                                                        } else {
-                                                                            OpenBotStageIcon::ChevronRight
-                                                                        },
-                                                                        11.5,
-                                                                        ob.text_dim(),
-                                                                    )),
-                                                            )
-                                                        }),
-                                                ),
+                                                .child(thinking_dots)
+                                                .when(show_meta_row, |row| {
+                                                    row.child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(6.0))
+                                                            .child(shimmer_label)
+                                                            .when(act_layout.elapsed_visible, |r| {
+                                                                r.child(
+                                                                    div()
+                                                                        .text_size(px(12.0))
+                                                                        .text_color(ob.text_dim())
+                                                                        .child(format!(
+                                                                            "{}:{:02}",
+                                                                            elapsed_secs / 60,
+                                                                            elapsed_secs % 60
+                                                                        )),
+                                                                )
+                                                            })
+                                                            .when(has_live_steps, |r| {
+                                                                r.child(
+                                                                    div()
+                                                                        .id("stage-live-steps-toggle")
+                                                                        .h(px(22.0))
+                                                                        .px(px(6.0))
+                                                                        .rounded(px(6.0))
+                                                                        .hover(move |s| s.bg(hover_bg))
+                                                                        .cursor_pointer()
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .gap(px(3.0))
+                                                                        .on_mouse_down(
+                                                                            MouseButton::Left,
+                                                                            cx.listener(|this, _, _, cx| {
+                                                                                cx.stop_propagation();
+                                                                                this.bot_activity_steps_expanded =
+                                                                                    !this.bot_activity_steps_expanded;
+                                                                                cx.notify();
+                                                                            }),
+                                                                        )
+                                                                        .child(
+                                                                            div()
+                                                                                .text_size(px(11.5))
+                                                                                .text_color(ob.text_dim())
+                                                                                .child(format!(
+                                                                                    "{}",
+                                                                                    self.live_agent_steps.len()
+                                                                                )),
+                                                                        )
+                                                                        .child(openbot_stage_icon(
+                                                                            if steps_open {
+                                                                                OpenBotStageIcon::ChevronDown
+                                                                            } else {
+                                                                                OpenBotStageIcon::ChevronRight
+                                                                            },
+                                                                            11.5,
+                                                                            ob.text_dim(),
+                                                                        )),
+                                                                )
+                                                            }),
+                                                    )
+                                                }),
                                         )
                                         .when(has_live_steps && steps_open, |col| {
                                             col.child(
-                                                div().pl(px(40.0)).w_full().child(
+                                                div().pl(px(52.0)).w_full().child(
                                                     render_openbot_agent_step_list(
                                                         0,
                                                         &self.live_agent_steps,
@@ -5022,33 +5023,13 @@ impl Render for ConversationStage {
                                         }),
                                 )
                             } else {
-                                let (agent_seed, shape, color) = self
-                                    .active_fabushi_bot
-                                    .as_ref()
-                                    .map(|fab| {
-                                        (
-                                            fab.agent_id.clone(),
-                                            fab.avatar_shape.clone(),
-                                            fab.avatar_color.clone(),
-                                        )
-                                    })
-                                    .unwrap_or_else(|| {
-                                        let seed = format!(
-                                            "bot_{}_{}",
-                                            self.active_chat_id.unwrap_or(0),
-                                            self.chat_title
-                                        );
-                                        (
-                                            seed.clone(),
-                                            gpui_telegram_proto::miniapp_contracts::resolve_grok_persona_shape(&seed, None),
-                                            gpui_telegram_proto::miniapp_contracts::resolve_grok_persona_color(&seed, None),
-                                        )
-                                    });
-                                let persona_state =
-                                    crate::components::grok_bot_avatar::GrokPersonaState::from_activity_str(
-                                        &self.bot_activity_state,
-                                        true,
-                                    );
+                                let thinking_dots =
+                                    crate::components::bloub_avatar::render_live_working_balls_pill(
+                                        is_dark,
+                                        self.reduced_motion,
+                                        1.0,
+                                    )
+                                    .id("stage-bot-thinking-dots");
                                 el.child(
                                     div()
                                         .id("stage-bot-thinking-indicator")
@@ -5063,18 +5044,7 @@ impl Render for ConversationStage {
                                         .flex()
                                         .items_center()
                                         .gap(px(10.0))
-                                        .child(
-                                            crate::components::grok_bot_avatar::render_grok_bot_avatar(
-                                                crate::components::grok_bot_avatar::GrokBotAvatarProps::new(
-                                                    &agent_seed,
-                                                    &shape,
-                                                    &color,
-                                                    30.0,
-                                                )
-                                                .with_state(persona_state)
-                                                .with_surface_bg(self.palette.card_bg),
-                                            ),
-                                        )
+                                        .child(thinking_dots)
                                         .child(
                                             div()
                                                 .text_size(px(12.5))
@@ -5180,6 +5150,9 @@ impl Render for ConversationStage {
                     let group_tiles = (!self.group_member_tiles.is_empty())
                         .then_some(self.group_member_tiles.as_slice());
                     let active_thread_label = self.active_thread_label();
+                    let formatted_activity_label = (!self.bot_activity_state.trim().is_empty()
+                        && !self.bot_activity_state.eq_ignore_ascii_case("idle"))
+                    .then(|| self.format_bot_activity_label());
                     let muse_props = MuseStageHeaderProps {
                         chat_id: self.active_chat_id,
                         title: &self.chat_title,
@@ -5192,7 +5165,7 @@ impl Render for ConversationStage {
                         group_member_tiles: group_tiles,
                         group_member_briefs: &self.group_member_briefs,
                         bot_activity_state: &self.bot_activity_state,
-                        bot_activity_label: self.bot_activity_detail.as_deref(),
+                        bot_activity_label: formatted_activity_label.as_deref(),
                         active_thread_label,
                         draft_side_chat: self.draft_side_chat,
                         side_chats_open: self.side_chats_popover_open,

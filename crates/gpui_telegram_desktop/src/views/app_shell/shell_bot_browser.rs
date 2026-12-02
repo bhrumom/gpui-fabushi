@@ -7061,12 +7061,55 @@ impl AppShell {
             .unwrap_or_else(|_| trimmed.to_string())
     }
 
+    /// Decides whether an incoming background bot browser event for `incoming_session_id`
+    /// should switch the foreground browser tab in UI, or synchronize silently in the background.
+    ///
+    /// In fullscreen mode (`side_panel_maximized`) or full built-in browser view, bot automation
+    /// MUST operate directly on its own tab without switching the user's currently displayed tab.
+    pub fn should_activate_bot_browser_tab_in_ui(
+        side_panel_open: bool,
+        side_panel_maximized: bool,
+        active_panel_is_browser: bool,
+        active_tab_id: Option<&str>,
+        incoming_session_id: &str,
+        only_untouched_default_tab: bool,
+    ) -> bool {
+        if active_tab_id == Some(incoming_session_id) {
+            return true;
+        }
+        if side_panel_maximized || active_panel_is_browser {
+            return active_tab_id.is_none();
+        }
+        if side_panel_open {
+            return active_tab_id.is_none() || only_untouched_default_tab;
+        }
+        true
+    }
+
+    fn should_activate_bot_session_in_browser_ui(
+        &self,
+        bw: &Entity<BrowserWorkspace>,
+        session_id: &str,
+        cx: &App,
+    ) -> bool {
+        let r = bw.read(cx);
+        Self::should_activate_bot_browser_tab_in_ui(
+            self.bot_fusion.side_panel.state.open,
+            self.bot_fusion.side_panel.state.maximized,
+            self.active_panel == ActiveWorkspacePanel::Browser,
+            r.session.active_tab_id.as_deref(),
+            session_id.trim(),
+            r.has_only_untouched_default_tab(),
+        )
+    }
+
     /// Synchronizes live `BrowserAutomationEvent`s emitted by any bot browser session into:
-    /// 1. The built-in `BrowserWorkspace` (tabs + live `CdpViewportSurface` backend/frame)
+    /// 1. The built-in `BrowserWorkspace` (tabs + live `CdpViewportSurface` backend/frame) without
+    ///    switching away from the user's currently displayed tab in fullscreen or active browsing
     /// 2. OpenBot-aligned `BrowserTakeoverCard` in chat ONLY when human takeover is requested
     ///    (`TakeoverRequested` / `needs_takeover == true`), never on routine page navigation
-    /// 3. The Right Side Panel Browser (auto-opened when `auto_open_agent_pages` is enabled,
-    ///    or surfaced via `ConversationBrowserTabNotice` above the composer when closed) and Bot Profile
+    /// 3. The Right Side Panel Browser (auto-opened only when closed and `auto_open_agent_pages`
+    ///    is enabled, never hijacking fullscreen pages or custom tabs) and Bot Profile
     pub fn apply_browser_automation_event(
         &mut self,
         event: gpui_telegram_agent::hermes::browser_session::BrowserAutomationEvent,
@@ -7105,8 +7148,10 @@ impl AppShell {
                         raw_mode
                     };
                     let bw = self.ensure_browser_workspace_background(cx);
+                    let activate_ui =
+                        self.should_activate_bot_session_in_browser_ui(&bw, &session_id, cx);
                     bw.update(cx, |w, wcx| {
-                        w.attach_live_bot_session(
+                        w.sync_live_bot_session(
                             session_id.clone(),
                             backend,
                             live_sess,
@@ -7114,6 +7159,7 @@ impl AppShell {
                             (!title.trim().is_empty()).then(|| title.clone()),
                             (!uses_native_cef && !png_bytes.is_empty()).then(|| png_bytes.clone()),
                             Some(mode),
+                            activate_ui,
                             wcx,
                         );
                         if needs_takeover {
@@ -7242,10 +7288,22 @@ impl AppShell {
                     && self.active_panel == ActiveWorkspacePanel::Chats
                 {
                     self.bot_fusion.side_panel.browser_page_tabs_shown = true;
-                    self.open_unified_side_panel_pane(
-                        crate::views::openbot::side_panel::SidePanelPaneKind::Browser,
-                        cx,
-                    );
+                    if !self.bot_fusion.side_panel.state.open
+                        && !self.bot_fusion.side_panel.state.maximized
+                    {
+                        self.open_unified_side_panel_pane(
+                            crate::views::openbot::side_panel::SidePanelPaneKind::Browser,
+                            cx,
+                        );
+                    } else {
+                        let browser_pane =
+                            crate::views::openbot::side_panel::SidePanelPaneKind::Browser;
+                        if !self.bot_fusion.side_panel.open_tabs.contains(&browser_pane)
+                            && self.bot_fusion.side_panel.split_bottom_pane != Some(browser_pane)
+                        {
+                            self.bot_fusion.side_panel.open_tabs.push(browser_pane);
+                        }
+                    }
                 }
                 cx.notify();
             }
@@ -7310,8 +7368,10 @@ impl AppShell {
                         }
                     }
                     let bw = self.ensure_browser_workspace_background(cx);
+                    let activate_ui =
+                        self.should_activate_bot_session_in_browser_ui(&bw, &session_id, cx);
                     bw.update(cx, |w, wcx| {
-                        w.attach_live_bot_session(
+                        w.sync_live_bot_session(
                             session_id.clone(),
                             backend,
                             Arc::clone(live_sess),
@@ -7322,16 +7382,31 @@ impl AppShell {
                             Some(bot_browser::BrowserControlMode::WaitingForTakeover {
                                 reason: reason.clone(),
                             }),
+                            activate_ui,
                             wcx,
                         );
                         w.session.noticed_tab_ids.insert(session_id.clone());
                         if cur_url.trim().is_empty()
                             || cur_url.trim().eq_ignore_ascii_case("about:blank")
                         {
-                            cur_url = w.current_url.clone();
+                            if let Some(tab) = w.session.tab_by_id(&session_id) {
+                                if !tab.url.trim().is_empty()
+                                    && !tab.url.trim().eq_ignore_ascii_case("about:blank")
+                                {
+                                    cur_url = tab.url.clone();
+                                }
+                            } else if w.active_session_id == session_id {
+                                cur_url = w.current_url.clone();
+                            }
                         }
                         if cur_title.trim().is_empty() {
-                            cur_title = w.page_title.clone();
+                            if let Some(tab) = w.session.tab_by_id(&session_id) {
+                                if !tab.title.trim().is_empty() {
+                                    cur_title = tab.title.clone();
+                                }
+                            } else if w.active_session_id == session_id {
+                                cur_title = w.page_title.clone();
+                            }
                         }
                     });
                 }
@@ -7462,8 +7537,10 @@ impl AppShell {
                 {
                     let backend = live_sess.backend();
                     let bw = self.ensure_browser_workspace_background(cx);
+                    let activate_ui =
+                        self.should_activate_bot_session_in_browser_ui(&bw, &session_id, cx);
                     bw.update(cx, |w, wcx| {
-                        w.attach_live_bot_session(
+                        w.sync_live_bot_session(
                             session_id.clone(),
                             backend,
                             live_sess,
@@ -7471,6 +7548,7 @@ impl AppShell {
                             None,
                             None,
                             Some(mode.clone()),
+                            activate_ui,
                             wcx,
                         );
                     });
@@ -7557,8 +7635,10 @@ impl AppShell {
                     let backend = live_sess.backend();
                     let mode = live_sess.control_mode();
                     let bw = self.ensure_browser_workspace_background(cx);
+                    let activate_ui =
+                        self.should_activate_bot_session_in_browser_ui(&bw, &session_id, cx);
                     bw.update(cx, |w, wcx| {
-                        w.attach_live_bot_session(
+                        w.sync_live_bot_session(
                             session_id.clone(),
                             backend,
                             live_sess,
@@ -7566,6 +7646,7 @@ impl AppShell {
                             None,
                             None,
                             Some(mode),
+                            activate_ui,
                             wcx,
                         );
                     });

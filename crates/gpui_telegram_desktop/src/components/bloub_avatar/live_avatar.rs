@@ -32,8 +32,9 @@ use super::bot_engine::{BloubBotEngine, PointerKind, paint_flat_bloub};
 use super::clusters_and_editor::{
     AVATAR_BREATHE_PERIOD_SEC, AVATAR_FPS, AgentAvatarController, AgentAvatarProps,
     AgentAvatarResolvedState, BACKGROUND_AVATAR_FPS, SidebarPlushRingKind,
-    WORKING_BADGE_HEIGHT_PX, WORKING_BADGE_WIDTH_PX, cached_custom_url_render_image,
-    cached_ui_felt_webp_shared, compute_working_badge_layout,
+    WORKING_BADGE_BALL_SIZE_PX, WORKING_BADGE_HEIGHT_PX, WORKING_BADGE_WIDTH_PX,
+    WorkingBadgeLayoutSnapshot, cached_custom_url_render_image, cached_ui_felt_webp_shared,
+    compute_working_badge_layout,
 };
 use super::plush_felt::{
     PlushCharacterId, PlushFeltRenderer, bloub_shape_to_engine,
@@ -1248,6 +1249,117 @@ pub fn render_live_working_balls_badge(
             )
             .w(px(WORKING_BADGE_WIDTH_PX))
             .h(px(WORKING_BADGE_HEIGHT_PX)),
+        )
+}
+
+pub const CHAT_THINKING_DOTS_WIDTH_PX: f32 = 44.0;
+pub const CHAT_THINKING_DOTS_HEIGHT_PX: f32 = 26.0;
+pub const CHAT_THINKING_DOTS_BALL_PX: f32 = 8.0;
+
+/// Computes the geometry & animation snapshot for the chat-timeline 3-dot hopping pill,
+/// reusing the exact 3 felt balls (`ball-lilac`, `ball-mint`, `ball-pink`) and `960ms`
+/// staggered hop curve from `compute_working_badge_layout`.
+pub fn compute_chat_thinking_dots_layout(
+    dark_scheme: bool,
+    reduced_motion: bool,
+    now_ms: u64,
+) -> WorkingBadgeLayoutSnapshot {
+    let base = compute_working_badge_layout(dark_scheme, reduced_motion, now_ms);
+    let scale = CHAT_THINKING_DOTS_BALL_PX / WORKING_BADGE_BALL_SIZE_PX;
+    let scaled_hops = [
+        (
+            base.ball_hops[0].0 * scale,
+            base.ball_hops[0].1 * scale,
+            base.ball_hops[0].2 * scale,
+        ),
+        (
+            base.ball_hops[1].0 * scale,
+            base.ball_hops[1].1 * scale,
+            base.ball_hops[1].2 * scale,
+        ),
+        (
+            base.ball_hops[2].0 * scale,
+            base.ball_hops[2].1 * scale,
+            base.ball_hops[2].2 * scale,
+        ),
+    ];
+    WorkingBadgeLayoutSnapshot {
+        width_px: CHAT_THINKING_DOTS_WIDTH_PX,
+        height_px: CHAT_THINKING_DOTS_HEIGHT_PX,
+        bg_rgb: if dark_scheme { 0x262626 } else { 0xFFFFFF },
+        ball_size_px: CHAT_THINKING_DOTS_BALL_PX,
+        ball_hops: scaled_hops,
+        ..base
+    }
+}
+
+/// Renders the chat-timeline 3-dot hopping thinking pill (`44×26px`), reusing the sidebar
+/// working badge's 3 hopping felt balls (`ball-lilac`, `ball-mint`, `ball-pink`) so the chat
+/// stage keeps only the single top header bot avatar without duplicating animated avatars.
+pub fn render_live_working_balls_pill(
+    dark_scheme: bool,
+    reduced_motion: bool,
+    opacity: f32,
+) -> Div {
+    let ball_imgs: [Option<Arc<RenderImage>>; 3] = [
+        cached_ui_felt_webp_shared("openbot_plush/ui/ball-lilac.webp"),
+        cached_ui_felt_webp_shared("openbot_plush/ui/ball-mint.webp"),
+        cached_ui_felt_webp_shared("openbot_plush/ui/ball-pink.webp"),
+    ];
+    let border_rgb = if dark_scheme { 0x333333 } else { 0xE2E2E6 };
+    div()
+        .relative()
+        .flex_shrink_0()
+        .w(px(CHAT_THINKING_DOTS_WIDTH_PX))
+        .h(px(CHAT_THINKING_DOTS_HEIGHT_PX))
+        .rounded_full()
+        .border_1()
+        .border_color(rgb(border_rgb))
+        .bg(rgb(if dark_scheme { 0x262626 } else { 0xFFFFFF }))
+        .opacity(opacity)
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, cx| {
+                    let window_focused = window.is_window_active() || window.is_window_hovered();
+                    let now_ms = if reduced_motion || !window_focused {
+                        0
+                    } else {
+                        avatar_clock_ms().max(1)
+                    };
+                    let layout =
+                        compute_chat_thinking_dots_layout(dark_scheme, reduced_motion, now_ms);
+
+                    // Three 8px balls separated by 2px gap inside 44px pill -> centers at 12, 22, 32px.
+                    let centers_x = [12.0_f32, 22.0_f32, 32.0_f32];
+                    let baseline_y = f32::from(bounds.origin.y) + layout.height_px - 8.5;
+                    for idx in 0..3 {
+                        let (dy, bw, bh) = layout.ball_hops[idx];
+                        let bx = f32::from(bounds.origin.x) + centers_x[idx] - bw * 0.5;
+                        let by = baseline_y + dy - bh;
+                        let ball_bounds = Bounds::new(point(px(bx), px(by)), size(px(bw), px(bh)));
+                        if let Some(ref img_arc) = ball_imgs[idx] {
+                            let _ = window.paint_image(
+                                ball_bounds,
+                                Corners::all(px(bw.min(bh) * 0.5)),
+                                img_arc.clone(),
+                                0,
+                                false,
+                            );
+                        } else {
+                            window.paint_quad(
+                                fill(ball_bounds, rgb(layout.ball_fallback_rgbs[idx]))
+                                    .corner_radii(px(bw.min(bh) * 0.5)),
+                            );
+                        }
+                    }
+
+                    if !reduced_motion && window_focused {
+                        schedule_throttled_window_frame(window, cx, BACKGROUND_AVATAR_FPS);
+                    }
+                },
+            )
+            .size_full(),
         )
 }
 

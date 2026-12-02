@@ -3009,4 +3009,100 @@ fn muse_name_pill_hover_and_click_topic_switcher_state_machine() {
     );
 }
 
+#[test]
+fn test_v2127_chat_stage_single_avatar_and_three_dot_thinking_pill() {
+    use gpui_telegram_desktop::components::bloub_avatar::{
+        CHAT_THINKING_DOTS_BALL_PX, CHAT_THINKING_DOTS_HEIGHT_PX, CHAT_THINKING_DOTS_WIDTH_PX,
+        WORKING_BADGE_BALL_SPECS, compute_chat_thinking_dots_layout,
+    };
+
+    // 1. Verify the chat thinking 3-dot pill reuses the exact 3 sidebar felt-ball assets & hop motion.
+    let dark = compute_chat_thinking_dots_layout(true, false, 240);
+    let light = compute_chat_thinking_dots_layout(false, false, 240);
+    let reduced = compute_chat_thinking_dots_layout(true, true, 240);
+    assert_eq!(dark.width_px, CHAT_THINKING_DOTS_WIDTH_PX);
+    assert_eq!(dark.height_px, CHAT_THINKING_DOTS_HEIGHT_PX);
+    assert_eq!(dark.ball_size_px, CHAT_THINKING_DOTS_BALL_PX);
+    assert_eq!(dark.ball_count, 3);
+    assert_eq!(dark.ball_asset_paths[0], WORKING_BADGE_BALL_SPECS[0].0);
+    assert_eq!(dark.ball_asset_paths[1], WORKING_BADGE_BALL_SPECS[1].0);
+    assert_eq!(dark.ball_asset_paths[2], WORKING_BADGE_BALL_SPECS[2].0);
+    assert_ne!(dark.bg_rgb, light.bg_rgb);
+    assert!(!dark.balls_paused);
+    assert!(reduced.balls_paused);
+    assert!(
+        dark.ball_hops.iter().any(|(dy, _, _)| *dy < -0.1),
+        "animated chat 3-dot pill must hop vertically at t=240ms: {:?}",
+        dark.ball_hops
+    );
+    assert!(
+        reduced.ball_hops.iter().all(|(dy, _, _)| dy.abs() < 0.001),
+        "reduced-motion chat 3-dot pill must freeze vertical hops: {:?}",
+        reduced.ball_hops
+    );
+
+    // 2. Verify conversation_stage.rs renders ONLY the top header avatar and uses the 3-dot pill
+    //    (not a second animated bot avatar) inside `StageThinkingPresentation::BotActivity`.
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let stage_src = std::fs::read_to_string(manifest_dir.join("src/views/conversation_stage.rs"))
+        .expect("read conversation_stage.rs");
+    let bot_act_start = stage_src
+        .find("thinking_presentation == StageThinkingPresentation::BotActivity")
+        .expect("BotActivity thinking block");
+    let bot_act_end = stage_src[bot_act_start..]
+        .find("stage-direct-dm-typing-strip")
+        .map(|off| bot_act_start + off)
+        .expect("end of BotActivity thinking block");
+    let bot_act_block = &stage_src[bot_act_start..bot_act_end];
+    assert!(
+        bot_act_block.contains("render_live_working_balls_pill")
+            && bot_act_block.contains("stage-bot-thinking-dots"),
+        "chat thinking indicator must render the 3-dot felt-ball hopping pill"
+    );
+    assert!(
+        !bot_act_block.contains("render_fabushi_plush_avatar_interactive")
+            && !bot_act_block.contains("render_grok_bot_avatar"),
+        "chat thinking indicator must NOT render a duplicate animated bot avatar alongside the top header avatar"
+    );
+    assert!(
+        stage_src.contains("render_muse_apple_stage_header"),
+        "top header avatar must remain present in conversation_stage.rs"
+    );
+}
+
+#[test]
+fn test_v2127_fullscreen_minimized_bot_dock_uses_live_bot_avatar_and_activity_pill() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let fusion_src =
+        std::fs::read_to_string(manifest_dir.join("src/views/app_shell/shell_bot_fusion.rs"))
+            .expect("read shell_bot_fusion.rs");
+    let min_start = fusion_src
+        .find("FullViewBotDockMode::MinimizedIcon =>")
+        .expect("MinimizedIcon arm");
+    let min_end = fusion_src[min_start..]
+        .find("FullViewBotDockMode::ComposerBar =>")
+        .map(|off| min_start + off)
+        .expect("end of MinimizedIcon arm");
+    let min_block = &fusion_src[min_start..min_end];
+    assert!(
+        !min_block.contains("OpenBotStageIcon::MessageCircle"),
+        "fullscreen minimized message button must replace generic MessageCircle icon with the corresponding bot avatar"
+    );
+    assert!(
+        min_block.contains("make_live_avatar")
+            && min_block.contains("fullview-bot-dock-activity-pill")
+            && min_block.contains("set_live_avatar_group_hover"),
+        "fullscreen minimized button must render live interactive bot avatar with hover reaction and activity pill"
+    );
+
+    let obs_src =
+        std::fs::read_to_string(manifest_dir.join("src/views/app_shell/shell_observers.rs"))
+            .expect("read shell_observers.rs");
+    assert!(
+        obs_src.contains("s.bot_activity_detail.hash(&mut h);"),
+        "AppShell stage observer must hash bot_activity_detail so fullscreen bot avatar activity pill stays live"
+    );
+}
+
+
 

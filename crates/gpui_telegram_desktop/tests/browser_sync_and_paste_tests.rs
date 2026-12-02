@@ -536,6 +536,9 @@ fn dispatch_headless_target(target: &str) -> ! {
                         "test_v2121_cef_respawn_rebind_and_tab_interactivity_isolation_e2e" => {
                             body_v2121_cef_respawn_rebind_and_tab_interactivity_isolation_e2e(cx);
                         }
+                        "test_v2127_fullscreen_bot_browser_does_not_switch_displayed_page_e2e" => {
+                            body_v2127_fullscreen_bot_browser_does_not_switch_displayed_page_e2e(cx);
+                        }
                         other => panic!("unknown headless sync/paste test target: {other}"),
                     }
                 }));
@@ -1549,5 +1552,313 @@ fn body_v2121_cef_respawn_rebind_and_tab_interactivity_isolation_e2e(cx: &mut Ap
     );
     let _ = user_tab_id;
 }
+
+// ============================================================================
+// 7. v2.1.27 Fullscreen Bot Browser Non-Switching & Fullscreen Bot Avatar Activity
+// ============================================================================
+
+#[test]
+fn test_v2127_should_activate_bot_browser_tab_in_ui_matrix() {
+    // Same tab already active -> always update in place.
+    assert!(AppShell::should_activate_bot_browser_tab_in_ui(
+        true,
+        true,
+        false,
+        Some("bot_sess_1"),
+        "bot_sess_1",
+        false,
+    ));
+    // Fullscreen mode viewing another tab (even untouched tab_1) -> NEVER steal focus.
+    assert!(!AppShell::should_activate_bot_browser_tab_in_ui(
+        true,
+        true,
+        false,
+        Some("tab_1"),
+        "bot_sess_1",
+        true,
+    ));
+    assert!(!AppShell::should_activate_bot_browser_tab_in_ui(
+        true,
+        true,
+        false,
+        Some("user_tab_2"),
+        "bot_sess_1",
+        false,
+    ));
+    // Full built-in browser panel viewing another tab -> NEVER steal focus.
+    assert!(!AppShell::should_activate_bot_browser_tab_in_ui(
+        false,
+        false,
+        true,
+        Some("tab_1"),
+        "bot_sess_1",
+        true,
+    ));
+    // Split-screen open on a user tab -> do not steal focus.
+    assert!(!AppShell::should_activate_bot_browser_tab_in_ui(
+        true,
+        false,
+        false,
+        Some("user_tab_2"),
+        "bot_sess_1",
+        false,
+    ));
+    // Split-screen open with only untouched placeholder tab_1 -> ok to replace placeholder.
+    assert!(AppShell::should_activate_bot_browser_tab_in_ui(
+        true,
+        false,
+        false,
+        Some("tab_1"),
+        "bot_sess_1",
+        true,
+    ));
+    // Side panel completely closed -> ok to keep background workspace pointed at latest bot tab.
+    assert!(AppShell::should_activate_bot_browser_tab_in_ui(
+        false,
+        false,
+        false,
+        Some("tab_1"),
+        "bot_sess_1",
+        false,
+    ));
+}
+
+#[test]
+fn test_v2127_fullscreen_bot_browser_does_not_switch_displayed_page_e2e() {
+    run_headless_subprocess("test_v2127_fullscreen_bot_browser_does_not_switch_displayed_page_e2e");
+}
+
+fn body_v2127_fullscreen_bot_browser_does_not_switch_displayed_page_e2e(cx: &mut App) {
+    use bot_browser::engine::CefEngineBackend;
+    use bot_browser::BrowserControlMode;
+    use openbot_contracts::avatar::{AgentStepActivity, AvatarMood};
+
+    let mut cfg = ClientConfig::default();
+    cfg.server_url = "http://127.0.0.1:9".to_string();
+    let client = Arc::new(TelegramClient::new(cfg));
+    let _rt = client.runtime().enter();
+
+    let shell: Entity<AppShell> = cx.new(|cx| {
+        let mut s = AppShell::new_with_client(client.clone(), cx);
+        s.is_authenticated = true;
+        s.preferences.browser.auto_open_agent_pages = true;
+        s
+    });
+
+    // 1. Enter fullscreen mode with Browser open on the user's initial Google tab (`tab_1`).
+    shell.update(cx, |s, scx| {
+        s.stage.update(scx, |st, _| {
+            st.active_chat_id = Some(99);
+            st.chat_title = "公司报税".to_string();
+            st.is_bot_chat = true;
+            st.bot_activity_state = "browsing".to_string();
+            st.bot_activity_detail = Some("正在查看页面结果...".to_string());
+        });
+        s.open_unified_side_panel_pane(SidePanelPaneKind::Browser, scx);
+        s.bot_fusion.side_panel.state.maximized = true;
+        s.bot_fusion.side_panel.browser_page_tabs_shown = true;
+    });
+
+    // Verify fullscreen floating bot dock avatar snapshot matches the chat header's live activity.
+    {
+        let snap = shell
+            .read(cx)
+            .capture_full_view_bot_dock_avatar_snapshot(cx);
+        assert_eq!(snap.chat_id, 99);
+        assert_eq!(snap.bot_name, "公司报税");
+        assert!(snap.is_bot && snap.is_working);
+        assert_eq!(snap.mood, AvatarMood::Working);
+        assert_eq!(snap.activity, Some(AgentStepActivity::Browsing));
+        assert_eq!(
+            snap.activity_label.as_deref(),
+            Some("正在查看页面结果...")
+        );
+    }
+
+    let bw_ent = shell.read(cx).browser_workspace().cloned().unwrap();
+    let initial_user_tab_id = bw_ent
+        .read(cx)
+        .session
+        .active_tab_id
+        .clone()
+        .expect("initial active user tab");
+    let initial_user_cef_tid = bw_ent
+        .read(cx)
+        .cef_surface()
+        .expect("cef surface")
+        .read(cx)
+        .tab_id();
+    let initial_user_url = bw_ent.read(cx).current_url.clone();
+
+    // 2. Register a bot CEF session on a second tab (`etax.chinatax.gov.cn`) and fire ALL
+    //    automation events (`StepStarted`, `StepCompleted`, `FrameUpdated`, `ControlModeChanged`,
+    //    `TakeoverRequested`) while the user is viewing `tab_1` in fullscreen mode.
+    let bot_sid = "local_chat_99_bot_tax".to_string();
+    let (shared_host, bot_cef_tid, bot_sess) = shell.update(cx, |s, _| {
+        let host = s.ensure_cef_host();
+        let tid = host.open_tab("https://etax.chinatax.gov.cn/", false, true);
+        let backend: Arc<dyn BrowserSessionBackend> =
+            Arc::new(CefEngineBackend::new(Arc::clone(&host), tid));
+        let sess = s
+            .bot_browser
+            .browser_registry
+            .register_active_backend(bot_sid.clone(), backend);
+        (host, tid, sess)
+    });
+    assert_ne!(
+        bot_cef_tid, initial_user_cef_tid,
+        "bot session must run on its own CEF tab"
+    );
+
+    bot_sess.control_gate().start_ai("Reading tax page");
+    let png = make_test_png(32, 24, [0x11, 0x77, 0xCC, 0xFF]);
+    shell.update(cx, |s, scx| {
+        s.apply_browser_automation_event(
+            BrowserAutomationEvent::StepStarted {
+                session_id: bot_sid.clone(),
+                step_index: 0,
+                operation: "browser_navigate".to_string(),
+                locator: None,
+                url: Some("https://etax.chinatax.gov.cn/".to_string()),
+            },
+            scx,
+        );
+        s.apply_browser_automation_event(
+            BrowserAutomationEvent::FrameUpdated {
+                session_id: bot_sid.clone(),
+                url: "https://etax.chinatax.gov.cn/".to_string(),
+                title: "自然人电子税务局".to_string(),
+                png_bytes: png.clone(),
+                status_label: "运行中 · 读取页面".to_string(),
+                needs_takeover: false,
+                takeover_reason: None,
+            },
+            scx,
+        );
+        s.apply_browser_automation_event(
+            BrowserAutomationEvent::ControlModeChanged {
+                session_id: bot_sid.clone(),
+                mode: BrowserControlMode::AiControlling {
+                    active_step: 1,
+                    status_text: "Reading tax page".to_string(),
+                },
+            },
+            scx,
+        );
+        let _ = shared_host.navigate(bot_cef_tid, "https://etax.chinatax.gov.cn/web/home", false);
+        s.apply_browser_automation_event(
+            BrowserAutomationEvent::StepCompleted {
+                session_id: bot_sid.clone(),
+                step_index: 0,
+                operation: "browser_snapshot".to_string(),
+                duration_ms: 120,
+                locator: None,
+                url: Some("https://etax.chinatax.gov.cn/web/home".to_string()),
+            },
+            scx,
+        );
+        s.apply_browser_automation_event(
+            BrowserAutomationEvent::TakeoverRequested {
+                session_id: bot_sid.clone(),
+                reason: "请扫码登录".to_string(),
+                paused_at_step: 1,
+            },
+            scx,
+        );
+    });
+
+    // Assert the user's currently displayed tab, CEF surface, URL, and interactivity were NOT touched!
+    {
+        let bw = bw_ent.read(cx);
+        assert_eq!(
+            bw.session.active_tab_id.as_deref(),
+            Some(initial_user_tab_id.as_str()),
+            "bot browser operations in fullscreen mode must NOT switch active_tab_id away from user's page"
+        );
+        assert_eq!(
+            bw.cef_surface().unwrap().read(cx).tab_id(),
+            initial_user_cef_tid,
+            "bot browser operations in fullscreen mode must NOT switch CefEngineSurface tab_id"
+        );
+        assert_eq!(
+            bw.current_url, initial_user_url,
+            "user's displayed URL must not be overwritten by background bot session"
+        );
+        assert_eq!(
+            bw.control_mode(),
+            BrowserControlMode::Idle,
+            "user's active tab must stay Idle (interactive) while bot runs on a background tab"
+        );
+        assert!(
+            bw.cef_surface().unwrap().read(cx).is_interactive_enabled(),
+            "user's active tab surface must remain interactive while bot runs in background"
+        );
+        let bot_tab = bw
+            .session
+            .tab_by_id(&bot_sid)
+            .expect("bot tab must still be registered in background tab strip");
+        assert_eq!(bot_tab.url, "https://etax.chinatax.gov.cn/web/home");
+        assert_eq!(bot_tab.title, "自然人电子税务局");
+        assert!(
+            shared_host.is_tab_ui_attached(bot_cef_tid),
+            "background bot CEF tab must stay UI-attached so it is not idle-reaped"
+        );
+    }
+
+    // 3. While in fullscreen viewing Bot chat (`full_view_showing_bot = true`) or another pane
+    //    (`Files`), bot `FrameUpdated` with `auto_open_agent_pages = true` MUST NOT hijack the
+    //    currently displayed fullscreen page back to `Browser`.
+    shell.update(cx, |s, scx| {
+        s.bot_fusion.side_panel.full_view_showing_bot = true;
+        s.apply_browser_automation_event(
+            BrowserAutomationEvent::FrameUpdated {
+                session_id: bot_sid.clone(),
+                url: "https://etax.chinatax.gov.cn/web/declare".to_string(),
+                title: "自然人电子税务局 · 综合所得申报".to_string(),
+                png_bytes: png.clone(),
+                status_label: "运行中".to_string(),
+                needs_takeover: false,
+                takeover_reason: None,
+            },
+            scx,
+        );
+    });
+    assert!(
+        shell.read(cx).bot_fusion.side_panel.full_view_showing_bot,
+        "bot FrameUpdated must not yank fullscreen user out of Bot chat view"
+    );
+
+    shell.update(cx, |s, scx| {
+        s.open_unified_side_panel_pane(SidePanelPaneKind::Files, scx);
+        s.bot_fusion.side_panel.state.maximized = true;
+        s.apply_browser_automation_event(
+            BrowserAutomationEvent::FrameUpdated {
+                session_id: bot_sid.clone(),
+                url: "https://etax.chinatax.gov.cn/web/declare2".to_string(),
+                title: "自然人电子税务局 · 零申报".to_string(),
+                png_bytes: png,
+                status_label: "运行中".to_string(),
+                needs_takeover: false,
+                takeover_reason: None,
+            },
+            scx,
+        );
+    });
+    assert_eq!(
+        shell.read(cx).bot_fusion.side_panel.active_top_tab,
+        Some(SidePanelPaneKind::Files),
+        "bot FrameUpdated must not yank fullscreen user out of Files pane"
+    );
+
+    // 4. When the user EXPLICITLY clicks the bot's tab, it activates cleanly onto `bot_cef_tid`.
+    let activated = bw_ent.update(cx, |bw, wcx| bw.activate_tab(&bot_sid, wcx));
+    assert!(activated);
+    {
+        let bw = bw_ent.read(cx);
+        assert_eq!(bw.session.active_tab_id.as_deref(), Some(bot_sid.as_str()));
+        assert_eq!(bw.cef_surface().unwrap().read(cx).tab_id(), bot_cef_tid);
+    }
+}
+
 
 

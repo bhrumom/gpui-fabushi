@@ -1416,6 +1416,7 @@ impl AppShell {
                 s.group_member_tiles.len().hash(&mut h);
                 s.group_member_briefs.len().hash(&mut h);
                 s.bot_activity_state.hash(&mut h);
+                s.bot_activity_detail.hash(&mut h);
                 s.active_thread_id.hash(&mut h);
                 s.thread_tabs.hash(&mut h);
                 s.active_model_label.hash(&mut h);

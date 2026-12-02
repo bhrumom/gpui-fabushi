@@ -94,8 +94,22 @@ pub enum FullViewBotDockMode {
     ComposerBar,
     /// Expanded floating Bot chat panel (`image_9.png`) hosting live stage + composer.
     ExpandedChat,
-    /// Collapsed circular message icon (`image_10.png`) in the bottom-right corner.
+    /// Collapsed bottom-right floating bot avatar button with live activity animation & pill.
     MinimizedIcon,
+}
+
+/// Live avatar & activity snapshot mirrored into the fullscreen floating Bot dock button
+/// so it matches the chat header avatar's identity, mood, step activity, and status label.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FullViewBotDockAvatarSnapshot {
+    pub chat_id: u64,
+    pub bot_name: String,
+    pub is_bot: bool,
+    pub is_group: bool,
+    pub is_working: bool,
+    pub mood: openbot_contracts::avatar::AvatarMood,
+    pub activity: Option<openbot_contracts::avatar::AgentStepActivity>,
+    pub activity_label: Option<String>,
 }
 
 /// Interactive workspace tab kinds launchable from the right sidebar's New Tab (`+ 新标签页`) page.
@@ -7945,7 +7959,14 @@ impl AppShell {
             .with_priority(90)
         });
 
-        let (bot_name_crumb, bot_initials_crumb, bot_fab_crumb, bot_chat_id_crumb) = {
+        let (
+            bot_name_crumb,
+            bot_initials_crumb,
+            bot_fab_crumb,
+            bot_chat_id_crumb,
+            bot_is_bot_crumb,
+            bot_activity_state_crumb,
+        ) = {
             let st = self.stage.read(cx);
             (
                 if st.chat_title.trim().is_empty() {
@@ -7956,6 +7977,8 @@ impl AppShell {
                 st.chat_avatar_initials.clone(),
                 st.active_fabushi_bot.clone(),
                 st.active_chat_id.unwrap_or(0),
+                st.is_bot_chat || st.active_fabushi_bot.is_some(),
+                st.bot_activity_state.clone(),
             )
         };
         let full_view_tooltip = (!maximized && full_view_hovered).then(|| {
@@ -8012,14 +8035,26 @@ impl AppShell {
         }
 
         if maximized {
-            let crumb_avatar: AnyElement = if bot_fab_crumb.is_some() {
-                let seed = format!("fullview-crumb-{bot_chat_id_crumb}");
-                crate::views::stage::openbot_stage_chrome::render_fabushi_plush_avatar(
+            let (crumb_mood, crumb_act) =
+                crate::views::stage::openbot_stage_chrome::activity_str_to_openbot_mood(
+                    &bot_activity_state_crumb,
+                );
+            let crumb_working = !bot_activity_state_crumb.trim().is_empty()
+                && !bot_activity_state_crumb.eq_ignore_ascii_case("idle");
+            let crumb_avatar: AnyElement = if bot_is_bot_crumb {
+                let seed = format!("bot_{}_{}", bot_chat_id_crumb, bot_name_crumb);
+                crate::views::stage::openbot_stage_chrome::render_fabushi_plush_avatar_interactive(
+                    format!("fullview-crumb-bot:{bot_chat_id_crumb}"),
+                    None,
                     bot_fab_crumb.as_ref(),
                     &seed,
                     18.0,
-                    openbot_contracts::avatar::AvatarMood::Idle,
-                    None,
+                    crumb_mood,
+                    crumb_act,
+                    crumb_working,
+                    crate::components::bloub_avatar::AvatarMotionMode::Hover,
+                    false,
+                    pal.mode.is_dark(),
                 )
                 .into_any_element()
             } else {
@@ -9627,10 +9662,43 @@ impl AppShell {
         }
     }
 
+    /// Captures the live avatar & activity state rendered by the fullscreen floating Bot dock
+    /// button so it mirrors the chat header avatar's identity, mood, step activity, and status label.
+    pub fn capture_full_view_bot_dock_avatar_snapshot(
+        &self,
+        cx: &App,
+    ) -> FullViewBotDockAvatarSnapshot {
+        let lang = self.active_lang_id();
+        let st = self.stage.read(cx);
+        let is_working = !st.bot_activity_state.trim().is_empty()
+            && !st.bot_activity_state.eq_ignore_ascii_case("idle");
+        let (mood, activity) =
+            crate::views::stage::openbot_stage_chrome::activity_str_to_openbot_mood(
+                &st.bot_activity_state,
+            );
+        let activity_label = is_working.then(|| st.format_bot_activity_label());
+        let bot_name = if st.chat_title.trim().is_empty() {
+            tr_str(lang, "AI 助手", "Assistant").to_string()
+        } else {
+            st.chat_title.clone()
+        };
+        FullViewBotDockAvatarSnapshot {
+            chat_id: st.active_chat_id.unwrap_or(0),
+            bot_name,
+            is_bot: st.is_bot_chat || st.active_fabushi_bot.is_some(),
+            is_group: st.is_effective_group_chat(),
+            is_working,
+            mood,
+            activity,
+            activity_label,
+        }
+    }
+
     /// Renders the 3-state Floating Bot Dock inside Fullscreen Tab View (`image_8.png`, `image_9.png`, `image_10.png`):
     /// - `ComposerBar`: bottom-center floating Bot input pill (click expands to `ExpandedChat`, `−` collapses to `MinimizedIcon`),
     /// - `ExpandedChat`: live floating Bot chat panel (`self.stage` + `self.composer`) with click-outside dismiss and `−` minimize,
-    /// - `MinimizedIcon`: bottom-right circular message icon (`💬`) to restore the Bot input dock.
+    /// - `MinimizedIcon`: bottom-right floating bot avatar button displaying the corresponding bot's
+    ///   live animated avatar + active status pill matching the chat stage header.
     fn render_full_view_floating_bot_dock(
         &mut self,
         pal: &TdesktopThemePalette,
@@ -9638,11 +9706,26 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let ob = pal.openbot_palette();
+        let is_dark = pal.mode.is_dark();
         let mode = self.bot_fusion.side_panel.full_view_bot_dock_mode;
-        let (bot_name, bot_initials, bot_fab, bot_chat_id, is_working) = {
+        let (
+            bot_name,
+            bot_initials,
+            bot_fab,
+            bot_chat_id,
+            chat_avatar_url,
+            is_bot_chat,
+            is_group_chat,
+            group_member_tiles,
+            group_member_briefs,
+            bot_activity_state,
+            activity_label,
+            is_working,
+        ) = {
             let st = self.stage.read(cx);
             let working = !st.bot_activity_state.trim().is_empty()
                 && !st.bot_activity_state.eq_ignore_ascii_case("idle");
+            let label = working.then(|| st.format_bot_activity_label());
             (
                 if st.chat_title.trim().is_empty() {
                     tr_str(lang, "AI 助手", "Assistant").to_string()
@@ -9652,95 +9735,215 @@ impl AppShell {
                 st.chat_avatar_initials.clone(),
                 st.active_fabushi_bot.clone(),
                 st.active_chat_id.unwrap_or(0),
+                st.chat_avatar_url.clone(),
+                st.is_bot_chat || st.active_fabushi_bot.is_some(),
+                st.is_effective_group_chat(),
+                st.group_member_tiles.clone(),
+                st.group_member_briefs.clone(),
+                st.bot_activity_state.clone(),
+                label,
                 working,
             )
         };
+        let (mood, activity) =
+            crate::views::stage::openbot_stage_chrome::activity_str_to_openbot_mood(
+                &bot_activity_state,
+            );
         let (model_lbl, effort_lbl) = {
             let c = self.composer.read(cx);
             (c.active_model_label.clone(), c.active_thinking_effort.clone())
         };
 
-        let make_small_avatar = |size: f32| -> AnyElement {
-            if bot_fab.is_some() {
-                let seed = format!("fullview-dock-{bot_chat_id}");
-                let mood = if is_working {
-                    openbot_contracts::avatar::AvatarMood::Working
-                } else {
-                    openbot_contracts::avatar::AvatarMood::Idle
-                };
-                crate::views::stage::openbot_stage_chrome::render_fabushi_plush_avatar(
-                    bot_fab.as_ref(),
-                    &seed,
-                    size,
-                    mood,
-                    None,
-                )
-                .into_any_element()
-            } else {
-                div()
-                    .w(px(size))
-                    .h(px(size))
-                    .rounded_full()
-                    .bg(rgb(0x0A84FF))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px((size * 0.48).max(9.0)))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(0xFFFFFF))
-                    .child(bot_initials.clone())
+        let make_live_avatar =
+            |slot_prefix: &str, size: f32, hover_key: Option<&str>, follow_pointer: bool| -> AnyElement {
+                if is_group_chat {
+                    let tiles_opt = (!group_member_tiles.is_empty())
+                        .then_some(group_member_tiles.as_slice());
+                    let (members, agents) =
+                        crate::views::stage::openbot_stage_chrome::build_channel_avatar_inputs(
+                            bot_chat_id,
+                            tiles_opt,
+                            &group_member_briefs,
+                        );
+                    let img_url = chat_avatar_url
+                        .as_deref()
+                        .filter(|u| !u.trim().is_empty());
+                    crate::components::avatar::render_channel_avatar_with_hover(
+                        &members,
+                        &agents,
+                        crate::components::bloub_avatar::ChannelAvatarLayout::Row,
+                        None,
+                        img_url,
+                        false,
+                        size,
+                        None,
+                        is_dark,
+                        0.0,
+                        hover_key,
+                    )
                     .into_any_element()
-            }
-        };
+                } else if is_bot_chat {
+                    let fallback_seed = format!("bot_{}_{}", bot_chat_id, bot_name);
+                    crate::views::stage::openbot_stage_chrome::render_fabushi_plush_avatar_interactive(
+                        format!("{slot_prefix}:{bot_chat_id}"),
+                        hover_key,
+                        bot_fab.as_ref(),
+                        &fallback_seed,
+                        size,
+                        mood,
+                        activity,
+                        is_working,
+                        crate::components::bloub_avatar::AvatarMotionMode::Hover,
+                        follow_pointer,
+                        is_dark,
+                    )
+                    .into_any_element()
+                } else {
+                    let pid = bot_chat_id as i64;
+                    let (grad_top, grad_bot) = pal.peer_avatar_gradient(pid);
+                    let img_src = chat_avatar_url
+                        .as_deref()
+                        .and_then(|u| crate::views::stage::rich_meta::resolve_image_source(u, None));
+                    div()
+                        .w(px(size))
+                        .h(px(size))
+                        .rounded_full()
+                        .overflow_hidden()
+                        .bg(linear_gradient(
+                            180.0,
+                            linear_color_stop(rgb(grad_top), 0.0),
+                            linear_color_stop(rgb(grad_bot), 1.0),
+                        ))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when_some(img_src, |el, src| {
+                            el.child(img(src).size_full().object_fit(ObjectFit::Cover))
+                        })
+                        .when(
+                            chat_avatar_url.as_deref().map_or(true, |u| u.trim().is_empty()),
+                            |el| {
+                                el.text_size(px((size * 0.44).max(9.0)))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(0xFFFFFF))
+                                    .child(bot_initials.clone())
+                            },
+                        )
+                        .into_any_element()
+                }
+            };
 
         match mode {
-            // State 3: Bottom-right circular message icon (`image_10.png`)
+            // State 3: Bottom-right floating bot avatar button with live activity animation & pill
             FullViewBotDockMode::MinimizedIcon => {
-                let icon_btn = div()
-                    .id("fullview-bot-dock-minimized-icon")
-                    .cursor_pointer()
-                    .w(px(46.0))
-                    .h(px(46.0))
-                    .rounded_full()
-                    .bg(ob.bg_surface())
-                    .border_1()
-                    .border_color(ob.border_strong_hairline())
-                    .shadow(pal.popover_shadows())
-                    .hover(|s| s.bg(ob.bg_control_hover()))
-                    .occlude()
+                let fab_hover_key = format!("fullview-dock-fab-avatar:{bot_chat_id}");
+                let fab_hover_key_cb = fab_hover_key.clone();
+                let fab_avatar = make_live_avatar(
+                    "fullview-dock-fab-bot",
+                    44.0,
+                    Some(&fab_hover_key),
+                    true,
+                );
+                let active_status_txt = activity_label.clone();
+                let dock_cluster = div()
                     .flex()
                     .items_center()
-                    .justify_center()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.set_full_view_bot_dock_mode(FullViewBotDockMode::ComposerBar, cx);
-                        }),
-                    )
-                    .child(openbot_stage_icon(
-                        OpenBotStageIcon::MessageCircle,
-                        20.0,
-                        ob.text_primary(),
-                    ))
-                    .when(is_working, |el| {
-                        el.child(
+                    .gap(px(8.0))
+                    .when_some(active_status_txt, |row, status_txt| {
+                        let dot_rgb = match mood {
+                            openbot_contracts::avatar::AvatarMood::Waiting => 0xFF9F0A,
+                            openbot_contracts::avatar::AvatarMood::Failed => 0xFF453A,
+                            _ => 0x0A84FF,
+                        };
+                        row.child(
                             div()
-                                .absolute()
-                                .top(px(7.0))
-                                .right(px(7.0))
-                                .w(px(8.0))
-                                .h(px(8.0))
+                                .id("fullview-bot-dock-activity-pill")
+                                .cursor_pointer()
+                                .max_w(px(220.0))
+                                .px(px(11.0))
+                                .py(px(6.0))
                                 .rounded_full()
-                                .bg(rgb(0x0A84FF)),
+                                .bg(ob.bg_surface())
+                                .border_1()
+                                .border_color(ob.border_strong_hairline())
+                                .shadow(pal.popover_shadows())
+                                .hover(|s| s.bg(ob.bg_control_hover()))
+                                .occlude()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.set_full_view_bot_dock_mode(
+                                            FullViewBotDockMode::ComposerBar,
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(6.0))
+                                        .h(px(6.0))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .bg(rgb(dot_rgb)),
+                                )
+                                .child(
+                                    div()
+                                        .min_w(px(0.0))
+                                        .truncate()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(ob.text_primary())
+                                        .child(status_txt),
+                                ),
                         )
-                    });
+                    })
+                    .child(
+                        div()
+                            .id("fullview-bot-dock-minimized-icon")
+                            .cursor_pointer()
+                            .w(px(52.0))
+                            .h(px(52.0))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(ob.bg_surface())
+                            .border_1()
+                            .border_color(ob.border_strong_hairline())
+                            .shadow(pal.popover_shadows())
+                            .hover(|s| s.bg(ob.bg_control_hover()))
+                            .occlude()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_hover(cx.listener(move |_this, hovered: &bool, _w, cx| {
+                                if crate::components::bloub_avatar::set_live_avatar_group_hover(
+                                    &fab_hover_key_cb,
+                                    *hovered,
+                                ) {
+                                    cx.notify();
+                                }
+                            }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.set_full_view_bot_dock_mode(
+                                        FullViewBotDockMode::ComposerBar,
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .child(fab_avatar),
+                    );
 
                 div()
                     .absolute()
                     .right(px(20.0))
                     .bottom(px(20.0))
-                    .child(deferred(icon_btn).with_priority(60))
+                    .child(deferred(dock_cluster).with_priority(60))
                     .into_any_element()
             }
             // State 1: Bottom-center floating Bot input pill (`image_8.png`)
@@ -9782,7 +9985,7 @@ impl AppShell {
                             .flex()
                             .items_center()
                             .gap(px(10.0))
-                            .child(make_small_avatar(26.0))
+                            .child(make_live_avatar("fullview-dock-bar-bot", 26.0, None, false))
                             .child(
                                 div()
                                     .flex_1()
@@ -9914,7 +10117,12 @@ impl AppShell {
                                     .flex()
                                     .items_center()
                                     .gap(px(8.0))
-                                    .child(make_small_avatar(22.0))
+                                    .child(make_live_avatar(
+                                        "fullview-dock-exp-bot",
+                                        24.0,
+                                        None,
+                                        false,
+                                    ))
                                     .child(
                                         div()
                                             .text_size(px(13.5))
@@ -9922,16 +10130,18 @@ impl AppShell {
                                             .text_color(ob.text_primary())
                                             .child(bot_name),
                                     )
-                                    .when(is_working, |row| {
+                                    .when_some(activity_label, |row, status_txt| {
                                         row.child(
                                             div()
-                                                .px(px(6.0))
+                                                .max_w(px(260.0))
+                                                .truncate()
+                                                .px(px(7.0))
                                                 .py(px(1.5))
                                                 .rounded_full()
                                                 .bg(ob.bg_control())
                                                 .text_size(px(10.5))
                                                 .text_color(ob.text_muted())
-                                                .child(tr_str(lang, "正在思考", "Thinking")),
+                                                .child(status_txt),
                                         )
                                     }),
                             )

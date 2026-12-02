@@ -151,6 +151,16 @@ impl ShellSessionSyncState {
         self.history_request_generation = self.history_request_generation.wrapping_add(1);
     }
 
+    /// Monotonic per-account generation fence used to discard stale async responses after account switches.
+    pub fn account_generation(&self) -> u64 {
+        self.auth_generation
+    }
+
+    /// Returns `true` iff `captured_gen` still matches the active account generation fence.
+    pub fn is_account_generation_current(&self, captured_gen: u64) -> bool {
+        self.auth_generation == captured_gen
+    }
+
     /// Binds an authenticated session identity and advances request generation fences.
     pub fn begin_session(
         &mut self,
@@ -488,6 +498,44 @@ impl ShellRtcTalkState {
     }
 }
 
+/// Full unsaved `MediaEditor` modal draft preserved across local passcode lock/unlock boundaries.
+#[derive(Debug, Clone)]
+pub struct StashedMediaEditorModal {
+    pub initial_caption: String,
+    pub is_video: bool,
+    pub crop_aspect: String,
+    pub rotation_deg: u32,
+    pub media_spoiler: bool,
+    pub send_uncompressed: bool,
+    pub primary_input: String,
+    pub media_editor_confirm_discard: bool,
+}
+
+/// Unsent media/editor state stashed across local passcode lock/unlock boundaries (EC-08).
+#[derive(Debug, Clone, Default)]
+pub struct StashedPendingMedia {
+    pub editor_source: Option<(String, bool, Option<String>)>,
+    pub composer_attachments: Vec<std::path::PathBuf>,
+    pub media_editor_modal: Option<StashedMediaEditorModal>,
+}
+
+impl StashedPendingMedia {
+    pub fn is_empty(&self) -> bool {
+        self.editor_source.is_none()
+            && self.composer_attachments.is_empty()
+            && self.media_editor_modal.is_none()
+    }
+}
+
+/// Monotonic exponential unlock backoff (seconds) after consecutive wrong local passcode attempts.
+pub fn passcode_backoff_seconds(bad_tries: u32) -> u64 {
+    if bad_tries <= 2 {
+        return 0;
+    }
+    let exp = (bad_tries - 3).min(6);
+    (5u64 << exp).min(300)
+}
+
 /// Floating fullscreen/lightbox overlays, passcode lock state, and sidebar/viewport revision watermarks.
 pub struct ShellOverlayState {
     pub computer_overlay: Option<Entity<ComputerWorkbench>>,
@@ -495,6 +543,7 @@ pub struct ShellOverlayState {
     pub iv_viewer_overlay: Option<Entity<IvViewer>>,
     pub video_pip_state: Option<crate::views::media_viewer::VideoPipState>,
     pub pending_media_editor_source: Option<(String, bool, Option<String>)>,
+    pub stashed_pending_media: Option<StashedPendingMedia>,
     pub download_controls:
         std::collections::HashMap<String, gpui_telegram_client::media_transfer::TransferControl>,
     pub audio_progress_ticker_gen: u64,
@@ -502,6 +551,8 @@ pub struct ShellOverlayState {
     pub is_passcode_locked: bool,
     pub passcode_unlock_input: String,
     pub passcode_unlock_error: Option<String>,
+    pub passcode_bad_tries: u32,
+    pub passcode_lockout_until: Option<std::time::Instant>,
     pub last_user_activity: std::time::Instant,
     pub mic_test_loop_gen: u64,
     pub last_viewport_width: f32,
@@ -529,12 +580,15 @@ impl ShellOverlayState {
             iv_viewer_overlay: None,
             video_pip_state: None,
             pending_media_editor_source: None,
+            stashed_pending_media: None,
             download_controls: std::collections::HashMap::new(),
             audio_progress_ticker_gen: 0,
             active_voice_msg_id: None,
             is_passcode_locked: false,
             passcode_unlock_input: String::new(),
             passcode_unlock_error: None,
+            passcode_bad_tries: 0,
+            passcode_lockout_until: None,
             last_user_activity: std::time::Instant::now(),
             mic_test_loop_gen: 0,
             last_viewport_width: 1280.0,
@@ -557,6 +611,7 @@ impl ShellOverlayState {
             pip.audio_player.stop();
         }
         self.pending_media_editor_source = None;
+        self.stashed_pending_media = None;
         for ctrl in self.download_controls.values() {
             ctrl.cancel();
         }
@@ -566,6 +621,8 @@ impl ShellOverlayState {
         self.is_passcode_locked = false;
         self.passcode_unlock_input.clear();
         self.passcode_unlock_error = None;
+        self.passcode_bad_tries = 0;
+        self.passcode_lockout_until = None;
         self.mic_test_loop_gen = self.mic_test_loop_gen.wrapping_add(1);
     }
 }

@@ -546,8 +546,8 @@ fn body_ui_t1_02(cx: &mut App) {
     );
     shell.update(cx, |s, cx| {
         s.content_hub.update(cx, |h, _| h.set_my_creations(vec![book]));
-        assert_eq!(APPLE_EXPANDED_WIDTH, 204.0);
-        assert_eq!(APPLE_COLLAPSED_WIDTH, 68.0);
+        assert_eq!(APPLE_EXPANDED_WIDTH, 52.0);
+        assert_eq!(APPLE_COLLAPSED_WIDTH, 52.0);
         s.apple_sidebar.update(cx, |sb, _| sb.set_collapsed(true));
         assert!(s.apple_sidebar.read(cx).is_collapsed);
         s.apple_sidebar.update(cx, |sb, _| sb.set_collapsed(false));

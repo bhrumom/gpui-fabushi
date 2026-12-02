@@ -115,9 +115,9 @@ pub struct ChatFolderDto {
     pub title: String,
     #[serde(default)]
     pub emoticon: Option<String>,
-    #[serde(default, alias = "included_chat_ids")]
+    #[serde(default, alias = "included_chat_ids", alias = "include_chat_ids")]
     pub include_chats: Vec<i64>,
-    #[serde(default, alias = "excluded_chat_ids")]
+    #[serde(default, alias = "excluded_chat_ids", alias = "exclude_chat_ids")]
     pub exclude_chats: Vec<i64>,
     #[serde(default, alias = "pinned_chat_ids")]
     pub pinned_chats: Vec<i64>,

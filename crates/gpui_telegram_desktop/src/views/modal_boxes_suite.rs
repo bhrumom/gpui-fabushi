@@ -39,6 +39,7 @@ pub struct ActiveModalDialog {
     pub brush_color: u32,
     pub media_spoiler: bool,
     pub send_uncompressed: bool,
+    pub media_editor_confirm_discard: bool,
     pub selected_report_reason: Option<ReportReason>,
     pub selected_privacy_rule: PrivacyRuleOption,
     pub selected_wallpaper_id: String,
@@ -136,6 +137,7 @@ impl ActiveModalDialog {
             brush_color: 0x40A7E3,
             media_spoiler: false,
             send_uncompressed: false,
+            media_editor_confirm_discard: false,
             selected_report_reason: None,
             selected_privacy_rule: PrivacyRuleOption::Contacts,
             selected_wallpaper_id: "default_night".to_string(),
@@ -238,6 +240,19 @@ impl ActiveModalDialog {
         self.kind.is_some()
     }
 
+    /// Returns true when the media editor has unsaved crop/rotation/spoiler/compression/caption edits.
+    pub fn media_editor_is_dirty(&self) -> bool {
+        let initial_caption = match &self.kind {
+            Some(ModalDialogKind::MediaEditor { initial_caption, .. }) => initial_caption.as_str(),
+            _ => "",
+        };
+        self.crop_aspect != "Original"
+            || self.rotation_deg != 0
+            || self.media_spoiler
+            || self.send_uncompressed
+            || self.primary_input != initial_caption
+    }
+
     pub fn close(&mut self) {
         if matches!(
             self.kind,
@@ -258,6 +273,7 @@ impl ActiveModalDialog {
         self.bot_dev_confirm_rotate = false;
         self.bot_dev_status = None;
         self.bot_dev_loading = false;
+        self.media_editor_confirm_discard = false;
         self.kind = None;
         self.validation_error = None;
         self.export_status_path = None;
@@ -293,8 +309,11 @@ impl ActiveModalDialog {
             }
             ModalDialogKind::MediaEditor { initial_caption, .. } => {
                 self.primary_input = initial_caption.clone();
+                self.crop_aspect = "Original".to_string();
                 self.rotation_deg = 0;
                 self.media_spoiler = false;
+                self.send_uncompressed = false;
+                self.media_editor_confirm_discard = false;
             }
             ModalDialogKind::ConnectionProxy => self.secondary_input = "443".to_string(),
             ModalDialogKind::CreatePoll => {

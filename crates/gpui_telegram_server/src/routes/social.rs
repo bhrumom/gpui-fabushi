@@ -79,7 +79,8 @@ pub async fn stickers_install(auth: AuthBearer, State(state): State<Arc<AppState
             .unwrap_or(true)
     };
     match state.db.install_sticker_set(auth.user_id, &set_id, install) {
-        Ok(ok) => (StatusCode::OK, Json(json!({ "set_id": set_id, "installed": install, "success": ok }))).into_response(),
+        Ok(true) => (StatusCode::OK, Json(json!({ "set_id": set_id, "installed": install, "success": true }))).into_response(),
+        Ok(false) => err_resp(StatusCode::NOT_FOUND, "sticker_set_not_found", "Sticker set not found"),
         Err(e) => map_telegram_err(e),
     }
 }

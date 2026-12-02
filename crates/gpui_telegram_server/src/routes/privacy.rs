@@ -94,6 +94,66 @@ pub fn save_extended_privacy(
     Ok(normalized)
 }
 
+const PRIVACY_SCOPE_KEYS: &[&str] = &[
+    "phone_privacy",
+    "phone_discovery_privacy",
+    "last_seen_privacy",
+    "photo_privacy",
+    "forwards_privacy",
+    "calls_privacy",
+    "p2p_calls_privacy",
+    "p2p_mode",
+    "groups_privacy",
+    "voice_messages_privacy",
+    "bio_privacy",
+    "birthday_privacy",
+    "gifts_privacy",
+    "saved_music_privacy",
+    "messages_privacy",
+];
+
+fn is_valid_privacy_scope(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "everybody"
+            | "everyone"
+            | "all"
+            | "public"
+            | "contacts"
+            | "my_contacts"
+            | "my contacts"
+            | "nobody"
+            | "none"
+            | "private"
+            | "never"
+            | "always"
+            | "premium"
+            | "contacts_and_premium"
+            | "contacts and premium"
+            | "contacts_or_premium"
+    )
+}
+
+pub fn validate_privacy_patch(patch: &Value) -> std::result::Result<(), String> {
+    let Some(obj) = patch.as_object() else {
+        return Ok(());
+    };
+    for &key in PRIVACY_SCOPE_KEYS {
+        if let Some(val) = obj.get(key) {
+            if val.is_null() && key == "p2p_calls_privacy" {
+                continue;
+            }
+            let Some(s) = val.as_str() else {
+                return Err(format!("Privacy field '{key}' must be a valid visibility scope string"));
+            };
+            if !is_valid_privacy_scope(s) {
+                return Err(format!("Invalid privacy visibility scope '{s}' for '{key}'"));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn merge_privacy_patch(current: &mut ExtendedPrivacySettings, patch: &Value) {
     let mut base_val = serde_json::to_value(&*current).unwrap_or_else(|_| Value::Object(Default::default()));
     if let (Some(dst), Some(src)) = (base_val.as_object_mut(), patch.as_object()) {
@@ -159,9 +219,9 @@ fn evaluate_single_direction(
         }
     }
     match category.rule_value(&settings).trim().to_ascii_lowercase().as_str() {
-        "everybody" | "everyone" | "all" | "public" => true,
-        "contacts" | "my_contacts" => db.is_user_contact(target, viewer).unwrap_or(false),
-        "nobody" | "none" | "private" => false,
+        "everybody" | "everyone" | "all" | "public" | "always" => true,
+        "contacts" | "my_contacts" | "my contacts" => db.is_user_contact(target, viewer).unwrap_or(false),
+        "nobody" | "none" | "private" | "never" => false,
         _ => false,
     }
 }

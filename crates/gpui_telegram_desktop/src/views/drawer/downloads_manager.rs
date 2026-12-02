@@ -161,6 +161,7 @@ pub struct DownloadsManagerView {
     pub lang_id: String,
     pub pending_action: Option<DownloadsManagerAction>,
     pub history_path: Option<PathBuf>,
+    pub protected_chat_ids: std::collections::HashSet<u64>,
 }
 
 impl Default for DownloadsManagerView {
@@ -180,7 +181,30 @@ impl DownloadsManagerView {
             lang_id: "en".to_string(),
             pending_action: None,
             history_path: None,
+            protected_chat_ids: std::collections::HashSet::new(),
         }
+    }
+
+    /// Marks or clears a chat as NoForwards / protected_content and purges any protected downloads.
+    pub fn set_chat_no_forwards(&mut self, chat_id: u64, no_forwards: bool) {
+        if no_forwards {
+            self.protected_chat_ids.insert(chat_id);
+            let before = self.items.len();
+            self.items.retain(|it| {
+                !(it.direction == TransferDirection::Download && it.chat_id == Some(chat_id))
+            });
+            if self.items.len() != before {
+                self.sync_provider();
+                let _ = self.save_history();
+            }
+        } else {
+            self.protected_chat_ids.remove(&chat_id);
+        }
+    }
+
+    /// Returns true if the specified chat has NoForwards / protected_content enabled.
+    pub fn is_chat_protected(&self, chat_id: Option<u64>) -> bool {
+        chat_id.is_some_and(|cid| self.protected_chat_ids.contains(&cid))
     }
 
     pub fn load_history(&mut self, path: PathBuf) {
@@ -196,6 +220,10 @@ impl DownloadsManagerView {
                         item.speed_bytes_per_sec = 0;
                     }
                 }
+                loaded.retain(|it| {
+                    !(it.direction == TransferDirection::Download
+                        && self.is_chat_protected(it.chat_id))
+                });
                 self.items = loaded;
                 self.sync_provider();
             }
@@ -215,6 +243,11 @@ impl DownloadsManagerView {
     }
 
     pub fn upsert_transfer(&mut self, item: ManagedTransferItem) {
+        if item.direction == TransferDirection::Download && self.is_chat_protected(item.chat_id) {
+            self.items.retain(|i| i.transfer_id != item.transfer_id);
+            self.sync_provider();
+            return;
+        }
         if let Some(existing) = self
             .items
             .iter_mut()
@@ -355,6 +388,10 @@ impl Render for DownloadsManagerView {
         let filtered: Vec<ManagedTransferItem> = self
             .items
             .iter()
+            .filter(|it| {
+                !(it.direction == TransferDirection::Download
+                    && self.is_chat_protected(it.chat_id))
+            })
             .filter(|it| match tab {
                 DownloadsFilterTab::All => true,
                 DownloadsFilterTab::Active => matches!(

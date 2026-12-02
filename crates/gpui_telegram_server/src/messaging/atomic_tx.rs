@@ -96,15 +96,15 @@ pub fn commit_incoming_message_tx(
                 chat_id, message_id, sender_id, to_peer_raw, topic_id, reply_to_id,
                 pts, date_ms, content_json, media_type, flags_bitmask, client_nonce,
                 edit_date_ms, deleted_at_ms, reply_to_json, forward_info_json, reactions_json,
-                grouped_id, media_spoiler, invert_caption, ttl_seconds, reply_markup_json, via_bot_id
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL, NULL, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, NULL)"#,
+                grouped_id, media_spoiler, invert_caption, ttl_seconds, reply_markup_json, via_bot_id, effect_id
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL, NULL, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, NULL, ?21)"#,
             params![
                 msg.chat_id.0, msg.id.0, msg.sender_id.0 as i64, msg.to_peer.to_raw() as i64,
                 msg.topic_id.map(|t| t.0), msg.reply_to.as_ref().map(|r| r.reply_to_msg_id.0),
                 pts as i64, now_ms, content_json, media_type, msg.flags.to_bits() as i64,
                 msg.client_nonce.map(|n| n as i64), reply_json, fwd_json, react_json,
                 msg.grouped_id, msg.media_spoiler as i64, msg.invert_caption as i64,
-                msg.ttl_seconds.map(|v| v as i64), reply_markup_json,
+                msg.ttl_seconds.map(|v| v as i64), reply_markup_json, msg.effect_id,
             ],
         ).map_err(|e| TelegramError::Database(e.to_string()))?;
 
@@ -200,6 +200,20 @@ pub fn delete_messages_tx(db: &ServerDatabase, chat_id: ChatId, message_ids: Vec
                      ORDER BY pm.pinned_at_ms DESC, pm.message_id DESC
                      LIMIT 1
                  ),
+                 last_message_id = COALESCE((
+                     SELECT m.message_id
+                     FROM messages m
+                     WHERE m.chat_id = ?1 AND m.deleted_at_ms IS NULL
+                     ORDER BY m.message_id DESC
+                     LIMIT 1
+                 ), 0),
+                 last_message_date_ms = COALESCE((
+                     SELECT m.date_ms
+                     FROM messages m
+                     WHERE m.chat_id = ?1 AND m.deleted_at_ms IS NULL
+                     ORDER BY m.message_id DESC
+                     LIMIT 1
+                 ), 0),
                  updated_at_ms = ?2
                  WHERE chat_id = ?1",
                 params![chat_id.0, now_ms],

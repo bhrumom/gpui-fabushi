@@ -6,6 +6,26 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
+fn default_voice_mime() -> String {
+    "audio/ogg".to_string()
+}
+
+fn default_animation_mime() -> String {
+    "video/mp4".to_string()
+}
+
+fn default_octet_stream_mime() -> String {
+    "application/octet-stream".to_string()
+}
+
+fn default_video_note_diameter() -> u32 {
+    240
+}
+
+fn default_live_period_seconds() -> u32 {
+    900
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "type", content = "value")]
 pub enum MessageEntityType {
@@ -101,8 +121,9 @@ impl MessageEntity {
 
     /// Extracts the UTF-16 code units corresponding to this entity from a UTF-16 slice.
     pub fn extract_utf16<'a>(&self, utf16_units: &'a [u16]) -> Option<&'a [u16]> {
-        let start = self.offset as usize;
-        let end = start.checked_add(self.length as usize)?;
+        let end_u32 = self.offset.checked_add(self.length)?;
+        let start = usize::try_from(self.offset).ok()?;
+        let end = usize::try_from(end_u32).ok()?;
         if end <= utf16_units.len() {
             Some(&utf16_units[start..end])
         } else {
@@ -139,14 +160,25 @@ impl MessageEntity {
         if self.length == 0 {
             return Err(EntityValidationError::ZeroLength);
         }
-        let start = self.offset as usize;
-        let len = self.length as usize;
-        let end = start
-            .checked_add(len)
+        let end_u32 = self
+            .offset
+            .checked_add(self.length)
             .ok_or(EntityValidationError::OffsetOverflow {
                 offset: self.offset,
                 length: self.length,
             })?;
+        let start = usize::try_from(self.offset).map_err(|_| {
+            EntityValidationError::OffsetOverflow {
+                offset: self.offset,
+                length: self.length,
+            }
+        })?;
+        let end = usize::try_from(end_u32).map_err(|_| {
+            EntityValidationError::OffsetOverflow {
+                offset: self.offset,
+                length: self.length,
+            }
+        })?;
         if end > utf16_units.len() {
             return Err(EntityValidationError::OutOfBounds {
                 offset: self.offset,
@@ -246,19 +278,26 @@ pub struct MediaItem {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VoiceItem {
     pub file_id: String,
+    #[serde(default, alias = "duration")]
     pub duration_seconds: u32,
+    #[serde(default)]
     pub waveform: Vec<u8>,
+    #[serde(default = "default_voice_mime")]
     pub mime_type: String,
+    #[serde(default)]
     pub size_bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VideoNoteItem {
     pub file_id: String,
+    #[serde(default, alias = "duration")]
     pub duration_seconds: u32,
+    #[serde(default = "default_video_note_diameter", alias = "length")]
     pub diameter: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thumbnail: Option<MediaThumbnail>,
+    #[serde(default)]
     pub size_bytes: u64,
 }
 
@@ -290,12 +329,13 @@ pub struct AnimationItem {
     pub file_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_name: Option<String>,
+    #[serde(default = "default_animation_mime")]
     pub mime_type: String,
     #[serde(default)]
     pub width: u32,
     #[serde(default)]
     pub height: u32,
-    #[serde(default)]
+    #[serde(default, alias = "duration")]
     pub duration_seconds: u32,
     #[serde(default)]
     pub size_bytes: u64,
@@ -331,6 +371,7 @@ pub struct LiveLocationItem {
     pub longitude: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub horizontal_accuracy: Option<f64>,
+    #[serde(default = "default_live_period_seconds", alias = "live_period")]
     pub live_period_seconds: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heading: Option<u16>,
@@ -435,27 +476,40 @@ pub enum MessageContent {
     GenerativeCard(crate::cards::GenerativeCard),
     Photo {
         file_id: String,
+        #[serde(default)]
         caption: Option<String>,
+        #[serde(default)]
         width: u32,
+        #[serde(default)]
         height: u32,
     },
     Video {
         file_id: String,
+        #[serde(default, alias = "duration_seconds")]
         duration: u32,
+        #[serde(default)]
         width: u32,
+        #[serde(default)]
         height: u32,
+        #[serde(default)]
         caption: Option<String>,
     },
     Audio {
         file_id: String,
+        #[serde(default, alias = "duration_seconds")]
         duration: u32,
+        #[serde(default)]
         title: Option<String>,
+        #[serde(default)]
         performer: Option<String>,
     },
     Document {
         file_id: String,
+        #[serde(default)]
         file_name: String,
+        #[serde(default = "default_octet_stream_mime")]
         mime_type: String,
+        #[serde(default)]
         size_bytes: u64,
     },
     Encrypted(EncryptedEnvelope),

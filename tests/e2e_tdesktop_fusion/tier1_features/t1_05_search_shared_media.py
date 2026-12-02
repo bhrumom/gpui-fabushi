@@ -75,8 +75,14 @@ def test_t1_srch_004_in_chat_scope_isolation(ctx: RunContext) -> None:
         bearer_token=user.token,
         query={"chat_id": g1["chat_id"], "q": tok},
     ).assert_status(200).json()
-    raw = str(res.get("hits") or res.get("results") or res)
-    assert str(m1["message_id"]) in raw and str(m2["message_id"]) not in raw
+    hits = res.get("hits") or res.get("results") or []
+    pairs = {
+        (int(h.get("chat_id") or 0), int(h.get("message_id") or h.get("id") or 0))
+        for h in hits
+        if isinstance(h, dict)
+    }
+    assert (g1["chat_id"], m1["message_id"]) in pairs and (g2["chat_id"], m2["message_id"]) not in pairs
+    assert all(int(h.get("chat_id") or 0) == g1["chat_id"] for h in hits if isinstance(h, dict))
 
 
 @td_e2e_test(
@@ -96,8 +102,10 @@ def test_t1_srch_005_in_chat_sender_filter(ctx: RunContext) -> None:
         bearer_token=alice.token,
         query={"chat_id": grp["chat_id"], "q": tok, "sender_id": bob.user_id},
     ).assert_status(200).json()
-    raw = str(res.get("hits") or res.get("results") or res)
-    assert str(m_b["message_id"]) in raw and str(m_a["message_id"]) not in raw
+    hits = res.get("hits") or res.get("results") or []
+    hit_ids = {int(h.get("message_id") or h.get("id") or 0) for h in hits if isinstance(h, dict)}
+    assert m_b["message_id"] in hit_ids and m_a["message_id"] not in hit_ids
+    assert all(int(h.get("sender_id") or 0) == bob.user_id for h in hits if isinstance(h, dict))
 
 
 @td_e2e_test(
@@ -118,8 +126,9 @@ def test_t1_srch_006_in_chat_date_and_media_type_filter(ctx: RunContext) -> None
         bearer_token=user.token,
         query={"chat_id": grp["chat_id"], "from_date": t_start, "to_date": t_end, "media_type": "voice"},
     ).assert_status(200).json()
-    raw = str(res.get("hits") or res.get("results") or res)
-    assert str(m_voice["message_id"]) in raw and str(m_txt["message_id"]) not in raw
+    hits = res.get("hits") or res.get("results") or []
+    hit_ids = {int(h.get("message_id") or h.get("id") or 0) for h in hits if isinstance(h, dict)}
+    assert m_voice["message_id"] in hit_ids and m_txt["message_id"] not in hit_ids
 
 
 @td_e2e_test(
@@ -156,9 +165,12 @@ def test_t1_srch_008_shared_media_category_segregation(ctx: RunContext) -> None:
     r_files = ctx.http.get(f"/api/v1/chats/{grp['chat_id']}/shared_media", bearer_token=user.token, query={"type": "files"}).assert_status(200).json()
     r_links = ctx.http.get(f"/api/v1/chats/{grp['chat_id']}/shared_media", bearer_token=user.token, query={"type": "links"}).assert_status(200).json()
     r_polls = ctx.http.get(f"/api/v1/chats/{grp['chat_id']}/shared_media", bearer_token=user.token, query={"type": "polls"}).assert_status(200).json()
-    assert str(m_doc["message_id"]) in str(r_files) and str(m_poll) not in str(r_files)
-    assert str(m_lnk["message_id"]) in str(r_links) and str(m_doc["message_id"]) not in str(r_links)
-    assert str(m_poll) in str(r_polls) and str(m_lnk["message_id"]) not in str(r_polls)
+    file_ids = {int(it.get("message_id") or it.get("id") or 0) for it in (r_files.get("items") or r_files.get("messages") or []) if isinstance(it, dict)}
+    link_ids = {int(it.get("message_id") or it.get("id") or 0) for it in (r_links.get("items") or r_links.get("messages") or []) if isinstance(it, dict)}
+    poll_ids = {int(it.get("message_id") or it.get("id") or 0) for it in (r_polls.get("items") or r_polls.get("messages") or []) if isinstance(it, dict)}
+    assert m_doc["message_id"] in file_ids and m_poll not in file_ids and m_lnk["message_id"] not in file_ids
+    assert m_lnk["message_id"] in link_ids and m_doc["message_id"] not in link_ids and m_poll not in link_ids
+    assert m_poll in poll_ids and m_lnk["message_id"] not in poll_ids and m_doc["message_id"] not in poll_ids
 
 
 @td_e2e_test(

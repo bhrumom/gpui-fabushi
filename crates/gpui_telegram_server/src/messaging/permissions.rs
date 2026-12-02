@@ -426,6 +426,10 @@ pub fn content_media_type(content: &MessageContent) -> Option<&'static str> {
     }
 }
 
+pub fn is_supported_dice_emoji(emoji: &str) -> bool {
+    matches!(emoji.trim(), "🎲" | "🎯" | "🏀" | "⚽" | "🎳" | "🎰")
+}
+
 pub fn roll_server_dice_value(emoji: &str) -> u8 {
     let mut buf = [0u8; 1];
     if getrandom::getrandom(&mut buf).is_err() {
@@ -463,7 +467,8 @@ pub fn normalize_content_value(raw: &Value) -> Value {
             if !data.contains_key("title") {
                 data.insert("title".to_string(), json!("Widget"));
             }
-        } else if kind == "Dice" && !data.contains_key("value") {
+        } else if kind == "Dice" {
+            // Client-supplied dice values are never trusted; always normalize placeholder before server-side roll.
             data.insert("value".to_string(), json!(1));
         }
     }

@@ -52,6 +52,7 @@ pub fn render_media_viewer_overlay<V: 'static>(
     video_speed: f64,
     video_muted: bool,
     saved_notice: Option<&str>,
+    no_forwards: bool,
     palette: &TdesktopThemePalette,
     lang_id: &str,
     cx: &mut Context<V>,
@@ -60,6 +61,7 @@ pub fn render_media_viewer_overlay<V: 'static>(
     let cur = items.get(current_index);
     let total = items.len();
     let is_cur_video = cur.is_some_and(|i| i.is_video);
+    let can_save = !no_forwards;
     let base_w = if rotation_deg % 180 == 90 { 520.0 } else { 760.0 };
     let base_h = if rotation_deg % 180 == 90 { 760.0 } else { 520.0 };
     let view_w = base_w * zoom_level;
@@ -162,23 +164,42 @@ pub fn render_media_viewer_overlay<V: 'static>(
                                     .child(msg.to_string()),
                             )
                         })
+                        .when(no_forwards, |el| {
+                            el.child(
+                                div()
+                                    .id("mv-protected-badge")
+                                    .px(px(9.0))
+                                    .py(px(4.0))
+                                    .rounded_full()
+                                    .bg(TdesktopThemePalette::rgba_with_alpha(0x162230, 0.85))
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(0x9FB0C0))
+                                    .child(if lang_id.starts_with("zh") {
+                                        "受保护内容"
+                                    } else {
+                                        "Protected"
+                                    }),
+                            )
+                        })
                         .when(is_cur_video, |el| {
                             el.child(mv_icon_btn("mv-pip", IconName::ScreenShare, cx, move |this, cx| {
                                 a_pip(this, MediaViewerUiAction::EnterPip, cx)
                             }))
                         })
-                        .child(mv_icon_btn("mv-copy", IconName::Copy, cx, move |this, cx| {
-                            a_copy(this, MediaViewerUiAction::CopyMedia, cx)
-                        }))
-                        .child(mv_icon_btn("mv-edit", IconName::Edit, cx, move |this, cx| {
-                            a_ed(this, MediaViewerUiAction::OpenEditor, cx)
-                        }))
-                        .child(mv_icon_btn("mv-fwd", IconName::Forward, cx, move |this, cx| {
-                            a_fwd(this, MediaViewerUiAction::Forward, cx)
-                        }))
-                        .child(mv_icon_btn("mv-dl", IconName::FileDoc, cx, move |this, cx| {
-                            a_dl(this, MediaViewerUiAction::SaveDownload, cx)
-                        }))
+                        .when(can_save, |el| {
+                            el.child(mv_icon_btn("mv-copy", IconName::Copy, cx, move |this, cx| {
+                                a_copy(this, MediaViewerUiAction::CopyMedia, cx)
+                            }))
+                            .child(mv_icon_btn("mv-edit", IconName::Edit, cx, move |this, cx| {
+                                a_ed(this, MediaViewerUiAction::OpenEditor, cx)
+                            }))
+                            .child(mv_icon_btn("mv-fwd", IconName::Forward, cx, move |this, cx| {
+                                a_fwd(this, MediaViewerUiAction::Forward, cx)
+                            }))
+                            .child(mv_icon_btn("mv-dl", IconName::FileDoc, cx, move |this, cx| {
+                                a_dl(this, MediaViewerUiAction::SaveDownload, cx)
+                            }))
+                        })
                         .child(mv_icon_btn("mv-close", IconName::Close, cx, move |this, cx| {
                             a_close(this, MediaViewerUiAction::Close, cx)
                         })),

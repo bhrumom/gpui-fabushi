@@ -477,7 +477,7 @@ impl AppShell {
             shell_instance.apply_authenticated_session(provisional_auth, cx);
 
             let verify_client = shell_instance.client.clone();
-            let verify_auth_gen = shell_instance.session_sync.auth_generation;
+            let verify_auth_gen = shell_instance.session_sync.account_generation();
             let verify_token = stored.token.clone();
             let verify_user_id = stored.user_id;
             let verify_session_id = stored.session_id.clone();
@@ -487,7 +487,7 @@ impl AppShell {
                 let verify_res = verify_client.http_client.get_me(&verify_token).await;
                 let _ = weak_shell.update(app, |shell, cx| {
                     if !shell.is_authenticated
-                        || shell.session_sync.auth_generation != verify_auth_gen
+                        || shell.session_sync.account_generation() != verify_auth_gen
                         || shell.session_sync.session_token.as_deref() != Some(verify_token.as_str())
                         || shell.session_sync.user_id != Some(verify_user_id)
                         || !Arc::ptr_eq(&shell.client, &verify_client)
@@ -1851,14 +1851,23 @@ impl AppShell {
     }
 
     pub fn show_media_viewer(&mut self, url: impl Into<String>, is_video: bool, cx: &mut Context<Self>) {
-        let url = url.into();
+        self.show_media_viewer_with_no_forwards(url.into(), is_video, false, cx);
+    }
+
+    pub(crate) fn show_media_viewer_with_no_forwards(
+        &mut self,
+        url: String,
+        is_video: bool,
+        no_forwards: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.try_handle_or_swallow_apple_deep_link(&url, false, cx) {
             return;
         }
         let lang = self.active_lang_id();
         crate::views::app_shell::shell_stage_actions::attach_media_viewer_overlay(
             self,
-            MediaViewer::new(url, is_video),
+            MediaViewer::new(url, is_video).with_no_forwards(no_forwards),
             lang,
             cx,
         );
@@ -3418,10 +3427,57 @@ impl AppShell {
         self.overlays.last_user_activity = std::time::Instant::now();
     }
 
+    /// Returns the monotonic account generation fence for discarding stale async responses.
+    pub fn account_generation(&self) -> u64 {
+        self.session_sync.account_generation()
+    }
+
     /// Activates the blocking passcode lockscreen if a local passcode is configured.
+    /// Stashes any unsent pending media/attachments and active media editor modal across lock.
     pub fn lock_app_now(&mut self, cx: &mut Context<Self>) -> bool {
         if !self.has_local_passcode_configured() {
             return false;
+        }
+        let editor_source = self.overlays.pending_media_editor_source.take();
+        let composer_attachments = self.composer.update(cx, |comp, ccx| {
+            let taken = std::mem::take(&mut comp.editor.attachments);
+            if !taken.is_empty() {
+                ccx.notify();
+            }
+            taken
+        });
+        let media_editor_modal = self.modal_container.update(cx, |mc, mcx| {
+            let stashed = match mc.dialog.kind.as_ref() {
+                Some(ModalDialogKind::MediaEditor {
+                    initial_caption,
+                    is_video,
+                }) => Some(
+                    crate::views::app_shell::shell_state::StashedMediaEditorModal {
+                        initial_caption: initial_caption.clone(),
+                        is_video: *is_video,
+                        crop_aspect: mc.dialog.crop_aspect.clone(),
+                        rotation_deg: mc.dialog.rotation_deg,
+                        media_spoiler: mc.dialog.media_spoiler,
+                        send_uncompressed: mc.dialog.send_uncompressed,
+                        primary_input: mc.dialog.primary_input.clone(),
+                        media_editor_confirm_discard: mc.dialog.media_editor_confirm_discard,
+                    },
+                ),
+                _ => None,
+            };
+            if stashed.is_some() {
+                mc.hide_all();
+                mcx.notify();
+            }
+            stashed
+        });
+        let stashed = crate::views::app_shell::shell_state::StashedPendingMedia {
+            editor_source,
+            composer_attachments,
+            media_editor_modal,
+        };
+        if !stashed.is_empty() {
+            self.overlays.stashed_pending_media = Some(stashed);
         }
         self.overlays.is_passcode_locked = true;
         self.overlays.passcode_unlock_input.clear();
@@ -3443,12 +3499,67 @@ impl AppShell {
         true
     }
 
-    /// Verifies `pin` against `preferences.local_passcode_hash` and unlocks on match.
+    fn restore_stashed_pending_media(&mut self, cx: &mut Context<Self>) {
+        if let Some(stashed) = self.overlays.stashed_pending_media.take() {
+            if let Some(src) = stashed.editor_source {
+                self.overlays.pending_media_editor_source = Some(src);
+            }
+            if !stashed.composer_attachments.is_empty() {
+                self.composer.update(cx, |comp, ccx| {
+                    comp.editor.attachments = stashed.composer_attachments;
+                    ccx.notify();
+                });
+            }
+            if let Some(modal) = stashed.media_editor_modal {
+                self.open_modal_dialog(
+                    tr_str(self.active_lang_id(), "编辑媒体", "Edit Media"),
+                    ModalDialogKind::MediaEditor {
+                        initial_caption: modal.initial_caption,
+                        is_video: modal.is_video,
+                    },
+                    520.0,
+                    560.0,
+                    cx,
+                );
+                self.modal_container.update(cx, |mc, mcx| {
+                    mc.dialog.crop_aspect = modal.crop_aspect;
+                    mc.dialog.rotation_deg = modal.rotation_deg;
+                    mc.dialog.media_spoiler = modal.media_spoiler;
+                    mc.dialog.send_uncompressed = modal.send_uncompressed;
+                    mc.dialog.primary_input = modal.primary_input;
+                    mc.dialog.media_editor_confirm_discard = modal.media_editor_confirm_discard;
+                    mcx.notify();
+                });
+            }
+        }
+    }
+
+    /// Verifies `pin` against `preferences.local_passcode_hash`, enforces monotonic unlock backoff,
+    /// and restores any stashed pending unsent media/attachments on successful unlock.
     pub fn try_unlock_with_passcode(&mut self, pin: &str, cx: &mut Context<Self>) -> bool {
+        if let Some(lockout_until) = self.overlays.passcode_lockout_until {
+            let now = std::time::Instant::now();
+            if now < lockout_until {
+                let remaining = lockout_until.saturating_duration_since(now).as_secs().max(1);
+                let err = if self.active_lang_id().starts_with("zh") {
+                    format!("尝试次数过多，请等待 {remaining} 秒后再试")
+                } else {
+                    format!("Too many failed attempts. Try again in {remaining}s.")
+                };
+                self.overlays.passcode_unlock_input.clear();
+                self.overlays.passcode_unlock_error = Some(err);
+                cx.notify();
+                return false;
+            }
+            self.overlays.passcode_lockout_until = None;
+        }
         let Some(expected) = self.preferences.local_passcode_hash.as_deref() else {
             self.overlays.is_passcode_locked = false;
             self.overlays.passcode_unlock_input.clear();
             self.overlays.passcode_unlock_error = None;
+            self.overlays.passcode_bad_tries = 0;
+            self.overlays.passcode_lockout_until = None;
+            self.restore_stashed_pending_media(cx);
             self.clear_all_ime_preedits(cx);
             cx.notify();
             return true;
@@ -3457,6 +3568,9 @@ impl AppShell {
             self.overlays.is_passcode_locked = false;
             self.overlays.passcode_unlock_input.clear();
             self.overlays.passcode_unlock_error = None;
+            self.overlays.passcode_bad_tries = 0;
+            self.overlays.passcode_lockout_until = None;
+            self.restore_stashed_pending_media(cx);
             self.clear_all_ime_preedits(cx);
             self.record_user_activity();
             self.settings_router.update(cx, |sr, scx| {
@@ -3471,18 +3585,35 @@ impl AppShell {
             cx.notify();
             true
         } else {
-            let err = tr_str(
-                self.active_lang_id(),
-                "本地锁定密码不正确，请重试",
-                "Incorrect passcode. Please try again.",
-            )
-            .to_string();
+            self.overlays.passcode_bad_tries = self.overlays.passcode_bad_tries.saturating_add(1);
+            let backoff_secs = crate::views::app_shell::shell_state::passcode_backoff_seconds(
+                self.overlays.passcode_bad_tries,
+            );
+            if backoff_secs > 0 {
+                self.overlays.passcode_lockout_until =
+                    Some(std::time::Instant::now() + std::time::Duration::from_secs(backoff_secs));
+            }
+            let err = if backoff_secs > 0 {
+                if self.active_lang_id().starts_with("zh") {
+                    format!("本地锁定密码不正确，请等待 {backoff_secs} 秒后重试")
+                } else {
+                    format!("Incorrect passcode. Please wait {backoff_secs}s before trying again.")
+                }
+            } else {
+                tr_str(
+                    self.active_lang_id(),
+                    "本地锁定密码不正确，请重试",
+                    "Incorrect passcode. Please try again.",
+                )
+                .to_string()
+            };
             self.overlays.passcode_unlock_input.clear();
             self.overlays.passcode_unlock_error = Some(err);
+            let bad_tries = self.overlays.passcode_bad_tries;
             self.settings_router.update(cx, |sr, scx| {
                 if let Some(ref lp) = sr.settings_local_passcode {
                     lp.update(scx, |lp, lpcx| {
-                        lp.bad_tries = lp.bad_tries.saturating_add(1);
+                        lp.bad_tries = bad_tries;
                         lpcx.notify();
                     });
                 }

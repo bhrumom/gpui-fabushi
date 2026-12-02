@@ -570,6 +570,23 @@ pub async fn chats_create_strict(auth: AuthBearer, State(state): State<Arc<AppSt
     if let Err(e) = state.db.create_chat_with_members(&rec, &members_to_insert) {
         return map_telegram_err(e);
     }
+    if is_forum {
+        let general_topic = crate::db::schema::ForumTopicRecord {
+            chat_id,
+            topic_id: gpui_telegram_core::types::TopicId(1),
+            title: "General".to_string(),
+            icon_color: 0x6FB9F0,
+            icon_emoji_id: None,
+            creator_id: auth.user_id,
+            is_pinned: true,
+            is_closed: false,
+            is_hidden: false,
+            last_message_id: None,
+            unread_count: 0,
+            created_at_ms: now_ms,
+        };
+        let _ = state.db.create_forum_topic(&general_topic);
+    }
     if chat_type != 5 {
         if let Ok(priv_settings) = state.db.get_user_privacy_settings(auth.user_id) {
             if priv_settings.global_ttl_seconds > 0 {

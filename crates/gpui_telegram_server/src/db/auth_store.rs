@@ -327,6 +327,17 @@ impl ServerDatabase {
         })
     }
 
+    pub fn consume_qr_session(&self, pair_token: &str) -> Result<bool> {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        self.pool.with_conn(|conn| {
+            let changed = conn.execute(
+                "UPDATE qr_login_sessions SET status = 'verified' WHERE pair_token = ?1 AND status = 'confirmed' AND expires_at_ms > ?2",
+                params![pair_token, now_ms],
+            ).map_db()?;
+            Ok(changed > 0)
+        })
+    }
+
     pub fn list_user_sessions(&self, user_id: UserId, current_session_id: &str) -> Result<Vec<SessionDto>> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_reader(|conn| {

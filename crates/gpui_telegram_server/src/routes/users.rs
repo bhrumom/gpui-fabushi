@@ -76,6 +76,15 @@ pub async fn update_me_profile(
             );
         }
     }
+    if let Some(ref bio) = req.bio {
+        if bio.chars().count() > 140 {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_bio",
+                "bio must be at most 140 characters",
+            );
+        }
+    }
     if let Some(ref uname) = req.username {
         let clean = uname.trim().trim_start_matches('@');
         if clean.is_empty() || clean.chars().count() > 64 {
@@ -802,6 +811,9 @@ pub async fn put_my_settings(
         Ok(v) => v,
         Err(r) => return r,
     };
+    if let Err(msg) = crate::routes::privacy::validate_privacy_patch(&patch) {
+        return err_resp(StatusCode::BAD_REQUEST, "invalid_privacy_scope", &msg);
+    }
     let mut settings = crate::routes::privacy::get_extended_privacy(&state.db, auth.user_id);
     crate::routes::privacy::merge_privacy_patch(&mut settings, &patch);
     match crate::routes::privacy::save_extended_privacy(&state.db, auth.user_id, &settings) {

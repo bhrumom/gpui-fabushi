@@ -168,6 +168,7 @@ async fn test_br_t3_02_f1_f3_script_runner_spa_locator_fallback_on_mock_x() {
     let backend = launch_chrome_in(temp.path()).await;
 
     let pw_fallback_locator = SemanticLocator {
+        ref_id: None,
         test_id: Some("stale_password_testid".into()),
         aria_label: Some("Password".into()),
         role: Some("textbox".into()),
@@ -176,6 +177,7 @@ async fn test_br_t3_02_f1_f3_script_runner_spa_locator_fallback_on_mock_x() {
         name_attr: None,
     };
     let submit_css_fallback_locator = SemanticLocator {
+        ref_id: None,
         test_id: Some("stale_login_btn_testid".into()),
         aria_label: Some("Stale Login Label".into()),
         role: None,

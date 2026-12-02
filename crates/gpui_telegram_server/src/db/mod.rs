@@ -1023,8 +1023,8 @@ impl ServerDatabase {
                     flags_bitmask, client_nonce, edit_date_ms, deleted_at_ms,
                     reply_to_json, forward_info_json, reactions_json,
                     grouped_id, media_spoiler, invert_caption, ttl_seconds,
-                    reply_markup_json, via_bot_id
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
+                    reply_markup_json, via_bot_id, effect_id
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
                 "#,
                 params![
                     msg.chat_id.0,
@@ -1050,6 +1050,7 @@ impl ServerDatabase {
                     msg.ttl_seconds.map(|v| v as i64),
                     msg.reply_markup_json,
                     msg.via_bot_id,
+                    msg.effect_id,
                 ],
             )
             .map_db()?;

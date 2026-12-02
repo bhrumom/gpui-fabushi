@@ -123,6 +123,7 @@ pub fn format_message_json(state: &AppState, rec: &MessageRecord, viewer_id: Use
     obj.insert("todo_meta".into(), json!(todo_meta));
     obj.insert("discussion_chat_id".into(), json!(discussion_chat_id));
     obj.insert("comments_count".into(), json!(comments_count));
+    obj.insert("effect_id".into(), json!(rec.effect_id));
     Value::Object(obj)
 }
 
@@ -158,8 +159,22 @@ pub async fn history_for_chat(state: &AppState, viewer_id: UserId, chat_id: i64,
     }
     let (chat, _, _) = match check_active_membership(state, ChatId(chat_id), viewer_id) { Ok(c) => c, Err(r) => return r };
     crate::routes::enforce_ttl_expiry(state).await;
-    match state.db.list_messages_page_for_user(ChatId(chat_id), topic_id, before_eff, after_id, limit, Some(viewer_id)) {
+    let saved_tag = params
+        .get("saved_tag")
+        .or_else(|| params.get("tag"))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    let query_res = if let Some(tag_val) = saved_tag {
+        state.db.list_messages_page_by_saved_tag(viewer_id, ChatId(chat_id), tag_val, before_eff, after_id, limit)
+    } else {
+        state.db.list_messages_page_for_user(ChatId(chat_id), topic_id, before_eff, after_id, limit, Some(viewer_id))
+    };
+    match query_res {
         Ok((rows, has_more)) => {
+            if chat.chat_type == 3 && !rows.is_empty() {
+                let mids: Vec<MsgId> = rows.iter().map(|r| r.message_id).collect();
+                let _ = state.db.record_channel_message_views(ChatId(chat_id), viewer_id, &mids);
+            }
             let messages: Vec<Value> = rows.iter().map(|r| format_message_json(state, r, viewer_id)).collect();
             (StatusCode::OK, Json(json!({ "chat_id": chat_id, "messages": messages, "has_more": has_more, "pts": chat.pts, "current_pts": chat.pts }))).into_response()
         }
@@ -179,7 +194,7 @@ pub async fn chats_messages_history(auth: AuthBearer, State(state): State<Arc<Ap
     history_for_chat(&state, auth.user_id, chat_id, params).await
 }
 
-fn validate_msg_content(c: &MessageContent) -> Result<(), Response> {
+pub(crate) fn validate_msg_content(c: &MessageContent) -> Result<(), Response> {
     match c {
         MessageContent::Text { text, entities } => {
             if text.trim().is_empty() || text.chars().count() > 4096 {
@@ -243,8 +258,8 @@ fn validate_msg_content(c: &MessageContent) -> Result<(), Response> {
             }
         }
         MessageContent::Dice(d) => {
-            if d.emoji.trim().is_empty() {
-                Err(err_resp(StatusCode::BAD_REQUEST, "invalid_dice", "Dice emoji cannot be empty"))
+            if !crate::messaging::permissions::is_supported_dice_emoji(&d.emoji) {
+                Err(err_resp(StatusCode::BAD_REQUEST, "invalid_dice", "Unsupported dice emoji"))
             } else {
                 Ok(())
             }
@@ -283,6 +298,8 @@ fn validate_msg_content(c: &MessageContent) -> Result<(), Response> {
         MessageContent::Todo(t) => {
             if t.title.trim().is_empty() {
                 Err(err_resp(StatusCode::BAD_REQUEST, "invalid_todo", "Todo title cannot be empty"))
+            } else if t.items.is_empty() {
+                Err(err_resp(StatusCode::BAD_REQUEST, "invalid_todo", "Todo checklist must contain at least 1 item"))
             } else if t.items.len() > 32 {
                 Err(err_resp(StatusCode::BAD_REQUEST, "todo_limit_exceeded", "Todo checklist cannot exceed 32 items"))
             } else {
@@ -655,6 +672,16 @@ pub async fn send_for_chat(state: &Arc<AppState>, auth_user: UserId, chat_id_raw
         return resp;
     }
 
+    let effect_id = payload
+        .get("effect_id")
+        .or_else(|| payload.get("message_effect_id"))
+        .and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_u64().and_then(|u| i64::try_from(u).ok()))
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+        })
+        .filter(|&id| id != 0);
+
     let to_peer = if chat.chat_type == 0 { PeerId::User(auth_user) } else { PeerId::Chat(chat_id) };
     let mut item = MessageItem::new(MsgId(0), chat_id, auth_user, to_peer, content.clone());
     item.topic_id = topic_id;
@@ -664,6 +691,7 @@ pub async fn send_for_chat(state: &Arc<AppState>, auth_user: UserId, chat_id_raw
     item.media_spoiler = media_spoiler;
     item.invert_caption = invert_caption;
     item.ttl_seconds = msg_ttl_seconds;
+    item.effect_id = effect_id;
     item.reply_markup = parsed_reply_markup.clone();
     item.inline_keyboard = parsed_ikb.clone();
     item.flags = MessageFlags { is_out: true, is_silent: silent, ..Default::default() };
@@ -834,6 +862,7 @@ pub async fn send_for_chat(state: &Arc<AppState>, auth_user: UserId, chat_id_raw
         "via_bot_id": via_bot_id,
         "ttl_seconds": ttl_opt,
         "expires_at_ms": expires_at_ms,
+        "effect_id": effect_id,
         "discussion_message_id": mirrored_discussion_msg_id,
     }))).into_response()
 }

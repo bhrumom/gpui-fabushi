@@ -498,6 +498,7 @@ async fn test_foreign_key_constraints_comprehensive() {
         ttl_seconds: None,
         reply_markup_json: None,
         via_bot_id: None,
+        effect_id: None,
     };
     assert!(
         db.save_message(&invalid_msg).is_err(),
@@ -530,6 +531,7 @@ async fn test_foreign_key_constraints_comprehensive() {
         ttl_seconds: None,
         reply_markup_json: None,
         via_bot_id: None,
+        effect_id: None,
     };
     assert!(
         db.save_message(&invalid_sender_msg).is_err(),
@@ -636,6 +638,7 @@ async fn test_foreign_key_constraints_comprehensive() {
         ttl_seconds: None,
         reply_markup_json: None,
         via_bot_id: None,
+        effect_id: None,
     };
     db.save_message(&valid_msg).expect("save valid message");
 

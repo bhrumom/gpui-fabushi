@@ -183,7 +183,7 @@ pub const MESSAGE_SELECT_COLS: &str = r#"chat_id, message_id, sender_id, to_peer
     reply_to_id, pts, date_ms, content_json, media_type,
     flags_bitmask, client_nonce, edit_date_ms, deleted_at_ms,
     reply_to_json, forward_info_json, reactions_json,
-    grouped_id, media_spoiler, invert_caption, ttl_seconds, reply_markup_json, via_bot_id"#;
+    grouped_id, media_spoiler, invert_caption, ttl_seconds, reply_markup_json, via_bot_id, effect_id"#;
 
 pub fn map_message_record_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRecord> {
     Ok(MessageRecord {
@@ -210,6 +210,7 @@ pub fn map_message_record_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Messa
         ttl_seconds: row.get::<_, Option<i64>>(20)?.and_then(|v| (v > 0).then_some(v as u32)),
         reply_markup_json: row.get(21)?,
         via_bot_id: row.get(22)?,
+        effect_id: row.get(23)?,
     })
 }
 
@@ -328,6 +329,7 @@ pub struct PollVoterRecord {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SavedTagSummary {
     pub tag: String,
+    pub emoji: String,
     pub title: Option<String>,
     pub count: usize,
     pub message_ids: Vec<i64>,
@@ -1577,9 +1579,102 @@ impl ServerDatabase {
                 .filter_map(|tag| {
                     let (title, message_ids) = map.remove(&tag)?;
                     let count = message_ids.len();
-                    Some(SavedTagSummary { tag, title, count, message_ids })
+                    let emoji = tag.clone();
+                    Some(SavedTagSummary { tag, emoji, title, count, message_ids })
                 })
                 .collect())
+        })
+    }
+
+    pub fn list_messages_page_by_saved_tag(
+        &self,
+        user_id: UserId,
+        chat_id: ChatId,
+        saved_tag: &str,
+        before_id: Option<i64>,
+        after_id: Option<i64>,
+        limit: u32,
+    ) -> Result<(Vec<MessageRecord>, bool)> {
+        let lim = limit.clamp(1, 100) as usize;
+        let query_limit = (lim + 1) as i64;
+        let cols_m = format!(
+            "m.{}",
+            MESSAGE_SELECT_COLS
+                .replace(", ", ", m.")
+                .replace("\n    ", "\n    m.")
+        );
+        self.pool.with_reader(|conn| {
+            let mut rows_vec = if let Some(after) = after_id {
+                let sql = format!(
+                    "SELECT {cols_m} FROM messages m
+                     INNER JOIN saved_message_tags st
+                        ON st.user_id = ?1 AND st.chat_id = m.chat_id AND st.message_id = m.message_id AND st.tag = ?2
+                     WHERE m.chat_id = ?3 AND m.message_id > ?4 AND m.deleted_at_ms IS NULL
+                       AND NOT EXISTS(SELECT 1 FROM message_hidden_for_user h WHERE h.user_id = ?1 AND h.chat_id = m.chat_id AND h.message_id = m.message_id)
+                     ORDER BY m.message_id ASC LIMIT ?5"
+                );
+                let mut stmt = conn.prepare(&sql).map_db()?;
+                let mapped = stmt
+                    .query_map(
+                        params![user_id.0 as i64, saved_tag, chat_id.0, after, query_limit],
+                        map_message_record_row,
+                    )
+                    .map_db()?;
+                mapped.collect::<std::result::Result<Vec<_>, _>>().map_db()?
+            } else {
+                let sql = format!(
+                    "SELECT {cols_m} FROM messages m
+                     INNER JOIN saved_message_tags st
+                        ON st.user_id = ?1 AND st.chat_id = m.chat_id AND st.message_id = m.message_id AND st.tag = ?2
+                     WHERE m.chat_id = ?3 AND (?4 IS NULL OR m.message_id < ?4) AND m.deleted_at_ms IS NULL
+                       AND NOT EXISTS(SELECT 1 FROM message_hidden_for_user h WHERE h.user_id = ?1 AND h.chat_id = m.chat_id AND h.message_id = m.message_id)
+                     ORDER BY m.message_id DESC LIMIT ?5"
+                );
+                let mut stmt = conn.prepare(&sql).map_db()?;
+                let mapped = stmt
+                    .query_map(
+                        params![user_id.0 as i64, saved_tag, chat_id.0, before_id, query_limit],
+                        map_message_record_row,
+                    )
+                    .map_db()?;
+                mapped.collect::<std::result::Result<Vec<_>, _>>().map_db()?
+            };
+            let has_more = rows_vec.len() > lim;
+            rows_vec.truncate(lim);
+            if after_id.is_none() {
+                rows_vec.reverse();
+            }
+            Ok((rows_vec, has_more))
+        })
+    }
+
+    pub fn record_channel_message_views(
+        &self,
+        chat_id: ChatId,
+        viewer_id: UserId,
+        message_ids: &[MsgId],
+    ) -> Result<()> {
+        if message_ids.is_empty() {
+            return Ok(());
+        }
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        self.pool.with_transaction(|tx| {
+            for &mid in message_ids {
+                let inserted = tx
+                    .execute(
+                        "INSERT OR IGNORE INTO channel_message_views (chat_id, message_id, viewer_id, viewed_at_ms) VALUES (?1, ?2, ?3, ?4)",
+                        params![chat_id.0, mid.0, viewer_id.0 as i64, now_ms],
+                    )
+                    .map_db()?;
+                if inserted > 0 {
+                    tx.execute(
+                        "UPDATE messages SET view_count = view_count + 1 WHERE chat_id = ?1 AND message_id = ?2",
+                        params![chat_id.0, mid.0],
+                    )
+                    .map_db()?;
+                }
+            }
+            Ok(())
         })
     }
 

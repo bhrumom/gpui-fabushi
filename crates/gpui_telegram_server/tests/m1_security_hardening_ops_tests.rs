@@ -64,11 +64,11 @@ async fn register_user(app: &Router, username: &str) -> (u64, String) {
     let uid = v["user_id"]
         .as_u64()
         .or_else(|| v["user"]["user_id"].as_u64())
-        .expect("register response must include user_id");
+        .unwrap_or_else(|| panic!("register response missing user_id: {v}"));
     let tok = v["token"]
         .as_str()
         .or_else(|| v["access_token"].as_str())
-        .expect("register response must include token")
+        .unwrap_or_else(|| panic!("register response missing token: {v}"))
         .to_string();
     (uid, tok)
 }
@@ -210,7 +210,10 @@ async fn test_p1_passkey_webauthn_p256_ed25519_and_adversarial_rejections() {
         )
         .await;
         assert_eq!(st, StatusCode::OK, "verify failed for {cred_id}: {v}");
-        assert!(v["token"].as_str().is_some(), "expected session token: {v}");
+        assert!(
+            v["token"].as_str().is_some(),
+            "expected session token in passkey verify response: {v}"
+        );
 
         // Verify sign_count was persisted in DB
         let stored = state.db.get_passkey_credential(cred_id).unwrap().unwrap();

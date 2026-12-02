@@ -1236,6 +1236,14 @@ impl GatewayHub {
                     }
                 }
                 if let MessageContent::Dice(ref mut d) = req.content {
+                    if !crate::messaging::permissions::is_supported_dice_emoji(&d.emoji) {
+                        let _ = reply_tx.send(WsServerFrame::Error {
+                            code: 400,
+                            message: "Unsupported dice emoji".into(),
+                            details: None,
+                        });
+                        return;
+                    }
                     d.value = crate::messaging::permissions::roll_server_dice_value(&d.emoji);
                 }
 
@@ -1351,6 +1359,7 @@ impl GatewayHub {
                         invert_caption: req.invert_caption,
                         ttl_seconds: req.ttl_seconds,
                         expires_at_ms: None,
+                        effect_id: None,
                     };
 
                     match pipeline.process_incoming_message_strict(msg) {
@@ -1423,6 +1432,7 @@ impl GatewayHub {
                         invert_caption: req.invert_caption,
                         ttl_seconds: req.ttl_seconds,
                         expires_at_ms: None,
+                        effect_id: None,
                     };
                     let _ = reply_tx.send(WsServerFrame::Ack {
                         correlation_id: 0,
@@ -1507,6 +1517,7 @@ impl GatewayHub {
                         invert_caption: false,
                         ttl_seconds: None,
                         expires_at_ms: None,
+                        effect_id: None,
                     };
                     let pts_update = PtsUpdate::new(req.chat_id, pts, 1, UpdateEvent::EditMessage(message), now.timestamp_millis());
                     self.broadcast_to_user(user_id, WsServerFrame::PtsPush(pts_update.clone()));
@@ -1532,8 +1543,11 @@ impl GatewayHub {
                         self.broadcast_to_user(user_id, WsServerFrame::Update(UpdateEvent::DeleteMessages(tombstone)));
                         return;
                     }
-                    let is_creator = db.get_chat(req.chat_id).ok().flatten().is_some_and(|c| c.creator_id == user_id);
-                    let admin_can_delete = is_creator
+                    let chat_opt = db.get_chat(req.chat_id).ok().flatten();
+                    let is_private_chat = chat_opt.as_ref().is_some_and(|c| matches!(c.chat_type, 0 | 4 | 5));
+                    let is_creator = chat_opt.as_ref().is_some_and(|c| c.creator_id == user_id);
+                    let can_delete_others_for_everyone = is_private_chat
+                        || is_creator
                         || (Self::is_admin_in_db(db, req.chat_id, user_id)
                             && db
                                 .get_chat_member(req.chat_id, user_id)
@@ -1542,7 +1556,7 @@ impl GatewayHub {
                                 .is_some_and(|m| (m.admin_rights & crate::messaging::permissions::ADMIN_RIGHTS_DELETE_MESSAGES) != 0));
                     for mid in &req.message_ids {
                         if let Ok(Some(rec)) = db.get_message(req.chat_id, MsgId(mid.0)) {
-                            if rec.sender_id != user_id && !admin_can_delete {
+                            if rec.sender_id != user_id && !can_delete_others_for_everyone {
                                 let _ = reply_tx.send(WsServerFrame::Error { code: 403, message: "Cannot delete another user's message for everyone".into(), details: None });
                                 return;
                             }

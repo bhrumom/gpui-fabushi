@@ -52,6 +52,7 @@ pub struct VideoPipState {
     pub pip_geometry: MediaViewPipView,
     pub audio_player: AudioPlaybackEngine,
     pub tick_generation: u64,
+    pub no_forwards: bool,
 }
 
 impl VideoPipState {
@@ -138,6 +139,7 @@ pub struct MediaViewer {
     video_tick_gen: u64,
     pub palette: TdesktopThemePalette,
     pub lang_id: String,
+    pub no_forwards: bool,
     pub focus_handle: Option<FocusHandle>,
 }
 
@@ -227,10 +229,24 @@ impl MediaViewer {
             video_tick_gen: 0,
             palette: TdesktopThemePalette::default(),
             lang_id: "en".to_string(),
+            no_forwards: false,
             focus_handle: None,
         };
         viewer.try_load_current_local_video();
         viewer
+    }
+
+    pub fn with_no_forwards(mut self, no_forwards: bool) -> Self {
+        self.no_forwards = no_forwards;
+        self
+    }
+
+    pub fn set_no_forwards(&mut self, no_forwards: bool) {
+        self.no_forwards = no_forwards;
+    }
+
+    pub fn can_save(&self) -> bool {
+        !self.no_forwards
     }
 
     pub fn from_pip_state(mut pip: VideoPipState) -> Self {
@@ -240,6 +256,7 @@ impl MediaViewer {
         viewer.video_speed = pip.speed;
         viewer.video_muted = pip.is_muted;
         viewer.is_playing = pip.is_playing;
+        viewer.no_forwards = pip.no_forwards;
         viewer.current_video_frame = pip.current_frame.take();
         if let Some(mut vp) = pip.video_player.take() {
             vp.seek_ms(pip.position_ms);
@@ -461,21 +478,45 @@ impl MediaViewer {
         }
     }
 
+    fn protected_notice_text(&self) -> String {
+        if self.lang_id.starts_with("zh") {
+            "受保护的聊天禁止保存、复制或转发媒体".to_string()
+        } else {
+            "Protected content cannot be saved, copied, or forwarded".to_string()
+        }
+    }
+
     pub fn request_save_download(&mut self) {
+        if !self.can_save() {
+            self.saved_notice = Some(self.protected_notice_text());
+            return;
+        }
         if let Some(url) = self.current_item().map(|i| i.url.clone()) {
             self.pending_download_url = Some(url);
         }
     }
 
     pub fn request_forward(&mut self) {
+        if !self.can_save() {
+            self.saved_notice = Some(self.protected_notice_text());
+            return;
+        }
         self.pending_forward_item_id = self.current_item().map(|i| i.id);
     }
 
     pub fn request_open_editor(&mut self) {
+        if !self.can_save() {
+            self.saved_notice = Some(self.protected_notice_text());
+            return;
+        }
         self.open_editor_requested = true;
     }
 
     pub fn request_copy_media(&mut self) {
+        if !self.can_save() {
+            self.saved_notice = Some(self.protected_notice_text());
+            return;
+        }
         self.pending_copy_url = self.current_item().map(|i| i.url.clone());
     }
 
@@ -508,6 +549,7 @@ impl MediaViewer {
             pip_geometry: geom,
             audio_player: AudioPlaybackEngine::new(),
             tick_generation: 0,
+            no_forwards: self.no_forwards,
         };
         self.pending_pip_request = Some(pip);
         self.should_close = true;
@@ -647,6 +689,7 @@ impl Render for MediaViewer {
                 self.video_speed,
                 self.video_muted,
                 self.saved_notice.as_deref(),
+                self.no_forwards,
                 &self.palette,
                 &self.lang_id,
                 cx,

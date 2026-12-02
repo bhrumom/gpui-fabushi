@@ -33,10 +33,44 @@ impl CardActionButton {
     }
 }
 
+fn deserialize_string_or_int<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct StringOrIntVisitor;
+    impl<'de> serde::de::Visitor<'de> for StringOrIntVisitor {
+        type Value = String;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("a string or integer identifier")
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(v.to_string())
+        }
+
+        fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+            Ok(v)
+        }
+
+        fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(v.to_string())
+        }
+
+        fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(v.to_string())
+        }
+    }
+    deserializer.deserialize_any(StringOrIntVisitor)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TodoItem {
+    #[serde(default, deserialize_with = "deserialize_string_or_int")]
     pub id: String,
+    #[serde(alias = "text")]
     pub title: String,
+    #[serde(default)]
     pub completed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assignee: Option<String>,
@@ -69,11 +103,13 @@ impl TodoItem {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TodoCard {
+    #[serde(default, deserialize_with = "deserialize_string_or_int")]
     pub id: String,
     #[serde(default)]
     pub list_id: String,
     pub title: String,
     pub items: Vec<TodoItem>,
+    #[serde(default)]
     pub completed_count: u32,
     #[serde(default)]
     pub action_buttons: Vec<CardActionButton>,

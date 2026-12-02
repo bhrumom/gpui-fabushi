@@ -587,7 +587,8 @@ impl TypedPlatformAction for ServerDeleteMessageAction {
             }
 
             let chat_id = ChatId(input.chat_id);
-            let (_, _, is_admin) = verify_active_chat_member(&self.db, chat_id, user_id)?;
+            let (chat, _, is_admin) = verify_active_chat_member(&self.db, chat_id, user_id)?;
+            let is_private_chat = matches!(chat.chat_type, 0 | 4 | 5);
 
             let mut deletable_ids = Vec::new();
             for mid in dedup_ids {
@@ -597,7 +598,7 @@ impl TypedPlatformAction for ServerDeleteMessageAction {
                     .map_err(map_telegram_err_to_action)?
                 {
                     if msg.deleted_at_ms.is_none() {
-                        if msg.sender_id != user_id && !is_admin {
+                        if msg.sender_id != user_id && !is_admin && !is_private_chat {
                             return Err(ActionError::Forbidden(
                                 "Cannot delete another user's message".into(),
                             ));

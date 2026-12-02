@@ -303,6 +303,12 @@ pub async fn pair_verify(
         Ok(Some(s)) => s,
         _ => return err_resp(StatusCode::UNAUTHORIZED, "invalid_pair_token", "Pair token not found or expired"),
     };
+    if status.status == "verified" {
+        return err_resp(StatusCode::GONE, "pair_token_already_used", "QR pair token has already been used");
+    }
+    if status.status != "confirmed" {
+        return err_resp(StatusCode::UNAUTHORIZED, "pair_not_confirmed", "QR token has not been confirmed by an authenticated device");
+    }
     let Some(sess) = status.session else {
         return err_resp(StatusCode::UNAUTHORIZED, "pair_not_confirmed", "QR token has not been confirmed by an authenticated device");
     };
@@ -311,6 +317,13 @@ pub async fn pair_verify(
         if !verify_password(pw, &hash) {
             return err_resp(StatusCode::UNAUTHORIZED, "two_factor_required", "Valid 2FA cloud password required");
         }
+    }
+    match state.db.consume_qr_session(&req.pair_token) {
+        Ok(true) => {}
+        Ok(false) => {
+            return err_resp(StatusCode::GONE, "pair_token_already_used", "QR pair token expired or already used");
+        }
+        Err(e) => return map_telegram_err(e),
     }
     (StatusCode::OK, Json(json!({
         "status": "verified", "verified": true, "pair_token": req.pair_token,

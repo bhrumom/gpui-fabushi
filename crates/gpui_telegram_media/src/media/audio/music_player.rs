@@ -4,7 +4,7 @@
 //! repeat, seeded Fisher-Yates shuffle, volume, synced lyrics) on every platform and
 //! optionally mirrors playback to `AudioPlaybackEngine` on macOS as best-effort.
 
-use super::backend::AudioPlaybackEngine;
+use super::backend::{AudioBackendKind, AudioPlaybackEngine};
 use super::synth::{
     slice_pcm_to_wav_from_ms, slice_wav_from_offset_ms, SynthLyricLine, SynthesizedTrackAudio,
     DEFAULT_SYNTH_SAMPLE_RATE,
@@ -716,6 +716,13 @@ impl MusicTransportEngine {
                 self.os_backend.set_volume(self.volume);
                 if let Err(err) = self.os_backend.play_wav_bytes(track_id, &wav) {
                     self.last_os_audio_warning = Some(err.to_string());
+                } else if self.os_backend.active_backend() == AudioBackendKind::SoftwareHeadless {
+                    self.last_os_audio_warning = Some(
+                        "OS audio output device unavailable; using software headless clock"
+                            .to_string(),
+                    );
+                } else {
+                    self.last_os_audio_warning = None;
                 }
             }
             Err(err) => {

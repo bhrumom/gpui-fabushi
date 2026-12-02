@@ -6412,6 +6412,31 @@ async fn chats_update(
         default_banned_rights,
     ) {
         Ok(chat) => {
+            if chat.is_forum {
+                let has_general = state
+                    .db
+                    .list_forum_topics(ChatId(chat_id))
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|t| t.topic_id.0 == 1);
+                if !has_general {
+                    let general_topic = crate::db::schema::ForumTopicRecord {
+                        chat_id: ChatId(chat_id),
+                        topic_id: TopicId(1),
+                        title: "General".to_string(),
+                        icon_color: 0x6FB9F0,
+                        icon_emoji_id: None,
+                        creator_id: chat.creator_id,
+                        is_pinned: true,
+                        is_closed: false,
+                        is_hidden: false,
+                        last_message_id: None,
+                        unread_count: 0,
+                        created_at_ms: chrono::Utc::now().timestamp_millis(),
+                    };
+                    let _ = state.db.create_forum_topic(&general_topic);
+                }
+            }
             if let Some(sm) = slowmode_seconds {
                 crate::messaging::permissions::record_admin_log_event(
                     &state.db, &state.gateway_hub, ChatId(chat_id), auth.user_id,
@@ -7041,8 +7066,29 @@ async fn chats_topics(
     State(state): State<Arc<AppState>>,
     Path(chat_id): Path<i64>,
 ) -> Response {
-    if let Err(resp) = crate::routes::check_active_membership(&state, ChatId(chat_id), auth.user_id) {
-        return resp;
+    let (chat, _, _) = match crate::routes::check_active_membership(&state, ChatId(chat_id), auth.user_id) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    if chat.is_forum {
+        let existing = state.db.list_forum_topics(ChatId(chat_id)).unwrap_or_default();
+        if !existing.iter().any(|t| t.topic_id.0 == 1) {
+            let general_topic = crate::db::schema::ForumTopicRecord {
+                chat_id: ChatId(chat_id),
+                topic_id: TopicId(1),
+                title: "General".to_string(),
+                icon_color: 0x6FB9F0,
+                icon_emoji_id: None,
+                creator_id: chat.creator_id,
+                is_pinned: true,
+                is_closed: false,
+                is_hidden: false,
+                last_message_id: None,
+                unread_count: 0,
+                created_at_ms: chat.created_at_ms,
+            };
+            let _ = state.db.create_forum_topic(&general_topic);
+        }
     }
     match state.db.list_forum_topics(ChatId(chat_id)) {
         Ok(topics) => {
@@ -7083,7 +7129,7 @@ async fn chats_topics_create(
     Path(chat_id): Path<i64>,
     Json(payload): Json<Value>,
 ) -> Response {
-    let (_chat, _caller_member, _is_creator, is_admin) = match check_chat_membership(&state.db, ChatId(chat_id), auth.user_id) {
+    let (chat, _caller_member, _is_creator, is_admin) = match check_chat_membership(&state.db, ChatId(chat_id), auth.user_id) {
         Ok(ctx) => ctx,
         Err(resp) => return resp.into_response(),
     };
@@ -7108,7 +7154,24 @@ async fn chats_topics_create(
     let icon_emoji_id = payload.get("icon_emoji_id").and_then(|v| v.as_u64());
 
     let existing = state.db.list_forum_topics(ChatId(chat_id)).unwrap_or_default();
-    let max_id = existing.iter().map(|t| t.topic_id.0).max().unwrap_or(0);
+    if chat.is_forum && !existing.iter().any(|t| t.topic_id.0 == 1) {
+        let general_topic = crate::db::schema::ForumTopicRecord {
+            chat_id: ChatId(chat_id),
+            topic_id: TopicId(1),
+            title: "General".to_string(),
+            icon_color: 0x6FB9F0,
+            icon_emoji_id: None,
+            creator_id: chat.creator_id,
+            is_pinned: true,
+            is_closed: false,
+            is_hidden: false,
+            last_message_id: None,
+            unread_count: 0,
+            created_at_ms: chat.created_at_ms,
+        };
+        let _ = state.db.create_forum_topic(&general_topic);
+    }
+    let max_id = existing.iter().map(|t| t.topic_id.0).max().unwrap_or(1).max(1);
     let topic_id = TopicId(max_id + 1);
 
     let topic = crate::db::schema::ForumTopicRecord {

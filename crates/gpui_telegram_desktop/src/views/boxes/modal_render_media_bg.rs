@@ -272,19 +272,64 @@ pub fn render_media_editor<V: 'static>(
     let pal = dlg.palette;
     let lang = &dlg.language_id;
     let aspects = ["Original", "16:9", "4:3", "1:1", "9:16"];
+    let is_dirty = dlg.media_editor_is_dirty();
+    let confirm_discard = dlg.media_editor_confirm_discard;
 
     modal_card(480.0, pal)
-        .child(modal_header(
-            IconName::Edit,
-            if is_video {
-                tr_str(lang, "视频编辑器", "Video Editor")
-            } else {
-                tr_str(lang, "图片编辑器", "Photo Editor")
-            },
-            pal,
-            on_close,
-            cx,
-        ))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .pb(px(6.0))
+                .border_b_1()
+                .border_color(rgb(pal.border_fg))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(crate::theme::tg_icon(IconName::Edit, 16.0, pal.accent))
+                        .child(
+                            div()
+                                .text_size(px(15.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(pal.text_primary))
+                                .child(if is_video {
+                                    tr_str(lang, "视频编辑器", "Video Editor")
+                                } else {
+                                    tr_str(lang, "图片编辑器", "Photo Editor")
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("media-editor-header-close")
+                        .cursor_pointer()
+                        .w(px(26.0))
+                        .h(px(26.0))
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .hover(move |s| s.bg(rgb(pal.hover_bg)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _e, _w, cx| {
+                                let d = access(this);
+                                if d.media_editor_is_dirty() && !d.media_editor_confirm_discard {
+                                    d.media_editor_confirm_discard = true;
+                                    cx.notify();
+                                    return;
+                                }
+                                d.media_editor_confirm_discard = false;
+                                on_close(this);
+                                cx.notify();
+                            }),
+                        )
+                        .child(crate::theme::tg_icon(IconName::Close, 14.0, pal.text_secondary)),
+                ),
+        )
         .child(
             div()
                 .flex()
@@ -308,7 +353,9 @@ pub fn render_media_editor<V: 'static>(
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, _e, _w, cx| {
-                                        access(this).crop_aspect = asp_s.clone();
+                                        let d = access(this);
+                                        d.crop_aspect = asp_s.clone();
+                                        d.media_editor_confirm_discard = false;
                                         cx.notify();
                                     }),
                                 )
@@ -329,6 +376,7 @@ pub fn render_media_editor<V: 'static>(
                             cx.listener(move |this, _e, _w, cx| {
                                 let d = access(this);
                                 d.rotation_deg = (d.rotation_deg + 90) % 360;
+                                d.media_editor_confirm_discard = false;
                                 cx.notify();
                             }),
                         )
@@ -358,7 +406,9 @@ pub fn render_media_editor<V: 'static>(
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _e, _w, cx| {
-                                access(this).brush_color = hex;
+                                let d = access(this);
+                                d.brush_color = hex;
+                                d.media_editor_confirm_discard = false;
                                 cx.notify();
                             }),
                         )
@@ -375,6 +425,7 @@ pub fn render_media_editor<V: 'static>(
                     move |this| {
                         let d = access(this);
                         d.media_spoiler = !d.media_spoiler;
+                        d.media_editor_confirm_discard = false;
                     },
                     cx,
                 ))
@@ -385,6 +436,7 @@ pub fn render_media_editor<V: 'static>(
                     move |this| {
                         let d = access(this);
                         d.send_uncompressed = !d.send_uncompressed;
+                        d.media_editor_confirm_discard = false;
                     },
                     cx,
                 )),
@@ -399,12 +451,107 @@ pub fn render_media_editor<V: 'static>(
             access,
             cx,
         ))
+        .when(is_dirty && confirm_discard, |el| {
+            el.child(
+                div()
+                    .p(px(10.0))
+                    .rounded(px(8.0))
+                    .bg(rgb(pal.input_bg))
+                    .border_1()
+                    .border_color(rgb(pal.danger))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(rgb(pal.danger))
+                            .child(tr_str(
+                                lang,
+                                "有未保存的编辑内容，确定放弃更改吗？",
+                                "You have unsaved edits. Discard changes?",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id("media-editor-keep-editing")
+                                    .cursor_pointer()
+                                    .px(px(10.0))
+                                    .py(px(4.0))
+                                    .rounded(px(6.0))
+                                    .bg(rgb(pal.card_bg))
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(pal.text_primary))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _e, _w, cx| {
+                                            access(this).media_editor_confirm_discard = false;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(tr_str(lang, "继续编辑", "Keep Editing")),
+                            )
+                            .child(
+                                div()
+                                    .id("media-editor-discard-changes")
+                                    .cursor_pointer()
+                                    .px(px(10.0))
+                                    .py(px(4.0))
+                                    .rounded(px(6.0))
+                                    .bg(rgb(pal.danger))
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(0xFFFFFF))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _e, _w, cx| {
+                                            access(this).media_editor_confirm_discard = false;
+                                            on_close(this);
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(tr_str(lang, "放弃更改", "Discard Changes")),
+                            ),
+                    ),
+            )
+        })
         .child(
             div()
                 .flex()
                 .justify_end()
                 .gap(px(8.0))
-                .child(modal_footer_cancel(lang, pal, on_close, cx))
+                .child(
+                    div()
+                        .id("media-editor-cancel-btn")
+                        .cursor_pointer()
+                        .px(px(14.0))
+                        .py(px(7.0))
+                        .rounded(px(8.0))
+                        .bg(rgb(pal.input_bg))
+                        .text_size(px(13.0))
+                        .text_color(rgb(pal.text_primary))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _e, _w, cx| {
+                                let d = access(this);
+                                if d.media_editor_is_dirty() && !d.media_editor_confirm_discard {
+                                    d.media_editor_confirm_discard = true;
+                                    cx.notify();
+                                    return;
+                                }
+                                d.media_editor_confirm_discard = false;
+                                on_close(this);
+                                cx.notify();
+                            }),
+                        )
+                        .child(tr_str(lang, "取消", "Cancel").to_string()),
+                )
                 .child(
                     div()
                         .cursor_pointer()
@@ -419,6 +566,7 @@ pub fn render_media_editor<V: 'static>(
                             MouseButton::Left,
                             cx.listener(move |this, _e, _w, cx| {
                                 let d = access(this);
+                                d.media_editor_confirm_discard = false;
                                 d.pending_outcome = Some(ModalActionOutcome::SendEditedMedia {
                                     is_video,
                                     aspect_label: d.crop_aspect.clone(),

@@ -1911,7 +1911,8 @@ impl AppShell {
             );
             if let Some((url, is_video)) = media_open {
                 if !skip_dup_media_open {
-                    shell.show_media_viewer(url, is_video, cx);
+                    let chat_no_forwards = shell.stage.read(cx).no_forwards;
+                    shell.show_media_viewer_with_no_forwards(url, is_video, chat_no_forwards, cx);
                 }
             }
             if let Some(act) = action {

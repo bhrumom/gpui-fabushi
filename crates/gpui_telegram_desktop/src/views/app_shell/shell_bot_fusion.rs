@@ -5999,7 +5999,8 @@ impl AppShell {
             SidePanelOmniboxAction::OpenSharedFile(file_name) => {
                 self.bot_fusion.side_panel.files_filter_draft = file_name.clone();
                 self.open_unified_side_panel_pane(SidePanelPaneKind::Files, cx);
-                self.show_media_viewer(file_name, false, cx);
+                let chat_no_forwards = self.stage.read(cx).no_forwards;
+                self.show_media_viewer_with_no_forwards(file_name, false, chat_no_forwards, cx);
             }
             SidePanelOmniboxAction::OpenCustomTab(kind) => {
                 self.open_side_panel_custom_tab(kind, cx);
@@ -11609,7 +11610,13 @@ impl AppShell {
                                             );
                                             return;
                                         }
-                                        this.show_media_viewer(fname.clone(), false, cx);
+                                        let chat_no_forwards = this.stage.read(cx).no_forwards;
+                                        this.show_media_viewer_with_no_forwards(
+                                            fname.clone(),
+                                            false,
+                                            chat_no_forwards,
+                                            cx,
+                                        );
                                     }),
                                 )
                                 .child(
@@ -11646,7 +11653,13 @@ impl AppShell {
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, _, _, cx| {
-                                        this.show_media_viewer(url.clone(), is_vid, cx);
+                                        let chat_no_forwards = this.stage.read(cx).no_forwards;
+                                        this.show_media_viewer_with_no_forwards(
+                                            url.clone(),
+                                            is_vid,
+                                            chat_no_forwards,
+                                            cx,
+                                        );
                                     }),
                                 )
                                 .child(

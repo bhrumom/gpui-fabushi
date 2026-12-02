@@ -3463,10 +3463,19 @@ async fn headless_body_bot_start_bar_hides_composer_and_toast_auto_dismiss_lifec
 
     // 5. Verify stage-bounded #window-toast-banner non-overlapping layout invariants in shell.rs
     let shell_src = include_str!("../src/views/shell.rs");
+    let toaster_layout = gpui_telegram_desktop::views::app_shell::modal_container::compute_toaster_layout(
+        &gpui_telegram_desktop::views::app_shell::modal_container::OpenBotToasterState::new(false),
+    );
+    assert!(
+        toaster_layout.max_width_px > 0.0 && toaster_layout.max_width_px <= 480.0,
+        "toaster_layout.max_width_px must stay bounded <= 480.0, got {}",
+        toaster_layout.max_width_px
+    );
     assert!(
         shell_src.contains("id(\"app-shell-stage-slot\")")
             && shell_src.contains("id(\"window-toast-banner-close\")")
-            && shell_src.contains("max_w(px(pal.scaled_px(480.0)))"),
+            && (shell_src.contains("max_w(px(pal.scaled_px(toaster_layout.max_width_px)))")
+                || shell_src.contains("max_w(px(pal.scaled_px(480.0)))")),
         "shell.rs must mount bounded #window-toast-banner with close button inside #app-shell-stage-slot"
     );
     let slot_pos = shell_src

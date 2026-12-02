@@ -53,6 +53,7 @@ pub struct GlobalAudioPlayerBar {
     pub panel_model: MediaPlayerPanelPlayer,
     pub palette: TdesktopThemePalette,
     pub lang_id: String,
+    pub playback_error: Option<String>,
     pub pending_action: Option<AudioPlayerBarAction>,
 }
 
@@ -77,6 +78,7 @@ impl GlobalAudioPlayerBar {
             panel_model: MediaPlayerPanelPlayer::new(),
             palette: TdesktopThemePalette::default(),
             lang_id: "en".to_string(),
+            playback_error: None,
             pending_action: None,
         }
     }
@@ -93,6 +95,7 @@ impl GlobalAudioPlayerBar {
             .collect();
         self.tracks = tracks;
         self.panel_model.set_items(playlist_items);
+        self.playback_error = None;
         if self.tracks.is_empty() {
             self.current_index = 0;
             self.duration_ms = 0;
@@ -115,7 +118,19 @@ impl GlobalAudioPlayerBar {
         self.tracks.get(self.current_index)
     }
 
+    pub fn report_playback_error(&mut self, error: impl Into<String>) {
+        self.is_playing = false;
+        self.playback_error = Some(error.into());
+    }
+
+    pub fn clear_playback_error(&mut self) {
+        self.playback_error = None;
+    }
+
     pub fn sync_progress(&mut self, position_ms: i64, duration_ms: i64, is_playing: bool) {
+        if !self.speed.is_finite() || self.speed <= 0.0 {
+            self.speed = 1.0;
+        }
         if duration_ms > 0 {
             self.duration_ms = duration_ms;
         }
@@ -124,6 +139,9 @@ impl GlobalAudioPlayerBar {
         } else {
             position_ms.max(0)
         };
+        if is_playing {
+            self.playback_error = None;
+        }
         self.is_playing = is_playing;
     }
 
@@ -144,6 +162,7 @@ impl GlobalAudioPlayerBar {
             self.panel_model.select_index(self.current_index);
             self.position_ms = 0;
             self.duration_ms = self.tracks[self.current_index].duration_ms.max(0);
+            self.playback_error = None;
             self.tracks.get(self.current_index)
         } else {
             None
@@ -156,6 +175,7 @@ impl GlobalAudioPlayerBar {
             self.panel_model.select_index(self.current_index);
             self.position_ms = 0;
             self.duration_ms = self.tracks[self.current_index].duration_ms.max(0);
+            self.playback_error = None;
             self.tracks.get(self.current_index)
         } else {
             None
@@ -168,6 +188,7 @@ impl GlobalAudioPlayerBar {
             self.panel_model.select_index(index);
             self.position_ms = 0;
             self.duration_ms = self.tracks[index].duration_ms.max(0);
+            self.playback_error = None;
             self.tracks.get(index)
         } else {
             None
@@ -200,6 +221,7 @@ impl GlobalAudioPlayerBar {
         self.is_visible = false;
         self.is_playing = false;
         self.playlist_open = false;
+        self.playback_error = None;
         self.panel_model.hide();
     }
 }
@@ -223,11 +245,17 @@ impl Render for GlobalAudioPlayerBar {
         let jump_target = cur.as_ref().map(|t| (t.chat_id, t.msg_id));
         let has_prev = self.current_index > 0;
         let has_next = self.current_index + 1 < self.tracks.len();
-        let progress = if self.duration_ms > 0 {
-            (self.position_ms as f32 / self.duration_ms as f32).clamp(0.0, 1.0)
+        let raw_progress = if self.duration_ms > 0 {
+            self.position_ms as f32 / self.duration_ms as f32
         } else {
             0.0
         };
+        let progress = if raw_progress.is_finite() {
+            raw_progress.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let playback_err_label = self.playback_error.clone();
         let active_segs = (progress * 20.0).round() as usize;
         let speed_label = if (self.speed - 1.5).abs() < 0.05 {
             "1.5x"
@@ -409,12 +437,20 @@ impl Render for GlobalAudioPlayerBar {
                             .child(
                                 div()
                                     .text_size(px(11.0))
-                                    .text_color(rgb(pal.text_secondary))
-                                    .child(format!(
-                                        "{} / {}",
-                                        format_time_mm_ss(self.position_ms),
-                                        format_time_mm_ss(self.duration_ms)
-                                    )),
+                                    .text_color(rgb(if playback_err_label.is_some() {
+                                        pal.danger
+                                    } else {
+                                        pal.text_secondary
+                                    }))
+                                    .child(if let Some(ref err_msg) = playback_err_label {
+                                        err_msg.clone()
+                                    } else {
+                                        format!(
+                                            "{} / {}",
+                                            format_time_mm_ss(self.position_ms),
+                                            format_time_mm_ss(self.duration_ms)
+                                        )
+                                    }),
                             ),
                     )
                     .child(

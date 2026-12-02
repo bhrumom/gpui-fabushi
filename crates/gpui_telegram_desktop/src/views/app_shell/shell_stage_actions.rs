@@ -1997,6 +1997,10 @@ impl AppShell {
                         }
                         st_cx.notify();
                     });
+                    shell.downloads_manager.update(cx, |dm, dcx| {
+                        dm.set_chat_no_forwards(chat_id, det.no_forwards);
+                        dcx.notify();
+                    });
                     if let Some(photo_fid) = det
                         .photo_file_id
                         .as_deref()
@@ -2859,9 +2863,11 @@ impl AppShell {
                     mv_items.push(item);
                 }
                 if !mv_items.is_empty() {
+                    let chat_no_forwards = self.stage.read(cx).no_forwards;
                     attach_media_viewer_overlay(
                         self,
-                        MediaViewer::from_gallery(mv_items, adjusted_idx),
+                        MediaViewer::from_gallery(mv_items, adjusted_idx)
+                            .with_no_forwards(chat_no_forwards),
                         lang,
                         cx,
                     );
@@ -2869,7 +2875,13 @@ impl AppShell {
             }
         } else if let Some((url, is_vid)) = media_single {
             if !self.try_handle_or_swallow_apple_deep_link(&url, false, cx) {
-                attach_media_viewer_overlay(self, MediaViewer::new(url, is_vid), lang, cx);
+                let chat_no_forwards = self.stage.read(cx).no_forwards;
+                attach_media_viewer_overlay(
+                    self,
+                    MediaViewer::new(url, is_vid).with_no_forwards(chat_no_forwards),
+                    lang,
+                    cx,
+                );
             }
         }
         if let Some((url, title)) = iv_url {
@@ -3734,7 +3746,9 @@ impl AppShell {
                     }
                 });
                 if let Some(item) = vn_item {
-                    let mut viewer = MediaViewer::from_gallery(vec![item], 0);
+                    let chat_no_forwards = self.stage.read(cx).no_forwards;
+                    let mut viewer = MediaViewer::from_gallery(vec![item], 0)
+                        .with_no_forwards(chat_no_forwards);
                     viewer.toggle_play();
                     attach_media_viewer_overlay(self, viewer, lang, cx);
                 }
@@ -4642,17 +4656,25 @@ impl AppShell {
                         return;
                     }
                     s.rtc_talk.audio_player.set_speed(speed);
-                    if s.rtc_talk.audio_player.play_wav_bytes(&file_id, &bytes).is_ok() {
-                        if seek_ms > 0 {
-                            let _ = s.rtc_talk.audio_player.seek_ms(seek_ms);
+                    match s.rtc_talk.audio_player.play_wav_bytes(&file_id, &bytes) {
+                        Ok(()) => {
+                            if seek_ms > 0 {
+                                let _ = s.rtc_talk.audio_player.seek_ms(seek_ms);
+                            }
+                            let _ = s.rtc_talk.audio_player.set_speed_live(speed);
+                            let dur = s.rtc_talk.audio_player.duration_ms();
+                            s.audio_player_bar.update(cx, |bar, bcx| {
+                                bar.sync_progress(seek_ms, dur, true);
+                                bcx.notify();
+                            });
+                            s.start_audio_progress_ticker(cx);
                         }
-                        let _ = s.rtc_talk.audio_player.set_speed_live(speed);
-                        let dur = s.rtc_talk.audio_player.duration_ms();
-                        s.audio_player_bar.update(cx, |bar, bcx| {
-                            bar.sync_progress(seek_ms, dur, true);
-                            bcx.notify();
-                        });
-                        s.start_audio_progress_ticker(cx);
+                        Err(err) => {
+                            s.audio_player_bar.update(cx, |bar, bcx| {
+                                bar.report_playback_error(format!("Audio playback failed: {err}"));
+                                bcx.notify();
+                            });
+                        }
                     }
                 });
             }
@@ -4991,6 +5013,23 @@ impl AppShell {
         origin_msg: Option<(u64, u64)>,
         cx: &mut Context<Self>,
     ) {
+        let origin_chat_id = origin_msg.map(|(c, _)| c);
+        if self.downloads_manager.read(cx).is_chat_protected(origin_chat_id)
+            || (origin_chat_id.is_some()
+                && self.stage.read(cx).active_chat_id == origin_chat_id
+                && self.stage.read(cx).no_forwards)
+        {
+            self.show_non_chat_toast(
+                tr_str(
+                    self.active_lang_id(),
+                    "受保护的聊天媒体禁止下载保存",
+                    "Protected chat media cannot be saved to Downloads",
+                ),
+                3000,
+                cx,
+            );
+            return;
+        }
         let Some(fence) = self.capture_client_fence() else {
             return;
         };

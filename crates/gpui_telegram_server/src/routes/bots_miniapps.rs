@@ -5623,14 +5623,7 @@ pub async fn bots_create(
     State(state): State<Arc<AppState>>,
     Json(req): Json<CreateBotRequest>,
 ) -> Response {
-    let cmds = if req.commands.is_empty() {
-        vec![
-            BotCommandSpec { command: "start".into(), description: "开始使用机器人".into() },
-            BotCommandSpec { command: "help".into(), description: "查看使用帮助".into() },
-        ]
-    } else {
-        req.commands
-    };
+    let cmds = req.commands;
     let cmds_json = serde_json::to_string(&cmds).unwrap_or_else(|_| "[]".into());
     let ai_persona = if req.ai_persona.trim().is_empty() {
         format!(

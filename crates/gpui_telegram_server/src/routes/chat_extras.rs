@@ -143,9 +143,23 @@ pub async fn invites_join(auth: AuthBearer, State(state): State<Arc<AppState>>, 
     }
 }
 
+fn folder_to_wire_json(folder: &gpui_telegram_proto::contracts::FolderDto) -> serde_json::Value {
+    let mut val = serde_json::to_value(folder).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("folder_id".into(), json!(folder.id));
+        obj.insert("include_chat_ids".into(), json!(folder.include_chats));
+        obj.insert("exclude_chat_ids".into(), json!(folder.exclude_chats));
+        obj.insert("pinned_chat_ids".into(), json!(folder.pinned_chats));
+    }
+    val
+}
+
 pub async fn folders_list(auth: AuthBearer, State(state): State<Arc<AppState>>) -> Response {
     match state.db.list_folders(auth.user_id) {
-        Ok(folders) => (StatusCode::OK, Json(json!({ "folders": folders }))).into_response(),
+        Ok(folders) => {
+            let wire: Vec<serde_json::Value> = folders.iter().map(folder_to_wire_json).collect();
+            (StatusCode::OK, Json(json!({ "folders": wire }))).into_response()
+        }
         Err(e) => map_telegram_err(e),
     }
 }
@@ -155,7 +169,7 @@ pub async fn folders_create(auth: AuthBearer, State(state): State<Arc<AppState>>
     match state.db.upsert_folder(auth.user_id, if req.id > 0 { Some(req.id) } else { None }, &req) {
         Ok(folder) => {
             state.gateway_hub.broadcast_to_user(auth.user_id, gpui_telegram_proto::ws::WsServerFrame::Update(UpdateEvent::FolderChanged { folder: folder.clone() }));
-            (StatusCode::CREATED, Json(folder)).into_response()
+            (StatusCode::CREATED, Json(folder_to_wire_json(&folder))).into_response()
         }
         Err(e) => map_telegram_err(e),
     }
@@ -163,10 +177,15 @@ pub async fn folders_create(auth: AuthBearer, State(state): State<Arc<AppState>>
 
 pub async fn folders_update(auth: AuthBearer, State(state): State<Arc<AppState>>, Path(folder_id): Path<i64>, Json(req): Json<UpsertFolderRequest>) -> Response {
     if req.title.trim().is_empty() { return err_resp(StatusCode::BAD_REQUEST, "invalid_title", "Folder title cannot be empty"); }
+    match state.db.get_folder_by_id(auth.user_id, folder_id) {
+        Ok(Some(_)) => {}
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "not_found", "Folder not found"),
+        Err(e) => return map_telegram_err(e),
+    }
     match state.db.upsert_folder(auth.user_id, Some(folder_id), &req) {
         Ok(folder) => {
             state.gateway_hub.broadcast_to_user(auth.user_id, gpui_telegram_proto::ws::WsServerFrame::Update(UpdateEvent::FolderChanged { folder: folder.clone() }));
-            (StatusCode::OK, Json(folder)).into_response()
+            (StatusCode::OK, Json(folder_to_wire_json(&folder))).into_response()
         }
         Err(e) => map_telegram_err(e),
     }
@@ -438,6 +457,13 @@ pub async fn draft_put(auth: AuthBearer, State(state): State<Arc<AppState>>, Pat
     if let Err(r) = check_active_membership(&state, ChatId(chat_id), auth.user_id) { return r; }
     let payload = match parse_json_object(&body) { Ok(v) => v, Err(r) => return r };
     let text = payload.get("text").and_then(|v| v.as_str()).unwrap_or("");
+    if text.encode_utf16().count() > 4096 {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "draft_too_long",
+            "Draft text cannot exceed 4096 UTF-16 code units",
+        );
+    }
     let topic_id = payload.get("topic_id").and_then(|v| v.as_i64()).unwrap_or(0);
     let reply_to = payload.get("reply_to_msg_id").or_else(|| payload.get("reply_to")).and_then(|v| v.as_i64());
     let no_webpage = payload.get("no_webpage").and_then(|v| v.as_bool()).unwrap_or(false);

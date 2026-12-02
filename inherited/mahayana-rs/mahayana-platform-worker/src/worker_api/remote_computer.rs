@@ -393,8 +393,19 @@ fn remote_signal_kind_allowed(role: &str, kind: &str) -> bool {
 }
 
 fn remote_ice_servers(env: &Env) -> Vec<Value> {
-    let mut servers =
-        vec![json!({"urls": ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302"]})];
+    let mut servers = Vec::new();
+    if let Ok(stun_url) = env.var("REMOTE_STUN_URL") {
+        let urls = stun_url
+            .to_string()
+            .split(',')
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        if !urls.is_empty() {
+            servers.push(json!({"urls": urls}));
+        }
+    }
     if let Ok(turn_url) = env.var("REMOTE_TURN_URL") {
         let urls = turn_url
             .to_string()

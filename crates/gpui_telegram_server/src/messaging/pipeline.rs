@@ -244,6 +244,7 @@ impl MessagePipeline {
             invert_caption: rec.invert_caption,
             ttl_seconds: rec.ttl_seconds,
             expires_at_ms,
+            effect_id: rec.effect_id,
         })
     }
 }

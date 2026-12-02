@@ -2814,6 +2814,10 @@ impl AppShell {
                                 }
                                 scx.notify();
                             });
+                            s.downloads_manager.update(cx, |dm, dcx| {
+                                dm.set_chat_no_forwards(chat_id, no_forwards);
+                                dcx.notify();
+                            });
                             if let Some(forum_flag) = is_forum {
                                 s.sidebar.update(cx, |sb, sbcx| {
                                     if forum_flag {

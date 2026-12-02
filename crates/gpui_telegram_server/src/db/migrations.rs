@@ -94,6 +94,10 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
             49,
             crate::db::schema_parity_extra::MIGRATION_V49_CHAT_FOLDER_LINKS,
         ),
+        (
+            50,
+            crate::db::schema_parity_extra::MIGRATION_V50_EFFECTS_AND_CHANNEL_VIEWS,
+        ),
     ];
 
     for (idx, &migration_sql) in ALL_MIGRATIONS.iter().enumerate() {

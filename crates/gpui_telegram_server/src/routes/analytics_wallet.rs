@@ -222,7 +222,7 @@ pub async fn search_unified(
                     }
                 }
             }
-            if hits.is_empty() && has_message_filters {
+            if hits.is_empty() && (!q.is_empty() || has_message_filters) {
                 if let Ok(rows) = state.db.list_messages_filtered_db(
                     &allowed_vec,
                     auth.user_id,
@@ -478,26 +478,125 @@ pub async fn search_unified(
 }
 
 pub async fn chat_statistics(auth: AuthBearer, State(state): State<Arc<AppState>>, Path(chat_id): Path<i64>) -> Response {
-    if let Err(r) = check_active_membership(&state, ChatId(chat_id), auth.user_id) { return r; }
+    let (chat, _m, is_admin) = match check_active_membership(&state, ChatId(chat_id), auth.user_id) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    if !is_admin && chat.creator_id != auth.user_id {
+        return err_resp(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Admin rights required to view chat statistics",
+        );
+    }
     match state.db.compute_chat_statistics(ChatId(chat_id)) {
         Ok(stats) => (StatusCode::OK, Json(stats)).into_response(),
         Err(e) => map_telegram_err(e),
     }
 }
 
+fn escape_html_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 16);
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn render_chat_export_html(payload: &Value) -> String {
+    let title = payload
+        .get("chat")
+        .and_then(|c| c.get("title"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("Chat Export");
+    let escaped_title = escape_html_text(title);
+    let mut html = String::with_capacity(2048);
+    html.push_str("<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">");
+    html.push_str(&format!("<title>{escaped_title}</title>"));
+    html.push_str("<style>body{font-family:system-ui,sans-serif;max-width:860px;margin:24px auto;padding:0 16px;background:#f7f8fa;color:#111}article{background:#fff;border-radius:10px;padding:12px 14px;margin:10px 0;box-shadow:0 1px 2px rgba(0,0,0,.06)}.meta{font-size:12px;color:#555;margin-bottom:4px}.body{white-space:pre-wrap;word-break:break-word}</style>");
+    html.push_str("</head><body>");
+    html.push_str(&format!("<h1>{escaped_title}</h1><section>"));
+    if let Some(msgs) = payload.get("messages").and_then(|v| v.as_array()) {
+        for m in msgs {
+            let mid = m.get("message_id").and_then(|v| v.as_i64()).unwrap_or(0);
+            let sender_id = m.get("sender_id").and_then(|v| v.as_u64()).unwrap_or(0);
+            let date_ms = m.get("date_ms").and_then(|v| v.as_i64()).unwrap_or(0);
+            let content_val = m.get("content").cloned().unwrap_or(Value::Null);
+            let body_text = serde_json::from_value::<MessageContent>(content_val.clone())
+                .ok()
+                .map(|c| extract_message_content_text(&c))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    content_val
+                        .get("data")
+                        .and_then(|d| d.get("text").or_else(|| d.get("caption")).or_else(|| d.get("question")))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string()
+                });
+            let escaped_body = escape_html_text(&body_text);
+            html.push_str(&format!(
+                "<article data-message-id=\"{mid}\"><div class=\"meta\">#{mid} &middot; User {sender_id} &middot; {date_ms}</div><div class=\"body\">{escaped_body}</div></article>"
+            ));
+        }
+    }
+    html.push_str("</section></body></html>");
+    html
+}
+
 pub async fn chat_export(auth: AuthBearer, State(state): State<Arc<AppState>>, Path(chat_id): Path<i64>, Query(q): Query<HashMap<String, String>>) -> Response {
     if let Err(r) = check_active_membership(&state, ChatId(chat_id), auth.user_id) { return r; }
     crate::routes::enforce_ttl_expiry(&state).await;
     let limit = q.get("limit").and_then(|s| s.parse::<u32>().ok()).unwrap_or(500).clamp(1, 5000);
+    let format = q
+        .get("format")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| "json".to_string());
+    if !matches!(format.as_str(), "" | "json" | "html") {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid_export_format",
+            "Unsupported export format; supported formats are 'json' and 'html'",
+        );
+    }
     match state.db.export_chat_payload_for_user(ChatId(chat_id), Some(auth.user_id), limit) {
-        Ok(payload) => (StatusCode::OK, Json(payload)).into_response(),
+        Ok(payload) => {
+            if format == "html" {
+                let html = render_chat_export_html(&payload);
+                (
+                    StatusCode::OK,
+                    [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                    html,
+                )
+                    .into_response()
+            } else {
+                (StatusCode::OK, Json(payload)).into_response()
+            }
+        }
         Err(e) => map_telegram_err(e),
     }
 }
 
 pub async fn wallet_balance(auth: AuthBearer, State(state): State<Arc<AppState>>) -> Response {
     match state.db.get_wallet_balance(auth.user_id) {
-        Ok(b) => (StatusCode::OK, Json(b)).into_response(),
+        Ok(b) => (
+            StatusCode::OK,
+            Json(json!({
+                "user_id": b.user_id,
+                "stars_balance": b.stars_balance,
+                "balance_stars": b.stars_balance,
+                "ton_nano": b.ton_nano,
+                "updated_at_ms": b.updated_at_ms,
+            })),
+        )
+            .into_response(),
         Err(e) => map_telegram_err(e),
     }
 }
@@ -519,6 +618,7 @@ pub async fn wallet_topup(auth: AuthBearer, State(state): State<Arc<AppState>>, 
             Json(json!({
                 "user_id": balance.user_id,
                 "stars_balance": balance.stars_balance,
+                "balance_stars": balance.stars_balance,
                 "ton_nano": balance.ton_nano,
                 "updated_at_ms": balance.updated_at_ms,
                 "balance": balance,
@@ -550,6 +650,7 @@ pub async fn wallet_send_stars(auth: AuthBearer, State(state): State<Arc<AppStat
             Json(json!({
                 "user_id": balance.user_id,
                 "stars_balance": balance.stars_balance,
+                "balance_stars": balance.stars_balance,
                 "ton_nano": balance.ton_nano,
                 "updated_at_ms": balance.updated_at_ms,
                 "balance": balance,
@@ -588,6 +689,7 @@ pub async fn wallet_withdraw(
             Json(json!({
                 "user_id": balance.user_id,
                 "stars_balance": balance.stars_balance,
+                "balance_stars": balance.stars_balance,
                 "ton_nano": balance.ton_nano,
                 "updated_at_ms": balance.updated_at_ms,
                 "balance": balance,

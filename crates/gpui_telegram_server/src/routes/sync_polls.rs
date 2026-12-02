@@ -16,15 +16,36 @@ async fn edit_impl(
     msg_id: i64,
     text: &str,
     entities: Vec<MessageEntity>,
+    content_opt: Option<&Value>,
     reply_markup_opt: Option<&Value>,
     inline_keyboard_opt: Option<&Value>,
 ) -> Response {
     if chat_id <= 0 || msg_id <= 0 { return err_resp(StatusCode::BAD_REQUEST, "invalid_id", "Positive chat_id and message_id required"); }
-    let trimmed = text.trim();
-    if trimmed.is_empty() || trimmed.chars().count() > 4096 { return err_resp(StatusCode::BAD_REQUEST, "invalid_text", "Edited text must be 1..=4096 chars"); }
-    if let Err(err) = gpui_telegram_proto::message::validate_message_entities(trimmed, &entities) {
-        return err_resp(StatusCode::BAD_REQUEST, "invalid_entities", &err.to_string());
-    }
+    let content = if let Some(cval) = content_opt.filter(|v| !v.is_null()) {
+        let normalized = crate::messaging::permissions::normalize_content_value(cval);
+        let mut parsed: MessageContent = match serde_json::from_value(normalized) {
+            Ok(c) => c,
+            Err(e) => return err_resp(StatusCode::BAD_REQUEST, "invalid_content", &format!("Invalid content: {e}")),
+        };
+        if let MessageContent::Dice(ref mut d) = parsed {
+            if !crate::messaging::permissions::is_supported_dice_emoji(&d.emoji) {
+                return err_resp(StatusCode::BAD_REQUEST, "invalid_dice", "Unsupported dice emoji");
+            }
+            d.value = crate::messaging::permissions::roll_server_dice_value(&d.emoji);
+        }
+        if let Err(resp) = crate::routes::messages::validate_msg_content(&parsed) {
+            return resp;
+        }
+        parsed
+    } else {
+        let trimmed = text.trim();
+        if trimmed.is_empty() || trimmed.chars().count() > 4096 { return err_resp(StatusCode::BAD_REQUEST, "invalid_text", "Edited text must be 1..=4096 chars"); }
+        if let Err(err) = gpui_telegram_proto::message::validate_message_entities(trimmed, &entities) {
+            return err_resp(StatusCode::BAD_REQUEST, "invalid_entities", &err.to_string());
+        }
+        MessageContent::Text { text: trimmed.to_string(), entities }
+    };
+    let preview_text = crate::server::extract_message_content_text(&content);
     let (_chat, _m, is_admin) = match check_active_membership(state, ChatId(chat_id), auth.user_id) { Ok(c) => c, Err(r) => return r };
     let msg = match state.db.get_message(ChatId(chat_id), MsgId(msg_id)) {
         Ok(Some(m)) => m,
@@ -33,7 +54,6 @@ async fn edit_impl(
     };
     if msg.sender_id != auth.user_id && !is_admin { return err_resp(StatusCode::FORBIDDEN, "forbidden", "Cannot edit another user's message"); }
     let before_json: Value = serde_json::from_str(&msg.content_json).unwrap_or(Value::Null);
-    let content = MessageContent::Text { text: trimmed.to_string(), entities };
     match state.message_pipeline.edit_message(ChatId(chat_id), MsgId(msg_id), content.clone()) {
         Ok(pts_update) => {
             if reply_markup_opt.is_some() || inline_keyboard_opt.is_some() {
@@ -41,15 +61,17 @@ async fn edit_impl(
                 let ikb_str = inline_keyboard_opt.filter(|v| !v.is_null()).and_then(|v| serde_json::to_string(v).ok());
                 let _ = state.db.update_message_reply_markup(ChatId(chat_id), MsgId(msg_id), rm_str.as_deref(), ikb_str.as_deref());
             }
-            state.search_indexer.index_message_nonblocking(crate::search::schema::SearchDocument::new(
-                msg_id.to_string(),
-                chat_id.to_string(),
-                msg.sender_id.0.to_string(),
-                msg.date_ms,
-                trimmed.to_string(),
-                msg.media_type.clone(),
-            ));
-            state.search_indexer.commit_nonblocking();
+            if !matches!(content, MessageContent::Encrypted(_)) {
+                state.search_indexer.index_message_nonblocking(crate::search::schema::SearchDocument::new(
+                    msg_id.to_string(),
+                    chat_id.to_string(),
+                    msg.sender_id.0.to_string(),
+                    msg.date_ms,
+                    preview_text.clone(),
+                    crate::messaging::permissions::content_media_type(&content).map(str::to_string).or_else(|| msg.media_type.clone()),
+                ));
+                state.search_indexer.commit_nonblocking();
+            }
             broadcast_chat_pts(state, ChatId(chat_id), pts_update.clone());
             crate::messaging::permissions::record_admin_log_event(
                 &state.db, &state.gateway_hub, ChatId(chat_id), auth.user_id,
@@ -63,10 +85,10 @@ async fn edit_impl(
                 ChatId(chat_id),
                 MsgId(msg_id),
                 auth.user_id,
-                trimmed,
+                &preview_text,
                 edited_at_ms,
             );
-            (StatusCode::OK, Json(json!({ "success": true, "chat_id": chat_id, "message_id": msg_id, "pts": pts_update.pts, "edited_at_ms": edited_at_ms, "text": trimmed }))).into_response()
+            (StatusCode::OK, Json(json!({ "success": true, "chat_id": chat_id, "message_id": msg_id, "pts": pts_update.pts, "edited_at_ms": edited_at_ms, "text": preview_text, "content": content }))).into_response()
         }
         Err(e) => map_telegram_err(e),
     }
@@ -76,7 +98,7 @@ pub async fn messages_edit_path(auth: AuthBearer, State(state): State<Arc<AppSta
     let payload = match parse_json_object(&body) { Ok(v) => v, Err(r) => return r };
     let text = payload.get("text").and_then(|v| v.as_str()).unwrap_or("");
     let entities: Vec<MessageEntity> = payload.get("entities").cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
-    edit_impl(&state, &auth, chat_id, msg_id, text, entities, payload.get("reply_markup"), payload.get("inline_keyboard").or_else(|| payload.get("bot_keyboard"))).await
+    edit_impl(&state, &auth, chat_id, msg_id, text, entities, payload.get("content"), payload.get("reply_markup"), payload.get("inline_keyboard").or_else(|| payload.get("bot_keyboard"))).await
 }
 
 pub async fn messages_edit_legacy(auth: AuthBearer, State(state): State<Arc<AppState>>, body: Bytes) -> Response {
@@ -85,7 +107,7 @@ pub async fn messages_edit_legacy(auth: AuthBearer, State(state): State<Arc<AppS
     let msg_id = payload.get("message_id").and_then(|v| v.as_i64()).unwrap_or(0);
     let text = payload.get("text").and_then(|v| v.as_str()).unwrap_or("");
     let entities: Vec<MessageEntity> = payload.get("entities").cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
-    edit_impl(&state, &auth, chat_id, msg_id, text, entities, payload.get("reply_markup"), payload.get("inline_keyboard").or_else(|| payload.get("bot_keyboard"))).await
+    edit_impl(&state, &auth, chat_id, msg_id, text, entities, payload.get("content"), payload.get("reply_markup"), payload.get("inline_keyboard").or_else(|| payload.get("bot_keyboard"))).await
 }
 
 async fn delete_impl(state: &AppState, auth: &AuthBearer, chat_id: i64, ids: Vec<i64>, for_everyone: bool) -> Response {
@@ -118,8 +140,10 @@ async fn delete_impl(state: &AppState, auth: &AuthBearer, chat_id: i64, ids: Vec
         }
     }
 
+    let is_private_chat = matches!(chat.chat_type, 0 | 4 | 5);
     let is_creator = chat.creator_id == auth.user_id;
-    let admin_can_delete = is_creator
+    let can_delete_others_for_everyone = is_private_chat
+        || is_creator
         || (is_admin
             && (member_opt.as_ref().map(|m| m.admin_rights).unwrap_or(0)
                 & crate::messaging::permissions::ADMIN_RIGHTS_DELETE_MESSAGES)
@@ -127,7 +151,7 @@ async fn delete_impl(state: &AppState, auth: &AuthBearer, chat_id: i64, ids: Vec
     let mut snapshots = Vec::new();
     for &id in &ids {
         if let Ok(Some(msg)) = state.db.get_message(ChatId(chat_id), MsgId(id)) {
-            if msg.sender_id != auth.user_id && !admin_can_delete {
+            if msg.sender_id != auth.user_id && !can_delete_others_for_everyone {
                 return err_resp(StatusCode::FORBIDDEN, "forbidden", "Cannot delete another user's message for everyone");
             }
             snapshots.push((msg.sender_id, MsgId(id), msg.content_json));

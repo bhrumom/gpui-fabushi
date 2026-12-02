@@ -1074,7 +1074,13 @@ async fn todo_toggle(
         return r;
     }
     let payload = match parse_json_object(&body) { Ok(v) => v, Err(r) => return r };
-    let item_id = payload.get("item_id").or_else(|| payload.get("id")).and_then(|v| v.as_str());
+    let item_id_owned = payload.get("item_id").or_else(|| payload.get("id")).and_then(|v| {
+        v.as_str()
+            .map(str::to_string)
+            .or_else(|| v.as_i64().map(|n| n.to_string()))
+            .or_else(|| v.as_u64().map(|n| n.to_string()))
+    });
+    let item_id = item_id_owned.as_deref();
     let index = payload.get("index").and_then(|v| v.as_u64()).map(|v| v as usize);
     if item_id.is_none() && index.is_none() {
         return err_resp(StatusCode::BAD_REQUEST, "invalid_params", "item_id or index is required");
@@ -1105,13 +1111,23 @@ async fn todo_append(
             if let Some(s) = item.as_str() {
                 new_items.push((None, s.to_string()));
             } else if let Some(obj) = item.as_object() {
-                let id = obj.get("id").and_then(|v| v.as_str()).map(str::to_string);
+                let id = obj.get("id").and_then(|v| {
+                    v.as_str()
+                        .map(str::to_string)
+                        .or_else(|| v.as_i64().map(|n| n.to_string()))
+                        .or_else(|| v.as_u64().map(|n| n.to_string()))
+                });
                 let title = obj.get("title").or_else(|| obj.get("text")).and_then(|v| v.as_str()).unwrap_or("").to_string();
                 new_items.push((id, title));
             }
         }
     } else if let Some(title) = payload.get("title").or_else(|| payload.get("text")).and_then(|v| v.as_str()) {
-        let id = payload.get("id").and_then(|v| v.as_str()).map(str::to_string);
+        let id = payload.get("id").and_then(|v| {
+            v.as_str()
+                .map(str::to_string)
+                .or_else(|| v.as_i64().map(|n| n.to_string()))
+                .or_else(|| v.as_u64().map(|n| n.to_string()))
+        });
         new_items.push((id, title.to_string()));
     }
     if new_items.is_empty() {
@@ -1192,7 +1208,7 @@ async fn saved_tags_add(auth: AuthBearer, State(state): State<Arc<AppState>>, bo
     match state.db.upsert_saved_tag(auth.user_id, chat_id, MsgId(msg_id), tag, title) {
         Ok(()) => (
             StatusCode::CREATED,
-            Json(json!({ "saved": true, "chat_id": chat_id.0, "message_id": msg_id, "tag": tag, "title": title })),
+            Json(json!({ "saved": true, "chat_id": chat_id.0, "message_id": msg_id, "tag": tag, "emoji": tag, "title": title })),
         ).into_response(),
         Err(e) => map_telegram_err(e),
     }
@@ -1385,11 +1401,9 @@ async fn messages_translate(auth: AuthBearer, State(state): State<Arc<AppState>>
     }
 
     let offline_test = std::env::var("GPUI_OFFLINE_TEST").ok().as_deref() == Some("1");
-    if offline_test {
-        return err_resp(StatusCode::SERVICE_UNAVAILABLE, "translation_unconfigured", "No self-hosted translation provider configured");
-    }
-
-    let ai_endpoint_and_key: Option<(String, String, String)> = if let Some(gw) = std::env::var("AI_GATEWAY_URL").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+    let ai_endpoint_and_key: Option<(String, String, String)> = if offline_test {
+        None
+    } else if let Some(gw) = std::env::var("AI_GATEWAY_URL").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
         let token = std::env::var("AI_GATEWAY_BEARER_TOKEN").unwrap_or_default();
         let model = std::env::var("DEFAULT_AGENT_MODEL").unwrap_or_else(|_| "gpt-4o-mini".into());
         let ep = if gw.ends_with("/chat/completions") { gw } else { format!("{}/v1/chat/completions", gw.trim_end_matches('/')) };
@@ -1409,7 +1423,19 @@ async fn messages_translate(auth: AuthBearer, State(state): State<Arc<AppState>>
     };
 
     let Some((endpoint, api_key, model)) = ai_endpoint_and_key else {
-        return err_resp(StatusCode::SERVICE_UNAVAILABLE, "translation_unconfigured", "No self-hosted translation provider configured");
+        let (translated, detected_from) =
+            crate::messaging::translator::translate_self_hosted(&source_text, from_lang, to_lang);
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "translated_text": translated,
+                "text": translated,
+                "to_lang": to_lang,
+                "from_lang": detected_from,
+                "provider": "builtin_self_hosted"
+            })),
+        )
+            .into_response();
     };
 
     let mut req_builder = client.post(&endpoint).json(&json!({

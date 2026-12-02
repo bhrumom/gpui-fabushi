@@ -481,7 +481,8 @@ impl AppShell {
                 }
             }
             InspectorAction::OpenMedia { url, is_video } => {
-                self.show_media_viewer(url, is_video, cx);
+                let chat_no_forwards = self.stage.read(cx).no_forwards;
+                self.show_media_viewer_with_no_forwards(url, is_video, chat_no_forwards, cx);
             }
             InspectorAction::OpenEditPeer => {
                 let is_channel = active_chat.is_some_and(|cid| {

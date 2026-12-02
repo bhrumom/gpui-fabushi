@@ -401,4 +401,15 @@ CREATE TABLE IF NOT EXISTS chat_folder_links (
 CREATE INDEX IF NOT EXISTS idx_folder_links_owner ON chat_folder_links(owner_user_id, folder_id);
 "#;
 
+pub const MIGRATION_V50_EFFECTS_AND_CHANNEL_VIEWS: &str = r#"
+ALTER TABLE messages ADD COLUMN effect_id INTEGER;
 
+CREATE TABLE IF NOT EXISTS channel_message_views (
+    chat_id INTEGER NOT NULL REFERENCES chats(chat_id) ON DELETE CASCADE,
+    message_id INTEGER NOT NULL,
+    viewer_id INTEGER NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+    viewed_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (chat_id, message_id, viewer_id)
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_channel_msg_views_lookup ON channel_message_views(chat_id, message_id);
+"#;

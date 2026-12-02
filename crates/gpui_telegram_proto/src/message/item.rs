@@ -109,6 +109,8 @@ pub struct MessageItem {
     pub ttl_seconds: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect_id: Option<i64>,
 }
 
 impl MessageItem {
@@ -141,6 +143,7 @@ impl MessageItem {
             invert_caption: false,
             ttl_seconds: None,
             expires_at_ms: None,
+            effect_id: None,
         }
     }
 

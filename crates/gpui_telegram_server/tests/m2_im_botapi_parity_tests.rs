@@ -712,12 +712,12 @@ async fn test_m2_forward_batch_todo_checklist_poll_voters_saved_tags_reports_tra
     .await;
     assert_eq!(st_rep, StatusCode::CREATED, "report: {rep_v}");
 
-    // 5. Translation: unconfigured -> 503; configured self-hosted LibreTranslate mock -> 200 real translation
+    // 5. Translation: built-in self-hosted engine fallback -> 200 real translation; configured LibreTranslate mock -> 200 delegation
     unsafe {
         std::env::remove_var("TRANSLATE_API_URL");
         std::env::set_var("GPUI_OFFLINE_TEST", "1");
     }
-    let (st_tr_503, _) = http_json(
+    let (st_tr_builtin, tr_builtin) = http_json(
         &app,
         "POST",
         "/api/v1/messages/translate",
@@ -725,7 +725,9 @@ async fn test_m2_forward_batch_todo_checklist_poll_voters_saved_tags_reports_tra
         Some(json!({ "text": "Hello world", "to_lang": "es" })),
     )
     .await;
-    assert_eq!(st_tr_503, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(st_tr_builtin, StatusCode::OK, "builtin translator failed: {tr_builtin}");
+    assert_eq!(tr_builtin["provider"], "builtin_self_hosted");
+    assert_eq!(tr_builtin["translated_text"], "Hola mundo");
 
     let lt_mock = Router::new().route(
         "/translate",

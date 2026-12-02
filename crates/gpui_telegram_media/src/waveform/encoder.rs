@@ -22,7 +22,8 @@ pub fn encode_waveform_5bit(bars: &[u8]) -> Vec<u8> {
     for (i, &bar) in bars.iter().take(count).enumerate() {
         let byte_index = (i * 5) / 8;
         let bit_shift = (i * 5) % 8;
-        let value = ((bar & WAVEFORM_MAX_VALUE) as u16) << bit_shift;
+        let clamped = bar.min(WAVEFORM_MAX_VALUE);
+        let value = (clamped as u16) << bit_shift;
         let previous = u16::from_le_bytes([result[byte_index], result[byte_index + 1]]);
         let combined = previous | value;
         let le = combined.to_le_bytes();

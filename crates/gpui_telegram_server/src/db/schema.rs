@@ -934,6 +934,8 @@ pub struct MessageRecord {
     pub reply_markup_json: Option<String>,
     #[serde(default)]
     pub via_bot_id: Option<i64>,
+    #[serde(default)]
+    pub effect_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -169,6 +169,14 @@ pub async fn atproto_proxy_and_ssrf_middleware(
         .unwrap_or_default()
         .to_owned();
 
+    if Nsid::parse(&nsid).is_err() {
+        return xrpc_err(
+            StatusCode::BAD_REQUEST,
+            "InvalidRequest",
+            format!("invalid XRPC NSID '{nsid}'"),
+        );
+    }
+
     if is_protected_method(&nsid) {
         return xrpc_err(
             StatusCode::UNAUTHORIZED,
@@ -219,6 +227,20 @@ async fn execute_external_proxy(
     target_did: &Did,
     service_id: &str,
 ) -> Response {
+    if Nsid::parse(nsid).is_err() {
+        return xrpc_err(
+            StatusCode::BAD_REQUEST,
+            "InvalidRequest",
+            format!("invalid XRPC NSID '{nsid}'"),
+        );
+    }
+    if is_protected_method(nsid) {
+        return xrpc_err(
+            StatusCode::UNAUTHORIZED,
+            "InvalidToken",
+            format!("cannot proxy protected method '{nsid}'"),
+        );
+    }
     let pds = &state.atproto.pds;
     let key = format!("{target_did}#{service_id}");
     let whitelisted = pds.config().local_service_endpoints.get(&key).cloned();

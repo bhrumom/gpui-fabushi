@@ -80,10 +80,25 @@ pub async fn tls_check(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| PdsError::InvalidRequest("missing 'domain' query parameter".to_owned()))?;
-    let normalized = domain.to_ascii_lowercase();
-    if normalized == pds.config().hostname.to_ascii_lowercase()
-        || pds.get_account_by_handle(&normalized)?.is_some()
+    let normalized = domain.trim_end_matches('.').to_ascii_lowercase();
+    if normalized.is_empty()
+        || normalized.contains('/')
+        || normalized.contains(':')
+        || normalized.parse::<std::net::IpAddr>().is_ok()
     {
+        return Err(PdsError::NotFound(format!(
+            "domain '{normalized}' is not eligible for TLS issuance"
+        )));
+    }
+    let owned_host = pds
+        .config()
+        .hostname
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let is_owned_subdomain_handle = pds.is_domain_in_available_user_domains(&normalized)
+        && pds.get_account_by_handle(&normalized)?.is_some();
+    if normalized == owned_host || is_owned_subdomain_handle {
         return Ok(Json(json!({ "success": true })));
     }
     Err(PdsError::NotFound(format!(
@@ -111,6 +126,8 @@ pub async fn proxy_catchall(
     headers: HeaderMap,
     body: Bytes,
 ) -> PdsResult<Response> {
+    atproto_core::syntax::Nsid::parse(&nsid)
+        .map_err(|_| PdsError::InvalidRequest(format!("invalid XRPC NSID '{nsid}'")))?;
     if is_protected_method(&nsid) {
         return Err(PdsError::InvalidToken(format!(
             "method '{nsid}' is protected and cannot be proxied"

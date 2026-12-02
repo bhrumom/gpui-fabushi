@@ -27,6 +27,10 @@ pub type VerifyingKeyResolver = Arc<dyn Fn(&Did) -> Option<VerifyingKey> + Send 
 /// Pluggable callback verifying custom Bearer tokens (e.g. unified server tokens).
 pub type BearerAuthHook = Arc<dyn Fn(&str) -> Option<Did> + Send + Sync>;
 
+/// Pluggable callback validating HS256 session liveness `(did, jti, scope)` against PDS state.
+pub type SessionValidator =
+    Arc<dyn Fn(&Did, Option<&str>, Option<&str>) -> Result<(), String> + Send + Sync>;
+
 /// Thread-safe registry for DID documents, verifying keys, HS256 secret, and custom bearer hooks.
 #[derive(Clone, Default)]
 pub struct AppViewAuthRegistry {
@@ -40,6 +44,7 @@ struct AuthInner {
     jwt_secret: Option<Vec<u8>>,
     key_resolver: Option<VerifyingKeyResolver>,
     bearer_hook: Option<BearerAuthHook>,
+    session_validator: Option<SessionValidator>,
 }
 
 impl AppViewAuthRegistry {
@@ -71,6 +76,10 @@ impl AppViewAuthRegistry {
 
     pub fn set_bearer_hook(&self, hook: BearerAuthHook) {
         self.inner.write().bearer_hook = Some(hook);
+    }
+
+    pub fn set_session_validator(&self, validator: SessionValidator) {
+        self.inner.write().session_validator = Some(validator);
     }
 
     /// Returns a registered DID document, if any (also used for outbound service discovery).
@@ -194,9 +203,19 @@ impl AppViewAuthRegistry {
                 Ok(iss_did)
             }
             "HS256" => {
-                let secret = self.inner.read().jwt_secret.clone();
+                let (secret, session_validator) = {
+                    let g = self.inner.read();
+                    (g.jwt_secret.clone(), g.session_validator.clone())
+                };
                 if let Some(secret_bytes) = secret {
-                    verify_hs256_access_jwt(h_b64, c_b64, s_b64, &header, &secret_bytes)
+                    verify_hs256_access_jwt(
+                        h_b64,
+                        c_b64,
+                        s_b64,
+                        &header,
+                        &secret_bytes,
+                        session_validator.as_ref(),
+                    )
                 } else if let Some(did) = self.try_bearer_hook(token) {
                     Ok(did)
                 } else {
@@ -238,6 +257,8 @@ struct AccessJwtClaims {
     exp: i64,
     #[serde(default)]
     scope: Option<String>,
+    #[serde(default)]
+    jti: Option<String>,
 }
 
 fn verify_hs256_access_jwt(
@@ -246,6 +267,7 @@ fn verify_hs256_access_jwt(
     s_b64: &str,
     header: &JwtHeader,
     secret: &[u8],
+    session_validator: Option<&SessionValidator>,
 ) -> AppViewResult<Did> {
     if !header.typ.is_empty() && header.typ != "at+jwt" {
         return Err(AppViewError::InvalidToken(format!(
@@ -281,6 +303,11 @@ fn verify_hs256_access_jwt(
     if claims.exp < Utc::now().timestamp() {
         return Err(AppViewError::ExpiredToken("JWT has expired".to_owned()));
     }
-    Did::parse(&claims.sub)
-        .map_err(|_| AppViewError::InvalidToken(format!("invalid JWT sub DID '{}'", claims.sub)))
+    let did = Did::parse(&claims.sub)
+        .map_err(|_| AppViewError::InvalidToken(format!("invalid JWT sub DID '{}'", claims.sub)))?;
+    if let Some(validator) = session_validator {
+        validator(&did, claims.jti.as_deref(), claims.scope.as_deref())
+            .map_err(AppViewError::InvalidToken)?;
+    }
+    Ok(did)
 }

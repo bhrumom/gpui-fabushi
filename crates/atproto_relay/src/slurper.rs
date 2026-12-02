@@ -69,7 +69,9 @@ impl Slurper {
 }
 
 async fn run_host_slurper(service: RelayService, hostname: String) {
+    const MAX_UNTRUSTED_FAILURES: u32 = 8;
     let mut backoff_ms: u64 = 200;
+    let mut consecutive_failures: u32 = 0;
 
     loop {
         let host_record = match service.store().get_host(&hostname) {
@@ -98,9 +100,32 @@ async fn run_host_slurper(service: RelayService, hostname: String) {
             host_record.last_seq
         );
 
+        if let Err(err) =
+            crate::security::validate_outbound_url_with_dns(&ws_url, service.config().dev_mode)
+                .await
+        {
+            tracing::warn!(
+                host = %hostname,
+                error = %err,
+                "blocked or unresolvable upstream PDS host in slurper DNS-SSRF guard"
+            );
+            let _ = service.store().update_host_status(&hostname, HostStatus::Offline);
+            if matches!(err, crate::error::RelayError::InvalidRequest(_)) {
+                return;
+            }
+            consecutive_failures = consecutive_failures.saturating_add(1);
+            if !host_record.trusted && consecutive_failures >= MAX_UNTRUSTED_FAILURES {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+            backoff_ms = (backoff_ms * 2).min(10_000);
+            continue;
+        }
+
         match connect_async(&ws_url).await {
             Ok((mut ws_stream, _)) => {
                 backoff_ms = 200;
+                consecutive_failures = 0;
                 let _ = service.store().update_host_status(&hostname, HostStatus::Active);
 
                 while let Some(frame_res) = ws_stream.next().await {
@@ -209,6 +234,10 @@ async fn run_host_slurper(service: RelayService, hostname: String) {
                     && cur.status != HostStatus::Banned
                 {
                     let _ = service.store().update_host_status(&hostname, HostStatus::Offline);
+                }
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                if !host_record.trusted && consecutive_failures >= MAX_UNTRUSTED_FAILURES {
+                    return;
                 }
             }
         }

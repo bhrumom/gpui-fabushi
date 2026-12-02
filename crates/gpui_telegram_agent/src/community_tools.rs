@@ -265,15 +265,23 @@ fn validate_optional_slug(obj: &serde_json::Map<String, Value>) -> Result<(), St
 }
 
 fn is_at_uri_prefix(raw: &str) -> bool {
-    raw.len() >= 5 && raw[..5].eq_ignore_ascii_case("at://")
+    raw.as_bytes()
+        .get(..5)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"at://"))
 }
 
 fn is_did_prefix(raw: &str) -> bool {
-    raw.len() >= 4 && raw[..4].eq_ignore_ascii_case("did:")
+    raw.as_bytes()
+        .get(..4)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"did:"))
+}
+
+fn has_disallowed_control_or_whitespace(raw: &str) -> bool {
+    raw.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
 fn validate_at_uri_syntax(field: &str, raw: &str) -> Result<(), String> {
-    if !is_at_uri_prefix(raw) || raw.chars().any(char::is_whitespace) {
+    if !is_at_uri_prefix(raw) || has_disallowed_control_or_whitespace(raw) {
         return Err(format!(
             "Invalid ATProto URI in '{field}': expected 'at://<authority>/<collection>/<rkey>'"
         ));
@@ -288,11 +296,57 @@ fn validate_at_uri_syntax(field: &str, raw: &str) -> Result<(), String> {
             "Invalid ATProto URI in '{field}': expected 'at://<authority>/<collection>/<rkey>'"
         ));
     }
+    for seg in [authority, collection, rkey] {
+        if seg == "."
+            || seg == ".."
+            || seg.contains("..")
+            || seg.contains('\\')
+            || seg.contains('?')
+            || seg.contains('#')
+        {
+            return Err(format!(
+                "Invalid ATProto URI in '{field}': contains forbidden traversal or control syntax"
+            ));
+        }
+    }
+    if is_did_prefix(authority) {
+        validate_did_syntax(field, authority)?;
+    } else if !authority.is_ascii()
+        || authority.starts_with('.')
+        || authority.ends_with('.')
+        || authority.starts_with('-')
+        || authority.ends_with('-')
+    {
+        return Err(format!(
+            "Invalid ATProto URI authority in '{field}': expected valid DID or ASCII handle"
+        ));
+    }
+    if !collection.is_ascii()
+        || !collection.contains('.')
+        || collection.starts_with('.')
+        || collection.ends_with('.')
+        || !collection
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    {
+        return Err(format!(
+            "Invalid ATProto collection NSID in '{field}'"
+        ));
+    }
+    if rkey.len() > 512
+        || !rkey
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'~' | b'-'))
+    {
+        return Err(format!(
+            "Invalid ATProto record key in '{field}'"
+        ));
+    }
     Ok(())
 }
 
 fn validate_did_syntax(field: &str, raw: &str) -> Result<(), String> {
-    if !raw.starts_with("did:") || raw.chars().any(char::is_whitespace) {
+    if !raw.starts_with("did:") || has_disallowed_control_or_whitespace(raw) {
         return Err(format!(
             "Invalid ATProto DID in '{field}': expected 'did:<method>:<identifier>'"
         ));
@@ -305,6 +359,14 @@ fn validate_did_syntax(field: &str, raw: &str) -> Result<(), String> {
         || method.is_empty()
         || !method.bytes().all(|b| b.is_ascii_lowercase())
         || ident.is_empty()
+        || ident.contains("..")
+        || ident.contains('/')
+        || ident.contains('\\')
+        || ident.ends_with(':')
+        || ident.ends_with('%')
+        || !ident
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'%'))
     {
         return Err(format!(
             "Invalid ATProto DID in '{field}': expected 'did:<method>:<identifier>'"
@@ -334,6 +396,9 @@ fn validate_optional_did_field(
 }
 
 fn validate_post_or_record_ref(field: &str, raw: &str) -> Result<(), String> {
+    if raw.contains('\0') {
+        return Err(format!("Invalid NUL byte in '{field}'"));
+    }
     if is_at_uri_prefix(raw) {
         validate_at_uri_syntax(field, raw)?;
     }
@@ -341,8 +406,121 @@ fn validate_post_or_record_ref(field: &str, raw: &str) -> Result<(), String> {
 }
 
 fn validate_actor_ref(field: &str, raw: &str) -> Result<(), String> {
+    if raw.contains('\0') {
+        return Err(format!("Invalid NUL byte in '{field}'"));
+    }
     if is_did_prefix(raw) {
         validate_did_syntax(field, raw)?;
+    }
+    Ok(())
+}
+
+const MAX_POST_TITLE_CHARS: usize = 300;
+const MAX_POST_TAGS: usize = 20;
+const MAX_POST_TAG_CHARS: usize = 64;
+const MAX_POLL_QUESTION_CHARS: usize = 300;
+const MIN_POLL_OPTIONS: usize = 2;
+const MAX_POLL_OPTIONS: usize = 6;
+const MAX_POLL_OPTION_CHARS: usize = 140;
+
+fn validate_optional_title_and_tags(obj: &serde_json::Map<String, Value>) -> Result<(), String> {
+    if let Some(title_val) = obj.get("title") {
+        if !title_val.is_null() {
+            let title = title_val
+                .as_str()
+                .ok_or_else(|| "Post 'title' must be a string".to_string())?;
+            if title.contains('\0') {
+                return Err("Post 'title' must not contain NUL bytes".to_string());
+            }
+            let trimmed = title.trim();
+            if trimmed.chars().count() > MAX_POST_TITLE_CHARS {
+                return Err(format!(
+                    "Post title exceeds maximum length ({MAX_POST_TITLE_CHARS} chars)"
+                ));
+            }
+        }
+    }
+    if let Some(tags_val) = obj.get("tags") {
+        if !tags_val.is_null() {
+            let tags = tags_val
+                .as_array()
+                .ok_or_else(|| "Post 'tags' must be an array of strings".to_string())?;
+            if tags.len() > MAX_POST_TAGS {
+                return Err(format!("Post 'tags' exceeds maximum count ({MAX_POST_TAGS})"));
+            }
+            for tag_val in tags {
+                let tag = tag_val
+                    .as_str()
+                    .ok_or_else(|| "Each entry in 'tags' must be a string".to_string())?;
+                if tag.chars().any(char::is_control) {
+                    return Err("Post tags must not contain control characters".to_string());
+                }
+                let trimmed = tag.trim();
+                if trimmed.is_empty() || trimmed.chars().count() > MAX_POST_TAG_CHARS {
+                    return Err(format!(
+                        "Each tag must be 1..={MAX_POST_TAG_CHARS} characters"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_optional_poll(obj: &serde_json::Map<String, Value>) -> Result<(), String> {
+    let Some(poll_val) = obj.get("poll") else {
+        return Ok(());
+    };
+    if poll_val.is_null() {
+        return Ok(());
+    }
+    let poll = poll_val
+        .as_object()
+        .ok_or_else(|| "Post 'poll' must be an object".to_string())?;
+    let question = non_empty_str(poll, &["question"])
+        .ok_or_else(|| "Poll requires a non-empty 'question'".to_string())?;
+    if question.contains('\0') || question.chars().count() > MAX_POLL_QUESTION_CHARS {
+        return Err(format!(
+            "Poll question must be 1..={MAX_POLL_QUESTION_CHARS} characters without NUL bytes"
+        ));
+    }
+    let options = poll
+        .get("options")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "Poll requires an 'options' array".to_string())?;
+    if !(MIN_POLL_OPTIONS..=MAX_POLL_OPTIONS).contains(&options.len()) {
+        return Err(format!(
+            "Poll must have {MIN_POLL_OPTIONS}..={MAX_POLL_OPTIONS} options"
+        ));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for opt_val in options {
+        let opt = opt_val
+            .as_str()
+            .map(str::trim)
+            .ok_or_else(|| "Each poll option must be a string".to_string())?;
+        if opt.is_empty() || opt.contains('\0') || opt.chars().count() > MAX_POLL_OPTION_CHARS {
+            return Err(format!(
+                "Each poll option must be 1..={MAX_POLL_OPTION_CHARS} characters without NUL bytes"
+            ));
+        }
+        if !seen.insert(opt.to_ascii_lowercase()) {
+            return Err("Poll options must be distinct".to_string());
+        }
+    }
+    if let Some(dur_val) = poll.get("duration_secs") {
+        if !dur_val.is_null() {
+            let dur = dur_val
+                .as_i64()
+                .ok_or_else(|| "Poll 'duration_secs' must be an integer".to_string())?;
+            let min_dur = gpui_telegram_community::model::MIN_POLL_DURATION_SECS;
+            let max_dur = gpui_telegram_community::model::MAX_POLL_DURATION_SECS;
+            if dur != 0 && !(min_dur..=max_dur).contains(&dur) {
+                return Err(format!(
+                    "Poll duration_secs must be {min_dur}..={max_dur} seconds"
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -408,6 +586,8 @@ pub fn validate_community_tool_args(spec_name: &str, args: &Value) -> Result<(),
         }
         "community_create_post" => {
             validate_optional_slug(obj)?;
+            validate_optional_title_and_tags(obj)?;
+            validate_optional_poll(obj)?;
             let body = non_empty_str(obj, &["body"])
                 .ok_or_else(|| "community_create_post requires a non-empty 'body'".to_string())?;
             if body.chars().count() > MAX_ARTICLE_BODY_CHARS {
@@ -480,6 +660,7 @@ pub fn validate_community_tool_args(spec_name: &str, args: &Value) -> Result<(),
         }
         "community_quote_post" => {
             validate_optional_slug(obj)?;
+            validate_optional_title_and_tags(obj)?;
             validate_optional_at_uri_field(obj, "at_uri")?;
             let Some(quoted_ref) = non_empty_str(obj, &["quoted_post_id", "post_id", "at_uri"])
             else {

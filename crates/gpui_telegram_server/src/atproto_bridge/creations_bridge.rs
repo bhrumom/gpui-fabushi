@@ -145,9 +145,8 @@ pub async fn on_creation_approved(
         created_at_ms: now_ms,
         updated_at_ms: now_ms,
     });
-    let _ = state.atproto.flush_pds_events().await;
-
-    // Emit DRISL-CBOR ECDSA-signed Ozone label "creation-approved"
+    // Emit DRISL-CBOR ECDSA-signed Ozone label "creation-approved" BEFORE flushing PDS events
+    // so FeedGen's creation approval verifier validates the signed label synchronously on ingest.
     let caller = OzoneCaller::admin(state.atproto.service_did.clone());
     let label_input = EmitEventInput {
         event: ModEvent::Label(ModEventLabel {
@@ -173,6 +172,8 @@ pub async fn on_creation_approved(
         .ozone
         .emit_event(&caller, &label_input)
         .map_err(|e| format!("failed emitting Ozone creation-approved label: {e}"))?;
+
+    let _ = state.atproto.flush_pds_events().await;
 
     // Cross-post Bluesky rich external card from CreatorStudioBot (or owner if bot absent)
     let poster_did = creator_bot_did.unwrap_or_else(|| owner_did.clone());

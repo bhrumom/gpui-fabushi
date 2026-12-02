@@ -75,8 +75,13 @@ pub const fn bsky_composer_can_add_image(current_count: usize) -> bool {
     current_count < BSKY_COMPOSER_MAX_GALLERY_IMAGES
 }
 
-/// Validates a Bluesky post/draft before publish (`empty`, `>300`/`>1000` graphemes, `>4` images,
-/// missing required ALT text, and `>2000` char ALT text).
+/// ATProto maximum UTF-8 byte length for a published Bluesky post (`PostRecord::MAX_TEXT_BYTES`).
+pub const BSKY_COMPOSER_MAX_BYTES: usize = 3_000;
+/// Maximum UTF-8 byte length for a Bluesky draft post.
+pub const BSKY_COMPOSER_MAX_DRAFT_BYTES: usize = 10_000;
+
+/// Validates a Bluesky post/draft before publish (`empty`, `>300`/`>1000` graphemes,
+/// `>3000`/`>10000` UTF-8 bytes, `>4` images, missing required ALT text, and `>2000` char ALT text).
 pub fn bsky_composer_validate_publish(
     text: &str,
     media: &[ComposerMediaDraft],
@@ -104,6 +109,18 @@ pub fn bsky_composer_validate_publish(
             "over_1000_draft_graphemes"
         } else {
             "over_300_graphemes"
+        });
+    }
+    let max_b = if is_draft {
+        BSKY_COMPOSER_MAX_DRAFT_BYTES
+    } else {
+        BSKY_COMPOSER_MAX_BYTES
+    };
+    if text.len() > max_b {
+        return Err(if is_draft {
+            "over_10000_draft_bytes"
+        } else {
+            "over_3000_bytes"
         });
     }
     for m in attached {

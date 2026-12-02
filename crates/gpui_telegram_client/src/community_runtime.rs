@@ -12,6 +12,7 @@ mod facade_ops;
 mod local_bots;
 mod local_ops;
 
+pub use bsky_facade_ops::merge_bsky_preference_entry;
 pub use bsky_local_store::CreateBskyPostOptions;
 
 use crate::net::api_atproto::{AcceptLabelerSpec, AtProtoSessionState};
@@ -406,6 +407,15 @@ impl LocalCommunityRuntime {
         Ok(())
     }
 
+    pub(crate) fn ensure_local_read_allowed(&self) -> Result<()> {
+        if self.bound_user_id.read().is_none() && self.persisted_owner_user_id.read().is_some() {
+            return Err(TelegramError::PermissionDenied(
+                "Sign in required before reading an account-owned community database".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn mark_guest_dirty_if_unbound(&self) {
         if self.bound_user_id.read().is_none() {
             let _ = self
@@ -495,6 +505,7 @@ pub(crate) struct CommunityClientInner {
     pub(crate) atproto_base_url: RwLock<Option<String>>,
     pub(crate) atproto_session: Arc<RwLock<Option<AtProtoSessionState>>>,
     pub(crate) atproto_refresh_lock: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) atproto_prefs_lock: Arc<tokio::sync::Mutex<()>>,
     pub(crate) accepted_labelers: RwLock<Vec<AcceptLabelerSpec>>,
     pub(crate) last_repo_rev: RwLock<Option<String>>,
 }
@@ -524,6 +535,7 @@ impl CommunityClientFacade {
                 atproto_base_url: RwLock::new(None),
                 atproto_session: Arc::new(RwLock::new(None)),
                 atproto_refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
+                atproto_prefs_lock: Arc::new(tokio::sync::Mutex::new(())),
                 accepted_labelers: RwLock::new(Vec::new()),
                 last_repo_rev: RwLock::new(None),
             }),

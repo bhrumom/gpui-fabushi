@@ -114,6 +114,109 @@ fn parse_cf_visitor_scheme(headers: &HeaderMap) -> Option<&'static str> {
     }
 }
 
+fn extract_hostname_only(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('@')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let (ip, tail) = rest.split_once(']')?;
+        if let Some(port_s) = tail.strip_prefix(':') {
+            port_s.parse::<u16>().ok()?;
+        } else if !tail.is_empty() {
+            return None;
+        }
+        return Some(ip.to_ascii_lowercase());
+    }
+    let host_part = if let Some((h, port_s)) = trimmed.rsplit_once(':') {
+        port_s.parse::<u16>().ok()?;
+        h
+    } else {
+        trimmed
+    };
+    let clean = host_part.trim_end_matches('.').to_ascii_lowercase();
+    (!clean.is_empty()).then_some(clean)
+}
+
+fn url_hostname_lower(raw_url: &str) -> Option<String> {
+    url::Url::parse(raw_url.trim())
+        .ok()?
+        .host_str()
+        .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+        .filter(|h| !h.is_empty())
+}
+
+fn is_trusted_public_host(candidate: &str, state: &AppState) -> bool {
+    let Some(host_only) = extract_hostname_only(candidate) else {
+        return false;
+    };
+
+    // Official production Cloudflare gateway hosts
+    if matches!(host_only.as_str(), "connect.ombhrum.com" | "mcp.ombhrum.com") {
+        return true;
+    }
+
+    // Local/test bind hosts ONLY when running in dev/local/in-memory mode
+    let allow_local = state.atproto.dev_mode
+        || state.config.is_in_memory()
+        || matches!(state.config.host.as_str(), "127.0.0.1" | "localhost" | "::1");
+    if allow_local && matches!(host_only.as_str(), "localhost" | "127.0.0.1" | "::1") {
+        return true;
+    }
+
+    let pds_host = state
+        .atproto
+        .pds_hostname
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if !pds_host.is_empty() && host_only == pds_host {
+        return true;
+    }
+
+    for configured_url in [
+        Some(state.atproto.public_url.as_str()),
+        Some(state.config.normalized_public_base_url()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if url_hostname_lower(configured_url).as_deref() == Some(host_only.as_str()) {
+            return true;
+        }
+    }
+
+    for env_key in ["PDS_PUBLIC_URL", "PUBLIC_BASE_URL", "MCP_PUBLIC_BASE_URL"] {
+        if let Ok(val) = std::env::var(env_key)
+            && url_hostname_lower(&val).as_deref() == Some(host_only.as_str())
+        {
+            return true;
+        }
+    }
+
+    if let Ok(env_host) = std::env::var("PDS_HOSTNAME")
+        && env_host.trim().trim_end_matches('.').eq_ignore_ascii_case(&host_only)
+    {
+        return true;
+    }
+
+    if let Ok(extra) = std::env::var("TRUSTED_PUBLIC_HOSTS") {
+        for item in extra.split(',') {
+            if extract_hostname_only(item).as_deref() == Some(host_only.as_str()) {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
 pub fn resolve_public_base_url(headers: &HeaderMap, state: &AppState) -> String {
     // Prefer X-Fabushi-Forwarded-Proto because Cloudflare Workers overwrites X-Forwarded-Proto
     // when fetching a plaintext HTTP origin.
@@ -131,7 +234,7 @@ pub fn resolve_public_base_url(headers: &HeaderMap, state: &AppState) -> String 
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.split(',').next())
         .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.contains('/') && !s.chars().any(char::is_whitespace));
+        .filter(|s| is_trusted_public_host(s, state));
 
     if let Some(fh) = forwarded_host {
         let proto = forwarded_proto.unwrap_or("http");
@@ -151,9 +254,11 @@ pub fn resolve_public_base_url(headers: &HeaderMap, state: &AppState) -> String 
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.split(',').next())
         .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.contains('/') && !s.chars().any(char::is_whitespace));
+        .filter(|s| is_trusted_public_host(s, state));
     if let Some(h) = host {
         format!("{proto}://{h}")
+    } else if !state.atproto.public_url.trim().is_empty() {
+        state.atproto.public_url.trim_end_matches('/').to_string()
     } else if let Ok(env_pub) = std::env::var("PUBLIC_BASE_URL") {
         let trimmed = env_pub.trim().trim_end_matches('/');
         if !trimmed.is_empty() {

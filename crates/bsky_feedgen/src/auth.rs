@@ -24,6 +24,10 @@ type HmacSha256 = Hmac<Sha256>;
 /// Pluggable callback resolving an account DID to its `#atproto` [`VerifyingKey`].
 pub type FeedGenKeyResolver = Arc<dyn Fn(&Did) -> Option<VerifyingKey> + Send + Sync>;
 
+/// Pluggable callback validating HS256 session liveness `(did, jti, scope)` against PDS state.
+pub type SessionValidator =
+    Arc<dyn Fn(&Did, Option<&str>, Option<&str>) -> Result<(), String> + Send + Sync>;
+
 /// Thread-safe registry of DID documents, verifying keys, and HS256 JWT secret.
 #[derive(Clone, Default)]
 pub struct FeedGenAuthRegistry {
@@ -37,6 +41,7 @@ struct AuthInner {
     jwt_secret: Option<Vec<u8>>,
     allow_dev_access_jwt: bool,
     key_resolver: Option<FeedGenKeyResolver>,
+    session_validator: Option<SessionValidator>,
 }
 
 impl FeedGenAuthRegistry {
@@ -64,6 +69,10 @@ impl FeedGenAuthRegistry {
 
     pub fn set_jwt_secret(&self, secret: Vec<u8>) {
         self.inner.write().jwt_secret = Some(secret);
+    }
+
+    pub fn set_session_validator(&self, validator: SessionValidator) {
+        self.inner.write().session_validator = Some(validator);
     }
 
     fn resolve_verifying_key(&self, did: &Did) -> Option<VerifyingKey> {
@@ -172,9 +181,13 @@ impl FeedGenAuthRegistry {
                 Ok(iss_did)
             }
             "HS256" => {
-                let (allow, secret) = {
+                let (allow, secret, session_validator) = {
                     let g = self.inner.read();
-                    (g.allow_dev_access_jwt, g.jwt_secret.clone())
+                    (
+                        g.allow_dev_access_jwt,
+                        g.jwt_secret.clone(),
+                        g.session_validator.clone(),
+                    )
                 };
                 if !allow {
                     return Err(FeedGenError::InvalidToken(
@@ -184,7 +197,14 @@ impl FeedGenAuthRegistry {
                 let secret_bytes = secret.ok_or_else(|| {
                     FeedGenError::InvalidToken("HS256 JWT secret not configured".to_owned())
                 })?;
-                verify_hs256_access_jwt(h_b64, c_b64, s_b64, &header, &secret_bytes)
+                verify_hs256_access_jwt(
+                    h_b64,
+                    c_b64,
+                    s_b64,
+                    &header,
+                    &secret_bytes,
+                    session_validator.as_ref(),
+                )
             }
             other => Err(FeedGenError::InvalidToken(format!(
                 "unsupported JWT algorithm '{other}'"
@@ -211,6 +231,8 @@ struct AccessJwtClaims {
     exp: i64,
     #[serde(default)]
     scope: Option<String>,
+    #[serde(default)]
+    jti: Option<String>,
 }
 
 fn verify_hs256_access_jwt(
@@ -219,6 +241,7 @@ fn verify_hs256_access_jwt(
     s_b64: &str,
     header: &JwtHeader,
     secret: &[u8],
+    session_validator: Option<&SessionValidator>,
 ) -> FeedGenResult<Did> {
     if !header.typ.is_empty() && header.typ != "at+jwt" {
         return Err(FeedGenError::InvalidToken(format!(
@@ -253,7 +276,12 @@ fn verify_hs256_access_jwt(
     if claims.exp < Utc::now().timestamp() {
         return Err(FeedGenError::ExpiredToken("JWT has expired".to_owned()));
     }
-    Did::parse(&claims.sub).map_err(|_| {
+    let did = Did::parse(&claims.sub).map_err(|_| {
         FeedGenError::InvalidToken(format!("invalid JWT sub DID '{}'", claims.sub))
-    })
+    })?;
+    if let Some(validator) = session_validator {
+        validator(&did, claims.jti.as_deref(), claims.scope.as_deref())
+            .map_err(FeedGenError::InvalidToken)?;
+    }
+    Ok(did)
 }

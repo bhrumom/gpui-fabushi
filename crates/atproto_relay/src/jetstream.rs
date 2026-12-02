@@ -200,6 +200,9 @@ pub fn compress_jetstream_payload(
     }
 }
 
+/// Maximum decompressed Jetstream payload size (16 MiB) guarding against zstd zip-bombs.
+pub const MAX_JETSTREAM_DECOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
+
 /// Decompresses a zstd-encoded Jetstream binary WebSocket payload (with optional shared dictionary).
 pub fn decompress_jetstream_payload(
     compressed: &[u8],
@@ -210,11 +213,25 @@ pub fn decompress_jetstream_payload(
             RelayError::Internal(format!("zstd dict decompressor init failed: {e}"))
         })?;
         decomp
-            .decompress(compressed, 16 * 1024 * 1024)
+            .decompress(compressed, MAX_JETSTREAM_DECOMPRESSED_BYTES)
             .map_err(|e| RelayError::InvalidRequest(format!("zstd dict decompress failed: {e}")))
     } else {
-        zstd::stream::decode_all(compressed)
-            .map_err(|e| RelayError::InvalidRequest(format!("zstd decompress failed: {e}")))
+        use std::io::Read;
+        let decoder = zstd::stream::read::Decoder::new(compressed)
+            .map_err(|e| RelayError::InvalidRequest(format!("zstd decoder init failed: {e}")))?;
+        let cap = (MAX_JETSTREAM_DECOMPRESSED_BYTES + 1) as u64;
+        let mut out = Vec::new();
+        decoder
+            .take(cap)
+            .read_to_end(&mut out)
+            .map_err(|e| RelayError::InvalidRequest(format!("zstd decompress failed: {e}")))?;
+        if out.len() > MAX_JETSTREAM_DECOMPRESSED_BYTES {
+            return Err(RelayError::InvalidRequest(format!(
+                "zstd decompressed payload exceeds {} byte limit",
+                MAX_JETSTREAM_DECOMPRESSED_BYTES
+            )));
+        }
+        Ok(out)
     }
 }
 

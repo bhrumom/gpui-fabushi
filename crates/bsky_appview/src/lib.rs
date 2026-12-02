@@ -21,7 +21,7 @@ pub mod store;
 pub mod trending;
 pub mod types;
 
-pub use auth::{AppViewAuthRegistry, BearerAuthHook, VerifyingKeyResolver};
+pub use auth::{AppViewAuthRegistry, BearerAuthHook, SessionValidator, VerifyingKeyResolver};
 pub use config::AppViewConfig;
 pub use error::{AppViewError, AppViewResult};
 pub use labelers::{

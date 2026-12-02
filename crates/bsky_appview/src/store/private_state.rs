@@ -582,6 +582,32 @@ impl AppViewStore {
         })
     }
 
+    pub fn list_unread_notifications(
+        &self,
+        viewer: &Did,
+        seen_at_ms_override: Option<i64>,
+    ) -> AppViewResult<Vec<NotificationRow>> {
+        let seen_ms = match seen_at_ms_override {
+            Some(ms) => ms,
+            None => self
+                .get_notification_seen(viewer)?
+                .map(|(_, ms)| ms)
+                .unwrap_or(i64::MIN),
+        };
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, recipient_did, uri, cid, author_did, reason, reason_subject, record_json, indexed_at, indexed_at_ms
+                 FROM notifications
+                 WHERE recipient_did = ?1 AND indexed_at_ms > ?2
+                 ORDER BY indexed_at_ms DESC, id DESC",
+            )?;
+            let rows = stmt
+                .query_map(params![viewer.as_str(), seen_ms], map_notif_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
     pub fn count_unread_notifications(
         &self,
         viewer: &Did,

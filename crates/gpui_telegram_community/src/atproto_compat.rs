@@ -212,7 +212,11 @@ pub fn extract_atproto_mention_handles(text: &str) -> Vec<String> {
 
 fn normalize_at_uri_key(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.len() < 5 || !trimmed[..5].eq_ignore_ascii_case("at://") {
+    if !trimmed
+        .as_bytes()
+        .get(..5)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"at://"))
+    {
         return None;
     }
     let body = trimmed[5..].trim_end_matches('/');
@@ -226,7 +230,11 @@ fn normalize_at_uri_key(raw: &str) -> Option<String> {
     if auth.is_empty() {
         return None;
     }
-    let norm_auth = if auth.len() >= 4 && auth[..4].eq_ignore_ascii_case("did:") {
+    let norm_auth = if auth
+        .as_bytes()
+        .get(..4)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"did:"))
+    {
         let mut parts = auth.splitn(3, ':');
         match (parts.next(), parts.next(), parts.next()) {
             (Some(_), Some(method), Some(id)) if !method.is_empty() && !id.is_empty() => {
@@ -499,5 +507,30 @@ mod tests {
         let norm_long = normalize_atproto_rkey_from_id(&overlong);
         assert_valid_rkey(&norm_long);
         assert_eq!(norm_long.len(), MAX_ATPROTO_RKEY_BYTES);
+    }
+
+    #[test]
+    fn canonical_bot_thread_key_multibyte_utf8_cjk_emoji_no_panic() {
+        assert_eq!(canonical_bot_thread_key(Some("中文帖子"), None), "中文帖子");
+        assert_eq!(canonical_bot_thread_key(None, Some("帖子123")), "post:帖子123");
+        assert_eq!(
+            canonical_bot_thread_key(Some("at://中文/app.bsky.feed.post/1"), None),
+            "at://中文/app.bsky.feed.post/1"
+        );
+        assert_eq!(canonical_bot_thread_key(Some("ab🚀"), None), "ab🚀");
+        assert_eq!(canonical_bot_thread_key(Some("小红书"), None), "小红书");
+        assert_eq!(canonical_bot_thread_key(Some("你好世界"), None), "你好世界");
+
+        // Case-normalized AT-URI parity remains intact alongside multi-byte safety
+        assert_eq!(
+            canonical_bot_thread_key(
+                Some("AT://DID:PLC:abc123/app.bsky.feed.post/3k2xyz/"),
+                None
+            ),
+            canonical_bot_thread_key(
+                None,
+                Some("at://did:plc:abc123/app.bsky.feed.post/3k2xyz")
+            )
+        );
     }
 }

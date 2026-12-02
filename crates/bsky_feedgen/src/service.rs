@@ -19,23 +19,30 @@ use atproto_core::lexicon::com_atproto::label::RecordLabels;
 use atproto_core::lexicon::com_atproto::sync::{JetstreamEvent, JetstreamEventKind};
 use atproto_core::lexicon::fabushi_bot::{
     BOT_DECLARATION_COLLECTION, BotDeclaration, CREATION_ITEM_COLLECTION, CreationItem,
+    CreationReviewStatus,
 };
 use atproto_core::syntax::{AtUri, Did, DidDocument};
+use parking_lot::RwLock;
 
 use crate::algos::{
     BuiltInFeedKind, CustomFeedSpec, infer_custom_feed_spec, run_bot_showcase, run_custom_feed,
     run_discover, run_popular_with_friends, run_topic_feed,
 };
-use crate::auth::{FeedGenAuthRegistry, FeedGenKeyResolver};
+use crate::auth::{FeedGenAuthRegistry, FeedGenKeyResolver, SessionValidator};
 use crate::config::FeedGenConfig;
 use crate::error::{FeedGenError, FeedGenResult};
 use crate::math::{blend_interest_vector, embed_text_64, interaction_affinity_delta};
 use crate::store::{FeedGenStore, IndexedPost};
 
+/// Pluggable callback verifying that an `app.fabushi.creation.item` AT-URI carries a valid
+/// cryptographically signed Ozone `"creation-approved"` label before surfacing in FeedGen.
+pub type CreationApprovalVerifier = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 struct FeedGenInner {
     config: FeedGenConfig,
     store: FeedGenStore,
     auth: FeedGenAuthRegistry,
+    creation_approval_verifier: RwLock<Option<CreationApprovalVerifier>>,
 }
 
 /// Cloneable Bluesky Custom Feed Generator service handle (`BSKY-F14`).
@@ -60,6 +67,7 @@ impl FeedGenService {
                 config,
                 store,
                 auth,
+                creation_approval_verifier: RwLock::new(None),
             }),
         })
     }
@@ -95,6 +103,21 @@ impl FeedGenService {
 
     pub fn set_jwt_secret(&self, secret: Vec<u8>) {
         self.inner.auth.set_jwt_secret(secret);
+    }
+
+    pub fn set_session_validator(&self, validator: SessionValidator) {
+        self.inner.auth.set_session_validator(validator);
+    }
+
+    pub fn set_creation_approval_verifier(&self, verifier: CreationApprovalVerifier) {
+        *self.inner.creation_approval_verifier.write() = Some(verifier);
+    }
+
+    fn is_creation_approved_by_labeler(&self, uri: &str) -> bool {
+        match self.inner.creation_approval_verifier.read().as_ref() {
+            Some(verifier) => verifier(uri),
+            None => true,
+        }
     }
 
     pub fn authenticate_optional(
@@ -209,7 +232,10 @@ impl FeedGenService {
                         .as_ref()
                         .map(|ls| ls.iter().map(|l| l.as_str().to_owned()).collect())
                         .unwrap_or_default();
-                    let (has_media, quote_uri, is_creation_ref) = inspect_post_embed(&rec, &tags);
+                    let has_creation_verifier =
+                        self.inner.creation_approval_verifier.read().is_some();
+                    let (has_media, quote_uri, is_creation_ref) =
+                        inspect_post_embed(&rec, &tags, has_creation_verifier);
                     let (reply_root_uri, reply_parent_uri) = match &rec.reply {
                         Some(r) => (
                             Some(r.root.uri.as_str().to_owned()),
@@ -344,6 +370,12 @@ impl FeedGenService {
                 } else if let Some(val) = &commit.record
                     && let Ok(item) = serde_json::from_value::<CreationItem>(val.clone())
                 {
+                    if item.review_status != CreationReviewStatus::Approved
+                        || !self.is_creation_approved_by_labeler(&uri_str)
+                    {
+                        let _ = self.inner.store.delete_creation_item(&uri_str);
+                        return Ok(());
+                    }
                     let kind_str = serde_json::to_string(&item.kind)
                         .unwrap_or_else(|_| "\"app\"".to_owned())
                         .trim_matches('"')
@@ -573,13 +605,18 @@ fn extract_post_tags(rec: &PostRecord) -> Vec<String> {
     tags
 }
 
-fn inspect_post_embed(rec: &PostRecord, tags: &[String]) -> (bool, Option<String>, bool) {
+fn inspect_post_embed(
+    rec: &PostRecord,
+    tags: &[String],
+    has_creation_verifier: bool,
+) -> (bool, Option<String>, bool) {
     let mut has_media = false;
     let mut quote_uri: Option<String> = None;
-    let mut is_creation_ref = tags
-        .iter()
-        .any(|t| t == "creation" || t == "ai-creation" || t == "bot-creation")
-        || rec.text.contains(CREATION_ITEM_COLLECTION);
+    let mut is_creation_ref = !has_creation_verifier
+        && (tags
+            .iter()
+            .any(|t| t == "creation" || t == "ai-creation" || t == "bot-creation")
+            || rec.text.contains(CREATION_ITEM_COLLECTION));
 
     if let Some(embed) = &rec.embed {
         match embed {
@@ -588,15 +625,16 @@ fn inspect_post_embed(rec: &PostRecord, tags: &[String]) -> (bool, Option<String
             }
             RecordEmbed::External(ext) => {
                 has_media = true;
-                if ext.external.uri.contains("/creations/")
-                    || ext.external.uri.contains(CREATION_ITEM_COLLECTION)
+                if !has_creation_verifier
+                    && (ext.external.uri.contains("/creations/")
+                        || ext.external.uri.contains(CREATION_ITEM_COLLECTION))
                 {
                     is_creation_ref = true;
                 }
             }
             RecordEmbed::Record(er) => {
                 let u = er.record.uri.as_str().to_owned();
-                if u.contains(CREATION_ITEM_COLLECTION) {
+                if !has_creation_verifier && u.contains(CREATION_ITEM_COLLECTION) {
                     is_creation_ref = true;
                 }
                 quote_uri = Some(u);
@@ -604,10 +642,11 @@ fn inspect_post_embed(rec: &PostRecord, tags: &[String]) -> (bool, Option<String
             RecordEmbed::RecordWithMedia(rwm) => {
                 has_media = true;
                 let u = rwm.record.record.uri.as_str().to_owned();
-                if u.contains(CREATION_ITEM_COLLECTION) {
+                if !has_creation_verifier && u.contains(CREATION_ITEM_COLLECTION) {
                     is_creation_ref = true;
                 }
-                if let EmbedMedia::External(ext) = &rwm.media
+                if !has_creation_verifier
+                    && let EmbedMedia::External(ext) = &rwm.media
                     && (ext.external.uri.contains("/creations/")
                         || ext.external.uri.contains(CREATION_ITEM_COLLECTION))
                 {

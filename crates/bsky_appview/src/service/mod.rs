@@ -24,7 +24,8 @@ use atproto_pds::PdsService;
 use bsky_feedgen::FeedGenService;
 use bsky_ozone::OzoneService;
 
-use crate::auth::{AppViewAuthRegistry, BearerAuthHook, VerifyingKeyResolver};
+use std::sync::atomic::{AtomicBool, Ordering};
+use crate::auth::{AppViewAuthRegistry, BearerAuthHook, SessionValidator, VerifyingKeyResolver};
 use crate::config::AppViewConfig;
 use crate::error::{AppViewError, AppViewResult};
 use crate::hydration::HydrationCtx;
@@ -56,6 +57,8 @@ pub(crate) struct AppViewInner {
     pub feedgen_services: RwLock<Vec<FeedGenService>>,
     pub blob_providers: RwLock<Vec<Arc<dyn BlobProvider>>>,
     pub memory_blobs: MemoryBlobProvider,
+    pub trusted_verifiers: RwLock<HashSet<Did>>,
+    pub dev_mode: AtomicBool,
 }
 
 impl AppViewService {
@@ -66,6 +69,7 @@ impl AppViewService {
         let auth = AppViewAuthRegistry::new(config.jwt_secret.clone());
         let http_client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| AppViewError::Internal(format!("reqwest client init failed: {e}")))?;
 
@@ -79,6 +83,12 @@ impl AppViewService {
         }
 
         let default_labeler = config.default_labeler();
+        let mut trusted = HashSet::new();
+        trusted.insert(config.service_did.clone());
+        if let Some(ref lbl_did) = config.default_labeler_did {
+            trusted.insert(lbl_did.clone());
+        }
+        let dev_mode = config.service_url.starts_with("http://");
 
         Ok(Self {
             inner: Arc::new(AppViewInner {
@@ -92,6 +102,8 @@ impl AppViewService {
                 feedgen_services: RwLock::new(Vec::new()),
                 blob_providers: RwLock::new(providers),
                 memory_blobs,
+                trusted_verifiers: RwLock::new(trusted),
+                dev_mode: AtomicBool::new(dev_mode),
             }),
         })
     }
@@ -129,7 +141,15 @@ impl AppViewService {
     /// Attaches an in-process `OzoneService` for zero-hop label hydration & `labeler.getServices`.
     pub fn attach_ozone(&self, ozone: OzoneService) {
         let did = ozone.config().service_did.clone();
+        let verifier_did = ozone.config().verifier_did.clone();
         self.inner.auth.register_did_document(ozone.did_document());
+        {
+            let mut tv = self.inner.trusted_verifiers.write();
+            tv.insert(did.clone());
+            if let Some(vd) = verifier_did {
+                tv.insert(vd);
+            }
+        }
         let mut guard = self.inner.ozone_services.write();
         guard.retain(|s| s.config().service_did != did);
         guard.push(ozone);
@@ -153,17 +173,31 @@ impl AppViewService {
         guard.push(feedgen);
     }
 
-    /// Attaches an in-process `PdsService` as the primary blob provider for `/img/{preset}/{did}/{cid}`.
+    /// Attaches an in-process `PdsService` as the authoritative blob provider for `/img/{preset}/{did}/{cid}`.
     pub fn attach_pds_blobs(&self, pds: PdsService) {
-        self.inner
-            .blob_providers
-            .write()
-            .insert(0, Arc::new(PdsBlobProvider::new(pds)));
+        let mut providers = self.inner.blob_providers.write();
+        providers.clear();
+        providers.push(Arc::new(PdsBlobProvider::new(pds)));
+        providers.push(Arc::new(self.inner.memory_blobs.clone()));
     }
 
     /// Prepends a custom [`BlobProvider`] implementation for thumbnail proxy lookups.
     pub fn add_blob_provider(&self, provider: Arc<dyn BlobProvider>) {
         self.inner.blob_providers.write().insert(0, provider);
+    }
+
+    /// Registers a DID as a trusted verifier whose `app.bsky.graph.verification` records confer `"valid"` status.
+    pub fn add_trusted_verifier(&self, did: Did) {
+        self.inner.trusted_verifiers.write().insert(did);
+    }
+
+    /// Configures whether outbound HTTP requests to remote FeedGens/Labelers permit dev `http://` & loopback targets.
+    pub fn set_dev_mode(&self, dev_mode: bool) {
+        self.inner.dev_mode.store(dev_mode, Ordering::Relaxed);
+    }
+
+    pub(crate) fn allow_dev_http(&self) -> bool {
+        self.inner.dev_mode.load(Ordering::Relaxed)
     }
 
     /// Stores a blob in the built-in in-memory blob map (handy for tests and local uploads).
@@ -189,6 +223,10 @@ impl AppViewService {
 
     pub fn set_bearer_hook(&self, hook: BearerAuthHook) {
         self.inner.auth.set_bearer_hook(hook);
+    }
+
+    pub fn set_session_validator(&self, validator: SessionValidator) {
+        self.inner.auth.set_session_validator(validator);
     }
 
     // -----------------------------------------------------------------------
@@ -353,9 +391,15 @@ impl AppViewService {
         source_did: &Did,
         uris: &[String],
     ) -> AppViewResult<Vec<Label>> {
+        let allow_dev_http = self.allow_dev_http();
+        let validated_ep = atproto_pds::proxy::validate_outbound_url(endpoint, allow_dev_http)
+            .map_err(|e| AppViewError::InvalidRequest(format!("SSRF blocked labeler endpoint: {e}")))?;
+        atproto_pds::proxy::validate_resolved_host_ssrf(&validated_ep, allow_dev_http)
+            .await
+            .map_err(|e| AppViewError::InvalidRequest(format!("SSRF blocked labeler host: {e}")))?;
         let mut url = url::Url::parse(&format!(
             "{}/xrpc/com.atproto.label.queryLabels",
-            endpoint.trim_end_matches('/')
+            validated_ep.as_str().trim_end_matches('/')
         ))
         .map_err(|e| AppViewError::Internal(format!("invalid labeler endpoint: {e}")))?;
         {
@@ -411,6 +455,7 @@ impl AppViewService {
             service_url: &self.inner.config.service_url,
             viewer,
             labels,
+            trusted_verifiers: self.inner.trusted_verifiers.read().clone(),
         }
     }
 
@@ -438,12 +483,39 @@ impl AppViewService {
     // -----------------------------------------------------------------------
 
     /// Fetches a blob across attached `BlobProvider`s and encodes it for `preset` using `image 0.25`.
+    /// Enforces Ozone `!takedown`/`!suspend` redaction on the author DID & blob before serving.
     pub async fn fetch_and_render_image(
         &self,
         preset: ImagePreset,
         did: &Did,
         cid: &CidV1,
     ) -> AppViewResult<(String, Vec<u8>)> {
+        if let Some(actor) = self.inner.store.get_actor(did.as_str())?
+            && (!actor.active
+                || matches!(
+                    actor.status.as_deref(),
+                    Some("takendown" | "deactivated" | "suspended" | "deleted")
+                ))
+        {
+            return Err(AppViewError::NotFound(format!(
+                "blob unavailable for inactive or takendown did='{did}'"
+            )));
+        }
+        let accepted = self.resolve_accepted_labelers(None)?;
+        if !accepted.is_empty() {
+            let cid_str = cid.to_string();
+            let blob_key = format!("{did}/{cid_str}");
+            let subjects = vec![did.to_string(), cid_str.clone(), blob_key.clone()];
+            let label_ctx = self.build_label_context(accepted, &subjects).await?;
+            if label_ctx.is_redacted(did.as_str())
+                || label_ctx.is_redacted(&cid_str)
+                || label_ctx.is_redacted(&blob_key)
+            {
+                return Err(AppViewError::NotFound(format!(
+                    "blob redacted for did='{did}' cid='{cid}'"
+                )));
+            }
+        }
         let providers = self.inner.blob_providers.read().clone();
         for provider in providers {
             if let Some((_mime, bytes)) = provider.fetch_blob(did, cid).await? {

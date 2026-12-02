@@ -201,11 +201,15 @@ impl BskyUserModerationPrefsState {
         true
     }
 
-    /// Subscribes to a labeler DID enforcing `BSKY_MODERATION_LABELER_CAP` (`20`).
+    /// Subscribes to a validated labeler DID enforcing `BSKY_MODERATION_LABELER_CAP` (`20`)
+    /// with case-insensitive deduplication.
     pub fn subscribe_labeler(&mut self, did: String) -> Result<usize, String> {
         let trimmed = did.trim();
         if trimmed.is_empty() {
             return Err("Labeler DID cannot be empty".to_string());
+        }
+        if atproto_core::syntax::Did::parse(trimmed).is_err() {
+            return Err(format!("Invalid ATProto labeler DID: '{trimmed}'"));
         }
         if self
             .subscribed_labelers
@@ -1719,7 +1723,7 @@ impl CommunityWorkspace {
             let pref = Preferences::AdultContentPref(AdultContentPref { enabled });
             cx.spawn(async move |_weak: WeakEntity<Self>, _app: &mut AsyncApp| {
                 let _ = run_on_community_tokio(&handle, async move {
-                    let _ = facade.bsky_put_preferences(vec![pref]).await;
+                    let _ = facade.bsky_upsert_preference_entry(pref).await;
                 })
                 .await;
             })
@@ -1752,7 +1756,7 @@ impl CommunityWorkspace {
             });
             cx.spawn(async move |_weak: WeakEntity<Self>, _app: &mut AsyncApp| {
                 let _ = run_on_community_tokio(&handle, async move {
-                    let _ = facade.bsky_put_preferences(vec![pref]).await;
+                    let _ = facade.bsky_upsert_preference_entry(pref).await;
                 })
                 .await;
             })
@@ -1842,9 +1846,9 @@ impl CommunityWorkspace {
         cx.spawn(async move |_weak: WeakEntity<Self>, _app: &mut AsyncApp| {
             let _ = run_on_community_tokio(&handle, async move {
                 let _ = facade
-                    .bsky_put_preferences(vec![Preferences::MutedWordsPref(MutedWordsPref {
+                    .bsky_upsert_preference_entry(Preferences::MutedWordsPref(MutedWordsPref {
                         items,
-                    })])
+                    }))
                     .await;
             })
             .await;

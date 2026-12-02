@@ -476,6 +476,11 @@ fn authenticate_creation_reviewer(
                 ))
             }
         }
+        Err(bsky_ozone::OzoneError::Forbidden(msg)) => Err(err_resp(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            &msg,
+        )),
         Err(_) => Err(err_resp(
             StatusCode::UNAUTHORIZED,
             "invalid_token",

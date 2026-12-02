@@ -61,8 +61,11 @@ pub async fn get_unread_count(
     raw_query: RawQuery,
 ) -> AppViewResult<Response> {
     let viewer = auth_required(&svc, &headers, "app.bsky.notification.getUnreadCount")?;
+    let labelers = accept_labelers(&svc, &headers)?;
     let q = QueryParams::parse(raw_query);
-    let out = svc.get_unread_count(&viewer, q.get("seenAt"))?;
+    let out = svc
+        .get_unread_count(&viewer, q.get("seenAt"), labelers)
+        .await?;
     Ok((StatusCode::OK, Json(out)).into_response())
 }
 

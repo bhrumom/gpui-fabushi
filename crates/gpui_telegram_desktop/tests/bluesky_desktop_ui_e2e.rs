@@ -790,3 +790,264 @@ fn bsky_f30_atproto_settings_bot_studio_ime_escape_and_shell_bridge() {
     assert_eq!(hub.legacy_blue_pill_count, 0);
     assert_eq!(bluesky_ui_probe::m6_screens::scan_desktop_allow_dead_code_count(), 0);
 }
+
+#[test]
+fn t5_f02_content_hider_multi_label_takedown_and_show_pref() {
+    use gpui_telegram_desktop::views::community::BskyLabelVisibilityPref;
+
+    // Attack 1: Prepending self-label "sexual" before Ozone "!takedown" with is_revealed=true
+    // MUST still return hidden=true, no_override=true for "!takedown"!
+    let mixed = vec![
+        BskyPostLabel {
+            val: "sexual".to_string(),
+            src_did: "did:plc:author1".to_string(),
+            labeler_name: "the author".to_string(),
+            no_override: false,
+            is_self_label: true,
+        },
+        BskyPostLabel {
+            val: "!takedown".to_string(),
+            src_did: "did:plc:ozone1".to_string(),
+            labeler_name: "Ozone".to_string(),
+            no_override: false,
+            is_self_label: false,
+        },
+    ];
+    let dec1 = evaluate_bsky_content_hider(&mixed, &HashMap::new(), true)
+        .expect("mixed labels must produce ContentHider decision");
+    assert!(dec1.hidden, "Attack 1: !takedown must remain hidden even when is_revealed=true");
+    assert!(dec1.no_override, "Attack 1: !takedown must force no_override=true");
+    assert!(!dec1.revealed);
+    assert_eq!(dec1.label_val, "!takedown");
+
+    // Attack 2: !takedown / !hide with no_override=false + viewer pref "ignore" or "show" MUST still hide!
+    for forced_val in ["!takedown", "!hide", "!TAKEDOWN", "!HIDE"] {
+        let lbls = vec![BskyPostLabel {
+            val: forced_val.to_string(),
+            src_did: "did:plc:ozone1".to_string(),
+            labeler_name: "Ozone".to_string(),
+            no_override: false,
+            is_self_label: false,
+        }];
+        let mut prefs = HashMap::new();
+        prefs.insert(forced_val.to_string(), "ignore".to_string());
+        prefs.insert(forced_val.to_ascii_lowercase(), "show".to_string());
+        let dec = evaluate_bsky_content_hider(&lbls, &prefs, true)
+            .expect("forced label must never be skipped by ignore/show");
+        assert!(dec.hidden && dec.no_override && !dec.revealed);
+    }
+
+    // Attack 3: toggle_bsky_content_hider_reveal MUST return false on !takedown/!hide even when no_override=false
+    let mut st = CommunityWorkspaceState::default();
+    st.bsky_post_overlay_mut("p_td").labels = vec![BskyPostLabel {
+        val: "!takedown".to_string(),
+        src_did: "did:plc:ozone1".to_string(),
+        labeler_name: "Ozone".to_string(),
+        no_override: false,
+        is_self_label: false,
+    }];
+    assert!(!st.toggle_bsky_content_hider_reveal("p_td"));
+    assert!(!st.is_bsky_hider_revealed("p_td"));
+
+    st.bsky_post_overlay_mut("p_hd").labels = vec![BskyPostLabel {
+        val: "!HIDE".to_string(),
+        src_did: "did:plc:ozone1".to_string(),
+        labeler_name: "Ozone".to_string(),
+        no_override: false,
+        is_self_label: false,
+    }];
+    assert!(!st.toggle_bsky_content_hider_reveal("p_hd"));
+    assert!(!st.is_bsky_hider_revealed("p_hd"));
+
+    // Attack 4: BskyLabelVisibilityPref::Show ("show") un-hides warnable label ("sexual") without un-hiding !takedown
+    let mut show_prefs = HashMap::new();
+    show_prefs.insert(
+        "sexual".to_string(),
+        BskyLabelVisibilityPref::Show.as_pref_str().to_string(),
+    );
+    show_prefs.insert(
+        "!takedown".to_string(),
+        BskyLabelVisibilityPref::Show.as_pref_str().to_string(),
+    );
+    let warn_only = vec![BskyPostLabel {
+        val: "sexual".to_string(),
+        src_did: "did:plc:ozone1".to_string(),
+        labeler_name: "Ozone".to_string(),
+        no_override: false,
+        is_self_label: false,
+    }];
+    assert!(
+        evaluate_bsky_content_hider(&warn_only, &show_prefs, false).is_none(),
+        "BskyLabelVisibilityPref::Show must allow viewing non-forced warnable label"
+    );
+    let mixed_with_show = evaluate_bsky_content_hider(&mixed, &show_prefs, true)
+        .expect("!takedown must still block even when both sexual and !takedown have Show pref");
+    assert!(mixed_with_show.hidden && mixed_with_show.no_override);
+}
+
+#[test]
+fn t5_f02_compact_density_masks_content_hider_takedown() {
+    use gpui_telegram_desktop::views::community::compact_post_preview_text_with_hider;
+    use gpui_telegram_proto::community_contracts::CommunityPostDto;
+
+    let td_labels = vec![BskyPostLabel {
+        val: "!takedown".to_string(),
+        src_did: "did:plc:ozone1".to_string(),
+        labeler_name: "Ozone".to_string(),
+        no_override: false,
+        is_self_label: false,
+    }];
+    let dec = evaluate_bsky_content_hider(&td_labels, &HashMap::new(), true)
+        .expect("!takedown decision");
+    assert!(dec.hidden && dec.no_override);
+
+    // Attack 5: Compact density preview MUST mask raw title/body whenever hider_decision.hidden is true
+    // even when post.is_nsfw == false and post.is_spoiler == false.
+    let post: CommunityPostDto = serde_json::from_value(serde_json::json!({
+        "post_id": "p_td_compact",
+        "author_actor_id": "u:1",
+        "author_handle": "badactor",
+        "author_display_name": "Bad Actor",
+        "title": "TAKEDOWN_ILLEGAL_TITLE_LEAK",
+        "body": "TAKEDOWN_ILLEGAL_TEXT_LEAKED_IN_COMPACT_MODE",
+        "is_nsfw": false,
+        "is_spoiler": false,
+        "created_at_ms": 1_700_000_000_000i64
+    }))
+    .expect("deserialize post");
+    let preview_en = compact_post_preview_text_with_hider(&post, false, Some(&dec), "en");
+    assert!(!preview_en.contains("TAKEDOWN_ILLEGAL_TITLE_LEAK"));
+    assert!(!preview_en.contains("TAKEDOWN_ILLEGAL_TEXT_LEAKED_IN_COMPACT_MODE"));
+    assert!(preview_en.contains("Takedown"));
+    let preview_zh = compact_post_preview_text_with_hider(&post, false, Some(&dec), "zh");
+    assert!(!preview_zh.contains("TAKEDOWN_ILLEGAL_TITLE_LEAK"));
+    assert!(!preview_zh.contains("TAKEDOWN_ILLEGAL_TEXT_LEAKED_IN_COMPACT_MODE"));
+}
+
+#[test]
+fn t5_f07_composer_and_profile_utf8_byte_limits() {
+    // 150 x family ZWJ emoji = 150 graphemes, 3750 UTF-8 bytes (> 3000B limit)
+    let zwj_150 = "👨‍👩‍👧‍👦".repeat(150);
+    assert_eq!(bsky_composer_grapheme_count(&zwj_150), 150);
+    assert_eq!(zwj_150.len(), 3750);
+    assert_eq!(
+        bsky_composer_validate_publish(&zwj_150, &[], false, false),
+        Err("over_3000_bytes")
+    );
+    // Still within draft 10_000 byte cap
+    assert!(bsky_composer_validate_publish(&zwj_150, &[], false, true).is_ok());
+
+    // 100 x family ZWJ emoji = 100 graphemes, 2500 UTF-8 bytes (<= 3000B)
+    let zwj_100 = "👨‍👩‍👧‍👦".repeat(100);
+    assert_eq!(zwj_100.len(), 2500);
+    assert!(bsky_composer_validate_publish(&zwj_100, &[], false, false).is_ok());
+
+    // Combining mark bomb: 1 grapheme, 4001 bytes (> 3000B publish); 10001 bytes (> 10000B draft)
+    let comb_4001 = format!("a{}", "\u{0301}".repeat(2000));
+    assert_eq!(bsky_composer_grapheme_count(&comb_4001), 1);
+    assert_eq!(comb_4001.len(), 4001);
+    assert_eq!(
+        bsky_composer_validate_publish(&comb_4001, &[], false, false),
+        Err("over_3000_bytes")
+    );
+    let comb_10001 = format!("a{}", "\u{0301}".repeat(5000));
+    assert_eq!(comb_10001.len(), 10_001);
+    assert_eq!(
+        bsky_composer_validate_publish(&comb_10001, &[], false, true),
+        Err("over_10000_draft_bytes")
+    );
+
+    // 300 ASCII chars accepted
+    assert!(bsky_composer_validate_publish(&"a".repeat(300), &[], false, false).is_ok());
+
+    // Profile edit UTF-8 byte caps: 640B displayName, 2560B bio, 200B pronouns
+    let dn_750 = "👨‍👩‍👧‍👦".repeat(30); // 30g <= 64g, 750B > 640B
+    assert_eq!(dn_750.len(), 750);
+    assert!(validate_bsky_profile_edit_limits(&dn_750, "ok bio", "they/them").is_err());
+
+    let bio_2750 = "👨‍👩‍👧‍👦".repeat(110); // 110g <= 256g, 2750B > 2560B
+    assert_eq!(bio_2750.len(), 2750);
+    assert!(validate_bsky_profile_edit_limits("Alice", &bio_2750, "they/them").is_err());
+
+    let pr_250 = "👨‍👩‍👧‍👦".repeat(10); // 10g <= 20g, 250B > 200B
+    assert_eq!(pr_250.len(), 250);
+    assert!(validate_bsky_profile_edit_limits("Alice", "ok bio", &pr_250).is_err());
+
+    // Valid multi-byte strings within both grapheme and byte caps succeed
+    let dn_ok = "👨‍👩‍👧‍👦".repeat(25); // 25g, 625B <= 640B
+    let bio_ok = "👨‍👩‍👧‍👦".repeat(100); // 100g, 2500B <= 2560B
+    let pr_ok = "👨‍👩‍👧‍👦".repeat(8); // 8g, 200B <= 200B
+    assert!(validate_bsky_profile_edit_limits(&dn_ok, &bio_ok, &pr_ok).is_ok());
+}
+
+#[test]
+fn t5_f08_nested_record_with_media_recursion_and_p2_4_labeler_did() {
+    use gpui_telegram_desktop::views::community::BSKY_MAX_EMBED_DEPTH;
+
+    let make_quote = || {
+        BskyEmbedView::Record(BskyRecordQuoteEmbed {
+            uri: "at://did:plc:a/app.bsky.feed.post/1".to_string(),
+            cid: "cid1".to_string(),
+            author_handle: "a.bsky.social".to_string(),
+            author_display_name: "A".to_string(),
+            author_did: "did:plc:a".to_string(),
+            author_is_bot: false,
+            text: "quoted".to_string(),
+            created_at_ms: 1_733_000_000_000,
+            has_nested_quote: false,
+        })
+    };
+
+    // Valid RecordWithMedia (media = Images, record = Record) allowed at depth 0, blocked at depth >= 1
+    let valid_rwm = BskyEmbedView::RecordWithMedia {
+        media: Box::new(BskyEmbedView::Images(Vec::new())),
+        record: Box::new(make_quote()),
+    };
+    assert!(bsky_resolve_quote_embed_safe(&valid_rwm, 0, false));
+    assert!(!bsky_resolve_quote_embed_safe(&valid_rwm, 1, false));
+    assert!(!bsky_resolve_quote_embed_safe(&valid_rwm, 1, true));
+    assert!(!bsky_resolve_quote_embed_safe(
+        &BskyEmbedView::Images(Vec::new()),
+        BSKY_MAX_EMBED_DEPTH,
+        true
+    ));
+
+    // Malicious RecordWithMedia where `media` is a Record(_) MUST be rejected at depth 0
+    let media_is_record = BskyEmbedView::RecordWithMedia {
+        media: Box::new(make_quote()),
+        record: Box::new(make_quote()),
+    };
+    assert!(!bsky_resolve_quote_embed_safe(&media_is_record, 0, false));
+
+    // Malicious 3-level nested RecordWithMedia inside `media` MUST be rejected at depth 0 and depth 1
+    let nested_rwm_in_media = BskyEmbedView::RecordWithMedia {
+        media: Box::new(BskyEmbedView::RecordWithMedia {
+            media: Box::new(valid_rwm),
+            record: Box::new(make_quote()),
+        }),
+        record: Box::new(make_quote()),
+    };
+    assert!(!bsky_resolve_quote_embed_safe(&nested_rwm_in_media, 0, false));
+    assert!(!bsky_resolve_quote_embed_safe(&nested_rwm_in_media, 1, false));
+
+    // P2-4: Labeler DID validation & case-insensitive dedup in both helpers
+    let mut subs = Vec::new();
+    assert!(try_subscribe_bsky_labeler(&mut subs, "not-a-did").is_err());
+    assert!(try_subscribe_bsky_labeler(&mut subs, "http://evil.example").is_err());
+    assert!(try_subscribe_bsky_labeler(&mut subs, "did:UPPER:abc").is_err());
+    assert!(try_subscribe_bsky_labeler(&mut subs, "did:web:Ozone.Ombhrum.Com").is_ok());
+    assert!(try_subscribe_bsky_labeler(&mut subs, "did:web:ozone.ombhrum.com").is_ok());
+    assert_eq!(subs.len(), 1, "try_subscribe_bsky_labeler must deduplicate case-insensitively");
+
+    let mut mod_prefs = BskyUserModerationPrefsState::default();
+    assert!(mod_prefs.subscribe_labeler("not-a-did".to_string()).is_err());
+    assert!(mod_prefs.subscribe_labeler("did:plc:bad/path".to_string()).is_err());
+    let before = mod_prefs.subscribed_labelers.len();
+    assert!(mod_prefs
+        .subscribe_labeler("did:web:mod.ombhrum.com".to_string())
+        .is_ok());
+    assert!(mod_prefs
+        .subscribe_labeler("did:web:MOD.OMBHRUM.COM".to_string())
+        .is_ok());
+    assert_eq!(mod_prefs.subscribed_labelers.len(), before + 1);
+}

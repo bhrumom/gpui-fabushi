@@ -102,6 +102,8 @@ pub const HEADER_SOCKET_ENCODING: &str = "Socket-Encoding";
 pub const MAX_ACCEPT_LABELERS: usize = 20;
 /// Upper bound on decompressed Jetstream zstd payload size (`16 MiB`) to prevent OOM zip-bombs.
 pub const MAX_JETSTREAM_DECOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
+/// Upper bound on HTTP XRPC response body reads (`32 MiB`) to prevent unbounded memory exhaustion.
+pub const MAX_XRPC_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Unambiguous ATProto / Bluesky XRPC + Jetstream error enum.
 #[derive(Debug, Clone, Error)]
@@ -1323,25 +1325,32 @@ fn build_auth_and_option_headers(
 }
 
 impl AtProtoClient {
-    fn resolve_effective_auth(&self, explicit: Option<&AtProtoAuth>) -> (AtProtoAuth, bool) {
+    fn resolve_effective_auth(
+        &self,
+        explicit: Option<&AtProtoAuth>,
+    ) -> (AtProtoAuth, bool, Option<Did>) {
         if let Some(a) = explicit {
-            let uses_managed = match a {
+            let managed_did = match a {
                 AtProtoAuth::AccessJwt(tok) => self
                     .session
                     .read()
                     .as_ref()
-                    .is_some_and(|s| !s.refresh_jwt.is_empty() && s.access_jwt == *tok),
-                _ => false,
+                    .filter(|s| !s.refresh_jwt.is_empty() && s.access_jwt == *tok)
+                    .map(|s| s.did.clone()),
+                _ => None,
             };
-            return (a.clone(), uses_managed);
+            let uses_managed = managed_did.is_some();
+            return (a.clone(), uses_managed, managed_did);
         }
         if let Some(sess) = self.session.read().as_ref() {
+            let uses_managed = !sess.refresh_jwt.is_empty();
             return (
                 AtProtoAuth::AccessJwt(sess.access_jwt.clone()),
-                !sess.refresh_jwt.is_empty(),
+                uses_managed,
+                uses_managed.then(|| sess.did.clone()),
             );
         }
-        (AtProtoAuth::Anonymous, false)
+        (AtProtoAuth::Anonymous, false, None)
     }
 
     fn resolve_effective_options(&self, explicit: Option<&AtProtoRequestOptions>) -> AtProtoRequestOptions {
@@ -1377,7 +1386,7 @@ impl AtProtoClient {
                 req = req.body(bytes);
             }
             match req.send().await {
-                Ok(resp) => {
+                Ok(mut resp) => {
                     let status = resp.status().as_u16();
                     let ct = resp
                         .headers()
@@ -1399,20 +1408,43 @@ impl AtProtoClient {
                         .map(|s| s.trim().to_string())
                         .filter(|s| !s.is_empty())
                         .collect();
-                    match resp.bytes().await {
-                        Ok(b) => Ok(Ok(RawXrpcHttpResponse {
-                            status,
-                            content_type: ct,
-                            repo_rev,
-                            content_labelers,
-                            body: b.to_vec(),
-                        })),
-                        Err(e) => Ok(Err(AtProtoApiError::Transport {
-                            message: e.to_string(),
-                            is_timeout: e.is_timeout(),
-                            is_connect: e.is_connect(),
-                        })),
+                    if resp
+                        .content_length()
+                        .is_some_and(|len| len > MAX_XRPC_RESPONSE_BYTES as u64)
+                    {
+                        return Ok(Err(AtProtoApiError::Serialization(format!(
+                            "XRPC response body exceeds maximum {MAX_XRPC_RESPONSE_BYTES} bytes"
+                        ))));
                     }
+                    let mut body = Vec::new();
+                    loop {
+                        match resp.chunk().await {
+                            Ok(Some(chunk)) => {
+                                if body.len().saturating_add(chunk.len()) > MAX_XRPC_RESPONSE_BYTES
+                                {
+                                    return Ok(Err(AtProtoApiError::Serialization(format!(
+                                        "XRPC response body exceeds maximum {MAX_XRPC_RESPONSE_BYTES} bytes"
+                                    ))));
+                                }
+                                body.extend_from_slice(&chunk);
+                            }
+                            Ok(None) => break,
+                            Err(e) => {
+                                return Ok(Err(AtProtoApiError::Transport {
+                                    message: e.to_string(),
+                                    is_timeout: e.is_timeout(),
+                                    is_connect: e.is_connect(),
+                                }));
+                            }
+                        }
+                    }
+                    Ok(Ok(RawXrpcHttpResponse {
+                        status,
+                        content_type: ct,
+                        repo_rev,
+                        content_labelers,
+                        body,
+                    }))
                 }
                 Err(e) => Ok(Err(AtProtoApiError::Transport {
                     message: e.to_string(),
@@ -1438,10 +1470,12 @@ impl AtProtoClient {
     async fn refresh_managed_session_once(
         &self,
         failed_access_jwt: &str,
+        expected_did: Option<&Did>,
     ) -> Result<String, AtProtoApiError> {
         let _guard = self.refresh_lock.lock().await;
-        // Double-check if another concurrent request already refreshed the access JWT.
-        let refresh_jwt = {
+        // Double-check if another concurrent request for the SAME DID already refreshed,
+        // or if the active account switched before we acquired the refresh lock.
+        let (original_did, original_refresh_jwt) = {
             let current = self.session.read();
             let Some(sess) = current.as_ref() else {
                 return Err(AtProtoApiError::Xrpc {
@@ -1450,6 +1484,13 @@ impl AtProtoClient {
                     message: "No active session available to refresh".to_string(),
                 });
             };
+            if expected_did.is_some_and(|did| &sess.did != did) {
+                return Err(AtProtoApiError::Xrpc {
+                    status: 401,
+                    error: "SessionChanged".to_string(),
+                    message: "Active ATProto session changed before token refresh".to_string(),
+                });
+            }
             if sess.access_jwt != failed_access_jwt && !sess.access_jwt.is_empty() {
                 return Ok(sess.access_jwt.clone());
             }
@@ -1460,12 +1501,12 @@ impl AtProtoClient {
                     message: "Missing refreshJwt for expired session".to_string(),
                 });
             }
-            sess.refresh_jwt.clone()
+            (sess.did.clone(), sess.refresh_jwt.clone())
         };
 
         let url = format!("{}/xrpc/com.atproto.server.refreshSession", self.base_url());
         let headers = build_auth_and_option_headers(
-            &AtProtoAuth::RefreshJwt(refresh_jwt),
+            &AtProtoAuth::RefreshJwt(original_refresh_jwt.clone()),
             &AtProtoRequestOptions::default(),
         )?;
         let raw = self
@@ -1483,16 +1524,31 @@ impl AtProtoClient {
             AtProtoApiError::Serialization(format!("Invalid refreshSession JSON response: {e}"))
         })?;
         let new_access = refreshed.access_jwt.clone();
-        if let Some(sess) = self.session.write().as_mut() {
-            sess.access_jwt = refreshed.access_jwt;
-            sess.refresh_jwt = refreshed.refresh_jwt;
-            sess.handle = refreshed.handle;
-            sess.did = refreshed.did;
-            if refreshed.active.is_some() {
-                sess.active = refreshed.active;
+        {
+            let mut guard = self.session.write();
+            let still_matches = guard.as_ref().is_some_and(|sess| {
+                sess.did == original_did
+                    && sess.access_jwt == failed_access_jwt
+                    && sess.refresh_jwt == original_refresh_jwt
+            });
+            if !still_matches {
+                return Err(AtProtoApiError::Xrpc {
+                    status: 401,
+                    error: "SessionChanged".to_string(),
+                    message: "Active ATProto session changed during token refresh".to_string(),
+                });
             }
-            if refreshed.status.is_some() {
-                sess.status = refreshed.status;
+            if let Some(sess) = guard.as_mut() {
+                sess.access_jwt = refreshed.access_jwt;
+                sess.refresh_jwt = refreshed.refresh_jwt;
+                sess.handle = refreshed.handle;
+                sess.did = refreshed.did;
+                if refreshed.active.is_some() {
+                    sess.active = refreshed.active;
+                }
+                if refreshed.status.is_some() {
+                    sess.status = refreshed.status;
+                }
             }
         }
         Ok(new_access)
@@ -1515,7 +1571,7 @@ impl AtProtoClient {
             valid_nsid.as_str(),
             build_query_string(params)
         );
-        let (effective_auth, uses_managed_session) = self.resolve_effective_auth(auth);
+        let (effective_auth, uses_managed_session, managed_did) = self.resolve_effective_auth(auth);
         let effective_opts = self.resolve_effective_options(opts);
         let headers = build_auth_and_option_headers(&effective_auth, &effective_opts)?;
 
@@ -1547,7 +1603,9 @@ impl AtProtoClient {
             && valid_nsid.as_str() != "com.atproto.server.deleteSession"
         {
             if let AtProtoAuth::AccessJwt(failed_tok) = effective_auth {
-                let new_access = self.refresh_managed_session_once(&failed_tok).await?;
+                let new_access = self
+                    .refresh_managed_session_once(&failed_tok, managed_did.as_ref())
+                    .await?;
                 let retry_headers = build_auth_and_option_headers(
                     &AtProtoAuth::AccessJwt(new_access),
                     &effective_opts,
@@ -1829,6 +1887,12 @@ impl AtProtoClient {
         &self,
         refresh_jwt: &str,
     ) -> Result<XrpcResponse<RefreshSessionOutput>, AtProtoApiError> {
+        let original_did = self
+            .session
+            .read()
+            .as_ref()
+            .filter(|s| s.refresh_jwt == refresh_jwt)
+            .map(|s| s.did.clone());
         let auth = AtProtoAuth::RefreshJwt(refresh_jwt.to_string());
         let resp: XrpcResponse<RefreshSessionOutput> = self
             .xrpc_procedure::<serde_json::Value, RefreshSessionOutput>(
@@ -1839,15 +1903,19 @@ impl AtProtoClient {
             )
             .await?;
         if let Some(sess) = self.session.write().as_mut() {
-            sess.access_jwt = resp.data.access_jwt.clone();
-            sess.refresh_jwt = resp.data.refresh_jwt.clone();
-            sess.handle = resp.data.handle.clone();
-            sess.did = resp.data.did.clone();
-            if resp.data.active.is_some() {
-                sess.active = resp.data.active;
-            }
-            if resp.data.status.is_some() {
-                sess.status = resp.data.status;
+            let matches_origin = sess.refresh_jwt == refresh_jwt
+                && original_did.as_ref().is_some_and(|did| &sess.did == did);
+            if matches_origin {
+                sess.access_jwt = resp.data.access_jwt.clone();
+                sess.refresh_jwt = resp.data.refresh_jwt.clone();
+                sess.handle = resp.data.handle.clone();
+                sess.did = resp.data.did.clone();
+                if resp.data.active.is_some() {
+                    sess.active = resp.data.active;
+                }
+                if resp.data.status.is_some() {
+                    sess.status = resp.data.status;
+                }
             }
         }
         Ok(resp)
@@ -1862,6 +1930,12 @@ impl AtProtoClient {
     }
 
     pub async fn delete_session(&self, refresh_jwt: &str) -> Result<XrpcResponse<()>, AtProtoApiError> {
+        let original_did = self
+            .session
+            .read()
+            .as_ref()
+            .filter(|s| s.refresh_jwt == refresh_jwt)
+            .map(|s| s.did.clone());
         let auth = AtProtoAuth::RefreshJwt(refresh_jwt.to_string());
         let resp = self
             .xrpc_procedure_empty::<serde_json::Value>(
@@ -1871,7 +1945,12 @@ impl AtProtoClient {
                 None,
             )
             .await?;
-        self.set_session(None);
+        let mut guard = self.session.write();
+        if guard.as_ref().is_some_and(|s| {
+            s.refresh_jwt == refresh_jwt && original_did.as_ref().is_some_and(|d| &s.did == d)
+        }) {
+            *guard = None;
+        }
         Ok(resp)
     }
 

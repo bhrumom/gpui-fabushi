@@ -106,6 +106,9 @@ impl CommunityClientFacade {
                 *self.inner.last_repo_rev.write() = Some(rev.clone());
             }
             let _ = self.inner.local.bsky_save_session_local(s);
+        } else {
+            *self.inner.last_repo_rev.write() = None;
+            let _ = self.inner.local.bsky_clear_sessions_local();
         }
         *self.inner.atproto_session.write() = session;
     }
@@ -149,9 +152,13 @@ impl CommunityClientFacade {
     /// Does NOT mutate shared `active_actor_id`.
     pub fn bsky_resolve_auth(&self, explicit_act_as: Option<&str>) -> AtProtoAuth {
         let effective_actor = self.effective_act_as(explicit_act_as);
+        let trimmed_actor = effective_actor
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let human_token = self.current_token();
 
-        if let Some(actor_id) = effective_actor.as_deref() {
+        if let Some(actor_id) = trimmed_actor {
             if actor_id.starts_with("b:") {
                 if let Some(tok) = human_token {
                     return AtProtoAuth::ActAsOwnedActor {
@@ -159,6 +166,9 @@ impl CommunityClientFacade {
                         actor_id: actor_id.to_string(),
                     };
                 }
+                // Never silently degrade an explicit bot actor `b:*` to the Human's AccessJwt
+                // when no human_token is present; fail closed as Anonymous.
+                return AtProtoAuth::Anonymous;
             }
         }
         if let Some(sess) = self.inner.atproto_session.read().as_ref() {
@@ -198,6 +208,28 @@ impl CommunityClientFacade {
         RemoteFut: Future<Output = std::result::Result<XrpcResponse<T>, AtProtoApiError>> + Send,
         LocalFn: FnOnce(Arc<LocalCommunityRuntime>, Option<String>) -> Result<T> + Send + 'static,
     {
+        self.execute_atproto_with_fallback_tagged(
+            allow_downgrade_on_404,
+            explicit_act_as,
+            remote_call,
+            local_call,
+        )
+        .await
+        .map(|(val, _was_online, _epoch)| val)
+    }
+
+    pub(crate) async fn execute_atproto_with_fallback_tagged<T, RemoteFut, LocalFn>(
+        &self,
+        allow_downgrade_on_404: bool,
+        explicit_act_as: Option<&str>,
+        remote_call: impl FnOnce(AtProtoClient, AtProtoAuth) -> RemoteFut,
+        local_call: LocalFn,
+    ) -> Result<(T, bool, u64)>
+    where
+        T: Send + 'static,
+        RemoteFut: Future<Output = std::result::Result<XrpcResponse<T>, AtProtoApiError>> + Send,
+        LocalFn: FnOnce(Arc<LocalCommunityRuntime>, Option<String>) -> Result<T> + Send + 'static,
+    {
         let start_epoch = self.inner.session_epoch.load(Ordering::SeqCst);
         let act_as = self.effective_act_as(explicit_act_as);
         let force_local = self.inner.force_local.load(Ordering::SeqCst);
@@ -220,7 +252,7 @@ impl CommunityClientFacade {
                         *self.inner.timeout_backoff_until.write() = None;
                         self.record_last_repo_rev(resp.repo_rev.as_deref());
                     }
-                    return Ok(resp.data);
+                    return Ok((resp.data, true, start_epoch));
                 }
                 Err(api_err) => {
                     let should_fallback = match &api_err {
@@ -287,7 +319,7 @@ impl CommunityClientFacade {
         let local = Arc::clone(&self.inner.local);
         let session_epoch = Arc::clone(&self.inner.session_epoch);
         let handle = self.inner.runtime_handle.clone();
-        handle
+        let val = handle
             .spawn_blocking(move || {
                 if session_epoch.load(Ordering::SeqCst) != start_epoch {
                     return Err(TelegramError::Auth(
@@ -297,7 +329,63 @@ impl CommunityClientFacade {
                 local_call(local, act_as)
             })
             .await
-            .map_err(|e| TelegramError::Internal(format!("Bluesky local task panicked: {e}")))?
+            .map_err(|e| TelegramError::Internal(format!("Bluesky local task panicked: {e}")))??;
+        Ok((val, false, start_epoch))
+    }
+
+    pub(crate) async fn mirror_bsky_posts_local(&self, start_epoch: u64, posts: Vec<PostView>) {
+        if posts.is_empty() || self.inner.session_epoch.load(Ordering::SeqCst) != start_epoch {
+            return;
+        }
+        let local = Arc::clone(&self.inner.local);
+        let session_epoch = Arc::clone(&self.inner.session_epoch);
+        let _ = self
+            .inner
+            .runtime_handle
+            .spawn_blocking(move || {
+                let _ = local.bsky_mirror_posts_local_if_epoch(&posts, &session_epoch, start_epoch);
+            })
+            .await;
+    }
+
+    pub(crate) async fn mirror_bsky_profile_local(
+        &self,
+        start_epoch: u64,
+        profile: ProfileViewDetailed,
+    ) {
+        if self.inner.session_epoch.load(Ordering::SeqCst) != start_epoch {
+            return;
+        }
+        let local = Arc::clone(&self.inner.local);
+        let session_epoch = Arc::clone(&self.inner.session_epoch);
+        let _ = self
+            .inner
+            .runtime_handle
+            .spawn_blocking(move || {
+                let _ =
+                    local.bsky_upsert_profile_local_if_epoch(&profile, &session_epoch, start_epoch);
+            })
+            .await;
+    }
+
+    pub(crate) async fn mirror_bsky_session_local(
+        &self,
+        start_epoch: u64,
+        session: AtProtoSessionState,
+    ) {
+        if self.inner.session_epoch.load(Ordering::SeqCst) != start_epoch {
+            return;
+        }
+        let local = Arc::clone(&self.inner.local);
+        let session_epoch = Arc::clone(&self.inner.session_epoch);
+        let _ = self
+            .inner
+            .runtime_handle
+            .spawn_blocking(move || {
+                let _ =
+                    local.bsky_save_session_local_if_epoch(&session, &session_epoch, start_epoch);
+            })
+            .await;
     }
 
     // -----------------------------------------------------------------------
@@ -308,12 +396,15 @@ impl CommunityClientFacade {
         &self,
         input: &CreateAccountInput,
     ) -> Result<CreateAccountOutput> {
+        let start_epoch = self.inner.session_epoch.load(Ordering::SeqCst);
         let client = self.atproto_client();
         let resp = client.create_account(input).await.map_err(TelegramError::from)?;
-        if let Some(sess) = client.session() {
-            let _ = self.inner.local.bsky_save_session_local(&sess);
+        if self.inner.session_epoch.load(Ordering::SeqCst) == start_epoch {
+            if let Some(sess) = client.session() {
+                self.mirror_bsky_session_local(start_epoch, sess).await;
+            }
+            self.record_last_repo_rev(resp.repo_rev.as_deref());
         }
-        self.record_last_repo_rev(resp.repo_rev.as_deref());
         Ok(resp.data)
     }
 
@@ -321,16 +412,20 @@ impl CommunityClientFacade {
         &self,
         input: &CreateSessionInput,
     ) -> Result<CreateSessionOutput> {
+        let start_epoch = self.inner.session_epoch.load(Ordering::SeqCst);
         let client = self.atproto_client();
         let resp = client.create_session(input).await.map_err(TelegramError::from)?;
-        if let Some(sess) = client.session() {
-            let _ = self.inner.local.bsky_save_session_local(&sess);
+        if self.inner.session_epoch.load(Ordering::SeqCst) == start_epoch {
+            if let Some(sess) = client.session() {
+                self.mirror_bsky_session_local(start_epoch, sess).await;
+            }
+            self.record_last_repo_rev(resp.repo_rev.as_deref());
         }
-        self.record_last_repo_rev(resp.repo_rev.as_deref());
         Ok(resp.data)
     }
 
     pub async fn bsky_refresh_session(&self) -> Result<RefreshSessionOutput> {
+        let start_epoch = self.inner.session_epoch.load(Ordering::SeqCst);
         let refresh_jwt = self
             .atproto_session()
             .map(|s| s.refresh_jwt)
@@ -343,8 +438,12 @@ impl CommunityClientFacade {
             .refresh_session(&refresh_jwt)
             .await
             .map_err(TelegramError::from)?;
-        if let Some(sess) = client.session() {
-            let _ = self.inner.local.bsky_save_session_local(&sess);
+        if self.inner.session_epoch.load(Ordering::SeqCst) == start_epoch {
+            if let Some(sess) = client.session() {
+                if sess.did == resp.data.did {
+                    self.mirror_bsky_session_local(start_epoch, sess).await;
+                }
+            }
         }
         Ok(resp.data)
     }
@@ -360,6 +459,7 @@ impl CommunityClientFacade {
     }
 
     pub async fn bsky_delete_session(&self) -> Result<()> {
+        let start_epoch = self.inner.session_epoch.load(Ordering::SeqCst);
         let refresh_jwt = self
             .atproto_session()
             .map(|s| s.refresh_jwt)
@@ -372,7 +472,10 @@ impl CommunityClientFacade {
             .delete_session(&refresh_jwt)
             .await
             .map_err(TelegramError::from)?;
-        *self.inner.last_repo_rev.write() = None;
+        if self.inner.session_epoch.load(Ordering::SeqCst) == start_epoch {
+            let _ = self.inner.local.bsky_clear_sessions_local();
+            *self.inner.last_repo_rev.write() = None;
+        }
         Ok(())
     }
 
@@ -476,8 +579,8 @@ impl CommunityClientFacade {
     ) -> Result<GetTimelineOutput> {
         let alg = algorithm.map(str::to_string);
         let cur = cursor.map(str::to_string);
-        let out = self
-            .execute_atproto_with_fallback(
+        let (out, was_online, start_epoch) = self
+            .execute_atproto_with_fallback_tagged(
                 true,
                 None,
                 move |client, auth| async move {
@@ -488,8 +591,9 @@ impl CommunityClientFacade {
                 move |local, act_as| local.bsky_get_timeline_local(limit, act_as.as_deref()),
             )
             .await?;
-        for item in &out.feed {
-            self.inner.local.bsky_mirror_post_local(&item.post);
+        if was_online {
+            let posts: Vec<PostView> = out.feed.iter().map(|item| item.post.clone()).collect();
+            self.mirror_bsky_posts_local(start_epoch, posts).await;
         }
         Ok(out)
     }
@@ -502,8 +606,8 @@ impl CommunityClientFacade {
     ) -> Result<GetFeedOutput> {
         let feed_owned = feed.clone();
         let cur = cursor.map(str::to_string);
-        let out = self
-            .execute_atproto_with_fallback(
+        let (out, was_online, start_epoch) = self
+            .execute_atproto_with_fallback_tagged(
                 true,
                 None,
                 move |client, auth| async move {
@@ -521,8 +625,9 @@ impl CommunityClientFacade {
                 },
             )
             .await?;
-        for item in &out.feed {
-            self.inner.local.bsky_mirror_post_local(&item.post);
+        if was_online {
+            let posts: Vec<PostView> = out.feed.iter().map(|item| item.post.clone()).collect();
+            self.mirror_bsky_posts_local(start_epoch, posts).await;
         }
         Ok(out)
     }
@@ -539,8 +644,8 @@ impl CommunityClientFacade {
         let actor_local = actor.to_string();
         let cur = cursor.map(str::to_string);
         let flt = filter.map(str::to_string);
-        let out = self
-            .execute_atproto_with_fallback(
+        let (out, was_online, start_epoch) = self
+            .execute_atproto_with_fallback_tagged(
                 true,
                 None,
                 move |client, auth| async move {
@@ -561,8 +666,9 @@ impl CommunityClientFacade {
                 },
             )
             .await?;
-        for item in &out.feed {
-            self.inner.local.bsky_mirror_post_local(&item.post);
+        if was_online {
+            let posts: Vec<PostView> = out.feed.iter().map(|item| item.post.clone()).collect();
+            self.mirror_bsky_posts_local(start_epoch, posts).await;
         }
         Ok(out)
     }
@@ -771,8 +877,8 @@ impl CommunityClientFacade {
         let text_l = text.to_string();
         let opts_r = opts.clone();
         let opts_l = opts;
-        let out = self
-            .execute_atproto_with_fallback(
+        let (out, was_online, start_epoch) = self
+            .execute_atproto_with_fallback_tagged(
                 false,
                 explicit_act_as,
                 move |client, auth| async move {
@@ -957,7 +1063,10 @@ impl CommunityClientFacade {
                 move |local, act_as| local.bsky_create_post_local(&text_l, &opts_l, act_as.as_deref()),
             )
             .await?;
-        self.inner.local.bsky_mirror_post_local(&out);
+        if was_online {
+            self.mirror_bsky_posts_local(start_epoch, vec![out.clone()])
+                .await;
+        }
         Ok(out)
     }
 
@@ -1259,8 +1368,8 @@ impl CommunityClientFacade {
     pub async fn bsky_get_profile(&self, actor: &str) -> Result<ProfileViewDetailed> {
         let actor_r = actor.to_string();
         let actor_l = actor.to_string();
-        let prof = self
-            .execute_atproto_with_fallback(
+        let (prof, was_online, start_epoch) = self
+            .execute_atproto_with_fallback_tagged(
                 true,
                 None,
                 move |client, auth| async move {
@@ -1269,7 +1378,10 @@ impl CommunityClientFacade {
                 move |local, act_as| local.bsky_get_profile_local(&actor_l, act_as.as_deref()),
             )
             .await?;
-        let _ = self.inner.local.bsky_upsert_profile_local(&prof);
+        if was_online {
+            self.mirror_bsky_profile_local(start_epoch, prof.clone())
+                .await;
+        }
         Ok(prof)
     }
 
@@ -2238,6 +2350,22 @@ impl CommunityClientFacade {
         .await
     }
 
+    /// Read-modify-write upsert for a single ATProto `Preferences` entry.
+    /// Serialized under `atproto_prefs_lock`, reads current `bsky_get_preferences()`, updates
+    /// ONLY the matching logical preference entry (`$type`, plus `(label, labeler_did)` for
+    /// `ContentLabelPref` and `feed` for `FeedViewPref`), and persists the full merged array
+    /// via `bsky_put_preferences()` so sibling preference entries are never wiped.
+    pub async fn bsky_upsert_preference_entry(&self, entry: Preferences) -> Result<Vec<Preferences>> {
+        entry
+            .validate()
+            .map_err(|e| TelegramError::Validation(format!("Invalid preference: {e}")))?;
+        let _guard = self.inner.atproto_prefs_lock.lock().await;
+        let current = self.bsky_get_preferences().await?.preferences;
+        let merged = merge_bsky_preference_entry(current, entry);
+        self.bsky_put_preferences(merged.clone()).await?;
+        Ok(merged)
+    }
+
     // -----------------------------------------------------------------------
     // Moderation, Labelers, Ozone, Repo CAR Export & Jetstream WS
     // -----------------------------------------------------------------------
@@ -2408,4 +2536,39 @@ impl CommunityClientFacade {
             .await
             .map_err(TelegramError::from)
     }
+}
+
+fn preference_entry_matches(existing: &Preferences, incoming: &Preferences) -> bool {
+    match (existing, incoming) {
+        (Preferences::ContentLabelPref(a), Preferences::ContentLabelPref(b)) => {
+            a.label.eq_ignore_ascii_case(&b.label) && a.labeler_did == b.labeler_did
+        }
+        (Preferences::FeedViewPref(a), Preferences::FeedViewPref(b)) => a.feed == b.feed,
+        _ => std::mem::discriminant(existing) == std::mem::discriminant(incoming),
+    }
+}
+
+/// Pure read-modify-write merger for ATProto `app.bsky.actor.defs#preferences`.
+/// Replaces only the matching logical entry (preserving all sibling preference variants
+/// and distinct `ContentLabelPref` / `FeedViewPref` keys) or appends if absent.
+pub fn merge_bsky_preference_entry(
+    current: Vec<Preferences>,
+    entry: Preferences,
+) -> Vec<Preferences> {
+    let mut out = Vec::with_capacity(current.len() + 1);
+    let mut replaced = false;
+    for existing in current {
+        if preference_entry_matches(&existing, &entry) {
+            if !replaced {
+                out.push(entry.clone());
+                replaced = true;
+            }
+        } else {
+            out.push(existing);
+        }
+    }
+    if !replaced {
+        out.push(entry);
+    }
+    out
 }

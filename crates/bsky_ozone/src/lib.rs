@@ -17,8 +17,8 @@ pub mod store;
 pub mod types;
 
 pub use auth::{
-    BearerAuthHook, OzoneAuthRegistry, OzoneCaller, VerifyingKeyResolver, check_event_permission,
-    require_admin, require_team_member,
+    BearerAuthHook, OzoneAuthRegistry, OzoneCaller, SessionValidator, VerifyingKeyResolver,
+    check_event_permission, require_admin, require_team_member,
 };
 pub use automod::{
     AUTOMOD_TOOL_NAME, AutoModAction, AutoModConfig, AutoModDecision, AutoModEngine, AutoModInput,

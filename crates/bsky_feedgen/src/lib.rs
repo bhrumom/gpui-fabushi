@@ -18,7 +18,7 @@ pub use algos::{
     BotFilterMode, BuiltInFeedKind, CustomFeedSpec, FeedRankingMode, infer_custom_feed_spec,
     parse_scored_cursor, parse_time_cid_cursor,
 };
-pub use auth::{FeedGenAuthRegistry, FeedGenKeyResolver};
+pub use auth::{FeedGenAuthRegistry, FeedGenKeyResolver, SessionValidator};
 pub use config::FeedGenConfig;
 pub use error::{FeedGenError, FeedGenResult};
 pub use math::{
@@ -27,5 +27,5 @@ pub use math::{
     encode_embedding_bytes, exponential_recency, fnv1a_64, interaction_affinity_delta,
     is_cjk_char, rerank_with_mmr, splitmix64_unit, wilson_lower_bound,
 };
-pub use service::FeedGenService;
+pub use service::{CreationApprovalVerifier, FeedGenService};
 pub use store::{FeedGenStore, IndexedPost, ViewerItemFeedback};

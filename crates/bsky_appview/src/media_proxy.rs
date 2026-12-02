@@ -129,15 +129,17 @@ impl BlobProvider for PdsBlobProvider {
     async fn fetch_blob(&self, did: &Did, cid: &CidV1) -> AppViewResult<Option<(String, Vec<u8>)>> {
         match self.pds.sync_get_blob(did, cid) {
             Ok((mime, bytes)) => Ok(Some((mime, bytes))),
-            Err(_) => {
-                // Fallback to raw PDS blob store in case a blob is freshly uploaded before
-                // reference bookkeeping settles.
-                match self.pds.store().get_blob_with_bytes(did, cid) {
-                    Ok(Some((row, bytes))) => Ok(Some((row.mime_type, bytes))),
-                    Ok(None) => Ok(None),
-                    Err(e) => Err(AppViewError::Internal(format!("pds blob lookup failed: {e}"))),
-                }
-            }
+            Err(
+                atproto_pds::error::PdsError::BlobNotFound(_)
+                | atproto_pds::error::PdsError::RepoNotFound(_)
+                | atproto_pds::error::PdsError::RepoTakendown(_)
+                | atproto_pds::error::PdsError::RepoDeactivated(_)
+                | atproto_pds::error::PdsError::AccountTakedown(_)
+                | atproto_pds::error::PdsError::InvalidRequest(_),
+            ) => Ok(None),
+            Err(e) => Err(AppViewError::Internal(format!(
+                "pds sync_get_blob failed: {e}"
+            ))),
         }
     }
 }

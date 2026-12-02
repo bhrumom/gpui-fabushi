@@ -49,7 +49,7 @@ pub async fn request_crawl(
     State(relay): State<RelayService>,
     Json(input): Json<RequestCrawlInput>,
 ) -> RelayResult<StatusCode> {
-    let _ = relay.request_crawl(&input.hostname)?;
+    let _ = relay.request_crawl_public(&input.hostname).await?;
     Ok(StatusCode::OK)
 }
 

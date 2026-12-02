@@ -204,16 +204,25 @@ pub fn build_chat_with_bot_action(actor: &CommunityActorDto) -> Option<Community
         .map(|linked_user_id| CommunityWorkspaceAction::OpenDmWithActor { linked_user_id })
 }
 
-/// Enforces the ATProto 20-labeler subscription cap; the 21st returns an error driving `CantSubscribePrompt`.
+/// ATProto UTF-8 byte caps matching `atproto_core::lexicon::app_bsky::actor::ProfileRecord::validate`.
+pub const BSKY_MAX_DISPLAY_NAME_BYTES: usize = 640;
+pub const BSKY_MAX_BIO_BYTES: usize = 2_560;
+pub const BSKY_MAX_PRONOUNS_BYTES: usize = 200;
+
+/// Enforces valid ATProto DID syntax, case-insensitive deduplication, and the 20-labeler
+/// subscription cap; the 21st returns an error driving `CantSubscribePrompt`.
 pub fn try_subscribe_bsky_labeler(
     subscribed_dids: &mut Vec<String>,
     labeler_did: &str,
 ) -> Result<(), &'static str> {
     let did = labeler_did.trim();
-    if did.is_empty() {
+    if atproto_core::syntax::Did::parse(did).is_err() {
         return Err("Invalid labeler DID");
     }
-    if subscribed_dids.iter().any(|existing| existing == did) {
+    if subscribed_dids
+        .iter()
+        .any(|existing| existing.eq_ignore_ascii_case(did))
+    {
         return Ok(());
     }
     if subscribed_dids.len() >= BSKY_LABELER_SUB_CAP {
@@ -223,28 +232,50 @@ pub fn try_subscribe_bsky_labeler(
     Ok(())
 }
 
-/// Validates Edit Profile fields strictly against ATProto UAX #29 grapheme limits (`64` / `256` / `20`).
+/// Validates Edit Profile fields strictly against ATProto UAX #29 grapheme limits (`64` / `256` / `20`)
+/// AND UTF-8 byte limits (`640` / `2560` / `200`).
 pub fn validate_bsky_profile_edit_limits(
     display_name: &str,
     bio: &str,
     pronouns: &str,
 ) -> Result<(), String> {
-    let dn_g = grapheme_len(display_name.trim());
+    let dn = display_name.trim();
+    let dn_g = grapheme_len(dn);
     if dn_g == 0 || dn_g > BSKY_MAX_DISPLAY_NAME_G {
         return Err(format!(
             "Display name must be 1–{BSKY_MAX_DISPLAY_NAME_G} graphemes (got {dn_g})"
         ));
     }
-    let bio_g = grapheme_len(bio.trim());
+    if dn.len() > BSKY_MAX_DISPLAY_NAME_BYTES {
+        return Err(format!(
+            "Display name cannot exceed {BSKY_MAX_DISPLAY_NAME_BYTES} UTF-8 bytes (got {})",
+            dn.len()
+        ));
+    }
+    let bio_t = bio.trim();
+    let bio_g = grapheme_len(bio_t);
     if bio_g > BSKY_MAX_BIO_G {
         return Err(format!(
             "Bio cannot exceed {BSKY_MAX_BIO_G} graphemes (got {bio_g})"
         ));
     }
-    let pr_g = grapheme_len(pronouns.trim());
+    if bio_t.len() > BSKY_MAX_BIO_BYTES {
+        return Err(format!(
+            "Bio cannot exceed {BSKY_MAX_BIO_BYTES} UTF-8 bytes (got {})",
+            bio_t.len()
+        ));
+    }
+    let pr_t = pronouns.trim();
+    let pr_g = grapheme_len(pr_t);
     if pr_g > BSKY_MAX_PRONOUNS_G {
         return Err(format!(
             "Pronouns cannot exceed {BSKY_MAX_PRONOUNS_G} graphemes (got {pr_g})"
+        ));
+    }
+    if pr_t.len() > BSKY_MAX_PRONOUNS_BYTES {
+        return Err(format!(
+            "Pronouns cannot exceed {BSKY_MAX_PRONOUNS_BYTES} UTF-8 bytes (got {})",
+            pr_t.len()
         ));
     }
     Ok(())

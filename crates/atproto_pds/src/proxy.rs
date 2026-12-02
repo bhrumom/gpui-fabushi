@@ -126,12 +126,14 @@ pub fn validate_outbound_url(raw: &str, allow_dev_http: bool) -> Result<Url, Pds
                 }
             }
             Host::Domain(domain) => {
-                let lower = domain.to_ascii_lowercase();
-                if lower == "localhost"
+                let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+                if lower.is_empty()
+                    || lower == "localhost"
                     || lower.ends_with(".localhost")
                     || lower.ends_with(".local")
                     || lower.ends_with(".internal")
                     || lower.ends_with(".arpa")
+                    || lower.ends_with(".onion")
                 {
                     return Err(PdsError::InvalidRequest(format!(
                         "SSRF blocked local/internal hostname '{domain}'"
@@ -644,6 +646,13 @@ pub async fn pipethrough_request(
     body_bytes: bytes::Bytes,
     viewer: Option<ProxyViewerContext>,
 ) -> PdsResult<Response> {
+    Nsid::parse(nsid)
+        .map_err(|_| PdsError::InvalidRequest(format!("invalid XRPC NSID '{nsid}'")))?;
+    if is_protected_method(nsid) {
+        return Err(PdsError::InvalidToken(format!(
+            "method '{nsid}' is protected and cannot be proxied"
+        )));
+    }
     let base = target.endpoint_url.as_str().trim_end_matches('/');
     let full_url = match query {
         Some(q) if !q.is_empty() => format!("{base}/xrpc/{nsid}?{q}"),
@@ -688,6 +697,11 @@ pub async fn pipethrough_request(
 
     let status = StatusCode::from_u16(upstream_resp.status().as_u16())
         .unwrap_or(StatusCode::BAD_GATEWAY);
+    if status.is_redirection() {
+        return Err(PdsError::UpstreamError(format!(
+            "proxy upstream returned disallowed redirect status {status}"
+        )));
+    }
     let upstream_headers = upstream_resp.headers().clone();
     let mut resp_bytes = upstream_resp
         .bytes()

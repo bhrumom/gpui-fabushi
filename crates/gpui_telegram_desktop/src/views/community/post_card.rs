@@ -23,7 +23,7 @@ use super::shared_widgets::{
     linkify_community_slugs, render_actor_badge_row, render_bsky_profile_badges,
     render_bsky_user_avatar, render_content_hider, render_flair_chip, render_input_display,
     render_post_alerts, render_spoiler_veil, render_vote_stepper_pill, resolve_community_media_url,
-    BlueskyPalette, BskyAvatarKind,
+    BlueskyPalette, BskyAvatarKind, BskyContentHiderDecision,
 };
 use super::state::{
     ActiveCommunityInput, BskyEmbedView, BskyImageEmbedItem, BskyPostFeedReason, BskyPostLabel,
@@ -119,17 +119,29 @@ pub fn bsky_post_menu_items(
     items
 }
 
-/// Guard preventing infinite recursive nested quotes (`depth >= 1` blocked unless `allow_nested`).
+/// Hard recursion ceiling for nested Bluesky embeds.
+pub const BSKY_MAX_EMBED_DEPTH: usize = 2;
+
+/// Guard preventing infinite recursive nested quotes (`depth >= 1` blocked unless `allow_nested`,
+/// `RecordWithMedia.media` restricted away from `Record`/`RecordWithMedia`, and hard depth cap).
 pub fn bsky_resolve_quote_embed_safe(embed: &BskyEmbedView, depth: usize, allow_nested: bool) -> bool {
-    if depth >= 1 && !allow_nested {
-        return !matches!(
-            embed,
-            BskyEmbedView::Record(_) | BskyEmbedView::RecordWithMedia { .. }
-        );
+    if depth >= BSKY_MAX_EMBED_DEPTH {
+        return false;
+    }
+    if depth >= 1 {
+        if matches!(embed, BskyEmbedView::RecordWithMedia { .. }) {
+            return false;
+        }
+        if !allow_nested && matches!(embed, BskyEmbedView::Record(_)) {
+            return false;
+        }
     }
     match embed {
-        BskyEmbedView::RecordWithMedia { record, .. } => {
-            !matches!(record.as_ref(), BskyEmbedView::RecordWithMedia { .. })
+        BskyEmbedView::RecordWithMedia { media, record } => {
+            !matches!(
+                media.as_ref(),
+                BskyEmbedView::Record(_) | BskyEmbedView::RecordWithMedia { .. }
+            ) && !matches!(record.as_ref(), BskyEmbedView::RecordWithMedia { .. })
         }
         _ => true,
     }
@@ -277,6 +289,44 @@ pub fn compact_post_preview_text(post: &CommunityPostDto, veil_locked: bool, lan
     }
 }
 
+/// Returns the Compact-density preview headline for a post, masking raw `post.title` and
+/// `post.body` whenever an Ozone/Bluesky `ContentHider` decision blocks display (`decision.hidden`)
+/// OR `veil_locked` is `true` for NSFW/Spoiler content.
+pub fn compact_post_preview_text_with_hider(
+    post: &CommunityPostDto,
+    veil_locked: bool,
+    hider_decision: Option<&BskyContentHiderDecision>,
+    lang: &str,
+) -> String {
+    if let Some(dec) = hider_decision.filter(|d| d.hidden) {
+        if dec.no_override {
+            return if lang.starts_with("zh") {
+                format!(
+                    "[{}] 内容已由 {} 隐藏（不可展开）",
+                    dec.label_display, dec.labeler_name
+                )
+            } else {
+                format!(
+                    "[{}] Content hidden by {} (cannot be revealed)",
+                    dec.label_display, dec.labeler_name
+                )
+            };
+        }
+        return if lang.starts_with("zh") {
+            format!(
+                "[{}] 由 {} 标记 · 点击查看",
+                dec.label_display, dec.labeler_name
+            )
+        } else {
+            format!(
+                "[{}] Labeled by {} · Click to view",
+                dec.label_display, dec.labeler_name
+            )
+        };
+    }
+    compact_post_preview_text(post, veil_locked, lang)
+}
+
 /// Renders a single feed post card respecting the active `FeedDensity` (`Card | Compact | Classic`).
 pub fn render_post_card(
     ws: &CommunityWorkspace,
@@ -318,17 +368,6 @@ fn render_post_card_inner(
     };
     let veil_locked = (post.is_nsfw || post.is_spoiler)
         && !ws.state.revealed_post_veils.contains(&post.post_id);
-
-    if density == FeedDensity::Compact {
-        return render_compact_post_row(ws, item, idx, veil_locked, cx);
-    }
-
-    let show_explain = item.explanation.is_some() && ws.state.algo_prefs.show_explanations;
-    let is_thread_child = overlay.is_some_and(|o| o.is_thread_child);
-    let is_thread_parent = overlay.is_some_and(|o| o.is_thread_parent);
-    let feed_reason = overlay.and_then(|o| o.reason.clone()).or_else(|| {
-        post.is_pinned.then_some(BskyPostFeedReason::Pinned)
-    });
     let hider_decision = overlay.and_then(|o| {
         evaluate_bsky_content_hider(
             &o.labels,
@@ -337,6 +376,17 @@ fn render_post_card_inner(
         )
     });
     let hider_blocks_body = hider_decision.as_ref().is_some_and(|d| d.hidden);
+
+    if density == FeedDensity::Compact {
+        return render_compact_post_row(ws, item, idx, veil_locked, hider_decision.as_ref(), cx);
+    }
+
+    let show_explain = item.explanation.is_some() && ws.state.algo_prefs.show_explanations;
+    let is_thread_child = overlay.is_some_and(|o| o.is_thread_child);
+    let is_thread_parent = overlay.is_some_and(|o| o.is_thread_parent);
+    let feed_reason = overlay.and_then(|o| o.reason.clone()).or_else(|| {
+        post.is_pinned.then_some(BskyPostFeedReason::Pinned)
+    });
     let author_handle_avi = post.author_handle.clone();
     let thread_line_hex = bsky.thread_line_color();
 
@@ -549,16 +599,19 @@ fn render_compact_post_row(
     item: &FeedItemDto,
     idx: usize,
     veil_locked: bool,
+    hider_decision: Option<&BskyContentHiderDecision>,
     cx: &mut Context<CommunityWorkspace>,
 ) -> AnyElement {
     let pal = ws.palette;
+    let bsky = ws.bsky_palette();
     let lang = ws.language_id.as_str();
     let post = &item.post;
     let pid = post.post_id.clone();
     let vote_pid = pid.clone();
     let open_pid = pid.clone();
     let reveal_pid = pid.clone();
-    let preview = compact_post_preview_text(post, veil_locked, lang);
+    let preview = compact_post_preview_text_with_hider(post, veil_locked, hider_decision, lang);
+    let hider_hidden = hider_decision.filter(|d| d.hidden);
     let veil_accent = if post.is_nsfw { pal.danger } else { 0x8B5CF6 };
 
     div()
@@ -656,7 +709,55 @@ fn render_compact_post_row(
                                 .child(format_relative_time(post.created_at_ms, lang)),
                         ),
                 )
-                .child(if veil_locked {
+                .child(if let Some(dec) = hider_hidden {
+                    let hider_pid = pid.clone();
+                    let hider_lbl_val = dec.label_val.clone();
+                    let hider_lbl_src = dec.labeler_name.clone();
+                    let hider_no_override = dec.no_override;
+                    let hider_accent = if hider_no_override {
+                        pal.danger
+                    } else {
+                        bsky.labeler_purple
+                    };
+                    div()
+                        .id(SharedString::from(format!("post-compact-hider-{pid}-{idx}")))
+                        .cursor_pointer()
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .rounded(px(6.0))
+                        .bg(TdesktopThemePalette::rgba_with_alpha(hider_accent, 0.12))
+                        .border_1()
+                        .border_color(TdesktopThemePalette::rgba_with_alpha(hider_accent, 0.30))
+                        .hover(move |s| {
+                            s.bg(TdesktopThemePalette::rgba_with_alpha(hider_accent, 0.20))
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.state.card_child_click_consumed = true;
+                                if hider_no_override {
+                                    this.toggle_popover(
+                                        CommunityPopover::ModerationDetails {
+                                            post_id: hider_pid.clone(),
+                                            label_val: hider_lbl_val.clone(),
+                                            labeler: hider_lbl_src.clone(),
+                                        },
+                                        cx,
+                                    );
+                                } else {
+                                    this.state.toggle_bsky_content_hider_reveal(&hider_pid);
+                                    cx.notify();
+                                }
+                            }),
+                        )
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(hider_accent))
+                        .truncate()
+                        .child(preview)
+                        .into_any_element()
+                } else if veil_locked {
                     div()
                         .id(SharedString::from(format!("post-compact-veil-{pid}-{idx}")))
                         .cursor_pointer()
@@ -1360,12 +1461,26 @@ pub(crate) fn render_bsky_embed(
     uncropped_single: bool,
     cx: &mut Context<CommunityWorkspace>,
 ) -> Div {
+    render_bsky_embed_inner(ws, post_id, card_idx, embed, depth, false, uncropped_single, cx)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_bsky_embed_inner(
+    ws: &CommunityWorkspace,
+    post_id: &str,
+    card_idx: usize,
+    embed: &BskyEmbedView,
+    depth: usize,
+    allow_record_leaf: bool,
+    uncropped_single: bool,
+    cx: &mut Context<CommunityWorkspace>,
+) -> Div {
     let bsky = ws.bsky_palette();
     let pal = ws.palette;
     let lang = ws.language_id.as_str();
     let hover_bg = rgb(bsky.bg_contrast_25);
 
-    if !bsky_resolve_quote_embed_safe(embed, depth, false) {
+    if depth >= BSKY_MAX_EMBED_DEPTH || !bsky_resolve_quote_embed_safe(embed, depth, allow_record_leaf) {
         return div();
     }
 
@@ -1622,8 +1737,26 @@ pub(crate) fn render_bsky_embed(
             .flex()
             .flex_col()
             .gap(px(6.0))
-            .child(render_bsky_embed(ws, post_id, card_idx, media, depth, uncropped_single, cx))
-            .child(render_bsky_embed(ws, post_id, card_idx, record, depth, false, cx)),
+            .child(render_bsky_embed_inner(
+                ws,
+                post_id,
+                card_idx,
+                media,
+                depth.saturating_add(1),
+                false,
+                uncropped_single,
+                cx,
+            ))
+            .child(render_bsky_embed_inner(
+                ws,
+                post_id,
+                card_idx,
+                record,
+                depth.saturating_add(1),
+                depth == 0,
+                false,
+                cx,
+            )),
         BskyEmbedView::Feed(fg) => {
             let feed_uri = fg.uri.clone();
             let feed_name = fg.display_name.clone();

@@ -76,9 +76,19 @@ pub fn issue_access_jwt(
     scope: &str,
     jwt_secret: &str,
 ) -> PdsResult<(String, String, i64)> {
+    issue_access_jwt_with_jti(did, service_did, scope, Uuid::new_v4().to_string(), jwt_secret)
+}
+
+/// Issues a signed HS256 access JWT (`typ: "at+jwt"`) with an explicit `jti`.
+pub fn issue_access_jwt_with_jti(
+    did: &Did,
+    service_did: &Did,
+    scope: &str,
+    jti: String,
+    jwt_secret: &str,
+) -> PdsResult<(String, String, i64)> {
     let now = Utc::now().timestamp();
     let exp = now + ACCESS_JWT_TTL_SECS;
-    let jti = Uuid::new_v4().to_string();
     let claims = SessionTokenClaims {
         scope: scope.to_owned(),
         sub: did.as_str().to_owned(),
@@ -97,9 +107,18 @@ pub fn issue_refresh_jwt(
     service_did: &Did,
     jwt_secret: &str,
 ) -> PdsResult<(String, String, i64)> {
+    issue_refresh_jwt_with_jti(did, service_did, Uuid::new_v4().to_string(), jwt_secret)
+}
+
+/// Issues a signed HS256 refresh JWT (`typ: "refresh+jwt"`) with an explicit `jti`.
+pub fn issue_refresh_jwt_with_jti(
+    did: &Did,
+    service_did: &Did,
+    jti: String,
+    jwt_secret: &str,
+) -> PdsResult<(String, String, i64)> {
     let now = Utc::now().timestamp();
     let exp = now + REFRESH_JWT_TTL_SECS;
-    let jti = Uuid::new_v4().to_string();
     let claims = SessionTokenClaims {
         scope: SCOPE_REFRESH.to_owned(),
         sub: did.as_str().to_owned(),

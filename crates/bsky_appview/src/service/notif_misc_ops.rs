@@ -58,7 +58,13 @@ impl AppViewService {
             .list_notifications(viewer, reasons, limit, cursor)?;
         let subjects: Vec<String> = rows
             .iter()
-            .flat_map(|r| [r.uri.clone(), r.author_did.clone()])
+            .flat_map(|r| {
+                let mut v = vec![r.uri.clone(), r.author_did.clone()];
+                if let Some(ref subj) = r.reason_subject {
+                    v.push(subj.clone());
+                }
+                v
+            })
             .collect();
         let label_ctx = self.build_label_context(accepted_labelers, &subjects).await?;
         let ctx = self.hydration_ctx(Some(viewer), &label_ctx);
@@ -139,10 +145,11 @@ impl AppViewService {
         })
     }
 
-    pub fn get_unread_count(
+    pub async fn get_unread_count(
         &self,
         viewer: &Did,
         seen_at: Option<&str>,
+        accepted_labelers: Vec<AcceptedLabeler>,
     ) -> AppViewResult<GetUnreadCountOutput> {
         let override_ms = match seen_at.map(str::trim).filter(|s| !s.is_empty()) {
             Some(raw) => {
@@ -160,10 +167,59 @@ impl AppViewService {
             }
             None => None,
         };
-        let count = self
+        let rows = self
             .inner
             .store
-            .count_unread_notifications(viewer, override_ms)?;
+            .list_unread_notifications(viewer, override_ms)?;
+        if rows.is_empty() {
+            return Ok(GetUnreadCountOutput { count: 0 });
+        }
+        let subjects: Vec<String> = rows
+            .iter()
+            .flat_map(|r| {
+                let mut v = vec![r.uri.clone(), r.author_did.clone()];
+                if let Some(ref subj) = r.reason_subject {
+                    v.push(subj.clone());
+                }
+                v
+            })
+            .collect();
+        let label_ctx = self.build_label_context(accepted_labelers, &subjects).await?;
+        let mut count: u64 = 0;
+        for row in &rows {
+            if label_ctx.is_redacted(&row.uri)
+                || label_ctx.is_redacted(&row.author_did)
+                || row
+                    .reason_subject
+                    .as_deref()
+                    .is_some_and(|s| label_ctx.is_redacted(s))
+            {
+                continue;
+            }
+            if crate::safety::resolve_block_status(&self.inner.store, viewer, &row.author_did)?
+                .is_blocked()
+            {
+                continue;
+            }
+            if let Ok(author_did) = Did::parse(&row.author_did)
+                && crate::safety::resolve_mute_status(&self.inner.store, viewer, &author_did)?
+                    .is_muted_any()
+            {
+                continue;
+            }
+            if let Some(ref subj) = row.reason_subject {
+                let root = self
+                    .inner
+                    .store
+                    .get_post(subj)?
+                    .and_then(|p| p.reply_root_uri)
+                    .unwrap_or_else(|| subj.clone());
+                if self.inner.store.is_thread_muted(viewer, &root)? {
+                    continue;
+                }
+            }
+            count += 1;
+        }
         Ok(GetUnreadCountOutput { count })
     }
 

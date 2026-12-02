@@ -295,20 +295,7 @@ fn resolve_available_user_domains(pds_hostname: &str) -> Vec<String> {
     if !from_env.is_empty() {
         return from_env;
     }
-    let mut domains = Vec::with_capacity(3);
-    for candidate in [
-        format!(".{pds_hostname}"),
-        ".bsky.social".to_owned(),
-        ".fabushi.local".to_owned(),
-    ] {
-        if !domains
-            .iter()
-            .any(|existing: &String| existing.eq_ignore_ascii_case(&candidate))
-        {
-            domains.push(candidate);
-        }
-    }
-    domains
+    vec![format!(".{pds_hostname}")]
 }
 
 fn load_or_init_k256_key(

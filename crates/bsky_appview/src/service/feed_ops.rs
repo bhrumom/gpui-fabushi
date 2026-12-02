@@ -348,6 +348,13 @@ impl AppViewService {
             self.inner
                 .store
                 .get_quotes_for_uri(uri.as_str(), limit, cursor)?;
+        let postgate = self.inner.store.get_postgate(uri.as_str())?;
+        let target_author_did = self
+            .inner
+            .store
+            .get_post(uri.as_str())?
+            .map(|p| p.author_did)
+            .unwrap_or_else(|| uri.authority().as_str().to_owned());
         let post_uris: Vec<String> = rows.iter().map(|r| r.uri.clone()).collect();
         let subjects = self.collect_post_label_subjects(&post_uris)?;
         let label_ctx = self.build_label_context(accepted_labelers, &subjects).await?;
@@ -355,6 +362,26 @@ impl AppViewService {
 
         let mut posts = Vec::new();
         for row in rows {
+            if let Some(ref pg) = postgate {
+                if crate::safety::is_quote_detached_by_postgate(pg, &row.uri) {
+                    continue;
+                }
+                if let Ok(q_author) = Did::parse(&row.author_did)
+                    && crate::safety::is_embedding_disabled_by_postgate(
+                        pg,
+                        &target_author_did,
+                        Some(&q_author),
+                    )
+                {
+                    continue;
+                }
+            }
+            if let Ok(q_author) = Did::parse(&row.author_did)
+                && resolve_block_status(&self.inner.store, &q_author, &target_author_did)?
+                    .is_blocked()
+            {
+                continue;
+            }
             if let Some(v) = viewer
                 && resolve_block_status(&self.inner.store, v, &row.author_did)?.is_blocked()
             {
@@ -387,6 +414,17 @@ impl AppViewService {
             .store
             .resolve_actor_did(actor)?
             .ok_or_else(|| AppViewError::ActorNotFound(format!("actor '{actor}' not found")))?;
+        if let Some(v) = viewer
+            && resolve_block_status(&self.inner.store, v, actor_did.as_str())?.is_blocked()
+        {
+            return Ok((
+                GetActorLikesOutput {
+                    cursor: None,
+                    feed: Vec::new(),
+                },
+                actor_did,
+            ));
+        }
         let candidates = self
             .inner
             .store
@@ -886,9 +924,16 @@ impl AppViewService {
                 ))
             })?;
 
+        let allow_dev_http = self.allow_dev_http();
+        let validated_ep = atproto_pds::proxy::validate_outbound_url(&endpoint, allow_dev_http)
+            .map_err(|e| AppViewError::InvalidRequest(format!("SSRF blocked feedgen endpoint: {e}")))?;
+        atproto_pds::proxy::validate_resolved_host_ssrf(&validated_ep, allow_dev_http)
+            .await
+            .map_err(|e| AppViewError::InvalidRequest(format!("SSRF blocked feedgen host: {e}")))?;
+
         let mut url = url::Url::parse(&format!(
             "{}/xrpc/app.bsky.feed.getFeedSkeleton",
-            endpoint.trim_end_matches('/')
+            validated_ep.as_str().trim_end_matches('/')
         ))
         .map_err(|e| AppViewError::Internal(format!("invalid feedgen url: {e}")))?;
         {
@@ -899,10 +944,9 @@ impl AppViewService {
                 qp.append_pair("cursor", c);
             }
         }
+        let _ = inbound_auth;
         let mut req = self.inner.http_client.get(url);
-        if let Some(auth_val) = inbound_auth {
-            req = req.header(reqwest::header::AUTHORIZATION, auth_val);
-        } else if viewer.is_some() {
+        if viewer.is_some() {
             let exp = Utc::now().timestamp() + 60;
             if let Ok(jwt) = issue_service_auth_jwt(
                 &self.inner.config.service_did,
@@ -947,9 +991,16 @@ impl AppViewService {
         _viewer: &Did,
         input: &SendInteractionsInput,
     ) -> AppViewResult<()> {
+        let allow_dev_http = self.allow_dev_http();
+        let validated_ep = atproto_pds::proxy::validate_outbound_url(endpoint, allow_dev_http)
+            .map_err(|e| AppViewError::InvalidRequest(format!("SSRF blocked feedgen endpoint: {e}")))?;
+        atproto_pds::proxy::validate_resolved_host_ssrf(&validated_ep, allow_dev_http)
+            .await
+            .map_err(|e| AppViewError::InvalidRequest(format!("SSRF blocked feedgen host: {e}")))?;
+
         let url = format!(
             "{}/xrpc/app.bsky.feed.sendInteractions",
-            endpoint.trim_end_matches('/')
+            validated_ep.as_str().trim_end_matches('/')
         );
         let exp = Utc::now().timestamp() + 60;
         let jwt = issue_service_auth_jwt(

@@ -1,10 +1,12 @@
 //! Core [`RelayService`] orchestrating Sync 1.1 commit verification, multi-PDS slurping,
 //! global sequencing, Jetstream fanout, and public/admin XRPC operations.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
@@ -21,11 +23,16 @@ use crate::error::{RelayError, RelayResult};
 use crate::metrics::{ConsumerView, RelayMetrics};
 use crate::rate_limit::SlidingWindowLimiter;
 use crate::resolver::DidResolver;
-use crate::security::{is_domain_banned, validate_pds_host};
+use crate::security::{is_domain_banned, validate_outbound_url_with_dns, validate_pds_host};
 use crate::sequencer::{RelaySequencer, SequencedRelayEvent};
 use crate::slurper::Slurper;
 use crate::store::{DomainBanRecord, RelayStore};
 use crate::verify::{verify_repo_commit, verify_sync_event};
+
+/// Default maximum number of tracked upstream PDS hosts accepted via public `requestCrawl`.
+pub const DEFAULT_MAX_TRACKED_HOSTS: usize = 32;
+/// Default maximum new host `requestCrawl` registrations permitted per 60-second window.
+pub const DEFAULT_CRAWL_NEW_HOSTS_PER_MIN: usize = 8;
 
 /// Enriched upstream PDS host record returned by `GET /admin/pds/list`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,6 +62,8 @@ pub struct RelayService {
     sequencer: RelaySequencer,
     slurper: Slurper,
     in_process_pds_hosts: Arc<RwLock<HashSet<String>>>,
+    max_tracked_hosts: Arc<AtomicUsize>,
+    public_crawl_window: Arc<Mutex<VecDeque<Instant>>>,
 }
 
 impl RelayService {
@@ -71,6 +80,11 @@ impl RelayService {
             config.jetstream_max_buffer_size,
         );
         let slurper = Slurper::new();
+        let max_hosts = std::env::var("RELAY_MAX_TRACKED_HOSTS")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&n| n >= 1)
+            .unwrap_or(DEFAULT_MAX_TRACKED_HOSTS);
 
         Ok(Self {
             config,
@@ -81,6 +95,8 @@ impl RelayService {
             sequencer,
             slurper,
             in_process_pds_hosts: Arc::new(RwLock::new(HashSet::new())),
+            max_tracked_hosts: Arc::new(AtomicUsize::new(max_hosts)),
+            public_crawl_window: Arc::new(Mutex::new(VecDeque::new())),
         })
     }
 
@@ -442,18 +458,73 @@ impl RelayService {
 }
 
 impl RelayService {
-    /// Registers an upstream PDS host (rejecting banned/SSRF hosts) and starts live WS slurping.
+    /// Configures the maximum number of tracked upstream PDS hosts accepted via public `requestCrawl`.
+    pub fn set_max_tracked_hosts(&self, max: usize) {
+        self.max_tracked_hosts.store(max.max(1), Ordering::Relaxed);
+    }
+
+    /// Registers an upstream PDS host via public `requestCrawl`, enforcing DNS-SSRF validation
+    /// when `!dev_mode`, bounded tracked-host caps, and a sliding-window burst rate limit.
+    pub async fn request_crawl_public(&self, hostname: &str) -> RelayResult<HostInfo> {
+        let normalized = validate_pds_host(hostname, self.config.dev_mode)?;
+        self.ensure_host_allowed(&normalized)?;
+        if !self.config.dev_mode && !self.is_in_process_pds_host(&normalized) {
+            let probe_url = format!("wss://{normalized}/xrpc/com.atproto.sync.subscribeRepos");
+            validate_outbound_url_with_dns(&probe_url, false).await?;
+        }
+        self.request_crawl(&normalized)
+    }
+
+    /// Registers an upstream PDS host via authenticated admin `/admin/pds/requestCrawl`.
+    pub fn request_crawl_admin(&self, hostname: &str) -> RelayResult<HostInfo> {
+        let normalized = validate_pds_host(hostname, self.config.dev_mode)?;
+        self.ensure_host_allowed(&normalized)?;
+        self.register_and_start_crawl(&normalized)
+    }
+
+    /// Registers an upstream PDS host (rejecting banned/SSRF/rate-limited hosts) and starts live WS slurping.
     pub fn request_crawl(&self, hostname: &str) -> RelayResult<HostInfo> {
         let normalized = validate_pds_host(hostname, self.config.dev_mode)?;
         self.ensure_host_allowed(&normalized)?;
+        let already_tracked = self.store.get_host(&normalized)?.is_some();
+        if !already_tracked && !self.is_in_process_pds_host(&normalized) {
+            let tracked = self.store.count_hosts()? as usize;
+            let cap = self.max_tracked_hosts.load(Ordering::Relaxed);
+            if tracked >= cap {
+                return Err(RelayError::RateLimitExceeded(format!(
+                    "relay tracked host capacity ({cap}) reached"
+                )));
+            }
+            let now = Instant::now();
+            let window = Duration::from_secs(60);
+            let mut guard = self.public_crawl_window.lock();
+            while let Some(&front) = guard.front() {
+                if now.saturating_duration_since(front) >= window {
+                    guard.pop_front();
+                } else {
+                    break;
+                }
+            }
+            if guard.len() >= DEFAULT_CRAWL_NEW_HOSTS_PER_MIN {
+                return Err(RelayError::RateLimitExceeded(
+                    "public requestCrawl rate limit exceeded; retry later".to_owned(),
+                ));
+            }
+            guard.push_back(now);
+        }
+        self.register_and_start_crawl(&normalized)
+    }
+
+    fn register_and_start_crawl(&self, normalized: &str) -> RelayResult<HostInfo> {
         let record = self.store.upsert_host(
-            &normalized,
+            normalized,
             HostStatus::Active,
             false,
             self.config.baseline_limits,
         )?;
-        if !self.is_in_process_pds_host(&normalized) {
-            self.slurper.ensure_host_task(self.clone(), normalized);
+        if !self.is_in_process_pds_host(normalized) {
+            self.slurper
+                .ensure_host_task(self.clone(), normalized.to_owned());
         }
         Ok(record.to_host_info())
     }

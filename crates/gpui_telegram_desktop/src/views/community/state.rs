@@ -2599,12 +2599,16 @@ impl CommunityWorkspaceState {
     }
 
     /// Toggles user override visibility for a Bluesky Ozone `ContentHider` banner on `post_id`.
-    /// Returns the new revealed state (`false` if a `no_override` label forbids revealing).
+    /// Returns the new revealed state (`false` if a `no_override` / `!takedown` / `!hide` label forbids revealing).
     pub fn toggle_bsky_content_hider_reveal(&mut self, post_id: &str) -> bool {
-        let forbidden = self
-            .bsky_post_overlays
-            .get(post_id)
-            .is_some_and(|ov| ov.labels.iter().any(|l| l.no_override));
+        let forbidden = self.bsky_post_overlays.get(post_id).is_some_and(|ov| {
+            ov.labels.iter().any(|l| {
+                let v = l.val.trim();
+                l.no_override
+                    || v.eq_ignore_ascii_case("!takedown")
+                    || v.eq_ignore_ascii_case("!hide")
+            })
+        });
         if forbidden {
             self.bsky_revealed_hiders.remove(post_id);
             return false;

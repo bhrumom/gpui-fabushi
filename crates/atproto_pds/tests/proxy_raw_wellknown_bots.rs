@@ -533,3 +533,142 @@ fn test_config_from_env_and_raw_overlay_variants() {
         1
     );
 }
+
+#[tokio::test]
+async fn t5_p0_1_redirect_ssrf_not_followed_and_p1_5_prod_foreign_handle_rejected() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use axum::http::{HeaderValue, StatusCode, header};
+    use axum::response::IntoResponse;
+    use axum::routing::any;
+    use atproto_core::lexicon::com_atproto::server::CreateAccountInput;
+    use atproto_core::syntax::Handle;
+    use atproto_pds::PdsError;
+    use atproto_pds::proxy::validate_outbound_url;
+
+    // 1. Trailing-dot localhost & internal SSRF targets rejected in prod mode.
+    for blocked in [
+        "https://localhost./x",
+        "https://sub.localhost./x",
+        "https://metadata.google.internal./x",
+        "https://evil.onion./x",
+    ] {
+        assert!(
+            validate_outbound_url(blocked, false).is_err(),
+            "Expected trailing-dot SSRF rejection for {blocked}"
+        );
+    }
+
+    // 2. Real HTTP 302 redirect -> internal loopback target MUST NOT be followed (0 hits).
+    let internal_hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&internal_hits);
+    let internal_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let internal_addr = internal_listener.local_addr().unwrap();
+    let internal_app = Router::new().fallback(any(move || {
+        let c = Arc::clone(&hits_clone);
+        async move {
+            c.fetch_add(1, Ordering::SeqCst);
+            (StatusCode::OK, "INTERNAL_SECRET")
+        }
+    }));
+    let internal_handle = tokio::spawn(async move {
+        let _ = axum::serve(internal_listener, internal_app).await;
+    });
+
+    let redirect_target = format!("http://{internal_addr}/secret");
+    let redirector_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let redirector_addr = redirector_listener.local_addr().unwrap();
+    let redirector_app = Router::new().fallback(any(move || {
+        let loc = redirect_target.clone();
+        async move {
+            (
+                StatusCode::FOUND,
+                [(header::LOCATION, HeaderValue::from_str(&loc).unwrap())],
+            )
+                .into_response()
+        }
+    }));
+    let redirector_handle = tokio::spawn(async move {
+        let _ = axum::serve(redirector_listener, redirector_app).await;
+    });
+
+    let dir = TempDir::new().unwrap();
+    let mut cfg = PdsConfig::for_testing(dir.path(), "redir.test");
+    cfg.local_service_endpoints.insert(
+        "did:web:evil-redir.test#bsky_appview".to_owned(),
+        format!("http://{redirector_addr}"),
+    );
+    let pds = PdsService::new(cfg).unwrap();
+    let pds_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pds_addr = pds_listener.local_addr().unwrap();
+    let pds_router = pds.router();
+    let pds_handle = tokio::spawn(async move {
+        let _ = axum::serve(pds_listener, pds_router).await;
+    });
+
+    let client = Client::new();
+    let resp = client
+        .get(format!(
+            "http://{pds_addr}/xrpc/app.bsky.actor.getProfile?actor=alice.redir.test"
+        ))
+        .header("atproto-proxy", "did:web:evil-redir.test#bsky_appview")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 502, "302 redirect upstream must be rejected 502");
+    assert_eq!(
+        internal_hits.load(Ordering::SeqCst),
+        0,
+        "Internal SSRF target MUST receive 0 requests on upstream 302 redirect"
+    );
+
+    pds_handle.abort();
+    redirector_handle.abort();
+    internal_handle.abort();
+
+    // 3. P1-5: In prod mode (dev_mode = false), foreign domains & root host squatting rejected on createAccount and updateHandle.
+    let prod_dir = TempDir::new().unwrap();
+    let mut prod_cfg = PdsConfig::for_testing(prod_dir.path(), "pds.example.com");
+    prod_cfg.dev_mode = false;
+    prod_cfg.public_url = "https://pds.example.com".to_owned();
+    prod_cfg.available_user_domains = vec![".pds.example.com".to_owned()];
+    let prod_pds = PdsService::new(prod_cfg).unwrap();
+
+    for bad_handle in ["victim-bank.example.com", "pds.example.com"] {
+        let res = prod_pds.create_account(CreateAccountInput {
+            handle: Handle::parse(bad_handle).unwrap(),
+            email: Some("attacker@example.invalid".to_owned()),
+            did: None,
+            invite_code: None,
+            verification_code: None,
+            verification_phone: None,
+            password: Some("Password123!".to_owned()),
+            recovery_key: None,
+            plc_op: None,
+        });
+        assert!(
+            matches!(res, Err(PdsError::InvalidHandle(_))),
+            "Expected InvalidHandle for {bad_handle}, got {res:?}"
+        );
+    }
+
+    let ok_acct = prod_pds
+        .create_account(CreateAccountInput {
+            handle: Handle::parse("alice.pds.example.com").unwrap(),
+            email: Some("alice@pds.example.com".to_owned()),
+            did: None,
+            invite_code: None,
+            verification_code: None,
+            verification_phone: None,
+            password: Some("Password123!".to_owned()),
+            recovery_key: None,
+            plc_op: None,
+        })
+        .expect("owned subdomain signup must succeed");
+    let auth = prod_pds
+        .authenticate_access_token(&ok_acct.access_jwt)
+        .unwrap();
+    let bad_upd = prod_pds.update_handle(&auth, Handle::parse("victim-bank.example.com").unwrap());
+    assert!(matches!(bad_upd, Err(PdsError::InvalidHandle(_))));
+}
+

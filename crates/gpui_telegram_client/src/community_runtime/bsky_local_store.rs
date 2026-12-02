@@ -48,6 +48,21 @@ use gpui_telegram_proto::community_contracts::{ActorKind, CommunityActorDto};
 use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+fn escape_sql_like(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
 
 /// Additive 12-table `STRICT` SQLite Bluesky/ATProto schema initialized inside `community.db`.
 pub(crate) const BSKY_LOCAL_SCHEMA_SQL: &str = r#"
@@ -437,7 +452,70 @@ impl LocalCommunityRuntime {
         })
     }
 
+    /// Deletes all persisted ATProto sessions from `bsky_sessions` on explicit Bluesky logout.
+    pub fn bsky_clear_sessions_local(&self) -> Result<()> {
+        self.ensure_local_write_allowed()?;
+        self.store.with_conn(|conn| {
+            conn.execute("DELETE FROM bsky_sessions", [])
+                .map_err(|e| TelegramError::Database(format!("clear bsky_sessions: {e}")))?;
+            Ok(())
+        })
+    }
+
+    /// Epoch-fenced variant of `bsky_save_session_local`, synchronized under the SQLite connection lock.
+    pub(crate) fn bsky_save_session_local_if_epoch(
+        &self,
+        session: &AtProtoSessionState,
+        session_epoch: &AtomicU64,
+        expected_epoch: u64,
+    ) -> Result<bool> {
+        if session_epoch.load(Ordering::SeqCst) != expected_epoch {
+            return Ok(false);
+        }
+        let now_ms = now_millis();
+        self.store.with_conn(|conn| {
+            if session_epoch.load(Ordering::SeqCst) != expected_epoch {
+                return Ok(false);
+            }
+            if self.ensure_local_write_allowed().is_err() {
+                return Ok(false);
+            }
+            if self.bound_user_id.read().is_none() {
+                let _ = super::write_meta_conn(conn, super::META_KEY_GUEST_DIRTY, "1");
+            }
+            conn.execute(
+                "INSERT INTO bsky_sessions (
+                    did, handle, pds_url, access_jwt, refresh_jwt, is_bot, owner_did,
+                    active, last_repo_rev, is_app_password, updated_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, 0, NULL, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(did) DO UPDATE SET
+                    handle = excluded.handle,
+                    pds_url = excluded.pds_url,
+                    access_jwt = excluded.access_jwt,
+                    refresh_jwt = excluded.refresh_jwt,
+                    active = excluded.active,
+                    last_repo_rev = COALESCE(excluded.last_repo_rev, bsky_sessions.last_repo_rev),
+                    is_app_password = excluded.is_app_password,
+                    updated_at_ms = excluded.updated_at_ms",
+                params![
+                    session.did.as_str(),
+                    session.handle.as_str(),
+                    session.pds_url,
+                    session.access_jwt,
+                    session.refresh_jwt,
+                    if session.active.unwrap_or(true) { 1i64 } else { 0i64 },
+                    session.last_repo_rev,
+                    if session.is_app_password { 1i64 } else { 0i64 },
+                    now_ms,
+                ],
+            )
+            .map_err(|e| TelegramError::Database(format!("upsert bsky_sessions: {e}")))?;
+            Ok(true)
+        })
+    }
+
     pub fn bsky_load_latest_session_local(&self) -> Result<Option<AtProtoSessionState>> {
+        self.ensure_local_read_allowed()?;
         self.store.with_conn(|conn| {
             conn.query_row(
                 "SELECT did, handle, pds_url, access_jwt, refresh_jwt, active, last_repo_rev, is_app_password
@@ -554,11 +632,39 @@ impl LocalCommunityRuntime {
             .with_conn(|conn| upsert_profile_conn(conn, profile, is_bot, None, None, None, now_ms))
     }
 
+    /// Epoch-fenced variant of `bsky_upsert_profile_local`, synchronized under the SQLite connection lock.
+    pub(crate) fn bsky_upsert_profile_local_if_epoch(
+        &self,
+        profile: &ProfileViewDetailed,
+        session_epoch: &AtomicU64,
+        expected_epoch: u64,
+    ) -> Result<bool> {
+        if session_epoch.load(Ordering::SeqCst) != expected_epoch {
+            return Ok(false);
+        }
+        let is_bot = profile
+            .labels
+            .as_ref()
+            .is_some_and(|ls| ls.iter().any(|l| l.val == "bot"));
+        let now_ms = now_millis();
+        self.store.with_conn(|conn| {
+            if session_epoch.load(Ordering::SeqCst) != expected_epoch {
+                return Ok(false);
+            }
+            if self.ensure_local_write_allowed().is_err() {
+                return Ok(false);
+            }
+            upsert_profile_conn(conn, profile, is_bot, None, None, None, now_ms)?;
+            Ok(true)
+        })
+    }
+
     pub fn bsky_get_profile_local(
         &self,
         actor: &str,
         explicit_act_as: Option<&str>,
     ) -> Result<ProfileViewDetailed> {
+        self.ensure_local_read_allowed()?;
         let viewer_did = self
             .bsky_resolve_caller_profile(explicit_act_as)
             .ok()
@@ -663,7 +769,20 @@ impl LocalCommunityRuntime {
         }
         let now_ms = now_millis();
         self.store.with_conn(|conn| {
-            upsert_profile_conn(conn, &prof, false, None, None, None, now_ms)
+            let existing_is_bot = conn
+                .query_row(
+                    "SELECT is_bot FROM bsky_profiles WHERE did = ?1",
+                    params![prof.did.as_str()],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()
+                .unwrap_or(None)
+                .is_some_and(|v| v != 0)
+                || prof
+                    .labels
+                    .as_ref()
+                    .is_some_and(|ls| ls.iter().any(|l| l.val == "bot"));
+            upsert_profile_conn(conn, &prof, existing_is_bot, None, None, None, now_ms)
         })?;
         Ok(prof)
     }
@@ -843,59 +962,93 @@ fn upsert_post_row_conn(
     Ok(())
 }
 
+fn mirror_post_conn(conn: &Connection, post: &PostView, now_ms: i64) -> Result<()> {
+    let text = post
+        .record
+        .get("text")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    let reply_root = post
+        .record
+        .get("reply")
+        .and_then(|r| r.get("root"))
+        .and_then(|r| r.get("uri"))
+        .and_then(|u| u.as_str());
+    let reply_parent = post
+        .record
+        .get("reply")
+        .and_then(|r| r.get("parent"))
+        .and_then(|r| r.get("uri"))
+        .and_then(|u| u.as_str());
+    let quote_uri = post
+        .record
+        .get("embed")
+        .and_then(|e| {
+            e.get("record")
+                .and_then(|r| r.get("uri").or_else(|| r.get("record").and_then(|rr| rr.get("uri"))))
+        })
+        .and_then(|u| u.as_str());
+    let tg_json = post
+        .threadgate
+        .as_ref()
+        .and_then(|tg| serde_json::to_string(tg).ok());
+    upsert_post_row_conn(
+        conn,
+        post,
+        text,
+        reply_root,
+        reply_parent,
+        quote_uri,
+        tg_json.as_deref(),
+        None,
+        now_ms,
+    )
+}
+
 impl LocalCommunityRuntime {
     /// Mirrors an online `PostView` into local SQLite `bsky_posts` (non-fatal if write-guarded).
     pub fn bsky_mirror_post_local(&self, post: &PostView) {
         if self.ensure_local_write_allowed().is_err() {
             return;
         }
-        let text = post
-            .record
-            .get("text")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string();
-        let reply_root = post
-            .record
-            .get("reply")
-            .and_then(|r| r.get("root"))
-            .and_then(|r| r.get("uri"))
-            .and_then(|u| u.as_str())
-            .map(str::to_string);
-        let reply_parent = post
-            .record
-            .get("reply")
-            .and_then(|r| r.get("parent"))
-            .and_then(|r| r.get("uri"))
-            .and_then(|u| u.as_str())
-            .map(str::to_string);
-        let quote_uri = post
-            .record
-            .get("embed")
-            .and_then(|e| {
-                e.get("record")
-                    .and_then(|r| r.get("uri").or_else(|| r.get("record").and_then(|rr| rr.get("uri"))))
-            })
-            .and_then(|u| u.as_str())
-            .map(str::to_string);
-        let tg_json = post
-            .threadgate
-            .as_ref()
-            .and_then(|tg| serde_json::to_string(tg).ok());
         let now_ms = now_millis();
-        let _ = self.store.with_conn(|conn| {
-            upsert_post_row_conn(
-                conn,
-                post,
-                &text,
-                reply_root.as_deref(),
-                reply_parent.as_deref(),
-                quote_uri.as_deref(),
-                tg_json.as_deref(),
-                None,
-                now_ms,
-            )
-        });
+        let _ = self
+            .store
+            .with_conn(|conn| mirror_post_conn(conn, post, now_ms));
+    }
+
+    /// Epoch-fenced batch mirror of online `PostView`s into local SQLite `bsky_posts`,
+    /// synchronized under the SQLite connection lock to prevent cross-account contamination.
+    pub(crate) fn bsky_mirror_posts_local_if_epoch(
+        &self,
+        posts: &[PostView],
+        session_epoch: &AtomicU64,
+        expected_epoch: u64,
+    ) -> usize {
+        if posts.is_empty() || session_epoch.load(Ordering::SeqCst) != expected_epoch {
+            return 0;
+        }
+        let now_ms = now_millis();
+        self.store
+            .with_conn(|conn| {
+                if session_epoch.load(Ordering::SeqCst) != expected_epoch {
+                    return Ok(0);
+                }
+                if self.ensure_local_write_allowed().is_err() {
+                    return Ok(0);
+                }
+                let mut written = 0usize;
+                for post in posts {
+                    if session_epoch.load(Ordering::SeqCst) != expected_epoch {
+                        break;
+                    }
+                    if mirror_post_conn(conn, post, now_ms).is_ok() {
+                        written += 1;
+                    }
+                }
+                Ok(written)
+            })
+            .unwrap_or(0)
     }
 
     pub fn bsky_create_post_local(
@@ -1078,6 +1231,7 @@ impl LocalCommunityRuntime {
         limit: Option<u32>,
         explicit_act_as: Option<&str>,
     ) -> Result<GetTimelineOutput> {
+        self.ensure_local_read_allowed()?;
         let viewer_did = self
             .bsky_resolve_caller_profile(explicit_act_as)
             .ok()
@@ -1115,6 +1269,7 @@ impl LocalCommunityRuntime {
         limit: Option<u32>,
         explicit_act_as: Option<&str>,
     ) -> Result<GetAuthorFeedOutput> {
+        self.ensure_local_read_allowed()?;
         let viewer_did = self
             .bsky_resolve_caller_profile(explicit_act_as)
             .ok()
@@ -1160,6 +1315,7 @@ impl LocalCommunityRuntime {
         uris: &[AtUri],
         explicit_act_as: Option<&str>,
     ) -> Result<GetPostsOutput> {
+        self.ensure_local_read_allowed()?;
         let viewer_did = self
             .bsky_resolve_caller_profile(explicit_act_as)
             .ok()
@@ -1192,6 +1348,7 @@ impl LocalCommunityRuntime {
         depth: Option<u32>,
         explicit_act_as: Option<&str>,
     ) -> Result<GetPostThreadOutput> {
+        self.ensure_local_read_allowed()?;
         let viewer_did = self
             .bsky_resolve_caller_profile(explicit_act_as)
             .ok()
@@ -1335,6 +1492,7 @@ impl LocalCommunityRuntime {
 
 impl LocalCommunityRuntime {
     pub fn bsky_get_likes_local(&self, uri: &AtUri) -> Result<GetLikesOutput> {
+        self.ensure_local_read_allowed()?;
         let likes = self.store.with_conn(|conn| {
             let mut stmt = conn
                 .prepare(
@@ -1368,6 +1526,7 @@ impl LocalCommunityRuntime {
     }
 
     pub fn bsky_get_reposted_by_local(&self, uri: &AtUri) -> Result<GetRepostedByOutput> {
+        self.ensure_local_read_allowed()?;
         let reposted_by = self.store.with_conn(|conn| {
             let mut stmt = conn
                 .prepare(
@@ -1400,6 +1559,7 @@ impl LocalCommunityRuntime {
         uri: &AtUri,
         explicit_act_as: Option<&str>,
     ) -> Result<GetQuotesOutput> {
+        self.ensure_local_read_allowed()?;
         let viewer_did = self
             .bsky_resolve_caller_profile(explicit_act_as)
             .ok()
@@ -1434,6 +1594,7 @@ impl LocalCommunityRuntime {
         actor: &str,
         explicit_act_as: Option<&str>,
     ) -> Result<GetActorLikesOutput> {
+        self.ensure_local_read_allowed()?;
         let viewer_did = self
             .bsky_resolve_caller_profile(explicit_act_as)
             .ok()
@@ -1477,6 +1638,7 @@ impl LocalCommunityRuntime {
         &self,
         explicit_act_as: Option<&str>,
     ) -> Result<GetBookmarksOutput> {
+        self.ensure_local_read_allowed()?;
         let caller = self.bsky_resolve_caller_profile(explicit_act_as)?;
         let bookmarks = self.store.with_conn(|conn| {
             let mut stmt = conn
@@ -1618,6 +1780,7 @@ impl LocalCommunityRuntime {
         &self,
         explicit_act_as: Option<&str>,
     ) -> Result<GetDraftsOutput> {
+        self.ensure_local_read_allowed()?;
         let caller = self.bsky_resolve_caller_profile(explicit_act_as)?;
         let drafts = self.store.with_conn(|conn| {
             let mut stmt = conn
@@ -1655,6 +1818,7 @@ impl LocalCommunityRuntime {
         &self,
         explicit_act_as: Option<&str>,
     ) -> Result<GetPreferencesOutput> {
+        self.ensure_local_read_allowed()?;
         let caller = self.bsky_resolve_caller_profile(explicit_act_as)?;
         let raw: Option<String> = self.store.with_conn(|conn| {
             conn.query_row(
@@ -1720,6 +1884,7 @@ impl LocalCommunityRuntime {
         actor: &str,
         explicit_act_as: Option<&str>,
     ) -> Result<GetFollowersOutput> {
+        self.ensure_local_read_allowed()?;
         let subject_det = self.bsky_get_profile_local(actor, explicit_act_as)?;
         let followers = self.store.with_conn(|conn| {
             let mut stmt = conn
@@ -1750,6 +1915,7 @@ impl LocalCommunityRuntime {
         actor: &str,
         explicit_act_as: Option<&str>,
     ) -> Result<GetFollowsOutput> {
+        self.ensure_local_read_allowed()?;
         let subject_det = self.bsky_get_profile_local(actor, explicit_act_as)?;
         let follows = self.store.with_conn(|conn| {
             let mut stmt = conn
@@ -1776,6 +1942,7 @@ impl LocalCommunityRuntime {
     }
 
     pub fn bsky_get_blocks_local(&self, explicit_act_as: Option<&str>) -> Result<GetBlocksOutput> {
+        self.ensure_local_read_allowed()?;
         let caller = self.bsky_resolve_caller_profile(explicit_act_as)?;
         let blocks = self.store.with_conn(|conn| {
             let mut stmt = conn
@@ -1801,6 +1968,7 @@ impl LocalCommunityRuntime {
     }
 
     pub fn bsky_get_mutes_local(&self, explicit_act_as: Option<&str>) -> Result<GetMutesOutput> {
+        self.ensure_local_read_allowed()?;
         let caller = self.bsky_resolve_caller_profile(explicit_act_as)?;
         let mutes = self.store.with_conn(|conn| {
             let mut stmt = conn
@@ -1830,6 +1998,7 @@ impl LocalCommunityRuntime {
         actor: &str,
         others: &[String],
     ) -> Result<GetRelationshipsOutput> {
+        self.ensure_local_read_allowed()?;
         let actor_did = self
             .store
             .with_conn(|conn| read_profile_conn(conn, actor))?
@@ -1915,6 +2084,7 @@ impl LocalCommunityRuntime {
     }
 
     pub fn bsky_get_lists_local(&self, actor: &str) -> Result<GetListsOutput> {
+        self.ensure_local_read_allowed()?;
         let target_did = self
             .store
             .with_conn(|conn| read_profile_conn(conn, actor))?
@@ -1939,6 +2109,7 @@ impl LocalCommunityRuntime {
     }
 
     pub fn bsky_get_list_local(&self, list_uri: &AtUri) -> Result<GetListOutput> {
+        self.ensure_local_read_allowed()?;
         self.store.with_conn(|conn| {
             let raw: Option<String> = conn
                 .query_row(
@@ -1989,17 +2160,18 @@ impl LocalCommunityRuntime {
         limit: Option<u32>,
         explicit_act_as: Option<&str>,
     ) -> Result<SearchPostsOutput> {
+        self.ensure_local_read_allowed()?;
         let viewer_did = self
             .bsky_resolve_caller_profile(explicit_act_as)
             .ok()
             .map(|p| p.did);
         let lim = limit.unwrap_or(25).clamp(1, 100) as i64;
-        let pattern = format!("%{}%", q.trim().to_lowercase());
+        let pattern = format!("%{}%", escape_sql_like(&q.trim().to_lowercase()));
         let posts = self.store.with_conn(|conn| {
             let mut stmt = conn
                 .prepare(
                     "SELECT post_view_json FROM bsky_posts
-                     WHERE lower(text) LIKE ?1
+                     WHERE lower(text) LIKE ?1 ESCAPE '\\'
                      ORDER BY indexed_at_ms DESC LIMIT ?2",
                 )
                 .map_err(|e| TelegramError::Database(e.to_string()))?;
@@ -2027,13 +2199,15 @@ impl LocalCommunityRuntime {
         q: &str,
         limit: Option<u32>,
     ) -> Result<SearchActorsOutput> {
+        self.ensure_local_read_allowed()?;
         let lim = limit.unwrap_or(25).clamp(1, 100) as i64;
-        let pattern = format!("%{}%", q.trim().to_lowercase());
+        let pattern = format!("%{}%", escape_sql_like(&q.trim().to_lowercase()));
         let actors = self.store.with_conn(|conn| {
             let mut stmt = conn
                 .prepare(
                     "SELECT profile_json FROM bsky_profiles
-                     WHERE lower(handle) LIKE ?1 OR lower(COALESCE(display_name, '')) LIKE ?1
+                     WHERE lower(handle) LIKE ?1 ESCAPE '\\'
+                        OR lower(COALESCE(display_name, '')) LIKE ?1 ESCAPE '\\'
                      ORDER BY updated_at_ms DESC LIMIT ?2",
                 )
                 .map_err(|e| TelegramError::Database(e.to_string()))?;
@@ -2053,6 +2227,7 @@ impl LocalCommunityRuntime {
     }
 
     pub fn bsky_get_trends_local(&self, limit: Option<u32>) -> Result<GetTrendsOutput> {
+        self.ensure_local_read_allowed()?;
         let lim = limit.unwrap_or(5).clamp(1, 20) as usize;
         let texts: Vec<String> = self.store.with_conn(|conn| {
             let mut stmt = conn
@@ -2103,6 +2278,7 @@ impl LocalCommunityRuntime {
         &self,
         explicit_act_as: Option<&str>,
     ) -> Result<ListNotificationsOutput> {
+        self.ensure_local_read_allowed()?;
         let caller = self.bsky_resolve_caller_profile(explicit_act_as)?;
         let notifications = self.store.with_conn(|conn| {
             let mut stmt = conn
@@ -2137,6 +2313,7 @@ impl LocalCommunityRuntime {
         &self,
         explicit_act_as: Option<&str>,
     ) -> Result<GetGroupedNotificationsOutput> {
+        self.ensure_local_read_allowed()?;
         let flat = self.bsky_list_notifications_local(explicit_act_as)?;
         let mut buckets: BTreeMap<String, Vec<Notification>> = BTreeMap::new();
         for n in flat.notifications {
@@ -2178,6 +2355,7 @@ impl LocalCommunityRuntime {
         &self,
         explicit_act_as: Option<&str>,
     ) -> Result<GetUnreadCountOutput> {
+        self.ensure_local_read_allowed()?;
         let caller = self.bsky_resolve_caller_profile(explicit_act_as)?;
         let count: i64 = self.store.with_conn(|conn| {
             conn.query_row(
@@ -2206,6 +2384,7 @@ impl LocalCommunityRuntime {
     }
 
     pub fn bsky_query_labels_local(&self, uri_patterns: &[String]) -> Result<QueryLabelsOutput> {
+        self.ensure_local_read_allowed()?;
         let labels = self.store.with_conn(|conn| {
             let mut stmt = conn
                 .prepare("SELECT uri, label_json FROM bsky_labels WHERE neg = 0 ORDER BY cts DESC")
@@ -2365,6 +2544,7 @@ impl LocalCommunityRuntime {
     }
 
     pub fn bsky_ozone_query_events_local(&self) -> Result<QueryEventsOutput> {
+        self.ensure_local_read_allowed()?;
         let events = self.store.with_conn(|conn| {
             let mut stmt = conn
                 .prepare("SELECT event_json FROM bsky_ozone_events ORDER BY event_id DESC LIMIT 50")
@@ -2384,6 +2564,7 @@ impl LocalCommunityRuntime {
     }
 
     pub fn bsky_ozone_query_statuses_local(&self) -> Result<QueryStatusesOutput> {
+        self.ensure_local_read_allowed()?;
         let subject_statuses = self.store.with_conn(|conn| {
             let mut stmt = conn
                 .prepare(

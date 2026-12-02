@@ -1379,7 +1379,7 @@ pub struct BskyContentHiderDecision {
 }
 
 fn bsky_label_display_name(val: &str) -> String {
-    match val {
+    match val.to_ascii_lowercase().as_str() {
         "porn" => "Adult Content".to_string(),
         "sexual" => "Sexually Suggestive".to_string(),
         "nudity" => "Non-sexual Nudity".to_string(),
@@ -1387,33 +1387,65 @@ fn bsky_label_display_name(val: &str) -> String {
         "!hide" => "Content Hidden".to_string(),
         "!warn" => "Content Warning".to_string(),
         "!takedown" => "Takedown".to_string(),
-        other => other.to_string(),
+        _ => val.to_string(),
     }
 }
 
-/// Evaluates active ATProto/Ozone labels against viewer label preferences and reveal toggles.
+/// Returns `true` when an ATProto/Ozone label unconditionally forbids user reveal overrides.
+pub fn is_bsky_force_no_override_label(lbl: &BskyPostLabel) -> bool {
+    let val = lbl.val.trim();
+    lbl.no_override
+        || val.eq_ignore_ascii_case("!takedown")
+        || val.eq_ignore_ascii_case("!hide")
+}
+
+/// Evaluates all active ATProto/Ozone labels against viewer label preferences and reveal toggles,
+/// selecting the highest-severity decision (`!takedown` > `!hide`/`no_override` > `hide` > `warn`)
+/// so ordering or `"ignore"`/`"show"` preferences can never bypass forced moderation takedowns.
 pub fn evaluate_bsky_content_hider(
     labels: &[BskyPostLabel],
     viewer_prefs: &std::collections::HashMap<String, String>,
     is_revealed: bool,
 ) -> Option<BskyContentHiderDecision> {
+    let mut best: Option<(u8, BskyContentHiderDecision)> = None;
+
     for lbl in labels {
         let val = lbl.val.trim();
-        if val.is_empty() || val == "bot" || val == "!no-unauthenticated" {
+        if val.is_empty()
+            || val.eq_ignore_ascii_case("bot")
+            || val.eq_ignore_ascii_case("!no-unauthenticated")
+        {
             continue;
         }
+        let is_force_no_override = is_bsky_force_no_override_label(lbl);
+        let lower_val = val.to_ascii_lowercase();
         let pref = viewer_prefs
             .get(val)
+            .or_else(|| viewer_prefs.get(&lower_val))
             .map(String::as_str)
-            .unwrap_or(if lbl.no_override || val.starts_with('!') {
+            .unwrap_or(if is_force_no_override || val.starts_with('!') {
                 "hide"
             } else {
                 "warn"
             });
-        if pref.eq_ignore_ascii_case("ignore") && !lbl.no_override {
+
+        if !is_force_no_override
+            && (pref.eq_ignore_ascii_case("ignore") || pref.eq_ignore_ascii_case("show"))
+        {
             continue;
         }
-        let no_override = lbl.no_override || val == "!takedown" || val == "!hide";
+
+        let severity: u8 = if val.eq_ignore_ascii_case("!takedown") {
+            4
+        } else if is_force_no_override {
+            3
+        } else if pref.eq_ignore_ascii_case("hide") {
+            2
+        } else {
+            1
+        };
+
+        let no_override = is_force_no_override;
         let revealed = !no_override && is_revealed;
         let hidden = !revealed;
         let labeler_name = if lbl.is_self_label {
@@ -1423,16 +1455,20 @@ pub fn evaluate_bsky_content_hider(
         } else {
             lbl.labeler_name.clone()
         };
-        return Some(BskyContentHiderDecision {
+        let decision = BskyContentHiderDecision {
             hidden,
             no_override,
             label_val: val.to_string(),
             label_display: bsky_label_display_name(val),
             labeler_name,
             revealed,
-        });
+        };
+        if best.as_ref().is_none_or(|(best_sev, _)| severity > *best_sev) {
+            best = Some((severity, decision));
+        }
     }
-    None
+
+    best.map(|(_, dec)| dec)
 }
 
 /// Renders the Bluesky/Ozone `ContentHider` banner. When `no_override == true`, omits the `"Show"`

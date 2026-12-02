@@ -53,7 +53,7 @@ pub async fn pds_request_crawl(
     Json(input): Json<RequestCrawlInput>,
 ) -> RelayResult<Json<Value>> {
     require_admin_auth(&relay, &headers)?;
-    let host = relay.request_crawl(&input.hostname)?;
+    let host = relay.request_crawl_admin(&input.hostname)?;
     Ok(Json(json!({ "host": host })))
 }
 

@@ -2345,9 +2345,9 @@ impl CommunityWorkspace {
         cx.spawn(async move |_weak: WeakEntity<Self>, _app: &mut AsyncApp| {
             let _ = run_on_community_tokio(&handle, async move {
                 let _ = facade
-                    .bsky_put_preferences(vec![Preferences::SavedFeedsPrefV2(SavedFeedsPrefV2 {
+                    .bsky_upsert_preference_entry(Preferences::SavedFeedsPrefV2(SavedFeedsPrefV2 {
                         items,
-                    })])
+                    }))
                     .await;
             })
             .await;

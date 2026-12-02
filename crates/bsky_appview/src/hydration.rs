@@ -48,12 +48,13 @@ use crate::store::{
 };
 use crate::types::{GetPostThreadOutput, LabelerServiceViewUnion};
 
-/// Per-request hydration context binding store, service URL, viewer DID, and active labels.
+/// Per-request hydration context binding store, service URL, viewer DID, active labels, and trusted verifiers.
 pub struct HydrationCtx<'a> {
     pub store: &'a AppViewStore,
     pub service_url: &'a str,
     pub viewer: Option<&'a Did>,
     pub labels: &'a LabelContext,
+    pub trusted_verifiers: std::collections::HashSet<Did>,
 }
 
 impl<'a> HydrationCtx<'a> {
@@ -843,12 +844,21 @@ impl<'a> HydrationCtx<'a> {
         })
     }
 
-    /// Hydrates a single notification row, suppressing blocked/muted authors and muted threads.
+    /// Hydrates a single notification row, suppressing redacted, blocked/muted authors, and muted threads.
     pub fn hydrate_notification(
         &self,
         row: &NotificationRow,
         seen_ms: i64,
     ) -> AppViewResult<Option<Notification>> {
+        if self.labels.is_redacted(&row.uri)
+            || self.labels.is_redacted(&row.author_did)
+            || row
+                .reason_subject
+                .as_deref()
+                .is_some_and(|s| self.labels.is_redacted(s))
+        {
+            return Ok(None);
+        }
         if let Some(viewer) = self.viewer {
             if resolve_block_status(self.store, viewer, &row.author_did)?.is_blocked() {
                 return Ok(None);
@@ -1226,14 +1236,19 @@ impl<'a> HydrationCtx<'a> {
                 presentation: vid.presentation.clone(),
             }))),
             RecordEmbed::Record(rec) => {
-                let union =
-                    self.hydrate_embedded_record_union(&rec.record.uri, quoting_post_uri, depth)?;
+                let union = self.hydrate_embedded_record_union(
+                    &rec.record.uri,
+                    quoting_post_uri,
+                    author_did,
+                    depth,
+                )?;
                 Ok(Some(EmbedView::Record(EmbedRecordView { record: union })))
             }
             RecordEmbed::RecordWithMedia(rwm) => {
                 let union = self.hydrate_embedded_record_union(
                     &rwm.record.record.uri,
                     quoting_post_uri,
+                    author_did,
                     depth,
                 )?;
                 let media_view = match &rwm.media {
@@ -1327,13 +1342,15 @@ impl<'a> HydrationCtx<'a> {
         &self,
         target_uri: &AtUri,
         quoting_post_uri: &str,
+        quoting_author_did: &Did,
         depth: u8,
     ) -> AppViewResult<EmbedRecordViewUnion> {
         let collection = target_uri.collection().map(|c| c.as_str()).unwrap_or("");
         match collection {
             "app.bsky.feed.post" => {
-                if let Some(pg) = self.store.get_postgate(target_uri.as_str())?
-                    && is_quote_detached_by_postgate(&pg, quoting_post_uri)
+                let postgate = self.store.get_postgate(target_uri.as_str())?;
+                if let Some(ref pg) = postgate
+                    && is_quote_detached_by_postgate(pg, quoting_post_uri)
                 {
                     return Ok(EmbedRecordViewUnion::ViewDetached(ViewDetached {
                         uri: target_uri.clone(),
@@ -1346,15 +1363,34 @@ impl<'a> HydrationCtx<'a> {
                         not_found: true,
                     }));
                 };
+                if let Some(ref pg) = postgate
+                    && is_embedding_disabled_by_postgate(
+                        pg,
+                        &row.author_did,
+                        Some(quoting_author_did),
+                    )
+                {
+                    return Ok(EmbedRecordViewUnion::ViewDetached(ViewDetached {
+                        uri: target_uri.clone(),
+                        detached: true,
+                    }));
+                }
                 if self.labels.is_redacted(&row.uri) || self.labels.is_redacted(&row.author_did) {
                     return Ok(EmbedRecordViewUnion::ViewNotFound(ViewNotFound {
                         uri: target_uri.clone(),
                         not_found: true,
                     }));
                 }
-                if let Some(viewer) = self.viewer
-                    && resolve_block_status(self.store, viewer, &row.author_did)?.is_blocked()
-                {
+                let author_to_author_blocked =
+                    resolve_block_status(self.store, quoting_author_did, &row.author_did)?
+                        .is_blocked();
+                let viewer_blocked = match self.viewer {
+                    Some(viewer) => {
+                        resolve_block_status(self.store, viewer, &row.author_did)?.is_blocked()
+                    }
+                    None => false,
+                };
+                if author_to_author_blocked || viewer_blocked {
                     let author_did = Did::parse(&row.author_did)?;
                     let author_viewer = self.hydrate_actor_viewer(&author_did, false)?;
                     return Ok(EmbedRecordViewUnion::ViewBlocked(ViewBlocked {
@@ -1482,11 +1518,11 @@ impl<'a> HydrationCtx<'a> {
         handle: &str,
         display_name: Option<&str>,
     ) -> AppViewResult<Option<VerificationState>> {
+        let is_trusted_verifier = Did::parse(did)
+            .ok()
+            .is_some_and(|d| self.trusted_verifiers.contains(&d));
         let rows = self.store.get_verifications_for_subject(did)?;
-        if rows.is_empty() {
-            return Ok(None);
-        }
-        let mut views = Vec::with_capacity(rows.len());
+        let mut views = Vec::new();
         let mut any_valid = false;
         for r in rows {
             if let (Ok(issuer), Ok(uri), Ok(created_at)) = (
@@ -1494,6 +1530,9 @@ impl<'a> HydrationCtx<'a> {
                 AtUri::parse(&r.uri),
                 Datetime::parse(&r.created_at),
             ) {
+                if !self.trusted_verifiers.contains(&issuer) {
+                    continue;
+                }
                 let handle_ok = r.handle.eq_ignore_ascii_case(handle);
                 let name_ok = display_name.is_none_or(|dn| dn == r.display_name);
                 let is_valid = handle_ok && name_ok;
@@ -1508,10 +1547,20 @@ impl<'a> HydrationCtx<'a> {
                 });
             }
         }
+        if views.is_empty() && !is_trusted_verifier {
+            return Ok(None);
+        }
+        let verified_status = if views.is_empty() {
+            "none"
+        } else if any_valid {
+            "valid"
+        } else {
+            "invalid"
+        };
         Ok(Some(VerificationState {
             verifications: views,
-            verified_status: if any_valid { "valid" } else { "invalid" }.to_owned(),
-            trusted_verifier_status: "none".to_owned(),
+            verified_status: verified_status.to_owned(),
+            trusted_verifier_status: if is_trusted_verifier { "valid" } else { "none" }.to_owned(),
         }))
     }
 

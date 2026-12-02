@@ -328,3 +328,54 @@ fn test_sliding_window_rate_limiter_ssrf_and_config_env() {
     assert_eq!(cfg.port, 2471);
     assert!(!cfg.dev_mode);
 }
+
+#[tokio::test]
+async fn t5_p1_8_crawl_rate_limit_and_p2_4_zstd_16mib_decompression_cap() {
+    use atproto_relay::error::RelayError;
+    use atproto_relay::jetstream::{
+        MAX_JETSTREAM_DECOMPRESSED_BYTES, compress_jetstream_payload, decompress_jetstream_payload,
+    };
+
+    // P2-4: 17 MiB zero-filled zstd bomb MUST be rejected cleanly by the 16 MiB bound.
+    let bomb_raw = vec![0u8; MAX_JETSTREAM_DECOMPRESSED_BYTES + 1024 * 1024];
+    let bomb_compressed = compress_jetstream_payload(&bomb_raw, None).unwrap();
+    assert!(
+        bomb_compressed.len() < 16 * 1024,
+        "zstd bomb should compress to a tiny frame"
+    );
+    let res = decompress_jetstream_payload(&bomb_compressed, None);
+    assert!(
+        matches!(res, Err(RelayError::InvalidRequest(_))),
+        "Expected 16 MiB cap InvalidRequest on zstd bomb, got {res:?}"
+    );
+
+    // Valid small payload round-trips cleanly.
+    let ok_payload = br#"{"did":"did:plc:abc","time_us":1,"kind":"commit"}"#;
+    let ok_comp = compress_jetstream_payload(ok_payload, None).unwrap();
+    assert_eq!(
+        decompress_jetstream_payload(&ok_comp, None).unwrap(),
+        ok_payload
+    );
+
+    // P1-8: Burst of unauthenticated requestCrawl calls hits RateLimitExceeded.
+    let dir = TempDir::new().unwrap();
+    let cfg = RelayConfig::for_testing(dir.path().join("relay_burst.sqlite"));
+    let relay = RelayService::new(cfg).unwrap();
+    let mut saw_rate_limited = false;
+    for i in 0..12 {
+        match relay.request_crawl(&format!("burst-{i}.invalid.test")) {
+            Ok(_) => {}
+            Err(RelayError::RateLimitExceeded(_)) => {
+                saw_rate_limited = true;
+                break;
+            }
+            Err(other) => panic!("unexpected error on request_crawl: {other}"),
+        }
+    }
+    assert!(
+        saw_rate_limited,
+        "Expected RelayError::RateLimitExceeded during requestCrawl host burst"
+    );
+    relay.shutdown();
+}
+

@@ -271,7 +271,8 @@ async fn test_21_collection_plugin_indexer_counts_and_repo_rev() {
             "createdAt": now
         }),
     );
-    // 15. app.bsky.graph.verification
+    // 15. app.bsky.graph.verification (register bob as a trusted verifier)
+    svc.add_trusted_verifier(bob.did.clone());
     ingest_commit(
         &svc,
         &tid,
@@ -2243,3 +2244,113 @@ async fn test_end_to_end_pds_relay_jetstream_appview_feedgen_ozone() {
         .unwrap();
     assert_eq!(redacted["posts"].as_array().unwrap().len(), 0);
 }
+
+#[tokio::test]
+async fn t5_p2_3_remote_feedgen_never_receives_raw_hs256_token_and_ssrf_blocked() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use axum::Json;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::routing::get;
+    use atproto_core::syntax::{DidDocument, ServiceEndpoint};
+    use parking_lot::Mutex;
+
+    let tmp = TempDir::new().unwrap();
+    let secret = b"appview-p23-secret-0123456789".to_vec();
+    let (svc, base, _h) =
+        spawn_appview(tmp.path(), "did:web:appview-p23.test", Some(secret.clone())).await;
+    let client = Client::new();
+    let tid = TidGenerator::new();
+    let alice = TestActor::new("did:plc:alicep23111111111111111", "alice.p23.test");
+    register_actor(&svc, &alice);
+    ingest_account(&svc, &alice.did, true);
+
+    let captured_auth: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let cap_clone = Arc::clone(&captured_auth);
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&hits);
+    let mock_fg_router = axum::Router::new().route(
+        "/xrpc/app.bsky.feed.getFeedSkeleton",
+        get(move |headers: HeaderMap| {
+            let cap = Arc::clone(&cap_clone);
+            let hc = Arc::clone(&hits_clone);
+            async move {
+                hc.fetch_add(1, Ordering::SeqCst);
+                let val = headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                *cap.lock() = val;
+                (StatusCode::OK, Json(json!({ "feed": [] })))
+            }
+        }),
+    );
+    let (fg_base, fg_handle) = spawn_router(mock_fg_router).await;
+
+    let remote_fg_did = Did::parse("did:web:remote-fg.test").unwrap();
+    svc.register_did_document(DidDocument {
+        context: vec!["https://www.w3.org/ns/did/v1".to_owned()],
+        id: remote_fg_did.clone(),
+        also_known_as: vec![],
+        verification_method: vec![],
+        service: vec![ServiceEndpoint {
+            id: "#bsky_fg".to_owned(),
+            service_type: "BskyFeedGenerator".to_owned(),
+            service_endpoint: fg_base.clone(),
+        }],
+    });
+    let feed_uri = format!("at://{}/app.bsky.feed.generator/remote1", alice.did.as_str());
+    ingest_commit(
+        &svc,
+        &tid,
+        &alice.did,
+        "app.bsky.feed.generator",
+        "remote1",
+        json!({
+            "$type": "app.bsky.feed.generator",
+            "did": remote_fg_did.as_str(),
+            "displayName": "Remote Feed",
+            "createdAt": Datetime::now().to_string()
+        }),
+    );
+
+    // 1. In dev_mode=true, remote HTTP FeedGen receives an ES256K service-auth JWT, NEVER the user's HS256 token!
+    let user_hs256 = alice.hs256_jwt(&secret);
+    let resp = client
+        .get(format!("{base}/xrpc/app.bsky.feed.getFeed"))
+        .query(&[("feed", feed_uri.as_str())])
+        .header("Authorization", format!("Bearer {user_hs256}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let got_auth = captured_auth
+        .lock()
+        .clone()
+        .expect("remote feedgen should receive service-auth JWT");
+    assert_ne!(
+        got_auth,
+        format!("Bearer {user_hs256}"),
+        "Raw user HS256 token MUST NEVER be forwarded to remote FeedGen"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // 2. When dev_mode=false, http://127.0.0.1 remote FeedGen endpoint is SSRF-blocked (0 extra hits)!
+    svc.set_dev_mode(false);
+    let resp_prod = client
+        .get(format!("{base}/xrpc/app.bsky.feed.getFeed"))
+        .query(&[("feed", feed_uri.as_str())])
+        .header("Authorization", format!("Bearer {user_hs256}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_prod.status(), 400);
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "SSRF-blocked remote FeedGen must receive 0 additional hits"
+    );
+
+    fg_handle.abort();
+}
+

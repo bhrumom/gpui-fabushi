@@ -47,8 +47,9 @@ use crate::crypto_store::{
 };
 use crate::error::{PdsError, PdsResult};
 use crate::jwt::{
-    SCOPE_ACCESS, SCOPE_APP_PASS, SCOPE_APP_PASS_PRIVILEGED, SessionTokenClaims, issue_access_jwt,
-    issue_refresh_jwt, issue_service_auth_jwt, verify_access_jwt, verify_refresh_jwt,
+    SCOPE_ACCESS, SCOPE_APP_PASS, SCOPE_APP_PASS_PRIVILEGED, SessionTokenClaims,
+    issue_access_jwt_with_jti, issue_refresh_jwt_with_jti, issue_service_auth_jwt,
+    verify_access_jwt, verify_refresh_jwt,
 };
 use crate::proxy::{LocalRepoRecord, is_protected_method};
 use crate::repo_ops::{
@@ -177,6 +178,7 @@ impl PdsService {
         let sequencer = PdsSequencer::new(store.clone(), config.outbox_max_buffer_size);
         let http_client = reqwest::Client::builder()
             .user_agent(format!("atproto-pds/{}", env!("CARGO_PKG_VERSION")))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| PdsError::Internal(format!("HTTP client init failed: {e}")))?;
         let crawlers = CrawlNotifier::new(
@@ -334,6 +336,60 @@ impl PdsService {
         }
     }
 
+    /// Returns `true` if `domain` is a strict subdomain of one of the PDS's configured
+    /// `available_user_domains` (case-insensitive, trailing-dot normalized).
+    pub fn is_domain_in_available_user_domains(&self, domain: &str) -> bool {
+        let normalized = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+        if normalized.is_empty() {
+            return false;
+        }
+        self.inner.config.available_user_domains.iter().any(|raw| {
+            let suffix = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+            let dotted = if suffix.starts_with('.') {
+                suffix
+            } else {
+                format!(".{suffix}")
+            };
+            dotted.len() > 1
+                && normalized.ends_with(&dotted)
+                && normalized.len() > dotted.len()
+        })
+    }
+
+    /// Validates a normalized user handle against PDS ownership policy (`P1-5`):
+    /// - Always rejects `handle.invalid` and bare `pds_hostname` squatting.
+    /// - When `!dev_mode`, restricts user handles strictly to subdomains of `available_user_domains`.
+    fn validate_handle_policy(&self, normalized: &Handle) -> PdsResult<()> {
+        if normalized.is_invalid_handle() {
+            return Err(PdsError::InvalidHandle(
+                "cannot register reserved handle.invalid".to_owned(),
+            ));
+        }
+        let h_str = normalized
+            .as_str()
+            .trim()
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        let pds_host = self
+            .inner
+            .config
+            .hostname
+            .trim()
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if !pds_host.is_empty() && h_str == pds_host {
+            return Err(PdsError::InvalidHandle(format!(
+                "cannot register PDS root hostname '{pds_host}' as a user handle"
+            )));
+        }
+        if !self.inner.config.dev_mode && !self.is_domain_in_available_user_domains(&h_str) {
+            return Err(PdsError::InvalidHandle(format!(
+                "handle '{h_str}' is outside availableUserDomains on this PDS"
+            )));
+        }
+        Ok(())
+    }
+
     /// Internal account provisioning helper shared by HTTP `createAccount` and programmatic user/bot APIs.
     fn provision_account(
         &self,
@@ -346,11 +402,7 @@ impl PdsService {
         user_id: Option<&str>,
     ) -> PdsResult<(AccountRow, DidDocument)> {
         let normalized_handle = handle.normalize();
-        if normalized_handle.is_invalid_handle() {
-            return Err(PdsError::InvalidHandle(
-                "cannot register reserved handle.invalid".to_owned(),
-            ));
-        }
+        self.validate_handle_policy(&normalized_handle)?;
         if self
             .inner
             .store
@@ -495,15 +547,18 @@ impl PdsService {
         scope: &str,
         app_password_name: Option<&str>,
     ) -> PdsResult<(String, String)> {
-        let (access_jwt, access_jti, access_exp) = issue_access_jwt(
+        let pair_id = uuid::Uuid::new_v4().to_string();
+        let (access_jwt, access_jti, access_exp) = issue_access_jwt_with_jti(
             did,
             &self.inner.config.service_did,
             scope,
+            format!("acc-{pair_id}"),
             &self.inner.config.jwt_secret,
         )?;
-        let (refresh_jwt, refresh_jti, refresh_exp) = issue_refresh_jwt(
+        let (refresh_jwt, refresh_jti, refresh_exp) = issue_refresh_jwt_with_jti(
             did,
             &self.inner.config.service_did,
+            format!("ref-{pair_id}"),
             &self.inner.config.jwt_secret,
         )?;
         self.inner
@@ -734,6 +789,9 @@ impl PdsService {
     pub fn delete_session(&self, refresh_token: &str) -> PdsResult<()> {
         let (claims, _) = self.authenticate_refresh_token(refresh_token)?;
         self.inner.store.revoke_session(&claims.jti)?;
+        if let Some(pair_id) = claims.jti.strip_prefix("ref-") {
+            let _ = self.inner.store.revoke_session(&format!("acc-{pair_id}"));
+        }
         Ok(())
     }
 
@@ -768,8 +826,13 @@ impl PdsService {
         })
     }
 
-    /// Implements `com.atproto.server.listAppPasswords` (omits password secrets).
+    /// Implements `com.atproto.server.listAppPasswords` (omits password secrets; requires `com.atproto.access`).
     pub fn list_app_passwords(&self, auth: &AuthAccount) -> PdsResult<ListAppPasswordsOutput> {
+        if auth.scope != SCOPE_ACCESS {
+            return Err(PdsError::Forbidden(
+                "app passwords cannot list app passwords".to_owned(),
+            ));
+        }
         let rows = self.inner.store.list_app_passwords(&auth.did)?;
         let passwords = rows
             .into_iter()
@@ -800,7 +863,7 @@ impl PdsService {
         Ok(())
     }
 
-    /// Implements `com.atproto.server.getServiceAuth` with strict `lxm` and `exp` enforcement.
+    /// Implements `com.atproto.server.getServiceAuth` with strict NSID `lxm` and `exp` enforcement.
     pub fn get_service_auth(
         &self,
         auth: &AuthAccount,
@@ -809,9 +872,17 @@ impl PdsService {
         lxm: Option<&str>,
     ) -> PdsResult<GetServiceAuthOutput> {
         if let Some(method) = lxm {
+            Nsid::parse(method).map_err(|_| {
+                PdsError::InvalidRequest(format!("invalid lxm NSID '{method}'"))
+            })?;
             if is_protected_method(method) {
                 return Err(PdsError::InvalidRequest(format!(
                     "cannot mint service auth token for protected method '{method}'"
+                )));
+            }
+            if method.starts_with("tools.ozone.") && auth.scope != SCOPE_ACCESS {
+                return Err(PdsError::Forbidden(format!(
+                    "app passwords cannot request service auth for Ozone method '{method}'"
                 )));
             }
             if auth.scope == SCOPE_APP_PASS && is_privileged_lxm(method) {
@@ -856,6 +927,7 @@ fn is_privileged_lxm(method: &str) -> bool {
         || method.starts_with("com.atproto.server.")
         || method.starts_with("com.atproto.admin.")
         || method.starts_with("com.atproto.identity.")
+        || method.starts_with("tools.ozone.")
 }
 
 impl PdsService {
@@ -887,8 +959,13 @@ impl PdsService {
         })
     }
 
-    /// Implements `com.atproto.server.activateAccount`.
+    /// Implements `com.atproto.server.activateAccount` (requires full `com.atproto.access` scope).
     pub fn activate_account(&self, auth: &AuthAccount) -> PdsResult<()> {
+        if auth.scope != SCOPE_ACCESS {
+            return Err(PdsError::Forbidden(
+                "app passwords cannot activate account".to_owned(),
+            ));
+        }
         let acct = self
             .inner
             .store
@@ -906,8 +983,13 @@ impl PdsService {
         Ok(())
     }
 
-    /// Implements `com.atproto.server.deactivateAccount`.
+    /// Implements `com.atproto.server.deactivateAccount` (requires full `com.atproto.access` scope).
     pub fn deactivate_account(&self, auth: &AuthAccount) -> PdsResult<()> {
+        if auth.scope != SCOPE_ACCESS {
+            return Err(PdsError::Forbidden(
+                "app passwords cannot deactivate account".to_owned(),
+            ));
+        }
         let now = Datetime::now();
         self.inner.store.set_account_status(
             &auth.did,
@@ -1588,8 +1670,13 @@ impl PdsService {
         })
     }
 
-    /// Implements `com.atproto.repo.importRepo` and emits a Sync 1.1 `#sync` firehose event.
+    /// Implements `com.atproto.repo.importRepo` (requires `com.atproto.access`) and emits `#sync`.
     pub fn import_repo(&self, auth: &AuthAccount, car_bytes: &[u8]) -> PdsResult<CommitMeta> {
+        if auth.scope != SCOPE_ACCESS {
+            return Err(PdsError::Forbidden(
+                "app passwords cannot import repository data".to_owned(),
+            ));
+        }
         let lock = self.repo_lock(&auth.did);
         let _guard = lock.lock();
         let acct = self
@@ -1693,14 +1780,15 @@ impl PdsService {
         Ok(acct.did)
     }
 
-    /// Implements `com.atproto.identity.updateHandle` and emits `#identity`.
+    /// Implements `com.atproto.identity.updateHandle` (requires `com.atproto.access`) and emits `#identity`.
     pub fn update_handle(&self, auth: &AuthAccount, new_handle: Handle) -> PdsResult<()> {
-        let normalized = new_handle.normalize();
-        if normalized.is_invalid_handle() {
-            return Err(PdsError::InvalidHandle(
-                "cannot update handle to handle.invalid".to_owned(),
+        if auth.scope != SCOPE_ACCESS {
+            return Err(PdsError::Forbidden(
+                "app passwords cannot update account handle".to_owned(),
             ));
         }
+        let normalized = new_handle.normalize();
+        self.validate_handle_policy(&normalized)?;
         let acct = self
             .inner
             .store

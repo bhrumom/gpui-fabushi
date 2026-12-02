@@ -31,6 +31,10 @@ pub type VerifyingKeyResolver = Arc<dyn Fn(&Did) -> Option<VerifyingKey> + Send 
 /// Pluggable callback resolving a custom Bearer token to an authenticated user [`Did`].
 pub type BearerAuthHook = Arc<dyn Fn(&str) -> Option<Did> + Send + Sync>;
 
+/// Pluggable callback validating HS256 session liveness `(did, jti, scope)` against PDS state.
+pub type SessionValidator =
+    Arc<dyn Fn(&Did, Option<&str>, Option<&str>) -> Result<(), String> + Send + Sync>;
+
 /// Authenticated caller context resolved from HTTP `Authorization` headers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OzoneCaller {
@@ -63,6 +67,7 @@ struct AuthRegistryInner {
     jwt_secret: Option<Vec<u8>>,
     key_resolver: Option<VerifyingKeyResolver>,
     bearer_hook: Option<BearerAuthHook>,
+    session_validator: Option<SessionValidator>,
 }
 
 impl OzoneAuthRegistry {
@@ -94,6 +99,10 @@ impl OzoneAuthRegistry {
 
     pub fn set_bearer_hook(&self, hook: BearerAuthHook) {
         self.inner.write().bearer_hook = Some(hook);
+    }
+
+    pub fn set_session_validator(&self, validator: SessionValidator) {
+        self.inner.write().session_validator = Some(validator);
     }
 
     fn resolve_verifying_key(&self, did: &Did) -> Option<VerifyingKey> {
@@ -214,9 +223,20 @@ impl OzoneAuthRegistry {
                 Ok(iss_did)
             }
             "HS256" => {
-                let secret = self.inner.read().jwt_secret.clone();
+                let (secret, session_validator) = {
+                    let g = self.inner.read();
+                    (g.jwt_secret.clone(), g.session_validator.clone())
+                };
                 if let Some(secret_bytes) = secret {
-                    verify_hs256_access_jwt(h_b64, c_b64, s_b64, &header, &secret_bytes)
+                    verify_hs256_access_jwt(
+                        h_b64,
+                        c_b64,
+                        s_b64,
+                        &header,
+                        &secret_bytes,
+                        expected_lxm,
+                        session_validator.as_ref(),
+                    )
                 } else if let Some(did) = self.try_bearer_hook(token) {
                     Ok(did)
                 } else {
@@ -258,6 +278,8 @@ struct AccessJwtClaims {
     exp: i64,
     #[serde(default)]
     scope: Option<String>,
+    #[serde(default)]
+    jti: Option<String>,
 }
 
 fn verify_hs256_access_jwt(
@@ -266,6 +288,8 @@ fn verify_hs256_access_jwt(
     s_b64: &str,
     header: &JwtHeader,
     secret: &[u8],
+    expected_lxm: Option<&str>,
+    session_validator: Option<&SessionValidator>,
 ) -> OzoneResult<Did> {
     if !header.typ.is_empty() && header.typ != "at+jwt" {
         return Err(OzoneError::InvalidToken(format!(
@@ -290,9 +314,7 @@ fn verify_hs256_access_jwt(
         .map_err(|_| OzoneError::InvalidToken("invalid JWT claims encoding".to_owned()))?;
     let claims: AccessJwtClaims = serde_json::from_slice(&claims_bytes)
         .map_err(|_| OzoneError::InvalidToken("invalid JWT claims JSON".to_owned()))?;
-    if let Some(scope) = claims.scope.as_deref()
-        && scope == "com.atproto.refresh"
-    {
+    if claims.scope.as_deref() == Some("com.atproto.refresh") {
         return Err(OzoneError::InvalidToken(
             "refresh tokens cannot authenticate Ozone API requests".to_owned(),
         ));
@@ -300,8 +322,20 @@ fn verify_hs256_access_jwt(
     if claims.exp < Utc::now().timestamp() {
         return Err(OzoneError::ExpiredToken("JWT has expired".to_owned()));
     }
-    Did::parse(&claims.sub)
-        .map_err(|_| OzoneError::InvalidToken(format!("invalid JWT sub DID '{}'", claims.sub)))
+    let did = Did::parse(&claims.sub)
+        .map_err(|_| OzoneError::InvalidToken(format!("invalid JWT sub DID '{}'", claims.sub)))?;
+    if let Some(validator) = session_validator {
+        validator(&did, claims.jti.as_deref(), claims.scope.as_deref())
+            .map_err(OzoneError::InvalidToken)?;
+    }
+    let is_user_report = expected_lxm == Some("com.atproto.moderation.createReport");
+    if !is_user_report && claims.scope.as_deref() != Some("com.atproto.access") {
+        return Err(OzoneError::Forbidden(format!(
+            "scope '{}' is not permitted for Ozone moderation/admin operations; full com.atproto.access required",
+            claims.scope.as_deref().unwrap_or("<missing>")
+        )));
+    }
+    Ok(did)
 }
 
 fn verify_basic_admin(encoded: &str, expected_password: &str) -> OzoneResult<()> {

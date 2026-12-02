@@ -257,3 +257,90 @@ async fn test_approval_mode_deny_blocks_mod_action_and_bot_caller_dispatches_all
     }
     assert_eq!(bridge.snapshot().len(), before, "Invalid args must never reach bridge");
 }
+
+#[test]
+fn test_hermes_tools_utf8_cjk_emoji_no_panic_and_input_hardening() {
+    use gpui_telegram_agent::community_tools::validate_community_tool_args;
+
+    // F-01: Multi-byte CJK/emoji payloads spanning byte indices 4..5 MUST NEVER panic across all 9 tools.
+    let utf8_cases: Vec<(&str, Value)> = vec![
+        ("community_get_post", json!({ "post_id": "中文" })),
+        ("community_comment", json!({ "body": "hello", "post_id": "帖子123" })),
+        ("community_vote", json!({ "direction": 1, "post_id": "ab🚀" })),
+        ("community_quote_post", json!({ "body": "quote", "quoted_post_id": "中文帖子" })),
+        ("community_browse_feed", json!({ "actor": "小红书" })),
+        ("community_follow", json!({ "handle": "你好世界" })),
+        (
+            "community_mod_action",
+            json!({
+                "action": "remove",
+                "community_slug": "rust",
+                "target_id": "中文",
+                "target_kind": "post"
+            }),
+        ),
+        (
+            "community_create_post",
+            json!({ "body": "ok", "quoted_post_id": "中文" }),
+        ),
+        ("community_search", json!({ "query": "中文搜索🚀" })),
+    ];
+    for (tool, args) in utf8_cases {
+        let res = validate_community_tool_args(tool, &args);
+        assert!(res.is_ok(), "UTF-8 payload for {tool} must succeed without panicking: {res:?}");
+    }
+
+    // P2-2: Reject path traversal, NUL bytes, oversized titles, excessive tags, and invalid polls.
+    assert!(validate_community_tool_args(
+        "community_get_post",
+        &json!({ "at_uri": "at://../etc/passwd" })
+    )
+    .is_err());
+    assert!(validate_community_tool_args(
+        "community_get_post",
+        &json!({ "at_uri": "at://did:plc:alice123/app.bsky.feed.post/abc\0" })
+    )
+    .is_err());
+    assert!(validate_community_tool_args(
+        "community_follow",
+        &json!({ "actor_did": "did:plc:../admin\0" })
+    )
+    .is_err());
+    assert!(validate_community_tool_args(
+        "community_follow",
+        &json!({ "actor_did": "did:plc:alice/../../root" })
+    )
+    .is_err());
+    assert!(validate_community_tool_args(
+        "community_create_post",
+        &json!({ "body": "ok", "title": "t".repeat(301) })
+    )
+    .is_err());
+    assert!(validate_community_tool_args(
+        "community_create_post",
+        &json!({ "body": "ok", "title": "t".repeat(300) })
+    )
+    .is_ok());
+    let too_many_tags: Vec<String> = (0..25).map(|i| format!("tag{i}")).collect();
+    assert!(validate_community_tool_args(
+        "community_create_post",
+        &json!({ "body": "ok", "tags": too_many_tags })
+    )
+    .is_err());
+    assert!(validate_community_tool_args(
+        "community_create_post",
+        &json!({
+            "body": "poll post",
+            "poll": { "question": "q?", "options": ["only one"] }
+        })
+    )
+    .is_err());
+    assert!(validate_community_tool_args(
+        "community_create_post",
+        &json!({
+            "body": "poll post",
+            "poll": { "question": "q?", "options": ["yes", "no"], "duration_secs": 3600 }
+        })
+    )
+    .is_ok());
+}

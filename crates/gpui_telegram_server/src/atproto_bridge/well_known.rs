@@ -177,16 +177,27 @@ pub async fn tls_check(
             .into_response();
     }
 
-    let owned_host = state.atproto.pds.config().hostname.to_ascii_lowercase();
-    let is_hosted_handle = state
+    let owned_host = state
         .atproto
         .pds
-        .get_account_by_handle(&normalized)
-        .ok()
-        .flatten()
-        .is_some();
+        .config()
+        .hostname
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let is_hosted_owned_subdomain = state
+        .atproto
+        .pds
+        .is_domain_in_available_user_domains(&normalized)
+        && state
+            .atproto
+            .pds
+            .get_account_by_handle(&normalized)
+            .ok()
+            .flatten()
+            .is_some();
 
-    if normalized == owned_host || is_hosted_handle {
+    if normalized == owned_host || is_hosted_owned_subdomain {
         return (StatusCode::OK, Json(json!({ "success": true }))).into_response();
     }
 

@@ -96,12 +96,88 @@ impl AtprotoStack {
         appview.attach_ozone(ozone.clone());
         appview.attach_feedgen(feedgen.clone());
         appview.attach_pds_blobs(pds.clone());
+        appview.set_dev_mode(cfgs.dev_mode);
 
         // Shared HS256 JWT secret across PDS, AppView, FeedGen, and Ozone
         let secret_bytes = cfgs.jwt_secret.as_bytes().to_vec();
         appview.set_jwt_secret(secret_bytes.clone());
         feedgen.set_jwt_secret(secret_bytes.clone());
         ozone.set_jwt_secret(secret_bytes);
+
+        // Live PDS session liveness & account revocation validator across AppView, Ozone, and FeedGen (P0-3)
+        let pds_for_sessions = pds.clone();
+        let session_validator: bsky_appview::SessionValidator = Arc::new(
+            move |did: &Did, jti: Option<&str>, _scope: Option<&str>| {
+                let jti = jti.ok_or_else(|| "missing session jti claim".to_owned())?;
+                let sess = pds_for_sessions
+                    .store()
+                    .get_session(jti)
+                    .map_err(|e| format!("session lookup failed: {e}"))?
+                    .ok_or_else(|| "unknown session".to_owned())?;
+                if sess.revoked {
+                    return Err("session has been revoked".to_owned());
+                }
+                if sess.did != *did {
+                    return Err("session subject mismatch".to_owned());
+                }
+                let acct = pds_for_sessions
+                    .store()
+                    .get_account_by_did(did)
+                    .map_err(|e| format!("account lookup failed: {e}"))?
+                    .ok_or_else(|| "account no longer exists".to_owned())?;
+                if matches!(
+                    acct.status,
+                    Some(
+                        atproto_core::lexicon::com_atproto::server::AccountStatus::Takendown
+                            | atproto_core::lexicon::com_atproto::server::AccountStatus::Deleted
+                            | atproto_core::lexicon::com_atproto::server::AccountStatus::Suspended
+                    )
+                ) {
+                    return Err("account is takendown or suspended".to_owned());
+                }
+                Ok(())
+            },
+        );
+        appview.set_session_validator(Arc::clone(&session_validator));
+        ozone.set_session_validator(Arc::clone(&session_validator));
+        feedgen.set_session_validator(session_validator);
+
+        // Cryptographic Ozone "creation-approved" label verifier for FeedGen (P2-4)
+        let ozone_for_creations = ozone.clone();
+        let labeler_did = cfgs.service_did.clone();
+        let label_vk = ozone.config().label_signing_key.verifying_key();
+        feedgen.set_creation_approval_verifier(Arc::new(move |creation_uri: &str| {
+            let Ok(active) = ozone_for_creations
+                .query_active_labels(&[creation_uri.to_owned()], std::slice::from_ref(&labeler_did))
+            else {
+                return false;
+            };
+            active.into_iter().any(|lbl| {
+                if lbl.val != "creation-approved"
+                    || lbl.src != labeler_did
+                    || lbl.neg.unwrap_or(false)
+                {
+                    return false;
+                }
+                let Some(sig) = lbl.sig else {
+                    return false;
+                };
+                let signed = atproto_core::label::SignedLabel {
+                    label: atproto_core::label::UnsignedLabel {
+                        ver: lbl.ver.unwrap_or(atproto_core::label::LABEL_VERSION_V1),
+                        src: lbl.src,
+                        uri: lbl.uri,
+                        cid: lbl.cid,
+                        val: lbl.val,
+                        neg: lbl.neg.unwrap_or(false),
+                        cts: lbl.cts,
+                        exp: lbl.exp,
+                    },
+                    sig: sig.0,
+                };
+                signed.verify(&label_vk).is_ok()
+            })
+        }));
 
         // Shared account #atproto verifying-key resolver backed by local PDS
         let pds_for_keys = pds.clone();

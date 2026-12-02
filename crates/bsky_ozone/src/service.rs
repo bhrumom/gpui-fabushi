@@ -21,13 +21,13 @@ use atproto_core::lexicon::tools_ozone::server::{
     GetCapabilitiesOutput, ServiceConfig, ViewerConfig,
 };
 use atproto_core::lexicon::tools_ozone::team::{
-    AddMemberInput, DeleteMemberInput, ListMembersOutput, TeamMember, UpdateMemberInput,
+    AddMemberInput, DeleteMemberInput, ListMembersOutput, TeamMember, TeamRole, UpdateMemberInput,
 };
 use atproto_core::syntax::{AtUri, Datetime, Did, DidDocument, Handle};
 
 use crate::auth::{
-    BearerAuthHook, OzoneAuthRegistry, OzoneCaller, VerifyingKeyResolver, check_event_permission,
-    require_admin, require_team_member,
+    BearerAuthHook, OzoneAuthRegistry, OzoneCaller, SessionValidator, VerifyingKeyResolver,
+    check_event_permission, require_admin, require_team_member,
 };
 use crate::automod::{
     AUTOMOD_TOOL_NAME, AutoModAction, AutoModConfig, AutoModDecision, AutoModEngine, AutoModInput,
@@ -138,6 +138,10 @@ impl OzoneService {
 
     pub fn set_bearer_hook(&self, hook: BearerAuthHook) {
         self.inner.auth.set_bearer_hook(hook);
+    }
+
+    pub fn set_session_validator(&self, validator: SessionValidator) {
+        self.inner.auth.set_session_validator(validator);
     }
 
     /// Authenticates an HTTP `Authorization` header (Basic Admin, Service Auth JWT, or HS256 JWT).
@@ -274,6 +278,12 @@ impl OzoneService {
         input: &EmitEventInput,
     ) -> OzoneResult<ModEventView> {
         let role = require_team_member(caller)?;
+        if !caller.is_basic_admin && input.created_by != caller.did {
+            return Err(OzoneError::Forbidden(format!(
+                "emitEvent createdBy '{}' must match authenticated caller '{}'",
+                input.created_by, caller.did
+            )));
+        }
         check_event_permission(role, &input.event)?;
         input.validate()?;
 
@@ -697,6 +707,16 @@ impl OzoneService {
         input: &UpdateMemberInput,
     ) -> OzoneResult<TeamMember> {
         require_admin(caller)?;
+        let is_self_or_bootstrap =
+            input.did == caller.did || input.did == self.inner.config.admin_did;
+        if is_self_or_bootstrap
+            && (input.disabled == Some(true)
+                || input.role.is_some_and(|r| r != TeamRole::RoleAdmin))
+        {
+            return Err(OzoneError::CannotDeleteSelf(
+                "cannot disable or demote self or bootstrap server admin".to_owned(),
+            ));
+        }
         self.inner
             .store
             .update_member(&input.did, input.role, input.disabled, &caller.did)

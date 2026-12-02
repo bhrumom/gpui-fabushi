@@ -95,9 +95,9 @@ pub use post_card::{
     bsky_image_grid_layout, bsky_interact_blocked_error, bsky_placeholder_label,
     bsky_post_exceeds_max_lines, bsky_post_menu_items, bsky_pwi_allows_embed_and_copy,
     bsky_repost_combined_count, bsky_resolve_quote_embed_safe, bsky_slice_richtext_segments,
-    BskyRichTextSegment, BskyRichTextSegmentKind, BSKY_BLOCKED_USER_TOAST, BSKY_MAX_POST_LINES,
-    BSKY_POST_AVATAR_PX, BSKY_POST_MENU_ITEM_COUNT, BSKY_REPLY_DISABLED_OPACITY,
-    BSKY_THREAD_LINE_PX,
+    compact_post_preview_text_with_hider, BskyRichTextSegment, BskyRichTextSegmentKind,
+    BSKY_BLOCKED_USER_TOAST, BSKY_MAX_EMBED_DEPTH, BSKY_MAX_POST_LINES, BSKY_POST_AVATAR_PX,
+    BSKY_POST_MENU_ITEM_COUNT, BSKY_REPLY_DISABLED_OPACITY, BSKY_THREAD_LINE_PX,
 };
 pub use post_detail_view::{
     bsky_thread_can_non_author_reply, bsky_thread_nested_indent_px, bsky_thread_show_quotes_count,
@@ -109,9 +109,9 @@ pub use right_rail::{
 };
 pub use shared_widgets::{
     alf_blues_legacy_audit, evaluate_bsky_content_hider, format_bsky_badge_count,
-    format_exact_timestamp, render_bsky_butterfly_mark, render_bsky_profile_badges,
-    render_bsky_user_avatar, render_content_hider, render_post_alerts, BlueskyPalette,
-    BlueskyThemeMode, BskyAvatarKind, BskyContentHiderDecision,
+    format_exact_timestamp, is_bsky_force_no_override_label, render_bsky_butterfly_mark,
+    render_bsky_profile_badges, render_bsky_user_avatar, render_content_hider, render_post_alerts,
+    BlueskyPalette, BlueskyThemeMode, BskyAvatarKind, BskyContentHiderDecision,
 };
 pub use state::{
     default_bsky_pinned_feeds, sanitize_algo_prefs, sanitize_unit_f64,

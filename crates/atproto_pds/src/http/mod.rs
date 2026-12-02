@@ -242,11 +242,17 @@ async fn reject_proxied_protected_middleware(
 ) -> axum::response::Response {
     if req.headers().contains_key("atproto-proxy")
         && let Some(nsid) = req.uri().path().strip_prefix("/xrpc/")
-        && crate::proxy::is_protected_method(nsid)
     {
-        return axum::response::IntoResponse::into_response(PdsError::InvalidToken(format!(
-            "cannot proxy protected method '{nsid}'"
-        )));
+        if atproto_core::syntax::Nsid::parse(nsid).is_err() {
+            return axum::response::IntoResponse::into_response(PdsError::InvalidRequest(format!(
+                "invalid XRPC NSID '{nsid}'"
+            )));
+        }
+        if crate::proxy::is_protected_method(nsid) {
+            return axum::response::IntoResponse::into_response(PdsError::InvalidToken(format!(
+                "cannot proxy protected method '{nsid}'"
+            )));
+        }
     }
     next.run(req).await
 }

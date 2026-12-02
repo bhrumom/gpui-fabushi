@@ -321,6 +321,11 @@ impl PdsStore {
         };
         let deleted = {
             let conn = self.lock_conn();
+            let _ = conn.execute("DELETE FROM sessions WHERE did = ?1", params![did.as_str()]);
+            let _ = conn.execute(
+                "DELETE FROM app_passwords WHERE did = ?1",
+                params![did.as_str()],
+            );
             conn.execute("DELETE FROM accounts WHERE did = ?1", params![did.as_str()])?
         };
         for path in disk_paths {

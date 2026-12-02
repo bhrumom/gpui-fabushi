@@ -1,5 +1,46 @@
 [
   {
+    "version": "2.2.2",
+    "date": "2026-12-02",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.2.2",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "changed",
+          "items": [
+            "全面原创升级全部 Bot 与社区头像形态：全新打造 13 款可选（加 1 款内部隐藏）东方意蕴治愈系轮廓——心莲、柔月华、菩提心叶、如意祥云、摩尼宝珠、须弥安丘、四叶曼陀罗、无尽暖灯、慧光星、妙音贝、善根芽、清凉宝伞与妙音小鸟，同步焕新全部 39 个 3D 羊毛毡贴图、6 款 Crew 预设吉祥物、10 款服务器外形图标、8 款默认服务器徽标、加载吉祥物以及 2D 矢量轮廓。",
+            "完整保留既有羊毛毡质感与着色曲线、18 种配色、16 种灵动表情、3D 眼球跟随/眨眼/呼吸动画及历史账号头像种子兼容，并新增全套语义别名与中英文名称，14 种轮廓 × 16 种表情在极限视角下均通过零裁剪校验。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "完成 Bluesky / ATProto 社区端到端安全加固（M7 Stage 2 Tier 5）：修复协议与服务端 SSRF 重定向防护、NSID 路径校验、JWT 会话吊销同步、特权写接口权限守卫与内容下架过滤；同步加固客户端 UTF-8 切片安全、多标签内容遮罩、登出缓存清理与流式响应上限保护。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "changed",
+          "items": [
+            "Redesigned all Bot and community avatar silhouettes with original, serene Eastern-inspired forms: Soft Lotus, Moon Halo, Bodhi Leaf, Ruyi Cloud, Mani Jewel, Zen Hill, Clover Bloom, Endless Lamp, Indra Spark, Conch Shell, Bodhi Sprout, Cozy Canopy, and Sweet Birdie—refreshing all 39 bundled 3D wool-felt textures, 6 crew mascots, 10 server appearance icons, 8 automatic server logos, the lilac loading mascot, and 2D vector fallbacks.",
+            "Preserved the exact plush wool-felt tint ramp, 18 color choices, 16 eye expressions, 3D gaze/blink/breathing animations, and full backward compatibility for existing seeds and wire IDs while adding semantic aliases, bilingual labels, and verified zero eye clipping across all 14 shapes × 16 expressions."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Completed Bluesky / ATProto end-to-end security hardening (M7 Stage 2 Tier 5): hardened SSRF redirect blocking, NSID path validation, JWT session revocation propagation, privileged scope checks, and takedown filtering across PDS/Relay/AppView/FeedGen/Ozone, plus client UTF-8 safety, multi-label content hiding, logout cache purging, and streaming response caps."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.2.1",
     "date": "2026-12-02",
     "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.2.1",
@@ -15,7 +56,7 @@
           ]
         },
         {
-          "type": "improved",
+          "type": "changed",
           "items": [
             "全面对标业界一流浏览器 Agent 架构重构端到端操控流畅度与速度：新增 `browser_select_option`（一键完成原生与自定义下拉展开、选项选取与结果确认）、`browser_batch`（单回合连续执行多步表单填写/点击，遇报错 Toast 或页面跳转即时中止）与安全受限的 `browser_evaluate`（拦截敏感存储与凭证读取并走脱敏及提示注入扫描）；扩展 `browser_navigate`（支持后退/前进/刷新）与 `browser_wait_for`（支持 `selector_gone`、`text_absent`、`url_contains`、`url_changed_from` 及报错 Toast 即刻中断）。",
             "显著降低浏览器任务延迟与上下文 Token 开销：日常操作完成后自动返回紧凑快照省去每步额外调用 `browser_snapshot` 的往返开销；常规步骤预览图捕获改为异步后台执行不再阻塞动作链；发往模型的历史轮次中自动压缩过时的旧页面快照，同时完整保留历史瞬时提示与报错信息；默认单次浏览器会话步数上限提升至 80 步。"
@@ -35,7 +76,7 @@
           ]
         },
         {
-          "type": "improved",
+          "type": "changed",
           "items": [
             "Re-architected end-to-end browser automation speed and ergonomics: added `browser_select_option` (single-turn native and custom dropdown selection), `browser_batch` (multi-step form fill/click sequences with early abort on error toasts or navigation), and safe `browser_evaluate` (blocks sensitive storage/credential reads with redaction and injection scanning); expanded `browser_navigate` (`goto`/`back`/`forward`/`reload`) and `browser_wait_for` (`selector_gone`, `text_absent`, `url_contains`, `url_changed_from`, and early error-toast abort).",
             "Substantially reduced latency and context token bloat in multi-step browser tasks: every action now returns a settled inline compact snapshot so follow-up `browser_snapshot` round-trips are rarely needed, routine live preview captures run asynchronously off the critical path, stale historical snapshots are compacted automatically in outbound LLM requests while preserving transient/error alerts, and the default per-run browser step budget increased to 80."
@@ -67,7 +108,7 @@
           ]
         },
         {
-          "type": "improved",
+          "type": "changed",
           "items": [
             "优化聊天页思考与执行状态视觉呈现：移除消息流底部重复的第二个动态 Bot 头像，仅保留顶部居中的单一动态头像；思考/工作指示器改为直接复用侧边栏同款三色毛毡圆点跳动胶囊动画（简洁清爽，并在有实时步骤或耗时详情时无缝展示进度与可展开步骤列表）。",
             "升级全屏视图右下角悬浮消息按钮：将原先的通用消息气泡图标替换为当前对应 Bot 的实时动态头像，完整同步聊天顶部头像的表情、悬停互动、眼动追踪与执行状态，并在 Bot 工作中联动展示紧凑的实时活动状态胶囊（同时更新全屏顶部面包屑、悬浮输入栏与展开面板中的 Bot 头像与实时活动文案）。"
@@ -100,7 +141,7 @@
           ]
         },
         {
-          "type": "improved",
+          "type": "changed",
           "items": [
             "Decluttered chat stage thinking and activity indicators: removed the duplicate animated bot avatar from the bottom of the message stream so only the centered top header avatar animates, replacing the bottom avatar with a pill reusing the sidebar's 3-dot hopping felt-ball animation while keeping expandable live steps and elapsed timers intact.",
             "Upgraded the fullscreen floating message button from a generic chat icon to the active bot's live interactive avatar, mirroring the chat header's mood, step activity animation, hover reaction, pointer gaze, and a live frosted activity status pill when working (along with live activity sync for the fullscreen breadcrumb, floating bar, and expanded dock header)."

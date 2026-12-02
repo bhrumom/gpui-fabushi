@@ -2561,7 +2561,7 @@ impl BrowserWorkspace {
                                     .await;
                                 }
                                 let _ = weak2.update(app2, |this2, cx2| {
-                                    if let (Some(ref mut wv2), Some(u)) =
+                                    if let (Some(wv2), Some(u)) =
                                         (&mut this2.wkwebview, url_after.as_deref())
                                     {
                                         wv2.load_url(u);
@@ -5027,7 +5027,7 @@ impl BrowserWorkspace {
                             .await;
                         }
                         let _ = weak.update(app, |this, cx| {
-                            if let (Some(ref mut wv), Some(u)) =
+                            if let (Some(wv), Some(u)) =
                                 (&mut this.wkwebview, nav_url.as_deref())
                             {
                                 wv.load_url(u);

@@ -141,6 +141,63 @@ impl EngineShapeId {
         }
     }
 
+    pub const fn semantic_alias(self) -> &'static str {
+        match self {
+            Self::Cercle => "moon",
+            Self::Galet => "bodhi",
+            Self::Squircle => "lotus",
+            Self::Capsule => "ruyi",
+            Self::Triangle => "mani",
+            Self::Hexagone => "zenhill",
+            Self::Nuage => "clover",
+            Self::Goutte => "dew",
+            Self::Carre => "lamp",
+            Self::Losange => "spark",
+            Self::Pentagone => "conch",
+            Self::Fantome => "sprout",
+            Self::Meduse => "canopy",
+            Self::Poulpe => "birdie",
+        }
+    }
+
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::Cercle => "柔月华",
+            Self::Galet => "菩提心叶",
+            Self::Squircle => "心莲",
+            Self::Capsule => "如意祥云",
+            Self::Triangle => "摩尼宝珠",
+            Self::Hexagone => "须弥安丘",
+            Self::Nuage => "四叶曼陀罗",
+            Self::Goutte => "甘露滴",
+            Self::Carre => "无尽暖灯",
+            Self::Losange => "慧光星",
+            Self::Pentagone => "妙音贝",
+            Self::Fantome => "善根芽",
+            Self::Meduse => "清凉宝伞",
+            Self::Poulpe => "妙音小鸟",
+        }
+    }
+
+    pub const fn label_en(self) -> &'static str {
+        match self {
+            Self::Cercle => "Moon Halo",
+            Self::Galet => "Bodhi Leaf",
+            Self::Squircle => "Soft Lotus",
+            Self::Capsule => "Ruyi Cloud",
+            Self::Triangle => "Mani Jewel",
+            Self::Hexagone => "Zen Hill",
+            Self::Nuage => "Clover Bloom",
+            Self::Goutte => "Amrita Dew",
+            Self::Carre => "Endless Lamp",
+            Self::Losange => "Indra Spark",
+            Self::Pentagone => "Conch Shell",
+            Self::Fantome => "Bodhi Sprout",
+            Self::Meduse => "Cozy Canopy",
+            Self::Poulpe => "Sweet Birdie",
+        }
+    }
+
     pub const fn to_supported(self) -> Option<BloubShape> {
         match self {
             Self::Cercle => Some(BloubShape::Cercle),
@@ -162,6 +219,7 @@ impl EngineShapeId {
 }
 
 /// 13 brand-supported silhouettes (`Exclude<ShapeId, "goutte">`).
+/// Wire IDs remain backward-compatible while visual silhouettes & labels use original Fabushi forms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum BloubShape {
@@ -215,8 +273,89 @@ impl BloubShape {
         }
     }
 
+    /// Semantic alias for each original Fabushi sutra-inspired avatar silhouette.
+    pub const fn semantic_alias(self) -> &'static str {
+        match self {
+            Self::Cercle => "moon",
+            Self::Galet => "bodhi",
+            Self::Squircle => "lotus",
+            Self::Capsule => "ruyi",
+            Self::Triangle => "mani",
+            Self::Hexagone => "zenhill",
+            Self::Nuage => "clover",
+            Self::Carre => "lamp",
+            Self::Losange => "spark",
+            Self::Pentagone => "conch",
+            Self::Fantome => "sprout",
+            Self::Meduse => "canopy",
+            Self::Poulpe => "birdie",
+        }
+    }
+
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::Cercle => "柔月华",
+            Self::Galet => "菩提心叶",
+            Self::Squircle => "心莲",
+            Self::Capsule => "如意祥云",
+            Self::Triangle => "摩尼宝珠",
+            Self::Hexagone => "须弥安丘",
+            Self::Nuage => "四叶曼陀罗",
+            Self::Carre => "无尽暖灯",
+            Self::Losange => "慧光星",
+            Self::Pentagone => "妙音贝",
+            Self::Fantome => "善根芽",
+            Self::Meduse => "清凉宝伞",
+            Self::Poulpe => "妙音小鸟",
+        }
+    }
+
+    pub const fn label_en(self) -> &'static str {
+        match self {
+            Self::Cercle => "Moon Halo",
+            Self::Galet => "Bodhi Leaf",
+            Self::Squircle => "Soft Lotus",
+            Self::Capsule => "Ruyi Cloud",
+            Self::Triangle => "Mani Jewel",
+            Self::Hexagone => "Zen Hill",
+            Self::Nuage => "Clover Bloom",
+            Self::Carre => "Endless Lamp",
+            Self::Losange => "Indra Spark",
+            Self::Pentagone => "Conch Shell",
+            Self::Fantome => "Bodhi Sprout",
+            Self::Meduse => "Cozy Canopy",
+            Self::Poulpe => "Sweet Birdie",
+        }
+    }
+
     pub fn parse(raw: &str) -> Option<Self> {
-        Self::ALL.iter().copied().find(|s| s.as_str() == raw)
+        let lower = raw.trim().to_ascii_lowercase();
+        match lower.as_str() {
+            "cercle" | "moon" | "moon_halo" | "moon-halo" | "halo" => Some(Self::Cercle),
+            "galet" | "bodhi" | "bodhi_leaf" | "bodhi-leaf" | "leaf" => Some(Self::Galet),
+            "squircle" | "lotus" | "soft_lotus" | "soft-lotus" | "blossom" => Some(Self::Squircle),
+            "capsule" | "ruyi" | "ruyi_cloud" | "ruyi-cloud" | "auspicious_cloud" => {
+                Some(Self::Capsule)
+            }
+            "triangle" | "mani" | "mani_jewel" | "mani-jewel" | "jewel" | "pearl" => {
+                Some(Self::Triangle)
+            }
+            "hexagone" | "zenhill" | "zen_hill" | "zen-hill" | "hill" | "meru" => {
+                Some(Self::Hexagone)
+            }
+            "nuage" | "clover" | "clover_bloom" | "clover-bloom" | "mandarava" => Some(Self::Nuage),
+            "carre" | "lamp" | "endless_lamp" | "endless-lamp" | "lantern" => Some(Self::Carre),
+            "losange" | "spark" | "indra_spark" | "indra-spark" | "star" => Some(Self::Losange),
+            "pentagone" | "conch" | "conch_shell" | "conch-shell" | "shell" => {
+                Some(Self::Pentagone)
+            }
+            "fantome" | "sprout" | "bodhi_sprout" | "bodhi-sprout" | "seed" => Some(Self::Fantome),
+            "meduse" | "canopy" | "cozy_canopy" | "cozy-canopy" | "parasol" => Some(Self::Meduse),
+            "poulpe" | "birdie" | "sweet_birdie" | "sweet-birdie" | "kalavinka" | "bird" => {
+                Some(Self::Poulpe)
+            }
+            _ => None,
+        }
     }
 
     pub const fn is_named(self) -> bool {
@@ -957,9 +1096,9 @@ static FLAT_SEED_RE: LazyLock<Regex> =
 pub fn named_silhouette(seed: &str) -> Option<BloubShape> {
     let caps = NAMED_SILHOUETTE_SEED_RE.captures(seed)?;
     match caps.get(1)?.as_str() {
-        "fantome" => Some(BloubShape::Fantome),
-        "meduse" => Some(BloubShape::Meduse),
-        "poulpe" => Some(BloubShape::Poulpe),
+        "fantome" | "sprout" => Some(BloubShape::Fantome),
+        "meduse" | "canopy" => Some(BloubShape::Meduse),
+        "poulpe" | "birdie" => Some(BloubShape::Poulpe),
         _ => None,
     }
 }

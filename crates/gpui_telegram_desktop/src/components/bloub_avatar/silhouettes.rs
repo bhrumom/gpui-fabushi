@@ -68,20 +68,17 @@ pub const PROFILE_TRIANGLE: [f64; 64] = [
 struct PolarBasis {
     cos: [f64; 64],
     sin: [f64; 64],
-    angles: [f64; 64],
 }
 
 static POLAR_BASIS: LazyLock<PolarBasis> = LazyLock::new(|| {
     let mut cos = [0.0; 64];
     let mut sin = [0.0; 64];
-    let mut angles = [0.0; 64];
     for i in 0..64 {
         let theta = (TAU * (i as f64)) / 64.0;
-        angles[i] = theta;
         cos[i] = theta.cos();
         sin[i] = theta.sin();
     }
-    PolarBasis { cos, sin, angles }
+    PolarBasis { cos, sin }
 });
 
 /// Exclamation state bar 64-ray radii (`et`).
@@ -437,79 +434,190 @@ pub fn play_triangle_silhouette(rot: f64) -> Silhouette {
     }
 }
 
+/// Original Fabushi 64-ray silhouette: 柔月华 (Moon Halo) (wire slot `cercle`).
+pub const PROFILE_ORIGINAL_MOON_HALO: [f64; 64] = [
+    0.9496, 0.9746, 1.004, 1.018, 1.011, 0.9842, 0.9526, 0.9598,
+    0.9913, 1.01, 1.014, 1.0, 0.9665, 0.9535, 0.9861, 1.01,
+    1.018, 1.01, 0.9861, 0.9535, 0.9665, 1.0, 1.014, 1.01,
+    0.9913, 0.9598, 0.9526, 0.9842, 1.011, 1.018, 1.004, 0.9746,
+    0.9496, 0.975, 1.005, 1.018, 1.008, 0.9838, 0.955, 0.9648,
+    0.995, 1.009, 1.007, 0.993, 0.9648, 0.9564, 0.9845, 1.01,
+    1.02, 1.01, 0.9845, 0.9564, 0.9648, 0.993, 1.007, 1.009,
+    0.995, 0.9648, 0.955, 0.9838, 1.008, 1.018, 1.005, 0.975,
+];
+
+/// Original Fabushi 64-ray silhouette: 菩提心叶 (Bodhi Leaf) (wire slot `galet`).
+pub const PROFILE_ORIGINAL_BODHI_LEAF: [f64; 64] = [
+    0.9851, 0.969, 0.9522, 0.9333, 0.9125, 0.8964, 0.8878, 0.8835,
+    0.879, 0.8837, 0.8957, 0.9118, 0.9325, 0.9643, 1.002, 1.034,
+    1.047, 1.034, 1.002, 0.9643, 0.9325, 0.9118, 0.8957, 0.8837,
+    0.879, 0.8835, 0.8878, 0.8964, 0.9125, 0.9333, 0.9522, 0.969,
+    0.9851, 0.9991, 1.011, 1.02, 1.019, 1.021, 1.012, 0.9974,
+    0.978, 0.9475, 0.9153, 0.8746, 0.8265, 0.7792, 0.7238, 0.6675,
+    0.6369, 0.6675, 0.7238, 0.7792, 0.8265, 0.8746, 0.9153, 0.9475,
+    0.978, 0.9974, 1.012, 1.021, 1.019, 1.02, 1.011, 0.9991,
+];
+
+/// Original Fabushi 64-ray silhouette: 心莲 (Soft Lotus) (wire slot `squircle`).
+pub const PROFILE_ORIGINAL_SOFT_LOTUS: [f64; 64] = [
+    0.8713, 0.9157, 0.9687, 1.002, 1.02, 1.027, 1.023, 1.009,
+    0.9804, 0.9355, 0.8888, 0.8879, 0.9374, 0.9917, 1.027, 1.045,
+    1.053, 1.045, 1.027, 0.9917, 0.9374, 0.8879, 0.8888, 0.9355,
+    0.9804, 1.009, 1.023, 1.027, 1.02, 1.002, 0.9687, 0.9157,
+    0.8713, 0.8986, 0.9546, 0.9973, 1.024, 1.039, 1.042, 1.034,
+    1.011, 0.9745, 0.9229, 0.8992, 0.9477, 0.9973, 1.03, 1.048,
+    1.054, 1.048, 1.03, 0.9973, 0.9477, 0.8992, 0.9229, 0.9745,
+    1.011, 1.034, 1.042, 1.039, 1.024, 0.9973, 0.9546, 0.8986,
+];
+
+/// Original Fabushi 64-ray silhouette: 如意祥云 (Ruyi Cloud) (wire slot `capsule`).
+pub const PROFILE_ORIGINAL_RUYI_CLOUD: [f64; 64] = [
+    1.016, 1.029, 1.036, 1.038, 1.032, 1.02, 0.9974, 0.9677,
+    0.928, 0.8973, 0.8828, 0.8617, 0.8233, 0.7903, 0.7894, 0.8012,
+    0.8076, 0.8012, 0.7894, 0.7903, 0.8233, 0.8617, 0.8828, 0.8973,
+    0.928, 0.9677, 0.9974, 1.02, 1.032, 1.038, 1.036, 1.029,
+    1.016, 0.9987, 0.9757, 0.9449, 0.9069, 0.8635, 0.8076, 0.7534,
+    0.7533, 0.7849, 0.8242, 0.8605, 0.8893, 0.9099, 0.9222, 0.9282,
+    0.9318, 0.9282, 0.9222, 0.9099, 0.8893, 0.8605, 0.8242, 0.7849,
+    0.7533, 0.7534, 0.8076, 0.8635, 0.9069, 0.9449, 0.9757, 0.9987,
+];
+
+/// Original Fabushi 64-ray silhouette: 摩尼宝珠 (Mani Jewel) (wire slot `triangle`).
+pub const PROFILE_ORIGINAL_MANI_JEWEL: [f64; 64] = [
+    0.8805, 0.9037, 0.9224, 0.9419, 0.96, 0.9755, 0.9901, 0.9987,
+    1.002, 1.003, 1.003, 1.004, 1.003, 1.0, 0.9982, 0.9982,
+    0.9991, 0.9982, 0.9982, 1.0, 1.003, 1.004, 1.003, 1.003,
+    1.002, 0.9987, 0.9901, 0.9755, 0.96, 0.9419, 0.9224, 0.9037,
+    0.8805, 0.8573, 0.8372, 0.8139, 0.7981, 0.7795, 0.7657, 0.7561,
+    0.7542, 0.7668, 0.7916, 0.8334, 0.8871, 0.9436, 0.9952, 1.033,
+    1.047, 1.033, 0.9952, 0.9436, 0.8871, 0.8334, 0.7916, 0.7668,
+    0.7542, 0.7561, 0.7657, 0.7795, 0.7981, 0.8139, 0.8372, 0.8573,
+];
+
+/// Original Fabushi 64-ray silhouette: 须弥安丘 (Zen Hill) (wire slot `hexagone`).
+pub const PROFILE_ORIGINAL_ZEN_HILL: [f64; 64] = [
+    0.7531, 0.7898, 0.8404, 0.9095, 0.9739, 1.02, 1.041, 1.036,
+    1.005, 0.9565, 0.8985, 0.8465, 0.8087, 0.7858, 0.7797, 0.7788,
+    0.7803, 0.7788, 0.7797, 0.7858, 0.8087, 0.8465, 0.8985, 0.9565,
+    1.005, 1.036, 1.041, 1.02, 0.9739, 0.9095, 0.8404, 0.7898,
+    0.7531, 0.7277, 0.7109, 0.7017, 0.7008, 0.7024, 0.7135, 0.7292,
+    0.7543, 0.7805, 0.8074, 0.8315, 0.8547, 0.8725, 0.8818, 0.8863,
+    0.888, 0.8863, 0.8818, 0.8725, 0.8547, 0.8315, 0.8074, 0.7805,
+    0.7543, 0.7292, 0.7135, 0.7024, 0.7008, 0.7017, 0.7109, 0.7277,
+];
+
+/// Original Fabushi 64-ray silhouette: 四叶曼陀罗 (Clover Bloom) (wire slot `nuage`).
+pub const PROFILE_ORIGINAL_CLOVER_BLOOM: [f64; 64] = [
+    0.7771, 0.8087, 0.8637, 0.9163, 0.9563, 0.9905, 1.02, 1.043,
+    1.053, 1.044, 1.026, 0.9991, 0.9669, 0.9292, 0.8755, 0.8212,
+    0.7879, 0.8212, 0.8755, 0.9292, 0.9669, 0.9991, 1.026, 1.044,
+    1.053, 1.043, 1.02, 0.9905, 0.9563, 0.9163, 0.8637, 0.8087,
+    0.7771, 0.8066, 0.8603, 0.915, 0.9585, 0.9912, 1.02, 1.044,
+    1.051, 1.041, 1.024, 1.001, 0.9671, 0.9226, 0.873, 0.8257,
+    0.7973, 0.8257, 0.873, 0.9226, 0.9671, 1.001, 1.024, 1.041,
+    1.051, 1.044, 1.02, 0.9912, 0.9585, 0.915, 0.8603, 0.8066,
+];
+
+/// Original Fabushi 64-ray silhouette: 甘露滴 (Amrita Dew) (wire slot `goutte`).
+pub const PROFILE_ORIGINAL_AMRITA_DEW: [f64; 64] = [
+    0.8656, 0.8827, 0.9045, 0.9254, 0.945, 0.964, 0.9746, 0.9879,
+    1.001, 1.006, 1.013, 1.013, 1.014, 1.011, 1.007, 1.007,
+    1.01, 1.007, 1.007, 1.011, 1.014, 1.013, 1.013, 1.006,
+    1.001, 0.9879, 0.9746, 0.964, 0.945, 0.9254, 0.9045, 0.8827,
+    0.8656, 0.8425, 0.8205, 0.7964, 0.7683, 0.75, 0.7378, 0.7282,
+    0.7335, 0.749, 0.7754, 0.8124, 0.8605, 0.9207, 0.9808, 1.017,
+    1.033, 1.017, 0.9808, 0.9207, 0.8605, 0.8124, 0.7754, 0.749,
+    0.7335, 0.7282, 0.7378, 0.75, 0.7683, 0.7964, 0.8205, 0.8425,
+];
+
+/// Original Fabushi 64-ray silhouette: 无尽暖灯 (Endless Lamp) (wire slot `carre`).
+pub const PROFILE_ORIGINAL_ENDLESS_LAMP: [f64; 64] = [
+    0.9613, 0.9652, 0.9738, 0.984, 0.9907, 0.9984, 0.9997, 0.9905,
+    0.9748, 0.9559, 0.9366, 0.9439, 1.004, 1.03, 1.029, 1.023,
+    1.023, 1.023, 1.029, 1.03, 1.004, 0.9439, 0.9366, 0.9559,
+    0.9748, 0.9905, 0.9997, 0.9984, 0.9907, 0.984, 0.9738, 0.9652,
+    0.9613, 0.9666, 0.9738, 0.9826, 0.9899, 0.9956, 0.9937, 0.9862,
+    0.9684, 0.9518, 0.9351, 0.9365, 0.9861, 1.024, 1.031, 1.027,
+    1.025, 1.027, 1.031, 1.024, 0.9861, 0.9365, 0.9351, 0.9518,
+    0.9684, 0.9862, 0.9937, 0.9956, 0.9899, 0.9826, 0.9738, 0.9666,
+];
+
+/// Original Fabushi 64-ray silhouette: 慧光星 (Indra Spark) (wire slot `losange`).
+pub const PROFILE_ORIGINAL_INDRA_SPARK: [f64; 64] = [
+    0.9368, 0.8706, 0.812, 0.7813, 0.7909, 0.8376, 0.9076, 0.9826,
+    1.049, 1.087, 1.089, 1.05, 0.9877, 0.9177, 0.8538, 0.7991,
+    0.7776, 0.7991, 0.8538, 0.9177, 0.9877, 1.05, 1.089, 1.087,
+    1.049, 0.9826, 0.9076, 0.8376, 0.7909, 0.7813, 0.812, 0.8706,
+    0.9368, 1.003, 1.051, 1.068, 1.055, 1.002, 0.941, 0.8618,
+    0.8002, 0.7658, 0.7662, 0.803, 0.867, 0.9419, 1.002, 1.048,
+    1.067, 1.048, 1.002, 0.9419, 0.867, 0.803, 0.7662, 0.7658,
+    0.8002, 0.8618, 0.941, 1.002, 1.055, 1.068, 1.051, 1.003,
+];
+
+/// Original Fabushi 64-ray silhouette: 妙音贝 (Conch Shell) (wire slot `pentagone`).
+pub const PROFILE_ORIGINAL_CONCH_SHELL: [f64; 64] = [
+    0.9531, 0.9078, 0.8702, 0.8382, 0.8186, 0.81, 0.8104, 0.8199,
+    0.8382, 0.8723, 0.9171, 0.9371, 0.9316, 0.9285, 0.9544, 0.9773,
+    0.9826, 0.9773, 0.9544, 0.9285, 0.9316, 0.9371, 0.9171, 0.8723,
+    0.8382, 0.8199, 0.8104, 0.81, 0.8186, 0.8382, 0.8702, 0.9078,
+    0.9531, 0.9965, 1.035, 1.054, 1.058, 1.038, 1.011, 1.008,
+    1.028, 1.045, 1.043, 1.024, 0.9894, 0.97, 0.9932, 1.006,
+    1.01, 1.006, 0.9932, 0.97, 0.9894, 1.024, 1.043, 1.045,
+    1.028, 1.008, 1.011, 1.038, 1.058, 1.054, 1.035, 0.9965,
+];
+
+/// Original Fabushi 64-ray silhouette: 善根芽 (Bodhi Sprout) (wire slot `fantome`).
+pub const PROFILE_ORIGINAL_BODHI_SPROUT: [f64; 64] = [
+    0.7217, 0.7472, 0.7724, 0.7952, 0.8209, 0.8472, 0.8712, 0.8897,
+    0.9035, 0.9161, 0.9237, 0.9288, 0.9292, 0.9269, 0.9271, 0.9262,
+    0.9258, 0.9262, 0.9271, 0.9269, 0.9292, 0.9288, 0.9237, 0.9161,
+    0.9035, 0.8897, 0.8712, 0.8472, 0.8209, 0.7952, 0.7724, 0.7472,
+    0.7217, 0.6946, 0.666, 0.6415, 0.6183, 0.5994, 0.5969, 0.6735,
+    0.8663, 1.023, 1.11, 1.13, 1.109, 1.033, 0.8832, 0.71,
+    0.6197, 0.71, 0.8832, 1.033, 1.109, 1.13, 1.11, 1.023,
+    0.8663, 0.6735, 0.5969, 0.5994, 0.6183, 0.6415, 0.666, 0.6946,
+];
+
+/// Original Fabushi 64-ray silhouette: 清凉宝伞 (Cozy Canopy) (wire slot `meduse`).
+pub const PROFILE_ORIGINAL_COZY_CANOPY: [f64; 64] = [
+    0.8985, 0.928, 0.954, 0.983, 1.012, 1.036, 1.038, 0.9983,
+    0.9167, 0.8585, 0.8375, 0.8155, 0.773, 0.7184, 0.7146, 0.7393,
+    0.7519, 0.7393, 0.7146, 0.7184, 0.773, 0.8155, 0.8375, 0.8585,
+    0.9167, 0.9983, 1.038, 1.036, 1.012, 0.983, 0.954, 0.928,
+    0.8985, 0.8697, 0.8347, 0.8027, 0.7728, 0.7421, 0.7163, 0.6926,
+    0.668, 0.6469, 0.6263, 0.6148, 0.6063, 0.6232, 0.7039, 0.7617,
+    0.7773, 0.7617, 0.7039, 0.6232, 0.6063, 0.6148, 0.6263, 0.6469,
+    0.668, 0.6926, 0.7163, 0.7421, 0.7728, 0.8027, 0.8347, 0.8697,
+];
+
+/// Original Fabushi 64-ray silhouette: 妙音小鸟 (Sweet Birdie) (wire slot `poulpe`).
+pub const PROFILE_ORIGINAL_SWEET_BIRDIE: [f64; 64] = [
+    0.791, 0.8933, 0.9876, 1.037, 1.018, 0.9138, 0.8028, 0.7791,
+    0.7859, 0.7934, 0.7967, 0.7956, 0.7975, 0.7982, 0.7982, 0.7967,
+    0.7937, 0.7986, 0.7963, 0.799, 0.8042, 0.8038, 0.8042, 0.7997,
+    0.7975, 0.7926, 0.8099, 0.9206, 1.022, 1.043, 0.9977, 0.9022,
+    0.7985, 0.7439, 0.729, 0.7249, 0.7242, 0.7219, 0.7155, 0.7193,
+    0.7227, 0.7193, 0.7148, 0.7178, 0.7152, 0.7314, 0.8156, 0.8608,
+    0.8581, 0.8352, 0.8145, 0.7431, 0.7103, 0.713, 0.7133, 0.7167,
+    0.7197, 0.7114, 0.7103, 0.7099, 0.7137, 0.7155, 0.7261, 0.7398,
+];
+
 fn compute_engine_shape_radii(shape: EngineShapeId) -> [f64; 64] {
     match shape {
-        EngineShapeId::Cercle => [1.0; 64],
-        EngineShapeId::Galet => {
-            let basis = &*POLAR_BASIS;
-            let mut raw = [0.0; 64];
-            for i in 0..64 {
-                let a = basis.angles[i];
-                raw[i] = 1.0 + 0.075 * (2.0 * a + 0.5).cos() + 0.035 * (3.0 * a + 2.1).cos();
-            }
-            normalize_radii(raw, 1.02)
-        }
-        EngineShapeId::Squircle => normalize_radii(superellipse_radii(4.2, 1.0, 1.0), 1.15),
-        EngineShapeId::Capsule => ray_polygon(
-            &tangent_stadium(-0.42, 0.0, 0.62, 0.42, 0.0, 0.62, 96),
-            0.0,
-            0.0,
-        ),
-        EngineShapeId::Triangle => regular_rounded_polygon_radii(3, 1.12, 0.34, -90.0),
-        EngineShapeId::Hexagone => regular_rounded_polygon_radii(6, 1.04, 0.26, 0.0),
-        EngineShapeId::Nuage => normalize_radii(
-            ray_circle_union(&[
-                (-0.44, 0.2, 0.54),
-                (0.46, 0.2, 0.5),
-                (0.02, 0.3, 0.6),
-                (-0.24, -0.3, 0.48),
-                (0.3, -0.24, 0.44),
-            ]),
-            1.02,
-        ),
-        EngineShapeId::Goutte => normalize_radii(
-            ray_polygon(
-                &tangent_stadium(0.0, 0.28, 0.66, 0.0, -0.96, 0.05, 96),
-                0.0,
-                0.0,
-            ),
-            1.04,
-        ),
-        EngineShapeId::Carre => regular_rounded_polygon_radii(4, 1.2, 0.24, 45.0),
-        EngineShapeId::Losange => regular_rounded_polygon_radii(4, 1.14, 0.3, -90.0),
-        EngineShapeId::Pentagone => regular_rounded_polygon_radii(5, 1.08, 0.28, -90.0),
-        EngineShapeId::Fantome => normalize_radii(
-            union_radii(&[
-                ray_circle_union(&[(0.0, -0.12, 0.8)]),
-                rect_radii(-0.8, -0.12, 0.8, 0.62),
-                ray_circle_union(&arch_circles(3, 0.54, 0.66, 0.27, 0.0)),
-            ]),
-            1.1,
-        ),
-        EngineShapeId::Meduse => {
-            let dome: Vec<(f64, f64)> = (0..=40)
-                .map(|t| {
-                    let a = PI + ((t as f64) / 40.0) * PI;
-                    (a.cos() * 0.9, a.sin() * 0.86 + 0.18)
-                })
-                .collect();
-            normalize_radii(
-                union_radii(&[
-                    ray_polygon(&dome, 0.0, 0.0),
-                    rect_radii(-0.9, 0.0, 0.9, 0.3),
-                    ray_circle_union(&arch_circles(6, 0.72, 0.38, 0.17, 0.08)),
-                ]),
-                1.1,
-            )
-        }
-        EngineShapeId::Poulpe => normalize_radii(
-            union_radii(&[
-                ray_circle_union(&[(0.0, -0.18, 0.78)]),
-                rect_radii(-0.66, -0.1, 0.66, 0.5),
-                ray_circle_union(&arch_circles(4, 0.78, 0.6, 0.22, 0.16)),
-            ]),
-            1.1,
-        ),
+        EngineShapeId::Cercle => PROFILE_ORIGINAL_MOON_HALO,
+        EngineShapeId::Galet => PROFILE_ORIGINAL_BODHI_LEAF,
+        EngineShapeId::Squircle => PROFILE_ORIGINAL_SOFT_LOTUS,
+        EngineShapeId::Capsule => PROFILE_ORIGINAL_RUYI_CLOUD,
+        EngineShapeId::Triangle => PROFILE_ORIGINAL_MANI_JEWEL,
+        EngineShapeId::Hexagone => PROFILE_ORIGINAL_ZEN_HILL,
+        EngineShapeId::Nuage => PROFILE_ORIGINAL_CLOVER_BLOOM,
+        EngineShapeId::Goutte => PROFILE_ORIGINAL_AMRITA_DEW,
+        EngineShapeId::Carre => PROFILE_ORIGINAL_ENDLESS_LAMP,
+        EngineShapeId::Losange => PROFILE_ORIGINAL_INDRA_SPARK,
+        EngineShapeId::Pentagone => PROFILE_ORIGINAL_CONCH_SHELL,
+        EngineShapeId::Fantome => PROFILE_ORIGINAL_BODHI_SPROUT,
+        EngineShapeId::Meduse => PROFILE_ORIGINAL_COZY_CANOPY,
+        EngineShapeId::Poulpe => PROFILE_ORIGINAL_SWEET_BIRDIE,
     }
 }
 
@@ -572,13 +680,13 @@ pub fn bloub_shape_radii(shape: BloubShape) -> [f64; 64] {
     engine_shape_radii(bloub_to_engine_shape(shape))
 }
 
-/// Parses an engine shape identifier (`"cercle".."poulpe"`, including `"goutte"`).
+/// Parses an engine shape identifier (`"cercle".."poulpe"`, `"goutte"`, or original semantic aliases).
 pub fn parse_engine_shape(raw: &str) -> Option<EngineShapeId> {
-    let trimmed = raw.trim();
-    EngineShapeId::ALL
-        .iter()
-        .copied()
-        .find(|shape| shape.as_str().eq_ignore_ascii_case(trimmed))
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if matches!(trimmed.as_str(), "goutte" | "dew" | "amrita_dew" | "amrita-dew") {
+        return Some(EngineShapeId::Goutte);
+    }
+    BloubShape::parse(&trimmed).map(bloub_to_engine_shape)
 }
 
 /// Continuous radial interpolation at arbitrary `angle_rad` (`je(radii, angle_rad)`).
@@ -724,21 +832,46 @@ mod tests {
     }
 
     #[test]
-    fn all_14_engine_shapes_match_upstream_invariants() {
+    fn all_14_engine_shapes_match_original_fabushi_invariants() {
+        let mut profiles = Vec::with_capacity(EngineShapeId::ALL.len());
         for shape in EngineShapeId::ALL {
             let radii = engine_shape_radii(shape);
             assert_eq!(radii.len(), 64);
-            assert!(radii.iter().all(|r| r.is_finite() && *r > 0.2));
+            assert!(
+                radii.iter().all(|r| r.is_finite() && *r > 0.55 && *r < 1.25),
+                "out-of-range radius for {shape:?}"
+            );
             assert_eq!(parse_engine_shape(shape.as_str()), Some(shape));
+            assert_eq!(parse_engine_shape(shape.semantic_alias()), Some(shape));
+            profiles.push((shape, radii));
         }
-        let capsule = engine_shape_radii(EngineShapeId::Capsule);
-        assert!((capsule[0] - 1.04).abs() < 1e-6);
-        let tri = engine_shape_radii(EngineShapeId::Triangle);
-        let expected = [0.842931, 0.898078, 0.970952, 1.048094];
-        for (got, exp) in tri[..4].iter().zip(expected.iter()) {
-            assert!((got - exp).abs() < 1e-5, "got {got}, expected {exp}");
+        // Every silhouette must be geometrically distinct
+        for i in 0..profiles.len() {
+            for j in (i + 1)..profiles.len() {
+                let max_diff = profiles[i]
+                    .1
+                    .iter()
+                    .zip(profiles[j].1.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0_f64, f64::max);
+                assert!(
+                    max_diff > 0.015,
+                    "shapes {:?} and {:?} are unexpectedly identical (max_diff={max_diff})",
+                    profiles[i].0,
+                    profiles[j].0
+                );
+            }
         }
-        let svg = silhouette_svg_path(&Silhouette::from_radii(tri), RAYON);
+        // Golden checks for Ruyi Cloud (Capsule) and Mani Jewel (Triangle)
+        let ruyi = engine_shape_radii(EngineShapeId::Capsule);
+        assert!((ruyi[0] - 1.016).abs() < 1e-4);
+        assert!(ruyi[0] > ruyi[16]);
+        let mani = engine_shape_radii(EngineShapeId::Triangle);
+        let expected = [0.8805, 0.9037, 0.9224, 0.9419];
+        for (got, exp) in mani[..4].iter().zip(expected.iter()) {
+            assert!((got - exp).abs() < 1e-4, "got {got}, expected {exp}");
+        }
+        let svg = silhouette_svg_path(&Silhouette::from_radii(mani), RAYON);
         assert!(svg.starts_with('M') && svg.ends_with('Z'));
         assert_eq!(svg.chars().filter(|&ch| ch == 'C').count(), 64);
     }

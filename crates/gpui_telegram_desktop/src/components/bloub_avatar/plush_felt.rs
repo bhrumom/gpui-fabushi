@@ -3391,4 +3391,35 @@ mod tests {
         assert_eq!(img.dimensions(), (64, 64));
         assert!(img.pixels().any(|p| p.0[3] > 0));
     }
+
+    #[test]
+    fn all_14_original_plush_bodies_and_6_crew_corps_decode_and_composite() {
+        let assets = BundledPlushAssets::global();
+        for shape in EngineShapeId::ALL {
+            let rel = format!("bloub/forme-{}.webp", shape.as_str());
+            let decoded = assets
+                .decode_rgba(&rel)
+                .unwrap_or_else(|e| panic!("failed to decode {rel}: {e}"));
+            assert_eq!(decoded.dimensions(), (768, 768), "unexpected dims for {rel}");
+            let opaque = decoded.pixels().filter(|p| p.0[3] >= 200).count();
+            assert!(opaque > 50_000, "{rel} has too few opaque pixels: {opaque}");
+
+            let mut renderer =
+                PlushFeltRenderer::new(shape, "#3b93f0", BloubExpression::Heureux, PlushState::Idle);
+            let sample = renderer.sample_plush_frame(0.5, true);
+            let out = composite_plush_rgba(&sample, 64);
+            assert_eq!(out.dimensions(), (64, 64));
+            assert!(out.pixels().any(|p| p.0[3] > 200));
+        }
+
+        for ch in PlushCharacterId::ALL {
+            let rel = format!("bloub/{}-corps.webp", ch.as_str());
+            let decoded = assets
+                .decode_rgba(&rel)
+                .unwrap_or_else(|e| panic!("failed to decode {rel}: {e}"));
+            assert_eq!(decoded.dimensions(), (768, 768), "unexpected dims for {rel}");
+            let opaque = decoded.pixels().filter(|p| p.0[3] >= 200).count();
+            assert!(opaque > 50_000, "{rel} has too few opaque pixels: {opaque}");
+        }
+    }
 }

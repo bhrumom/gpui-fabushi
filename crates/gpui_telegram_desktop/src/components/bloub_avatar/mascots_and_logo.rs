@@ -64,9 +64,68 @@ impl ServerAppearanceShape {
         }
     }
 
+    pub const fn semantic_alias(self) -> &'static str {
+        match self {
+            Self::Squircle => "lotus",
+            Self::Cercle => "moon",
+            Self::Galet => "bodhi",
+            Self::Capsule => "ruyi",
+            Self::Carre => "lamp",
+            Self::Losange => "spark",
+            Self::Triangle => "mani",
+            Self::Pentagone => "conch",
+            Self::Hexagone => "zenhill",
+            Self::Nuage => "clover",
+        }
+    }
+
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::Squircle => "心莲",
+            Self::Cercle => "柔月华",
+            Self::Galet => "菩提心叶",
+            Self::Capsule => "如意祥云",
+            Self::Carre => "无尽暖灯",
+            Self::Losange => "慧光星",
+            Self::Triangle => "摩尼宝珠",
+            Self::Pentagone => "妙音贝",
+            Self::Hexagone => "须弥安丘",
+            Self::Nuage => "四叶曼陀罗",
+        }
+    }
+
+    pub const fn label_en(self) -> &'static str {
+        match self {
+            Self::Squircle => "Soft Lotus",
+            Self::Cercle => "Moon Halo",
+            Self::Galet => "Bodhi Leaf",
+            Self::Capsule => "Ruyi Cloud",
+            Self::Carre => "Endless Lamp",
+            Self::Losange => "Indra Spark",
+            Self::Triangle => "Mani Jewel",
+            Self::Pentagone => "Conch Shell",
+            Self::Hexagone => "Zen Hill",
+            Self::Nuage => "Clover Bloom",
+        }
+    }
+
     pub fn parse(raw: &str) -> Option<Self> {
         let lower = raw.trim().to_ascii_lowercase();
-        Self::ALL.into_iter().find(|s| s.as_str() == lower)
+        match lower.as_str() {
+            "squircle" | "lotus" | "soft_lotus" | "soft-lotus" | "blossom" => Some(Self::Squircle),
+            "cercle" | "moon" | "moon_halo" | "moon-halo" | "halo" => Some(Self::Cercle),
+            "galet" | "bodhi" | "bodhi_leaf" | "bodhi-leaf" | "leaf" => Some(Self::Galet),
+            "capsule" | "ruyi" | "ruyi_cloud" | "ruyi-cloud" => Some(Self::Capsule),
+            "carre" | "lamp" | "endless_lamp" | "endless-lamp" | "lantern" => Some(Self::Carre),
+            "losange" | "spark" | "indra_spark" | "indra-spark" | "star" => Some(Self::Losange),
+            "triangle" | "mani" | "mani_jewel" | "mani-jewel" | "jewel" => Some(Self::Triangle),
+            "pentagone" | "conch" | "conch_shell" | "conch-shell" | "shell" => {
+                Some(Self::Pentagone)
+            }
+            "hexagone" | "zenhill" | "zen_hill" | "zen-hill" | "hill" => Some(Self::Hexagone),
+            "nuage" | "clover" | "clover_bloom" | "clover-bloom" | "mandarava" => Some(Self::Nuage),
+            _ => None,
+        }
     }
 
     pub const fn grey_asset_path(self) -> &'static str {
@@ -1613,6 +1672,21 @@ mod tests {
         assert!(!custom.is_automatic());
         let custom_img = custom.resolve_rgba(assets).expect("custom server logo");
         assert_eq!(custom_img.dimensions(), (192, 192));
+
+        // All 10 server appearance shapes resolve wire IDs, semantic aliases, and bundled 192×192 WebP icons
+        for shape in ServerAppearanceShape::ALL {
+            assert_eq!(ServerAppearanceShape::parse(shape.as_str()), Some(shape));
+            assert_eq!(
+                ServerAppearanceShape::parse(shape.semantic_alias()),
+                Some(shape)
+            );
+            assert!(!shape.label_zh().is_empty());
+            assert!(!shape.label_en().is_empty());
+            let icon = assets
+                .decode_rgba(shape.grey_asset_path())
+                .expect("decode server shape icon");
+            assert_eq!(icon.dimensions(), (192, 192));
+        }
     }
 
     #[test]

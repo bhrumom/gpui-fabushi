@@ -690,6 +690,7 @@ fn sample_impulses(source_id: &str, now: Instant) -> (f32, f32, bool) {
 #[derive(Debug, Clone, Copy)]
 enum PathCmd {
     MoveTo(f32, f32),
+    #[allow(dead_code)]
     LineTo(f32, f32),
     CubicTo {
         c1: (f32, f32),
@@ -826,359 +827,54 @@ fn normalize_artifact_commands(cmds: Vec<PathCmd>) -> Vec<PathCmd> {
         .collect()
 }
 
-fn push_arc_cubics(
-    cmds: &mut Vec<PathCmd>,
-    cx: f32,
-    cy: f32,
-    r: f32,
-    start_angle: f32,
-    sweep_angle: f32,
-) {
-    let segments = (sweep_angle.abs() / (PI * 0.5)).ceil().max(1.0) as usize;
-    let step = sweep_angle / (segments as f32);
-    for i in 0..segments {
-        let a0 = start_angle + step * (i as f32);
-        let a1 = a0 + step;
-        let k = (4.0 / 3.0) * (step * 0.25).tan();
-        let (s0, c0) = a0.sin_cos();
-        let (s1, c1) = a1.sin_cos();
-        let p0 = (cx + r * c0, cy + r * s0);
-        let p3 = (cx + r * c1, cy + r * s1);
-        let cp1 = (p0.0 - k * r * s0, p0.1 + k * r * c0);
-        let cp2 = (p3.0 + k * r * s1, p3.1 - k * r * c1);
-        cmds.push(PathCmd::CubicTo {
-            c1: cp1,
-            c2: cp2,
-            to: p3,
-        });
-    }
-}
-
-fn build_blob_commands() -> Vec<PathCmd> {
-    // 8 C1-smooth cubic Bezier segments forming Grok Bot's organic blob silhouette.
-    struct Anchor {
-        p: (f32, f32),
-        t: (f32, f32),
-        h_in: f32,
-        h_out: f32,
-    }
-    let anchors = [
-        Anchor {
-            p: (118.0, 4.0),
-            t: (0.996, 0.087),
-            h_in: 38.0,
-            h_out: 36.0,
-        },
-        Anchor {
-            p: (196.0, 46.0),
-            t: (0.616, 0.788),
-            h_in: 34.0,
-            h_out: 34.0,
-        },
-        Anchor {
-            p: (224.0, 134.0),
-            t: (-0.139, 0.990),
-            h_in: 38.0,
-            h_out: 36.0,
-        },
-        Anchor {
-            p: (182.0, 208.0),
-            t: (-0.799, 0.602),
-            h_in: 34.0,
-            h_out: 34.0,
-        },
-        Anchor {
-            p: (108.0, 224.5),
-            t: (-0.999, -0.052),
-            h_in: 36.0,
-            h_out: 38.0,
-        },
-        Anchor {
-            p: (32.0, 194.0),
-            t: (-0.643, -0.766),
-            h_in: 34.0,
-            h_out: 34.0,
-        },
-        Anchor {
-            p: (3.5, 108.0),
-            t: (0.105, -0.995),
-            h_in: 38.0,
-            h_out: 38.0,
-        },
-        Anchor {
-            p: (42.0, 26.0),
-            t: (0.766, -0.643),
-            h_in: 34.0,
-            h_out: 36.0,
-        },
-    ];
-
-    let n = anchors.len();
-    let mut cmds = Vec::with_capacity(n + 2);
-    cmds.push(PathCmd::MoveTo(anchors[0].p.0, anchors[0].p.1));
-    for i in 0..n {
-        let a = &anchors[i];
-        let b = &anchors[(i + 1) % n];
-        let c1 = (a.p.0 + a.t.0 * a.h_out, a.p.1 + a.t.1 * a.h_out);
-        let c2 = (b.p.0 - b.t.0 * b.h_in, b.p.1 - b.t.1 * b.h_in);
-        cmds.push(PathCmd::CubicTo { c1, c2, to: b.p });
-    }
-    cmds.push(PathCmd::Close);
-    cmds
-}
-
-fn build_pebble_commands() -> Vec<PathCmd> {
-    // 128-point closed uniform Catmull-Rom river pebble silhouette.
+fn build_original_silhouette_commands(shape: openbot_contracts::EngineShapeId) -> Vec<PathCmd> {
+    let radii = crate::components::bloub_avatar::silhouettes::engine_shape_radii(shape);
     let c = GROK_AVATAR_CENTER;
-    let ctrl = [
-        (c - 6.0, c - 92.0),
-        (c + 76.0, c - 66.0),
-        (c + 114.0, c + 4.0),
-        (c + 84.0, c + 72.0),
-        (c + 2.0, c + 94.0),
-        (c - 82.0, c + 74.0),
-        (c - 112.0, c + 8.0),
-        (c - 78.0, c - 64.0),
-    ];
-    let n = ctrl.len();
-    let steps = 128_usize;
-    let mut cmds = Vec::with_capacity(steps + 2);
-
-    for step in 0..steps {
-        let u = (step as f32 / steps as f32) * (n as f32);
-        let seg = (u.floor() as usize) % n;
-        let t = u - u.floor();
-        let t2 = t * t;
-        let t3 = t2 * t;
-
-        let p0 = ctrl[(seg + n - 1) % n];
-        let p1 = ctrl[seg];
-        let p2 = ctrl[(seg + 1) % n];
-        let p3 = ctrl[(seg + 2) % n];
-
-        let x = 0.5
-            * ((2.0 * p1.0)
-                + (-p0.0 + p2.0) * t
-                + (2.0 * p0.0 - 5.0 * p1.0 + 4.0 * p2.0 - p3.0) * t2
-                + (-p0.0 + 3.0 * p1.0 - 3.0 * p2.0 + p3.0) * t3);
-        let y = 0.5
-            * ((2.0 * p1.1)
-                + (-p0.1 + p2.1) * t
-                + (2.0 * p0.1 - 5.0 * p1.1 + 4.0 * p2.1 - p3.1) * t2
-                + (-p0.1 + 3.0 * p1.1 - 3.0 * p2.1 + p3.1) * t3);
-
-        if step == 0 {
-            cmds.push(PathCmd::MoveTo(x, y));
-        } else {
-            cmds.push(PathCmd::LineTo(x, y));
-        }
-    }
-    cmds.push(PathCmd::Close);
-    cmds
-}
-
-fn build_squircle_commands() -> Vec<PathCmd> {
-    // 128-point superellipse with exponent 4.2.
-    let c = GROK_AVATAR_CENTER;
-    let r = 114.0_f32;
-    let power = 2.0_f32 / 4.2_f32;
-    let steps = 128_usize;
-    let mut cmds = Vec::with_capacity(steps + 2);
-
-    for step in 0..steps {
-        let theta = TAU * (step as f32) / (steps as f32);
-        let (sin_t, cos_t) = theta.sin_cos();
-        let x = c + r * cos_t.signum() * cos_t.abs().powf(power);
-        let y = c + r * sin_t.signum() * sin_t.abs().powf(power);
-        if step == 0 {
-            cmds.push(PathCmd::MoveTo(x, y));
-        } else {
-            cmds.push(PathCmd::LineTo(x, y));
-        }
-    }
-    cmds.push(PathCmd::Close);
-    cmds
-}
-
-fn build_tablet_commands() -> Vec<PathCmd> {
-    // Horizontal capsule with half-width 114 and half-height 74.
-    let c = GROK_AVATAR_CENTER;
-    let rx = 114.0_f32;
-    let ry = 74.0_f32;
-    let flat_half = rx - ry;
-
-    let mut cmds = Vec::with_capacity(10);
-    cmds.push(PathCmd::MoveTo(c - flat_half, c - ry));
-    cmds.push(PathCmd::LineTo(c + flat_half, c - ry));
-    push_arc_cubics(&mut cmds, c + flat_half, c, ry, -PI * 0.5, PI);
-    cmds.push(PathCmd::LineTo(c - flat_half, c + ry));
-    push_arc_cubics(&mut cmds, c - flat_half, c, ry, PI * 0.5, PI);
-    cmds.push(PathCmd::Close);
-    cmds
-}
-
-fn build_rounded_polygon_commands(
-    cx: f32,
-    cy: f32,
-    sides: usize,
-    r: f32,
-    cr: f32,
-    start_angle: f32,
-) -> Vec<PathCmd> {
-    let mut verts = Vec::with_capacity(sides);
-    for i in 0..sides {
-        let a = start_angle + TAU * (i as f32) / (sides as f32);
-        let (s, c) = a.sin_cos();
-        verts.push((cx + r * c, cy + r * s));
+    let scale = 108.0_f32;
+    let mut pts = [(0.0_f32, 0.0_f32); 64];
+    for (i, &r) in radii.iter().enumerate() {
+        let theta = TAU * (i as f32) / 64.0;
+        let (s, co) = theta.sin_cos();
+        let rad = (r as f32) * scale;
+        pts[i] = (c + rad * co, c + rad * s);
     }
 
-    let mut cmds = Vec::with_capacity(sides * 2 + 2);
-    for i in 0..sides {
-        let prev = verts[(i + sides - 1) % sides];
-        let curr = verts[i];
-        let next = verts[(i + 1) % sides];
-
-        let vin = (prev.0 - curr.0, prev.1 - curr.1);
-        let vout = (next.0 - curr.0, next.1 - curr.1);
-        let lin = (vin.0 * vin.0 + vin.1 * vin.1).sqrt().max(1e-4);
-        let lout = (vout.0 * vout.0 + vout.1 * vout.1).sqrt().max(1e-4);
-        let d_in = cr.min(lin * 0.48);
-        let d_out = cr.min(lout * 0.48);
-
-        let p_in = (curr.0 + (vin.0 / lin) * d_in, curr.1 + (vin.1 / lin) * d_in);
-        let p_out = (
-            curr.0 + (vout.0 / lout) * d_out,
-            curr.1 + (vout.1 / lout) * d_out,
-        );
-
-        // Convert quadratic Bezier Q(curr, p_out) to exact cubic Bezier.
-        let c1 = (
-            p_in.0 + (2.0 / 3.0) * (curr.0 - p_in.0),
-            p_in.1 + (2.0 / 3.0) * (curr.1 - p_in.1),
-        );
-        let c2 = (
-            p_out.0 + (2.0 / 3.0) * (curr.0 - p_out.0),
-            p_out.1 + (2.0 / 3.0) * (curr.1 - p_out.1),
-        );
-
-        if i == 0 {
-            cmds.push(PathCmd::MoveTo(p_in.0, p_in.1));
-        } else {
-            cmds.push(PathCmd::LineTo(p_in.0, p_in.1));
-        }
-        cmds.push(PathCmd::CubicTo { c1, c2, to: p_out });
+    let mut cmds = Vec::with_capacity(66);
+    cmds.push(PathCmd::MoveTo(pts[0].0, pts[0].1));
+    for r in 0..64 {
+        let a = pts[(r + 63) % 64];
+        let o = pts[r];
+        let s = pts[(r + 1) % 64];
+        let next = pts[(r + 2) % 64];
+        let c1 = (o.0 + (s.0 - a.0) / 6.0, o.1 + (s.1 - a.1) / 6.0);
+        let c2 = (s.0 - (next.0 - o.0) / 6.0, s.1 - (next.1 - o.1) / 6.0);
+        cmds.push(PathCmd::CubicTo { c1, c2, to: s });
     }
-    cmds.push(PathCmd::Close);
-    cmds
-}
-
-fn build_cloud_commands() -> Vec<PathCmd> {
-    // 160-point outer boundary of a 5-circle union centered around GROK_AVATAR_CENTER.
-    let c = GROK_AVATAR_CENTER;
-    let circles = [
-        (c, c + 22.0, 78.0_f32),
-        (c - 62.0, c + 16.0, 52.0_f32),
-        (c + 62.0, c + 16.0, 52.0_f32),
-        (c - 28.0, c - 34.0, 62.0_f32),
-        (c + 32.0, c - 26.0, 56.0_f32),
-    ];
-
-    let steps = 160_usize;
-    let mut cmds = Vec::with_capacity(steps + 2);
-    for step in 0..steps {
-        let theta = TAU * (step as f32) / (steps as f32);
-        let (sin_t, cos_t) = theta.sin_cos();
-
-        let mut best_t = 0.0_f32;
-        for &(cx, cy, r) in &circles {
-            let ox = c - cx;
-            let oy = c - cy;
-            let b = ox * cos_t + oy * sin_t;
-            let q = ox * ox + oy * oy - r * r;
-            let disc = b * b - q;
-            if disc >= 0.0 {
-                let t = -b + disc.sqrt();
-                if t > best_t {
-                    best_t = t;
-                }
-            }
-        }
-
-        let x = c + best_t * cos_t;
-        let y = c + best_t * sin_t;
-        if step == 0 {
-            cmds.push(PathCmd::MoveTo(x, y));
-        } else {
-            cmds.push(PathCmd::LineTo(x, y));
-        }
-    }
-    cmds.push(PathCmd::Close);
-    cmds
-}
-
-fn build_teardrop_commands() -> Vec<PathCmd> {
-    // w=88, top=CENTER-114, bottom=CENTER+26, cr=18 connected via C1 outer tangents.
-    let c = GROK_AVATAR_CENTER;
-    let w = 88.0_f32;
-    let top = c - 114.0;
-    let bottom = c + 26.0;
-    let cr = 18.0_f32;
-
-    let cy1 = top + cr;
-    let cy2 = bottom;
-    let dy = cy2 - cy1;
-    let dr = w - cr;
-    let ny = -(dr / dy).clamp(-0.999, 0.999);
-    let nx = (1.0 - ny * ny).sqrt();
-
-    let p1_right = (c + cr * nx, cy1 + cr * ny);
-    let p2_right = (c + w * nx, cy2 + w * ny);
-
-    let theta_r = ny.atan2(nx);
-    let theta_l = PI - theta_r;
-    let sweep_bottom = theta_l - theta_r;
-    let top_end = TAU + theta_r;
-    let sweep_top = top_end - theta_l;
-
-    let p1_left = (c - cr * nx, cy1 + cr * ny);
-
-    let mut cmds = Vec::with_capacity(16);
-    cmds.push(PathCmd::MoveTo(p1_right.0, p1_right.1));
-    cmds.push(PathCmd::LineTo(p2_right.0, p2_right.1));
-    push_arc_cubics(&mut cmds, c, cy2, w, theta_r, sweep_bottom);
-    cmds.push(PathCmd::LineTo(p1_left.0, p1_left.1));
-    push_arc_cubics(&mut cmds, c, cy1, cr, theta_l, sweep_top);
     cmds.push(PathCmd::Close);
     cmds
 }
 
 fn normalized_shape_cache() -> &'static [Vec<PathCmd>; 8] {
+    use openbot_contracts::EngineShapeId;
     static SHAPES: OnceLock<[Vec<PathCmd>; 8]> = OnceLock::new();
     SHAPES.get_or_init(|| {
-        let c = GROK_AVATAR_CENTER;
         [
-            normalize_artifact_commands(build_blob_commands()),
-            normalize_artifact_commands(build_pebble_commands()),
-            normalize_artifact_commands(build_squircle_commands()),
-            normalize_artifact_commands(build_tablet_commands()),
-            normalize_artifact_commands(build_rounded_polygon_commands(
-                c,
-                c,
-                3,
-                130.0,
-                60.0,
-                -PI * 0.5,
-            )),
-            normalize_artifact_commands(build_rounded_polygon_commands(
-                c,
-                c,
-                6,
-                114.0,
-                20.0,
-                PI / 6.0,
-            )),
-            normalize_artifact_commands(build_cloud_commands()),
-            normalize_artifact_commands(build_teardrop_commands()),
+            // blob -> 柔月华 (Moon Halo)
+            normalize_artifact_commands(build_original_silhouette_commands(EngineShapeId::Cercle)),
+            // pebble -> 菩提心叶 (Bodhi Leaf)
+            normalize_artifact_commands(build_original_silhouette_commands(EngineShapeId::Galet)),
+            // squircle -> 心莲 (Soft Lotus)
+            normalize_artifact_commands(build_original_silhouette_commands(EngineShapeId::Squircle)),
+            // tablet -> 如意祥云 (Ruyi Cloud)
+            normalize_artifact_commands(build_original_silhouette_commands(EngineShapeId::Capsule)),
+            // wedge -> 摩尼宝珠 (Mani Jewel)
+            normalize_artifact_commands(build_original_silhouette_commands(EngineShapeId::Triangle)),
+            // hex -> 须弥安丘 (Zen Hill)
+            normalize_artifact_commands(build_original_silhouette_commands(EngineShapeId::Hexagone)),
+            // cloud -> 四叶曼陀罗 (Clover Bloom)
+            normalize_artifact_commands(build_original_silhouette_commands(EngineShapeId::Nuage)),
+            // teardrop -> 甘露滴 (Amrita Dew)
+            normalize_artifact_commands(build_original_silhouette_commands(EngineShapeId::Goutte)),
         ]
     })
 }

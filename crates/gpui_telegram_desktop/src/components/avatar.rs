@@ -164,7 +164,7 @@ pub fn legacy_shape_to_bloub_shape(shape: &str) -> Option<openbot_contracts::ava
         "fantome" => Some(BloubShape::Fantome),
         "meduse" => Some(BloubShape::Meduse),
         "poulpe" => Some(BloubShape::Poulpe),
-        _ => None,
+        other => BloubShape::parse(other),
     }
 }
 
@@ -544,7 +544,7 @@ fn is_usable_custom_avatar_url(url: &str) -> bool {
     trimmed.starts_with("http://") || trimmed.starts_with("https://")
 }
 
-/// Curated OpenBot Plush 3D character & felt-shape avatar specs (`plush:*`) shared by
+/// Curated Fabushi Plush 3D character & felt-shape avatar specs (`plush:*`) shared by
 /// the Create Bot dialog and Bot Inspector avatar editor.
 pub const OPENBOT_PLUSH_AVATAR_PRESETS: [(&str, &str); 10] = [
     ("plush:nexo", "Nexo"),
@@ -553,23 +553,23 @@ pub const OPENBOT_PLUSH_AVATAR_PRESETS: [(&str, &str); 10] = [
     ("plush:malu", "Malu"),
     ("plush:yoshi", "Yoshi"),
     ("plush:fred", "Fred"),
-    ("plush:squircle", "Squircle"),
-    ("plush:nuage", "Nuage"),
-    ("plush:fantome", "Fantome"),
-    ("plush:poulpe", "Poulpe"),
+    ("plush:squircle", "Soft Lotus"),
+    ("plush:nuage", "Clover Bloom"),
+    ("plush:fantome", "Bodhi Sprout"),
+    ("plush:poulpe", "Sweet Birdie"),
 ];
 
-/// Curated OpenBot flat parametric Bloub avatar specs (`bloub:*`) shared by the Create Bot
+/// Curated Fabushi flat parametric avatar specs (`bloub:*`) shared by the Create Bot
 /// dialog and Bot Inspector avatar editor.
 pub const OPENBOT_BLOUB_AVATAR_PRESETS: [(&str, &str); 8] = [
-    ("bloub:squircle", "Squircle"),
-    ("bloub:cercle", "Cercle"),
-    ("bloub:galet", "Galet"),
-    ("bloub:nuage", "Nuage"),
-    ("bloub:hexagone", "Hex"),
-    ("bloub:fantome", "Fantome"),
-    ("bloub:meduse", "Meduse"),
-    ("bloub:poulpe", "Poulpe"),
+    ("bloub:squircle", "Soft Lotus"),
+    ("bloub:cercle", "Moon Halo"),
+    ("bloub:galet", "Bodhi Leaf"),
+    ("bloub:nuage", "Clover Bloom"),
+    ("bloub:hexagone", "Zen Hill"),
+    ("bloub:fantome", "Bodhi Sprout"),
+    ("bloub:meduse", "Cozy Canopy"),
+    ("bloub:poulpe", "Sweet Birdie"),
 ];
 
 #[allow(clippy::too_many_arguments)]

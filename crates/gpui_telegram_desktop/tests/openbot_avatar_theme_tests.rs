@@ -67,15 +67,16 @@ fn encode_minimal_4frame_gif() -> Vec<u8> {
 
 #[test]
 fn ob_f03_parametric_bloub_geometry_expressions_states_and_gaze() {
-    // Golden radii checks
-    let tri = engine_shape_radii(EngineShapeId::Triangle);
-    assert!((tri[0] - 0.842_931).abs() < 5e-5);
-    assert!((tri[1] - 0.898_078).abs() < 5e-5);
-    assert!((tri[2] - 0.970_952).abs() < 5e-5);
-    assert!((tri[3] - 1.048_094).abs() < 5e-5);
-    assert!((engine_shape_radii(EngineShapeId::Capsule)[0] - 1.04).abs() < 1e-6);
+    // Golden radii checks for original Fabushi sutra-inspired silhouettes
+    let tri = engine_shape_radii(EngineShapeId::Triangle); // Mani Jewel
+    assert!((tri[0] - 0.8805).abs() < 1e-4);
+    assert!((tri[1] - 0.9037).abs() < 1e-4);
+    assert!((tri[48] - 1.047).abs() < 1e-3); // top pearl apex
+    let ruyi = engine_shape_radii(EngineShapeId::Capsule); // Ruyi Cloud
+    assert!((ruyi[0] - 1.016).abs() < 1e-4);
+    assert!(ruyi[0] > ruyi[16], "Ruyi Cloud should be wider horizontally than vertically");
 
-    // Seed resolution, empty seed "", goutte index-7 remap, and explicit --shape goutte rejection
+    // Seed resolution, empty seed "", goutte index-7 remap, and explicit --shape goutte/dew rejection
     let d_std = evaluate_avatar_spec(&AvatarEvalRequest {
         seed: "agent-1".to_string(),
         style: Some("flat".to_string()),
@@ -94,6 +95,26 @@ fn ob_f03_parametric_bloub_geometry_expressions_states_and_gaze() {
     assert!(d_std.body_path.starts_with('M') && d_std.body_path.ends_with('Z'));
     assert_eq!(d_std.eyes.left.cutout_op, "DstOut");
 
+    // Semantic aliases resolve to their canonical backward-compatible wire shapes
+    for (alias, wire) in [
+        ("lotus", "squircle"),
+        ("moon", "cercle"),
+        ("bodhi", "galet"),
+        ("sprout", "fantome"),
+        ("canopy", "meduse"),
+        ("birdie", "poulpe"),
+    ] {
+        let ev = evaluate_avatar_spec(&AvatarEvalRequest {
+            seed: "agent-1".to_string(),
+            shape: Some(alias.to_string()),
+            style: Some("flat".to_string()),
+            t: Some(0.0),
+            ..AvatarEvalRequest::default()
+        })
+        .expect("semantic alias resolves");
+        assert_eq!(ev.profile.shape, wire);
+    }
+
     let d_empty = evaluate_avatar_spec(&AvatarEvalRequest::default()).expect("empty seed");
     assert_eq!(d_empty.profile.style, "plush");
     assert_eq!(d_empty.profile.shape, "capsule");
@@ -110,14 +131,16 @@ fn ob_f03_parametric_bloub_geometry_expressions_states_and_gaze() {
     assert_eq!(d_remap.profile.expression, "timide");
     assert_eq!(d_remap.profile.color, "#f0b429");
 
-    assert!(
-        evaluate_avatar_spec(&AvatarEvalRequest {
-            seed: "agent-1".to_string(),
-            shape: Some("goutte".to_string()),
-            ..AvatarEvalRequest::default()
-        })
-        .is_err()
-    );
+    for rejected in ["goutte", "dew"] {
+        assert!(
+            evaluate_avatar_spec(&AvatarEvalRequest {
+                seed: "agent-1".to_string(),
+                shape: Some(rejected.to_string()),
+                ..AvatarEvalRequest::default()
+            })
+            .is_err()
+        );
+    }
 
     // All 16 expressions & somnolent / asymmetric checks
     for expr in AVATAR_EXPRESSIONS {
@@ -237,19 +260,25 @@ fn ob_f03_blinks_breath_pointer_gaze_decalage_and_reduced_motion() {
     assert_eq!(d_touch.eyes.gaze, d_ambient.eyes.gaze);
     assert_eq!(d_touch.body_path, d_ambient.body_path);
 
-    // Narrow silhouettes corner gaze zero clipping
-    for (shape, ptr) in [("triangle", (1.0, 1.0)), ("losange", (-1.0, -1.0))] {
-        let ev = evaluate_avatar_spec(&AvatarEvalRequest {
-            seed: "bot-alpha".to_string(),
-            shape: Some(shape.to_string()),
-            style: Some("flat".to_string()),
-            pointer: Some(ptr),
-            pointer_type: Some("mouse".to_string()),
-            t: Some(2.3),
-            ..AvatarEvalRequest::default()
-        })
-        .expect("narrow shape");
-        assert!(ev.eyes.zero_clipping);
+    // All 13 original silhouettes corner gaze zero clipping
+    for shape in openbot_contracts::avatar::BloubShape::ALL {
+        for ptr in [(1.0, 1.0), (-1.0, -1.0)] {
+            let ev = evaluate_avatar_spec(&AvatarEvalRequest {
+                seed: "bot-alpha".to_string(),
+                shape: Some(shape.as_str().to_string()),
+                style: Some("flat".to_string()),
+                pointer: Some(ptr),
+                pointer_type: Some("mouse".to_string()),
+                t: Some(2.3),
+                ..AvatarEvalRequest::default()
+            })
+            .expect("shape corner gaze eval");
+            assert!(
+                ev.eyes.zero_clipping,
+                "eye clipped on shape={} ptr={ptr:?}",
+                shape.as_str()
+            );
+        }
     }
 
     // Reduced motion frozen pose

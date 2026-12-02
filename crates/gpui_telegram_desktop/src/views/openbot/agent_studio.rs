@@ -1049,18 +1049,18 @@ pub struct FirstAgentFaceChoice {
 
 /// Exact 12 curated onboarding faces (`FIRST_AGENT_FACES`).
 pub const FIRST_AGENT_FACES: [FirstAgentFaceChoice; FIRST_AGENT_FACE_COUNT] = [
-    FirstAgentFaceChoice { shape: BloubShape::Squircle, expression: BloubExpression::Heureux, label: "Happy Squircle" },
-    FirstAgentFaceChoice { shape: BloubShape::Cercle, expression: BloubExpression::Curieux, label: "Curious Circle" },
-    FirstAgentFaceChoice { shape: BloubShape::Galet, expression: BloubExpression::Excite, label: "Excited Pebble" },
-    FirstAgentFaceChoice { shape: BloubShape::Capsule, expression: BloubExpression::Attentif, label: "Attentive Capsule" },
-    FirstAgentFaceChoice { shape: BloubShape::Nuage, expression: BloubExpression::Neutre, label: "Calm Cloud" },
-    FirstAgentFaceChoice { shape: BloubShape::Hexagone, expression: BloubExpression::Fier, label: "Proud Hexagon" },
-    FirstAgentFaceChoice { shape: BloubShape::Triangle, expression: BloubExpression::Surpris, label: "Bright Triangle" },
-    FirstAgentFaceChoice { shape: BloubShape::Pentagone, expression: BloubExpression::Hilare, label: "Joyful Pentagon" },
-    FirstAgentFaceChoice { shape: BloubShape::Carre, expression: BloubExpression::Timide, label: "Gentle Square" },
-    FirstAgentFaceChoice { shape: BloubShape::Losange, expression: BloubExpression::Confus, label: "Puzzled Diamond" },
-    FirstAgentFaceChoice { shape: BloubShape::Fantome, expression: BloubExpression::Excite, label: "Playful Ghost" },
-    FirstAgentFaceChoice { shape: BloubShape::Poulpe, expression: BloubExpression::Curieux, label: "Clever Octopus" },
+    FirstAgentFaceChoice { shape: BloubShape::Squircle, expression: BloubExpression::Heureux, label: "Joyful Lotus" },
+    FirstAgentFaceChoice { shape: BloubShape::Cercle, expression: BloubExpression::Curieux, label: "Curious Moon" },
+    FirstAgentFaceChoice { shape: BloubShape::Galet, expression: BloubExpression::Excite, label: "Bright Bodhi" },
+    FirstAgentFaceChoice { shape: BloubShape::Capsule, expression: BloubExpression::Attentif, label: "Attentive Cloud" },
+    FirstAgentFaceChoice { shape: BloubShape::Nuage, expression: BloubExpression::Neutre, label: "Calm Clover" },
+    FirstAgentFaceChoice { shape: BloubShape::Hexagone, expression: BloubExpression::Fier, label: "Serene Hill" },
+    FirstAgentFaceChoice { shape: BloubShape::Triangle, expression: BloubExpression::Surpris, label: "Radiant Jewel" },
+    FirstAgentFaceChoice { shape: BloubShape::Pentagone, expression: BloubExpression::Hilare, label: "Joyful Shell" },
+    FirstAgentFaceChoice { shape: BloubShape::Carre, expression: BloubExpression::Timide, label: "Gentle Lamp" },
+    FirstAgentFaceChoice { shape: BloubShape::Losange, expression: BloubExpression::Confus, label: "Dreamy Spark" },
+    FirstAgentFaceChoice { shape: BloubShape::Fantome, expression: BloubExpression::Excite, label: "Playful Sprout" },
+    FirstAgentFaceChoice { shape: BloubShape::Poulpe, expression: BloubExpression::Curieux, label: "Sweet Birdie" },
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

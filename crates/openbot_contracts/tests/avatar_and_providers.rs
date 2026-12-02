@@ -152,6 +152,43 @@ fn fnv1a_utf16_and_bloub_avatar_parity() {
 }
 
 #[test]
+fn original_sutra_shape_aliases_and_labels_roundtrip() {
+    use openbot_contracts::avatar::EngineShapeId;
+    use std::collections::HashSet;
+
+    let mut seen_aliases = HashSet::new();
+    let mut seen_zh = HashSet::new();
+    let mut seen_en = HashSet::new();
+
+    for shape in BloubShape::ALL {
+        let alias = shape.semantic_alias();
+        assert!(seen_aliases.insert(alias), "duplicate alias {alias}");
+        assert!(seen_zh.insert(shape.label_zh()), "duplicate label_zh");
+        assert!(seen_en.insert(shape.label_en()), "duplicate label_en");
+        assert_eq!(BloubShape::parse(shape.as_str()), Some(shape));
+        assert_eq!(BloubShape::parse(alias), Some(shape));
+        assert_eq!(BloubShape::parse(&alias.to_ascii_uppercase()), Some(shape));
+    }
+
+    // Internal hidden Amrita Dew (`goutte` / `dew`) must remain excluded from BloubShape
+    assert_eq!(EngineShapeId::Goutte.semantic_alias(), "dew");
+    assert_eq!(EngineShapeId::Goutte.label_zh(), "甘露滴");
+    assert_eq!(EngineShapeId::Goutte.label_en(), "Amrita Dew");
+    assert_eq!(EngineShapeId::Goutte.to_supported(), None);
+    assert_eq!(BloubShape::parse("goutte"), None);
+    assert_eq!(BloubShape::parse("dew"), None);
+
+    // Semantic named silhouette seed overrides (`:sprout:face:`, `:canopy:face:`, `:birdie:flat:`)
+    let sprout = bloub_avatar_profile("agent-1:sprout:face:0", None, None);
+    assert_eq!(sprout.shape, BloubShape::Fantome);
+    let canopy = bloub_avatar_profile("agent-1:canopy:face:0", None, None);
+    assert_eq!(canopy.shape, BloubShape::Meduse);
+    let birdie = bloub_avatar_profile("agent-1:birdie:flat:0", None, None);
+    assert_eq!(birdie.shape, BloubShape::Poulpe);
+    assert_eq!(avatar_style_for_seed("agent-1:birdie:flat:0"), AvatarStyle::Flat);
+}
+
+#[test]
 fn providers_and_agents_contracts_roundtrip() {
     assert_eq!(AGENT_PROVIDERS.len(), 18);
     assert_eq!(AGENT_PROVIDER_DESCRIPTORS.len(), 18);

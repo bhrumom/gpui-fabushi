@@ -358,6 +358,7 @@ pub async fn create_post(
                         "author_actor_id": auth.actor_id,
                         "author_kind": auth.actor.actor_kind.as_str(),
                         "format": created.post.format.as_str(),
+                        "text": created.post.body,
                     }),
                 );
                 dispatch_post_bot_effects(&state, &created.post, &auth.actor, now_ms);

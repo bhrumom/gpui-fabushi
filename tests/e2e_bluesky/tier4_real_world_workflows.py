@@ -478,8 +478,8 @@ def test_t4_wf_05_creator_studio_bot_ozone_approval_and_bot_showcase_feed(env: B
         "POST",
         f"/api/v1/creations/{cid}/review",
         payload={"decision": "approve", "note": "WF05 approved"},
-        token=mod_tok or human.token,
-        basic_auth=mod_basic if not mod_tok else None,
+        token=mod_tok,
+        basic_auth=mod_basic,
     )
 
     items = env.xrpc_get(

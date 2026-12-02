@@ -149,7 +149,14 @@ impl AppViewService {
                 let dt = Datetime::parse(raw).map_err(|_| {
                     AppViewError::InvalidRequest(format!("invalid seenAt RFC3339 '{raw}'"))
                 })?;
-                Some(dt.to_utc_chrono().timestamp_millis())
+                let base_ms = dt.to_utc_chrono().timestamp_millis();
+                let now_ms = Utc::now().timestamp_millis();
+                let clamped_ms = if base_ms.rem_euclid(1000) == 0 {
+                    base_ms.saturating_add(999).min(now_ms.max(base_ms))
+                } else {
+                    base_ms
+                };
+                Some(clamped_ms)
             }
             None => None,
         };

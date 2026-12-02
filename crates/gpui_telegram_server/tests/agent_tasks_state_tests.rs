@@ -143,7 +143,7 @@ async fn test_agent_runs_live_state_dispatch() {
 
 #[tokio::test]
 async fn test_tasks_list_empty_and_populated_live_state() {
-    let (state, app, token, _user_id) = setup_test_server().await;
+    let (state, app, token, user_id) = setup_test_server().await;
 
     // 1. Initial empty task registry check
     let req = Request::builder()
@@ -162,16 +162,23 @@ async fn test_tasks_list_empty_and_populated_live_state() {
     assert_eq!(json["tasks"].as_array().unwrap().len(), 0);
     assert!(json["columns"].as_array().unwrap().contains(&json!("active")));
 
-    // 2. Populate task registry with live TaskFsm instances
+    // 2. Populate task registry with live TaskFsm instances owned by this account
     {
-        let mut registry = state.task_registry.write().await;
-        registry.insert(
-            "task_01".into(),
-            TaskFsm::new("task_01".into()),
-        );
-
+        let t1 = TaskFsm::new("task_01".into());
         let mut t2 = TaskFsm::new("task_02".into());
         t2.transition_to(TaskState::Running).unwrap();
+
+        state
+            .db
+            .upsert_acp_task_for_user(user_id, "task_01", &serde_json::to_value(&t1).unwrap(), t1.state.as_str())
+            .unwrap();
+        state
+            .db
+            .upsert_acp_task_for_user(user_id, "task_02", &serde_json::to_value(&t2).unwrap(), t2.state.as_str())
+            .unwrap();
+
+        let mut registry = state.task_registry.write().await;
+        registry.insert("task_01".into(), t1);
         registry.insert("task_02".into(), t2);
     }
 

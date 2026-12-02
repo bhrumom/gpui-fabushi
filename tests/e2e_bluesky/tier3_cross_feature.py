@@ -974,7 +974,7 @@ def test_t3_pair_18_feedgen_and_ai_bot_custom_feed_creation_crosspost(env: Blues
             "repo": bot_did,
             "collection": "app.bsky.feed.generator",
             "rkey": f"bot-{tag}",
-            "record": {"$type": "app.bsky.feed.generator", "did": srv_did, "displayName": f"AI Picks #{tag}", "createdAt": _iso_now()},
+            "record": {"$type": "app.bsky.feed.generator", "did": srv_did, "displayName": f"AI #{tag}", "createdAt": _iso_now()},
         },
         token=b_jwt,
         expected_status=200,

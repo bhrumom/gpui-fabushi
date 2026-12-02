@@ -41,7 +41,7 @@ pub fn build_atproto_router(state: Arc<AppState>) -> Router {
     let appview = state.atproto.appview.clone();
     let feedgen_router = state.atproto.feedgen.router();
     let ozone_router = state.atproto.ozone.router();
-    let appview_img_router = state.atproto.appview.router();
+    let appview_for_img = state.atproto.appview.clone();
 
     let max_pds_body = (pds.config().blob_upload_limit as usize).saturating_add(1024 * 1024);
 
@@ -648,7 +648,11 @@ pub fn build_atproto_router(state: Arc<AppState>) -> Router {
         .route("/robots.txt", get(well_known::robots_txt))
         .route("/_health", get(well_known::xrpc_health))
         .with_state(state)
-        .route("/img/{*rest}", forward_to_router(appview_img_router));
+        .merge(
+            Router::new()
+                .route("/img/{*rest}", get(bsky_appview::http::proxy_image))
+                .with_state(appview_for_img),
+        );
 
     xrpc_router
         .merge(relay_non_xrpc)

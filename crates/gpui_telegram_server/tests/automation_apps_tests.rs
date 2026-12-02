@@ -28,6 +28,8 @@ fn boot_server_in_dir(dir: &TempDir) -> (ServerConfig, Arc<AppState>, Router) {
     cfg.media_storage_path = dir.path().join("cas").to_string_lossy().into_owned();
     cfg.host = "127.0.0.1".to_string();
     cfg.port = 0;
+    cfg.rate_limit_rps = 10_000;
+    cfg.rate_limit_burst = 10_000;
     let state = Arc::new(AppState::try_new(cfg.clone()).expect("boot AppState"));
     let router = build_router_with_state(state.clone());
     (cfg, state, router)

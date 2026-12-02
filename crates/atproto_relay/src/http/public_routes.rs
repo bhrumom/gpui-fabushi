@@ -180,10 +180,21 @@ pub async fn jetstream_subscribe(
         .register_consumer(ConsumerKind::Jetstream, remote_addr, params.cursor);
     let store = relay.store().clone();
     let sequencer = relay.sequencer().clone();
+    let live_rx = sequencer.subscribe_jetstream_internal();
+    let initial_last_id = store.latest_jetstream_id().unwrap_or(0);
     let zstd_dict = relay.config().zstd_dictionary.clone();
 
     Ok(ws.on_upgrade(move |socket| {
-        drive_jetstream_socket(socket, store, sequencer, params, zstd_dict, guard)
+        drive_jetstream_socket(
+            socket,
+            store,
+            sequencer,
+            live_rx,
+            initial_last_id,
+            params,
+            zstd_dict,
+            guard,
+        )
     }))
 }
 

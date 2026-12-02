@@ -432,8 +432,8 @@ def test_t1_f18_03_creation_approval_atproto_crosspost_and_recommend(env: Bluesk
         "POST",
         f"/api/v1/creations/{cid}/review",
         payload={"decision": "approve", "note": "E2E approved"},
-        token=mod_tok or human.token,
-        basic_auth=mod_basic if not mod_tok else None,
+        token=mod_tok,
+        basic_auth=mod_basic,
     )
     items = env.xrpc_get(
         "com.atproto.repo.listRecords", params={"repo": human_did, "collection": "app.fabushi.creation.item"}, expected_status=200

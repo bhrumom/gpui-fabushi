@@ -157,6 +157,20 @@ pub async fn delete_account(
 ) -> PdsResult<StatusCode> {
     reject_proxy_on_protected(&headers, "com.atproto.server.deleteAccount")?;
     let is_admin = require_admin_auth(&pds, &headers).is_ok();
+    if !is_admin
+        && let Some(raw_auth) = headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+        && raw_auth.len() >= 7
+        && raw_auth[..7].eq_ignore_ascii_case("bearer ")
+    {
+        let auth = require_access_auth(&pds, &headers)?;
+        if auth.scope != crate::jwt::SCOPE_ACCESS {
+            return Err(crate::error::PdsError::Forbidden(
+                "app passwords cannot delete account".to_owned(),
+            ));
+        }
+    }
     pds.delete_account_with_password(input, is_admin)?;
     Ok(StatusCode::OK)
 }

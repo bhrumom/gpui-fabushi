@@ -349,9 +349,14 @@ impl FeedGenService {
                         .trim_matches('"')
                         .to_owned();
                     let ts = item.created_at.to_utc_chrono().timestamp_millis();
+                    let author_did_str = item
+                        .author_did
+                        .as_ref()
+                        .map(|d| d.as_str())
+                        .unwrap_or(event.did.as_str());
                     self.inner.store.upsert_creation_item(
                         &uri_str,
-                        item.author_did.as_str(),
+                        author_did_str,
                         item.bot_did.as_ref().map(|d| d.as_str()),
                         &kind_str,
                         &item.title,

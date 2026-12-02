@@ -195,10 +195,32 @@ async fn test_media_206_social_calls_search_stats_export_wallet_and_acp_reopen()
     let wjson: Value = serde_json::from_slice(&to_bytes(wav_res.into_body(), usize::MAX).await.unwrap()).unwrap();
     assert_eq!(wjson["waveform"].as_array().unwrap().len(), 100);
 
+    let (st, _) = api(
+        &app,
+        Method::POST,
+        "/api/v1/stickers/sets",
+        Some(&a_tok),
+        Some(json!({
+            "short_name": "parity_pack_1",
+            "title": "Parity Pack",
+            "stickers": [{ "emoji": "🚀", "file_id": file_id }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
     let (st, sets) = api(&app, Method::GET, "/api/v1/stickers/sets", Some(&a_tok), None).await;
     assert_eq!(st, StatusCode::OK);
     let set_id = sets["sets"][0]["set_id"].as_str().unwrap().to_string();
     assert_eq!(api(&app, Method::POST, &format!("/api/v1/stickers/sets/{set_id}/install"), Some(&a_tok), None).await.0, StatusCode::OK);
+    let (st, _) = api(
+        &app,
+        Method::POST,
+        "/api/v1/gifs",
+        Some(&a_tok),
+        Some(json!({ "file_id": file_id, "title": "Rocket Launch", "tags": ["rocket", "space"] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
     assert!(!api(&app, Method::GET, "/api/v1/gifs/search?q=rocket", Some(&a_tok), None).await.1["gifs"].as_array().unwrap().is_empty());
 
     assert_eq!(

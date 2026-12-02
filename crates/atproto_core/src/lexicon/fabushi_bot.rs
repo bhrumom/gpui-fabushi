@@ -199,6 +199,10 @@ pub enum CreationReviewStatus {
     Rejected,
 }
 
+fn default_creation_review_status() -> CreationReviewStatus {
+    CreationReviewStatus::Draft
+}
+
 /// Creation item record stored in a Human or AI Bot's PDS repo (`$type: "app.fabushi.creation.item"`, `rkey: "tid"`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -209,7 +213,8 @@ pub struct CreationItem {
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
-    pub author_did: Did,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_did: Option<Did>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_did: Option<Did>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -220,6 +225,7 @@ pub struct CreationItem {
     pub artifact_blob: Option<BlobRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_url: Option<String>,
+    #[serde(default = "default_creation_review_status")]
     pub review_status: CreationReviewStatus,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
@@ -244,7 +250,7 @@ impl CreationItem {
             kind,
             title: title.into(),
             summary: None,
-            author_did,
+            author_did: Some(author_did),
             owner_did: None,
             bot_did: None,
             cover_blob: None,

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use atproto_core::cbor::{DrislValue, from_atproto_json, from_drisl_cbor, to_atproto_json, to_drisl_cbor};
 use atproto_core::cid::CidV1;
-use atproto_core::crypto::SigningKey;
+use atproto_core::crypto::{SigningKey, VerifyingKey};
 use atproto_core::lexicon::Validate;
 use atproto_core::lexicon::app_bsky::actor::{ProfileRecord, StatusRecord};
 use atproto_core::lexicon::app_bsky::feed::{
@@ -272,6 +272,15 @@ pub fn apply_atomic_writes(
                 }
                 let (canonical_json, cbor_bytes, rec_cid, blob_cids, validation_status) =
                     prepare_and_validate_record(&collection, record, validate)?;
+                if validate != Some(false) {
+                    for blob_cid in &blob_cids {
+                        if store.get_blob_with_bytes(did, blob_cid)?.is_none() {
+                            return Err(PdsError::InvalidRequest(format!(
+                                "referenced blob '{blob_cid}' has not been uploaded"
+                            )));
+                        }
+                    }
+                }
                 new_tree.put(path.as_bytes(), rec_cid)?;
                 new_record_blocks.insert(rec_cid, cbor_bytes);
                 tx_writes.push(RecordWriteOp::Upsert {
@@ -313,6 +322,15 @@ pub fn apply_atomic_writes(
                 }
                 let (canonical_json, cbor_bytes, rec_cid, blob_cids, validation_status) =
                     prepare_and_validate_record(&collection, record, validate)?;
+                if validate != Some(false) {
+                    for blob_cid in &blob_cids {
+                        if store.get_blob_with_bytes(did, blob_cid)?.is_none() {
+                            return Err(PdsError::InvalidRequest(format!(
+                                "referenced blob '{blob_cid}' has not been uploaded"
+                            )));
+                        }
+                    }
+                }
                 let uri = AtUri::new(did.clone().into(), Some(collection.clone()), Some(rkey.clone()))?;
                 if existing_cid == Some(rec_cid) {
                     results.push(ApplyWriteResult::UpdateResult {
@@ -503,7 +521,7 @@ pub fn export_blocks_car(store: &PdsStore, did: &Did, cids: &[CidV1]) -> PdsResu
     if cids.is_empty() {
         return Err(PdsError::InvalidRequest("cids must not be empty".to_owned()));
     }
-    let mut car = CarV1Writer::new(Vec::new());
+    let mut car = CarV1Writer::new(cids.to_vec());
     for cid in cids {
         let bytes = store
             .get_repo_block(did, cid)?
@@ -561,6 +579,21 @@ pub fn import_repo_car(
         .get(&root_cid)
         .ok_or_else(|| PdsError::InvalidRequest("CAR root block missing".to_owned()))?;
     let imported_commit = CommitV3::from_cbor(root_bytes)?;
+    if imported_commit.did == *did {
+        imported_commit
+            .verify(&signing_key.verifying_key())
+            .map_err(|e| PdsError::InvalidRequest(format!("invalid imported commit signature: {e}")))?;
+    } else if let Some(src_acct) = store.get_account_by_did(&imported_commit.did)? {
+        let src_vk = VerifyingKey::from_multikey(&src_acct.signing_key_multikey)
+            .map_err(|e| PdsError::InvalidRequest(format!("invalid source account verifying key: {e}")))?;
+        imported_commit
+            .verify(&src_vk)
+            .map_err(|e| PdsError::InvalidRequest(format!("invalid imported commit signature: {e}")))?;
+    } else if imported_commit.sig.as_ref().map_or(0, Vec::len) != 64 {
+        return Err(PdsError::InvalidRequest(
+            "imported commit signature must be 64 bytes".to_owned(),
+        ));
+    }
 
     let mut tree = MstTree::from_blocks(imported_commit.data, &imported_blocks)?;
     let (data_cid, mut new_blocks) = tree.export_blocks()?;

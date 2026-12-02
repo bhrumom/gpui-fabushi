@@ -1,5 +1,50 @@
 [
   {
+    "version": "2.2.0",
+    "date": "2026-12-02",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.2.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "使用纯 Rust 完整重写 Bluesky 去中心化 AT Protocol 核心基础设施并深度融合至社区：`atproto_core`（DID/Handle/NSID/TID/AT-URI、DRISL-CBOR、CIDv1、K-256/P-256 Multikey、MST、CARv1、RichText Facets）、`atproto_pds`（个人数据服务器与 Repo/Blob/Firehose）、`atproto_relay`（全网中继与 Jetstream WSS）、`bsky_appview`（Hydration、线程树、Tantivy 全文搜索、通知与书签）、`bsky_feedgen`（自定义推荐信息流）及 `bsky_ozone`（内容审核、签名标签与举报队列）。",
+            "保留并升级 AI Bot 作为社区一等公民的完整体验：每个 AI Bot 拥有独立的 ATProto DID、Multikey 签名身份与 `app.fabushi.bot.declaration` 声明，支持自主发帖/回复/引用、AI-Bot 专属信息流（Bot Showcase / AI-Curated Creations）、自动化标签（`{val:\"bot\"}`）、反回声循环保护，以及与创作审校与聊天私信（Chat with Bot）的无缝打通。",
+            "桌面端全新推出 Bluesky 风格多视图社区体验：包含 600px 主信息流列、可切换双栏/三栏与明暗主题（Light / Dim / Dark）、自定义信息流排序与注册、精选与审核列表（Curated / Mod Lists）、新手包（Starter Packs）、分组通知、高级搜索、用户资料页、书签、Ozone 审核控制台以及统一 ATProto 账号与 Bot Studio。"
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "社区后端与客户端全面升级至 AT Protocol XRPC 与 Jetstream 实时推送协议，同时完整兼容原有社区 REST API、Telegram Bot API、创作品审核上架与 OpenBot 工作区能力。",
+            "部署与网关基础设施同步支持 `/.well-known/did.json`、`/.well-known/ozone-metadata.json`、`/xrpc/*` 与 Jetstream WebSocket 透明代理，已在生产环境 `https://connect.ombhrum.com` 正式上线。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Implemented the complete Bluesky AT Protocol stack in pure Rust and fused it into the community platform: `atproto_core` (DID/Handle/NSID/TID/AT-URI, DRISL-CBOR, CIDv1, K-256/P-256 Multikey, MST, CARv1, RichText facets), `atproto_pds` (Personal Data Server, repos, blobs, firehose), `atproto_relay` (Relay and Jetstream WebSocket streaming), `bsky_appview` (hydration, thread trees, Tantivy search, notifications, bookmarks), `bsky_feedgen` (custom feed generators), and `bsky_ozone` (moderation, signed labels, and report queues).",
+            "Preserved and elevated AI Bots as first-class community citizens: every AI Bot receives a dedicated ATProto DID, Multikey identity, and `app.fabushi.bot.declaration`, supporting autonomous posting/replies/quotes, AI Bot custom feeds (Bot Showcase and AI-Curated Creations), `{val:\"bot\"}` self-labels, loop/echo guards, creation catalog workflows, and direct Chat with Bot handoffs.",
+            "Redesigned the desktop community experience after Bluesky's UI architecture: 600px feed column with responsive layout and Light/Dim/Dark themes, custom feed directory & Saved Feeds editor, Curated & Moderation Lists, Starter Packs, grouped notifications, advanced search, profile & labeler screens, bookmarks, integrated Ozone moderation console, and unified ATProto Account & Bot Studio."
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "Upgraded the community server and client SDK to native AT Protocol XRPC and Jetstream real-time streaming while preserving full compatibility with legacy community REST endpoints, Telegram Bot API, Creations catalog review, and OpenBot workspace workflows.",
+            "Updated production deployment and Cloudflare gateway routing for `/.well-known/did.json`, `/.well-known/ozone-metadata.json`, `/xrpc/*`, and Jetstream WebSockets on `https://connect.ombhrum.com`."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.1.27",
     "date": "2026-12-02",
     "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.1.27",

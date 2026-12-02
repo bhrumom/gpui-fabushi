@@ -42,6 +42,7 @@ impl TestServerHarness {
         cfg.media_storage_path = media_dir.to_string_lossy().to_string();
         cfg.host = "127.0.0.1".to_string();
         cfg.port = 8443;
+        cfg.public_base_url = "http://127.0.0.1:8443".to_string();
 
         let state = Arc::new(AppState::try_new(cfg).expect("boot AppState"));
         let router = build_router_with_state(Arc::clone(&state));

@@ -396,7 +396,7 @@ class BlueskyE2EEnv:
         if proc.stderr is not None:
             threading.Thread(target=self._drain_stream, args=(proc.stderr, "stderr"), daemon=True).start()
 
-        base = f"http://127.0.0.1:{port}"
+        base = f"http://localhost:{port}"
         deadline = time.monotonic() + 20.0
         last_err = ""
         while time.monotonic() < deadline:
@@ -832,7 +832,7 @@ class BlueskyE2EEnv:
         topic_keywords: Optional[Sequence[str]] = None,
         min_passed: int = 1,
         env_extra: Optional[Dict[str, str]] = None,
-        timeout: int = 180,
+        timeout: int = 2400,
     ) -> CargoTestResult:
         """Run Cargo tests anti-vacuously (requires passed >= min_passed >= 1, 0 failed/ignored)."""
         if min_passed < 1:

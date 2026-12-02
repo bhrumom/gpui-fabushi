@@ -12,6 +12,7 @@ use crate::lexicon::com_atproto::label::Label;
 use crate::lexicon::com_atproto::repo::StrongRef;
 use crate::lexicon::{Validate, validate_blob, validate_opt_text, validate_uri_str};
 use crate::repo::BlobRef;
+use crate::richtext::validate_text_limits;
 use crate::syntax::{AtUri, Datetime, Language};
 
 /// Maximum image blob size in `images` and `gallery` embeds (`2,000,000` bytes).
@@ -67,6 +68,8 @@ impl EmbedImage {
     pub fn validate(&self) -> Result<()> {
         const SCHEMA: &str = "app.bsky.embed.images#image";
         validate_blob(SCHEMA, "image", &self.image, MAX_EMBED_IMAGE_BYTES, &["image/*"])?;
+        validate_text_limits(&self.alt, 20_000, 2_000)
+            .map_err(|e| AtprotoError::lexicon(SCHEMA, format!("alt: {e}")))?;
         if let Some(ar) = &self.aspect_ratio {
             ar.validate()?;
         }

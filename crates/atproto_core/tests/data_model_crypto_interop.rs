@@ -415,3 +415,35 @@ fn crypto_signature_fixtures_and_didkey_interop() {
         }
     }
 }
+
+#[test]
+fn k256_secp256k1_low_s_sign_verify_and_rejection() {
+    let sk = SigningKey::generate(KeyCurve::K256).expect("k256 keygen");
+    let vk = sk.verifying_key();
+    assert!(vk.to_multikey().starts_with("zQ3sh"));
+    let msg = b"atproto-k256-secp256k1-low-s-verification";
+    let sig = sk.sign(msg);
+    assert_eq!(sig.len(), 64);
+    vk.verify(msg, &sig).expect("valid k256 low-S signature");
+
+    let mut tampered = sig;
+    tampered[0] ^= 0xFF;
+    assert!(vk.verify(msg, &tampered).is_err(), "tampered k256 signature must fail");
+    assert!(vk.verify(b"different-message", &sig).is_err());
+}
+
+#[test]
+fn p256_secp256r1_low_s_sign_verify_and_rejection() {
+    let sk = SigningKey::generate(KeyCurve::P256).expect("p256 keygen");
+    let vk = sk.verifying_key();
+    assert!(vk.to_multikey().starts_with("zDn"));
+    let msg = b"atproto-p256-secp256r1-low-s-verification";
+    let sig = sk.sign(msg);
+    assert_eq!(sig.len(), 64);
+    vk.verify(msg, &sig).expect("valid p256 low-S signature");
+
+    let mut tampered = sig;
+    tampered[63] ^= 0x01;
+    assert!(vk.verify(msg, &tampered).is_err(), "tampered p256 signature must fail");
+    assert!(vk.verify(b"different-message", &sig).is_err());
+}

@@ -2,7 +2,9 @@
 //! global sequencing, Jetstream fanout, and public/admin XRPC operations.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
+use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
@@ -52,6 +54,7 @@ pub struct RelayService {
     metrics: RelayMetrics,
     sequencer: RelaySequencer,
     slurper: Slurper,
+    in_process_pds_hosts: Arc<RwLock<HashSet<String>>>,
 }
 
 impl RelayService {
@@ -77,6 +80,7 @@ impl RelayService {
             metrics,
             sequencer,
             slurper,
+            in_process_pds_hosts: Arc::new(RwLock::new(HashSet::new())),
         })
     }
 
@@ -117,6 +121,20 @@ impl RelayService {
     /// Registers a local/co-located [`DidDocument`] in the resolver cache.
     pub fn register_did_document(&self, doc: DidDocument) {
         self.resolver.register_did_document(doc);
+    }
+
+    /// Marks `hostname` as an in-process co-located PDS whose firehose events are ingested
+    /// directly via `ingest_local_event` so `requestCrawl` registers it as `Active` without
+    /// spawning an outbound WebSocket self-slurper loop.
+    pub fn register_in_process_pds_host(&self, hostname: &str) {
+        let trimmed = hostname.trim().trim_end_matches('.').to_ascii_lowercase();
+        if !trimmed.is_empty() {
+            self.in_process_pds_hosts.write().insert(trimmed);
+        }
+    }
+
+    fn is_in_process_pds_host(&self, normalized_host: &str) -> bool {
+        self.in_process_pds_hosts.read().contains(normalized_host)
     }
 
     /// Subscribes programmatically to verified live [`JetstreamEvent`]s (zero-hop for M3/M4).
@@ -434,7 +452,9 @@ impl RelayService {
             false,
             self.config.baseline_limits,
         )?;
-        self.slurper.ensure_host_task(self.clone(), normalized);
+        if !self.is_in_process_pds_host(&normalized) {
+            self.slurper.ensure_host_task(self.clone(), normalized);
+        }
         Ok(record.to_host_info())
     }
 

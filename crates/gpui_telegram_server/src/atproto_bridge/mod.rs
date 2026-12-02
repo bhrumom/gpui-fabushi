@@ -162,6 +162,11 @@ impl AtprotoStack {
         let fused_doc = stack.did_document(&cfgs.public_url);
         let service_vk = stack.appview.config().signing_key.verifying_key();
         stack.relay.register_did_document(fused_doc.clone());
+        stack.relay.register_in_process_pds_host(&stack.pds_hostname);
+        stack.relay.register_in_process_pds_host(&stack.relay_origin_host);
+        stack
+            .relay
+            .register_in_process_pds_host(&format!("{}:{}", stack.pds_hostname, server_cfg.port));
         stack.appview.register_did_document(fused_doc.clone());
         stack.feedgen.register_did_document(fused_doc.clone());
         stack.ozone.register_did_document(fused_doc);

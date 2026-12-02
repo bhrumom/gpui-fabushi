@@ -496,7 +496,16 @@ impl AppViewStore {
     // -----------------------------------------------------------------------
 
     pub fn update_notification_seen(&self, viewer: &Did, seen_at: &Datetime) -> AppViewResult<()> {
-        let seen_ms = seen_at.to_utc_chrono().timestamp_millis();
+        let base_ms = seen_at.to_utc_chrono().timestamp_millis();
+        let now_ms = Utc::now().timestamp_millis();
+        // Whole-second RFC 3339 timestamps (`...Z` or `....000Z`) truncate sub-second
+        // milliseconds; advance within that second up to `now_ms` so notifications already
+        // indexed in the same second are marked seen without pre-marking future ones.
+        let seen_ms = if base_ms.rem_euclid(1000) == 0 {
+            base_ms.saturating_add(999).min(now_ms.max(base_ms))
+        } else {
+            base_ms
+        };
         self.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO notification_seen (viewer_did, seen_at, seen_at_ms)

@@ -1163,4 +1163,16 @@ fn tools_ozone_and_fabushi_bot_lexicons() {
     let mut bad_creation = creation.clone();
     bad_creation.cover_blob = Some(sample_blob("image/png", 2_000_001));
     assert!(bad_creation.validate().is_err());
+
+    let minimal_creation: CreationItem = serde_json::from_value(serde_json::json!({
+        "$type": "app.fabushi.creation.item",
+        "kind": "music",
+        "title": "Synth Track",
+        "summary": "AI composed soundtrack",
+        "createdAt": "2026-12-02T03:00:00.000Z"
+    }))
+    .unwrap();
+    assert_eq!(minimal_creation.author_did, None);
+    assert_eq!(minimal_creation.review_status, CreationReviewStatus::Draft);
+    minimal_creation.validate().unwrap();
 }

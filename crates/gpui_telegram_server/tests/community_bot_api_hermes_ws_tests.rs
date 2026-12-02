@@ -304,14 +304,12 @@ async fn test_bot_api_get_updates_live_webhook_secret_header_and_unreachable_non
     .await;
     assert_eq!(st, StatusCode::CREATED);
 
-    // 1. Verify getUpdates has community_mention
-    let (st, upd) = req_json(&app, Method::GET, &format!("/bot/{b_tok}/getUpdates"), None, None).await;
-    assert_eq!(st, StatusCode::OK);
-    let updates = upd["result"].as_array().unwrap();
-    assert!(
-        updates.iter().any(|u| u.get("community_mention").is_some()),
-        "Expected community_mention in getUpdates: {upd}"
-    );
+    // 1. Telegram Bot API spec: getUpdates must return 409 Conflict while a webhook is active
+    let (st, conflict_body) =
+        req_json(&app, Method::GET, &format!("/bot/{b_tok}/getUpdates"), None, None).await;
+    assert_eq!(st, StatusCode::CONFLICT, "Expected 409 while webhook active: {conflict_body}");
+    assert_eq!(conflict_body["ok"].as_bool(), Some(false));
+    assert_eq!(conflict_body["error_code"].as_i64(), Some(409));
 
     // 2. Verify live webhook received POST with exact secret token header
     let (got_secret, got_body) = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
@@ -321,6 +319,24 @@ async fn test_bot_api_get_updates_live_webhook_secret_header_and_unreachable_non
     assert_eq!(got_secret.as_deref(), Some("comm_secret_42"));
     assert!(got_body.get("community_mention").is_some(), "webhook payload: {got_body}");
     assert!(got_body.get("update_id").is_some());
+
+    // 3. Delete webhook (preserving pending updates) and verify getUpdates returns 200 with community_mention
+    let (st, del_body) = req_json(
+        &app,
+        Method::POST,
+        &format!("/bot/{b_tok}/deleteWebhook"),
+        None,
+        Some(json!({ "drop_pending_updates": false })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "deleteWebhook: {del_body}");
+    let (st, upd) = req_json(&app, Method::GET, &format!("/bot/{b_tok}/getUpdates"), None, None).await;
+    assert_eq!(st, StatusCode::OK, "getUpdates after deleteWebhook: {upd}");
+    let updates = upd["result"].as_array().unwrap();
+    assert!(
+        updates.iter().any(|u| u.get("community_mention").is_some()),
+        "Expected community_mention in getUpdates after deleteWebhook: {upd}"
+    );
 
     // 3. Unreachable webhook URL must NOT block HTTP response latency
     let (st, _) = req_json(

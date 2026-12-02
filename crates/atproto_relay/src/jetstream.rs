@@ -224,11 +224,14 @@ pub async fn drive_jetstream_socket(
     mut socket: WebSocket,
     store: RelayStore,
     sequencer: crate::sequencer::RelaySequencer,
+    mut live_rx: tokio::sync::broadcast::Receiver<StoredJetstreamEvent>,
+    mut initial_last_id: i64,
     mut params: JetstreamQueryParams,
     zstd_dictionary: Option<Vec<u8>>,
     consumer_guard: ConsumerGuard,
 ) {
-    // If requireHello=true, pause all delivery until the first valid options_update arrives.
+    // If requireHello=true, pause all delivery until the first valid options_update arrives,
+    // then start live-tailing from the post-hello watermark.
     if params.require_hello {
         loop {
             match socket.recv().await {
@@ -252,10 +255,10 @@ pub async fn drive_jetstream_socket(
                 }
             }
         }
+        live_rx = sequencer.subscribe_jetstream_internal();
+        initial_last_id = store.latest_jetstream_id().unwrap_or(0);
     }
 
-    // Subscribe to live broadcast BEFORE reading SQLite backfill to guarantee zero missed events.
-    let mut live_rx = sequencer.subscribe_jetstream_internal();
     let now_us = Utc::now().timestamp_micros();
 
     // Future cursor (> now_us) or omitted cursor silently live-tails without error.
@@ -263,7 +266,7 @@ pub async fn drive_jetstream_socket(
     let mut last_sent_id: i64 = if backfill_cursor_us.is_some() {
         0
     } else {
-        store.latest_jetstream_id().unwrap_or(0)
+        initial_last_id
     };
     let mut backfill_queue: VecDeque<StoredJetstreamEvent> = VecDeque::new();
 

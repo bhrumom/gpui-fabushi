@@ -1085,6 +1085,28 @@ async fn test_full_app_bsky_xrpc_and_live_feedgen_hydration() {
             .status(),
         400
     );
+    let whole_sec_seen = Utc::now().format("%Y-%m-%dT%H:%M:%S.000Z").to_string();
+    assert_eq!(
+        client
+            .post(format!("{base}/xrpc/app.bsky.notification.updateSeen"))
+            .header("Authorization", format!("Bearer {alice_hs_jwt}"))
+            .json(&json!({ "seenAt": whole_sec_seen }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let unread_whole_sec: Value = client
+        .get(format!("{base}/xrpc/app.bsky.notification.getUnreadCount"))
+        .header("Authorization", format!("Bearer {alice_hs_jwt}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(unread_whole_sec["count"], 0);
     let future_seen = Datetime::from_utc(Utc::now() + chrono::Duration::seconds(5)).to_string();
     assert_eq!(
         client

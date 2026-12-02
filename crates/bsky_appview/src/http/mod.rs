@@ -203,7 +203,7 @@ async fn health() -> impl IntoResponse {
     )
 }
 
-async fn proxy_image(
+pub async fn proxy_image(
     State(svc): State<AppViewService>,
     Path(rest): Path<String>,
 ) -> AppViewResult<Response> {

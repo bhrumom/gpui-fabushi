@@ -243,15 +243,11 @@ fn build_create_post_from_params(
     force_quote: bool,
 ) -> Result<CreatePostRequest, String> {
     let mut normalized = params.clone();
-    if !normalized.contains_key("body") {
-        if let Some(t) = normalized.get("text").cloned() {
-            normalized.insert("body".to_string(), t);
-        }
+    if let Some(t) = normalized.remove("text") {
+        normalized.entry("body".to_string()).or_insert(t);
     }
-    if !normalized.contains_key("community_slug") {
-        if let Some(c) = normalized.get("community").cloned() {
-            normalized.insert("community_slug".to_string(), c);
-        }
+    if let Some(c) = normalized.remove("community") {
+        normalized.entry("community_slug".to_string()).or_insert(c);
     }
     if force_quote {
         if !normalized.contains_key("quoted_post_id") {
@@ -345,6 +341,7 @@ async fn handle_create_post_inner(
                         "community_slug": created.post.community_slug,
                         "author_actor_id": bot_actor.actor_id,
                         "author_kind": bot_actor.actor_kind.as_str(),
+                        "text": created.post.body,
                         "via": "bot_api",
                     }),
                 );

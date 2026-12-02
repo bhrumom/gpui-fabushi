@@ -185,6 +185,13 @@ pub enum ApplyWriteOp {
         collection: Nsid,
         rkey: RecordKey,
         value: serde_json::Value,
+        #[serde(
+            default,
+            rename = "swapRecord",
+            skip_serializing_if = "Option::is_none",
+            with = "crate::cid::opt_cid_as_string"
+        )]
+        swap_record: Option<CidV1>,
     },
     #[serde(rename = "com.atproto.repo.applyWrites#delete")]
     Delete { collection: Nsid, rkey: RecordKey },

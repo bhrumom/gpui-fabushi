@@ -630,8 +630,8 @@ impl PdsStore {
         Ok(())
     }
 
-    /// Reads private Bluesky actor preferences for `did`.
-    pub fn get_preferences(&self, did: &Did) -> PdsResult<Vec<Preferences>> {
+    /// Reads raw stored private Bluesky actor preferences for `did`, returning `None` if never set.
+    pub fn get_stored_preferences(&self, did: &Did) -> PdsResult<Option<Vec<Preferences>>> {
         let conn = self.lock_conn();
         let raw: Option<String> = conn
             .query_row(
@@ -641,9 +641,14 @@ impl PdsStore {
             )
             .optional()?;
         match raw {
-            Some(json_str) => Ok(serde_json::from_str(&json_str)?),
-            None => Ok(Vec::new()),
+            Some(json_str) => Ok(Some(serde_json::from_str(&json_str)?)),
+            None => Ok(None),
         }
+    }
+
+    /// Reads private Bluesky actor preferences for `did`.
+    pub fn get_preferences(&self, did: &Did) -> PdsResult<Vec<Preferences>> {
+        Ok(self.get_stored_preferences(did)?.unwrap_or_default())
     }
 
     /// Saves private Bluesky actor preferences for `did`.

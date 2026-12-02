@@ -1498,12 +1498,13 @@ impl PdsService {
                     collection,
                     rkey,
                     value,
+                    swap_record,
                 } => RepoWriteSpec::Put {
                     collection,
                     rkey,
                     record: value,
                     validate,
-                    swap_record: None,
+                    swap_record,
                 },
                 ApplyWriteOp::Delete { collection, rkey } => RepoWriteSpec::Delete {
                     collection,
@@ -1640,12 +1641,17 @@ impl PdsService {
                 self.inner.config.blob_upload_limit
             )));
         }
-        let clean_mime = mime_type
+        let raw_mime = mime_type
             .split(';')
             .next()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("application/octet-stream");
+        let clean_mime = if raw_mime.eq_ignore_ascii_case("application/octet-stream") {
+            sniff_media_mime(bytes).unwrap_or(raw_mime)
+        } else {
+            raw_mime
+        };
         let blob_ref = BlobRef::from_bytes(bytes, clean_mime)?;
         self.inner
             .store
@@ -1757,7 +1763,30 @@ impl PdsService {
 
     /// Implements `app.bsky.actor.getPreferences`.
     pub fn get_preferences(&self, auth: &AuthAccount) -> PdsResult<Vec<Preferences>> {
-        self.inner.store.get_preferences(&auth.did)
+        if let Some(prefs) = self.inner.store.get_stored_preferences(&auth.did)? {
+            return Ok(prefs);
+        }
+        Ok(vec![Preferences::SavedFeedsPrefV2(
+            atproto_core::lexicon::app_bsky::actor::SavedFeedsPrefV2 {
+                items: vec![
+                    atproto_core::lexicon::app_bsky::actor::SavedFeed {
+                        id: "following".to_owned(),
+                        feed_type: "timeline".to_owned(),
+                        value: "following".to_owned(),
+                        pinned: true,
+                    },
+                    atproto_core::lexicon::app_bsky::actor::SavedFeed {
+                        id: "discover".to_owned(),
+                        feed_type: "feed".to_owned(),
+                        value: format!(
+                            "at://{}/app.bsky.feed.generator/discover",
+                            self.inner.config.service_did
+                        ),
+                        pinned: true,
+                    },
+                ],
+            },
+        )])
     }
 
     /// Implements `app.bsky.actor.putPreferences`.
@@ -1957,5 +1986,21 @@ impl PdsService {
             local_profile,
             local_records,
         })
+    }
+}
+
+fn sniff_media_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        Some("video/mp4")
+    } else {
+        None
     }
 }

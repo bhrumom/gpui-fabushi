@@ -1195,10 +1195,17 @@ async fn test_e2e_magpie_subscription_selection_persists_across_restart_with_mul
     let codex_id: String;
     {
         let (state1, router1) = boot_test_server_in(db_dir.path());
-        let (_uid, t) = register_user(&router1, "magpie_live_restart_user").await;
+        let (uid, t) = register_user(&router1, "magpie_live_restart_user").await;
         tok = t;
 
-        // First boot auto-discovers both credentials and defaults to Google Vertex AI
+        // First boot scans local host credentials into this user's isolated router and defaults to Google Vertex AI
+        let uid_str = uid.to_string();
+        state1
+            .fabushi_core()
+            .providers_for_user(&uid_str)
+            .refresh_local_subscriptions();
+        state1.fabushi_core().persist_user_providers_state(&uid_str);
+
         let (st_subs1, subs1) = http_json(
             &router1,
             "GET",
@@ -1984,6 +1991,7 @@ async fn test_e2e_unavailable_vertex_invalid_grant_is_non_selectable_and_rejecte
 
 #[tokio::test]
 async fn test_magpie_provider_refresh_endpoint_recovers_and_reactivates() {
+    let _env_read = ENV_RWLOCK.read().await;
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;

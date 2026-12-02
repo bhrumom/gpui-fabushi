@@ -4,6 +4,12 @@ on:
   push:
     branches: [main]
     paths:
+      - "crates/atproto_core/**"
+      - "crates/atproto_pds/**"
+      - "crates/atproto_relay/**"
+      - "crates/bsky_appview/**"
+      - "crates/bsky_feedgen/**"
+      - "crates/bsky_ozone/**"
       - "crates/gpui_telegram_core/**"
       - "crates/gpui_telegram_common/**"
       - "crates/gpui_telegram_proto/**"
@@ -276,6 +282,8 @@ jobs:
           defaults = {
               "MCP_PUBLIC_BASE_URL": "https://connect.ombhrum.com",
               "MCP_CLIENT_METADATA_URL": "https://connect.ombhrum.com/oauth/mcp-client.json",
+              "PDS_PUBLIC_URL": "https://connect.ombhrum.com",
+              "PDS_HOSTNAME": "connect.ombhrum.com",
               "FABUSHI_GITHUB_CLIENT_ID": "Iv23liL2h8S0YhSRlDgh",
               "FABUSHI_GITHUB_APP_SLUG": "fabushi-ai",
           }
@@ -313,6 +321,8 @@ jobs:
               "LOG_FORMAT",
               "MCP_PUBLIC_BASE_URL",
               "MCP_CLIENT_METADATA_URL",
+              "PDS_PUBLIC_URL",
+              "PDS_HOSTNAME",
               "FABUSHI_GITHUB_CLIENT_ID",
               "FABUSHI_GITHUB_APP_SLUG",
               "FABUSHI_GITHUB_CLIENT_SECRET",

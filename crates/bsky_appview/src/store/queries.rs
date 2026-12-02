@@ -308,6 +308,8 @@ impl AppViewStore {
                     .cmp(&a.sort_ts_ms)
                     .then_with(|| b.sort_key.cmp(&a.sort_key))
             });
+            let mut seen_posts: HashSet<String> = HashSet::new();
+            candidates.retain(|c| seen_posts.insert(c.post_uri.clone()));
             if let Some((c_ms, c_key)) = parsed {
                 candidates.retain(|c| {
                     c.sort_ts_ms < c_ms

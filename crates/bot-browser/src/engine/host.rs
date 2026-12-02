@@ -4746,12 +4746,53 @@ fn connect_unix_socket_with_retry(
     }
 }
 
+fn canonicalize_existing_ancestor(path: &Path) -> PathBuf {
+    use std::path::Component;
+    if let Ok(c) = std::fs::canonicalize(path) {
+        return c;
+    }
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = path;
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        } else {
+            break;
+        }
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        if let Ok(mut base) = std::fs::canonicalize(parent) {
+            for seg in tail.into_iter().rev() {
+                if seg == ".." {
+                    base.pop();
+                } else if seg != "." {
+                    base.push(seg);
+                }
+            }
+            return base;
+        }
+        cur = parent;
+    }
+    let mut normalized = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
 fn path_is_inside(candidate: &Path, root: &Path) -> bool {
     if root.as_os_str().is_empty() {
         return false;
     }
-    let norm_cand = std::fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
-    let norm_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let norm_cand = canonicalize_existing_ancestor(candidate);
+    let norm_root = canonicalize_existing_ancestor(root);
     #[cfg(any(windows, target_os = "macos"))]
     {
         let mut c_iter = norm_cand.components();
@@ -4876,11 +4917,20 @@ mod download_path_tests {
         let downloads_dir = tmp.path().join("downloads");
         std::fs::create_dir_all(&profile_dir).unwrap();
 
-        // Paths inside profile_dir must be rejected.
+        // Paths inside profile_dir must be rejected (including non-existent child dirs and symlinked parents).
         assert!(
             allocate_unique_download_path(&profile_dir.join("sub"), &profile_dir, "clip.mp4")
                 .is_none()
         );
+        #[cfg(unix)]
+        {
+            let link_root = tmp.path().join("var-link");
+            std::os::unix::fs::symlink(tmp.path(), &link_root).unwrap();
+            let symlinked_sub = link_root.join("profile").join("nested-nonexistent");
+            assert!(
+                allocate_unique_download_path(&symlinked_sub, &profile_dir, "clip.mp4").is_none()
+            );
+        }
 
         let p0 = allocate_unique_download_path(&downloads_dir, &profile_dir, "clip.mp4").unwrap();
         assert_eq!(p0, downloads_dir.join("clip.mp4"));

@@ -11,14 +11,18 @@ use bot_browser::backend::{
     PointerEventKind, PointerInputEvent,
 };
 use bot_browser::cdp::{CdpBridge, LoginFormSelectors, WsCdpTransport};
+use bot_browser::observer::{
+    adaptive_post_action_probe, capture_pre_action_baseline, PostActionProbe, PreActionBaseline,
+    FABUSHI_OBSERVER_BOOT_JS,
+};
 use bot_browser::orchestrator::{
     BotBrowserOrchestrator, ClickAssistResult, VaultFillResult, VaultListResult,
     VaultRequestCardResult,
 };
 use bot_browser::script_app::ScriptAppMetadata;
 use bot_browser::types::{
-    BotBrowserError, BrowserBackendKind, BrowserSnapshot, NormalizedOrigin, ReusePolicy,
-    SemanticLocator,
+    BotBrowserError, BrowserBackendKind, BrowserSnapshot, BrowserTransientEvent, NormalizedOrigin,
+    ReusePolicy, SemanticLocator,
 };
 use gpui_telegram_media::{
     compute_pcm_rms_level, decode_wav_pcm, encode_wav_i16, waveform_from_pcm_i16,
@@ -48,6 +52,9 @@ pub async fn execute_web_media_tool(
         "browser_click" => tool_browser_click(args, ctx).await,
         "browser_hover" => tool_browser_hover(args, ctx).await,
         "browser_type" => tool_browser_type(args, ctx).await,
+        "browser_select_option" => tool_browser_select_option(args, ctx).await,
+        "browser_batch" => tool_browser_batch(args, ctx).await,
+        "browser_evaluate" => tool_browser_evaluate(args, ctx).await,
         "browser_screenshot" => tool_browser_screenshot(args, ctx).await,
         "browser_press_key" => tool_browser_press_key(args, ctx).await,
         "browser_scroll" => tool_browser_scroll(args, ctx).await,
@@ -787,29 +794,93 @@ async fn emit_session_live_frame(
     takeover_reason: Option<String>,
     pre_captured_png: Option<Vec<u8>>,
 ) {
+    emit_session_live_frame_with_title(
+        sess,
+        known_url,
+        None,
+        status_label,
+        needs_takeover,
+        takeover_reason,
+        pre_captured_png,
+    )
+    .await;
+}
+
+async fn emit_session_live_frame_with_title(
+    sess: &Arc<BrowserAutomationSession>,
+    known_url: Option<&str>,
+    known_title: Option<&str>,
+    status_label: &str,
+    needs_takeover: bool,
+    takeover_reason: Option<String>,
+    pre_captured_png: Option<Vec<u8>>,
+) {
     let backend = sess.backend();
     let url = match known_url {
         Some(u) if !u.trim().is_empty() => u.to_string(),
-        _ => tokio::time::timeout(std::time::Duration::from_millis(800), backend.current_url())
+        _ => tokio::time::timeout(std::time::Duration::from_millis(600), backend.current_url())
             .await
             .ok()
             .and_then(|r| r.ok())
             .unwrap_or_default(),
     };
-    let title = tokio::time::timeout(std::time::Duration::from_millis(800), backend.page_title())
-        .await
-        .ok()
-        .and_then(|r| r.ok())
-        .unwrap_or_default();
+    let title = match known_title {
+        Some(t) if !t.trim().is_empty() => t.to_string(),
+        _ => tokio::time::timeout(std::time::Duration::from_millis(600), backend.page_title())
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or_default(),
+    };
     // Performance: when a live native CEF surface is attached (`cef_surface_target().is_some()`)
     // and we do not need a static takeover snapshot, the desktop UI renders directly from the
     // live CEF shared-memory framebuffer and discards `png_bytes`. Skip the expensive CDP
-    // PNG capture + 250ms retry sleep on every click/navigate!
-    let skip_png_capture =
-        pre_captured_png.is_none() && !needs_takeover && backend.cef_surface_target().is_some();
+    // PNG capture on every click/navigate!
+    let is_live_cef = backend.cef_surface_target().is_some();
+    if pre_captured_png.is_none() && !needs_takeover && is_live_cef {
+        sess.emit_frame_updated(url, title, Vec::new(), status_label, false, None);
+        return;
+    }
+
+    // For non-CEF backends (e.g. WKWebView / external CDP) on routine non-takeover actions,
+    // emit metadata immediately and capture the preview PNG asynchronously so we never add
+    // 250ms-5s of latency to every click/type/navigate step.
+    if pre_captured_png.is_none()
+        && !needs_takeover
+        && backend.backend_kind() != BrowserBackendKind::MockCdp
+    {
+        sess.emit_frame_updated(
+            url.clone(),
+            title.clone(),
+            Vec::new(),
+            status_label,
+            false,
+            None,
+        );
+        let sess_bg = Arc::clone(sess);
+        let backend_bg = Arc::clone(&backend);
+        let status_bg = status_label.to_string();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let png = tokio::time::timeout(
+                    std::time::Duration::from_millis(2000),
+                    backend_bg.capture_screenshot(),
+                )
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .unwrap_or_default();
+                if !png.is_empty() {
+                    sess_bg.emit_frame_updated(url, title, png, &status_bg, false, None);
+                }
+            });
+        }
+        return;
+    }
+
     let png_bytes = match pre_captured_png {
         Some(bytes) if !bytes.is_empty() => bytes,
-        _ if skip_png_capture => Vec::new(),
+        _ if backend.backend_kind() == BrowserBackendKind::MockCdp && !needs_takeover => Vec::new(),
         _ => {
             let first = tokio::time::timeout(
                 std::time::Duration::from_millis(2500),
@@ -822,8 +893,6 @@ async fn emit_session_live_frame(
             if !first.is_empty() {
                 first
             } else {
-                // Give the browser compositor a short beat after navigation to finish its first
-                // paint before falling back to an empty preview frame.
                 tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                 tokio::time::timeout(
                     std::time::Duration::from_millis(2500),
@@ -999,7 +1068,39 @@ fn parse_png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     Some((w, h))
 }
 
-fn format_snapshot_for_llm(snapshot: &BrowserSnapshot) -> String {
+fn format_transient_events_block(events: &[BrowserTransientEvent], header: &str) -> String {
+    if events.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    out.push_str(header);
+    out.push('\n');
+    for ev in events {
+        let icon = match ev.level.as_str() {
+            "error" => "❌",
+            "warning" => "⚠️",
+            "success" => "✅",
+            _ => "ℹ️",
+        };
+        let age_part = if ev.age_ms >= 1000 {
+            format!(" ({:.1}s ago)", ev.age_ms as f64 / 1000.0)
+        } else {
+            String::new()
+        };
+        out.push_str(&format!(
+            "- {icon} [{}/{}] {}{}\n",
+            ev.kind, ev.level, ev.text, age_part
+        ));
+    }
+    out
+}
+
+fn format_snapshot_inner(
+    snapshot: &BrowserSnapshot,
+    max_elements: usize,
+    max_text_chars: usize,
+    skip_transient_and_errors: bool,
+) -> String {
     let mut out = String::with_capacity(2048);
     out.push_str(&format!("URL: {}\n", snapshot.url));
     if !snapshot.title.is_empty() {
@@ -1011,11 +1112,29 @@ fn format_snapshot_for_llm(snapshot: &BrowserSnapshot) -> String {
             vp.width, vp.height, vp.device_pixel_ratio
         ));
     }
+    if !skip_transient_and_errors {
+        if let Some(ref dlg) = snapshot.active_dialog {
+            out.push_str(&format!("⚠️ Active Browser Dialog: {dlg}\n"));
+        }
+        if !snapshot.transient_events.is_empty() {
+            out.push_str(&format_transient_events_block(
+                &snapshot.transient_events,
+                "⚡ Transient / Alert Messages:",
+            ));
+        }
+        if !snapshot.inline_errors.is_empty() {
+            out.push_str("⚠️ Inline Validation Errors:\n");
+            for err in &snapshot.inline_errors {
+                out.push_str(&format!("- {err}\n"));
+            }
+        }
+    }
     let total = snapshot.interactive_elements.len();
+    let shown = total.min(max_elements);
     out.push_str(&format!(
-        "Interactive controls ({total}; prefer `ref_id` with browser_click / browser_hover / browser_type):\n"
+        "Interactive controls ({shown}/{total}; prefer `ref_id` with browser_click / browser_hover / browser_type / browser_select_option):\n"
     ));
-    for el in &snapshot.interactive_elements {
+    for el in snapshot.interactive_elements.iter().take(shown) {
         out.push_str("- [");
         out.push_str(&el.ref_id);
         out.push(']');
@@ -1047,21 +1166,39 @@ fn format_snapshot_for_llm(snapshot: &BrowserSnapshot) -> String {
         if el.disabled {
             out.push_str(" [disabled]");
         }
+        if el.readonly {
+            out.push_str(" [readonly]");
+        }
         if let Some(exp) = el.expanded {
             out.push_str(if exp { " [expanded]" } else { " [collapsed]" });
         }
         if el.selected == Some(true) {
             out.push_str(" [selected]");
         }
+        if !el.options.is_empty() {
+            let preview: Vec<&str> = el.options.iter().take(8).map(String::as_str).collect();
+            let extra = el.options.len().saturating_sub(8);
+            if extra > 0 {
+                out.push_str(&format!(" options={preview:?}(+{extra})"));
+            } else {
+                out.push_str(&format!(" options={preview:?}"));
+            }
+        }
         if let Some(rect) = &el.rect {
             let cx = (rect.x + rect.width / 2.0).round() as i64;
             let cy = (rect.y + rect.height / 2.0).round() as i64;
             out.push_str(&format!(" @({cx},{cy})"));
         }
-        if !el.selector.is_empty() {
+        if !el.selector.is_empty() && el.selector.len() <= 52 {
             out.push_str(&format!(" css={}", el.selector));
         }
         out.push('\n');
+    }
+    if total > shown {
+        out.push_str(&format!(
+            "... (+{} more controls; call browser_snapshot to inspect all)\n",
+            total - shown
+        ));
     }
     if !snapshot.recent_downloads.is_empty() {
         out.push_str("\nRecent browser downloads:\n");
@@ -1080,17 +1217,296 @@ fn format_snapshot_for_llm(snapshot: &BrowserSnapshot) -> String {
             out.push('\n');
         }
     }
-    if !snapshot.text_excerpt.trim().is_empty() {
+    let trimmed_text = snapshot.text_excerpt.trim();
+    if !trimmed_text.is_empty() && max_text_chars > 0 {
         out.push_str("\nPage text excerpt:\n");
-        out.push_str(snapshot.text_excerpt.trim());
+        let char_count = trimmed_text.chars().count();
+        if char_count <= max_text_chars {
+            out.push_str(trimmed_text);
+        } else {
+            let snippet: String = trimmed_text.chars().take(max_text_chars).collect();
+            out.push_str(&snippet);
+            out.push_str(&format!("\n... (+{} chars truncated)", char_count - max_text_chars));
+        }
     }
     out
+}
+
+fn format_snapshot_for_llm(snapshot: &BrowserSnapshot) -> String {
+    format_snapshot_inner(snapshot, usize::MAX, 12_000, false)
+}
+
+fn format_snapshot_compact_for_llm(
+    snapshot: &BrowserSnapshot,
+    max_elements: usize,
+    max_text_chars: usize,
+    skip_transient_and_errors: bool,
+) -> String {
+    format_snapshot_inner(snapshot, max_elements, max_text_chars, skip_transient_and_errors)
 }
 
 fn snapshot_to_tool_result(snapshot: &BrowserSnapshot) -> HermesToolResult {
     match serde_json::to_value(snapshot) {
         Ok(val) => HermesToolResult::ok("browser_snapshot", format_snapshot_for_llm(snapshot), Some(val)),
         Err(e) => HermesToolResult::err("browser_snapshot", format!("Failed serializing result: {e}")),
+    }
+}
+
+fn redact_single_text(redactor: &SecretRedactor, raw: &str) -> String {
+    let (clean, _) = redactor.redact_text(raw);
+    if clean != "[REDACTED]" && looks_like_secret_value(&clean) {
+        "[REDACTED]".to_string()
+    } else {
+        clean
+    }
+}
+
+fn redact_post_action_probe(probe: &mut PostActionProbe) {
+    let redactor = SecretRedactor::new();
+    if !probe.url.is_empty() {
+        probe.url = redact_url_for_trace(&probe.url);
+    }
+    for ev in &mut probe.events {
+        ev.text = redact_single_text(&redactor, &ev.text);
+    }
+    for err in &mut probe.inline_errors {
+        *err = redact_single_text(&redactor, err);
+    }
+    if let Some(ref mut val) = probe.active_element_value {
+        *val = redact_single_text(&redactor, val);
+    }
+}
+
+struct PostActionConfig {
+    initial_wait_ms: u64,
+    settle_budget_ms: u64,
+    pending_request_cap_ms: u64,
+    include_snapshot: bool,
+    auto_snapshot_on_change: bool,
+    max_elements: usize,
+    max_text_chars: usize,
+    typed_text: Option<String>,
+}
+
+struct PostActionFeedback {
+    output: String,
+    structured: Value,
+    url: Option<String>,
+    title: Option<String>,
+}
+
+async fn observe_after_browser_action(
+    backend: &Arc<dyn BrowserSessionBackend>,
+    action_summary: &str,
+    baseline: &PreActionBaseline,
+    cfg: PostActionConfig,
+    mut base_structured: Value,
+) -> PostActionFeedback {
+    let mut probe = adaptive_post_action_probe(
+        backend.as_ref(),
+        baseline.seq,
+        &baseline.url,
+        cfg.initial_wait_ms,
+        cfg.settle_budget_ms,
+        cfg.pending_request_cap_ms,
+    )
+    .await;
+    if let Some(ref mut p) = probe {
+        redact_post_action_probe(p);
+    }
+
+    let url_changed = probe
+        .as_ref()
+        .is_some_and(|p| !baseline.url.is_empty() && !p.url.is_empty() && p.url != baseline.url);
+    let overlay_changed = probe
+        .as_ref()
+        .is_some_and(|p| p.overlay_count != baseline.overlay_count);
+    let text_changed = probe.as_ref().is_some_and(|p| {
+        !baseline.text_hash.is_empty() && !p.text_hash.is_empty() && p.text_hash != baseline.text_hash
+    });
+    let has_new_events = probe.as_ref().is_some_and(|p| !p.events.is_empty());
+    let has_inline_errors = probe.as_ref().is_some_and(|p| !p.inline_errors.is_empty());
+
+    let want_snapshot = cfg.include_snapshot
+        || (cfg.auto_snapshot_on_change
+            && (has_new_events || has_inline_errors || url_changed || overlay_changed || text_changed));
+
+    let mut snapshot_opt: Option<BrowserSnapshot> = if want_snapshot {
+        match tokio::time::timeout(
+            std::time::Duration::from_millis(4000),
+            backend.snapshot_dom(),
+        )
+        .await
+        {
+            Ok(Ok(mut snap)) => {
+                redact_snapshot_for_observation(&mut snap);
+                Some(snap)
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    // Merge transient events from probe + snapshot (dedup by seq, keeping probe events first so
+    // even a toast that disappeared before snapshot_dom is preserved!).
+    let mut merged_events: Vec<BrowserTransientEvent> = Vec::new();
+    let mut seen_seqs = std::collections::HashSet::new();
+    if let Some(ref p) = probe {
+        for ev in &p.events {
+            if seen_seqs.insert(ev.seq) {
+                merged_events.push(ev.clone());
+            }
+        }
+    }
+    if let Some(ref snap) = snapshot_opt {
+        for ev in &snap.transient_events {
+            if (baseline.seq == 0 || ev.seq > baseline.seq) && seen_seqs.insert(ev.seq) {
+                merged_events.push(ev.clone());
+            }
+        }
+    }
+
+    let mut merged_inline_errors: Vec<String> = Vec::new();
+    if let Some(ref p) = probe {
+        for err in &p.inline_errors {
+            if !merged_inline_errors.contains(err) {
+                merged_inline_errors.push(err.clone());
+            }
+        }
+    }
+    if let Some(ref snap) = snapshot_opt {
+        for err in &snap.inline_errors {
+            if !merged_inline_errors.contains(err) {
+                merged_inline_errors.push(err.clone());
+            }
+        }
+    }
+
+    let active_dialog = snapshot_opt.as_ref().and_then(|s| s.active_dialog.clone());
+    let observed_url = snapshot_opt
+        .as_ref()
+        .map(|s| s.url.clone())
+        .filter(|u| !u.is_empty())
+        .or_else(|| probe.as_ref().map(|p| p.url.clone()).filter(|u| !u.is_empty()));
+    let observed_title = snapshot_opt
+        .as_ref()
+        .map(|s| s.title.clone())
+        .filter(|t| !t.is_empty())
+        .or_else(|| probe.as_ref().map(|p| p.title.clone()).filter(|t| !t.is_empty()));
+
+    let mut out = String::with_capacity(1024);
+    out.push_str(action_summary);
+    if url_changed {
+        if let Some(ref u) = observed_url {
+            out.push_str(&format!(" -> navigated to {u}"));
+        }
+    }
+    out.push('\n');
+
+    if let Some(ref dlg) = active_dialog {
+        out.push_str(&format!("⚠️ Active Browser Dialog: {dlg}\n"));
+    }
+    if !merged_events.is_empty() {
+        out.push_str(&format_transient_events_block(
+            &merged_events,
+            "⚡ Transient / Alert Messages (captured after action):",
+        ));
+    }
+    if !merged_inline_errors.is_empty() {
+        out.push_str("⚠️ Inline Validation Errors:\n");
+        for err in &merged_inline_errors {
+            out.push_str(&format!("- {err}\n"));
+        }
+    }
+
+    // For browser_type, detect readonly inputs or ignored typing immediately!
+    let mut input_warning: Option<String> = None;
+    if let (Some(expected_text), Some(p)) = (&cfg.typed_text, &probe) {
+        if p.active_element_readonly {
+            input_warning = Some(format!(
+                "⚠️ Active element (<{}>) is READONLY (current value={:?}). If this is a dropdown/combobox, use browser_select_option instead of browser_type.",
+                p.active_element_tag.as_deref().unwrap_or("input"),
+                p.active_element_value.as_deref().unwrap_or("")
+            ));
+        } else if let Some(ref cur_val) = p.active_element_value {
+            if !expected_text.is_empty()
+                && cur_val != expected_text
+                && !cur_val.contains(expected_text.as_str())
+                && !looks_like_secret_value(expected_text)
+            {
+                input_warning = Some(format!(
+                    "⚠️ Field value after typing is {:?} (expected {:?}). Verify formatting or use browser_select_option if this is a selector.",
+                    cur_val, expected_text
+                ));
+            }
+        }
+    }
+    if let Some(ref warn) = input_warning {
+        out.push_str(warn);
+        out.push('\n');
+    }
+
+    if let Some(ref mut snap) = snapshot_opt {
+        out.push('\n');
+        out.push_str(&format_snapshot_compact_for_llm(
+            snap,
+            cfg.max_elements,
+            cfg.max_text_chars,
+            true,
+        ));
+    } else if let Some(ref p) = probe {
+        if !p.url.is_empty() {
+            out.push_str(&format!("URL: {}\n", p.url));
+        }
+        if let Some(ref val) = p.active_element_value {
+            if cfg.typed_text.is_some() && input_warning.is_none() {
+                out.push_str(&format!("Active input value: {:?}\n", val));
+            }
+        }
+        if p.pending_requests > 0 {
+            out.push_str(&format!("Pending network requests: {}\n", p.pending_requests));
+        }
+    }
+
+    if let Value::Object(ref mut map) = base_structured {
+        if !merged_events.is_empty() {
+            if let Ok(ev_json) = serde_json::to_value(&merged_events) {
+                map.insert("transient_events".to_string(), ev_json);
+            }
+        }
+        if !merged_inline_errors.is_empty() {
+            map.insert("inline_errors".to_string(), json!(merged_inline_errors));
+        }
+        if let Some(ref dlg) = active_dialog {
+            map.insert("active_dialog".to_string(), json!(dlg));
+        }
+        if let Some(ref warn) = input_warning {
+            map.insert("input_warning".to_string(), json!(warn));
+        }
+        if let Some(ref u) = observed_url {
+            if !map.contains_key("url") {
+                map.insert("url".to_string(), json!(u));
+            }
+        }
+        if let Some(ref t) = observed_title {
+            if !map.contains_key("title") {
+                map.insert("title".to_string(), json!(t));
+            }
+        }
+        if let Some(ref snap) = snapshot_opt {
+            map.insert(
+                "snapshot_element_count".to_string(),
+                json!(snap.interactive_elements.len()),
+            );
+        }
+    }
+
+    PostActionFeedback {
+        output: out.trim_end().to_string(),
+        structured: base_structured,
+        url: observed_url,
+        title: observed_title,
     }
 }
 
@@ -1166,6 +1582,111 @@ fn is_sensitive_locator(locator: &SemanticLocator, raw_selector: Option<&str>) -
 }
 
 async fn tool_browser_navigate(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
+    let nav_action = args
+        .get("action")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "goto".to_string());
+    let include_snapshot = args
+        .get("include_snapshot")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+
+    if matches!(nav_action.as_str(), "back" | "forward" | "reload") {
+        if ctx.browser_sessions.is_some() {
+            let acquired = match resolve_and_lock_session("browser_navigate", &args, ctx, None).await {
+                Ok(a) => a,
+                Err(err_res) => return err_res,
+            };
+            let sess = acquired.session();
+            let gate_info = match sess.prepare_step("browser_navigate", None, None).await {
+                Ok(g) => g,
+                Err(e) => return HermesToolResult::err("browser_navigate", e.to_string()),
+            };
+            let backend = sess.backend();
+            let baseline = capture_pre_action_baseline(backend.as_ref()).await;
+            let start = Instant::now();
+            let op_res = match nav_action.as_str() {
+                "back" => backend.go_back().await,
+                "forward" => backend.go_forward().await,
+                "reload" => backend.reload().await,
+                _ => unreachable!(),
+            };
+            let elapsed_ms = start.elapsed().as_millis() as u64;
+            return match op_res {
+                Ok(()) => {
+                    let fb = observe_after_browser_action(
+                        &backend,
+                        &format!("Performed browser_navigate action '{nav_action}' ({elapsed_ms}ms)"),
+                        &baseline,
+                        PostActionConfig {
+                            initial_wait_ms: 80,
+                            settle_budget_ms: 400,
+                            pending_request_cap_ms: 900,
+                            include_snapshot,
+                            auto_snapshot_on_change: true,
+                            max_elements: 100,
+                            max_text_chars: 2400,
+                            typed_text: None,
+                        },
+                        json!({ "ok": true, "action": nav_action, "duration_ms": elapsed_ms }),
+                    )
+                    .await;
+                    let final_url = fb.url.clone().unwrap_or_default();
+                    sess.emit_step_completed(
+                        gate_info.step_index,
+                        "browser_navigate",
+                        elapsed_ms,
+                        None,
+                        (!final_url.is_empty()).then_some(final_url.clone()),
+                    );
+                    emit_session_live_frame_with_title(
+                        sess,
+                        (!final_url.is_empty()).then_some(final_url.as_str()),
+                        fb.title.as_deref(),
+                        "运行中 · 已切换页面",
+                        false,
+                        None,
+                        None,
+                    )
+                    .await;
+                    attach_resumed_context(
+                        HermesToolResult::ok("browser_navigate", fb.output, Some(fb.structured)),
+                        &gate_info,
+                    )
+                }
+                Err(e) => {
+                    sess.emit_step_failed(
+                        gate_info.step_index,
+                        "browser_navigate",
+                        elapsed_ms,
+                        e.to_string(),
+                    );
+                    HermesToolResult::err("browser_navigate", e.to_string())
+                }
+            };
+        }
+        let backend = match resolve_fallback_backend("browser_navigate", &args, ctx).await {
+            Ok(b) => b,
+            Err(err_res) => return err_res,
+        };
+        let op_res = match nav_action.as_str() {
+            "back" => backend.go_back().await,
+            "forward" => backend.go_forward().await,
+            "reload" => backend.reload().await,
+            _ => unreachable!(),
+        };
+        return match op_res {
+            Ok(()) => HermesToolResult::ok(
+                "browser_navigate",
+                format!("Performed browser_navigate action '{nav_action}'"),
+                Some(json!({ "ok": true, "action": nav_action })),
+            ),
+            Err(e) => HermesToolResult::err("browser_navigate", e.to_string()),
+        };
+    }
+
     let Some(url) = args.get("url").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
         return HermesToolResult::err("browser_navigate", "Missing required 'url'");
     };
@@ -1233,6 +1754,25 @@ async fn tool_browser_navigate(args: Value, ctx: &HermesToolContext) -> HermesTo
                         map.insert("url".to_string(), json!(redacted_url));
                     }
                 }
+                let base_val = val.unwrap_or_else(|| json!({ "ok": true, "url": redacted_url }));
+                let backend = sess.backend();
+                let fb = observe_after_browser_action(
+                    &backend,
+                    &format!("Navigated session '{}' to {}", sess.session_id(), redacted_url),
+                    &PreActionBaseline::default(),
+                    PostActionConfig {
+                        initial_wait_ms: 60,
+                        settle_budget_ms: 350,
+                        pending_request_cap_ms: 800,
+                        include_snapshot,
+                        auto_snapshot_on_change: true,
+                        max_elements: 100,
+                        max_text_chars: 2400,
+                        typed_text: None,
+                    },
+                    base_val,
+                )
+                .await;
                 sess.record_navigate(&final_url, elapsed_ms);
                 sess.emit_step_completed(
                     gate_info.step_index,
@@ -1241,24 +1781,18 @@ async fn tool_browser_navigate(args: Value, ctx: &HermesToolContext) -> HermesTo
                     None,
                     Some(final_url.clone()),
                 );
-                emit_session_live_frame(
+                emit_session_live_frame_with_title(
                     sess,
                     Some(&final_url),
+                    fb.title.as_deref(),
                     "运行中 · 已打开页面",
                     false,
                     None,
                     None,
                 )
                 .await;
-                let tool_res = HermesToolResult::ok(
-                    "browser_navigate",
-                    format!(
-                        "Navigated session '{}' to {}",
-                        sess.session_id(),
-                        redacted_url
-                    ),
-                    val,
-                );
+                let tool_res =
+                    HermesToolResult::ok("browser_navigate", fb.output, Some(fb.structured));
                 attach_resumed_context(tool_res, &gate_info)
             }
             Err(e) => {
@@ -1384,6 +1918,10 @@ async fn tool_browser_click(args: Value, ctx: &HermesToolContext) -> HermesToolR
     let effective_selector = selector.or(locator.css_selector.as_deref());
     let x = args.get("x").and_then(|v| v.as_f64());
     let y = args.get("y").and_then(|v| v.as_f64());
+    let include_snapshot = args
+        .get("include_snapshot")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
 
     if ctx.browser_sessions.is_some() {
         let acquired = match resolve_and_lock_session("browser_click", &args, ctx, None).await {
@@ -1396,6 +1934,8 @@ async fn tool_browser_click(args: Value, ctx: &HermesToolContext) -> HermesToolR
             Ok(g) => g,
             Err(e) => return HermesToolResult::err("browser_click", e.to_string()),
         };
+        let backend = sess.backend();
+        let baseline = capture_pre_action_baseline(backend.as_ref()).await;
         let start = Instant::now();
         let use_orch = matches!(sess.source(), SessionBackendSource::Orchestrator { .. })
             && (x.is_some()
@@ -1411,68 +1951,93 @@ async fn tool_browser_click(args: Value, ctx: &HermesToolContext) -> HermesToolR
                     }),
                 _ => unreachable!(),
             }
-        } else {
-            let backend = sess.backend();
-            if !locator.is_empty() {
-                backend.click_locator(&locator).await.and_then(|r| {
-                    serde_json::to_value(&r).map_err(|e| BotBrowserError::Cdp(e.to_string()))
+        } else if !locator.is_empty() {
+            backend.click_locator(&locator).await.and_then(|r| {
+                serde_json::to_value(&r).map_err(|e| BotBrowserError::Cdp(e.to_string()))
+            })
+        } else if let (Some(px), Some(py)) = (x, y) {
+            let _ = backend
+                .dispatch_pointer_event(PointerInputEvent {
+                    kind: PointerEventKind::Move,
+                    x: px,
+                    y: py,
+                    button: PointerButton::None,
+                    click_count: 0,
+                    delta_x: 0.0,
+                    delta_y: 0.0,
+                    modifiers: 0,
                 })
-            } else if let (Some(px), Some(py)) = (x, y) {
-                let _ = backend
-                    .dispatch_pointer_event(PointerInputEvent {
-                        kind: PointerEventKind::Move,
-                        x: px,
-                        y: py,
-                        button: PointerButton::None,
-                        click_count: 0,
-                        delta_x: 0.0,
-                        delta_y: 0.0,
-                        modifiers: 0,
-                    })
-                    .await;
-                match backend
-                    .dispatch_pointer_event(PointerInputEvent {
-                        kind: PointerEventKind::Down,
-                        x: px,
-                        y: py,
-                        button: PointerButton::Left,
-                        click_count: 1,
-                        delta_x: 0.0,
-                        delta_y: 0.0,
-                        modifiers: 0,
-                    })
-                    .await
-                {
-                    Ok(()) => {
-                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-                        backend
-                            .dispatch_pointer_event(PointerInputEvent {
-                                kind: PointerEventKind::Up,
-                                x: px,
-                                y: py,
-                                button: PointerButton::Left,
-                                click_count: 1,
-                                delta_x: 0.0,
-                                delta_y: 0.0,
-                                modifiers: 0,
-                            })
-                            .await
-                            .map(|()| {
-                                json!({ "ok": true, "operation": "click_coords", "x": px, "y": py })
-                            })
-                    }
-                    Err(e) => Err(e),
+                .await;
+            match backend
+                .dispatch_pointer_event(PointerInputEvent {
+                    kind: PointerEventKind::Down,
+                    x: px,
+                    y: py,
+                    button: PointerButton::Left,
+                    click_count: 1,
+                    delta_x: 0.0,
+                    delta_y: 0.0,
+                    modifiers: 0,
+                })
+                .await
+            {
+                Ok(()) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    backend
+                        .dispatch_pointer_event(PointerInputEvent {
+                            kind: PointerEventKind::Up,
+                            x: px,
+                            y: py,
+                            button: PointerButton::Left,
+                            click_count: 1,
+                            delta_x: 0.0,
+                            delta_y: 0.0,
+                            modifiers: 0,
+                        })
+                        .await
+                        .map(|()| {
+                            json!({ "ok": true, "operation": "click_coords", "x": px, "y": py })
+                        })
                 }
-            } else {
-                Err(BotBrowserError::Cdp(
-                    "Provide a ref_id / semantic locator / 'selector' or ('x', 'y')".to_string(),
-                ))
+                Err(e) => Err(e),
             }
+        } else {
+            Err(BotBrowserError::Cdp(
+                "Provide a ref_id / semantic locator / 'selector' or ('x', 'y')".to_string(),
+            ))
         };
         let elapsed_ms = start.elapsed().as_millis() as u64;
         return match click_res {
             Ok(val) => {
-                let page_url = sess.backend().current_url().await.ok();
+                let target_desc = opt_loc
+                    .as_ref()
+                    .map(|l| l.display_label())
+                    .or_else(|| {
+                        x.zip(y)
+                            .map(|(px, py)| format!("({:.0},{:.0})", px, py))
+                    })
+                    .unwrap_or_else(|| "target".to_string());
+                let fb = observe_after_browser_action(
+                    &backend,
+                    &format!("Clicked {target_desc} ({elapsed_ms}ms)"),
+                    &baseline,
+                    PostActionConfig {
+                        initial_wait_ms: 90,
+                        settle_budget_ms: 420,
+                        pending_request_cap_ms: 900,
+                        include_snapshot,
+                        auto_snapshot_on_change: true,
+                        max_elements: 80,
+                        max_text_chars: 1800,
+                        typed_text: None,
+                    },
+                    val,
+                )
+                .await;
+                let page_url = match fb.url.clone() {
+                    Some(u) if !u.is_empty() => Some(u),
+                    _ => backend.current_url().await.ok(),
+                };
                 if let Some(ref rec_loc) = opt_loc {
                     sess.record_click(page_url.clone(), rec_loc.clone(), elapsed_ms);
                 }
@@ -1483,18 +2048,18 @@ async fn tool_browser_click(args: Value, ctx: &HermesToolContext) -> HermesToolR
                     opt_loc,
                     page_url.clone(),
                 );
-                emit_session_live_frame(
+                emit_session_live_frame_with_title(
                     sess,
                     page_url.as_deref(),
+                    fb.title.as_deref(),
                     "浏览器运行中",
                     false,
                     None,
                     None,
                 )
                 .await;
-                let output = serde_json::to_string_pretty(&val).unwrap_or_default();
                 attach_resumed_context(
-                    HermesToolResult::ok("browser_click", output, Some(val)),
+                    HermesToolResult::ok("browser_click", fb.output, Some(fb.structured)),
                     &gate_info,
                 )
             }
@@ -1549,6 +2114,10 @@ async fn tool_browser_hover(args: Value, ctx: &HermesToolContext) -> HermesToolR
     let locator = parse_semantic_locator(&args, true);
     let x = args.get("x").and_then(|v| v.as_f64());
     let y = args.get("y").and_then(|v| v.as_f64());
+    let include_snapshot = args
+        .get("include_snapshot")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
 
     if ctx.browser_sessions.is_some() {
         let acquired = match resolve_and_lock_session("browser_hover", &args, ctx, None).await {
@@ -1561,8 +2130,9 @@ async fn tool_browser_hover(args: Value, ctx: &HermesToolContext) -> HermesToolR
             Ok(g) => g,
             Err(e) => return HermesToolResult::err("browser_hover", e.to_string()),
         };
-        let start = Instant::now();
         let backend = sess.backend();
+        let baseline = capture_pre_action_baseline(backend.as_ref()).await;
+        let start = Instant::now();
         let hover_res: Result<Value, BotBrowserError> = if !locator.is_empty() {
             backend.hover_locator(&locator).await.and_then(|r| {
                 serde_json::to_value(&r).map_err(|e| BotBrowserError::Cdp(e.to_string()))
@@ -1589,7 +2159,32 @@ async fn tool_browser_hover(args: Value, ctx: &HermesToolContext) -> HermesToolR
         let elapsed_ms = start.elapsed().as_millis() as u64;
         return match hover_res {
             Ok(val) => {
-                let page_url = sess.backend().current_url().await.ok();
+                let target_desc = opt_loc
+                    .as_ref()
+                    .map(|l| l.display_label())
+                    .or_else(|| x.zip(y).map(|(px, py)| format!("({:.0},{:.0})", px, py)))
+                    .unwrap_or_else(|| "target".to_string());
+                let fb = observe_after_browser_action(
+                    &backend,
+                    &format!("Hovered {target_desc} ({elapsed_ms}ms)"),
+                    &baseline,
+                    PostActionConfig {
+                        initial_wait_ms: 60,
+                        settle_budget_ms: 220,
+                        pending_request_cap_ms: 500,
+                        include_snapshot,
+                        auto_snapshot_on_change: true,
+                        max_elements: 80,
+                        max_text_chars: 1200,
+                        typed_text: None,
+                    },
+                    val,
+                )
+                .await;
+                let page_url = match fb.url.clone() {
+                    Some(u) if !u.is_empty() => Some(u),
+                    _ => backend.current_url().await.ok(),
+                };
                 sess.emit_step_completed(
                     gate_info.step_index,
                     "browser_hover",
@@ -1597,18 +2192,18 @@ async fn tool_browser_hover(args: Value, ctx: &HermesToolContext) -> HermesToolR
                     opt_loc,
                     page_url.clone(),
                 );
-                emit_session_live_frame(
+                emit_session_live_frame_with_title(
                     sess,
                     page_url.as_deref(),
+                    fb.title.as_deref(),
                     "浏览器运行中",
                     false,
                     None,
                     None,
                 )
                 .await;
-                let output = serde_json::to_string_pretty(&val).unwrap_or_default();
                 attach_resumed_context(
-                    HermesToolResult::ok("browser_hover", output, Some(val)),
+                    HermesToolResult::ok("browser_hover", fb.output, Some(fb.structured)),
                     &gate_info,
                 )
             }
@@ -1674,6 +2269,10 @@ async fn tool_browser_type(args: Value, ctx: &HermesToolContext) -> HermesToolRe
     let locator = parse_semantic_locator(&args, false);
     let effective_selector = selector.or(locator.css_selector.as_deref());
     let submit = args.get("submit").and_then(|v| v.as_bool()).unwrap_or(false);
+    let include_snapshot = args
+        .get("include_snapshot")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(submit);
     let param_hint = args
         .get("parameter_name_hint")
         .and_then(|v| v.as_str())
@@ -1705,6 +2304,8 @@ async fn tool_browser_type(args: Value, ctx: &HermesToolContext) -> HermesToolRe
             return HermesToolResult::err("browser_type", err_msg);
         }
 
+        let backend = sess.backend();
+        let baseline = capture_pre_action_baseline(backend.as_ref()).await;
         let use_orch = matches!(sess.source(), SessionBackendSource::Orchestrator { .. })
             && !has_non_css_semantic_fields(&locator);
 
@@ -1719,55 +2320,89 @@ async fn tool_browser_type(args: Value, ctx: &HermesToolContext) -> HermesToolRe
                     }),
                 _ => unreachable!(),
             }
-        } else {
-            let backend = sess.backend();
-            if !locator.is_empty() {
-                match backend.fill_locator(&locator, text, false).await {
-                    Ok(outcome) => {
-                        if submit {
-                            let _ = backend.press_key("Enter").await;
-                        }
-                        serde_json::to_value(&outcome)
-                            .map_err(|e| BotBrowserError::Cdp(e.to_string()))
-                    }
-                    Err(e) => Err(e),
-                }
-            } else {
-                let mut err_opt = None;
-                for ch in text.chars() {
-                    if let Err(e) = backend
-                        .dispatch_key_event(KeyInputEvent {
-                            kind: KeyEventKind::Char,
-                            key: ch.to_string(),
-                            code: None,
-                            text: Some(ch.to_string()),
-                            windows_virtual_key_code: None,
-                            modifiers: 0,
-                        })
-                        .await
-                    {
-                        err_opt = Some(e);
-                        break;
-                    }
-                }
-                if let Some(e) = err_opt {
-                    Err(e)
-                } else {
+        } else if !locator.is_empty() {
+            match backend.fill_locator(&locator, text, false).await {
+                Ok(outcome) => {
                     if submit {
                         let _ = backend.press_key("Enter").await;
                     }
-                    Ok(json!({
-                        "ok": true,
-                        "chars_typed": text.chars().count(),
-                        "submitted": submit
-                    }))
+                    serde_json::to_value(&outcome)
+                        .map_err(|e| BotBrowserError::Cdp(e.to_string()))
                 }
+                Err(e) => Err(e),
+            }
+        } else {
+            let mut err_opt = None;
+            for ch in text.chars() {
+                if let Err(e) = backend
+                    .dispatch_key_event(KeyInputEvent {
+                        kind: KeyEventKind::Char,
+                        key: ch.to_string(),
+                        code: None,
+                        text: Some(ch.to_string()),
+                        windows_virtual_key_code: None,
+                        modifiers: 0,
+                    })
+                    .await
+                {
+                    err_opt = Some(e);
+                    break;
+                }
+            }
+            if let Some(e) = err_opt {
+                Err(e)
+            } else {
+                if submit {
+                    let _ = backend.press_key("Enter").await;
+                }
+                Ok(json!({
+                    "ok": true,
+                    "chars_typed": text.chars().count(),
+                    "submitted": submit
+                }))
             }
         };
         let elapsed_ms = start.elapsed().as_millis() as u64;
         return match type_res {
             Ok(val) => {
-                let page_url = sess.backend().current_url().await.ok();
+                let target_desc = opt_loc
+                    .as_ref()
+                    .map(|l| l.display_label())
+                    .unwrap_or_else(|| "focused element".to_string());
+                let summary = if submit {
+                    format!(
+                        "Typed {} char(s) into {} and pressed Enter ({elapsed_ms}ms)",
+                        text.chars().count(),
+                        target_desc
+                    )
+                } else {
+                    format!(
+                        "Typed {} char(s) into {} ({elapsed_ms}ms)",
+                        text.chars().count(),
+                        target_desc
+                    )
+                };
+                let fb = observe_after_browser_action(
+                    &backend,
+                    &summary,
+                    &baseline,
+                    PostActionConfig {
+                        initial_wait_ms: if submit { 90 } else { 50 },
+                        settle_budget_ms: if submit { 420 } else { 180 },
+                        pending_request_cap_ms: if submit { 900 } else { 500 },
+                        include_snapshot,
+                        auto_snapshot_on_change: true,
+                        max_elements: 80,
+                        max_text_chars: 1400,
+                        typed_text: Some(text.to_string()),
+                    },
+                    val,
+                )
+                .await;
+                let page_url = match fb.url.clone() {
+                    Some(u) if !u.is_empty() => Some(u),
+                    _ => backend.current_url().await.ok(),
+                };
                 if let Some(ref rec_loc) = opt_loc {
                     sess.record_fill(
                         page_url.clone(),
@@ -1789,9 +2424,8 @@ async fn tool_browser_type(args: Value, ctx: &HermesToolContext) -> HermesToolRe
                     opt_loc,
                     page_url,
                 );
-                let output = serde_json::to_string_pretty(&val).unwrap_or_default();
                 attach_resumed_context(
-                    HermesToolResult::ok("browser_type", output, Some(val)),
+                    HermesToolResult::ok("browser_type", fb.output, Some(fb.structured)),
                     &gate_info,
                 )
             }
@@ -2058,6 +2692,10 @@ async fn tool_browser_press_key(args: Value, ctx: &HermesToolContext) -> HermesT
     else {
         return HermesToolResult::err("browser_press_key", "Missing required 'key'");
     };
+    let include_snapshot = args
+        .get("include_snapshot")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
 
     if ctx.browser_sessions.is_some() {
         let acquired = match resolve_and_lock_session("browser_press_key", &args, ctx, None).await {
@@ -2069,21 +2707,61 @@ async fn tool_browser_press_key(args: Value, ctx: &HermesToolContext) -> HermesT
             Ok(g) => g,
             Err(e) => return HermesToolResult::err("browser_press_key", e.to_string()),
         };
+        let backend = sess.backend();
+        let baseline = capture_pre_action_baseline(backend.as_ref()).await;
         let start = Instant::now();
-        let res = sess.backend().press_key(key).await;
+        let res = backend.press_key(key).await;
         let elapsed_ms = start.elapsed().as_millis() as u64;
         return match res {
             Ok(outcome) => {
-                let page_url = sess.backend().current_url().await.ok();
+                let base_val = serde_json::to_value(&outcome)
+                    .unwrap_or_else(|_| json!({ "ok": true, "operation": "press_key", "key": key }));
+                let is_submit_key = key.eq_ignore_ascii_case("enter")
+                    || key.eq_ignore_ascii_case("return")
+                    || key.eq_ignore_ascii_case("escape");
+                let fb = observe_after_browser_action(
+                    &backend,
+                    &format!("Pressed key '{key}' ({elapsed_ms}ms)"),
+                    &baseline,
+                    PostActionConfig {
+                        initial_wait_ms: if is_submit_key { 90 } else { 50 },
+                        settle_budget_ms: if is_submit_key { 400 } else { 180 },
+                        pending_request_cap_ms: if is_submit_key { 900 } else { 450 },
+                        include_snapshot,
+                        auto_snapshot_on_change: true,
+                        max_elements: 80,
+                        max_text_chars: 1600,
+                        typed_text: None,
+                    },
+                    base_val,
+                )
+                .await;
+                let page_url = match fb.url.clone() {
+                    Some(u) if !u.is_empty() => Some(u),
+                    _ => backend.current_url().await.ok(),
+                };
                 sess.record_press_key(page_url.clone(), key.to_string(), elapsed_ms);
                 sess.emit_step_completed(
                     gate_info.step_index,
                     "browser_press_key",
                     elapsed_ms,
                     None,
-                    page_url,
+                    page_url.clone(),
                 );
-                attach_resumed_context(serialize_tool_json("browser_press_key", &outcome), &gate_info)
+                emit_session_live_frame_with_title(
+                    sess,
+                    page_url.as_deref(),
+                    fb.title.as_deref(),
+                    "浏览器运行中",
+                    false,
+                    None,
+                    None,
+                )
+                .await;
+                attach_resumed_context(
+                    HermesToolResult::ok("browser_press_key", fb.output, Some(fb.structured)),
+                    &gate_info,
+                )
             }
             Err(e) => {
                 sess.emit_step_failed(
@@ -2110,6 +2788,10 @@ async fn tool_browser_press_key(args: Value, ctx: &HermesToolContext) -> HermesT
 async fn tool_browser_scroll(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
     let delta_x = args.get("delta_x").and_then(|v| v.as_f64()).unwrap_or(0.0);
     let delta_y = args.get("delta_y").and_then(|v| v.as_f64()).unwrap_or(400.0);
+    let include_snapshot = args
+        .get("include_snapshot")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
 
     if ctx.browser_sessions.is_some() {
         let acquired = match resolve_and_lock_session("browser_scroll", &args, ctx, None).await {
@@ -2121,12 +2803,36 @@ async fn tool_browser_scroll(args: Value, ctx: &HermesToolContext) -> HermesTool
             Ok(g) => g,
             Err(e) => return HermesToolResult::err("browser_scroll", e.to_string()),
         };
+        let backend = sess.backend();
+        let baseline = capture_pre_action_baseline(backend.as_ref()).await;
         let start = Instant::now();
-        let res = sess.backend().scroll(delta_x, delta_y).await;
+        let res = backend.scroll(delta_x, delta_y).await;
         let elapsed_ms = start.elapsed().as_millis() as u64;
         return match res {
             Ok(outcome) => {
-                let page_url = sess.backend().current_url().await.ok();
+                let base_val = serde_json::to_value(&outcome)
+                    .unwrap_or_else(|_| json!({ "ok": true, "operation": "scroll", "delta_x": delta_x, "delta_y": delta_y }));
+                let fb = observe_after_browser_action(
+                    &backend,
+                    &format!("Scrolled by ({delta_x:.0}, {delta_y:.0}) ({elapsed_ms}ms)"),
+                    &baseline,
+                    PostActionConfig {
+                        initial_wait_ms: 60,
+                        settle_budget_ms: 200,
+                        pending_request_cap_ms: 450,
+                        include_snapshot,
+                        auto_snapshot_on_change: true,
+                        max_elements: 80,
+                        max_text_chars: 1400,
+                        typed_text: None,
+                    },
+                    base_val,
+                )
+                .await;
+                let page_url = match fb.url.clone() {
+                    Some(u) if !u.is_empty() => Some(u),
+                    _ => backend.current_url().await.ok(),
+                };
                 sess.record_scroll(page_url.clone(), delta_x, delta_y, elapsed_ms);
                 sess.emit_step_completed(
                     gate_info.step_index,
@@ -2135,7 +2841,10 @@ async fn tool_browser_scroll(args: Value, ctx: &HermesToolContext) -> HermesTool
                     None,
                     page_url,
                 );
-                attach_resumed_context(serialize_tool_json("browser_scroll", &outcome), &gate_info)
+                attach_resumed_context(
+                    HermesToolResult::ok("browser_scroll", fb.output, Some(fb.structured)),
+                    &gate_info,
+                )
             }
             Err(e) => {
                 sess.emit_step_failed(
@@ -2161,10 +2870,41 @@ async fn tool_browser_scroll(args: Value, ctx: &HermesToolContext) -> HermesTool
 
 async fn tool_browser_wait_for(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
     let locator = parse_semantic_locator(&args, true);
-    if locator.is_empty() {
+    let selector_gone = args
+        .get("selector_gone")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let text_contains = args
+        .get("text_contains")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let text_absent = args
+        .get("text_absent")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let url_contains = args
+        .get("url_contains")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let url_changed_from = args
+        .get("url_changed_from")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let has_page_conditions = selector_gone.is_some()
+        || text_contains.is_some()
+        || text_absent.is_some()
+        || url_contains.is_some()
+        || url_changed_from.is_some();
+
+    if locator.is_empty() && !has_page_conditions {
         return HermesToolResult::err(
             "browser_wait_for",
-            "Provide a ref_id, semantic locator (test_id, aria_label, role, text_anchor/text, name_attr), or selector",
+            "Provide a ref_id, semantic locator, selector, or condition (selector_gone, text_contains, text_absent, url_contains, url_changed_from)",
         );
     }
     let timeout_ms = args
@@ -2172,6 +2912,14 @@ async fn tool_browser_wait_for(args: Value, ctx: &HermesToolContext) -> HermesTo
         .and_then(|v| v.as_u64())
         .unwrap_or(5_000)
         .clamp(50, 30_000);
+    let abort_on_toast_error = args
+        .get("abort_on_toast_error")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let include_snapshot = args
+        .get("include_snapshot")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
 
     if ctx.browser_sessions.is_some() {
         let acquired = match resolve_and_lock_session("browser_wait_for", &args, ctx, None).await {
@@ -2179,19 +2927,213 @@ async fn tool_browser_wait_for(args: Value, ctx: &HermesToolContext) -> HermesTo
             Err(err_res) => return err_res,
         };
         let sess = acquired.session();
+        let opt_loc = (!locator.is_empty()).then(|| locator.clone());
         let gate_info = match sess
-            .prepare_step("browser_wait_for", Some(locator.clone()), None)
+            .prepare_step("browser_wait_for", opt_loc.clone(), None)
             .await
         {
             Ok(g) => g,
             Err(e) => return HermesToolResult::err("browser_wait_for", e.to_string()),
         };
+        let backend = sess.backend();
+        let baseline = capture_pre_action_baseline(backend.as_ref()).await;
         let start = Instant::now();
-        let res = sess.backend().wait_for_locator(&locator, timeout_ms).await;
+
+        if has_page_conditions {
+            let deadline = Instant::now() + std::time::Duration::from_millis(timeout_ms);
+            let sel_present = locator.css_selector.as_deref();
+            loop {
+                match sess
+                    .passive_observe_page_since(
+                        sel_present,
+                        selector_gone,
+                        text_contains,
+                        text_absent,
+                        None,
+                        baseline.seq,
+                    )
+                    .await
+                {
+                    Ok(obs) => {
+                        let cond_ok = sel_present.is_none_or(|_| obs.selector_present == Some(true))
+                            && selector_gone.is_none_or(|_| obs.selector_gone == Some(true))
+                            && text_contains.is_none_or(|_| obs.text_contains == Some(true))
+                            && text_absent.is_none_or(|_| obs.text_absent == Some(true))
+                            && url_contains.is_none_or(|needle| obs.url.contains(needle))
+                            && url_changed_from.is_none_or(|prev| obs.url != prev);
+
+                        let err_toasts: Vec<BrowserTransientEvent> = obs
+                            .transient_events
+                            .iter()
+                            .filter(|e| e.is_error_or_warning())
+                            .cloned()
+                            .collect();
+
+                        if cond_ok {
+                            let elapsed_ms = start.elapsed().as_millis() as u64;
+                            let fb = observe_after_browser_action(
+                                &backend,
+                                &format!("Wait condition matched ({elapsed_ms}ms)"),
+                                &baseline,
+                                PostActionConfig {
+                                    initial_wait_ms: 0,
+                                    settle_budget_ms: 0,
+                                    pending_request_cap_ms: 0,
+                                    include_snapshot,
+                                    auto_snapshot_on_change: false,
+                                    max_elements: 80,
+                                    max_text_chars: 1800,
+                                    typed_text: None,
+                                },
+                                json!({
+                                    "ok": true,
+                                    "operation": "wait_for_condition",
+                                    "matched": true,
+                                    "duration_ms": elapsed_ms,
+                                    "url": obs.url,
+                                }),
+                            )
+                            .await;
+                            sess.emit_step_completed(
+                                gate_info.step_index,
+                                "browser_wait_for",
+                                elapsed_ms,
+                                opt_loc,
+                                Some(obs.url.clone()),
+                            );
+                            return attach_resumed_context(
+                                HermesToolResult::ok(
+                                    "browser_wait_for",
+                                    fb.output,
+                                    Some(fb.structured),
+                                ),
+                                &gate_info,
+                            );
+                        }
+
+                        if abort_on_toast_error && !err_toasts.is_empty() {
+                            let elapsed_ms = start.elapsed().as_millis() as u64;
+                            let toast_summary = err_toasts
+                                .iter()
+                                .map(|e| e.text.as_str())
+                                .collect::<Vec<_>>()
+                                .join("; ");
+                            let fb = observe_after_browser_action(
+                                &backend,
+                                &format!(
+                                    "Wait aborted early ({elapsed_ms}ms): page emitted transient alert/error: {toast_summary}"
+                                ),
+                                &baseline,
+                                PostActionConfig {
+                                    initial_wait_ms: 0,
+                                    settle_budget_ms: 0,
+                                    pending_request_cap_ms: 0,
+                                    include_snapshot,
+                                    auto_snapshot_on_change: false,
+                                    max_elements: 80,
+                                    max_text_chars: 1600,
+                                    typed_text: None,
+                                },
+                                json!({
+                                    "ok": true,
+                                    "operation": "wait_for_condition",
+                                    "matched": false,
+                                    "aborted_on_toast_error": true,
+                                    "duration_ms": elapsed_ms,
+                                    "url": obs.url,
+                                    "transient_events": err_toasts,
+                                }),
+                            )
+                            .await;
+                            sess.emit_step_completed(
+                                gate_info.step_index,
+                                "browser_wait_for",
+                                elapsed_ms,
+                                opt_loc,
+                                Some(obs.url.clone()),
+                            );
+                            return attach_resumed_context(
+                                HermesToolResult::ok(
+                                    "browser_wait_for",
+                                    fb.output,
+                                    Some(fb.structured),
+                                ),
+                                &gate_info,
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        let elapsed_ms = start.elapsed().as_millis() as u64;
+                        sess.emit_step_failed(
+                            gate_info.step_index,
+                            "browser_wait_for",
+                            elapsed_ms,
+                            e.to_string(),
+                        );
+                        return HermesToolResult::err("browser_wait_for", e.to_string());
+                    }
+                }
+                if Instant::now() >= deadline {
+                    let elapsed_ms = start.elapsed().as_millis() as u64;
+                    let fb = observe_after_browser_action(
+                        &backend,
+                        &format!("Timed out after {elapsed_ms}ms waiting for browser condition"),
+                        &baseline,
+                        PostActionConfig {
+                            initial_wait_ms: 0,
+                            settle_budget_ms: 0,
+                            pending_request_cap_ms: 0,
+                            include_snapshot,
+                            auto_snapshot_on_change: false,
+                            max_elements: 60,
+                            max_text_chars: 1200,
+                            typed_text: None,
+                        },
+                        json!({ "ok": false, "timed_out": true, "duration_ms": elapsed_ms }),
+                    )
+                    .await;
+                    sess.emit_step_failed(
+                        gate_info.step_index,
+                        "browser_wait_for",
+                        elapsed_ms,
+                        "condition wait timed out".to_string(),
+                    );
+                    return HermesToolResult::err("browser_wait_for", fb.output);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(160)).await;
+            }
+        }
+
+        let res = backend.wait_for_locator(&locator, timeout_ms).await;
         let elapsed_ms = start.elapsed().as_millis() as u64;
         return match res {
             Ok(outcome) => {
-                let page_url = sess.backend().current_url().await.ok();
+                let base_val = serde_json::to_value(&outcome)
+                    .unwrap_or_else(|_| json!({ "ok": true, "operation": "wait_for" }));
+                let fb = observe_after_browser_action(
+                    &backend,
+                    &format!(
+                        "Located {} ({elapsed_ms}ms)",
+                        locator.display_label()
+                    ),
+                    &baseline,
+                    PostActionConfig {
+                        initial_wait_ms: 0,
+                        settle_budget_ms: 0,
+                        pending_request_cap_ms: 0,
+                        include_snapshot,
+                        auto_snapshot_on_change: true,
+                        max_elements: 80,
+                        max_text_chars: 1600,
+                        typed_text: None,
+                    },
+                    base_val,
+                )
+                .await;
+                let page_url = match fb.url.clone() {
+                    Some(u) if !u.is_empty() => Some(u),
+                    _ => backend.current_url().await.ok(),
+                };
                 sess.record_wait_for(page_url.clone(), locator.clone(), timeout_ms, elapsed_ms);
                 sess.emit_step_completed(
                     gate_info.step_index,
@@ -2200,16 +3142,37 @@ async fn tool_browser_wait_for(args: Value, ctx: &HermesToolContext) -> HermesTo
                     Some(locator),
                     page_url,
                 );
-                attach_resumed_context(serialize_tool_json("browser_wait_for", &outcome), &gate_info)
+                attach_resumed_context(
+                    HermesToolResult::ok("browser_wait_for", fb.output, Some(fb.structured)),
+                    &gate_info,
+                )
             }
             Err(e) => {
+                // Capture any transient error/warning toast that explains WHY the locator never appeared!
+                let extra_fb = observe_after_browser_action(
+                    &backend,
+                    &format!("Wait failed: {e}"),
+                    &baseline,
+                    PostActionConfig {
+                        initial_wait_ms: 0,
+                        settle_budget_ms: 0,
+                        pending_request_cap_ms: 0,
+                        include_snapshot: false,
+                        auto_snapshot_on_change: false,
+                        max_elements: 0,
+                        max_text_chars: 0,
+                        typed_text: None,
+                    },
+                    json!({ "ok": false }),
+                )
+                .await;
                 sess.emit_step_failed(
                     gate_info.step_index,
                     "browser_wait_for",
                     elapsed_ms,
                     e.to_string(),
                 );
-                HermesToolResult::err("browser_wait_for", e.to_string())
+                HermesToolResult::err("browser_wait_for", extra_fb.output)
             }
         };
     }
@@ -2218,9 +3181,872 @@ async fn tool_browser_wait_for(args: Value, ctx: &HermesToolContext) -> HermesTo
         Ok(b) => b,
         Err(err_res) => return err_res,
     };
+    if locator.is_empty() {
+        return HermesToolResult::err(
+            "browser_wait_for",
+            "Condition-only wait requires an attached browser session; provide a locator or attach a session",
+        );
+    }
     match backend.wait_for_locator(&locator, timeout_ms).await {
         Ok(outcome) => serialize_tool_json("browser_wait_for", &outcome),
         Err(e) => HermesToolResult::err("browser_wait_for", e.to_string()),
+    }
+}
+
+async fn tool_browser_select_option(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
+    let locator = parse_semantic_locator(&args, false);
+    let selector = args
+        .get("selector")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let option_unified = args
+        .get("option")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let label = args
+        .get("label")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(option_unified);
+    let value = args
+        .get("value")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(option_unified);
+    let index = args.get("index").and_then(|v| v.as_u64()).map(|n| n as usize);
+    let include_snapshot = args
+        .get("include_snapshot")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+
+    if locator.is_empty() {
+        return HermesToolResult::err(
+            "browser_select_option",
+            "Provide a ref_id, semantic locator (test_id, aria_label, role, text_anchor, name_attr), or selector identifying the select/dropdown control",
+        );
+    }
+    if label.is_none() && value.is_none() && index.is_none() {
+        return HermesToolResult::err(
+            "browser_select_option",
+            "Provide 'option' (or 'label', 'value', or 'index') specifying which dropdown item to select",
+        );
+    }
+    if is_sensitive_locator(&locator, selector) {
+        return HermesToolResult::err(
+            "browser_select_option",
+            "Refusing to manipulate sensitive credential field via browser_select_option.",
+        );
+    }
+
+    if ctx.browser_sessions.is_some() {
+        let acquired =
+            match resolve_and_lock_session("browser_select_option", &args, ctx, None).await {
+                Ok(a) => a,
+                Err(err_res) => return err_res,
+            };
+        let sess = acquired.session();
+        let gate_info = match sess
+            .prepare_step("browser_select_option", Some(locator.clone()), None)
+            .await
+        {
+            Ok(g) => g,
+            Err(e) => return HermesToolResult::err("browser_select_option", e.to_string()),
+        };
+        let backend = sess.backend();
+        let baseline = capture_pre_action_baseline(backend.as_ref()).await;
+        let start = Instant::now();
+        let res = backend
+            .select_option_locator(&locator, label, value, index)
+            .await;
+        let elapsed_ms = start.elapsed().as_millis() as u64;
+        return match res {
+            Ok(outcome) => {
+                let chosen = outcome
+                    .extracted_text
+                    .clone()
+                    .or_else(|| label.map(ToString::to_string))
+                    .or_else(|| value.map(ToString::to_string))
+                    .or_else(|| index.map(|i| format!("#{i}")))
+                    .unwrap_or_default();
+                let base_val = serde_json::to_value(&outcome)
+                    .unwrap_or_else(|_| json!({ "ok": true, "operation": "select_option", "selected": chosen }));
+                let fb = observe_after_browser_action(
+                    &backend,
+                    &format!(
+                        "Selected {:?} on {} ({elapsed_ms}ms)",
+                        chosen,
+                        locator.display_label()
+                    ),
+                    &baseline,
+                    PostActionConfig {
+                        initial_wait_ms: 90,
+                        settle_budget_ms: 380,
+                        pending_request_cap_ms: 900,
+                        include_snapshot,
+                        auto_snapshot_on_change: true,
+                        max_elements: 80,
+                        max_text_chars: 1800,
+                        typed_text: None,
+                    },
+                    base_val,
+                )
+                .await;
+                let page_url = match fb.url.clone() {
+                    Some(u) if !u.is_empty() => Some(u),
+                    _ => backend.current_url().await.ok(),
+                };
+                sess.record_click(page_url.clone(), locator.clone(), elapsed_ms);
+                sess.emit_step_completed(
+                    gate_info.step_index,
+                    "browser_select_option",
+                    elapsed_ms,
+                    Some(locator),
+                    page_url.clone(),
+                );
+                emit_session_live_frame_with_title(
+                    sess,
+                    page_url.as_deref(),
+                    fb.title.as_deref(),
+                    "浏览器运行中",
+                    false,
+                    None,
+                    None,
+                )
+                .await;
+                attach_resumed_context(
+                    HermesToolResult::ok("browser_select_option", fb.output, Some(fb.structured)),
+                    &gate_info,
+                )
+            }
+            Err(e) => {
+                sess.emit_step_failed(
+                    gate_info.step_index,
+                    "browser_select_option",
+                    elapsed_ms,
+                    e.to_string(),
+                );
+                HermesToolResult::err("browser_select_option", e.to_string())
+            }
+        };
+    }
+
+    let backend = match resolve_fallback_backend("browser_select_option", &args, ctx).await {
+        Ok(b) => b,
+        Err(err_res) => return err_res,
+    };
+    match backend
+        .select_option_locator(&locator, label, value, index)
+        .await
+    {
+        Ok(outcome) => serialize_tool_json("browser_select_option", &outcome),
+        Err(e) => HermesToolResult::err("browser_select_option", e.to_string()),
+    }
+}
+
+async fn tool_browser_batch(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
+    let Some(actions) = args.get("actions").and_then(|v| v.as_array()) else {
+        return HermesToolResult::err("browser_batch", "Missing required 'actions' array");
+    };
+    if actions.is_empty() {
+        return HermesToolResult::err("browser_batch", "'actions' array must not be empty");
+    }
+    if actions.len() > 15 {
+        return HermesToolResult::err(
+            "browser_batch",
+            "Too many actions in a single browser_batch (max 15)",
+        );
+    }
+    let stop_on_toast_error = args
+        .get("stop_on_toast_error")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let stop_on_navigation = args
+        .get("stop_on_navigation")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let include_snapshot = args
+        .get("include_snapshot")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+
+    let (backend, sess_opt, gate_opt) = if ctx.browser_sessions.is_some() {
+        let acquired = match resolve_and_lock_session("browser_batch", &args, ctx, None).await {
+            Ok(a) => a,
+            Err(err_res) => return err_res,
+        };
+        let sess = Arc::clone(acquired.session());
+        let gate_info = match sess.prepare_step("browser_batch", None, None).await {
+            Ok(g) => g,
+            Err(e) => return HermesToolResult::err("browser_batch", e.to_string()),
+        };
+        let backend = sess.backend();
+        (backend, Some((acquired, sess)), Some(gate_info))
+    } else {
+        let backend = match resolve_fallback_backend("browser_batch", &args, ctx).await {
+            Ok(b) => b,
+            Err(err_res) => return err_res,
+        };
+        (backend, None, None)
+    };
+
+    let overall_start = Instant::now();
+    let initial_baseline = capture_pre_action_baseline(backend.as_ref()).await;
+    let mut cur_seq = initial_baseline.seq;
+    let mut cur_url = initial_baseline.url.clone();
+    let mut step_logs: Vec<Value> = Vec::with_capacity(actions.len());
+    let mut all_events: Vec<BrowserTransientEvent> = Vec::new();
+    let mut seen_event_seqs = std::collections::HashSet::new();
+    let mut stopped_reason: Option<String> = None;
+    let mut last_action_was_click_like = false;
+
+    for (idx, step) in actions.iter().enumerate() {
+        let kind = step
+            .get("action")
+            .or_else(|| step.get("type"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let step_start = Instant::now();
+        let mut step_desc = kind.clone();
+        let step_res: Result<String, String> = match kind.as_str() {
+            "click" => {
+                last_action_was_click_like = true;
+                let loc = parse_semantic_locator(step, true);
+                let x = step.get("x").and_then(|v| v.as_f64());
+                let y = step.get("y").and_then(|v| v.as_f64());
+                if !loc.is_empty() {
+                    step_desc = format!("click {}", loc.display_label());
+                    match backend.click_locator(&loc).await {
+                        Ok(_) => {
+                            if let Some((_, ref sess)) = sess_opt {
+                                sess.record_click(
+                                    (!cur_url.is_empty()).then(|| cur_url.clone()),
+                                    loc,
+                                    step_start.elapsed().as_millis() as u64,
+                                );
+                            }
+                            Ok("clicked".to_string())
+                        }
+                        Err(e) => Err(e.to_string()),
+                    }
+                } else if let (Some(px), Some(py)) = (x, y) {
+                    step_desc = format!("click ({px:.0},{py:.0})");
+                    let _ = backend
+                        .dispatch_pointer_event(PointerInputEvent {
+                            kind: PointerEventKind::Move,
+                            x: px,
+                            y: py,
+                            button: PointerButton::None,
+                            click_count: 0,
+                            delta_x: 0.0,
+                            delta_y: 0.0,
+                            modifiers: 0,
+                        })
+                        .await;
+                    match backend
+                        .dispatch_pointer_event(PointerInputEvent {
+                            kind: PointerEventKind::Down,
+                            x: px,
+                            y: py,
+                            button: PointerButton::Left,
+                            click_count: 1,
+                            delta_x: 0.0,
+                            delta_y: 0.0,
+                            modifiers: 0,
+                        })
+                        .await
+                    {
+                        Ok(()) => {
+                            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                            backend
+                                .dispatch_pointer_event(PointerInputEvent {
+                                    kind: PointerEventKind::Up,
+                                    x: px,
+                                    y: py,
+                                    button: PointerButton::Left,
+                                    click_count: 1,
+                                    delta_x: 0.0,
+                                    delta_y: 0.0,
+                                    modifiers: 0,
+                                })
+                                .await
+                                .map(|()| "clicked".to_string())
+                                .map_err(|e| e.to_string())
+                        }
+                        Err(e) => Err(e.to_string()),
+                    }
+                } else {
+                    Err("click step requires a locator or (x, y)".to_string())
+                }
+            }
+            "type" | "fill" => {
+                let text = step
+                    .get("text")
+                    .or_else(|| step.get("value"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let submit = step.get("submit").and_then(|v| v.as_bool()).unwrap_or(false);
+                last_action_was_click_like = submit;
+                let loc = parse_semantic_locator(step, false);
+                let raw_sel = step.get("selector").and_then(|v| v.as_str());
+                if is_sensitive_locator(&loc, raw_sel) {
+                    Err("Refusing to type into sensitive password/OTP/token field in browser_batch; use vault_request_card / vault_fill.".to_string())
+                } else if !loc.is_empty() {
+                    step_desc = format!("type into {}", loc.display_label());
+                    match backend.fill_locator(&loc, text, false).await {
+                        Ok(_) => {
+                            if submit {
+                                let _ = backend.press_key("Enter").await;
+                            }
+                            if let Some((_, ref sess)) = sess_opt {
+                                sess.record_fill(
+                                    (!cur_url.is_empty()).then(|| cur_url.clone()),
+                                    loc,
+                                    text,
+                                    false,
+                                    None,
+                                    None,
+                                    step_start.elapsed().as_millis() as u64,
+                                );
+                            }
+                            Ok(format!("typed {} char(s)", text.chars().count()))
+                        }
+                        Err(e) => Err(e.to_string()),
+                    }
+                } else {
+                    Err("type step requires a locator (ref_id / selector / aria_label / name_attr)".to_string())
+                }
+            }
+            "select" | "select_option" => {
+                last_action_was_click_like = true;
+                let loc = parse_semantic_locator(step, false);
+                let raw_sel = step.get("selector").and_then(|v| v.as_str());
+                let opt_u = step
+                    .get("option")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let lbl = step
+                    .get("label")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or(opt_u);
+                let val = step
+                    .get("value")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or(opt_u);
+                let index = step.get("index").and_then(|v| v.as_u64()).map(|n| n as usize);
+                if is_sensitive_locator(&loc, raw_sel) {
+                    Err("Refusing to manipulate sensitive field in browser_batch.".to_string())
+                } else if loc.is_empty() {
+                    Err("select step requires a locator".to_string())
+                } else if lbl.is_none() && val.is_none() && index.is_none() {
+                    Err("select step requires 'option', 'label', 'value', or 'index'".to_string())
+                } else {
+                    step_desc = format!(
+                        "select {:?} on {}",
+                        lbl.or(val).unwrap_or("#index"),
+                        loc.display_label()
+                    );
+                    match backend.select_option_locator(&loc, lbl, val, index).await {
+                        Ok(outcome) => {
+                            if let Some((_, ref sess)) = sess_opt {
+                                sess.record_click(
+                                    (!cur_url.is_empty()).then(|| cur_url.clone()),
+                                    loc,
+                                    step_start.elapsed().as_millis() as u64,
+                                );
+                            }
+                            Ok(format!(
+                                "selected {}",
+                                outcome.extracted_text.unwrap_or_else(|| "option".to_string())
+                            ))
+                        }
+                        Err(e) => Err(e.to_string()),
+                    }
+                }
+            }
+            "press_key" => {
+                let key = step
+                    .get("key")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                last_action_was_click_like = key.eq_ignore_ascii_case("enter")
+                    || key.eq_ignore_ascii_case("return")
+                    || key.eq_ignore_ascii_case("escape");
+                if key.is_empty() {
+                    Err("press_key step requires 'key'".to_string())
+                } else {
+                    step_desc = format!("press_key {key}");
+                    match backend.press_key(key).await {
+                        Ok(_) => {
+                            if let Some((_, ref sess)) = sess_opt {
+                                sess.record_press_key(
+                                    (!cur_url.is_empty()).then(|| cur_url.clone()),
+                                    key.to_string(),
+                                    step_start.elapsed().as_millis() as u64,
+                                );
+                            }
+                            Ok(format!("pressed {key}"))
+                        }
+                        Err(e) => Err(e.to_string()),
+                    }
+                }
+            }
+            "hover" => {
+                last_action_was_click_like = false;
+                let loc = parse_semantic_locator(step, true);
+                if loc.is_empty() {
+                    Err("hover step requires a locator".to_string())
+                } else {
+                    step_desc = format!("hover {}", loc.display_label());
+                    backend
+                        .hover_locator(&loc)
+                        .await
+                        .map(|_| "hovered".to_string())
+                        .map_err(|e| e.to_string())
+                }
+            }
+            "scroll" => {
+                last_action_was_click_like = false;
+                let dx = step.get("delta_x").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let dy = step.get("delta_y").and_then(|v| v.as_f64()).unwrap_or(400.0);
+                step_desc = format!("scroll ({dx:.0},{dy:.0})");
+                backend
+                    .scroll(dx, dy)
+                    .await
+                    .map(|_| "scrolled".to_string())
+                    .map_err(|e| e.to_string())
+            }
+            "wait" => {
+                last_action_was_click_like = false;
+                let ms = step
+                    .get("ms")
+                    .or_else(|| step.get("timeout_ms"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(200)
+                    .clamp(10, 3_000);
+                step_desc = format!("wait {ms}ms");
+                tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                Ok(format!("waited {ms}ms"))
+            }
+            other => Err(format!(
+                "Unsupported batch action '{other}'; use click, type, select, press_key, hover, scroll, or wait"
+            )),
+        };
+
+        let step_ms = step_start.elapsed().as_millis() as u64;
+        match step_res {
+            Ok(detail) => {
+                step_logs.push(json!({
+                    "step": idx + 1,
+                    "action": step_desc,
+                    "ok": true,
+                    "detail": detail,
+                    "duration_ms": step_ms,
+                }));
+            }
+            Err(err_msg) => {
+                step_logs.push(json!({
+                    "step": idx + 1,
+                    "action": step_desc,
+                    "ok": false,
+                    "error": err_msg,
+                    "duration_ms": step_ms,
+                }));
+                stopped_reason = Some(format!("step {} failed: {err_msg}", idx + 1));
+                break;
+            }
+        }
+
+        // Fast inter-step probe to catch transient error toasts or navigation immediately.
+        let is_last = idx + 1 == actions.len();
+        let (init_w, settle_w, pending_w) = if is_last && last_action_was_click_like {
+            (90, 420, 900)
+        } else if last_action_was_click_like {
+            (50, 180, 500)
+        } else {
+            (30, 90, 250)
+        };
+        if let Some(mut probe) = adaptive_post_action_probe(
+            backend.as_ref(),
+            cur_seq,
+            &cur_url,
+            init_w,
+            settle_w,
+            pending_w,
+        )
+        .await
+        {
+            redact_post_action_probe(&mut probe);
+            cur_seq = probe.seq.max(cur_seq);
+            let mut hit_err_toast: Option<String> = None;
+            for ev in probe.events {
+                if seen_event_seqs.insert(ev.seq) {
+                    if stop_on_toast_error && ev.is_error_or_warning() && hit_err_toast.is_none() {
+                        hit_err_toast = Some(ev.text.clone());
+                    }
+                    all_events.push(ev);
+                }
+            }
+            let navigated = !cur_url.is_empty() && !probe.url.is_empty() && probe.url != cur_url;
+            if !probe.url.is_empty() {
+                cur_url = probe.url.clone();
+            }
+            if let Some(err_txt) = hit_err_toast {
+                if !is_last {
+                    stopped_reason = Some(format!(
+                        "stopped after step {} due to transient alert/error: {}",
+                        idx + 1,
+                        err_txt
+                    ));
+                    break;
+                }
+            }
+            if stop_on_navigation && navigated && !is_last {
+                stopped_reason = Some(format!(
+                    "stopped after step {} because page navigated to {}",
+                    idx + 1,
+                    cur_url
+                ));
+                break;
+            }
+        }
+    }
+
+    let total_ms = overall_start.elapsed().as_millis() as u64;
+    let snapshot_opt = if include_snapshot {
+        match tokio::time::timeout(
+            std::time::Duration::from_millis(4000),
+            backend.snapshot_dom(),
+        )
+        .await
+        {
+            Ok(Ok(mut snap)) => {
+                redact_snapshot_for_observation(&mut snap);
+                for ev in &snap.transient_events {
+                    if (initial_baseline.seq == 0 || ev.seq > initial_baseline.seq)
+                        && seen_event_seqs.insert(ev.seq)
+                    {
+                        all_events.push(ev.clone());
+                    }
+                }
+                Some(snap)
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let mut out = String::with_capacity(1024);
+    let completed = step_logs
+        .iter()
+        .filter(|s| s.get("ok").and_then(Value::as_bool) == Some(true))
+        .count();
+    out.push_str(&format!(
+        "Executed browser_batch: {completed}/{} action(s) succeeded ({total_ms}ms)",
+        actions.len()
+    ));
+    if let Some(ref reason) = stopped_reason {
+        out.push_str(&format!(" — {reason}"));
+    }
+    out.push('\n');
+    for log in &step_logs {
+        let n = log.get("step").and_then(Value::as_u64).unwrap_or(0);
+        let act = log.get("action").and_then(Value::as_str).unwrap_or("");
+        if log.get("ok").and_then(Value::as_bool) == Some(true) {
+            let det = log.get("detail").and_then(Value::as_str).unwrap_or("ok");
+            out.push_str(&format!("  {n}. ✅ {act}: {det}\n"));
+        } else {
+            let err = log.get("error").and_then(Value::as_str).unwrap_or("failed");
+            out.push_str(&format!("  {n}. ❌ {act}: {err}\n"));
+        }
+    }
+    if !all_events.is_empty() {
+        out.push_str(&format_transient_events_block(
+            &all_events,
+            "⚡ Transient / Alert Messages (captured during batch):",
+        ));
+    }
+    if let Some(ref snap) = snapshot_opt {
+        if let Some(ref dlg) = snap.active_dialog {
+            out.push_str(&format!("⚠️ Active Browser Dialog: {dlg}\n"));
+        }
+        if !snap.inline_errors.is_empty() {
+            out.push_str("⚠️ Inline Validation Errors:\n");
+            for err in &snap.inline_errors {
+                out.push_str(&format!("- {err}\n"));
+            }
+        }
+        out.push('\n');
+        out.push_str(&format_snapshot_compact_for_llm(snap, 80, 1800, true));
+    }
+
+    let final_url = snapshot_opt
+        .as_ref()
+        .map(|s| s.url.clone())
+        .filter(|u| !u.is_empty())
+        .or_else(|| (!cur_url.is_empty()).then_some(cur_url.clone()));
+    let final_title = snapshot_opt
+        .as_ref()
+        .map(|s| s.title.clone())
+        .filter(|t| !t.is_empty());
+
+    if let (Some((_, sess)), Some(gate_info)) = (&sess_opt, &gate_opt) {
+        sess.emit_step_completed(
+            gate_info.step_index,
+            "browser_batch",
+            total_ms,
+            None,
+            final_url.clone(),
+        );
+        emit_session_live_frame_with_title(
+            sess,
+            final_url.as_deref(),
+            final_title.as_deref(),
+            "浏览器运行中",
+            false,
+            None,
+            None,
+        )
+        .await;
+    }
+
+    let structured = json!({
+        "ok": stopped_reason.is_none() || completed > 0,
+        "completed": completed,
+        "total": actions.len(),
+        "duration_ms": total_ms,
+        "stopped_reason": stopped_reason,
+        "steps": step_logs,
+        "transient_events": all_events,
+        "url": final_url,
+        "title": final_title,
+    });
+    let res = HermesToolResult::ok("browser_batch", out.trim_end().to_string(), Some(structured));
+    if let Some(ref gate_info) = gate_opt {
+        attach_resumed_context(res, gate_info)
+    } else {
+        res
+    }
+}
+
+fn validate_browser_evaluate_script(script: &str) -> Result<(), String> {
+    let trimmed = script.trim();
+    if trimmed.is_empty() {
+        return Err("Missing required 'expression' (or 'script')".to_string());
+    }
+    if trimmed.len() > 8192 {
+        return Err("JavaScript expression exceeds 8192-byte limit".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let compact: String = lower.chars().filter(|c| !c.is_whitespace()).collect();
+    const BLOCKED_SUBSTRINGS: &[(&str, &str)] = &[
+        ("document.cookie", "cookie access is blocked"),
+        ("['cookie']", "cookie access is blocked"),
+        ("[\"cookie\"]", "cookie access is blocked"),
+        ("localstorage", "localStorage access is blocked"),
+        ("sessionstorage", "sessionStorage access is blocked"),
+        ("indexeddb", "indexedDB access is blocked"),
+        ("169.254.169.254", "cloud metadata endpoint access is blocked"),
+        ("metadata.google.internal", "cloud metadata endpoint access is blocked"),
+        ("navigator.credentials", "WebAuthn/credentials API access is blocked"),
+        ("type=\"password\"", "password field inspection is blocked"),
+        ("type='password'", "password field inspection is blocked"),
+        ("type==\"password\"", "password field inspection is blocked"),
+        ("type==='password'", "password field inspection is blocked"),
+        ("type=='password'", "password field inspection is blocked"),
+        ("type===\"password\"", "password field inspection is blocked"),
+    ];
+    for (needle, reason) in BLOCKED_SUBSTRINGS {
+        if compact.contains(needle) || lower.contains(needle) {
+            return Err(format!("Blocked browser_evaluate expression: {reason}"));
+        }
+    }
+    if lower.contains("password") && (lower.contains(".value") || lower.contains("getattribute")) {
+        return Err("Blocked browser_evaluate expression: reading password field values is prohibited".to_string());
+    }
+    Ok(())
+}
+
+async fn tool_browser_evaluate(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
+    let raw_expr = args
+        .get("expression")
+        .or_else(|| args.get("script"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if let Err(msg) = validate_browser_evaluate_script(raw_expr) {
+        return HermesToolResult::err("browser_evaluate", msg);
+    }
+    let ref_id = args
+        .get("ref_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let ref_json = serde_json::to_string(&ref_id).unwrap_or_else(|_| "null".to_string());
+    let expr_json = serde_json::to_string(raw_expr).unwrap_or_else(|_| "\"\"".to_string());
+    let wrapped_js = format!(
+        r#"(() => {{
+  {FABUSHI_OBSERVER_BOOT_JS};
+  const refArg = {ref_json};
+  const exprSrc = {expr_json};
+  let el = null;
+  if (refArg && window.__fabushiSnapshot && window.__fabushiSnapshot.refs) {{
+    const m = /^@?(?:el_|e)?(\d+)$/i.exec(String(refArg).trim());
+    const norm = m ? ('el_' + m[1]) : String(refArg).trim();
+    const entry = window.__fabushiSnapshot.refs.get(String(refArg).trim()) || window.__fabushiSnapshot.refs.get(norm);
+    if (!entry || !entry.el || !entry.el.isConnected) {{
+      return JSON.stringify({{ ok: false, error: 'ref_id not found or detached: ' + refArg }});
+    }}
+    const tp = String((entry.el.getAttribute && entry.el.getAttribute('type')) || entry.el.type || '').toLowerCase();
+    if (tp === 'password') {{
+      return JSON.stringify({{ ok: false, error: 'Refusing to evaluate against password input' }});
+    }}
+    el = entry.el;
+  }}
+  try {{
+    let fn;
+    try {{
+      fn = new Function('el', 'return (' + exprSrc + ');');
+    }} catch (_) {{
+      fn = new Function('el', exprSrc);
+    }}
+    const res = fn(el);
+    let outVal;
+    if (res === undefined) outVal = null;
+    else if (typeof res === 'string' || typeof res === 'number' || typeof res === 'boolean' || res === null) outVal = res;
+    else {{
+      try {{ outVal = JSON.parse(JSON.stringify(res)); }} catch (_) {{ outVal = String(res); }}
+    }}
+    const obs = window.__fabushiObserver;
+    const recent = obs && typeof obs.recent === 'function' ? obs.recent(10000, 6) : [];
+    return JSON.stringify({{ ok: true, value: outVal, transient_events: recent }});
+  }} catch (err) {{
+    return JSON.stringify({{ ok: false, error: String(err && err.message ? err.message : err) }});
+  }}
+}})()"#
+    );
+
+    let (backend, sess_opt, gate_opt) = if ctx.browser_sessions.is_some() {
+        let acquired = match resolve_and_lock_session("browser_evaluate", &args, ctx, None).await {
+            Ok(a) => a,
+            Err(err_res) => return err_res,
+        };
+        let sess = Arc::clone(acquired.session());
+        let gate_info = match sess.prepare_step("browser_evaluate", None, None).await {
+            Ok(g) => g,
+            Err(e) => return HermesToolResult::err("browser_evaluate", e.to_string()),
+        };
+        let backend = sess.backend();
+        (backend, Some((acquired, sess)), Some(gate_info))
+    } else {
+        let backend = match resolve_fallback_backend("browser_evaluate", &args, ctx).await {
+            Ok(b) => b,
+            Err(err_res) => return err_res,
+        };
+        (backend, None, None)
+    };
+
+    let start = Instant::now();
+    let eval_res =
+        tokio::time::timeout(std::time::Duration::from_secs(6), backend.eval_js(&wrapped_js)).await;
+    let elapsed_ms = start.elapsed().as_millis() as u64;
+
+    let raw_val = match eval_res {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => {
+            if let (Some((_, sess)), Some(gate_info)) = (&sess_opt, &gate_opt) {
+                sess.emit_step_failed(
+                    gate_info.step_index,
+                    "browser_evaluate",
+                    elapsed_ms,
+                    e.to_string(),
+                );
+            }
+            return HermesToolResult::err("browser_evaluate", e.to_string());
+        }
+        Err(_) => {
+            let msg = "browser_evaluate timed out after 6s".to_string();
+            if let (Some((_, sess)), Some(gate_info)) = (&sess_opt, &gate_opt) {
+                sess.emit_step_failed(gate_info.step_index, "browser_evaluate", elapsed_ms, msg.clone());
+            }
+            return HermesToolResult::err("browser_evaluate", msg);
+        }
+    };
+
+    let parsed: Value = if let Some(s) = raw_val.as_str() {
+        serde_json::from_str(s).unwrap_or_else(|_| json!({ "ok": true, "value": s }))
+    } else {
+        raw_val
+    };
+
+    if parsed.get("ok").and_then(Value::as_bool) == Some(false) {
+        let err_msg = parsed
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("JavaScript evaluation failed")
+            .to_string();
+        if let (Some((_, sess)), Some(gate_info)) = (&sess_opt, &gate_opt) {
+            sess.emit_step_failed(
+                gate_info.step_index,
+                "browser_evaluate",
+                elapsed_ms,
+                err_msg.clone(),
+            );
+        }
+        return HermesToolResult::err("browser_evaluate", err_msg);
+    }
+
+    let val = parsed.get("value").cloned().unwrap_or(Value::Null);
+    let mut rendered = match &val {
+        Value::String(s) => s.clone(),
+        other => serde_json::to_string_pretty(other).unwrap_or_else(|_| other.to_string()),
+    };
+    if rendered.chars().count() > 8000 {
+        let trunc: String = rendered.chars().take(8000).collect();
+        rendered = format!("{trunc}\n... (truncated at 8000 chars)");
+    }
+    let redactor = SecretRedactor::new();
+    rendered = redact_single_text(&redactor, &rendered);
+    let scan = scan_content_for_injection(&rendered);
+    if scan.flagged {
+        rendered = format!(
+            "[Security warning: potential prompt injection detected in evaluated page data]\n{}",
+            scan.sanitized_text
+        );
+    }
+
+    if let (Some((_, sess)), Some(gate_info)) = (&sess_opt, &gate_opt) {
+        let page_url = backend.current_url().await.ok();
+        sess.emit_step_completed(
+            gate_info.step_index,
+            "browser_evaluate",
+            elapsed_ms,
+            None,
+            page_url,
+        );
+    }
+
+    let res = HermesToolResult::ok(
+        "browser_evaluate",
+        rendered,
+        Some(json!({ "ok": true, "duration_ms": elapsed_ms })),
+    );
+    if let Some(ref gate_info) = gate_opt {
+        attach_resumed_context(res, gate_info)
+    } else {
+        res
     }
 }
 

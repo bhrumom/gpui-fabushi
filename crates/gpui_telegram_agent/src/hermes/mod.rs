@@ -6293,7 +6293,10 @@ impl HermesEngine {
 
             iterations_executed = iter;
 
-            let mut prov_req = ProviderRequest::new(chosen_model.clone(), llm_messages.clone());
+            let mut prov_req = ProviderRequest::new(
+                chosen_model.clone(),
+                compact_stale_browser_snapshots(&llm_messages, 2),
+            );
             prov_req.system_tiers = tiers_from_assembled(&assembled);
             prov_req.tools = provider_tools.clone();
             prov_req.temperature = req.temperature.or(self.inner.config.default_temperature);
@@ -7279,7 +7282,10 @@ impl HermesEngine {
                     llm_messages.push(ProviderChatMessage::user(GRACE_SYNTHESIS_NOTICE));
                 }
 
-                let mut final_req = ProviderRequest::new(chosen_model.clone(), llm_messages.clone());
+                let mut final_req = ProviderRequest::new(
+                    chosen_model.clone(),
+                    compact_stale_browser_snapshots(&llm_messages, 2),
+                );
                 final_req.system_tiers = tiers_from_assembled(&assembled);
                 final_req.tools = Vec::new();
                 final_req.temperature = req.temperature.or(self.inner.config.default_temperature);
@@ -8892,11 +8898,9 @@ impl ToolGuardrailTracker {
             .take_while(|sig| *sig == last_sig)
             .count();
 
-        let is_poll_tool = matches!(
-            tool_name,
-            "process_poll" | "browser_snapshot" | "browser_wait_for"
-        );
-        let same_poll_tool_streak = if is_poll_tool {
+        let is_process_poll = tool_name == "process_poll";
+        let is_browser_inspect = matches!(tool_name, "browser_snapshot" | "browser_wait_for");
+        let same_tool_streak = if is_process_poll || is_browser_inspect {
             self.history
                 .iter()
                 .rev()
@@ -8915,9 +8919,14 @@ impl ToolGuardrailTracker {
             return eval;
         }
 
-        if is_poll_tool && (streak == 2 || same_poll_tool_streak == 3) {
+        if is_process_poll && (streak == 2 || same_tool_streak == 3) {
             eval.warning_messages.push(
-                "[Smart Wake-Up Hint: Avoid polling in a loop! Call `sleep_and_watch` with this `process_id` or `browser_session_id` (e.g. `text_stable_secs` / `text_absent` / `wake_on_anomaly=true`) and a `resume_goal` so you enter zero-token Active Sleep and wake automatically when ready. If the browser appears frozen or unchanged, call `browser_health` to inspect and self-heal.]"
+                "[Smart Wake-Up Hint: Avoid polling `process_poll` in a loop! Call `sleep_and_watch` with this `process_id` (`wake_on_exit=true`) and a `resume_goal` so you enter zero-token Active Sleep and wake automatically when ready.]"
+                    .to_string(),
+            );
+        } else if is_browser_inspect && (streak == 2 || same_tool_streak == 3) {
+            eval.warning_messages.push(
+                "[Browser Control Hint: Repeated `browser_snapshot`/`browser_wait_for` detected with unchanged results. Do NOT call `sleep_and_watch` for static forms or short (<20s) UI actions! Instead: (1) check `⚡ Transient / Alert Messages` and `⚠️ Inline Validation Errors` from your previous action; (2) if a dropdown/input is `[readonly]`, use `browser_select_option` instead of `browser_type`; (3) use `browser_evaluate` to inspect component/table state; (4) call `browser_health` only if the tab is genuinely frozen or crashed. Reserve `sleep_and_watch` strictly for genuinely long (>=20s) streaming/generation/download tasks.]"
                     .to_string(),
             );
         }
@@ -8943,6 +8952,111 @@ impl ToolGuardrailTracker {
 
         eval
     }
+}
+
+/// Non-destructively compacts stale older browser DOM snapshot tool outputs on the outbound
+/// `ProviderRequest` message list: keeps the `keep_recent` most recent snapshot-bearing browser
+/// tool results completely intact, and compacts older ones to their action summary, URL/title,
+/// and ALL transient alerts / inline errors / dialogs so prompt tokens stay tight without ever
+/// dropping important state or error messages.
+fn compact_stale_browser_snapshots(
+    messages: &[ProviderChatMessage],
+    keep_recent: usize,
+) -> Vec<ProviderChatMessage> {
+    let snapshot_indices: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| {
+            if m.role == ProviderMessageRole::Tool
+                && m.name.as_deref().is_some_and(|n| n.starts_with("browser_"))
+                && m.content.len() > 700
+                && m.content.contains("Interactive controls (")
+            {
+                Some(i)
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    if snapshot_indices.len() <= keep_recent {
+        return messages.to_vec();
+    }
+
+    let compact_upto = snapshot_indices.len() - keep_recent;
+    let to_compact: std::collections::HashSet<usize> =
+        snapshot_indices[..compact_upto].iter().copied().collect();
+
+    messages
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            if !to_compact.contains(&i) {
+                return m.clone();
+            }
+            let mut cloned = m.clone();
+            cloned.content = summarize_compacted_browser_snapshot(&m.content);
+            cloned
+        })
+        .collect()
+}
+
+fn summarize_compacted_browser_snapshot(raw: &str) -> String {
+    let mut kept: Vec<String> = Vec::new();
+    let mut in_important_section = false;
+    let mut omitted_controls = 0usize;
+
+    for (line_idx, line) in raw.lines().enumerate() {
+        let trimmed = line.trim();
+        if line_idx == 0 && !trimmed.is_empty() {
+            kept.push(line.to_string());
+            continue;
+        }
+        if trimmed.starts_with("URL:")
+            || trimmed.starts_with("Title:")
+            || trimmed.starts_with("⚠️ Active Browser Dialog:")
+            || trimmed.starts_with("⚠️ Active element")
+            || trimmed.starts_with("⚠️ Field value")
+            || trimmed.starts_with("  1.")
+            || trimmed.starts_with("  2.")
+            || trimmed.starts_with("  3.")
+            || trimmed.starts_with("  4.")
+            || trimmed.starts_with("  5.")
+        {
+            in_important_section = false;
+            kept.push(line.to_string());
+            continue;
+        }
+        if trimmed.starts_with("⚡ Transient / Alert Messages")
+            || trimmed.starts_with("⚠️ Inline Validation Errors")
+        {
+            in_important_section = true;
+            kept.push(line.to_string());
+            continue;
+        }
+        if in_important_section {
+            if trimmed.starts_with("- ") {
+                kept.push(line.to_string());
+                continue;
+            } else {
+                in_important_section = false;
+            }
+        }
+        if trimmed.starts_with("- [el_") {
+            omitted_controls += 1;
+        }
+    }
+
+    if omitted_controls > 0 {
+        kept.push(format!(
+            "[Older DOM snapshot compacted: {omitted_controls} interactive controls & excerpt omitted; rely on the latest browser snapshot below]"
+        ));
+    } else {
+        kept.push(
+            "[Older DOM snapshot compacted; rely on the latest browser snapshot below]".to_string(),
+        );
+    }
+    kept.join("\n")
 }
 
 fn detect_multi_tool_cycle(history: &[ToolCallSignature]) -> Option<(usize, usize)> {
@@ -9364,6 +9478,71 @@ mod tests {
                 assert!(eb.short_circuit, "expected clean loop break on 5th repetition");
             }
         }
+    }
+
+    #[test]
+    fn test_guardrail_browser_snapshot_does_not_push_sleep_and_watch_and_compacts_stale_snapshots() {
+        // 1. Repeated browser_snapshot must NOT tell the LLM to call sleep_and_watch for static UI
+        let mut tracker = ToolGuardrailTracker::default();
+        let snap_out = "URL: https://etax.example.com/form\nInteractive controls (2/2):\n- [el_1] button \"保存\"";
+        let _ = tracker.record_and_evaluate("s1", "browser_snapshot", "{}", snap_out);
+        let e2 = tracker.record_and_evaluate("s2", "browser_snapshot", "{}", snap_out);
+        let joined = e2.warning_messages.join("\n");
+        assert!(
+            joined.contains("Do NOT call `sleep_and_watch`"),
+            "repeated browser_snapshot should explicitly discourage sleep_and_watch, got: {joined}"
+        );
+
+        // Repeated process_poll MUST still suggest sleep_and_watch
+        let mut poll_tracker = ToolGuardrailTracker::default();
+        let _ = poll_tracker.record_and_evaluate("p1", "process_poll", r#"{"process_id":"proc_1"}"#, "running...");
+        let p2 = poll_tracker.record_and_evaluate("p2", "process_poll", r#"{"process_id":"proc_1"}"#, "running...");
+        assert!(
+            p2.warning_messages
+                .iter()
+                .any(|w| w.contains("Call `sleep_and_watch`")),
+            "repeated process_poll should still suggest sleep_and_watch"
+        );
+
+        // 2. Non-destructive stale browser snapshot compaction keeps 2 most recent intact and
+        //    preserves ALL transient alerts on older snapshots
+        let make_snap = |step: usize, toast: Option<&str>| {
+            let mut s = format!("Clicked step {step} (50ms)\n");
+            if let Some(t) = toast {
+                s.push_str(&format!(
+                    "⚡ Transient / Alert Messages (captured after action):\n- ❌ [toast/error] {t}\n"
+                ));
+            }
+            s.push_str(&format!("\nURL: https://etax.example.com/step{step}\nTitle: Step {step}\n"));
+            s.push_str("Interactive controls (20/20):\n");
+            for i in 1..=20 {
+                s.push_str(&format!(
+                    "- [el_{i}] button \"Action item number {i} with padding text\" @(100,{})\n",
+                    i * 20
+                ));
+            }
+            ProviderChatMessage::tool_result(format!("call_{step}"), "browser_click", s)
+        };
+
+        let msgs = vec![
+            ProviderChatMessage::user("Fill the form"),
+            make_snap(1, Some("该纳税人已填写正常工资薪金")),
+            make_snap(2, None),
+            make_snap(3, None),
+            make_snap(4, None),
+        ];
+        let compacted = compact_stale_browser_snapshots(&msgs, 2);
+        assert_eq!(compacted.len(), msgs.len());
+        // Step 1 (older) is compacted but MUST retain its transient alert and URL!
+        assert!(compacted[1].content.contains("该纳税人已填写正常工资薪金"));
+        assert!(compacted[1].content.contains("URL: https://etax.example.com/step1"));
+        assert!(compacted[1].content.contains("Older DOM snapshot compacted: 20 interactive controls"));
+        assert!(!compacted[1].content.contains("[el_15]"));
+        // Step 2 (older) is also compacted
+        assert!(compacted[2].content.contains("Older DOM snapshot compacted: 20 interactive controls"));
+        // Steps 3 and 4 (2 most recent) stay completely untouched!
+        assert_eq!(compacted[3].content, msgs[3].content);
+        assert_eq!(compacted[4].content, msgs[4].content);
     }
 
     #[tokio::test]

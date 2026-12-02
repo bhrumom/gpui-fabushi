@@ -364,6 +364,123 @@ pub trait BrowserSessionBackend: Send + Sync {
         Ok(resolved.text.unwrap_or_default())
     }
 
+    /// Selects an option on either a native `<select>` element or a custom UI dropdown trigger
+    /// (Element UI `.el-select`, Ant Design `.ant-select`, Naive/Arco/TDesign, ARIA `combobox`,
+    /// readonly dropdown input). Returns an `ActionOutcome` with `extracted_text` containing the
+    /// selected option label, or a detailed error listing available options.
+    async fn select_option_locator(
+        &self,
+        locator: &SemanticLocator,
+        option_label: Option<&str>,
+        option_value: Option<&str>,
+        option_index: Option<usize>,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        let started = Instant::now();
+        if locator.is_empty() {
+            return Err(BotBrowserError::LocatorNotFound(
+                "empty semantic locator".to_string(),
+            ));
+        }
+        let inspect_js = crate::observer::build_native_select_or_inspect_js(
+            locator,
+            option_label,
+            option_value,
+            option_index,
+        )?;
+        let inspect_val = self.eval_js(&inspect_js).await?;
+        let parsed: Value = if let Some(s) = inspect_val.as_str() {
+            serde_json::from_str(s).unwrap_or(Value::Null)
+        } else {
+            inspect_val
+        };
+
+        let status = parsed
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        match status {
+            "selected_native" => {
+                let selected_label = parsed
+                    .get("selected_label")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                return Ok(ActionOutcome {
+                    ok: true,
+                    operation: "select_option".to_string(),
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    matched_strategy: Some("native_select".to_string()),
+                    matched_selector: locator.css_selector.clone(),
+                    x: None,
+                    y: None,
+                    extracted_text: selected_label,
+                });
+            }
+            "option_not_found" => {
+                let avail = parsed
+                    .get("available_options")
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "[]".to_string());
+                return Err(BotBrowserError::LocatorNotFound(format!(
+                    "option not found on native <select>; available_options={avail}"
+                )));
+            }
+            _ => {}
+        }
+
+        // Custom dropdown (Element UI, Ant Design, ARIA combobox, etc.):
+        // 1. Click trigger to open overlay options.
+        self.click_locator(locator).await?;
+        // 2. Wait briefly for dropdown overlay items to mount & animate in (up to 450ms).
+        let click_opt_js =
+            crate::observer::build_click_overlay_option_js(option_label, option_value, option_index);
+        let mut last_overlay_resp = Value::Null;
+        for attempt in 0..5 {
+            tokio::time::sleep(Duration::from_millis(if attempt == 0 { 100 } else { 80 })).await;
+            let Ok(val) = self.eval_js(&click_opt_js).await else {
+                continue;
+            };
+            let res: Value = if let Some(s) = val.as_str() {
+                serde_json::from_str(s).unwrap_or(Value::Null)
+            } else {
+                val
+            };
+            let st = res.get("status").and_then(Value::as_str).unwrap_or("");
+            if st == "selected_overlay" {
+                let selected_label = res
+                    .get("selected_label")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                return Ok(ActionOutcome {
+                    ok: true,
+                    operation: "select_option".to_string(),
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    matched_strategy: Some("custom_dropdown_overlay".to_string()),
+                    matched_selector: locator.css_selector.clone(),
+                    x: res.get("x").and_then(Value::as_f64),
+                    y: res.get("y").and_then(Value::as_f64),
+                    extracted_text: selected_label,
+                });
+            }
+            let is_not_found = st == "option_not_found";
+            last_overlay_resp = res;
+            if is_not_found {
+                break;
+            }
+        }
+
+        let avail = last_overlay_resp
+            .get("available_options")
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "[]".to_string());
+        Err(BotBrowserError::LocatorNotFound(format!(
+            "matching dropdown option not found in visible overlay (status={}); available_options={avail}",
+            last_overlay_resp
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("none")
+        )))
+    }
+
     async fn capture_screenshot(&self) -> Result<Vec<u8>, BotBrowserError>;
 
     /// Decodes PNG screenshot into RGBA8 offscreen frame buffer for GPUI `RenderImage`
@@ -662,7 +779,16 @@ impl CdpBrowserBackend {
         let clear_expr = r#"(() => {
   const el = document.activeElement;
   if (el && typeof el.value === "string" && el.value.length > 0) {
-    el.value = "";
+    const tag = String(el.tagName || "").toLowerCase();
+    let proto = null;
+    if (tag === "input" && window.HTMLInputElement) proto = window.HTMLInputElement.prototype;
+    else if (tag === "textarea" && window.HTMLTextAreaElement) proto = window.HTMLTextAreaElement.prototype;
+    const desc = proto ? Object.getOwnPropertyDescriptor(proto, "value") : null;
+    if (desc && typeof desc.set === "function") {
+      try { desc.set.call(el, ""); } catch (_) { el.value = ""; }
+    } else {
+      el.value = "";
+    }
     try { el.dispatchEvent(new Event("input", { bubbles: true })); } catch (_) {}
     try { el.dispatchEvent(new Event("change", { bubbles: true })); } catch (_) {}
   }
@@ -1011,6 +1137,16 @@ impl BrowserSessionBackend for CdpBrowserBackend {
             let dom_click_js = r####"(() => {
   const el = window.__fabushiLastResolved;
   if (!el || !el.isConnected) return "MISSING";
+  if (String(el.tagName || "").toUpperCase() === "OPTION") {
+    const sel = el.closest ? el.closest("select") : el.parentElement;
+    if (sel && String(sel.tagName || "").toUpperCase() === "SELECT") {
+      el.selected = true;
+      sel.value = el.value;
+      sel.dispatchEvent(new Event("input", { bubbles: true }));
+      sel.dispatchEvent(new Event("change", { bubbles: true }));
+      return "CLICKED";
+    }
+  }
   const r = typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
   const cx = r ? r.x + r.width / 2 : 0;
   const cy = r ? r.y + r.height / 2 : 0;
@@ -1801,6 +1937,11 @@ pub fn build_resolve_locator_js(
     return (el.offsetWidth || 0) > 0 || (el.offsetHeight || 0) > 0 || (typeof el.getClientRects === "function" && el.getClientRects().length > 0);
   }
 
+  const OVERLAY_CONTAINER_MATCH =
+    ".cdk-overlay-pane, .cdk-overlay-container, [data-radix-popper-content-wrapper], [data-floating-ui-portal], .MuiPopover-root, .MuiMenu-paper, .ant-dropdown, .ant-select-dropdown, .ant-popover, .ant-modal, .ant-drawer, .ant-picker-dropdown, .ant-cascader-menus, .el-select-dropdown, .el-autocomplete-suggestion, .el-cascader__dropdown, .el-dropdown-menu, .el-popper, .el-dialog, .el-message-box, .el-drawer, .el-picker-panel, .el-popover, .n-popover, .n-modal, .n-base-select-menu, .arco-select-popup, .arco-trigger-popup, .t-popup, .ivu-select-dropdown, .layui-layer, .v-overlay__content, .tippy-box, [popover]:popover-open";
+  const ENTERPRISE_ITEM_MATCH =
+    ".el-select-dropdown__item, .el-dropdown-menu__item, .el-autocomplete-suggestion li, .el-cascader-node, .el-menu-item, .el-submenu__title, .el-sub-menu__title, .el-tabs__item, .el-radio, .el-checkbox, .el-switch, .el-tree-node__content, .el-date-table td.available, .ant-select-item-option, .ant-dropdown-menu-item, .ant-menu-item, .ant-tabs-tab, .ant-cascader-menu-item, .ant-tree-node-content-wrapper, .n-base-select-option, .arco-select-option, .t-select-option, .ivu-select-item";
+
   function isInActiveOverlay(el) {
     let cur = el;
     let depth = 0;
@@ -1813,9 +1954,7 @@ pub fn build_resolve_locator_js(
       const tag = String(cur.tagName || "").toLowerCase();
       if (tag === "dialog" && cur.hasAttribute("open")) return true;
       try {
-        if (typeof cur.matches === "function" && cur.matches(
-          ".cdk-overlay-pane, .cdk-overlay-container, [data-radix-popper-content-wrapper], [data-floating-ui-portal], .MuiPopover-root, .MuiMenu-paper, .ant-dropdown, .ant-popover, .tippy-box, [popover]:popover-open"
-        )) {
+        if (typeof cur.matches === "function" && cur.matches(OVERLAY_CONTAINER_MATCH)) {
           return true;
         }
       } catch (_) {}
@@ -1898,8 +2037,11 @@ pub fn build_resolve_locator_js(
     const ce = el.getAttribute("contenteditable");
     if (ce !== null && ce !== "false") return true;
     if (ACTIONABLE_ROLES.has(role)) return true;
+    try {
+      if (typeof el.matches === "function" && el.matches(ENTERPRISE_ITEM_MATCH)) return true;
+    } catch (_) {}
     if (role && CONTAINER_ROLES.has(role)) return false;
-    if (el.hasAttribute("aria-haspopup") || el.hasAttribute("aria-expanded")) return true;
+    if (el.hasAttribute("aria-haspopup") || el.hasAttribute("aria-expanded") || el.hasAttribute("onclick") || el.hasAttribute("ng-click")) return true;
     const ti = el.getAttribute("tabindex");
     if (ti !== null && ti !== "-1") return true;
     return false;
@@ -2067,12 +2209,22 @@ pub fn build_resolve_locator_js(
     return String(v).replace(/\\/g, "\\\\").replace(/"/g, '\\"');
   }
 
+  function normalizeRefId(raw) {
+    const s = String(raw || "").trim().replace(/^@/, "");
+    if (/^el_\d+$/.test(s)) return s;
+    const m = /^e(\d+)$/i.exec(s);
+    if (m) return "el_" + m[1];
+    if (/^\d+$/.test(s)) return "el_" + s;
+    return s;
+  }
+
   let matched = null;
   let strategy = null;
 
-  // 0. Direct O(1) ref_id lookup from latest snapshot (zero DOM mutation)
+  // 0. Direct O(1) ref_id lookup from latest snapshot (supports el_1, e1, @e1, @el_1)
   if (loc.ref_id && window.__fabushiSnapshot && window.__fabushiSnapshot.refs) {
-    const entry = window.__fabushiSnapshot.refs.get(String(loc.ref_id));
+    const refs = window.__fabushiSnapshot.refs;
+    const entry = refs.get(String(loc.ref_id)) || refs.get(normalizeRefId(loc.ref_id));
     if (entry && entry.el && entry.el.isConnected) {
       matched = entry.el;
       strategy = "ref_id";

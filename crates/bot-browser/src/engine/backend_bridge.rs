@@ -586,27 +586,71 @@ impl BrowserSessionBackend for CefEngineBackend {
     }
 
     async fn snapshot_dom(&self) -> Result<BrowserSnapshot, BotBrowserError> {
+        let collect_recent_downloads = || {
+            self.host
+                .recent_downloads()
+                .into_iter()
+                .take(10)
+                .map(|d| crate::types::BrowserDownloadedFile {
+                    id: d.id,
+                    name: d.name,
+                    mime: d.mime,
+                    state: match d.state {
+                        crate::engine::DownloadState::Pending => "pending".to_owned(),
+                        crate::engine::DownloadState::Completed => "completed".to_owned(),
+                        crate::engine::DownloadState::Failed => "failed".to_owned(),
+                    },
+                    bytes: d.bytes,
+                    total_bytes: d.total_bytes,
+                    path: d.path,
+                    error: d.error,
+                })
+                .collect::<Vec<_>>()
+        };
+        if let Some(tab) = self.host.tab(self.tab_id) {
+            if let Some(dlg) = tab.prompts.dialog.open() {
+                let kind_str = match dlg.kind {
+                    crate::engine::protocol::DialogKind::Alert => "alert",
+                    crate::engine::protocol::DialogKind::Confirm => "confirm",
+                    crate::engine::protocol::DialogKind::Prompt => "prompt",
+                    crate::engine::protocol::DialogKind::Leave => "beforeunload",
+                };
+                let dialog_desc = if dlg.message.trim().is_empty() {
+                    format!("[{kind_str}]")
+                } else {
+                    format!("[{kind_str}] {}", dlg.message.trim())
+                };
+                let origin = NormalizedOrigin::parse(&tab.url)
+                    .map(|o| o.as_str().to_owned())
+                    .unwrap_or_else(|_| tab.url.clone());
+                return Ok(BrowserSnapshot {
+                    url: tab.url,
+                    origin,
+                    title: tab.title,
+                    text_excerpt: String::new(),
+                    interactive_elements: Vec::new(),
+                    redacted_field_count: 0,
+                    recent_downloads: collect_recent_downloads(),
+                    active_dialog: Some(dialog_desc),
+                    ..Default::default()
+                });
+            }
+        }
         let mut snap = self.cdp_delegate.snapshot_dom().await?;
-        snap.recent_downloads = self
-            .host
-            .recent_downloads()
-            .into_iter()
-            .take(10)
-            .map(|d| crate::types::BrowserDownloadedFile {
-                id: d.id,
-                name: d.name,
-                mime: d.mime,
-                state: match d.state {
-                    crate::engine::DownloadState::Pending => "pending".to_owned(),
-                    crate::engine::DownloadState::Completed => "completed".to_owned(),
-                    crate::engine::DownloadState::Failed => "failed".to_owned(),
-                },
-                bytes: d.bytes,
-                total_bytes: d.total_bytes,
-                path: d.path,
-                error: d.error,
-            })
-            .collect();
+        snap.recent_downloads = collect_recent_downloads();
+        if snap.active_dialog.is_none() {
+            if let Some(tab) = self.host.tab(self.tab_id) {
+                if let Some(dlg) = tab.prompts.dialog.open() {
+                    let kind_str = match dlg.kind {
+                        crate::engine::protocol::DialogKind::Alert => "alert",
+                        crate::engine::protocol::DialogKind::Confirm => "confirm",
+                        crate::engine::protocol::DialogKind::Prompt => "prompt",
+                        crate::engine::protocol::DialogKind::Leave => "beforeunload",
+                    };
+                    snap.active_dialog = Some(format!("[{kind_str}] {}", dlg.message.trim()));
+                }
+            }
+        }
         Ok(snap)
     }
 
@@ -640,21 +684,26 @@ impl BrowserSessionBackend for CefEngineBackend {
     }
 
     async fn press_key(&self, key: &str) -> Result<ActionOutcome, BotBrowserError> {
-        let start = Instant::now();
-        self.host
-            .send_key(self.tab_id, true, None, Some(key.to_owned()), 0);
-        self.host
-            .send_key(self.tab_id, false, None, Some(key.to_owned()), 0);
-        Ok(ActionOutcome {
-            ok: true,
-            operation: "press_key".to_owned(),
-            duration_ms: start.elapsed().as_millis() as u64,
-            matched_strategy: None,
-            matched_selector: None,
-            x: None,
-            y: None,
-            extracted_text: None,
-        })
+        match self.cdp_delegate.press_key(key).await {
+            Ok(outcome) => Ok(outcome),
+            Err(_) => {
+                let start = Instant::now();
+                self.host
+                    .send_key(self.tab_id, true, None, Some(key.to_owned()), 0);
+                self.host
+                    .send_key(self.tab_id, false, None, Some(key.to_owned()), 0);
+                Ok(ActionOutcome {
+                    ok: true,
+                    operation: "press_key".to_owned(),
+                    duration_ms: start.elapsed().as_millis() as u64,
+                    matched_strategy: None,
+                    matched_selector: None,
+                    x: None,
+                    y: None,
+                    extracted_text: None,
+                })
+            }
+        }
     }
 
     async fn scroll(&self, delta_x: f64, delta_y: f64) -> Result<ActionOutcome, BotBrowserError> {

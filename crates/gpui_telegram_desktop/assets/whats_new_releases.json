@@ -1,5 +1,50 @@
 [
   {
+    "version": "2.2.1",
+    "date": "2026-12-02",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.2.1",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "彻底修复 AI 操作浏览器时完全漏看瞬时弹窗/提示消息（如税务局等 Element UI / Ant Design 系统 2–3 秒自动消失的 Toast）并反复卡死循环的根因：在 CEF/CDP 与 macOS WKWebView 注入零 DOM 污染的常驻观察器（`window.__fabushiObserver`），跨主文档与同源 iframe 实时捕获 Toast/弹窗、表单行内校验错误、HTTP >=400 及 JSON 业务错误响应、页面异常与原生 Dialog，并在每次浏览器操作完成后经自适应稳定探测自动将最新瞬时消息与紧凑页面快照内联返回，同时对敏感字段执行脱敏。",
+            "彻底消除快捷表单与页面交互中被误触发大量后台监听（`sleep_and_watch`）的问题：重构循环护栏不再把 `browser_snapshot`/`browser_wait_for` 误推入后台监听；为 `sleep_and_watch` 增加智能内联守卫（已有近 8 秒内报错 Toast 直接立刻返回；小于 20 秒的单页短等待直接在当前回合以 250ms 频率快速内联等待，不中断回合、不刷后台卡片）；长时后台监听新增瞬时消息实时捕获与报错立即唤醒，且 `text_contains` 在触发后持久锁存不再因 Toast 消失而漏判。",
+            "修复企业级前端组件（Element UI / Element Plus / Ant Design / Arco / Naive / LayUI 等）表单交互缺陷：快照与定位器完整识别各类下拉弹层选项、`[readonly]` 只读输入框和原生 `<select>` 选项列表；`browser_type` 改用原生原型 setter 彻底清空如 `0.00` 这类框架受控默认值并在写入受阻或只读时即时发出校验告警；统一 `ref_id`（`el_1`/`el_2`）并兼容历史别名。"
+          ]
+        },
+        {
+          "type": "improved",
+          "items": [
+            "全面对标业界一流浏览器 Agent 架构重构端到端操控流畅度与速度：新增 `browser_select_option`（一键完成原生与自定义下拉展开、选项选取与结果确认）、`browser_batch`（单回合连续执行多步表单填写/点击，遇报错 Toast 或页面跳转即时中止）与安全受限的 `browser_evaluate`（拦截敏感存储与凭证读取并走脱敏及提示注入扫描）；扩展 `browser_navigate`（支持后退/前进/刷新）与 `browser_wait_for`（支持 `selector_gone`、`text_absent`、`url_contains`、`url_changed_from` 及报错 Toast 即刻中断）。",
+            "显著降低浏览器任务延迟与上下文 Token 开销：日常操作完成后自动返回紧凑快照省去每步额外调用 `browser_snapshot` 的往返开销；常规步骤预览图捕获改为异步后台执行不再阻塞动作链；发往模型的历史轮次中自动压缩过时的旧页面快照，同时完整保留历史瞬时提示与报错信息；默认单次浏览器会话步数上限提升至 80 步。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed the root cause of bots missing transient auto-dismissing browser toasts/alerts (e.g. 2–3s Element UI / Ant Design notifications) and getting stuck in retry loops: injected a non-invasive always-on observer (`window.__fabushiObserver`) across both CEF/CDP and macOS WKWebView covering main documents and same-origin iframes to capture toasts, inline validation errors, HTTP >=400 / JSON business errors, page errors, and native dialogs—delivered inline with adaptive post-action settling and secret redaction on every browser action.",
+            "Eliminated unnecessary background watch (`sleep_and_watch`) spawns during fast UI interactions: updated loop guardrails so repeated `browser_snapshot`/`browser_wait_for` calls never push agents into background sleep, added a smart inline guard inside `sleep_and_watch` (returns immediately if a recent error/warning toast already occurred, and runs <20s single-tab watches inline with 250ms polling without suspending the turn or emitting watch cards), and upgraded long-running browser watches to latch transient toasts and wake immediately on error/warning notifications.",
+            "Fixed enterprise web UI form interaction gaps across Element UI, Element Plus, Ant Design, Arco, Naive, LayUI, and more: snapshots and locators now surface overlay dropdown options, `[readonly]` fields, and native `<select>` option lists; `browser_type` uses native prototype value setters to cleanly clear framework-controlled defaults (such as `0.00`) and warns immediately on readonly or mismatched writes; standardized `ref_id` handling (`el_1`/`el_2`) with alias normalization."
+          ]
+        },
+        {
+          "type": "improved",
+          "items": [
+            "Re-architected end-to-end browser automation speed and ergonomics: added `browser_select_option` (single-turn native and custom dropdown selection), `browser_batch` (multi-step form fill/click sequences with early abort on error toasts or navigation), and safe `browser_evaluate` (blocks sensitive storage/credential reads with redaction and injection scanning); expanded `browser_navigate` (`goto`/`back`/`forward`/`reload`) and `browser_wait_for` (`selector_gone`, `text_absent`, `url_contains`, `url_changed_from`, and early error-toast abort).",
+            "Substantially reduced latency and context token bloat in multi-step browser tasks: every action now returns a settled inline compact snapshot so follow-up `browser_snapshot` round-trips are rarely needed, routine live preview captures run asynchronously off the critical path, stale historical snapshots are compacted automatically in outbound LLM requests while preserving transient/error alerts, and the default per-run browser step budget increased to 80."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.2.0",
     "date": "2026-12-02",
     "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.2.0",

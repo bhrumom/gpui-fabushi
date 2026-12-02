@@ -16,8 +16,8 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungsten
 use zeroize::Zeroizing;
 
 use crate::types::{
-    BotBrowserError, BrowserCookie, BrowserSnapshot, DecryptedSecret, DomNodeSnapshot, ElementRect,
-    NormalizedClickPoint, NormalizedOrigin, ViewportMetrics,
+    BotBrowserError, BrowserCookie, BrowserSnapshot, BrowserTransientEvent, DecryptedSecret,
+    DomNodeSnapshot, ElementRect, NormalizedClickPoint, NormalizedOrigin, ViewportMetrics,
 };
 
 const DEFAULT_CDP_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
@@ -691,6 +691,15 @@ impl CdpBridge {
                 }),
             )
             .await;
+        let _ = self
+            .transport
+            .send_command(
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({
+                    "source": crate::observer::FABUSHI_OBSERVER_BOOT_JS
+                }),
+            )
+            .await;
     }
 
     /// Briefly waits for the current document to reach interactive/complete state and paint pending images.
@@ -1283,12 +1292,21 @@ impl CdpBridge {
     }
 
     async fn clear_focused_input(&self) -> Result<(), BotBrowserError> {
-        // Clear via secret-free activeElement value reset so prefilled fields never leak or retain
-        // trailing characters when Input.insertText runs.
+        // Clear via secret-free activeElement value reset using native prototype setter so
+        // React/Vue/ElementUI controlled inputs properly clear before Input.insertText runs.
         let clear_expr = r#"(() => {
   const el = document.activeElement;
   if (el && typeof el.value === "string" && el.value.length > 0) {
-    el.value = "";
+    const tag = String(el.tagName || "").toLowerCase();
+    let proto = null;
+    if (tag === "input" && window.HTMLInputElement) proto = window.HTMLInputElement.prototype;
+    else if (tag === "textarea" && window.HTMLTextAreaElement) proto = window.HTMLTextAreaElement.prototype;
+    const desc = proto ? Object.getOwnPropertyDescriptor(proto, "value") : null;
+    if (desc && typeof desc.set === "function") {
+      try { desc.set.call(el, ""); } catch (_) { el.value = ""; }
+    } else {
+      el.value = "";
+    }
     try { el.dispatchEvent(new Event("input", { bubbles: true })); } catch (_) {}
     try { el.dispatchEvent(new Event("change", { bubbles: true })); } catch (_) {}
   }
@@ -1567,55 +1585,83 @@ pub fn build_capture_snapshot_js(root_selector: Option<&str>) -> Result<String, 
     if (tag === "script" || tag === "style" || tag === "noscript" || tag === "template" || tag === "svg") {
       return true;
     }
-    if (el.hidden || el.getAttribute("aria-hidden") === "true") return true;
+    if (el.hidden || el.getAttribute("aria-hidden") === "true" || el.hasAttribute("inert")) return true;
+    if (el.style && (el.style.display === "none" || el.style.visibility === "hidden")) return true;
     return false;
   }
 
   function extractReadOnlyRedactedText(rootNode, maxChars) {
     if (!rootNode) return "";
     if (isSensitiveField(rootNode)) return "[REDACTED]";
-    if (typeof document.createTreeWalker !== "function" || typeof NodeFilter === "undefined") {
-      return String(rootNode.textContent || "").slice(0, maxChars);
-    }
     const out = [];
     let totalLen = 0;
-    const redactedAncestors = new WeakSet();
-    const walker = document.createTreeWalker(rootNode, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
-      acceptNode(node) {
-        if (node.nodeType === 1) {
-          if (isHiddenOrIgnoredTag(node)) return NodeFilter.FILTER_REJECT;
-          if (isSensitiveField(node)) {
-            redactedAncestors.add(node);
-            return NodeFilter.FILTER_ACCEPT;
+    const visitedDocs = new WeakSet();
+
+    function walkDoc(startNode, depth) {
+      if (!startNode || totalLen >= maxChars || depth > 4) return;
+      const doc = startNode.ownerDocument || document;
+      if (typeof doc.createTreeWalker !== "function" || typeof NodeFilter === "undefined") {
+        const fallback = String(startNode.textContent || "").slice(0, maxChars - totalLen);
+        if (fallback) {
+          out.push(fallback);
+          totalLen += fallback.length;
+        }
+        return;
+      }
+      const redactedAncestors = new WeakSet();
+      const walker = doc.createTreeWalker(startNode, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+        acceptNode(node) {
+          if (node.nodeType === 1) {
+            if (isHiddenOrIgnoredTag(node)) return NodeFilter.FILTER_REJECT;
+            if (isSensitiveField(node)) {
+              redactedAncestors.add(node);
+              return NodeFilter.FILTER_ACCEPT;
+            }
+            if (String(node.tagName || "").toLowerCase() === "iframe") {
+              return NodeFilter.FILTER_ACCEPT;
+            }
+            return NodeFilter.FILTER_SKIP;
           }
-          return NodeFilter.FILTER_SKIP;
+          return NodeFilter.FILTER_ACCEPT;
         }
-        return NodeFilter.FILTER_ACCEPT;
-      }
-    });
-    let cur;
-    while ((cur = walker.nextNode())) {
-      if (totalLen >= maxChars) break;
-      if (cur.nodeType === 1) {
-        out.push("[REDACTED]");
-        totalLen += 11;
-        continue;
-      }
-      let p = cur.parentElement;
-      let insideSensitive = false;
-      while (p && p !== rootNode) {
-        if (redactedAncestors.has(p) || isHiddenOrIgnoredTag(p)) {
-          insideSensitive = true;
-          break;
+      });
+      let cur;
+      while ((cur = walker.nextNode())) {
+        if (totalLen >= maxChars) break;
+        if (cur.nodeType === 1) {
+          if (String(cur.tagName || "").toLowerCase() === "iframe") {
+            try {
+              const fdoc = cur.contentDocument;
+              if (fdoc && fdoc.body && !visitedDocs.has(fdoc)) {
+                visitedDocs.add(fdoc);
+                walkDoc(fdoc.body, depth + 1);
+              }
+            } catch (_) {}
+            continue;
+          }
+          out.push("[REDACTED]");
+          totalLen += 11;
+          continue;
         }
-        p = p.parentElement;
+        let p = cur.parentElement;
+        let insideSensitive = false;
+        while (p && p !== startNode) {
+          if (redactedAncestors.has(p) || isHiddenOrIgnoredTag(p)) {
+            insideSensitive = true;
+            break;
+          }
+          p = p.parentElement;
+        }
+        if (insideSensitive) continue;
+        const raw = String(cur.nodeValue || "").replace(/\s+/g, " ").trim();
+        if (!raw) continue;
+        out.push(raw);
+        totalLen += raw.length + 1;
       }
-      if (insideSensitive) continue;
-      const raw = String(cur.nodeValue || "").replace(/\s+/g, " ").trim();
-      if (!raw) continue;
-      out.push(raw);
-      totalLen += raw.length + 1;
     }
+
+    visitedDocs.add(document);
+    walkDoc(rootNode, 0);
     return out.join("\n").slice(0, maxChars);
   }
 
@@ -1633,6 +1679,9 @@ pub fn build_capture_snapshot_js(root_selector: Option<&str>) -> Result<String, 
     return true;
   }
 
+  const OVERLAY_CONTAINER_MATCH =
+    ".cdk-overlay-pane, .cdk-overlay-container, [data-radix-popper-content-wrapper], [data-floating-ui-portal], .MuiPopover-root, .MuiMenu-paper, .ant-dropdown, .ant-select-dropdown, .ant-popover, .ant-modal, .ant-drawer, .ant-picker-dropdown, .ant-cascader-menus, .el-select-dropdown, .el-autocomplete-suggestion, .el-cascader__dropdown, .el-dropdown-menu, .el-popper, .el-dialog, .el-message-box, .el-drawer, .el-picker-panel, .el-popover, .n-popover, .n-modal, .n-base-select-menu, .arco-select-popup, .arco-trigger-popup, .t-popup, .ivu-select-dropdown, .layui-layer, .v-overlay__content, .tippy-box, [popover]:popover-open";
+
   function isInActiveOverlay(el) {
     let cur = el;
     let depth = 0;
@@ -1645,9 +1694,7 @@ pub fn build_capture_snapshot_js(root_selector: Option<&str>) -> Result<String, 
       const tag = String(cur.tagName || "").toLowerCase();
       if (tag === "dialog" && cur.hasAttribute("open")) return true;
       try {
-        if (typeof cur.matches === "function" && cur.matches(
-          ".cdk-overlay-pane, .cdk-overlay-container, [data-radix-popper-content-wrapper], [data-floating-ui-portal], .MuiPopover-root, .MuiMenu-paper, .ant-dropdown, .ant-popover, .tippy-box, [popover]:popover-open"
-        )) {
+        if (typeof cur.matches === "function" && cur.matches(OVERLAY_CONTAINER_MATCH)) {
           return true;
         }
       } catch (_) {}
@@ -1657,6 +1704,9 @@ pub fn build_capture_snapshot_js(root_selector: Option<&str>) -> Result<String, 
     return false;
   }
 
+  const ENTERPRISE_ITEM_MATCH =
+    ".el-select-dropdown__item, .el-dropdown-menu__item, .el-autocomplete-suggestion li, .el-cascader-node, .el-menu-item, .el-submenu__title, .el-sub-menu__title, .el-tabs__item, .el-radio, .el-checkbox, .el-switch, .el-tree-node__content, .el-date-table td.available, .ant-select-item-option, .ant-dropdown-menu-item, .ant-menu-item, .ant-tabs-tab, .ant-cascader-menu-item, .ant-tree-node-content-wrapper, .n-base-select-option, .arco-select-option, .t-select-option, .ivu-select-item";
+
   function isActionableCandidate(el) {
     if (!el || el.nodeType !== 1) return false;
     const tag = String(el.tagName || "").toLowerCase();
@@ -1664,14 +1714,23 @@ pub fn build_capture_snapshot_js(root_selector: Option<&str>) -> Result<String, 
     if (tag === "button" || tag === "input" || tag === "select" || tag === "textarea" || tag === "summary") {
       return !(tag === "input" && String(el.getAttribute("type") || "").toLowerCase() === "hidden");
     }
-    if (tag === "a" && (el.hasAttribute("href") || el.getAttribute("role") || el.getAttribute("tabindex") !== null)) {
+    if (tag === "a" && (el.hasAttribute("href") || el.getAttribute("role") || el.getAttribute("tabindex") !== null || el.hasAttribute("onclick"))) {
       return true;
     }
     const ce = el.getAttribute("contenteditable");
     if (ce !== null && ce !== "false") return true;
     if (ACTIONABLE_ROLES.has(role)) return true;
+    try {
+      if (typeof el.matches === "function" && el.matches(ENTERPRISE_ITEM_MATCH)) {
+        return true;
+      }
+    } catch (_) {}
     if (role && CONTAINER_ROLES.has(role)) return false;
     if (el.hasAttribute("aria-haspopup") || el.hasAttribute("aria-expanded")) return true;
+    if (el.hasAttribute("onclick") || el.hasAttribute("ng-click")) {
+      const txt = cleanElementText(el);
+      return txt.length > 0 && txt.length <= 200;
+    }
     const ti = el.getAttribute("tabindex");
     if (ti !== null && ti !== "-1") {
       const txt = cleanElementText(el);
@@ -1685,11 +1744,35 @@ pub fn build_capture_snapshot_js(root_selector: Option<&str>) -> Result<String, 
   }
 
   const INTERACTIVE_SELECTOR =
-    'a, button, input, select, textarea, summary, [data-testid], [role="button"], [role="link"], [role="textbox"], [role="searchbox"], [role="tab"], [role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], [role="option"], [role="checkbox"], [role="radio"], [role="switch"], [role="combobox"], [role="treeitem"], [role="slider"], [role="spinbutton"], [aria-haspopup], [aria-expanded], [tabindex]:not([tabindex="-1"]), [contenteditable]:not([contenteditable="false"])';
+    'a, button, input, select, textarea, summary, [data-testid], [onclick], [ng-click], [role="button"], [role="link"], [role="textbox"], [role="searchbox"], [role="tab"], [role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], [role="option"], [role="checkbox"], [role="radio"], [role="switch"], [role="combobox"], [role="treeitem"], [role="slider"], [role="spinbutton"], [aria-haspopup], [aria-expanded], [tabindex]:not([tabindex="-1"]), [contenteditable]:not([contenteditable="false"]), ' + ENTERPRISE_ITEM_MATCH;
 
   const seen = new Set();
   const collected = [];
   let orderCounter = 0;
+
+  function pushCollected(el, ox, oy, forcedInOv) {
+    if (seen.has(el) || collected.length >= 900) return;
+    seen.add(el);
+    const rRaw = typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
+    if (!isElementVisible(el, rRaw)) return;
+    const rx = Number(rRaw.x || 0) + ox;
+    const ry = Number(rRaw.y || 0) + oy;
+    const rw = Number(rRaw.width || 0);
+    const rh = Number(rRaw.height || 0);
+    const inVp = (vw <= 0 || vh <= 0) || (rx + rw > 0 && rx < vw && ry + rh > 0 && ry < vh);
+    const inOv = forcedInOv || isInActiveOverlay(el);
+    const tier = inOv ? (inVp ? 0 : 1) : (inVp ? 2 : 3);
+    collected.push({
+      el,
+      ox,
+      oy,
+      tier,
+      order: orderCounter++,
+      inOv,
+      inVp,
+      rect: { x: rx, y: ry, width: rw, height: rh, device_pixel_ratio: dpr }
+    });
+  }
 
   function collectFromRoot(container, ox, oy, depth) {
     if (!container || depth > 4 || collected.length >= 900) return;
@@ -1701,29 +1784,30 @@ pub fn build_capture_snapshot_js(root_selector: Option<&str>) -> Result<String, 
     }
     for (const el of matchedNodes) {
       if (seen.has(el)) continue;
-      seen.add(el);
       if (!isActionableCandidate(el)) continue;
-      const rRaw = typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
-      if (!isElementVisible(el, rRaw)) continue;
-      const rx = Number(rRaw.x || 0) + ox;
-      const ry = Number(rRaw.y || 0) + oy;
-      const rw = Number(rRaw.width || 0);
-      const rh = Number(rRaw.height || 0);
-      const inVp = (vw <= 0 || vh <= 0) || (rx + rw > 0 && rx < vw && ry + rh > 0 && ry < vh);
-      const inOv = isInActiveOverlay(el);
-      const tier = inOv ? (inVp ? 0 : 1) : (inVp ? 2 : 3);
-      collected.push({
-        el,
-        ox,
-        oy,
-        tier,
-        order: orderCounter++,
-        inOv,
-        inVp,
-        rect: { x: rx, y: ry, width: rw, height: rh, device_pixel_ratio: dpr }
-      });
+      pushCollected(el, ox, oy, false);
       if (collected.length >= 900) break;
     }
+
+    // Also capture custom clickable items (e.g. framework-free dropdown <li> or cursor:pointer options)
+    // inside any currently visible overlay/popup container.
+    try {
+      const ovRoots = container.querySelectorAll(OVERLAY_CONTAINER_MATCH + ', [role="listbox"], [role="menu"]');
+      for (const ov of ovRoots) {
+        if (collected.length >= 900) break;
+        const ovRect = typeof ov.getBoundingClientRect === "function" ? ov.getBoundingClientRect() : null;
+        if (!isElementVisible(ov, ovRect)) continue;
+        const cands = ov.querySelectorAll("li, tr, [data-value]");
+        const cap = Math.min(cands.length, 80);
+        for (let i = 0; i < cap && collected.length < 900; i++) {
+          const item = cands[i];
+          if (seen.has(item)) continue;
+          const txt = cleanElementText(item);
+          if (!txt || txt.length > 140) continue;
+          pushCollected(item, ox, oy, true);
+        }
+      }
+    } catch (_) {}
 
     // Traverse open Shadow DOM roots and same-origin iframes
     let allDesc = [];
@@ -1749,6 +1833,20 @@ pub fn build_capture_snapshot_js(root_selector: Option<&str>) -> Result<String, 
     }
   }
 
+  // Ensure always-on transient observer is installed and up to date before capturing state.
+  let transient_events = [];
+  let inline_errors = [];
+  let observer_seq = 0;
+  try {
+    __OBSERVER_BOOT__;
+    if (window.__fabushiObserver) {
+      window.__fabushiObserver.scanVisible();
+      observer_seq = Number(window.__fabushiObserver.seq() || 0);
+      transient_events = window.__fabushiObserver.recent(20000, 12) || [];
+      inline_errors = window.__fabushiObserver.inlineErrors() || [];
+    }
+  } catch (_) {}
+
   // Strictly read-only extraction: NEVER mutates live DOM Text nodes (which breaks streaming
   // Angular/Lit/React SPAs like Gemini) and avoids forced synchronous `innerText` reflow storms.
   let textExcerpt = root ? extractReadOnlyRedactedText(root, 12000) : "";
@@ -1758,7 +1856,7 @@ pub fn build_capture_snapshot_js(root_selector: Option<&str>) -> Result<String, 
     // Also ensure active overlay portals appended directly under document.body are captured even when rootSel is narrowed.
     if (rootSel && document.body && root !== document.body) {
       try {
-        const portals = document.querySelectorAll('.cdk-overlay-container, [role="menu"], [role="listbox"], [role="dialog"], dialog[open], [popover]:popover-open');
+        const portals = document.querySelectorAll(OVERLAY_CONTAINER_MATCH + ', [role="menu"], [role="listbox"], [role="dialog"], dialog[open]');
         for (const p of portals) {
           collectFromRoot(p, 0, 0, 1);
         }
@@ -1788,18 +1886,24 @@ pub fn build_capture_snapshot_js(root_selector: Option<&str>) -> Result<String, 
       if (st.length >= 3) leakedStrings.push(st);
     }
     const frameOrigin = (el.ownerDocument && el.ownerDocument.location && el.ownerDocument.location.origin) || pageOrigin || null;
+    const tag = String(el.tagName || "").toLowerCase();
     const rawVal = typeof el.value === "string" ? el.value : null;
     const value = sensitive ? "[REDACTED]" : (rawVal !== null ? rawVal.slice(0, 500) : null);
     const text = sensitive ? "[REDACTED]" : cleanElementText(el).slice(0, 200);
-    const disabled = Boolean(el.disabled) || el.getAttribute("aria-disabled") === "true";
+    const disabled = Boolean(el.disabled) || el.getAttribute("aria-disabled") === "true" || (el.classList && (el.classList.contains("is-disabled") || el.classList.contains("ant-select-item-option-disabled")));
+    const readonly = Boolean(el.readOnly) || el.getAttribute("aria-readonly") === "true";
     const expAttr = el.getAttribute("aria-expanded");
     const expanded = expAttr === "true" ? true : (expAttr === "false" ? false : null);
     const selAttr = el.getAttribute("aria-selected") || el.getAttribute("aria-checked") || el.getAttribute("aria-pressed");
-    const selected = selAttr === "true" ? true : (selAttr === "false" ? false : null);
+    const selected = selAttr === "true" ? true : (selAttr === "false" ? false : (el.classList && (el.classList.contains("selected") || el.classList.contains("is-active") || el.classList.contains("ant-select-item-option-selected")) ? true : null));
+    let options = [];
+    if (tag === "select" && !sensitive && el.options) {
+      options = Array.from(el.options).slice(0, 24).map((o) => String(o.textContent || o.label || o.value || "").replace(/\s+/g, " ").trim()).filter(Boolean);
+    }
 
     return {
       ref_id: refId,
-      tag: String(el.tagName || "").toLowerCase(),
+      tag,
       input_type: el.getAttribute("type") || (typeof el.type === "string" ? el.type : null),
       name: el.getAttribute("name"),
       id: el.getAttribute("id"),
@@ -1817,8 +1921,10 @@ pub fn build_capture_snapshot_js(root_selector: Option<&str>) -> Result<String, 
       in_overlay: item.inOv,
       in_viewport: item.inVp,
       disabled,
+      readonly,
       expanded,
-      selected
+      selected,
+      options
     };
   });
 
@@ -1845,10 +1951,15 @@ pub fn build_capture_snapshot_js(root_selector: Option<&str>) -> Result<String, 
       width: vw,
       height: vh,
       device_pixel_ratio: dpr
-    }
+    },
+    transient_events,
+    inline_errors,
+    observer_seq
   });
 })()"####;
-    Ok(script_template.replace("__ROOT_SEL__", &root_json))
+    Ok(script_template
+        .replace("__ROOT_SEL__", &root_json)
+        .replace("__OBSERVER_BOOT__", crate::observer::FABUSHI_OBSERVER_BOOT_JS))
 }
 
 #[derive(Deserialize)]
@@ -1867,6 +1978,14 @@ struct RawBrowserSnapshot {
     redacted_field_count: usize,
     #[serde(default)]
     viewport: Option<ViewportMetrics>,
+    #[serde(default)]
+    transient_events: Vec<BrowserTransientEvent>,
+    #[serde(default)]
+    inline_errors: Vec<String>,
+    #[serde(default)]
+    active_dialog: Option<String>,
+    #[serde(default)]
+    observer_seq: u64,
 }
 
 #[derive(Deserialize)]
@@ -1907,15 +2026,21 @@ struct RawDomNodeSnapshot {
     #[serde(default)]
     disabled: bool,
     #[serde(default)]
+    readonly: bool,
+    #[serde(default)]
     expanded: Option<bool>,
     #[serde(default)]
     selected: Option<bool>,
+    #[serde(default)]
+    options: Vec<String>,
 }
 
 fn sanitize_snapshot(raw: RawBrowserSnapshot) -> BrowserSnapshot {
     let mut redacted_count = 0usize;
     let mut elements = Vec::with_capacity(raw.interactive_elements.len());
     let mut text_excerpt = raw.text_excerpt;
+    let mut transient_events = raw.transient_events;
+    let mut inline_errors = raw.inline_errors;
 
     for node in raw.interactive_elements {
         let sensitive = is_sensitive_dom_node(&node);
@@ -1923,10 +2048,22 @@ fn sanitize_snapshot(raw: RawBrowserSnapshot) -> BrowserSnapshot {
             let trimmed_text = node.text.trim();
             if trimmed_text.len() >= 4 && trimmed_text != "[REDACTED]" {
                 text_excerpt = text_excerpt.replace(trimmed_text, "[REDACTED]");
+                for ev in &mut transient_events {
+                    ev.text = ev.text.replace(trimmed_text, "[REDACTED]");
+                }
+                for err in &mut inline_errors {
+                    *err = err.replace(trimmed_text, "[REDACTED]");
+                }
             }
             if let Some(raw_val) = node.value.as_deref().map(str::trim) {
                 if raw_val.len() >= 4 && raw_val != "[REDACTED]" {
                     text_excerpt = text_excerpt.replace(raw_val, "[REDACTED]");
+                    for ev in &mut transient_events {
+                        ev.text = ev.text.replace(raw_val, "[REDACTED]");
+                    }
+                    for err in &mut inline_errors {
+                        *err = err.replace(raw_val, "[REDACTED]");
+                    }
                 }
             }
         }
@@ -1961,8 +2098,10 @@ fn sanitize_snapshot(raw: RawBrowserSnapshot) -> BrowserSnapshot {
             in_overlay: node.in_overlay,
             in_viewport: node.in_viewport,
             disabled: node.disabled,
+            readonly: node.readonly,
             expanded: node.expanded,
             selected: node.selected,
+            options: if sensitive { Vec::new() } else { node.options },
         });
     }
 
@@ -1980,6 +2119,10 @@ fn sanitize_snapshot(raw: RawBrowserSnapshot) -> BrowserSnapshot {
         redacted_field_count: redacted_count.max(raw.redacted_field_count),
         viewport: raw.viewport,
         recent_downloads: Vec::new(),
+        transient_events,
+        inline_errors,
+        active_dialog: raw.active_dialog,
+        observer_seq: raw.observer_seq,
     }
 }
 

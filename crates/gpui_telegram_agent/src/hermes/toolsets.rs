@@ -1160,13 +1160,13 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "sleep_and_watch",
             ToolsetId::Core,
-            "Enter zero-token Active Sleep while observing one or more long-running targets (background terminal process, browser page generation/change/health, file creation/change, HTTP readiness, or timer). The runtime streams live progress in the Background Tasks UI and automatically wakes you with structured results when the condition triggers, completes, stalls, or hits a browser anomaly. ALWAYS use this instead of polling loops (`process_poll`, repeated `browser_snapshot` / `browser_wait_for`).",
+            "Enter zero-token Active Sleep ONLY for genuinely long-running tasks (>= 20s) such as background terminal builds/tests, long AI/media generation, downloads, or delayed timers. NEVER use sleep_and_watch for fast browser UI interactions (button clicks, form saves, dropdown selections, SPA tab switches, toast checks, or waits under 20s) — browser actions already settle and return transient toast/alert messages plus a refreshed snapshot inline, and short waits belong in `browser_wait_for`.",
             json!({
                 "type": "object",
                 "properties": {
                     "label": { "type": "string", "description": "Concise human-readable title shown in the Background Tasks UI (e.g. 'Run unit tests', '等待 Gemini 生成文章')" },
                     "resume_goal": { "type": "string", "description": "Clear instruction describing what you will do immediately upon wakeup" },
-                    "timeout_secs": { "type": "integer", "minimum": 5, "maximum": 3600, "description": "Maximum seconds to watch before waking with TimedOut (default 600)" },
+                    "timeout_secs": { "type": "integer", "minimum": 5, "maximum": 3600, "description": "Maximum seconds to watch before waking with TimedOut (default 600; use >= 20s for background watch)" },
                     "targets": {
                         "type": "array",
                         "description": "One or more watch targets; whichever fires first wakes the bot",
@@ -1541,15 +1541,16 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "browser_navigate",
             ToolsetId::Browser,
-            "Navigate the synchronized built-in browser session to an http/https URL and update the live preview card and side panel.",
+            "Navigate the synchronized built-in browser session to an http/https URL (or `action`: 'back' | 'forward' | 'reload'), update the live preview, and return transient alerts plus a compact refreshed DOM snapshot inline.",
             json!({
                 "type": "object",
                 "properties": {
-                    "url": { "type": "string" },
+                    "url": { "type": "string", "description": "Target http/https URL (required when action is 'goto' or omitted)" },
+                    "action": { "type": "string", "enum": ["goto", "back", "forward", "reload"], "description": "Navigation action (default 'goto')" },
+                    "include_snapshot": { "type": "boolean", "description": "Attach compact post-navigation DOM snapshot (default true)" },
                     "session_id": { "type": "string" },
                     "cdp_url": { "type": "string" }
-                },
-                "required": ["url"]
+                }
             }),
             ToolRiskLevel::Medium,
             false,
@@ -1557,7 +1558,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "browser_snapshot",
             ToolsetId::Browser,
-            "Capture a live DOM interactive control & accessibility snapshot (with Shadow DOM/iframe piercing, overlay/menu items prioritized at the top, stable `ref_id`s like `e1`/`e2`, and CSS viewport metrics). Password/OTP values are forced to [REDACTED]. Always call this first (and after opening any dropdown/menu/dialog) before clicking or typing.",
+            "Capture a full live DOM interactive control & accessibility snapshot (with Shadow DOM/iframe piercing, enterprise dropdown/overlay items prioritized at the top, stable `ref_id`s like `el_1`/`el_2`, `[readonly]` flags, `<select>` options, active dialogs, inline validation errors, and recently captured transient toast/alert messages). Password/OTP values are forced to [REDACTED]. Note: click/navigate/select/batch already return a compact snapshot inline, so only call this when you need all controls or a fresh inspection.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1572,12 +1573,12 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "browser_click",
             ToolsetId::Browser,
-            "Click a DOM element in the active browser session. ALWAYS prefer `ref_id` from the latest `browser_snapshot` (fastest and most accurate, especially for open dropdowns/menus/overlays), or semantic locators (`text_anchor`/`text`, `role`, `aria_label`, `test_id`, `name_attr`, `selector`). Only pass CSS viewport coordinates (`x`, `y`) as a last resort when no DOM control exists.",
+            "Click a DOM element in the active browser session, adaptively settle in-flight requests/DOM updates, and immediately return any transient toast/alert messages, inline validation errors, and a refreshed compact snapshot inline. ALWAYS prefer `ref_id` (e.g. `el_1`) or semantic locators (`text_anchor`/`text`, `role`, `aria_label`, `test_id`, `name_attr`, `selector`). Only pass CSS viewport (`x`, `y`) as a last resort.",
             json!({
                 "type": "object",
                 "properties": {
                     "session_id": { "type": "string" },
-                    "ref_id": { "type": "string", "description": "Preferred element reference from latest browser_snapshot (e.g. 'e1', 'e2')" },
+                    "ref_id": { "type": "string", "description": "Preferred element reference from latest snapshot (e.g. 'el_1', 'el_2')" },
                     "selector": { "type": "string" },
                     "test_id": { "type": "string" },
                     "aria_label": { "type": "string" },
@@ -1587,6 +1588,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
                     "name_attr": { "type": "string" },
                     "x": { "type": "number", "description": "Last-resort CSS viewport X coordinate (not Retina image pixels)" },
                     "y": { "type": "number", "description": "Last-resort CSS viewport Y coordinate (not Retina image pixels)" },
+                    "include_snapshot": { "type": "boolean", "description": "Attach compact refreshed snapshot after click (default true)" },
                     "cdp_url": { "type": "string" }
                 }
             }),
@@ -1596,12 +1598,12 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "browser_hover",
             ToolsetId::Browser,
-            "Move the pointer over a DOM element (by `ref_id` from `browser_snapshot`, semantic locator, CSS selector, or CSS viewport `x`/`y`) to reveal hover menus, tooltips, or submenus without clicking.",
+            "Move the pointer over a DOM element (by `ref_id`, semantic locator, CSS selector, or CSS viewport `x`/`y`) to reveal hover menus, tooltips, or submenus without clicking. Automatically returns a compact snapshot if hovering opens an overlay or triggers alerts.",
             json!({
                 "type": "object",
                 "properties": {
                     "session_id": { "type": "string" },
-                    "ref_id": { "type": "string", "description": "Preferred element reference from latest browser_snapshot (e.g. 'e1')" },
+                    "ref_id": { "type": "string", "description": "Preferred element reference from latest snapshot (e.g. 'el_1')" },
                     "selector": { "type": "string" },
                     "test_id": { "type": "string" },
                     "aria_label": { "type": "string" },
@@ -1611,6 +1613,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
                     "name_attr": { "type": "string" },
                     "x": { "type": "number" },
                     "y": { "type": "number" },
+                    "include_snapshot": { "type": "boolean" },
                     "cdp_url": { "type": "string" }
                 }
             }),
@@ -1620,13 +1623,13 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "browser_type",
             ToolsetId::Browser,
-            "Type non-secret text into a focused or selected element (prefer `ref_id` from `browser_snapshot` or semantic locator) in the active browser session (refuses password/OTP fields; use vault_request_card / vault_fill for credentials).",
+            "Clear existing editable text and type non-secret text into a focused or selected element (prefer `ref_id` or semantic locator). Refuses password/OTP fields (use vault_request_card / vault_fill). Warns immediately if the input is `[readonly]` or did not accept the text, and surfaces any transient alerts or newly opened autocomplete overlays inline.",
             json!({
                 "type": "object",
                 "properties": {
                     "session_id": { "type": "string" },
                     "text": { "type": "string" },
-                    "ref_id": { "type": "string", "description": "Preferred element reference from latest browser_snapshot" },
+                    "ref_id": { "type": "string", "description": "Preferred element reference from latest snapshot (e.g. 'el_1')" },
                     "selector": { "type": "string" },
                     "test_id": { "type": "string" },
                     "aria_label": { "type": "string" },
@@ -1635,9 +1638,102 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
                     "name_attr": { "type": "string" },
                     "parameter_name_hint": { "type": "string" },
                     "submit": { "type": "boolean" },
+                    "include_snapshot": { "type": "boolean" },
                     "cdp_url": { "type": "string" }
                 },
                 "required": ["text"]
+            }),
+            ToolRiskLevel::Medium,
+            false,
+        ),
+        HermesToolSpec::new(
+            "browser_select_option",
+            ToolsetId::Browser,
+            "Select an option from a native `<select>` OR a custom enterprise UI dropdown (Element UI, Ant Design, Naive UI, Arco, Radix, MUI, etc.) in ONE call. Opens the dropdown if needed, picks the matching option by `option`/`label`/`value`/`index`, settles, and returns transient alerts plus a refreshed compact snapshot inline. ALWAYS prefer this over typing into `[readonly]` dropdown inputs.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "ref_id": { "type": "string", "description": "Preferred element reference of the select/combobox trigger (e.g. 'el_5')" },
+                    "selector": { "type": "string" },
+                    "test_id": { "type": "string" },
+                    "aria_label": { "type": "string" },
+                    "role": { "type": "string" },
+                    "text_anchor": { "type": "string" },
+                    "name_attr": { "type": "string" },
+                    "option": { "type": "string", "description": "Visible option text or value to select (matched cleanly against dropdown items)" },
+                    "label": { "type": "string", "description": "Explicit visible option label to match" },
+                    "value": { "type": "string", "description": "Explicit option value attribute to match" },
+                    "index": { "type": "integer", "minimum": 0, "description": "0-based option index fallback" },
+                    "include_snapshot": { "type": "boolean", "description": "Attach compact refreshed snapshot (default true)" },
+                    "cdp_url": { "type": "string" }
+                }
+            }),
+            ToolRiskLevel::Medium,
+            false,
+        ),
+        HermesToolSpec::new(
+            "browser_batch",
+            ToolsetId::Browser,
+            "Execute up to 15 ordered browser UI actions (`click`, `type`, `select`, `press_key`, `hover`, `scroll`, `wait`) in ONE fast round-trip (ideal for filling multi-field forms and clicking Save). Automatically micro-settles between steps, stops early on step failure, transient error/warning toast (`stop_on_toast_error`, default true), or URL navigation (`stop_on_navigation`, default true), and returns per-step results, all captured transient toast/alert messages, and a refreshed compact snapshot.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "actions": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 15,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "action": { "type": "string", "enum": ["click", "type", "select", "press_key", "hover", "scroll", "wait"] },
+                                "ref_id": { "type": "string" },
+                                "selector": { "type": "string" },
+                                "test_id": { "type": "string" },
+                                "aria_label": { "type": "string" },
+                                "role": { "type": "string" },
+                                "text_anchor": { "type": "string" },
+                                "name_attr": { "type": "string" },
+                                "text": { "type": "string" },
+                                "option": { "type": "string" },
+                                "label": { "type": "string" },
+                                "value": { "type": "string" },
+                                "index": { "type": "integer" },
+                                "key": { "type": "string" },
+                                "submit": { "type": "boolean" },
+                                "delta_x": { "type": "number" },
+                                "delta_y": { "type": "number" },
+                                "x": { "type": "number" },
+                                "y": { "type": "number" },
+                                "ms": { "type": "integer", "minimum": 10, "maximum": 3000 }
+                            },
+                            "required": ["action"]
+                        }
+                    },
+                    "stop_on_toast_error": { "type": "boolean", "description": "Abort remaining steps immediately if a transient error/warning toast appears (default true)" },
+                    "stop_on_navigation": { "type": "boolean", "description": "Abort remaining steps if page URL changes mid-batch (default true)" },
+                    "include_snapshot": { "type": "boolean", "description": "Attach compact refreshed snapshot at end (default true)" },
+                    "cdp_url": { "type": "string" }
+                },
+                "required": ["actions"]
+            }),
+            ToolRiskLevel::Medium,
+            false,
+        ),
+        HermesToolSpec::new(
+            "browser_evaluate",
+            ToolsetId::Browser,
+            "Evaluate a short, safe JavaScript expression in the active browser tab (pass optional `ref_id` to receive that DOM element as `el`) for reading structured table data, checking form/framework state, or inspecting tricky UI controls. Blocks cookies, web storage, cloud metadata endpoints, and password fields; automatically redacts secrets from output.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "expression": { "type": "string", "description": "JavaScript expression or function body to evaluate (receives optional `el` when ref_id is provided)" },
+                    "ref_id": { "type": "string", "description": "Optional element reference from latest snapshot passed into script as `el`" },
+                    "cdp_url": { "type": "string" }
+                },
+                "required": ["expression"]
             }),
             ToolRiskLevel::Medium,
             false,
@@ -1661,12 +1757,13 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "browser_press_key",
             ToolsetId::Browser,
-            "Press a keyboard key (e.g. Enter, Tab, Escape, ArrowDown) in the active browser session.",
+            "Press a keyboard key (e.g. Enter, Tab, Escape, ArrowDown) in the active browser session, returning transient alerts and a refreshed compact snapshot inline.",
             json!({
                 "type": "object",
                 "properties": {
                     "session_id": { "type": "string" },
                     "key": { "type": "string" },
+                    "include_snapshot": { "type": "boolean" },
                     "cdp_url": { "type": "string" }
                 },
                 "required": ["key"]
@@ -1677,13 +1774,14 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "browser_scroll",
             ToolsetId::Browser,
-            "Scroll the active browser viewport by delta_x and delta_y pixels.",
+            "Scroll the active browser viewport by delta_x and delta_y pixels, returning a refreshed compact snapshot inline.",
             json!({
                 "type": "object",
                 "properties": {
                     "session_id": { "type": "string" },
                     "delta_x": { "type": "number" },
                     "delta_y": { "type": "number" },
+                    "include_snapshot": { "type": "boolean" },
                     "cdp_url": { "type": "string" }
                 }
             }),
@@ -1693,13 +1791,18 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "browser_wait_for",
             ToolsetId::Browser,
-            "Wait until an element matching a `ref_id`, semantic locator, or CSS selector appears in the active browser session.",
+            "Wait briefly (up to 30s, default 5s) for a UI condition in the active browser tab: an element matching `ref_id`/locator/`selector` to appear, `selector_gone` to disappear, `text_contains` (matches live DOM text OR captured transient toast/alert notifications), `text_absent`, `url_contains`, or `url_changed_from`. With `abort_on_toast_error` (default true), returns IMMEDIATELY if an error/warning toast fires instead of waiting until timeout. Use this (not sleep_and_watch) for short UI waits under 20s.",
             json!({
                 "type": "object",
                 "properties": {
                     "session_id": { "type": "string" },
                     "ref_id": { "type": "string" },
                     "selector": { "type": "string" },
+                    "selector_gone": { "type": "string", "description": "Wait until this CSS selector disappears (e.g. loading spinner)" },
+                    "text_contains": { "type": "string", "description": "Wait until page text or a transient toast contains this text" },
+                    "text_absent": { "type": "string", "description": "Wait until this text disappears from page" },
+                    "url_contains": { "type": "string" },
+                    "url_changed_from": { "type": "string" },
                     "test_id": { "type": "string" },
                     "aria_label": { "type": "string" },
                     "role": { "type": "string" },
@@ -1707,6 +1810,8 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
                     "text": { "type": "string" },
                     "name_attr": { "type": "string" },
                     "timeout_ms": { "type": "integer", "minimum": 50, "maximum": 30000 },
+                    "abort_on_toast_error": { "type": "boolean", "description": "Stop waiting immediately if an error/warning toast appears (default true)" },
+                    "include_snapshot": { "type": "boolean", "description": "Attach compact refreshed snapshot on return (default true)" },
                     "cdp_url": { "type": "string" }
                 }
             }),
@@ -3478,7 +3583,7 @@ async fn execute_core_toolset_tool(
                 Err(e) => HermesToolResult::err(name, e),
             }
         }
-        "sleep_and_watch" => execute_sleep_and_watch_tool(args, ctx),
+        "sleep_and_watch" => execute_sleep_and_watch_tool(args, ctx).await,
         "watch_list" => {
             let Some(ref rt) = ctx.watch_runtime else {
                 return HermesToolResult::ok(
@@ -3698,7 +3803,7 @@ fn parse_watch_target_obj(obj: &Value, ctx: &HermesToolContext) -> Result<WatchT
     }
 }
 
-fn execute_sleep_and_watch_tool(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
+async fn execute_sleep_and_watch_tool(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
     let Some(ref rt) = ctx.watch_runtime else {
         return HermesToolResult::err(
             "sleep_and_watch",
@@ -3729,6 +3834,244 @@ fn execute_sleep_and_watch_tool(args: Value, ctx: &HermesToolContext) -> HermesT
         match parse_watch_target_obj(&args, ctx) {
             Ok(t) => targets.push(t),
             Err(e) => return HermesToolResult::err("sleep_and_watch", e),
+        }
+    }
+
+    // Smart inline guard for browser_tab watches:
+    // 1. If the tab already emitted a recent (<8s) transient error/warning toast, surface it
+    //    immediately instead of putting the agent to sleep blindly.
+    // 2. If timeout_secs < 20 for a single browser_tab target, execute a fast inline wait loop
+    //    (250ms polling) WITHOUT suspending the turn or spawning a Background Watch card.
+    if targets.len() == 1 {
+        if let WatchTarget::BrowserTab {
+            ref session_id,
+            ref selector_present,
+            ref selector_gone,
+            ref text_contains,
+            ref text_absent,
+            text_stable_secs,
+            ref url_contains,
+            ref url_changed_from,
+            ref js_condition,
+            wake_on_anomaly,
+            ..
+        } = targets[0]
+        {
+            if let Some(sess) = ctx
+                .browser_sessions
+                .as_ref()
+                .and_then(|reg| reg.get_session(session_id))
+            {
+                if let Ok(first_obs) = sess
+                    .passive_observe_page_since(
+                        selector_present.as_deref(),
+                        selector_gone.as_deref(),
+                        text_contains.as_deref(),
+                        text_absent.as_deref(),
+                        js_condition.as_deref(),
+                        0,
+                    )
+                    .await
+                {
+                    let recent_alerts: Vec<bot_browser::types::BrowserTransientEvent> = first_obs
+                        .transient_events
+                        .iter()
+                        .filter(|ev| ev.is_error_or_warning() && ev.age_ms <= 8_000)
+                        .cloned()
+                        .collect();
+                    if wake_on_anomaly && !recent_alerts.is_empty() {
+                        let alert_lines = recent_alerts
+                            .iter()
+                            .map(|e| format!("- ❌ [{}/{}] {}", e.kind, e.level, e.text))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let output = format!(
+                            "Skipped background sleep: browser tab '{}' already emitted recent transient alert/error message(s) on {}:\n{}\nHandle this message directly instead of sleeping or retrying blindly.",
+                            session_id, first_obs.url, alert_lines
+                        );
+                        return HermesToolResult::ok(
+                            "sleep_and_watch",
+                            output,
+                            Some(json!({
+                                "inline_completed": true,
+                                "skipped_background_sleep": true,
+                                "reason": "recent_transient_alert",
+                                "session_id": session_id,
+                                "url": first_obs.url,
+                                "title": first_obs.title,
+                                "transient_events": recent_alerts,
+                                "inline_errors": first_obs.inline_errors,
+                            })),
+                        );
+                    }
+
+                    if timeout_secs < 20 {
+                        let started = std::time::Instant::now();
+                        let max_inline = std::time::Duration::from_secs(timeout_secs.min(15));
+                        let mut cur_seq = first_obs.observer_seq;
+                        let mut last_hash = first_obs.text_hash.clone();
+                        let mut last_len = first_obs.text_len;
+                        let mut last_change_at = std::time::Instant::now();
+                        let mut latched_text_contains = first_obs.text_contains == Some(true);
+                        let mut seen_seqs: std::collections::HashSet<u64> =
+                            first_obs.transient_events.iter().map(|e| e.seq).collect();
+                        let mut collected_events = first_obs.transient_events.clone();
+                        let mut latest_obs = first_obs;
+
+                        loop {
+                            let has_explicit = selector_present.is_some()
+                                || selector_gone.is_some()
+                                || text_contains.is_some()
+                                || text_absent.is_some()
+                                || url_contains.is_some()
+                                || url_changed_from.is_some()
+                                || js_condition.is_some();
+                            let explicit_ok = selector_present
+                                .as_ref()
+                                .is_none_or(|_| latest_obs.selector_present == Some(true))
+                                && selector_gone
+                                    .as_ref()
+                                    .is_none_or(|_| latest_obs.selector_gone == Some(true))
+                                && text_contains
+                                    .as_ref()
+                                    .is_none_or(|_| latched_text_contains || latest_obs.text_contains == Some(true))
+                                && text_absent
+                                    .as_ref()
+                                    .is_none_or(|_| latest_obs.text_absent == Some(true))
+                                && url_contains
+                                    .as_ref()
+                                    .is_none_or(|sub| latest_obs.url.contains(sub.as_str()))
+                                && url_changed_from
+                                    .as_ref()
+                                    .is_none_or(|prev| latest_obs.url != *prev)
+                                && js_condition
+                                    .as_ref()
+                                    .is_none_or(|_| latest_obs.js_matched == Some(true));
+                            let stable_ok = match text_stable_secs {
+                                Some(req) => {
+                                    latest_obs.text_len > 0
+                                        && last_change_at.elapsed()
+                                            >= std::time::Duration::from_secs(req.clamp(1, 5))
+                                }
+                                None => true,
+                            };
+                            let matched = if text_stable_secs.is_some() {
+                                stable_ok && (!has_explicit || explicit_ok)
+                            } else {
+                                has_explicit && explicit_ok
+                            };
+
+                            if matched || started.elapsed() >= max_inline {
+                                let elapsed_ms = started.elapsed().as_millis() as u64;
+                                let status_str = if matched { "matched" } else { "timed_out" };
+                                let mut out = format!(
+                                    "Completed short browser wait inline ({status_str}, {elapsed_ms}ms) on {} without spawning a background watch.\nNote: for fast UI waits (<20s), prefer `browser_wait_for` or rely on the inline feedback returned by click/type/select actions.\n",
+                                    latest_obs.url
+                                );
+                                if !collected_events.is_empty() {
+                                    out.push_str("⚡ Transient / Alert Messages:\n");
+                                    for ev in &collected_events {
+                                        out.push_str(&format!("- [{}/{}] {}\n", ev.kind, ev.level, ev.text));
+                                    }
+                                }
+                                if !latest_obs.inline_errors.is_empty() {
+                                    out.push_str("⚠️ Inline Validation Errors:\n");
+                                    for err in &latest_obs.inline_errors {
+                                        out.push_str(&format!("- {err}\n"));
+                                    }
+                                }
+                                if !latest_obs.text_tail.is_empty() {
+                                    out.push_str(&format!("\nPage text tail:\n{}", latest_obs.text_tail));
+                                }
+                                return HermesToolResult::ok(
+                                    "sleep_and_watch",
+                                    out.trim_end().to_string(),
+                                    Some(json!({
+                                        "inline_completed": true,
+                                        "matched": matched,
+                                        "duration_ms": elapsed_ms,
+                                        "session_id": session_id,
+                                        "url": latest_obs.url,
+                                        "title": latest_obs.title,
+                                        "transient_events": collected_events,
+                                        "inline_errors": latest_obs.inline_errors,
+                                    })),
+                                );
+                            }
+
+                            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                            match sess
+                                .passive_observe_page_since(
+                                    selector_present.as_deref(),
+                                    selector_gone.as_deref(),
+                                    text_contains.as_deref(),
+                                    text_absent.as_deref(),
+                                    js_condition.as_deref(),
+                                    cur_seq,
+                                )
+                                .await
+                            {
+                                Ok(obs) => {
+                                    cur_seq = cur_seq.max(obs.observer_seq);
+                                    if obs.text_hash != last_hash || obs.text_len != last_len {
+                                        last_hash = obs.text_hash.clone();
+                                        last_len = obs.text_len;
+                                        last_change_at = std::time::Instant::now();
+                                    }
+                                    if obs.text_contains == Some(true) {
+                                        latched_text_contains = true;
+                                    }
+                                    let mut new_alert = Vec::new();
+                                    for ev in &obs.transient_events {
+                                        if seen_seqs.insert(ev.seq) {
+                                            collected_events.push(ev.clone());
+                                            if let Some(needle) = text_contains {
+                                                if ev.text.contains(needle.as_str()) {
+                                                    latched_text_contains = true;
+                                                }
+                                            }
+                                            if ev.is_error_or_warning() {
+                                                new_alert.push(ev.clone());
+                                            }
+                                        }
+                                    }
+                                    latest_obs = obs;
+                                    if wake_on_anomaly && !new_alert.is_empty() {
+                                        let elapsed_ms = started.elapsed().as_millis() as u64;
+                                        let alert_lines = new_alert
+                                            .iter()
+                                            .map(|e| format!("- ❌ [{}/{}] {}", e.kind, e.level, e.text))
+                                            .collect::<Vec<_>>()
+                                            .join("\n");
+                                        let output = format!(
+                                            "Short browser wait stopped early ({elapsed_ms}ms) on {} — transient alert/error detected:\n{}\nHandle this alert directly instead of sleeping.",
+                                            latest_obs.url, alert_lines
+                                        );
+                                        return HermesToolResult::ok(
+                                            "sleep_and_watch",
+                                            output,
+                                            Some(json!({
+                                                "inline_completed": true,
+                                                "matched": false,
+                                                "aborted_on_toast_error": true,
+                                                "duration_ms": elapsed_ms,
+                                                "session_id": session_id,
+                                                "url": latest_obs.url,
+                                                "title": latest_obs.title,
+                                                "transient_events": collected_events,
+                                                "inline_errors": latest_obs.inline_errors,
+                                            })),
+                                        );
+                                    }
+                                }
+                                Err(e) => {
+                                    return HermesToolResult::err("sleep_and_watch", e.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 

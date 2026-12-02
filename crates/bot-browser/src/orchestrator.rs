@@ -2292,7 +2292,19 @@ async fn probe_and_focus_non_sensitive(
   const ph = String((typeof el.getAttribute === "function" ? el.getAttribute("placeholder") : "") || "").toLowerCase();
   const hay = [ac, nm, eid, aria, ph].join(" ");
   const sensitive = t === "password" || ac.includes("password") || ac === "one-time-code" || /\b(password|passwd|passcode|pwd|totp|otp)\b/.test(hay);
-  if (!sensitive && sel && typeof el.focus === "function") el.focus();
+  if (!sensitive && sel && typeof el.focus === "function") {{
+    el.focus();
+    const tag = String(el.tagName || "").toLowerCase();
+    const isTextLike = tag === "textarea" || (tag === "input" && !["checkbox","radio","button","submit","reset","file","hidden","image","range","color"].includes(t));
+    if (isTextLike && !el.readOnly && !el.disabled && typeof el.value === "string" && el.value.length > 0) {{
+      try {{
+        const proto = tag === "textarea" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+        const desc = Object.getOwnPropertyDescriptor(proto, "value");
+        if (desc && typeof desc.set === "function") {{ desc.set.call(el, ""); }} else {{ el.value = ""; }}
+        el.dispatchEvent(new Event("input", {{ bubbles: true }}));
+      }} catch (_) {{}}
+    }}
+  }}
   return JSON.stringify({{ found: true, sensitive }});
 }})()"#
     );

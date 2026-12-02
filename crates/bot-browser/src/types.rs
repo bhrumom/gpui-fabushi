@@ -292,6 +292,40 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct BrowserTransientEvent {
+    #[serde(default)]
+    pub seq: u64,
+    #[serde(default)]
+    pub ts_ms: i64,
+    #[serde(default)]
+    pub age_ms: u64,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub level: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+impl BrowserTransientEvent {
+    pub fn is_error_or_warning(&self) -> bool {
+        matches!(
+            self.level.as_str(),
+            "error" | "warning"
+        ) || matches!(
+            self.kind.as_str(),
+            "alert" | "validation" | "dialog" | "network_error" | "console_error"
+        )
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct DomNodeSnapshot {
     pub ref_id: String,
@@ -317,10 +351,14 @@ pub struct DomNodeSnapshot {
     pub in_viewport: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub disabled: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub readonly: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expanded: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
@@ -349,6 +387,14 @@ pub struct BrowserSnapshot {
     pub viewport: Option<ViewportMetrics>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recent_downloads: Vec<BrowserDownloadedFile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transient_events: Vec<BrowserTransientEvent>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inline_errors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_dialog: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub observer_seq: u64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]

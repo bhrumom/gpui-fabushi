@@ -339,6 +339,34 @@ pub fn human_step_label(tool_name: &str, arguments: &Value, is_zh: bool) -> (Str
                     "Typing on page".to_string()
                 }
             }
+            "browser_select_option" => {
+                if is_zh {
+                    "正在选择下拉选项".to_string()
+                } else {
+                    "Selecting dropdown option".to_string()
+                }
+            }
+            "browser_batch" => {
+                if is_zh {
+                    "正在批量执行网页操作".to_string()
+                } else {
+                    "Running batch browser actions".to_string()
+                }
+            }
+            "browser_evaluate" => {
+                if is_zh {
+                    "正在读取网页状态".to_string()
+                } else {
+                    "Inspecting page state".to_string()
+                }
+            }
+            "browser_wait_for" => {
+                if is_zh {
+                    "正在等待网页响应".to_string()
+                } else {
+                    "Waiting for page update".to_string()
+                }
+            }
             "browser_request_takeover" => {
                 if is_zh {
                     "等待你在浏览器中确认".to_string()

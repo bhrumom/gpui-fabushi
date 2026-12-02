@@ -3,6 +3,7 @@ pub mod cdp;
 pub mod design_mode;
 pub mod e2ee_sync;
 pub mod engine;
+pub mod observer;
 pub mod orchestrator;
 pub mod script_app;
 pub mod session_import;
@@ -18,6 +19,11 @@ pub use backend::{
     discover_chrome_binary,
 };
 pub use engine::*;
+pub use observer::{
+    FABUSHI_OBSERVER_BOOT_JS, PostActionProbe, PreActionBaseline, adaptive_post_action_probe,
+    build_click_overlay_option_js, build_ensure_observer_baseline_js,
+    build_native_select_or_inspect_js, build_probe_post_action_js, capture_pre_action_baseline,
+};
 pub use design_mode::{
     DesignBoxEdges, DesignBoxModel, DesignCaptureContract, DesignDiffMode, DesignDomPayload,
     DesignHoverTarget, DesignModeCapture, DesignModeCaptureOptions, DesignModeChatHandoff,

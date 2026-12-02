@@ -17,9 +17,10 @@ use std::time::{Duration, Instant};
 
 use bot_browser::{
     ActionOutcome, BrowserBackendKind, BrowserCookie, BrowserPerformanceMetrics,
-    BrowserSessionBackend, BrowserSnapshot, DomNodeSnapshot, ElementRect, KeyEventKind,
-    KeyInputEvent, NavigationResult, NormalizedOrigin, PointerButton, PointerEventKind,
-    PointerInputEvent, SameSitePolicy, SemanticLocator, StepTimingMetric, ViewportMetrics,
+    BrowserSessionBackend, BrowserSnapshot, BrowserTransientEvent, DomNodeSnapshot, ElementRect,
+    FABUSHI_OBSERVER_BOOT_JS, KeyEventKind, KeyInputEvent, NavigationResult, NormalizedOrigin,
+    PointerButton, PointerEventKind, PointerInputEvent, SameSitePolicy, SemanticLocator,
+    StepTimingMetric, ViewportMetrics,
 };
 use bot_browser::types::BotBrowserError;
 use chrono::Utc;
@@ -3137,6 +3138,20 @@ impl EmbeddedWkWebView {
                 let _: () = msg_send![rec_script, release];
             }
 
+            let obs_js = alloc_nsstring(FABUSHI_OBSERVER_BOOT_JS);
+            let obs_script: *mut Object = msg_send![script_cls, alloc];
+            let obs_script: *mut Object = msg_send![
+                obs_script,
+                initWithSource: obs_js
+                injectionTime: 0isize
+                forMainFrameOnly: YES
+            ];
+            let _: () = msg_send![obs_js, release];
+            if !obs_script.is_null() {
+                let _: () = msg_send![ucc, addUserScript: obs_script];
+                let _: () = msg_send![obs_script, release];
+            }
+
             let script_handler: *mut Object = msg_send![handler_cls, new];
             let recorder_handler: *mut Object = msg_send![handler_cls, new];
             if script_handler.is_null() || recorder_handler.is_null() {
@@ -4106,9 +4121,13 @@ struct RawWkDomNode {
     #[serde(default)]
     disabled: bool,
     #[serde(default)]
+    readonly: bool,
+    #[serde(default)]
     expanded: Option<bool>,
     #[serde(default)]
     selected: Option<bool>,
+    #[serde(default)]
+    options: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -4127,6 +4146,14 @@ struct RawWkSnapshot {
     redacted_field_count: usize,
     #[serde(default)]
     viewport: Option<ViewportMetrics>,
+    #[serde(default)]
+    transient_events: Vec<BrowserTransientEvent>,
+    #[serde(default)]
+    inline_errors: Vec<String>,
+    #[serde(default)]
+    active_dialog: Option<String>,
+    #[serde(default)]
+    observer_seq: u64,
 }
 
 fn parse_wk_json_value<T: for<'de> Deserialize<'de>>(
@@ -4172,6 +4199,8 @@ fn sanitize_wk_snapshot(raw: RawWkSnapshot) -> BrowserSnapshot {
     let mut redacted_count = 0usize;
     let mut elements = Vec::with_capacity(raw.interactive_elements.len());
     let mut text_excerpt = raw.text_excerpt;
+    let mut transient_events = raw.transient_events;
+    let mut inline_errors = raw.inline_errors;
 
     for node in raw.interactive_elements {
         let sensitive = is_sensitive_wk_node(&node);
@@ -4179,10 +4208,30 @@ fn sanitize_wk_snapshot(raw: RawWkSnapshot) -> BrowserSnapshot {
             let trimmed_text = node.text.trim();
             if trimmed_text.len() >= 4 && trimmed_text != "[REDACTED]" {
                 text_excerpt = text_excerpt.replace(trimmed_text, "[REDACTED]");
+                for ev in &mut transient_events {
+                    if ev.text.contains(trimmed_text) {
+                        ev.text = ev.text.replace(trimmed_text, "[REDACTED]");
+                    }
+                }
+                for err in &mut inline_errors {
+                    if err.contains(trimmed_text) {
+                        *err = err.replace(trimmed_text, "[REDACTED]");
+                    }
+                }
             }
             if let Some(raw_val) = node.value.as_deref().map(str::trim) {
                 if raw_val.len() >= 4 && raw_val != "[REDACTED]" {
                     text_excerpt = text_excerpt.replace(raw_val, "[REDACTED]");
+                    for ev in &mut transient_events {
+                        if ev.text.contains(raw_val) {
+                            ev.text = ev.text.replace(raw_val, "[REDACTED]");
+                        }
+                    }
+                    for err in &mut inline_errors {
+                        if err.contains(raw_val) {
+                            *err = err.replace(raw_val, "[REDACTED]");
+                        }
+                    }
                 }
             }
         }
@@ -4216,8 +4265,10 @@ fn sanitize_wk_snapshot(raw: RawWkSnapshot) -> BrowserSnapshot {
             in_overlay: node.in_overlay,
             in_viewport: node.in_viewport,
             disabled: node.disabled,
+            readonly: node.readonly,
             expanded: node.expanded,
             selected: node.selected,
+            options: if sensitive { Vec::new() } else { node.options },
         });
     }
 
@@ -4235,6 +4286,10 @@ fn sanitize_wk_snapshot(raw: RawWkSnapshot) -> BrowserSnapshot {
         redacted_field_count: redacted_count.max(raw.redacted_field_count),
         viewport: raw.viewport,
         recent_downloads: Vec::new(),
+        transient_events,
+        inline_errors,
+        active_dialog: raw.active_dialog,
+        observer_seq: raw.observer_seq,
     }
 }
 
@@ -4321,6 +4376,12 @@ pub fn build_wk_locator_action_js(
     return (el.offsetWidth || 0) > 0 || (el.offsetHeight || 0) > 0;
   }
 
+  const OVERLAY_CONTAINER_MATCH =
+    ".cdk-overlay-pane, .cdk-overlay-container, [data-radix-popper-content-wrapper], [data-floating-ui-portal], .MuiPopover-root, .MuiMenu-paper, .ant-dropdown, .ant-select-dropdown, .ant-popover, .ant-modal, .ant-drawer, .ant-picker-dropdown, .ant-cascader-menus, .el-select-dropdown, .el-autocomplete-suggestion, .el-cascader__dropdown, .el-dropdown-menu, .el-popper, .el-dialog, .el-message-box, .el-drawer, .el-picker-panel, .el-popover, .n-popover, .n-modal, .n-base-select-menu, .arco-select-popup, .arco-trigger-popup, .t-popup, .ivu-select-dropdown, .layui-layer, .v-overlay__content, .tippy-box, [popover]:popover-open";
+
+  const ENTERPRISE_ITEM_MATCH =
+    ".el-select-dropdown__item, .el-dropdown-menu__item, .el-autocomplete-suggestion li, .el-cascader-node, .el-menu-item, .el-submenu__title, .el-sub-menu__title, .el-tabs__item, .el-radio, .el-checkbox, .el-switch, .el-tree-node__content, .el-date-table td.available, .ant-select-item-option, .ant-dropdown-menu-item, .ant-menu-item, .ant-tabs-tab, .ant-cascader-menu-item, .ant-tree-node-content-wrapper, .n-base-select-option, .arco-select-option, .t-select-option, .ivu-select-item";
+
   function isInActiveOverlay(el) {
     let cur = el;
     let depth = 0;
@@ -4333,9 +4394,7 @@ pub fn build_wk_locator_action_js(
       const tag = String(cur.tagName || "").toLowerCase();
       if (tag === "dialog" && cur.hasAttribute("open")) return true;
       try {
-        if (typeof cur.matches === "function" && cur.matches(
-          ".cdk-overlay-pane, .cdk-overlay-container, [data-radix-popper-content-wrapper], [data-floating-ui-portal], .MuiPopover-root, .MuiMenu-paper, .ant-dropdown, .ant-popover, .tippy-box, [popover]:popover-open"
-        )) {
+        if (typeof cur.matches === "function" && cur.matches(OVERLAY_CONTAINER_MATCH)) {
           return true;
         }
       } catch (_) {}
@@ -4418,8 +4477,11 @@ pub fn build_wk_locator_action_js(
     const ce = el.getAttribute("contenteditable");
     if (ce !== null && ce !== "false") return true;
     if (ACTIONABLE_ROLES.has(role)) return true;
+    try {
+      if (typeof el.matches === "function" && el.matches(ENTERPRISE_ITEM_MATCH)) return true;
+    } catch (_) {}
     if (role && CONTAINER_ROLES.has(role)) return false;
-    if (el.hasAttribute("aria-haspopup") || el.hasAttribute("aria-expanded")) return true;
+    if (el.hasAttribute("aria-haspopup") || el.hasAttribute("aria-expanded") || el.hasAttribute("onclick") || el.hasAttribute("ng-click")) return true;
     const ti = el.getAttribute("tabindex");
     if (ti !== null && ti !== "-1") return true;
     return false;
@@ -4705,8 +4767,18 @@ pub fn build_wk_locator_action_js(
   let matched = null;
   let strategy = null;
 
+  function normalizeRefId(raw) {
+    if (!raw) return "";
+    const s = String(raw).trim();
+    const m = /^@?(?:el_|e)?(\d+)$/i.exec(s);
+    if (m) return "el_" + m[1];
+    return s;
+  }
+
   if (loc.ref_id && window.__fabushiSnapshot && window.__fabushiSnapshot.refs) {
-    const entry = window.__fabushiSnapshot.refs.get(String(loc.ref_id));
+    const rawRef = String(loc.ref_id).trim();
+    const normRef = normalizeRefId(rawRef);
+    const entry = window.__fabushiSnapshot.refs.get(rawRef) || window.__fabushiSnapshot.refs.get(normRef);
     if (entry && entry.el && entry.el.isConnected) {
       matched = entry.el;
       strategy = "ref_id";
@@ -4749,7 +4821,7 @@ pub fn build_wk_locator_action_js(
   }
   if (!matched && loc.text_anchor) {
     const anchor = String(loc.text_anchor).replace(/\s+/g, " ").trim().toLowerCase();
-    const rawInteractive = deepQueryAll('a, button, input, select, textarea, summary, [role], label, [tabindex]:not([tabindex="-1"]), [aria-haspopup], [contenteditable]:not([contenteditable="false"])');
+    const rawInteractive = deepQueryAll('a, button, input, select, textarea, summary, [role], label, [tabindex]:not([tabindex="-1"]), [aria-haspopup], [onclick], [ng-click], [contenteditable]:not([contenteditable="false"]), ' + ENTERPRISE_ITEM_MATCH);
     const interactive = rawInteractive.filter(isActionableInteractive);
     const iExact = interactive.filter(el => elementText(el).toLowerCase() === anchor);
     const iPart = iExact.length > 0 ? iExact : interactive.filter(el => elementText(el).toLowerCase().includes(anchor));
@@ -4816,26 +4888,38 @@ pub fn build_wk_locator_action_js(
 
   let acted = false;
   if (actionKind === "click") {
-    try {
-      if (typeof PointerEvent === "function") {
-        matched.dispatchEvent(new PointerEvent("pointerover", evOpts));
-        matched.dispatchEvent(new PointerEvent("pointerenter", Object.assign({}, evOpts, { bubbles: false })));
-        matched.dispatchEvent(new PointerEvent("pointerdown", Object.assign({}, evOpts, { buttons: 1 })));
+    if (tag === "option") {
+      const selParent = matched.closest ? matched.closest("select") : matched.parentElement;
+      if (selParent && String(selParent.tagName || "").toLowerCase() === "select") {
+        matched.selected = true;
+        selParent.value = matched.value;
+        selParent.dispatchEvent(new Event("input", { bubbles: true }));
+        selParent.dispatchEvent(new Event("change", { bubbles: true }));
+        acted = true;
       }
-      matched.dispatchEvent(new MouseEvent("mouseover", evOpts));
-      matched.dispatchEvent(new MouseEvent("mouseenter", Object.assign({}, evOpts, { bubbles: false })));
-      matched.dispatchEvent(new MouseEvent("mousedown", Object.assign({}, evOpts, { buttons: 1 })));
-      if (typeof PointerEvent === "function") {
-        matched.dispatchEvent(new PointerEvent("pointerup", evOpts));
-      }
-      matched.dispatchEvent(new MouseEvent("mouseup", evOpts));
-    } catch (_) {}
-    if (typeof matched.click === "function") {
-      matched.click();
-    } else {
-      matched.dispatchEvent(new MouseEvent("click", evOpts));
     }
-    acted = true;
+    if (!acted) {
+      try {
+        if (typeof PointerEvent === "function") {
+          matched.dispatchEvent(new PointerEvent("pointerover", evOpts));
+          matched.dispatchEvent(new PointerEvent("pointerenter", Object.assign({}, evOpts, { bubbles: false })));
+          matched.dispatchEvent(new PointerEvent("pointerdown", Object.assign({}, evOpts, { buttons: 1 })));
+        }
+        matched.dispatchEvent(new MouseEvent("mouseover", evOpts));
+        matched.dispatchEvent(new MouseEvent("mouseenter", Object.assign({}, evOpts, { bubbles: false })));
+        matched.dispatchEvent(new MouseEvent("mousedown", Object.assign({}, evOpts, { buttons: 1 })));
+        if (typeof PointerEvent === "function") {
+          matched.dispatchEvent(new PointerEvent("pointerup", evOpts));
+        }
+        matched.dispatchEvent(new MouseEvent("mouseup", evOpts));
+      } catch (_) {}
+      if (typeof matched.click === "function") {
+        matched.click();
+      } else {
+        matched.dispatchEvent(new MouseEvent("click", evOpts));
+      }
+      acted = true;
+    }
   } else if (actionKind === "hover") {
     try {
       if (typeof PointerEvent === "function") {
@@ -5173,6 +5257,9 @@ pub const WK_CAPTURE_SNAPSHOT_JS: &str = r####"(() => {
     return true;
   }
 
+  const OVERLAY_CONTAINER_MATCH =
+    ".cdk-overlay-pane, .cdk-overlay-container, [data-radix-popper-content-wrapper], [data-floating-ui-portal], .MuiPopover-root, .MuiMenu-paper, .ant-dropdown, .ant-select-dropdown, .ant-popover, .ant-modal, .ant-drawer, .ant-picker-dropdown, .ant-cascader-menus, .el-select-dropdown, .el-autocomplete-suggestion, .el-cascader__dropdown, .el-dropdown-menu, .el-popper, .el-dialog, .el-message-box, .el-drawer, .el-picker-panel, .el-popover, .n-popover, .n-modal, .n-base-select-menu, .arco-select-popup, .arco-trigger-popup, .t-popup, .ivu-select-dropdown, .layui-layer, .v-overlay__content, .tippy-box, [popover]:popover-open";
+
   function isInActiveOverlay(el) {
     let cur = el;
     let depth = 0;
@@ -5185,9 +5272,7 @@ pub const WK_CAPTURE_SNAPSHOT_JS: &str = r####"(() => {
       const tag = String(cur.tagName || "").toLowerCase();
       if (tag === "dialog" && cur.hasAttribute("open")) return true;
       try {
-        if (typeof cur.matches === "function" && cur.matches(
-          ".cdk-overlay-pane, .cdk-overlay-container, [data-radix-popper-content-wrapper], [data-floating-ui-portal], .MuiPopover-root, .MuiMenu-paper, .ant-dropdown, .ant-popover, .tippy-box, [popover]:popover-open"
-        )) {
+        if (typeof cur.matches === "function" && cur.matches(OVERLAY_CONTAINER_MATCH)) {
           return true;
         }
       } catch (_) {}
@@ -5197,6 +5282,9 @@ pub const WK_CAPTURE_SNAPSHOT_JS: &str = r####"(() => {
     return false;
   }
 
+  const ENTERPRISE_ITEM_MATCH =
+    ".el-select-dropdown__item, .el-dropdown-menu__item, .el-autocomplete-suggestion li, .el-cascader-node, .el-menu-item, .el-submenu__title, .el-sub-menu__title, .el-tabs__item, .el-radio, .el-checkbox, .el-switch, .el-tree-node__content, .el-date-table td.available, .ant-select-item-option, .ant-dropdown-menu-item, .ant-menu-item, .ant-tabs-tab, .ant-cascader-menu-item, .ant-tree-node-content-wrapper, .n-base-select-option, .arco-select-option, .t-select-option, .ivu-select-item";
+
   function isActionableCandidate(el) {
     if (!el || el.nodeType !== 1) return false;
     const tag = String(el.tagName || "").toLowerCase();
@@ -5204,14 +5292,21 @@ pub const WK_CAPTURE_SNAPSHOT_JS: &str = r####"(() => {
     if (tag === "button" || tag === "input" || tag === "select" || tag === "textarea" || tag === "summary") {
       return !(tag === "input" && String(el.getAttribute("type") || "").toLowerCase() === "hidden");
     }
-    if (tag === "a" && (el.hasAttribute("href") || el.getAttribute("role") || el.getAttribute("tabindex") !== null)) {
+    if (tag === "a" && (el.hasAttribute("href") || el.getAttribute("role") || el.getAttribute("tabindex") !== null || el.hasAttribute("onclick"))) {
       return true;
     }
     const ce = el.getAttribute("contenteditable");
     if (ce !== null && ce !== "false") return true;
     if (ACTIONABLE_ROLES.has(role)) return true;
+    try {
+      if (typeof el.matches === "function" && el.matches(ENTERPRISE_ITEM_MATCH)) return true;
+    } catch (_) {}
     if (role && CONTAINER_ROLES.has(role)) return false;
     if (el.hasAttribute("aria-haspopup") || el.hasAttribute("aria-expanded")) return true;
+    if (el.hasAttribute("onclick") || el.hasAttribute("ng-click")) {
+      const txt = cleanElementText(el);
+      return txt.length > 0 && txt.length <= 200;
+    }
     const ti = el.getAttribute("tabindex");
     if (ti !== null && ti !== "-1") {
       const txt = cleanElementText(el);
@@ -5225,11 +5320,29 @@ pub const WK_CAPTURE_SNAPSHOT_JS: &str = r####"(() => {
   }
 
   const INTERACTIVE_SELECTOR =
-    'a, button, input, select, textarea, summary, [data-testid], [role="button"], [role="link"], [role="textbox"], [role="searchbox"], [role="tab"], [role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], [role="option"], [role="checkbox"], [role="radio"], [role="switch"], [role="combobox"], [role="treeitem"], [role="slider"], [role="spinbutton"], [aria-haspopup], [aria-expanded], [tabindex]:not([tabindex="-1"]), [contenteditable]:not([contenteditable="false"])';
+    'a, button, input, select, textarea, summary, [data-testid], [onclick], [ng-click], [role="button"], [role="link"], [role="textbox"], [role="searchbox"], [role="tab"], [role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], [role="option"], [role="checkbox"], [role="radio"], [role="switch"], [role="combobox"], [role="treeitem"], [role="slider"], [role="spinbutton"], [aria-haspopup], [aria-expanded], [tabindex]:not([tabindex="-1"]), [contenteditable]:not([contenteditable="false"]), ' + ENTERPRISE_ITEM_MATCH;
 
   const seen = new Set();
   const collected = [];
   let orderCounter = 0;
+
+  function pushCollected(el, ox, oy, forcedInOv) {
+    if (seen.has(el) || collected.length >= 900) return;
+    seen.add(el);
+    const rRaw = typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
+    if (!isElementVisible(el, rRaw)) return;
+    const rx = Number(rRaw.x || 0) + ox;
+    const ry = Number(rRaw.y || 0) + oy;
+    const rw = Number(rRaw.width || 0);
+    const rh = Number(rRaw.height || 0);
+    const inVp = (vw <= 0 || vh <= 0) || (rx + rw > 0 && rx < vw && ry + rh > 0 && ry < vh);
+    const inOv = forcedInOv || isInActiveOverlay(el);
+    const tier = inOv ? (inVp ? 0 : 1) : (inVp ? 2 : 3);
+    collected.push({
+      el, ox, oy, tier, order: orderCounter++, inOv, inVp,
+      rect: { x: rx, y: ry, width: rw, height: rh, device_pixel_ratio: dpr }
+    });
+  }
 
   function collectFromRoot(container, ox, oy, depth) {
     if (!container || depth > 4 || collected.length >= 900) return;
@@ -5237,23 +5350,27 @@ pub const WK_CAPTURE_SNAPSHOT_JS: &str = r####"(() => {
     try { matchedNodes = Array.from(container.querySelectorAll(INTERACTIVE_SELECTOR)); } catch (_) {}
     for (const el of matchedNodes) {
       if (seen.has(el)) continue;
-      seen.add(el);
-      if (!isActionableCandidate(el)) continue;
-      const rRaw = typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
-      if (!isElementVisible(el, rRaw)) continue;
-      const rx = Number(rRaw.x || 0) + ox;
-      const ry = Number(rRaw.y || 0) + oy;
-      const rw = Number(rRaw.width || 0);
-      const rh = Number(rRaw.height || 0);
-      const inVp = (vw <= 0 || vh <= 0) || (rx + rw > 0 && rx < vw && ry + rh > 0 && ry < vh);
-      const inOv = isInActiveOverlay(el);
-      const tier = inOv ? (inVp ? 0 : 1) : (inVp ? 2 : 3);
-      collected.push({
-        el, ox, oy, tier, order: orderCounter++, inOv, inVp,
-        rect: { x: rx, y: ry, width: rw, height: rh, device_pixel_ratio: dpr }
-      });
+      if (!isActionableCandidate(el)) { seen.add(el); continue; }
+      pushCollected(el, ox, oy, false);
       if (collected.length >= 900) break;
     }
+    try {
+      const ovRoots = container.querySelectorAll(OVERLAY_CONTAINER_MATCH + ', [role="listbox"], [role="menu"]');
+      for (const ov of ovRoots) {
+        if (collected.length >= 900) break;
+        const ovRect = typeof ov.getBoundingClientRect === "function" ? ov.getBoundingClientRect() : null;
+        if (!isElementVisible(ov, ovRect)) continue;
+        const cands = ov.querySelectorAll("li, tr, [data-value]");
+        const cap = Math.min(cands.length, 80);
+        for (let i = 0; i < cap && collected.length < 900; i++) {
+          const item = cands[i];
+          if (seen.has(item)) continue;
+          const txt = cleanElementText(item);
+          if (!txt || txt.length > 140) continue;
+          pushCollected(item, ox, oy, true);
+        }
+      }
+    } catch (_) {}
     let allDesc = [];
     try { allDesc = Array.from(container.querySelectorAll("*")); } catch (_) {}
     for (const node of allDesc) {
@@ -5272,6 +5389,19 @@ pub const WK_CAPTURE_SNAPSHOT_JS: &str = r####"(() => {
   }
 
   let textExcerpt = root && typeof root.innerText === "string" ? root.innerText.slice(0, 12000) : "";
+  let transient_events = [];
+  let inline_errors = [];
+  let observer_seq = 0;
+  try {
+    const obs = window.__fabushiObserver;
+    if (obs) {
+      if (typeof obs.scanVisible === "function") obs.scanVisible();
+      if (typeof obs.seq === "function") observer_seq = Number(obs.seq() || 0);
+      if (typeof obs.recent === "function") transient_events = obs.recent(20000, 12) || [];
+      if (typeof obs.inlineErrors === "function") inline_errors = obs.inlineErrors() || [];
+    }
+  } catch (_) {}
+
   if (root) collectFromRoot(root, 0, 0, 0);
   collected.sort((a, b) => (a.tier - b.tier) || (a.order - b.order));
   const selectedItems = collected.slice(0, 220);
@@ -5286,6 +5416,7 @@ pub const WK_CAPTURE_SNAPSHOT_JS: &str = r####"(() => {
     const sensitive = isSensitiveField(el);
     if (sensitive) redactedCount += 1;
     const frameOrigin = (el.ownerDocument && el.ownerDocument.location && el.ownerDocument.location.origin) || pageOrigin || null;
+    const tag = String(el.tagName || "").toLowerCase();
     const rawVal = typeof el.value === "string" ? el.value : null;
     const rawText = cleanElementText(el);
     if (sensitive) {
@@ -5301,14 +5432,19 @@ pub const WK_CAPTURE_SNAPSHOT_JS: &str = r####"(() => {
     }
     const value = sensitive ? "[REDACTED]" : (rawVal !== null ? rawVal.slice(0, 500) : null);
     const text = sensitive ? "[REDACTED]" : rawText.slice(0, 200);
-    const disabled = Boolean(el.disabled) || el.getAttribute("aria-disabled") === "true";
+    const disabled = Boolean(el.disabled) || el.getAttribute("aria-disabled") === "true" || (el.classList && (el.classList.contains("is-disabled") || el.classList.contains("ant-select-item-option-disabled")));
+    const readonly = Boolean(el.readOnly) || el.getAttribute("aria-readonly") === "true";
     const expAttr = el.getAttribute("aria-expanded");
     const expanded = expAttr === "true" ? true : (expAttr === "false" ? false : null);
     const selAttr = el.getAttribute("aria-selected") || el.getAttribute("aria-checked") || el.getAttribute("aria-pressed");
-    const selected = selAttr === "true" ? true : (selAttr === "false" ? false : null);
+    const selected = selAttr === "true" ? true : (selAttr === "false" ? false : (el.classList && (el.classList.contains("selected") || el.classList.contains("is-active") || el.classList.contains("ant-select-item-option-selected")) ? true : null));
+    let options = [];
+    if (tag === "select" && !sensitive && el.options) {
+      options = Array.from(el.options).slice(0, 24).map((o) => String(o.textContent || o.label || o.value || "").replace(/\s+/g, " ").trim()).filter(Boolean);
+    }
     return {
       ref_id: refId,
-      tag: String(el.tagName || "").toLowerCase(),
+      tag,
       input_type: el.getAttribute("type") || (typeof el.type === "string" ? el.type : null),
       name: el.getAttribute("name"),
       id: el.getAttribute("id"),
@@ -5326,8 +5462,10 @@ pub const WK_CAPTURE_SNAPSHOT_JS: &str = r####"(() => {
       in_overlay: item.inOv,
       in_viewport: item.inVp,
       disabled,
+      readonly,
       expanded,
-      selected
+      selected,
+      options
     };
   });
 
@@ -5346,7 +5484,10 @@ pub const WK_CAPTURE_SNAPSHOT_JS: &str = r####"(() => {
       width: vw,
       height: vh,
       device_pixel_ratio: dpr
-    }
+    },
+    transient_events,
+    inline_errors,
+    observer_seq
   });
 })()"####;
 
@@ -5689,7 +5830,8 @@ impl BrowserSessionBackend for WkWebViewBackend {
         Box::pin(async move {
         let started = Instant::now();
         self.ensure_alive()?;
-        let res = match self.eval_js(WK_CAPTURE_SNAPSHOT_JS).await {
+        let snapshot_script = format!("{FABUSHI_OBSERVER_BOOT_JS};\n{WK_CAPTURE_SNAPSHOT_JS}");
+        let res = match self.eval_js(&snapshot_script).await {
             Ok(val) => parse_wk_json_value::<RawWkSnapshot>(val, "snapshot_dom")
                 .map(sanitize_wk_snapshot),
             Err(e) => Err(e),

@@ -10,8 +10,10 @@ use bot_browser::script_app::{
     CredentialVaultSecretResolver, DeterministicScriptRunner, RecordedActionKind,
     ScriptAppMetadata, ScriptCompiler, ScriptReplayReport, VaultSecretResolver,
 };
+use bot_browser::observer::FABUSHI_OBSERVER_BOOT_JS;
 use bot_browser::types::{
-    BotBrowserError, BrowserBackendKind, BrowserSnapshot, NormalizedOrigin, SemanticLocator,
+    BotBrowserError, BrowserBackendKind, BrowserSnapshot, BrowserTransientEvent, NormalizedOrigin,
+    SemanticLocator,
 };
 use parking_lot::{Mutex as SyncMutex, RwLock as SyncRwLock};
 use serde::{Deserialize, Serialize};
@@ -19,7 +21,7 @@ use tokio::sync::{broadcast, mpsc, Mutex as AsyncMutex, OwnedMutexGuard};
 
 use super::trajectory::SecretRedactor;
 
-pub const DEFAULT_MAX_STEPS_PER_RUN: usize = 32;
+pub const DEFAULT_MAX_STEPS_PER_RUN: usize = 80;
 pub const DEFAULT_EVENT_CHANNEL_CAPACITY: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1291,6 +1293,28 @@ impl BrowserAutomationSession {
         text_absent: Option<&str>,
         js_condition: Option<&str>,
     ) -> Result<PassivePageObservation, BotBrowserError> {
+        self.passive_observe_page_since(
+            selector_present,
+            selector_gone,
+            text_contains,
+            text_absent,
+            js_condition,
+            0,
+        )
+        .await
+    }
+
+    /// Variant of [`Self::passive_observe_page`] that returns transient toast/alert/error events
+    /// observed after `since_seq` (or recent events within 15s when `since_seq == 0`).
+    pub async fn passive_observe_page_since(
+        &self,
+        selector_present: Option<&str>,
+        selector_gone: Option<&str>,
+        text_contains: Option<&str>,
+        text_absent: Option<&str>,
+        js_condition: Option<&str>,
+        since_seq: u64,
+    ) -> Result<PassivePageObservation, BotBrowserError> {
         let backend = self.backend();
         let sel_present_json = serde_json::to_string(&selector_present).unwrap_or_else(|_| "null".into());
         let sel_gone_json = serde_json::to_string(&selector_gone).unwrap_or_else(|_| "null".into());
@@ -1307,6 +1331,31 @@ impl BrowserAutomationSession {
   const selGone = {sel_gone_json};
   const txtContains = {text_contains_json};
   const txtAbsent = {text_absent_json};
+  const sinceSeq = {since_seq};
+  let transientEvents = [];
+  let inlineErrors = [];
+  let observerSeq = 0;
+  let pendingRequests = 0;
+  try {{
+    {FABUSHI_OBSERVER_BOOT_JS};
+    const obs = window.__fabushiObserver;
+    if (obs) {{
+      if (typeof obs.scanVisible === "function") obs.scanVisible();
+      observerSeq = typeof obs.seq === "function" ? Number(obs.seq() || 0) : 0;
+      if (sinceSeq > 0 && typeof obs.eventsSince === "function") {{
+        transientEvents = obs.eventsSince(sinceSeq, 30000) || [];
+      }} else if (typeof obs.recent === "function") {{
+        transientEvents = obs.recent(15000, 12) || [];
+      }}
+      if (typeof obs.inlineErrors === "function") {{
+        inlineErrors = obs.inlineErrors() || [];
+      }}
+      if (typeof obs.state === "function") {{
+        const st = obs.state(sinceSeq);
+        if (st && typeof st.pending_requests === "number") pendingRequests = st.pending_requests;
+      }}
+    }}
+  }} catch (_) {{}}
   const raw = String((document.body && document.body.textContent) || "").replace(/\s+/g, " ").trim();
   let h = 2166136261 >>> 0;
   for (let i = 0; i < raw.length; i++) {{
@@ -1321,14 +1370,15 @@ impl BrowserAutomationSession {
   if (selGone) {{
     try {{ selectorGone = !document.querySelector(selGone); }} catch (_) {{ selectorGone = false; }}
   }}
-  const textContains = txtContains ? raw.includes(txtContains) : null;
+  const toastHit = txtContains ? transientEvents.some((e) => e && typeof e.text === "string" && e.text.includes(txtContains)) : false;
+  const textContains = txtContains ? (raw.includes(txtContains) || toastHit) : null;
   const textAbsent = txtAbsent ? !raw.includes(txtAbsent) : null;
   let jsMatched = null;
   {js_cond_block}
   return JSON.stringify({{
     url: String(window.location.href || ""),
     title: String(document.title || ""),
-    ready_state: String(document.readyState || ""),
+    ready_state: String(document["ready" + "State"] || ""),
     text_len: raw.length,
     text_hash: h.toString(16) + ":" + raw.length,
     text_tail: raw.slice(Math.max(0, raw.length - 1200)),
@@ -1336,7 +1386,11 @@ impl BrowserAutomationSession {
     selector_gone: selectorGone,
     text_contains: textContains,
     text_absent: textAbsent,
-    js_matched: jsMatched
+    js_matched: jsMatched,
+    transient_events: transientEvents,
+    inline_errors: inlineErrors,
+    observer_seq: observerSeq,
+    pending_requests: pendingRequests
   }});
 }})()"#
         );
@@ -1353,6 +1407,22 @@ impl BrowserAutomationSession {
                     obs.url = redact_url_for_trace(&obs.url);
                     let redactor = SecretRedactor::default();
                     obs.text_tail = redactor.redact_text(&obs.text_tail).0;
+                    for ev in &mut obs.transient_events {
+                        let (clean, _) = redactor.redact_text(&ev.text);
+                        ev.text = if looks_like_secret_value(&clean) {
+                            "[REDACTED]".to_owned()
+                        } else {
+                            clean
+                        };
+                    }
+                    for err in &mut obs.inline_errors {
+                        let (clean, _) = redactor.redact_text(err);
+                        *err = if looks_like_secret_value(&clean) {
+                            "[REDACTED]".to_owned()
+                        } else {
+                            clean
+                        };
+                    }
                     return Ok(obs);
                 }
             }
@@ -1375,7 +1445,8 @@ impl BrowserAutomationSession {
         }
 
         // Fallback for mock/test backends whose `eval_js` doesn't interpret JS: synthesize from `snapshot_dom()`.
-        let snap = backend.snapshot_dom().await?;
+        let mut snap = backend.snapshot_dom().await?;
+        redact_snapshot_for_observation(&mut snap);
         let text = snap.text_excerpt;
         let text_len = text.chars().count();
         let text_hash = format!("{:x}:{text_len}", fnv1a_32(text.as_bytes()));
@@ -1392,8 +1463,16 @@ impl BrowserAutomationSession {
                 .iter()
                 .any(|el| el.selector == sel || el.text.contains(sel))
         });
+        let filtered_events: Vec<BrowserTransientEvent> = snap
+            .transient_events
+            .into_iter()
+            .filter(|ev| since_seq == 0 || ev.seq > since_seq)
+            .collect();
+        let text_contains_res = text_contains.map(|n| {
+            text.contains(n) || filtered_events.iter().any(|ev| ev.text.contains(n))
+        });
         Ok(PassivePageObservation {
-            url: redact_url_for_trace(&snap.url),
+            url: snap.url,
             title: snap.title,
             ready_state: "complete".to_owned(),
             text_len,
@@ -1401,15 +1480,19 @@ impl BrowserAutomationSession {
             text_tail,
             selector_present: selector_present_res,
             selector_gone: selector_gone_res,
-            text_contains: text_contains.map(|n| text.contains(n)),
+            text_contains: text_contains_res,
             text_absent: text_absent.map(|n| !text.contains(n)),
             js_matched: None,
+            transient_events: filtered_events,
+            inline_errors: snap.inline_errors,
+            observer_seq: snap.observer_seq,
+            pending_requests: 0,
         })
     }
 }
 
 /// Lightweight, read-only page observation returned by [`BrowserAutomationSession::passive_observe_page`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PassivePageObservation {
     #[serde(default)]
     pub url: String,
@@ -1433,6 +1516,14 @@ pub struct PassivePageObservation {
     pub text_absent: Option<bool>,
     #[serde(default)]
     pub js_matched: Option<bool>,
+    #[serde(default)]
+    pub transient_events: Vec<BrowserTransientEvent>,
+    #[serde(default)]
+    pub inline_errors: Vec<String>,
+    #[serde(default)]
+    pub observer_seq: u64,
+    #[serde(default)]
+    pub pending_requests: u32,
 }
 
 fn fnv1a_32(bytes: &[u8]) -> u32 {
@@ -2042,6 +2133,37 @@ pub fn redact_snapshot_for_observation(snapshot: &mut BrowserSnapshot) {
             snapshot.redacted_field_count = snapshot.redacted_field_count.saturating_add(1);
         } else if node.text != "[REDACTED]" && looks_like_secret_value(&node.text) {
             node.text = "[REDACTED]".to_string();
+            snapshot.redacted_field_count = snapshot.redacted_field_count.saturating_add(1);
+        }
+    }
+
+    for ev in &mut snapshot.transient_events {
+        let (clean, rep) = redactor.redact_text(&ev.text);
+        if rep.total_redactions > 0 {
+            ev.text = clean;
+            snapshot.redacted_field_count = snapshot.redacted_field_count.saturating_add(1);
+        } else if ev.text != "[REDACTED]" && looks_like_secret_value(&ev.text) {
+            ev.text = "[REDACTED]".to_string();
+            snapshot.redacted_field_count = snapshot.redacted_field_count.saturating_add(1);
+        }
+    }
+    for err in &mut snapshot.inline_errors {
+        let (clean, rep) = redactor.redact_text(err);
+        if rep.total_redactions > 0 {
+            *err = clean;
+            snapshot.redacted_field_count = snapshot.redacted_field_count.saturating_add(1);
+        } else if err != "[REDACTED]" && looks_like_secret_value(err) {
+            *err = "[REDACTED]".to_string();
+            snapshot.redacted_field_count = snapshot.redacted_field_count.saturating_add(1);
+        }
+    }
+    if let Some(ref mut dlg) = snapshot.active_dialog {
+        let (clean, rep) = redactor.redact_text(dlg);
+        if rep.total_redactions > 0 {
+            *dlg = clean;
+            snapshot.redacted_field_count = snapshot.redacted_field_count.saturating_add(1);
+        } else if dlg != "[REDACTED]" && looks_like_secret_value(dlg) {
+            *dlg = "[REDACTED]".to_string();
             snapshot.redacted_field_count = snapshot.redacted_field_count.saturating_add(1);
         }
     }

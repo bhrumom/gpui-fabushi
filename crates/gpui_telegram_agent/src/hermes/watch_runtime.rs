@@ -1641,6 +1641,10 @@ async fn observe_browser_target(
     let mut consecutive_probe_errors: u32 = 0;
     let mut unchanged_ticks: u32 = 0;
     let mut ticks: u64 = 0;
+    let mut observer_seq: u64 = 0;
+    let mut seen_event_seqs = std::collections::HashSet::<u64>::new();
+    let mut captured_events: Vec<bot_browser::types::BrowserTransientEvent> = Vec::new();
+    let mut latched_text_contains = false;
 
     loop {
         let Some(sess) = reg.get_session(&session_id) else {
@@ -1707,21 +1711,53 @@ async fn observe_browser_target(
             continue;
         }
 
-        // 2. Lightweight read-only DOM/URL observation (no DOM mutation, no innerText reflow).
+        // 2. Lightweight read-only DOM/URL + transient toast/alert observation.
         match sess
-            .passive_observe_page(
+            .passive_observe_page_since(
                 selector_present.as_deref(),
                 selector_gone.as_deref(),
                 text_contains.as_deref(),
                 text_absent.as_deref(),
                 js_condition.as_deref(),
+                observer_seq,
             )
             .await
         {
             Ok(obs) => {
                 consecutive_probe_errors = 0;
+                observer_seq = observer_seq.max(obs.observer_seq);
                 if !obs.url.is_empty() {
                     rt.update_browser_url(&watch_id, &obs.url);
+                }
+
+                // Collect newly seen transient toast/alert/network-error events.
+                let mut new_alert_toasts: Vec<bot_browser::types::BrowserTransientEvent> =
+                    Vec::new();
+                for ev in &obs.transient_events {
+                    if seen_event_seqs.insert(ev.seq) {
+                        captured_events.push(ev.clone());
+                        rt.append_output_lines(
+                            &watch_id,
+                            vec![format!(
+                                "[{}s] ⚡ [瞬时消息/{}] {}",
+                                started.elapsed().as_secs(),
+                                ev.level,
+                                truncate_str(&ev.text, 120)
+                            )],
+                            Some(format!("捕获提示: {}", truncate_str(&ev.text, 64))),
+                        );
+                        if let Some(ref needle) = text_contains {
+                            if ev.text.contains(needle) {
+                                latched_text_contains = true;
+                            }
+                        }
+                        if ev.is_error_or_warning() && (ticks > 0 || ev.age_ms <= 8_000) {
+                            new_alert_toasts.push(ev.clone());
+                        }
+                    }
+                }
+                if obs.text_contains == Some(true) {
+                    latched_text_contains = true;
                 }
 
                 let text_changed = last_text_hash.as_deref() != Some(obs.text_hash.as_str())
@@ -1792,7 +1828,7 @@ async fn observe_browser_target(
                 }
                 if let Some(ref needle) = text_contains {
                     has_explicit_cond = true;
-                    if obs.text_contains == Some(true) {
+                    if latched_text_contains || obs.text_contains == Some(true) {
                         matched_desc.push(format!("text_contains('{needle}')"));
                     } else {
                         all_explicit_met = false;
@@ -1878,9 +1914,54 @@ async fn observe_browser_target(
                                 "text_tail": obs.text_tail,
                                 "matched": matched_desc,
                                 "health_state": health.state.as_str(),
+                                "transient_events": captured_events,
+                                "inline_errors": obs.inline_errors,
                             }),
                             exit_code: None,
                             suggested_next_action: None,
+                        })
+                        .await;
+                    return;
+                }
+
+                // If a transient error/warning toast or validation alert appeared while waiting,
+                // wake IMMEDIATELY instead of hanging until timeout!
+                if wake_on_anomaly && !new_alert_toasts.is_empty() {
+                    let alert_text = new_alert_toasts
+                        .iter()
+                        .map(|e| e.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    let summary = format!(
+                        "Transient alert/toast detected on {}: {}",
+                        truncate_str(&obs.url, 64),
+                        truncate_str(&alert_text, 180)
+                    );
+                    rt.append_output_lines(
+                        &watch_id,
+                        vec![format!("[{}s] ⚡ 瞬时提示唤醒: {summary}", started.elapsed().as_secs())],
+                        Some(format!("捕获提示: {}", truncate_str(&alert_text, 64))),
+                    );
+                    let _ = fire_tx
+                        .send(TargetTrigger {
+                            reason: WakeupReason::BrowserConditionMet,
+                            summary,
+                            payload: json!({
+                                "session_id": session_id,
+                                "url": obs.url,
+                                "title": obs.title,
+                                "ready_state": obs.ready_state,
+                                "text_len": obs.text_len,
+                                "text_tail": obs.text_tail,
+                                "transient_events": captured_events,
+                                "inline_errors": obs.inline_errors,
+                                "health_state": health.state.as_str(),
+                            }),
+                            exit_code: None,
+                            suggested_next_action: Some(
+                                "Read the captured transient alert/toast message and handle it directly; do NOT blindly retry the same action or re-enter sleep_and_watch."
+                                    .to_owned(),
+                            ),
                         })
                         .await;
                     return;

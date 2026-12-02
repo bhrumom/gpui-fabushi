@@ -233,13 +233,34 @@ def test_t2_auth_007_passkey_signcount_replay_rejected(ctx: RunContext) -> None:
     edge_case="EC-08",
 )
 def test_t2_auth_008_passcode_auto_lock_media_stash_ec08(ctx: RunContext) -> None:
-    stash = {"chat_id": 42, "files": ["photo_edit_1.png"], "caption": "draft caption", "spoiler": True}
-    locked = True
-    preserved = dict(stash) if locked else {}
-    assert preserved["files"] == ["photo_edit_1.png"] and preserved["spoiler"] is True
     assert passcode_backoff_seconds(5) > passcode_backoff_seconds(3) >= 5
-    views_dir = ctx.repo_root / "crates/gpui_telegram_desktop/src/views"
-    assert views_dir.is_dir() and any("passcode" in p.name.lower() for p in views_dir.rglob("*.rs"))
+    shell_src = read_source_cleaned(ctx.repo_root, "crates/gpui_telegram_desktop/src/views/shell.rs")
+    state_src = read_source_cleaned(ctx.repo_root, "crates/gpui_telegram_desktop/src/views/app_shell/shell_state.rs")
+    lock_idx = shell_src.find("pub fn lock_app_now(")
+    assert lock_idx != -1, "Missing AppShell::lock_app_now in views/shell.rs"
+    unlock_idx = shell_src.find("pub fn try_unlock_with_passcode(", lock_idx)
+    assert unlock_idx != -1, "Missing AppShell::try_unlock_with_passcode in views/shell.rs"
+    lock_body = shell_src[lock_idx:unlock_idx]
+    unlock_end = shell_src.find("pub fn submit_passcode_unlock_input(", unlock_idx)
+    unlock_body = shell_src[unlock_idx : unlock_end if unlock_end != -1 else unlock_idx + 2500]
+    combined_passcode = lock_body + "\n" + unlock_body + "\n" + state_src
+    has_media_stash = any(
+        tok in lock_body.lower()
+        for tok in ("stash", "stashed_pending_media", "stashed_attachments", "pending_media_stash", "stashed_modal")
+    ) and any(
+        tok in unlock_body.lower()
+        for tok in ("stash", "stashed_pending_media", "stashed_attachments", "pending_media_stash", "stashed_modal")
+    )
+    assert has_media_stash, (
+        "EC-08 desktop gap: lock_app_now/try_unlock_with_passcode in views/shell.rs do not stash & restore pending unsent media/attachments across passcode lock"
+    )
+    has_backoff = any(
+        tok in combined_passcode.lower()
+        for tok in ("backoff", "lockout_until", "unlock_retry_after", "passcode_lockout")
+    )
+    assert has_backoff, (
+        "EC-08 desktop gap: try_unlock_with_passcode does not enforce monotonic unlock backoff on repeated bad_tries"
+    )
 
 
 @td_e2e_test(
@@ -248,13 +269,26 @@ def test_t2_auth_008_passcode_auto_lock_media_stash_ec08(ctx: RunContext) -> Non
     edge_case="EC-06",
 )
 def test_t2_auth_009_multi_account_generation_fencing_ec06(ctx: RunContext) -> None:
-    active_gen = 1
-    active_gen += 1
-    stale_response_gen = 1
-    fresh_response_gen = 2
-    assert stale_response_gen != active_gen and fresh_response_gen == active_gen
-    desk_src = ctx.repo_root / "crates/gpui_telegram_desktop/src"
-    assert any("account_generation" in p.read_text(encoding="utf-8", errors="ignore") for p in desk_src.rglob("*.rs"))
+    state_src = read_source_cleaned(ctx.repo_root, "crates/gpui_telegram_desktop/src/views/app_shell/shell_state.rs")
+    truth_src = read_source_cleaned(ctx.repo_root, "crates/gpui_telegram_desktop/src/views/app_shell/shell_truth.rs")
+    shell_src = read_source_cleaned(ctx.repo_root, "crates/gpui_telegram_desktop/src/views/shell.rs")
+    combined_shell = state_src + "\n" + truth_src + "\n" + shell_src
+    has_gen_symbol = ("auth_generation" in state_src) or ("account_generation" in state_src)
+    assert has_gen_symbol, "Missing monotonic auth_generation/account_generation field in shell_state.rs"
+    has_bump = (
+        "auth_generation.wrapping_add(1)" in state_src
+        or "account_generation.wrapping_add(1)" in state_src
+        or "auth_generation += 1" in state_src
+        or "account_generation += 1" in state_src
+    )
+    assert has_bump, "Missing monotonic generation increment in shell_state.rs"
+    has_guard = (
+        "auth_generation ==" in combined_shell
+        or "auth_generation !=" in combined_shell
+        or "account_generation ==" in combined_shell
+        or "account_generation !=" in combined_shell
+    )
+    assert has_guard, "Missing generation-comparison fencing guard (== / !=) rejecting stale async responses in app_shell"
 
 
 @td_e2e_test(
@@ -295,8 +329,19 @@ def test_t2_auth_012_privacy_invalid_enum_and_reciprocity(ctx: RunContext) -> No
         json_body={"phone_privacy": "InvalidVisibilityScope"},
     )
     assert r_bad.status in (400, 422), f"Invalid privacy enum returned HTTP {r_bad.status}"
+    # Establish a real server-side last_seen_ms for Bob via WS connect + clean disconnect
+    with ctx.ws_connect("/api/v1/ws", token=bob.token) as ws_b:
+        ws_b.send_json({"type": "Ping", "payload": {"nonce": 12}})
+        ws_b.recv_json(timeout=4.0)
+    time.sleep(0.35)
+    b_before = ctx.http.get(f"/api/v1/users/{bob.user_id}", bearer_token=alice.token).assert_status(200).json()
+    assert isinstance(b_before.get("last_seen_ms"), int) and b_before["last_seen_ms"] > 0, (
+        f"Expected Bob to have a real visible last_seen_ms before Alice hides hers, got {b_before}"
+    )
     cur = ctx.http.get("/api/v1/users/me/settings", bearer_token=alice.token).assert_status(200).json()
     cur["last_seen_privacy"] = "Nobody"
     ctx.http.put("/api/v1/users/me/settings", bearer_token=alice.token, json_body=cur).assert_status(200)
     b_prof = ctx.http.get(f"/api/v1/users/{bob.user_id}", bearer_token=alice.token).assert_status(200).json()
-    assert b_prof.get("last_seen_ms") is None or b_prof.get("status") in ("recently", "within_week", "hidden", "offline", None)
+    assert b_prof.get("last_seen_ms") is None, (
+        f"Privacy reciprocity leak: Alice set last_seen_privacy=Nobody but still saw Bob's exact last_seen_ms={b_prof.get('last_seen_ms')!r}"
+    )

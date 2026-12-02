@@ -161,7 +161,8 @@ def test_t2_call_005_e2ee_zero_tantivy_index_and_sender_mismatch(ctx: RunContext
 def test_t2_call_006_privacy_phone_and_calls_enforcement(ctx: RunContext) -> None:
     alice = ctx.register_user("t2c06a")
     stranger = ctx.register_user("t2c06s")
-    ctx.http.put("/api/v1/auth/profile", bearer_token=alice.token, json_body={"phone": "+15550009876"}).assert_status(200)
+    phone = f"+1555{int.from_bytes(os.urandom(4), 'big') % 10_000_000:07d}"
+    ctx.http.put("/api/v1/auth/profile", bearer_token=alice.token, json_body={"phone": phone}).assert_status(200)
     cur = ctx.http.get("/api/v1/users/me/settings", bearer_token=alice.token).assert_status(200).json()
     cur["phone_privacy"] = "Nobody"
     cur["calls_privacy"] = "Contacts"
@@ -236,8 +237,17 @@ def test_t2_call_010_translate_report_and_wallet_negative_bounds(ctx: RunContext
     "macOS CI IME panic regression check verifies desktop_text_input_ime_tests.rs guards null-window IME bounds test.",
 )
 def test_t2_call_011_macos_ime_ci_panic_guard_static(ctx: RunContext) -> None:
-    ime_file = ctx.repo_root / "crates/gpui_telegram_desktop/tests/desktop_text_input_ime_tests.rs"
-    assert ime_file.is_file(), "Missing desktop_text_input_ime_tests.rs"
-    code = ime_file.read_text(encoding="utf-8")
-    assert "test_macos_window_ime_bounds_never_float_to_top" in code
-    assert "gpui" in code.lower() and ("bounds" in code.lower() or "window" in code.lower())
+    code = read_source_cleaned(
+        ctx.repo_root,
+        "crates/gpui_telegram_desktop/tests/desktop_text_input_ime_tests.rs",
+        strip_tests=False,
+    )
+    assert 'run_in_headless_subprocess("test_macos_window_ime_bounds_never_float_to_top")' in code, (
+        "Missing headless subprocess isolation for test_macos_window_ime_bounds_never_float_to_top"
+    )
+    assert "atexit(" in code and "fn _exit(" in code, (
+        "Missing macOS Mach-O constructor atexit/_exit deferral guard preventing CI panic"
+    )
+    assert 'cfg!(target_os = "macos")' in code and "catch_unwind" in code and "HEADLESS_SUCCESS" in code, (
+        "Missing macOS target guard / catch_unwind / HEADLESS_SUCCESS marker in desktop_text_input_ime_tests.rs"
+    )

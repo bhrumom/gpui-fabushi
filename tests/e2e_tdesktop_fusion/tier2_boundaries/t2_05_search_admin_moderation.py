@@ -170,6 +170,14 @@ def test_t2_admin_010_slow_mode_429_and_banned_rights_403(ctx: RunContext) -> No
     ctx.send_message(m1, grp["chat_id"], "first allowed")
     r_slow = ctx.http.post(f"/api/v1/chats/{grp['chat_id']}/messages", bearer_token=m1.token, json_body={"text": "too soon"})
     assert r_slow.status == 429, f"Expected 429 slowmode violation, got {r_slow.status}"
+    ra_hdr = r_slow.header("retry-after")
+    rj = r_slow.json() if r_slow.text.strip().startswith("{") else {}
+    ra_json = rj.get("retry_after") if rj.get("retry_after") is not None else rj.get("retry_after_seconds")
+    hdr_sec = int(ra_hdr.strip()) if (ra_hdr and ra_hdr.strip().isdigit()) else 0
+    json_sec = int(ra_json) if isinstance(ra_json, (int, float)) and not isinstance(ra_json, bool) else 0
+    assert max(hdr_sec, json_sec) > 0, (
+        f"429 slowmode response missing positive Retry-After header or retry_after JSON field: hdr={ra_hdr!r}, body={rj!r}"
+    )
     ctx.http.put(f"/api/v1/chats/{grp['chat_id']}/members/{m2.user_id}", bearer_token=owner.token, json_body={"role": "restricted", "banned_rights": 1}).assert_status(200)
     ctx.http.post(f"/api/v1/chats/{grp['chat_id']}/messages", bearer_token=m2.token, json_body={"text": "restricted"}).assert_status(403)
 

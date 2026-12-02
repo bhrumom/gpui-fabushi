@@ -386,6 +386,18 @@ def build_clean_temp_repo(tmp_root: Path, real_repo_root: Path) -> Path:
         "crates/gpui_telegram_proto/src/miniapp_contracts.rs": (
             "pub fn default_fabushi_avatar_shape() -> String { String::from(\"circle\") }\n"
         ),
+        "crates/gpui_telegram_core/src/core/clean_rust_lexer_probe.rs": (
+            'pub fn is_quote(c: char) -> bool { c == \'"\' || c == \'\\\\\' }\n'
+            'pub const CLEAN_RAW: &str = r#"// not a comment: https://127.0.0.1:8443/"#;\n'
+            '#[cfg(test)]\n'
+            'mod tests {\n'
+            '    fn ignored_test_chars() {\n'
+            '        let _open = \'{\';\n'
+            '        let _close = \'}\';\n'
+            '        let _ignored = "149.154.167.50";\n'
+            '    }\n'
+            '}\n'
+        ),
     }
     for rel, content in files.items():
         p = tmp_root / rel

@@ -469,3 +469,149 @@ Every row below is extracted directly from `tests.e2e_bluesky.registry.TEST_REGI
 | `BSKY-F29` `ModerationScreen`, `ReportDialog` & Integrated Ozone Console | M6 | `F29-01..05` | `F29-01..05` | `PAIR-31, 32` | `WF-08, 15` | `local, live` (`13` / `9`) |
 | `BSKY-F30` ATProto Account/PDS/CAR/AppPasswords/`BotStudio` & Shell/Test Alignment | M6 | `F30-01..05` | `F30-01..05` | `PAIR-24, 32` | `WF-10, 11, 14, 15` | `local, live` (`15` / `6`) |
 | `BSKY-F31` E2E Tiers 1–4, Tier 5 Adversarial, Live Production Deploy & Signed Release | M7 | `F31-01..05` | `F31-01..05` | `PAIR-11, 32` | `WF-16` | `local, live` (`7` / `13`) |
+
+---
+
+## 10. Full tdesktop Fusion & First-Class Human+Bot E2E Suite (`TD-F01`..`TD-F73`)
+
+# E2E Test Suite Ready — Full tdesktop Rust/GPUI Fusion & First-Class Human+Bot IM
+
+TDESKTOP_FULL_FUSION_E2E: READY
+
+> **Honest Suite & Milestone Status (Zero Fabricated Live Passes)**:
+> - **E2E Suite Infrastructure Status**: **READY** — All **`356`** genuine opaque-box Full tdesktop Fusion & First-Class Human+Bot E2E tests (`Tier 1: 224`, `Tier 2: 96`, `Tier 3: 24`, `Tier 4: 12`; `315` live / `41` static; **`73/73`** features `TD-F01`..`TD-F73` covered in **every** tier; **`18/18`** Step 0 Survey Edge Cases `EC-01`..`EC-18`; **`15/15`** mandated security & negative guards; **`6/6`** mandated Tier 3 flows `flow-a`..`flow-f`; **`12`** Tier 4 self-hosted production scenarios `SCEN-001`..`SCEN-012`), the 100% Python stdlib runner (`scripts/run_tdesktop_fusion_e2e.py`), opaque-box HTTP/WS/crypto/codec/purity harness (`tests/e2e_tdesktop_fusion/**`), and specification (`TEST_INFRA.md` §13) passed the **Phase 0 Iteration 4 Strict 5/5 `APPROVE / CLEAN` 5-Agent Verification Gate** (`--self-test -v`: `SA=8/8 | positives=6/6 | mutations_caught=39/39 | mutations_escaped=0`; `--baseline -v`: `7/7 PASS`).
+> - **Append-Only Preservation Proof**: Pre-Section-10 `TEST_READY.md` bytes `0..56837` (`ca6eb4e463c4143fb1a275b9add9edd286aa06bb0c6ef6c1cbfc4c5644b868c4`) and governance prefix `0..43891` (`2df6cb2717142c4524dee784f116ae753359af1b0d6c7b187765c72f62ef2f9c`) are preserved bit-for-bit; `TEST_INFRA.md` prefixes `0..152875`, `0..224319`, and `0..254968` remain bit-for-bit intact.
+> - **Product Milestones & M7 Verification Roadmap**: Implementation Milestones `M1`–`M6` are landed and pushed to `origin/main` (`a4eea92`, `2aa38f6`, `521f257`, `aae6f3b`, `f442347`, `fbb3b4e`, `3f40f43`, `e2e1dbb`, `86d73e0`, `7cc5c62`, `ed6aec9`). Unified live execution across Tiers 1–4 (`356/356`), workspace Rust test suites, Tier 5 Adversarial Hardening, Whole-Project 5-Agent Gate & Forensic Audit, live production deployment to `https://connect.ombhrum.com`, and `v2.2.0` release publication execute next in `M7A-1` / `M7B` / `M7C`.
+
+### 10.1 Test Runner Invocations & Exit Code Semantics (`scripts/run_tdesktop_fusion_e2e.py`)
+
+Always invoke with zero-bytecode hygiene (`PYTHONDONTWRITEBYTECODE=1 python3 -B`) and serialize build/baseline checks under `flock /tmp/cargo_build.lock`:
+
+```bash
+# 1. Strict Two-Part Self-Test Gate (Part A: SA-1..SA-8 AST/Coverage Audit; Part B: 6 Positives + 39/39 Mutations M01..M39)
+PYTHONDONTWRITEBYTECODE=1 python3 -B scripts/run_tdesktop_fusion_e2e.py --self-test -v
+
+# 2. Read-Only Workspace Baseline Non-Regression Gate (7/7 Checks: Doc Prefixes, Cargo Profiles, Preserved Symbols, 74 Plush Assets, 23 Apple Routes, Payments Fix, Ledger Closure)
+flock /tmp/cargo_build.lock env CARGO_BUILD_JOBS=2 PYTHONDONTWRITEBYTECODE=1 python3 -B scripts/run_tdesktop_fusion_e2e.py --baseline -v
+
+# 3. Machine-Readable Full Suite Inventory (356 Tests, Tier/Mode Counts, 73/73 Features)
+PYTHONDONTWRITEBYTECODE=1 python3 -B scripts/run_tdesktop_fusion_e2e.py --list --json
+
+# 4. Full Local 4-Tier Execution (Spawns Isolated gpui_telegram_server in RAII Temp Dir; Runs All 356 Static + Live Tests)
+PYTHONDONTWRITEBYTECODE=1 python3 -B scripts/run_tdesktop_fusion_e2e.py --tier all --mode all --spawn-server target/debug/gpui_telegram_server -v
+
+# 5. Live Self-Hosted Production Target Execution (All 315 Live Tests Against Production Endpoint)
+PYTHONDONTWRITEBYTECODE=1 python3 -B scripts/run_tdesktop_fusion_e2e.py --tier all --mode live --server-url https://connect.ombhrum.com -v
+
+# 6. Static Offline/Oracle/Purity/Packaging Subset Only (41 Static Tests, Zero Server Required)
+PYTHONDONTWRITEBYTECODE=1 python3 -B scripts/run_tdesktop_fusion_e2e.py --tier all --mode static -v
+```
+
+- **Canonical Exit Codes** (`--json-out` / `--json-report` written cleanly on every exit code):
+  - `0`: 100% of requested tests or gates passed cleanly.
+  - `1`: One or more test failures, `--self-test` failure, `--baseline` failure, or unreachable/unhealthy live server.
+  - `2`: CLI usage error, missing `--server-url`/`--spawn-server` for live test selection (fail-closed, zero mock-pass), invalid tier/feature/regex, non-executable server binary, or `0` matched tests.
+
+### 10.2 4-Tier Coverage Summary (`356` Tests, `73/73` Features Per Tier, `39/39` Mutations)
+
+| Tier / Gate | Package / Scope | Modules | Tests | Live / Static | Features Covered | Key Verification Scope | Gate Status |
+|---|---|---:|---:|:---:|:---:|---|---|
+| **Tier 1 — Feature Happy Paths** | `tests/e2e_tdesktop_fusion/tier1_features/` (`11` clusters `C01`..`C11`) | 12 | **224** | `204` live / `20` static | **73 / 73** | Auth/QR/2FA/WebAuthn/Sessions (24), Dialogs/Folders/Drafts (18), Chats/Forums/Rich/Polls/Todos (60), Media/Voice/Stickers/IV/Player/Downloads (36), Search/SharedMedia (9), Contacts/Admin/Log (18), WebRTC/SFU/Talk (8), E2EE/Privacy (6), Stories/Export/Settings (10), First-Class Bots/BotAPI/WebApps (27), Purity/Packaging/Preserved (8). | **5/5 READY** |
+| **Tier 2 — Boundaries, Negative & Security** | `tests/e2e_tdesktop_fusion/tier2_boundaries/` | 8 | **96** | `77` live / `19` static | **73 / 73** | All **18/18** Survey Edge Cases (`EC-01`..`EC-18`), all **15/15** mandated security & negative guards (OTP leak, WebAuthn forgery/replay, TURN SHA-1/no Google STUN, SSRF IPv4/IPv6/mapped, `NoForwards`, slow mode, general topic delete, per-user delete, bot/story privacy, private `Cache-Control`, Class A/B purity, preserved guards). | **5/5 READY** |
+| **Tier 3 — Cross-Feature Pairwise** | `tests/e2e_tdesktop_fusion/tier3_pairwise/` (`PAIR-001`..`024`) | 2 | **24** | `23` live / `1` static | **73 / 73** | All **6/6** mandated flows (`flow-a`..`flow-f`: Forum Human+ExtBot+OpenBot, E2EE Tantivy exclusion, Scheduled->Edit->React->Pin->TTL->AdminLog, JoinReq->Approve->Restrict->Ban, Chunked->Album->206->Private Cache->SharedMedia, Channel+Discussion+Poll+Story+Inline+Apple Hub) + 18 cross-feature flows (`PAIR-007`..`024`). | **5/5 READY** |
+| **Tier 4 — Self-Hosted Production Scenarios** | `tests/e2e_tdesktop_fusion/tier4_scenarios/` (`SCEN-001`..`012`) | 2 | **12** | `11` live / `1` static | **73 / 73** | End-to-end onboarding/security, multi-device WS/PTS sync, enterprise forum supergroup, external Bot API SDK lifecycle, WebRTC 1:1 & SFU + TURN + Talk, E2EE + 14-category privacy, Stories lifecycle, self-hosted ops/packaging, workspace Zero-Telegram purity audit, OpenBot + Apple Hub + Ledger non-regression, rich media/search/export, broadcast channel/discussion/polls/boosts. | **5/5 READY** |
+| **Full Fusion E2E Subtotal** | `tests/e2e_tdesktop_fusion/**` | **24** | **356** | **`315` live / `41` static** | **73 / 73 (All 4 Tiers)** | 100% Python stdlib opaque-box suite (`TEST_INFRA.md` §13). | **5/5 READY** |
+| **Self-Test Audit (`--self-test -v`)** | `tests/e2e_tdesktop_fusion/self_test.py` + isolated `_selftest_fakes.py` | 2 | `SA=8/8` + `6` pos + **`39`** mut | Loopback / Offline | 73 / 73 + 18/18 EC | `SA-1`..`SA-8` AST/prefix/coverage/isolation audit (`0` errors), `positives=6/6`, **`mutations_caught=39/39`** (`M01`..`M39`), **`mutations_escaped=0`**. | **PASS (`EXIT 0`)** |
+| **Baseline Gate (`--baseline -v`)** | `tests/e2e_tdesktop_fusion/harness/preserved_checks.py` | 1 | **7 / 7** | Read-Only Workspace | Preserved Invariants | Doc prefix locks, lean `Cargo.toml`, preserved `pub const`s, 74 plush assets, 23 Apple routes, `payments_checkout_process.rs` fix, `verify_ledger_closure.py` (`3,441` ledger). | **PASS (`EXIT 0`)** |
+
+### 10.3 Phase 0 Iteration 4 Strict 5/5 5-Agent Verification Gate Audit Record
+
+Authoritative Gate Ledger: `.agents/teamwork/sub_orch_m7a0_e2e_gate_ready/GATE_STATUS.md` — **Overall Verdict: `PASSED — STRICT 5/5 APPROVE / CLEAN`** (following remediation of all 5 Iteration 3 Challenger 1 P1 harness findings + P2 hardening via `m7a0_remediation_worker_1`).
+
+| Gate Slot | Agent Name | Role / Batch | Verdict | Key Verification Summary | Handoff Path |
+|---|---|---|---|---|---|
+| **Reviewer 1 (Primary)** | `m7a0_iter4_reviewer_1` | Primary Code & Spec Reviewer (Batch 1) | **`APPROVE`** | `0` P0/P1 findings; verified 100% runner/harness/356-test spec alignment (`TEST_INFRA.md` §13), purity scanner parser hardening, and `39/39` self-test mutations. | `.agents/teamwork/m7a0_iter4_reviewer_1/handoff.md` |
+| **Reviewer 2 (Secondary)** | `m7a0_iter4_reviewer_2` | Secondary Coverage & Contract Reviewer (Batch 1) | **`APPROVE`** | `0` P0/P1 findings; verified `73/73` features across all 4 tiers, `18/18` ECs, `6/6` mandated flows, strict fail-closed CLI semantics, and zero bytecode pollution. | `.agents/teamwork/m7a0_iter4_reviewer_2/handoff.md` |
+| **Forensic Auditor (Binary Veto)** | `m7a0_iter4_auditor` | Independent Forensic Integrity Auditor (Batch 1) | **`CLEAN`** | `0` integrity violations; verified zero mock-pass, zero `_selftest_fakes` leakage into production tests, genuine crypto/WS/purity oracles, and bit-exact prefix locks. | `.agents/teamwork/m7a0_iter4_auditor/handoff.md` |
+| **Challenger 1 (Static/Harness)** | `m7a0_iter4_challenger_1` | Independent Static & Harness Challenger (Batch 2) | **`APPROVE`** | `0` P0/P1 findings; independently re-attacked and verified all 5 Iteration 3 P1 harness defects fixed (Rust char/raw-string lexing, non-block `#[cfg(test)]`, parser allowlist bypasses, Google STUN/packaging coverage, shell/Dockerfile comment & IPv6 SSRF hardening). | `.agents/teamwork/m7a0_iter4_challenger_1/handoff.md` |
+| **Challenger 2 (Live Fault Proxy)** | `m7a0_iter4_challenger_2` | Independent Live Fault-Injection Proxy Challenger (Batch 2) | **`APPROVE`** | **`30/30`** independent live faults caught by real Tier 1–4 tests against a mutating HTTP/WS proxy; **`3x4`** persistent-server idempotency runs `PASS` with zero cross-run state collisions. | `.agents/teamwork/m7a0_iter4_challenger_2/handoff.md` |
+
+### 10.4 Complete 73/73 Feature Coverage Checklist (`TD-F01`..`TD-F73`)
+
+Every row below is verified directly against `scripts/run_tdesktop_fusion_e2e.py --list --json` (`356` registered tests) and matches `TEST_INFRA.md` §13.5:
+
+| Feature ID & Title | Tier 1 (`TEST-TD-T1-*`) | Tier 2 (`TEST-TD-T2-*`) | Tier 3 (`TEST-TD-T3-*`) | Tier 4 (`TEST-TD-T4-*`) | Modes (`live` / `static`) |
+|---|---|---|---|---|---|
+| `TD-F01` Phone/Email Registration & Login | `AUTH-001`, `AUTH-002`, `AUTH-003` | `AUTH-001`, `AUTH-002` | `PAIR-007` | `SCEN-001` | `7` live / `0` static |
+| `TD-F02` QR Code Device Pairing Login | `AUTH-004`, `AUTH-005`, `AUTH-006` | `AUTH-003` | `PAIR-007` | `SCEN-001` | `6` live / `0` static |
+| `TD-F03` Cloud 2FA Password & Recovery | `AUTH-007`, `AUTH-008`, `AUTH-009` | `AUTH-004` | `PAIR-007` | `SCEN-001` | `6` live / `0` static |
+| `TD-F04` Real WebAuthn Passkeys (FIDO2) | `AUTH-010`, `AUTH-011`, `AUTH-012` | `AUTH-005`, `AUTH-006`, `AUTH-007` | `PAIR-007` | `SCEN-001` | `8` live / `0` static |
+| `TD-F05` Local Passcode Lock & Auto-Lock | `AUTH-013`, `AUTH-014`, `AUTH-015` | `AUTH-008` (`EC-08`) | `PAIR-010` | `SCEN-001` | `2` live / `4` static |
+| `TD-F06` Multi-Account Pool & Generation Fencing | `AUTH-016`, `AUTH-017`, `AUTH-018` | `AUTH-009` (`EC-06`) | `PAIR-011` | `SCEN-001` | `4` live / `2` static |
+| `TD-F07` Active Sessions & Remote Termination | `AUTH-019`, `AUTH-020`, `AUTH-021` | `AUTH-010` | `PAIR-007` | `SCEN-001` | `6` live / `0` static |
+| `TD-F08` Self-Hosted Server Discovery & HTTPS Default | `AUTH-022`, `AUTH-023`, `AUTH-024` | `AUTH-011`, `PURE-001`, `PURE-003` | `PAIR-012` | `SCEN-001`, `SCEN-008`, `SCEN-009` | `5` live / `5` static |
+| `TD-F09` Virtualized Dialog List & Unread Badges | `DLG-001`, `DLG-002`, `DLG-003` | `MSG-001`, `MSG-012` (`EC-05`) | `PAIR-011` | `SCEN-002` | `7` live / `0` static |
+| `TD-F10` Chat Folders / Filters & Shareable Links | `DLG-004`, `DLG-005`, `DLG-006` | `MSG-002` | `PAIR-011` | `SCEN-002` | `6` live / `0` static |
+| `TD-F11` Archive Folder & Unarchive | `DLG-007`, `DLG-008`, `DLG-009` | `MSG-003` | `PAIR-011` | `SCEN-002` | `6` live / `0` static |
+| `TD-F12` Pin, Mute, Mark Read/Unread | `DLG-010`, `DLG-011`, `DLG-012` | `MSG-004` | `PAIR-011` | `SCEN-002` | `6` live / `0` static |
+| `TD-F13` Cloud-Synced Drafts (Per-Chat & Per-Topic) | `DLG-013`, `DLG-014`, `DLG-015` | `MSG-005` (`EC-03`), `MSG-006` | `PAIR-011` | `SCEN-002` | `6` live / `1` static |
+| `TD-F14` Saved Messages & Message Tags | `DLG-016`, `DLG-017`, `DLG-018` | `MSG-007` | `PAIR-013` | `SCEN-002` | `6` live / `0` static |
+| `TD-F15` 1:1 Direct Chats (Human-Human & Human-Bot) | `MSG-001`, `MSG-002`, `MSG-003` | `MSG-008` (`EC-04`), `MSG-009` | `PAIR-023` | `SCEN-002` | `7` live / `0` static |
+| `TD-F16` Basic Groups & Supergroups | `MSG-004`, `MSG-005`, `MSG-006` | `MSG-009` | `PAIR-001` (`flow-a`) | `SCEN-003` | `6` live / `0` static |
+| `TD-F17` Broadcast Channels & View Counters | `MSG-007`, `MSG-008`, `MSG-009` | `MSG-010` | `PAIR-006` (`flow-f`) | `SCEN-012` | `6` live / `0` static |
+| `TD-F18` Linked Discussion Groups & Channel Comments | `MSG-010`, `MSG-011`, `MSG-012` | `MSG-010` | `PAIR-006` (`flow-f`) | `SCEN-012` | `6` live / `0` static |
+| `TD-F19` Forum Topics, General Topic & Bot Forums | `MSG-013`, `MSG-014`, `MSG-015` | `MSG-011` (`EC-16`) | `PAIR-001` (`flow-a`) | `SCEN-003` | `6` live / `0` static |
+| `TD-F20` PTS Sequence Sync & Gap Catch-Up | `MSG-016`, `MSG-017`, `MSG-018` | `MSG-008` (`EC-04`), `MSG-012` (`EC-05`) | `PAIR-007` | `SCEN-002` | `7` live / `0` static |
+| `TD-F21` Rich Text Entities (All 24 Upstream Types) | `MSG-019`, `MSG-020`, `MSG-021` | `MSG-013` (`EC-01`), `MSG-014` (`EC-17`) | `PAIR-014` | `SCEN-002` | `5` live / `2` static |
+| `TD-F22` Message Edit & Edit History Indicator | `MSG-022`, `MSG-023`, `MSG-024` | `MSG-015` | `PAIR-003` (`flow-c`), `PAIR-014` | `SCEN-002` | `7` live / `0` static |
+| `TD-F23` Delete Messages (For Me / For Everyone) | `MSG-025`, `MSG-026`, `MSG-027` | `MSG-015` | `PAIR-014` | `SCEN-002` | `6` live / `0` static |
+| `TD-F24` Reply & Cross-Chat Quote Reply | `MSG-028`, `MSG-029`, `MSG-030` | `RICH-001` | `PAIR-003` (`flow-c`), `PAIR-013` | `SCEN-002` | `7` live / `0` static |
+| `TD-F25` Forward Messages (Hide Sender / Captions) | `RICH-001`, `RICH-002`, `RICH-003` | `RICH-002` (`EC-09`) | `PAIR-003` (`flow-c`), `PAIR-013` | `SCEN-002`, `SCEN-012` | `8` live / `0` static |
+| `TD-F26` Pin / Unpin Messages & Pinned Banner | `RICH-004`, `RICH-005`, `RICH-006` | `RICH-003` | `PAIR-003` (`flow-c`) | `SCEN-002` | `6` live / `0` static |
+| `TD-F27` Scheduled Messages, Send When Online & Repeating | `RICH-007`, `RICH-008`, `RICH-009` | `RICH-004` | `PAIR-003` (`flow-c`), `PAIR-015` | `SCEN-003` | `7` live / `0` static |
+| `TD-F28` Silent Send & Auto-Delete Timer (TTL) | `RICH-010`, `RICH-011`, `RICH-012` | `RICH-005` (`EC-07`) | `PAIR-003` (`flow-c`), `PAIR-009`, `PAIR-015` | `SCEN-003`, `SCEN-006` | `9` live / `0` static |
+| `TD-F29` Reactions, Custom Emoji & Who-Reacted List | `RICH-013`, `RICH-014`, `RICH-015` | `RICH-006` | `PAIR-003` (`flow-c`), `PAIR-014` | `SCEN-003`, `SCEN-012` | `8` live / `0` static |
+| `TD-F30` Polls & Quizzes (Full 11 Flags) | `RICH-016`, `RICH-017`, `RICH-018` | `RICH-007` (`EC-13`) | `PAIR-006` (`flow-f`), `PAIR-015` | `SCEN-012` | `7` live / `0` static |
+| `TD-F31` Albums / Grouped Media (Mosaic Layout) | `RICH-019`, `RICH-020`, `RICH-021` | `RICH-008` | `PAIR-005` (`flow-e`) | `SCEN-011` | `6` live / `0` static |
+| `TD-F32` Checklists / Todo Lists | `RICH-022`, `RICH-023`, `RICH-024` | `RICH-009` (`EC-13`) | `PAIR-015` | `SCEN-003` | `6` live / `0` static |
+| `TD-F33` Message Selection & Multi-Action Bar | `RICH-025`, `RICH-026`, `RICH-027` | `RICH-010`, `MEDIA-010` (`EC-18`) | `PAIR-013`, `PAIR-018` | `SCEN-011` | `6` live / `2` static |
+| `TD-F34` Text Flight, Effects & Typed Dice/Slot | `RICH-028`, `RICH-029`, `RICH-030` | `RICH-011` | `PAIR-015` | `SCEN-004` | `6` live / `0` static |
+| `TD-F35` Photos (Compression, Spoiler, Invert Caption) | `MEDIA-001`, `MEDIA-002`, `MEDIA-003` | `AUTH-008` (`EC-08`), `MEDIA-001` | `PAIR-005` (`flow-e`), `PAIR-010` | `SCEN-011` | `6` live / `2` static |
+| `TD-F36` Videos & Round Video Notes (240px) | `MEDIA-004`, `MEDIA-005`, `MEDIA-006` | `MEDIA-002` | `PAIR-005` (`flow-e`), `PAIR-019` | `SCEN-011` | `7` live / `0` static |
+| `TD-F37` Voice Messages (Cross-Platform Record, 5-Bit Waveform, Play) | `MEDIA-007`, `MEDIA-008`, `MEDIA-009` | `MEDIA-003` (`EC-02`) | `PAIR-019` | `SCEN-011` | `3` live / `3` static |
+| `TD-F38` Files/Documents & Resumable Chunked Transfer | `MEDIA-010`, `MEDIA-011`, `MEDIA-012` | `MEDIA-004` (`EC-14`), `MEDIA-005` | `PAIR-005` (`flow-e`) | `SCEN-011` | `7` live / `0` static |
+| `TD-F39` Stickers (Static/Animated/Packs) & Pack Upload | `MEDIA-013`, `MEDIA-014`, `MEDIA-015` | `MEDIA-006` | `PAIR-016` | `SCEN-004` | `6` live / `0` static |
+| `TD-F40` GIFs & Emoji Picker (Unicode + Custom Emoji) | `MEDIA-016`, `MEDIA-017`, `MEDIA-018` | `MEDIA-007` | `PAIR-016` | `SCEN-004` | `6` live / `0` static |
+| `TD-F41` Contacts, Location, Live Location & Venue Cards | `MEDIA-019`, `MEDIA-020`, `MEDIA-021` | `MEDIA-008` | `PAIR-017` | `SCEN-004` | `6` live / `0` static |
+| `TD-F42` Web Link Previews (OpenGraph) & Real Instant View | `MEDIA-022`, `MEDIA-023`, `MEDIA-024` | `MEDIA-009` (`EC-15`), `MEDIA-010` (`EC-18`) | `PAIR-018` | `SCEN-011` | `6` live / `1` static |
+| `TD-F43` Built-In Photo, Video & Story Media Editor | `MEDIA-025`, `MEDIA-026`, `MEDIA-027` | `MEDIA-011` | `PAIR-010` | `SCEN-007` | `2` live / `4` static |
+| `TD-F44` Global Universal Search (Peers, Channels, Bots, Hashtags) | `SRCH-001`, `SRCH-002`, `SRCH-003` | `ADMIN-001` | `PAIR-002` (`flow-b`), `PAIR-023` | `SCEN-011` | `7` live / `0` static |
+| `TD-F45` In-Chat Search (Text, Sender, Date, Voice Filter) | `SRCH-004`, `SRCH-005`, `SRCH-006` | `ADMIN-002` | `PAIR-002` (`flow-b`) | `SCEN-011` | `6` live / `0` static |
+| `TD-F46` Shared Media Tabs (All 13 Types + Members + Common) | `SRCH-007`, `SRCH-008`, `SRCH-009` | `ADMIN-003` | `PAIR-005` (`flow-e`) | `SCEN-011` | `6` live / `0` static |
+| `TD-F47` Contacts Roster CRUD & Blocklist | `ADMIN-001`, `ADMIN-002`, `ADMIN-003` | `ADMIN-004` | `PAIR-017` | `SCEN-001` | `6` live / `0` static |
+| `TD-F48` Usernames, Bio, Profile Photos & QR Card | `ADMIN-004`, `ADMIN-005`, `ADMIN-006` | `ADMIN-005` | `PAIR-017` | `SCEN-001` | `6` live / `0` static |
+| `TD-F49` Invite Links & Join Requests Queue | `ADMIN-007`, `ADMIN-008`, `ADMIN-009` | `ADMIN-006`, `ADMIN-007` | `PAIR-004` (`flow-d`), `PAIR-012`, `PAIR-024` | `SCEN-003` | `9` live / `0` static |
+| `TD-F50` Admin Rights (20 Flags), Custom Titles & Ownership Transfer | `ADMIN-010`, `ADMIN-011`, `ADMIN-012` | `ADMIN-008`, `ADMIN-009` | `PAIR-004` (`flow-d`), `PAIR-024` | `SCEN-003` | `8` live / `0` static |
+| `TD-F51` Member Permissions (18 Flags), Slow Mode & Bans | `ADMIN-013`, `ADMIN-014`, `ADMIN-015` | `ADMIN-010` | `PAIR-001` (`flow-a`), `PAIR-004` (`flow-d`) | `SCEN-003` | `7` live / `0` static |
+| `TD-F52` Recent Actions (Admin Event Log) & Channel Stats/Boosts | `ADMIN-016`, `ADMIN-017`, `ADMIN-018` | `ADMIN-011` | `PAIR-003` (`flow-c`) | `SCEN-003`, `SCEN-012` | `7` live / `0` static |
+| `TD-F53` 1:1 WebRTC Voice & Video Calls + 333-Emoji Fingerprint | `CALL-001`, `CALL-002`, `CALL-003` | `CALL-001`, `CALL-002` | `PAIR-008` | `SCEN-005` | `6` live / `1` static |
+| `TD-F54` Group Voice/Video Chats (SFU), Raise Hand & Screen Share | `CALL-004`, `CALL-005`, `CALL-006` | `CALL-003` | `PAIR-008` | `SCEN-005` | `6` live / `0` static |
+| `TD-F55` Secret Chats / E2EE (X25519 + Double Ratchet + Sender Keys) | `E2EE-001`, `E2EE-002`, `E2EE-003` | `CALL-004`, `CALL-005` | `PAIR-002` (`flow-b`) | `SCEN-006` | `7` live / `0` static |
+| `TD-F56` Granular Privacy Controls (14 Categories Server-Enforced) | `E2EE-004`, `E2EE-005`, `E2EE-006` | `AUTH-012`, `CALL-006`, `CALL-007`, `CALL-008` | `PAIR-009` | `SCEN-006`, `SCEN-007` | `10` live / `0` static |
+| `TD-F57` Stories (Privacy-Scoped Tray, Viewer, Creator, Replies) | `STORY-001`, `STORY-002`, `STORY-003` | `CALL-007`, `CALL-008` | `PAIR-006` (`flow-f`), `PAIR-009` | `SCEN-007` | `8` live / `0` static |
+| `TD-F58` Media Viewer Lightbox & Video PiP | `MEDIA-028`, `MEDIA-029`, `MEDIA-030` | `MEDIA-012` (`EC-09`) | `PAIR-019` | `SCEN-011` | `3` live / `3` static |
+| `TD-F59` Global Floating Audio Player & Playlist | `MEDIA-031`, `MEDIA-032`, `MEDIA-033` | `MEDIA-013` (`EC-09`) | `PAIR-019` | `SCEN-011` | `3` live / `3` static |
+| `TD-F60` Downloads Manager & Local Storage / Auto-Download | `MEDIA-034`, `MEDIA-035`, `MEDIA-036` | `MEDIA-013` (`EC-09`) | `PAIR-019` | `SCEN-011` | `4` live / `2` static |
+| `TD-F61` Chat & Account Data Export (JSON & HTML) | `STORY-004`, `STORY-005`, `STORY-006` | `CALL-009` | `PAIR-020` | `SCEN-011` | `6` live / `0` static |
+| `TD-F62` Complete Settings Tree, Translation, Reports, Wallet & CI Fix | `STORY-007`, `STORY-008`, `STORY-009`, `STORY-010` | `MSG-005` (`EC-03`), `CALL-010`, `CALL-011` | `PAIR-020` | `SCEN-011` | `7` live / `2` static |
+| `TD-F63` Unified Human + Bot Peer Model & Discovery | `BOT-001`, `BOT-002`, `BOT-003` | `BOT-001` | `PAIR-001` (`flow-a`), `PAIR-023` | `SCEN-003` | `7` live / `0` static |
+| `TD-F64` BotFather-Grade Creation, Token Rotate & Localized Info | `BOT-004`, `BOT-005`, `BOT-006` | `BOT-002` | `PAIR-021` | `SCEN-004` | `6` live / `0` static |
+| `TD-F65` Full Self-Hosted Telegram Bot API (/bot/{token}/{method}) | `BOT-007`, `BOT-008`, `BOT-009` | `BOT-003` | `PAIR-001` (`flow-a`), `PAIR-015`, `PAIR-024` | `SCEN-004`, `SCEN-010` | `9` live / `0` static |
+| `TD-F66` Bot Event Delivery: Long-Poll, SSRF-Safe Webhooks & Bot WS | `BOT-010`, `BOT-011`, `BOT-012` | `BOT-004` (`EC-10`), `BOT-005` (`EC-15`), `BOT-006`, `BOT-012` (`EC-12`) | `PAIR-001` (`flow-a`), `PAIR-021` | `SCEN-004` | `10` live / `0` static |
+| `TD-F67` Interactive Inline Keyboards, Callbacks, ReplyKeyboards & ForceReply | `BOT-013`, `BOT-014`, `BOT-015` | `BOT-007` | `PAIR-001` (`flow-a`), `PAIR-022` | `SCEN-004` | `7` live / `0` static |
+| `TD-F68` Slash Command / Autocomplete & Bot Menu Button | `BOT-016`, `BOT-017`, `BOT-018` | `BOT-008`, `BOT-012` (`EC-12`) | `PAIR-001` (`flow-a`) | `SCEN-004` | `7` live / `0` static |
+| `TD-F69` Inline @bot query Picker (All 13 Result Types) | `BOT-019`, `BOT-020`, `BOT-021` | `BOT-009` | `PAIR-006` (`flow-f`) | `SCEN-004` | `6` live / `0` static |
+| `TD-F70` Sandboxed WebApps / Mini Apps & HTML Widgets (Tgw) | `BOT-022`, `BOT-023`, `BOT-024` | `BOT-010`, `BOT-011` | `PAIR-022` | `SCEN-004` | `7` live / `0` static |
+| `TD-F71` Multi-Human + Multi-Bot Group Orchestration & Real Talk Mode | `CALL-007`, `CALL-008`, `BOT-025`, `BOT-026`, `BOT-027` | `BOT-012` (`EC-12`), `BOT-013` (`EC-11`), `BOT-014` | `PAIR-001` (`flow-a`), `PAIR-008` | `SCEN-003`, `SCEN-005` | `11` live / `1` static |
+| `TD-F72` Zero-Telegram Purity, Self-Hosted Production Packaging & Live Deploy | `PURE-001`, `PURE-002`, `PURE-003`, `PURE-004` | `PURE-001`, `PURE-002`, `PURE-003`, `PURE-004` | `PAIR-008`, `PAIR-012`, `PAIR-024` | `SCEN-008`, `SCEN-009` | `7` live / `6` static |
+| `TD-F73` Preserved OpenBot Shell, Apple ContentHub & Ledger Closure | `PURE-005`, `PURE-006`, `PURE-007`, `PURE-008` | `PURE-005`, `PURE-006`, `PURE-007`, `PURE-008`, `PURE-009` | `PAIR-006` (`flow-f`), `PAIR-024` | `SCEN-010` | `6` live / `6` static |

@@ -20,11 +20,18 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 FORBIDDEN_STUN_HOSTS: Tuple[str, ...] = (
     "stun.l.google.com",
+    "stun0.l.google.com",
     "stun1.l.google.com",
     "stun2.l.google.com",
+    "stun3.l.google.com",
+    "stun4.l.google.com",
     "telegram.org",
     "149.154.",
     "91.108.",
+    "2001:b28:",
+    "2001:0b28:",
+    "2001:67c:",
+    "2001:067c:",
 )
 
 
@@ -172,7 +179,12 @@ def validate_utf16_entities(text: str, entities: Sequence[Dict[str, Any]]) -> Tu
     for idx, ent in enumerate(entities):
         offset = ent.get("offset")
         length = ent.get("length")
-        if not isinstance(offset, int) or not isinstance(length, int):
+        if (
+            isinstance(offset, bool)
+            or isinstance(length, bool)
+            or not isinstance(offset, int)
+            or not isinstance(length, int)
+        ):
             return (False, f"entity[{idx}] non-integer offset/length")
         if offset < 0 or length <= 0:
             return (False, f"entity[{idx}] negative offset or non-positive length")
@@ -334,8 +346,10 @@ _BLOCKED_IPV4_NETS = tuple(
 _BLOCKED_IPV6_NETS = tuple(
     ipaddress.ip_network(cidr)
     for cidr in (
-        "::/128",
-        "::1/128",
+        "::/96",
+        "::ffff:0:0:0/96",
+        "64:ff9b::/96",
+        "64:ff9b:1::/48",
         "fc00::/7",
         "fe80::/10",
         "ff00::/8",
@@ -343,22 +357,46 @@ _BLOCKED_IPV6_NETS = tuple(
 )
 
 
+def _parse_inet_aton_part(part: str) -> Optional[int]:
+    """Parse a single BSD inet_aton numeric segment (0x hex, leading-0 octal, or decimal)."""
+    if re.fullmatch(r"0x[0-9a-f]+", part):
+        return int(part, 16)
+    if re.fullmatch(r"0[0-7]+", part):
+        return int(part, 8)
+    if re.fullmatch(r"(?:0|[1-9]\d*)", part):
+        return int(part, 10)
+    return None
+
+
 def _try_parse_nonstandard_ipv4(host: str) -> Optional[ipaddress.IPv4Address]:
-    """Detect decimal (2130706433), hex (0x7f000001), or octal (0177.0.0.1) IPv4 literals."""
+    """Detect BSD inet_aton 1..4-part decimal, hex (0x7f000001), octal (0177.0.0.1), or shorthand (127.1) IPv4."""
     h = host.strip().lower()
-    if re.fullmatch(r"\d+", h):
-        val = int(h, 10)
-        if 0 <= val <= 0xFFFFFFFF:
-            return ipaddress.IPv4Address(val)
-    if re.fullmatch(r"0x[0-9a-f]+", h):
-        val = int(h, 16)
-        if 0 <= val <= 0xFFFFFFFF:
-            return ipaddress.IPv4Address(val)
     parts = h.split(".")
-    if 2 <= len(parts) <= 4 and all(re.fullmatch(r"(?:0x[0-9a-f]+|0[0-7]+|\d+)", p) for p in parts):
-        nums = [int(p, 0) for p in parts]
-        if len(nums) == 4 and all(0 <= x <= 255 for x in nums):
-            return ipaddress.IPv4Address(".".join(str(x) for x in nums))
+    if not (1 <= len(parts) <= 4):
+        return None
+    nums: List[int] = []
+    for p in parts:
+        val = _parse_inet_aton_part(p)
+        if val is None:
+            return None
+        nums.append(val)
+    if len(nums) == 1:
+        if 0 <= nums[0] <= 0xFFFFFFFF:
+            return ipaddress.IPv4Address(nums[0])
+        return None
+    if len(nums) == 2:
+        a, b = nums
+        if 0 <= a <= 0xFF and 0 <= b <= 0xFFFFFF:
+            return ipaddress.IPv4Address((a << 24) | b)
+        return None
+    if len(nums) == 3:
+        a, b, c = nums
+        if 0 <= a <= 0xFF and 0 <= b <= 0xFF and 0 <= c <= 0xFFFF:
+            return ipaddress.IPv4Address((a << 24) | (b << 16) | c)
+        return None
+    a, b, c, d = nums
+    if all(0 <= x <= 0xFF for x in nums):
+        return ipaddress.IPv4Address((a << 24) | (b << 16) | (c << 8) | d)
     return None
 
 
@@ -366,19 +404,29 @@ def _is_blocked_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> boo
     if isinstance(ip_obj, ipaddress.IPv6Address):
         if ip_obj.ipv4_mapped is not None:
             return _is_blocked_ip(ip_obj.ipv4_mapped)
+        if ip_obj.sixtofour is not None and _is_blocked_ip(ip_obj.sixtofour):
+            return True
+        if ip_obj.teredo is not None and (
+            _is_blocked_ip(ip_obj.teredo[0]) or _is_blocked_ip(ip_obj.teredo[1])
+        ):
+            return True
         return any(ip_obj in net for net in _BLOCKED_IPV6_NETS) or not ip_obj.is_global
     return any(ip_obj in net for net in _BLOCKED_IPV4_NETS) or not ip_obj.is_global
 
 
 def is_ssrf_blocked_url(url: str) -> Tuple[bool, str]:
     """Classify whether a URL MUST be blocked by SSRF protection."""
-    parsed = urllib.parse.urlparse(url.strip())
-    scheme = parsed.scheme.lower()
-    if scheme not in ("http", "https"):
-        return (True, f"disallowed_scheme:{scheme}")
-    if parsed.username is not None or parsed.password is not None:
-        return (True, "embedded_credentials")
-    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    try:
+        parsed = urllib.parse.urlparse(url.strip())
+        scheme = parsed.scheme.lower()
+        if scheme not in ("http", "https"):
+            return (True, f"disallowed_scheme:{scheme}")
+        if parsed.username is not None or parsed.password is not None:
+            return (True, "embedded_credentials")
+        _ = parsed.port
+        host = (parsed.hostname or "").strip().lower().rstrip(".")
+    except ValueError:
+        return (True, "malformed_url")
     if not host:
         return (True, "empty_host")
     if host in ("localhost", "metadata.google.internal", "metadata") or host.endswith(".localhost"):
@@ -598,6 +646,8 @@ def _ed_decode_point(enc: bytes) -> Optional[Tuple[int, int, int, int]]:
         x = (x * _ED_I) % _ED_P
     if (x * x - xx) % _ED_P != 0:
         return None
+    if x == 0 and sign == 1:
+        return None
     if (x & 1) != sign:
         x = (_ED_P - x) % _ED_P
     return (x, y, 1, (x * y) % _ED_P)
@@ -765,6 +815,8 @@ def verify_webauthn_assertion(
         cd = json.loads(client_data_bytes.decode("utf-8"))
     except Exception as exc:
         raise AssertionError(f"Invalid clientDataJSON: {exc}") from exc
+    if not isinstance(cd, dict):
+        raise AssertionError(f"clientDataJSON must be a JSON object, got {type(cd).__name__}")
     if cd.get("type") != "webauthn.get":
         raise AssertionError(f"Unexpected WebAuthn ceremony type: {cd.get('type')!r}")
     if cd.get("challenge") != expected_challenge:

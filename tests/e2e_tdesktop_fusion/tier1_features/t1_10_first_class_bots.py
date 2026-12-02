@@ -54,7 +54,10 @@ def test_t1_bot_003_bot_in_all_chat_types(ctx: RunContext) -> None:
     chan = ctx.create_chat(owner, chat_type="channel", title="BotChan", member_ids=[bot.bot_user_id])
     for cid in (dm["chat_id"], grp["chat_id"], forum["chat_id"], chan["chat_id"]):
         r = ctx.http.get(f"/api/v1/chats/{cid}/members", bearer_token=owner.token).assert_status(200).json()
-        assert bot.bot_user_id in {int(m["user_id"]) for m in r.get("members", [])} or cid == dm["chat_id"]
+        member_ids = {int(m["user_id"]) for m in r.get("members", [])}
+        assert bot.bot_user_id in member_ids and owner.user_id in member_ids, (
+            f"Expected both owner ({owner.user_id}) and bot ({bot.bot_user_id}) in chat {cid} members, got {member_ids}"
+        )
 
 
 @td_e2e_test(
@@ -207,28 +210,54 @@ def test_t1_bot_010_blocking_long_poll_get_updates(ctx: RunContext) -> None:
     cluster=CLUSTER,
 )
 def test_t1_bot_011_webhook_lifecycle_info_delete(ctx: RunContext) -> None:
-    owner = ctx.register_user("bot11o")
-    bot = ctx.create_bot(owner, "hookbot")
-    secret = ctx.unique_tag("whsec")
-    with EphemeralWebhookReceiver() as sink:
-        r_set = ctx.http.bot_api(bot.bot_token, "setWebhook", {"url": f"{sink.base_url}/hook", "secret_token": secret})
-        assert r_set.status in (200, 400, 403), f"Unexpected setWebhook status {r_set.status}"
-        if r_set.status == 200:
-            info = ctx.http.bot_api(bot.bot_token, "getWebhookInfo", {}).assert_status(200).json()
-            assert f"{sink.base_url}/hook" in str(info.get("result"))
-            dm = ctx.create_chat(owner, chat_type="direct", peer_user_id=bot.bot_user_id)
-            ctx.send_message(owner, dm["chat_id"], "webhook trigger", skip_server_bot_reply=True)
+    open_url = ctx.get_ssrf_open_server_url()
+    with RunContext(
+        repo_root=ctx.repo_root,
+        server_url=open_url,
+        turn_secret=ctx.turn_secret,
+        verbose=ctx.verbose,
+    ) as open_ctx:
+        owner = open_ctx.register_user("bot11o")
+        bot = open_ctx.create_bot(owner, "hookbot")
+        secret = open_ctx.unique_tag("whsec")
+        dm_tok = open_ctx.unique_tag("webhook_trigger")
+        with EphemeralWebhookReceiver() as sink:
+            hook_url = f"{sink.base_url}/hook"
+            r_set = open_ctx.http.bot_api(
+                bot.bot_token,
+                "setWebhook",
+                {"url": hook_url, "secret_token": secret},
+            ).assert_status(200, context="setWebhook positive loopback delivery").json()
+            assert r_set.get("ok") is True, f"setWebhook returned ok != True: {r_set}"
+
+            info = open_ctx.http.bot_api(bot.bot_token, "getWebhookInfo", {}).assert_status(200).json()
+            assert info.get("ok") is True and (info.get("result") or {}).get("url") == hook_url, (
+                f"Expected getWebhookInfo url={hook_url!r}, got {info}"
+            )
+
+            dm = open_ctx.create_chat(owner, chat_type="direct", peer_user_id=bot.bot_user_id)
+            open_ctx.send_message(owner, dm["chat_id"], dm_tok, skip_server_bot_reply=True)
+
             req = sink.requests.get(timeout=4.0)
-            assert req["headers"].get("x-telegram-bot-api-secret-token") == secret
-            del_r = ctx.http.bot_api(bot.bot_token, "deleteWebhook", {}).assert_status(200).json()
-            assert del_r.get("ok") is True
-        else:
-            # SSRF guard blocked loopback webhook as expected in hardened posture
-            ctx.http.bot_api(bot.bot_token, "setWebhook", {"url": "https://webhook.example.com/bot", "secret_token": secret}).assert_status(200)
-            info = ctx.http.bot_api(bot.bot_token, "getWebhookInfo", {}).assert_status(200).json()
-            assert "webhook.example.com" in str(info.get("result"))
-            del_r = ctx.http.bot_api(bot.bot_token, "deleteWebhook", {}).assert_status(200).json()
-            assert del_r.get("ok") is True
+            assert req["method"] == "POST" and req["path"] == "/hook", f"Unexpected webhook HTTP request: {req}"
+            assert req["headers"].get("x-telegram-bot-api-secret-token") == secret, (
+                f"Webhook secret_token header mismatch: {req['headers']}"
+            )
+            payload = req.get("json")
+            assert isinstance(payload, dict) and isinstance(payload.get("update_id"), int), (
+                f"Webhook JSON payload missing integer update_id: {payload}"
+            )
+            msg_obj = payload.get("message")
+            assert isinstance(msg_obj, dict) and dm_tok in str(msg_obj.get("text", "")), (
+                f"Webhook message missing expected DM token {dm_tok!r}: {payload}"
+            )
+
+            del_r = open_ctx.http.bot_api(bot.bot_token, "deleteWebhook", {}).assert_status(200).json()
+            assert del_r.get("ok") is True, f"deleteWebhook failed: {del_r}"
+            after = open_ctx.http.bot_api(bot.bot_token, "getWebhookInfo", {}).assert_status(200).json()
+            assert after.get("ok") is True and not str((after.get("result") or {}).get("url") or ""), (
+                f"Expected empty webhook url after deleteWebhook, got {after}"
+            )
 
 
 @td_e2e_test(
@@ -428,20 +457,29 @@ def test_t1_bot_019_inline_query_answer_roundtrip(ctx: RunContext) -> None:
     time.sleep(0.3)
     upds = ctx.http.bot_api(bot.bot_token, "getUpdates", {"timeout": 2}).assert_status(200).json()
     iq_upd = next((u.get("inline_query") for u in (upds.get("result") or []) if u.get("inline_query")), None)
-    if iq_upd is not None:
-        ctx.http.bot_api(
-            bot.bot_token,
-            "answerInlineQuery",
-            {
-                "inline_query_id": iq_upd["id"],
-                "results": [{"type": "article", "id": "art1", "title": "Rust Guide", "input_message_content": {"message_text": "Rust 2026"}}],
-            },
-        ).assert_status(200)
+    assert iq_upd is not None and bool(iq_upd.get("id")), (
+        f"Bot never received inline_query update via getUpdates: {upds}"
+    )
+    ans = ctx.http.bot_api(
+        bot.bot_token,
+        "answerInlineQuery",
+        {
+            "inline_query_id": iq_upd["id"],
+            "results": [{"type": "article", "id": "art1", "title": "Rust Guide", "input_message_content": {"message_text": "Rust 2026"}}],
+        },
+    ).assert_status(200).json()
+    assert ans.get("ok") is True, f"answerInlineQuery failed: {ans}"
     th.join(timeout=6.0)
     resp = holder.get("resp")
-    assert resp is not None and resp.status == 200
+    assert resp is not None and resp.status == 200, f"inline-query HTTP call failed: {resp}"
     body = resp.json()
-    assert "query_id" in body and isinstance(body.get("results"), list)
+    results = body.get("results")
+    assert "query_id" in body and isinstance(results, list) and len(results) >= 1, (
+        f"Expected non-empty inline results list, got {body}"
+    )
+    assert any("Rust Guide" in str(r.get("title", "")) for r in results if isinstance(r, dict)), (
+        f"Expected 'Rust Guide' in inline results, got {body}"
+    )
 
 
 @td_e2e_test(
@@ -457,6 +495,9 @@ def test_t1_bot_020_inline_via_bot_attribution(ctx: RunContext) -> None:
     hist = ctx.http.get(f"/api/v1/chats/{grp['chat_id']}/messages", bearer_token=owner.token).assert_status(200).json()
     found = [m for m in hist.get("messages", []) if int(m.get("message_id") or m.get("id")) == sent["message_id"]]
     assert len(found) == 1 and "Inline chosen article" in str(found[0])
+    assert int(found[0].get("via_bot_id") or 0) == bot.bot_user_id, (
+        f"Expected persisted via_bot_id={bot.bot_user_id}, got {found[0]}"
+    )
 
 
 @td_e2e_test(

@@ -77,9 +77,10 @@ def test_t2_msg_004_read_cursor_monotonic_no_regression(ctx: RunContext) -> None
 )
 def test_t2_msg_005_ime_composition_enter_safety_ec03(ctx: RunContext) -> None:
     comp = read_source_cleaned(ctx.repo_root, "crates/gpui_telegram_desktop/src/views/canonical_composer.rs")
-    ime_tests = ctx.repo_root / "crates/gpui_telegram_desktop/tests/desktop_text_input_ime_tests.rs"
-    assert ime_tests.is_file(), "Missing desktop_text_input_ime_tests.rs"
-    ime_code = ime_tests.read_text(encoding="utf-8")
+    ime_code = read_source_cleaned(
+        ctx.repo_root,
+        "crates/gpui_telegram_desktop/tests/desktop_text_input_ime_tests.rs",
+    )
     assert "ime" in comp.lower() or "composition" in comp.lower() or "marked_range" in comp.lower()
     assert "composition" in ime_code.lower() or "ime" in ime_code.lower()
 
@@ -236,6 +237,18 @@ def test_t2_msg_014_pre_code_line1_indentation_ec17(ctx: RunContext) -> None:
     ent = {"offset": 0, "length": len(code_msg), "entity_type": {"type": "Pre", "value": {"language": "rust"}}}
     sliced = verify_pre_code_indentation(code_msg, ent, "    fn main()")
     assert sliced.startswith("    fn main()") and "\n        ok();" in sliced
+    ent_src = read_source_cleaned(ctx.repo_root, "crates/gpui_telegram_desktop/src/views/stage/entities.rs")
+    fn_idx = ent_src.find("fn build_blocks_from_explicit(")
+    assert fn_idx != -1, "Missing build_blocks_from_explicit in views/stage/entities.rs"
+    pre_idx = ent_src.find("RichBlock::PreCode", fn_idx)
+    assert pre_idx != -1, "Missing RichBlock::PreCode construction in build_blocks_from_explicit"
+    pre_block = ent_src[pre_idx : pre_idx + 220]
+    assert "trim_matches('\\n')" in pre_block, (
+        "EC-17 SUT guard: explicit PreCode block must trim only '\\n' so line-1 leading spaces are preserved"
+    )
+    assert ".trim()" not in pre_block and ".trim_start()" not in pre_block, (
+        "EC-17 regression: PreCode block strips leading line-1 indentation!"
+    )
 
 
 @td_e2e_test(

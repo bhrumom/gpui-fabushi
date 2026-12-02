@@ -17,6 +17,7 @@ sys.dont_write_bytecode = True
 import argparse
 import datetime
 import json
+import math
 import os
 import re
 import time
@@ -207,6 +208,8 @@ def _execute_tests(
     *,
     server_url: Optional[str],
     turn_secret: Optional[str],
+    spawn_bin: Optional[Path] = None,
+    startup_timeout: float = 20.0,
     verbose: bool,
 ) -> Dict[str, Any]:
     t0 = time.monotonic()
@@ -216,8 +219,16 @@ def _execute_tests(
     for tc in selected:
         ts = time.monotonic()
         eff_url = server_url if tc.mode == "live" else None
+        eff_bin = spawn_bin if tc.mode == "live" else None
         try:
-            with RunContext(repo_root=REPO_ROOT, server_url=eff_url, turn_secret=turn_secret, verbose=verbose) as ctx:
+            with RunContext(
+                repo_root=REPO_ROOT,
+                server_url=eff_url,
+                turn_secret=turn_secret,
+                spawn_bin=eff_bin,
+                startup_timeout=startup_timeout,
+                verbose=verbose,
+            ) as ctx:
                 tc.fn(ctx)
             dur = round(time.monotonic() - ts, 3)
             passed += 1
@@ -293,13 +304,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     }
 
     try:
+        if not math.isfinite(args.startup_timeout) or args.startup_timeout <= 0:
+            raise CliUsageError(f"--startup-timeout must be > 0, got {args.startup_timeout!r}")
         if args.server_url and args.spawn_server:
             raise CliUsageError("--server-url and --spawn-server are mutually exclusive")
         validated_url = _validate_server_url(args.server_url) if args.server_url else None
+        spawn_bin: Optional[Path] = None
         if args.spawn_server:
             sp = Path(args.spawn_server)
             if not sp.is_file() or not os.access(sp, os.X_OK):
                 raise CliUsageError(f"--spawn-server binary missing or not executable: {args.spawn_server}")
+            spawn_bin = sp
 
         tiers = _parse_tiers(args.tier)
         features = _parse_features(args.feature)
@@ -388,7 +403,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 if r_health.status != 200:
                     raise ServerUnreachableError(f"Live server /health returned HTTP {r_health.status}")
 
-            exec_res = _execute_tests(selected, server_url=validated_url, turn_secret=turn_secret, verbose=args.verbose)
+            exec_res = _execute_tests(
+                selected,
+                server_url=validated_url,
+                turn_secret=turn_secret,
+                spawn_bin=spawn_bin,
+                startup_timeout=args.startup_timeout,
+                verbose=args.verbose,
+            )
             report["e2e_execution"] = exec_res
             report["ok"] = baseline_ok and exec_res["failed"] == 0
             _write_json_report(args.json_out, report)

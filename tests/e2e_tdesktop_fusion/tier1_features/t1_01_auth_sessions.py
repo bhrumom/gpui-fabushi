@@ -4,12 +4,11 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import os
 import re
 import time
 import urllib.parse
 
-from ..harness import RunContext, extract_ws_event, td_e2e_test
+from ..harness import RunContext, td_e2e_test
 from ..harness.oracles import (
     b64url_encode,
     build_webauthn_assertion,
@@ -317,13 +316,31 @@ def test_t1_auth_012_passkey_verify_real_sig(ctx: RunContext) -> None:
 )
 def test_t1_auth_013_passcode_desktop_contract(ctx: RunContext) -> None:
     shell_rs = read_source_cleaned(ctx.repo_root, "crates/gpui_telegram_desktop/src/views/shell.rs")
-    passcode_dir = ctx.repo_root / "crates/gpui_telegram_desktop/src/views"
-    passcode_hits = [
-        p for p in passcode_dir.rglob("*.rs")
-        if "passcode" in p.name.lower() or "passcode" in p.read_text(encoding="utf-8", errors="ignore").lower()
-    ]
-    assert len(passcode_hits) >= 2, "Expected desktop passcode views/logic files"
-    assert "passcode" in shell_rs.lower() or any("auto_lock" in p.read_text(encoding="utf-8", errors="ignore").lower() for p in passcode_hits)
+    passcode_settings_rs = read_source_cleaned(
+        ctx.repo_root,
+        "crates/gpui_telegram_desktop/src/views/settings/sections/settings_local_passcode.rs",
+    )
+    auto_lock_box_rs = read_source_cleaned(
+        ctx.repo_root,
+        "crates/gpui_telegram_desktop/src/views/boxes/auto_lock_box.rs",
+    )
+    lock_idx = shell_rs.find("pub fn lock_app_now(")
+    assert lock_idx != -1, "Missing pub fn lock_app_now( in views/shell.rs"
+    unlock_idx = shell_rs.find("pub fn try_unlock_with_passcode(", lock_idx)
+    assert unlock_idx != -1, "Missing pub fn try_unlock_with_passcode( in views/shell.rs"
+    assert "pub fn check_idle_auto_lock(" in shell_rs and "auto_lock_seconds" in shell_rs, (
+        "Missing explicit idle auto_lock timeout wiring in views/shell.rs"
+    )
+    assert "auto_lock" in passcode_settings_rs and "AutoLockBox" in auto_lock_box_rs, (
+        "Missing explicit desktop passcode auto_lock settings/dialog wiring"
+    )
+    lock_body = shell_rs[lock_idx:unlock_idx].lower()
+    unlock_end = shell_rs.find("pub fn submit_passcode_unlock_input(", unlock_idx)
+    unlock_body = shell_rs[unlock_idx : unlock_end if unlock_end != -1 else unlock_idx + 2500].lower()
+    stash_tokens = ("stash", "stashed_pending_media", "stashed_attachments", "pending_media_stash", "stashed_modal")
+    assert any(tok in lock_body for tok in stash_tokens) and any(tok in unlock_body for tok in stash_tokens), (
+        "TD-F05/EC-08 desktop gap: lock_app_now and try_unlock_with_passcode in views/shell.rs must stash & restore pending unsent media across lock/unlock"
+    )
 
 
 @td_e2e_test(
@@ -384,15 +401,19 @@ def test_t1_auth_016_multi_account_six_isolated(ctx: RunContext) -> None:
 )
 def test_t1_auth_017_multi_account_fencing_static(ctx: RunContext) -> None:
     desk_src = ctx.repo_root / "crates/gpui_telegram_desktop/src"
-    gen_files = [
-        p for p in desk_src.rglob("*.rs")
-        if "account_generation" in p.read_text(encoding="utf-8", errors="ignore")
-        or "accountScopeGeneration" in p.read_text(encoding="utf-8", errors="ignore")
-        or "account_scope_generation" in p.read_text(encoding="utf-8", errors="ignore")
-    ]
+    needles = ("account_generation", "accountScopeGeneration", "account_scope_generation")
+    gen_files = []
+    for p in sorted(desk_src.rglob("*.rs")):
+        cleaned = read_source_cleaned(
+            ctx.repo_root,
+            p.relative_to(ctx.repo_root).as_posix(),
+            prefilter_substrings=needles,
+        )
+        if any(tok in cleaned for tok in needles):
+            gen_files.append(p)
     assert len(gen_files) >= 1, "Expected account generation fencing in desktop crate"
-    sess_file = ctx.repo_root / "crates/gpui_telegram_client/src/session_persistence.rs"
-    assert sess_file.is_file() and "account" in sess_file.read_text(encoding="utf-8").lower()
+    sess_cleaned = read_source_cleaned(ctx.repo_root, "crates/gpui_telegram_client/src/session_persistence.rs")
+    assert "account" in sess_cleaned.lower()
 
 
 @td_e2e_test(

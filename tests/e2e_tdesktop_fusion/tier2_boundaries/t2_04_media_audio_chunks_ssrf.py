@@ -9,6 +9,7 @@ from ..harness.oracles import (
     TELEGRAM_WAVEFORM_BYTES,
     decode_waveform_5bit,
     encode_waveform_5bit,
+    format_multi_select_copy,
     is_ssrf_blocked_url,
     parse_content_range,
     render_iv_blocks_to_text,
@@ -59,6 +60,18 @@ def test_t2_media_003_waveform_clamp_and_resample_ec02(ctx: RunContext) -> None:
     for n in (0, 3, 17, 250):
         enc_n = encode_waveform_5bit([i % 40 for i in range(n)], enforce_100=True)
         assert len(enc_n) == 63
+    enc_src = read_source_cleaned(ctx.repo_root, "crates/gpui_telegram_media/src/waveform/encoder.rs")
+    assert "TELEGRAM_WAVEFORM_BARS: usize = 100" in enc_src and "TELEGRAM_WAVEFORM_BYTES: usize = 63" in enc_src
+    assert "WAVEFORM_MAX_VALUE: u8 = 31" in enc_src
+    fn_idx = enc_src.find("pub fn encode_waveform_5bit(")
+    assert fn_idx != -1, "Missing encode_waveform_5bit in gpui_telegram_media/src/waveform/encoder.rs"
+    fn_end = enc_src.find("pub fn ", fn_idx + 20)
+    enc_body = enc_src[fn_idx : fn_end if fn_end != -1 else len(enc_src)]
+    assert ".min(WAVEFORM_MAX_VALUE)" in enc_body or ".min(31)" in enc_body or ".clamp(" in enc_body, (
+        "EC-02 SUT bug: encode_waveform_5bit must clamp bar > 31 to 31 (not bitwise-wrap bar & 31)"
+    )
+    cards_src = read_source_cleaned(ctx.repo_root, "crates/gpui_telegram_desktop/src/views/stage/cards_media.rs")
+    assert "pub fn resample_waveform_100(" in cards_src and ".clamp(0.0, 31.0)" in cards_src
 
 
 @td_e2e_test(
@@ -158,6 +171,8 @@ def test_t2_media_009_opengraph_iv_ssrf_blocked_ec15(ctx: RunContext) -> None:
         "http://10.0.0.1/admin",
         "http://[::1]:8080/",
         "http://0.0.0.0/",
+        "http://0177.0.0.1/",
+        "http://127.1/",
     )
     for bad_url in ssrf_urls:
         assert is_ssrf_blocked_url(bad_url)[0] is True
@@ -179,8 +194,17 @@ def test_t2_media_010_iv_blank_paragraph_lines_ec18(ctx: RunContext) -> None:
         {"type": "paragraph", "text": "Second paragraph."},
     ]
     plain = render_iv_blocks_to_text(blocks)
-    assert plain == "Title\n\nFirst paragraph.\n\nSecond paragraph."
-    assert plain.count("\n\n") == 2
+    assert plain == "Title\n\nFirst paragraph.\n\nSecond paragraph." and plain.count("\n\n") == 2
+    copied = format_multi_select_copy([{"sender_name": "Alice", "text": "Line A"}, {"sender_name": "Bob", "text": "Line B"}])
+    assert "\n\n" in copied
+    lp_src = read_source_cleaned(ctx.repo_root, "crates/gpui_telegram_server/src/routes/link_preview.rs")
+    assert 'md_parts.join("\\n\\n")' in lp_src, (
+        "EC-18 SUT check: link_preview.rs extract_instant_view_blocks must join blocks with '\\n\\n' blank paragraph separators"
+    )
+    ent_src = read_source_cleaned(ctx.repo_root, "crates/gpui_telegram_desktop/src/views/stage/entities.rs")
+    assert "RichBlock::Paragraph(Vec::new())" in ent_src, (
+        "EC-18 SUT check: desktop entities.rs must preserve blank separator paragraphs"
+    )
 
 
 @td_e2e_test(
@@ -188,10 +212,31 @@ def test_t2_media_010_iv_blank_paragraph_lines_ec18(ctx: RunContext) -> None:
     "Desktop media editor handles missing source file safely without unwrap panic and tracks dirty-state discard.",
 )
 def test_t2_media_011_media_editor_missing_file_safety_static(ctx: RunContext) -> None:
-    ed_files = sorted((ctx.repo_root / "crates/gpui_telegram_desktop/src").rglob("*editor*.rs"))
-    assert len(ed_files) >= 1, "Expected desktop editor source files"
-    combined = "\n".join(p.read_text(encoding="utf-8", errors="ignore") for p in ed_files)
-    assert "Result" in combined or "Option" in combined or "is_dirty" in combined.lower() or "crop" in combined.lower()
+    ed_src = read_source_cleaned(ctx.repo_root, "crates/gpui_telegram_desktop/src/views/boxes/modal_render_media_bg.rs")
+    ed_idx = ed_src.find("pub fn render_media_editor")
+    assert ed_idx != -1, "Missing render_media_editor in modal_render_media_bg.rs"
+    ed_end = ed_src.find("pub fn render_background_picker", ed_idx)
+    ed_body = ed_src[ed_idx : ed_end if ed_end != -1 else len(ed_src)]
+    modals_src = read_source_cleaned(ctx.repo_root, "crates/gpui_telegram_desktop/src/views/app_shell/shell_modals.rs")
+    arm_marker = "ModalActionOutcome::SendEditedMedia"
+    arm_idx = modals_src.find(arm_marker)
+    assert arm_idx != -1, "Missing SendEditedMedia arm in shell_modals.rs"
+    arrow_idx = modals_src.find("=>", arm_idx + len(arm_marker))
+    next_arm = modals_src.find("ModalActionOutcome::", arrow_idx + 2)
+    arm_body = modals_src[arrow_idx + 2 : next_arm if next_arm != -1 else arrow_idx + 8000]
+    assert ".unwrap()" not in arm_body and ".expect(" not in arm_body, (
+        "Media editor SendEditedMedia handler contains unchecked .unwrap()/.expect() on file/image decode path!"
+    )
+    assert "No source media" in arm_body or "show_non_chat_toast" in arm_body, (
+        "SendEditedMedia arm missing safe fallback error feedback for missing source media"
+    )
+    has_dirty_discard = any(
+        tok in ed_body.lower()
+        for tok in ("is_dirty", "has_unsaved", "confirm_discard", "discard_changes", "editor_dirty")
+    )
+    assert has_dirty_discard, (
+        "TD-F43 desktop gap: render_media_editor lacks dirty-state / unsaved-edit discard guard on cancel/close"
+    )
 
 
 @td_e2e_test(
@@ -201,8 +246,15 @@ def test_t2_media_011_media_editor_missing_file_safety_static(ctx: RunContext) -
 )
 def test_t2_media_012_media_viewer_no_forwards_guard_ec09(ctx: RunContext) -> None:
     mv = read_source_cleaned(ctx.repo_root, "crates/gpui_telegram_desktop/src/views/media_viewer.rs")
-    assert "MediaViewer" in mv
-    assert "protected" in mv.lower() or "no_forwards" in mv.lower() or "can_save" in mv.lower() or "forward" in mv.lower()
+    mv_ui = read_source_cleaned(ctx.repo_root, "crates/gpui_telegram_desktop/src/views/stage/media_viewer_ui.rs")
+    assert "pub struct MediaViewer" in mv
+    mv_low = mv.lower()
+    ui_low = mv_ui.lower()
+    has_mv_guard = any(tok in mv_low for tok in ("no_forwards", "protected_content", "is_protected", "can_save"))
+    has_ui_guard = any(tok in ui_low for tok in ("no_forwards", "protected_content", "is_protected", "can_save"))
+    assert has_mv_guard and has_ui_guard, (
+        "EC-09 desktop gap: MediaViewer and media_viewer_ui.rs do not enforce NoForwards/protected_content/can_save restrictions on Save/Forward/Copy actions"
+    )
 
 
 @td_e2e_test(
@@ -211,9 +263,19 @@ def test_t2_media_012_media_viewer_no_forwards_guard_ec09(ctx: RunContext) -> No
     edge_case="EC-09",
 )
 def test_t2_media_013_downloads_no_forwards_and_audio_corrupt_ec09(ctx: RunContext) -> None:
-    dm_path = ctx.repo_root / "crates/gpui_telegram_desktop/src/views/drawer/downloads_manager.rs"
-    ap_path = ctx.repo_root / "crates/gpui_telegram_desktop/src/views/stage/audio_player_bar.rs"
-    assert dm_path.is_file() and ap_path.is_file(), "Expected downloads_manager.rs and audio_player_bar.rs"
     dm_code = read_source_cleaned(ctx.repo_root, "crates/gpui_telegram_desktop/src/views/drawer/downloads_manager.rs")
     ap_code = read_source_cleaned(ctx.repo_root, "crates/gpui_telegram_desktop/src/views/stage/audio_player_bar.rs")
-    assert len(dm_code) > 50 and len(ap_code) > 50
+    dm_low = dm_code.lower()
+    ap_low = ap_code.lower()
+    has_dm_noforwards = any(tok in dm_low for tok in ("no_forwards", "protected_content", "is_protected"))
+    assert has_dm_noforwards, (
+        "EC-09 desktop gap: downloads_manager.rs does not exclude protected/NoForwards chat media"
+    )
+    has_zero_dur_guard = "duration_ms > 0" in ap_code and ".clamp(0.0, 1.0)" in ap_code
+    has_corrupt_guard = any(
+        tok in ap_low
+        for tok in ("playback_error", "corrupt", "audio_error", "error_message", "is_finite", "is_nan")
+    )
+    assert has_zero_dur_guard and has_corrupt_guard, (
+        "TD-F59 desktop gap: audio_player_bar.rs must guard zero-duration division AND handle corrupt/error audio tracks safely"
+    )

@@ -100,6 +100,8 @@ def test_t2_bot_005_set_webhook_ssrf_blocked_ec15(ctx: RunContext) -> None:
         "http://10.0.0.1/hook",
         "http://[::1]/hook",
         "http://0.0.0.0/hook",
+        "http://0177.0.0.1/hook",
+        "http://127.1/hook",
     )
     for url in ssrf_targets:
         assert is_ssrf_blocked_url(url)[0] is True
@@ -261,6 +263,8 @@ def test_t2_bot_013_multi_bot_anti_loop_max_hops_ec11(ctx: RunContext) -> None:
     r_dm = ctx.http.bot_api(b1.bot_token, "sendMessage", {"chat_id": b2.bot_user_id, "text": "ping bot2"})
     assert r_dm.status == 403
     sent_count = 0
+    loop_capped = False
+    cap_status = 0
     for hop in range(12):
         tok_sender = b1.bot_token if hop % 2 == 0 else b2.bot_token
         target_uname = b2.username if hop % 2 == 0 else b1.username
@@ -268,10 +272,18 @@ def test_t2_bot_013_multi_bot_anti_loop_max_hops_ec11(ctx: RunContext) -> None:
         if r.status == 200 and r.json().get("ok") is True:
             sent_count += 1
         elif r.status in (400, 403, 429):
+            loop_capped = True
+            cap_status = r.status
             break
+    assert loop_capped is True and cap_status in (400, 403, 429), (
+        f"EC-11 anti-bot-loop max_hops NEVER rejected bot-to-bot chaining across 12 hops (sent_count={sent_count})!"
+    )
+    assert 1 <= sent_count < 12, f"Expected max_hops cap strictly below 12 iterations, got sent_count={sent_count}"
     time.sleep(0.3)
     hist = ctx.http.get(f"/api/v1/chats/{grp['chat_id']}/messages", bearer_token=owner.token).assert_status(200).json()
-    assert len(hist.get("messages", [])) <= 15 and sent_count >= 1
+    assert len(hist.get("messages", [])) == sent_count, (
+        f"Expected exactly {sent_count} persisted messages before max_hops cap, got {len(hist.get('messages', []))}"
+    )
 
 
 @td_e2e_test(
@@ -282,11 +294,26 @@ def test_t2_bot_014_no_fabricated_agent_reply_without_provider(ctx: RunContext) 
     owner = ctx.register_user("t2b14o")
     bot = ctx.create_bot(owner, "nofake")
     dm = ctx.create_chat(owner, chat_type="direct", peer_user_id=bot.bot_user_id)
-    ctx.send_message(owner, dm["chat_id"], "Explain quantum gravity without a provider", skip_server_bot_reply=False)
+    prompt_txt = f"Explain quantum gravity without a provider {ctx.unique_tag('np')}"
+    prompt_msg = ctx.send_message(owner, dm["chat_id"], prompt_txt, skip_server_bot_reply=False)
     time.sleep(0.4)
     hist = ctx.http.get(f"/api/v1/chats/{dm['chat_id']}/messages", bearer_token=owner.token).assert_status(200).json()
-    bot_replies = [m for m in hist.get("messages", []) if int(m.get("sender_id") or 0) == bot.bot_user_id]
+    msgs = hist.get("messages", [])
+    owner_msgs = [m for m in msgs if int(m.get("sender_id") or 0) == owner.user_id and prompt_txt in str(m.get("text", ""))]
+    bot_replies = [
+        m for m in msgs
+        if int(m.get("sender_id") or 0) == bot.bot_user_id
+        and int(m.get("message_id") or m.get("id") or 0) > prompt_msg["message_id"]
+    ]
+    assert len(owner_msgs) == 1, f"Owner prompt missing from DM history: {msgs}"
     for rep in bot_replies:
         txt = str(rep.get("text", "")).lower()
-        assert "mock response" not in txt and "[fake" not in txt and "canned reply" not in txt
-    assert len(hist.get("messages", [])) >= 1
+        assert "mock response" not in txt and "[fake" not in txt and "canned reply" not in txt, (
+            f"Bot fabricated canned/mock reply text without LLM provider: {rep}"
+        )
+        assert any(kw in txt for kw in ("error", "provider", "config", "unavail", "fail", "配置", "失败")), (
+            f"Unconfigured bot reply did not report an explicit error/unconfigured status: {rep}"
+        )
+    # Prompt must be delivered to bot's own getUpdates queue so an external runtime can handle it honestly
+    upds = ctx.http.bot_api(bot.bot_token, "getUpdates", {"timeout": 1}).assert_status(200).json()
+    assert prompt_txt in str(upds.get("result") or []), f"Bot never received DM prompt in getUpdates: {upds}"

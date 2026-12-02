@@ -153,7 +153,15 @@ def test_t3_pair_003_flow_c_scheduled_edit_react_quote_fwd_pin_ttl_audit(ctx: Ru
     ctx.http.post(f"/api/v1/chats/{grp['chat_id']}/pins", bearer_token=owner.token, json_body={"message_id": mid}).assert_status(200)
     burn_tok = ctx.unique_tag("ttl_burn")
     ctx.send_message(owner, grp["chat_id"], burn_tok, ttl_seconds=2)
-    time.sleep(2.5)
+    purged = False
+    ttl_deadline = time.monotonic() + 6.5
+    while time.monotonic() < ttl_deadline:
+        time.sleep(0.5)
+        h_ttl = ctx.http.get(f"/api/v1/chats/{grp['chat_id']}/messages", bearer_token=owner.token).assert_status(200).json()
+        if all(burn_tok not in str(m.get("text", "")) for m in h_ttl.get("messages", [])):
+            purged = True
+            break
+    assert purged is True, f"Flow (c) TTL message ({burn_tok}) was NOT purged from chat history within 6.5s!"
     log = ctx.http.get(f"/api/v1/chats/{grp['chat_id']}/admin-log", bearer_token=owner.token).assert_status(200).json()
     assert rep["message_id"] > 0 and fwd["message_id"] > 0
     assert len(log.get("entries") or log.get("events") or log.get("items") or []) >= 1
@@ -300,7 +308,8 @@ def test_t3_pair_009_privacy_stories_and_ttl(ctx: RunContext) -> None:
     friend = ctx.register_user("p09f")
     stranger = ctx.register_user("p09s")
     ctx.http.post("/api/v1/contacts/add", bearer_token=alice.token, json_body={"user_id": friend.user_id}).assert_status(200, 201)
-    ctx.http.put("/api/v1/auth/profile", bearer_token=alice.token, json_body={"phone": "+15551110909"}).assert_status(200)
+    phone = f"+1555{int.from_bytes(os.urandom(4), 'big') % 10_000_000:07d}"
+    ctx.http.put("/api/v1/auth/profile", bearer_token=alice.token, json_body={"phone": phone}).assert_status(200)
     cur = ctx.http.get("/api/v1/users/me/settings", bearer_token=alice.token).assert_status(200).json()
     cur["phone_privacy"] = "Contacts"
     ctx.http.put("/api/v1/users/me/settings", bearer_token=alice.token, json_body=cur).assert_status(200)
@@ -323,7 +332,25 @@ def test_t3_pair_009_privacy_stories_and_ttl(ctx: RunContext) -> None:
 )
 def test_t3_pair_010_passcode_editor_stash_and_spoiler_static(ctx: RunContext) -> None:
     modals = read_source_cleaned(ctx.repo_root, "crates/gpui_telegram_desktop/src/views/app_shell/shell_modals.rs")
-    assert "SendEditedMedia" in modals
+    arm_marker = "ModalActionOutcome::SendEditedMedia"
+    arm_idx = modals.find(arm_marker)
+    assert arm_idx != -1, "Missing SendEditedMedia match arm in shell_modals.rs"
+    arrow_idx = modals.find("=>", arm_idx + len(arm_marker))
+    next_arm = modals.find("ModalActionOutcome::", arrow_idx + 2)
+    arm_body = modals[arrow_idx + 2 : next_arm if next_arm != -1 else arrow_idx + 8000]
+    assert ("upload_media_with_token" in arm_body or "upload_file_resumable" in arm_body) and "send_message" in arm_body
+    assert "media_spoiler" in arm_body, "SendEditedMedia arm missing media_spoiler propagation"
+    cap_box = read_source_cleaned(ctx.repo_root, "crates/gpui_telegram_desktop/src/views/boxes/edit_caption_box.rs")
+    med_bg = read_source_cleaned(ctx.repo_root, "crates/gpui_telegram_desktop/src/views/boxes/modal_render_media_bg.rs")
+    assert "invert_caption" in cap_box and "media_spoiler" in med_bg
+    shell_src = read_source_cleaned(ctx.repo_root, "crates/gpui_telegram_desktop/src/views/shell.rs")
+    lock_idx = shell_src.find("pub fn lock_app_now(")
+    unlock_idx = shell_src.find("pub fn try_unlock_with_passcode(", max(lock_idx, 0))
+    assert lock_idx != -1 and unlock_idx != -1, "Missing passcode lock/unlock methods in views/shell.rs"
+    lock_body = shell_src[lock_idx:unlock_idx].lower()
+    assert any(tok in lock_body for tok in ("stash", "stashed_pending_media", "stashed_attachments", "pending_media_stash")), (
+        "TD-F05/EC-08 desktop gap: lock_app_now does not stash pending media editor/attachment state before lock overlay"
+    )
     w, h = rotate_dimensions(1600, 900, 90)
     assert (w, h) == (900, 1600) and passcode_backoff_seconds(4) == 10
 

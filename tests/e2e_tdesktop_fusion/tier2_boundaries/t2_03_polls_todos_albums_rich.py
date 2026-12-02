@@ -99,7 +99,9 @@ def test_t2_rich_005_ttl_acl_and_armed_expiry_fence_ec07(ctx: RunContext) -> Non
     ctx.http.post(f"/api/v1/chats/{grp['chat_id']}/ttl", bearer_token=owner.token, json_body={"ttl_seconds": 86400}).assert_status(200)
     hist = ctx.http.get(f"/api/v1/chats/{grp['chat_id']}/messages", bearer_token=owner.token).assert_status(200).json()
     found = [m for m in hist.get("messages", []) if int(m.get("message_id") or m.get("id")) == armed["message_id"]]
-    assert not found or int(found[0].get("expires_at_ms") or 0) <= exp0 + 1000
+    assert not found or 0 < int(found[0].get("expires_at_ms") or 0) <= exp0 + 1000, (
+        f"Armed TTL expiry was cleared or extended: exp0={exp0}, found={found}"
+    )
 
 
 @td_e2e_test(
@@ -172,17 +174,24 @@ def test_t2_rich_009_todo_limits_and_permissions_ec13(ctx: RunContext) -> None:
     ctx.http.post(
         f"/api/v1/chats/{grp['chat_id']}/messages",
         bearer_token=owner.token,
-        json_body={"content": {"type": "Todo", "data": {"title": "Overflow", "items": [{"id": i, "text": f"T{i}", "completed": False} for i in range(1, 34)]}}},
+        json_body={"content": {"type": "Todo", "data": {"id": "todo_empty", "title": "EmptyTodo", "items": [], "completed_count": 0}}},
+    ).assert_status(400)
+    ctx.http.post(
+        f"/api/v1/chats/{grp['chat_id']}/messages",
+        bearer_token=owner.token,
+        json_body={"content": {"type": "Todo", "data": {"id": "todo_over", "title": "Overflow", "items": [{"id": str(i), "title": f"T{i}", "completed": False} for i in range(1, 34)], "completed_count": 0}}},
     ).assert_status(400)
     locked = ctx.send_message(
         owner,
         grp["chat_id"],
         content={
             "type": "Todo",
-            "data": {"title": "OwnerOnly", "items": [{"id": 1, "text": "Step 1", "completed": False}], "others_can_append": False, "others_can_complete": False},
+            "data": {"id": "todo_locked", "title": "OwnerOnly", "items": [{"id": "1", "title": "Step 1", "completed": False}], "completed_count": 0},
         },
+        others_can_append=False,
+        others_can_complete=False,
     )
-    ctx.http.post(f"/api/v1/chats/{grp['chat_id']}/messages/{locked['message_id']}/todo/toggle", bearer_token=peer.token, json_body={"item_id": 1, "completed": True}).assert_status(403)
+    ctx.http.post(f"/api/v1/chats/{grp['chat_id']}/messages/{locked['message_id']}/todo/toggle", bearer_token=peer.token, json_body={"item_id": "1", "completed": True}).assert_status(403)
     ctx.http.post(f"/api/v1/chats/{grp['chat_id']}/messages/{locked['message_id']}/todo/append", bearer_token=peer.token, json_body={"text": "Unauthorized"}).assert_status(403)
 
 

@@ -157,14 +157,15 @@ def test_t1_e2ee_005_privacy_contacts_vs_stranger_enforcement(ctx: RunContext) -
     alice = ctx.register_user("e2e05a")
     friend = ctx.register_user("e2e05f")
     stranger = ctx.register_user("e2e05s")
-    ctx.http.put("/api/v1/auth/profile", bearer_token=alice.token, json_body={"phone": "+15559876543"}).assert_status(200)
+    phone = f"+1555{int.from_bytes(os.urandom(4), 'big') % 10_000_000:07d}"
+    ctx.http.put("/api/v1/auth/profile", bearer_token=alice.token, json_body={"phone": phone}).assert_status(200)
     ctx.http.post("/api/v1/contacts/add", bearer_token=alice.token, json_body={"user_id": friend.user_id}).assert_status(200, 201)
     cur = ctx.http.get("/api/v1/users/me/settings", bearer_token=alice.token).assert_status(200).json()
     cur["phone_privacy"] = "Contacts"
     ctx.http.put("/api/v1/users/me/settings", bearer_token=alice.token, json_body=cur).assert_status(200)
     v_friend = ctx.http.get(f"/api/v1/users/{alice.user_id}", bearer_token=friend.token).assert_status(200).json()
     v_stranger = ctx.http.get(f"/api/v1/users/{alice.user_id}", bearer_token=stranger.token).assert_status(200).json()
-    assert v_friend.get("phone") == "+15559876543"
+    assert v_friend.get("phone") == phone
     assert not v_stranger.get("phone")
 
 
@@ -176,11 +177,13 @@ def test_t1_e2ee_005_privacy_contacts_vs_stranger_enforcement(ctx: RunContext) -
 def test_t1_e2ee_006_ws_disconnect_updates_last_seen(ctx: RunContext) -> None:
     alice = ctx.register_user("e2e06a")
     bob = ctx.register_user("e2e06b")
-    t_before = int(time.time() * 1000) - 2000
     with ctx.ws_connect("/api/v1/ws", token=alice.token) as ws_a:
         ws_a.send_json({"type": "Ping", "payload": {"nonce": 6}})
         ws_a.recv_json(timeout=4.0)
-    time.sleep(0.3)
+        t_before = int(time.time() * 1000) - 500
+    time.sleep(0.35)
     prof = ctx.http.get(f"/api/v1/users/{alice.user_id}", bearer_token=bob.token).assert_status(200).json()
-    assert int(prof.get("last_seen_ms") or 0) >= t_before
-    assert prof.get("status") in ("offline", "recently", "online", None) or isinstance(prof.get("last_seen_ms"), int)
+    assert isinstance(prof.get("last_seen_ms"), int) and prof["last_seen_ms"] >= t_before, (
+        f"Expected last_seen_ms >= {t_before} after WS disconnect, got {prof}"
+    )
+    assert prof.get("status") != "online", f"Expected non-online status after WS disconnect, got {prof}"

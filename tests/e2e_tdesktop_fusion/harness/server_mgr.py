@@ -80,102 +80,126 @@ class ManagedServerProcess:
     def start(self) -> "ManagedServerProcess":
         if not self.bin_path.is_file() or not os.access(self.bin_path, os.X_OK):
             raise FileNotFoundError(f"--spawn-server binary missing or not executable: {self.bin_path}")
-        self._tmp = tempfile.TemporaryDirectory(prefix="tdesktop_fusion_srv_")
-        tmp_root = Path(self._tmp.name)
-        db_path = tmp_root / "gpui_telegram.db"
-        media_dir = tmp_root / "media"
-        media_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            self._tmp = tempfile.TemporaryDirectory(prefix="tdesktop_fusion_srv_")
+            tmp_root = Path(self._tmp.name)
+            db_path = tmp_root / "gpui_telegram.db"
+            media_dir = tmp_root / "media"
+            media_dir.mkdir(parents=True, exist_ok=True)
 
-        self.port = allocate_free_loopback_port()
-        self.base_url = f"http://127.0.0.1:{self.port}"
-        self.turn_secret = f"tdf_e2e_turn_{uuid.uuid4().hex}"
+            self.port = allocate_free_loopback_port()
+            self.base_url = f"http://127.0.0.1:{self.port}"
+            self.turn_secret = f"tdf_e2e_turn_{uuid.uuid4().hex}"
 
-        env = dict(os.environ)
-        env.update({
-            "HOST": "127.0.0.1",
-            "PORT": str(self.port),
-            "DATABASE_URL": f"sqlite://{db_path}",
-            "MEDIA_STORAGE_PATH": str(media_dir),
-            "PUBLIC_BASE_URL": self.base_url,
-            "TURN_SECRET": self.turn_secret,
-            "TURN_URLS": "stun:127.0.0.1:3478,turn:127.0.0.1:3478?transport=udp",
-            "STUN_URL": "stun:127.0.0.1:3478",
-            "TURN_URL": "turn:127.0.0.1:3478?transport=udp",
-            "GPUI_EXPOSE_DEBUG_OTP": "false",
-            "GPUI_HIDE_DEBUG_CODE": "1",
-            "SSRF_ALLOW_PRIVATE_NETS": "false",
-            "GPUI_OFFLINE_TEST": "1",
-            "NO_COLOR": "1",
-            "RUST_BACKTRACE": "1",
-        })
-        env.update(self.extra_env)
+            env = dict(os.environ)
+            for ambient_key in (
+                "STUN_URLS",
+                "WEBAUTHN_RP_ID",
+                "WEBAUTHN_ORIGIN",
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "ALL_PROXY",
+                "http_proxy",
+                "https_proxy",
+                "all_proxy",
+                "RATE_LIMIT_RPS",
+                "RATE_LIMIT_BURST",
+                "MAX_UPLOAD_BYTES",
+            ):
+                env.pop(ambient_key, None)
+            env.update({
+                "HOST": "127.0.0.1",
+                "PORT": str(self.port),
+                "DATABASE_URL": f"sqlite://{db_path}",
+                "MEDIA_STORAGE_PATH": str(media_dir),
+                "PUBLIC_BASE_URL": self.base_url,
+                "TURN_SECRET": self.turn_secret,
+                "TURN_URLS": "stun:127.0.0.1:3478,turn:127.0.0.1:3478?transport=udp",
+                "STUN_URL": "stun:127.0.0.1:3478",
+                "TURN_URL": "turn:127.0.0.1:3478?transport=udp",
+                "GPUI_EXPOSE_DEBUG_OTP": "false",
+                "GPUI_HIDE_DEBUG_CODE": "1",
+                "SSRF_ALLOW_PRIVATE_NETS": "false",
+                "GPUI_OFFLINE_TEST": "1",
+                "NO_COLOR": "1",
+                "RUST_BACKTRACE": "1",
+            })
+            env.update(self.extra_env)
 
-        self._proc = subprocess.Popen(
-            [str(self.bin_path)],
-            cwd=str(tmp_root),
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            start_new_session=True,
-        )
-        threading.Thread(target=self._drain, args=(self._proc.stdout, self._stdout_tail), daemon=True).start()
-        threading.Thread(target=self._drain, args=(self._proc.stderr, self._stderr_tail), daemon=True).start()
+            self._proc = subprocess.Popen(
+                [str(self.bin_path)],
+                cwd=str(tmp_root),
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+            threading.Thread(target=self._drain, args=(self._proc.stdout, self._stdout_tail), daemon=True).start()
+            threading.Thread(target=self._drain, args=(self._proc.stderr, self._stderr_tail), daemon=True).start()
 
-        client = StdlibHttpClient(self.base_url, default_timeout=2.0)
-        deadline = time.monotonic() + self.startup_timeout
-        last_health = 0
-        last_ready = 0
-        while time.monotonic() < deadline:
-            rc = self._proc.poll()
-            if rc is not None:
-                err_tail = "\n".join(list(self._stderr_tail)[-25:])
-                out_tail = "\n".join(list(self._stdout_tail)[-15:])
-                panic_note = " (RUST PANIC/SIGNAL)" if rc in PANIC_EXIT_CODES else ""
-                self.stop()
-                raise ServerUnreachableError(
-                    f"Spawned server exited prematurely with rc={rc}{panic_note}\n"
-                    f"STDERR:\n{err_tail}\nSTDOUT:\n{out_tail}"
-                )
-            try:
-                r_health = client.get("/health", timeout=1.5)
-                last_health = r_health.status
-                if r_health.status == 200:
-                    r_ready = client.get("/ready", timeout=1.5)
-                    last_ready = r_ready.status
-                    if r_ready.status == 200:
-                        return self
-            except ServerUnreachableError:
-                pass
-            time.sleep(0.15)
+            client = StdlibHttpClient(self.base_url, default_timeout=2.0)
+            deadline = time.monotonic() + self.startup_timeout
+            last_health = 0
+            last_ready = 0
+            while time.monotonic() < deadline:
+                rc = self._proc.poll()
+                if rc is not None:
+                    err_tail = "\n".join(list(self._stderr_tail)[-25:])
+                    out_tail = "\n".join(list(self._stdout_tail)[-15:])
+                    panic_note = " (RUST PANIC/SIGNAL)" if rc in PANIC_EXIT_CODES else ""
+                    raise ServerUnreachableError(
+                        f"Spawned server exited prematurely with rc={rc}{panic_note}\n"
+                        f"STDERR:\n{err_tail}\nSTDOUT:\n{out_tail}"
+                    )
+                try:
+                    r_health = client.get("/health", timeout=1.5)
+                    last_health = r_health.status
+                    if r_health.status == 200:
+                        r_ready = client.get("/ready", timeout=1.5)
+                        last_ready = r_ready.status
+                        if r_ready.status == 200:
+                            return self
+                except ServerUnreachableError:
+                    pass
+                time.sleep(0.15)
 
-        err_tail = "\n".join(list(self._stderr_tail)[-25:])
-        self.stop()
-        raise ServerUnreachableError(
-            f"Spawned server failed readiness within {self.startup_timeout}s "
-            f"(last /health={last_health}, /ready={last_ready}). STDERR:\n{err_tail}"
-        )
+            err_tail = "\n".join(list(self._stderr_tail)[-25:])
+            raise ServerUnreachableError(
+                f"Spawned server failed readiness within {self.startup_timeout}s "
+                f"(last /health={last_health}, /ready={last_ready}). STDERR:\n{err_tail}"
+            )
+        except Exception:
+            self.stop()
+            raise
 
     def stop(self) -> None:
-        if self._proc is not None:
+        proc = self._proc
+        if proc is not None:
             try:
-                if self._proc.poll() is None:
+                if proc.poll() is None:
                     try:
-                        os.killpg(self._proc.pid, signal.SIGTERM)
+                        os.killpg(proc.pid, signal.SIGTERM)
                     except ProcessLookupError:
                         pass
                     try:
-                        self._proc.wait(timeout=5.0)
+                        proc.wait(timeout=5.0)
                     except subprocess.TimeoutExpired:
                         try:
-                            os.killpg(self._proc.pid, signal.SIGKILL)
+                            os.killpg(proc.pid, signal.SIGKILL)
                         except ProcessLookupError:
                             pass
                         try:
-                            self._proc.wait(timeout=2.0)
+                            proc.wait(timeout=2.0)
                         except subprocess.TimeoutExpired:
                             pass
             finally:
+                for pipe in (proc.stdout, proc.stderr):
+                    if pipe is not None:
+                        try:
+                            pipe.close()
+                        except Exception:
+                            pass
                 self._proc = None
         if self._tmp is not None:
             try:
@@ -215,35 +239,49 @@ class RunContext:
         repo_root: Path = REPO_ROOT,
         server_url: Optional[str] = None,
         turn_secret: Optional[str] = None,
+        spawn_bin: Optional[Path] = None,
+        startup_timeout: float = 20.0,
         verbose: bool = False,
     ) -> None:
         self.repo_root: Path = Path(repo_root).resolve()
         self.server_url: Optional[str] = server_url.rstrip("/") if server_url else None
         self.turn_secret: Optional[str] = turn_secret or os.environ.get("TURN_SECRET")
+        self.spawn_bin: Optional[Path] = Path(spawn_bin).resolve() if spawn_bin else None
+        self.startup_timeout: float = startup_timeout
         self.verbose: bool = verbose
         self.http: StdlibHttpClient = StdlibHttpClient(self.server_url)
         self._tmp_ctx: Optional[tempfile.TemporaryDirectory[str]] = None
         self.temp_dir: Path = self.repo_root
         self._open_sockets: List[StdlibWebSocketClient] = []
+        self._ssrf_open_server: Optional[ManagedServerProcess] = None
 
     def __enter__(self) -> "RunContext":
         self._tmp_ctx = tempfile.TemporaryDirectory(prefix="tdf_e2e_")
         self.temp_dir = Path(self._tmp_ctx.name)
         return self
 
-    def __exit__(self, *_exc: Any) -> None:
+    def close(self) -> None:
         for ws in self._open_sockets:
             try:
                 ws.close()
             except Exception:
                 pass
         self._open_sockets.clear()
+        if self._ssrf_open_server is not None:
+            try:
+                self._ssrf_open_server.stop()
+            except Exception:
+                pass
+            self._ssrf_open_server = None
         if self._tmp_ctx is not None:
             try:
                 self._tmp_ctx.cleanup()
             except Exception:
                 pass
             self._tmp_ctx = None
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()
 
     def unique_tag(self, prefix: str = "tdf") -> str:
         return f"{prefix}_{uuid.uuid4().hex[:10]}"
@@ -254,6 +292,19 @@ class RunContext:
                 "Live test requires --server-url or --spawn-server (fail-closed, zero mock-pass)"
             )
         return self.server_url
+
+    def get_ssrf_open_server_url(self) -> str:
+        """Lazily spawn an isolated server with SSRF_ALLOW_PRIVATE_NETS=true for loopback OG/IV positive tests."""
+        if self._ssrf_open_server is not None:
+            return self._ssrf_open_server.base_url
+        if self.spawn_bin is not None:
+            self._ssrf_open_server = ManagedServerProcess(
+                self.spawn_bin,
+                startup_timeout=self.startup_timeout,
+                extra_env={"SSRF_ALLOW_PRIVATE_NETS": "true"},
+            ).start()
+            return self._ssrf_open_server.base_url
+        return self.require_server_url()
 
     def ws_connect(
         self,

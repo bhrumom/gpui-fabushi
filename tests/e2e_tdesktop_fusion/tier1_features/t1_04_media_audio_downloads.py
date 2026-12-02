@@ -180,7 +180,10 @@ def test_t1_media_008_voice_waveform_5bit_oracle_static(ctx: RunContext) -> None
 def test_t1_media_009_cross_platform_audio_static(ctx: RunContext) -> None:
     audio_dir = ctx.repo_root / "crates/gpui_telegram_media/src/media/audio"
     assert audio_dir.is_dir(), "Missing crates/gpui_telegram_media/src/media/audio"
-    combined = "\n".join(p.read_text(encoding="utf-8", errors="ignore") for p in sorted(audio_dir.rglob("*.rs")))
+    combined = "\n".join(
+        read_source_cleaned(ctx.repo_root, p.relative_to(ctx.repo_root).as_posix())
+        for p in sorted(audio_dir.rglob("*.rs"))
+    )
     assert "linux" in combined.lower() or "windows" in combined.lower() or "fallback" in combined.lower()
     assert "AudioRecorder" in combined or "AudioBackend" in combined or "waveform" in combined.lower()
 
@@ -447,30 +450,35 @@ def test_t1_media_021_live_location_update(ctx: RunContext) -> None:
 
 @td_e2e_test(
     "TEST-TD-T1-MEDIA-022", 1, ["TD-F42"], "live",
-    "POST /api/v1/media/webpage-preview extracts structured OpenGraph metadata (or rejects private IP if SSRF strict).",
+    "POST /api/v1/media/webpage-preview extracts structured OpenGraph title, description, and site_name (HTTP 200).",
     cluster=CLUSTER,
 )
 def test_t1_media_022_webpage_opengraph_preview(ctx: RunContext) -> None:
-    user = ctx.register_user("med22")
-    html = (
-        "<!doctype html><html><head>"
-        '<meta property="og:title" content="Fusion Docs"/>'
-        '<meta property="og:description" content="Self-hosted IM specification"/>'
-        '<meta property="og:site_name" content="Fabushi"/>'
-        "</head><body><article><h1>Fusion Docs</h1><p>Paragraph 1</p></article></body></html>"
-    )
-    with EphemeralWebhookReceiver(html_body=html) as mock_site:
-        resp = ctx.http.post(
-            "/api/v1/media/webpage-preview",
-            bearer_token=user.token,
-            json_body={"url": f"{mock_site.base_url}/article"},
+    ssrf_url = ctx.get_ssrf_open_server_url()
+    with RunContext(
+        repo_root=ctx.repo_root,
+        server_url=ssrf_url,
+        turn_secret=ctx.turn_secret,
+        verbose=ctx.verbose,
+    ) as ssrf_ctx:
+        user = ssrf_ctx.register_user("med22")
+        html = (
+            "<!doctype html><html><head>"
+            '<meta property="og:title" content="Fusion Docs"/>'
+            '<meta property="og:description" content="Self-hosted IM specification"/>'
+            '<meta property="og:site_name" content="Fabushi"/>'
+            "</head><body><article><h1>Fusion Docs</h1><p>Paragraph 1</p></article></body></html>"
         )
-        assert resp.status in (200, 400, 403), f"Unexpected status {resp.status}: {resp.text[:200]}"
-        if resp.status == 200:
+        with EphemeralWebhookReceiver(html_body=html) as mock_site:
+            resp = ssrf_ctx.http.post(
+                "/api/v1/media/webpage-preview",
+                bearer_token=user.token,
+                json_body={"url": f"{mock_site.base_url}/article"},
+            ).assert_status(200, context="webpage-preview positive OpenGraph extraction")
             body = resp.json()
-            assert "Fusion Docs" in str(body) and "Fabushi" in str(body)
-        else:
-            assert resp.status in (400, 403) and len(resp.text) > 0
+            assert "Fusion Docs" in str(body.get("title", "")), f"Missing og:title in {body}"
+            assert "Self-hosted IM specification" in str(body.get("description", "")), f"Missing og:description in {body}"
+            assert "Fabushi" in str(body.get("site_name", "")), f"Missing og:site_name in {body}"
 
 
 @td_e2e_test(
@@ -502,28 +510,34 @@ def test_t1_media_023_webpage_message_typed(ctx: RunContext) -> None:
 
 @td_e2e_test(
     "TEST-TD-T1-MEDIA-024", 1, ["TD-F42"], "live",
-    "GET /api/v1/iv/fetch extracts non-empty Instant View structured blocks (or enforces SSRF block on loopback).",
+    "GET /api/v1/iv/fetch extracts structured Instant View title and content blocks (HTTP 200).",
     cluster=CLUSTER,
 )
 def test_t1_media_024_instant_view_fetch(ctx: RunContext) -> None:
-    user = ctx.register_user("med24")
-    html = (
-        "<!doctype html><html><head><title>IV Test Article</title></head>"
-        "<body><article><h1>IV Test Article</h1><p>First paragraph body.</p><p>Second paragraph body.</p></article></body></html>"
-    )
-    with EphemeralWebhookReceiver(html_body=html) as mock_site:
-        resp = ctx.http.get(
-            "/api/v1/iv/fetch",
-            bearer_token=user.token,
-            query={"url": f"{mock_site.base_url}/post"},
+    ssrf_url = ctx.get_ssrf_open_server_url()
+    with RunContext(
+        repo_root=ctx.repo_root,
+        server_url=ssrf_url,
+        turn_secret=ctx.turn_secret,
+        verbose=ctx.verbose,
+    ) as ssrf_ctx:
+        user = ssrf_ctx.register_user("med24")
+        html = (
+            "<!doctype html><html><head><title>IV Test Article</title></head>"
+            "<body><article><h1>IV Test Article</h1><p>First paragraph body.</p><p>Second paragraph body.</p></article></body></html>"
         )
-        assert resp.status in (200, 400, 403), f"Unexpected status {resp.status}: {resp.text[:200]}"
-        if resp.status == 200:
+        with EphemeralWebhookReceiver(html_body=html) as mock_site:
+            resp = ssrf_ctx.http.get(
+                "/api/v1/iv/fetch",
+                bearer_token=user.token,
+                query={"url": f"{mock_site.base_url}/post"},
+            ).assert_status(200, context="iv/fetch positive Instant View extraction")
             doc = resp.json()
             blocks = doc.get("blocks") or []
-            assert len(blocks) >= 2 and "First paragraph" in str(blocks)
-        else:
-            assert resp.status in (400, 403) and len(resp.text) > 0
+            assert "IV Test Article" in str(doc.get("title", "")) or "IV Test Article" in str(blocks), f"Missing IV title in {doc}"
+            assert len(blocks) >= 2 and "First paragraph body." in str(blocks) and "Second paragraph body." in str(blocks), (
+                f"Expected >=2 IV content blocks with article paragraphs, got {doc}"
+            )
 
 
 @td_e2e_test(
@@ -548,10 +562,21 @@ def test_t1_media_025_edited_media_upload_send(ctx: RunContext) -> None:
 )
 def test_t1_media_026_desktop_send_edited_media_wired_static(ctx: RunContext) -> None:
     src = read_source_cleaned(ctx.repo_root, "crates/gpui_telegram_desktop/src/views/app_shell/shell_modals.rs")
-    assert "SendEditedMedia" in src, "Expected ModalActionOutcome::SendEditedMedia handler in shell_modals.rs"
-    idx = src.find("SendEditedMedia")
-    snippet = src[idx : idx + 600]
-    assert "upload" in snippet.lower() or "send" in snippet.lower()
+    arm_marker = "ModalActionOutcome::SendEditedMedia"
+    arm_idx = src.find(arm_marker)
+    assert arm_idx != -1, "Expected ModalActionOutcome::SendEditedMedia match arm in shell_modals.rs"
+    arrow_idx = src.find("=>", arm_idx + len(arm_marker))
+    assert arrow_idx != -1, "Missing '=>' body for SendEditedMedia match arm"
+    next_arm = src.find("ModalActionOutcome::", arrow_idx + 2)
+    arm_body = src[arrow_idx + 2 : next_arm if next_arm != -1 else arrow_idx + 8000].strip()
+    assert arm_body and arm_body != "{}" and not arm_body.startswith("{}"), "SendEditedMedia match arm body is an empty stub!"
+    assert "upload_media_with_token" in arm_body or "upload_file_resumable" in arm_body, (
+        "SendEditedMedia arm body does not dispatch edited media upload"
+    )
+    assert "send_message_durable_with_token" in arm_body or "send_message" in arm_body, (
+        "SendEditedMedia arm body does not dispatch message send"
+    )
+    assert "media_spoiler" in arm_body, "SendEditedMedia arm body does not forward media_spoiler flag"
 
 
 @td_e2e_test(

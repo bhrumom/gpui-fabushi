@@ -536,20 +536,26 @@ def test_t1_rich_023_todo_toggle_ws(ctx: RunContext) -> None:
         content={
             "type": "Todo",
             "data": {
+                "id": "todo_rich23",
                 "title": "Sprint Tasks",
-                "items": [{"id": 1, "text": "Verify toggle", "completed": False}],
-                "others_can_append": True,
-                "others_can_complete": True,
+                "items": [{"id": "1", "title": "Verify toggle", "completed": False}],
+                "completed_count": 0,
             },
         },
+        others_can_append=True,
+        others_can_complete=True,
     )
     with ctx.ws_connect("/api/v1/ws", token=alice.token) as ws_a:
         tog = ctx.http.post(
             f"/api/v1/chats/{grp['chat_id']}/messages/{sent['message_id']}/todo/toggle",
             bearer_token=bob.token,
-            json_body={"item_id": 1, "completed": True},
+            json_body={"item_id": "1", "completed": True},
         ).assert_status(200).json()
-        assert "true" in str(tog).lower()
+        todo_items = (tog.get("todo") or {}).get("items") or tog.get("items") or []
+        item1 = next((it for it in todo_items if isinstance(it, dict) and str(it.get("id")) == "1"), None)
+        assert isinstance(item1, dict) and item1.get("completed") is True, (
+            f"Expected todo item 1 to transition to completed=True, got {tog}"
+        )
         hit, _ = ws_a.recv_json_until(lambda f: extract_ws_event(f)[0] == "TodoUpdated", timeout=5.0)
         assert str(sent["message_id"]) in str(hit)
 

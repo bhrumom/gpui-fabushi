@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import time
 
-from ..harness import EphemeralWebhookReceiver, RunContext, td_e2e_test
+from ..harness import RunContext, td_e2e_test
 from ..harness.oracles import (
     encode_waveform_5bit,
     format_multi_select_copy,

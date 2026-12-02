@@ -9,7 +9,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .config import (
     TEST_INFRA_PRE_S13_LEN,
@@ -19,7 +19,14 @@ from .config import (
     TEST_READY_PREFIX_LEN,
     TEST_READY_PREFIX_SHA256,
 )
-from .purity_scanner import strip_comments_preserve_lines, strip_rust_cfg_test_blocks
+from .purity_scanner import (
+    CLASS_A_INFRA_RE,
+    CLASS_A_SECONDARY_RE,
+    CLASS_B_TME_RE,
+    _skip_rust_non_code_at,
+    strip_comments_preserve_lines,
+    strip_rust_cfg_test_blocks,
+)
 
 _FN_HEADER_RE = re.compile(
     r"\b(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+[A-Za-z0-9_]+\b[^{;]*\{"
@@ -53,11 +60,20 @@ REQUIRED_CORE_PASS_MARKERS: Tuple[str, ...] = (
 _LEDGER_CACHE: Dict[Tuple[str, bool], Dict[str, Any]] = {}
 
 
-def read_source_cleaned(repo_root: Path, rel_path: str, *, strip_tests: bool = True) -> str:
+def read_source_cleaned(
+    repo_root: Path,
+    rel_path: str,
+    *,
+    strip_tests: bool = True,
+    prefilter_substrings: Optional[Sequence[str]] = None,
+) -> str:
     p = repo_root / rel_path
     if not p.is_file():
         raise AssertionError(f"Expected source file missing: {rel_path}")
-    txt = strip_comments_preserve_lines(p.read_text(encoding="utf-8"), p.suffix.lower())
+    raw = p.read_text(encoding="utf-8")
+    if prefilter_substrings is not None and not any(sub in raw for sub in prefilter_substrings):
+        return ""
+    txt = strip_comments_preserve_lines(raw, p.suffix.lower())
     if strip_tests and p.suffix.lower() == ".rs":
         txt = strip_rust_cfg_test_blocks(txt)
     return txt
@@ -79,23 +95,29 @@ def check_preserved_pub_consts(repo_root: Path) -> Dict[str, Any]:
     matched: Dict[str, bool] = {}
     for name, rel, pat in specs:
         p = repo_root / rel
-        ok = p.is_file() and bool(re.search(pat, p.read_text(encoding="utf-8")))
+        if p.is_file():
+            cleaned = read_source_cleaned(repo_root, rel)
+            ok = bool(re.search(pat, cleaned))
+        else:
+            ok = False
         matched[name] = ok
         if not ok:
             missing.append(f"{name} ({rel})")
     if missing:
         raise AssertionError(f"Broken preserved backward-compatible symbols: {missing}")
 
-    # Verify ContextInspector remains live-mounted in desktop shell
-    shell_path = repo_root / "crates/gpui_telegram_desktop/src/views/shell.rs"
+    # Verify ContextInspector remains live-mounted in desktop shell (comment & test stripped)
+    shell_rel = "crates/gpui_telegram_desktop/src/views/shell.rs"
+    shell_path = repo_root / shell_rel
     inspector_live = False
     if shell_path.is_file():
-        inspector_live = "ContextInspector" in shell_path.read_text(encoding="utf-8")
+        inspector_live = "ContextInspector" in read_source_cleaned(repo_root, shell_rel)
     else:
         views_dir = repo_root / "crates/gpui_telegram_desktop/src/views"
         if views_dir.is_dir():
             for rs in views_dir.rglob("*.rs"):
-                if "ContextInspector" in rs.read_text(encoding="utf-8", errors="ignore"):
+                rel_rs = rs.relative_to(repo_root).as_posix()
+                if "ContextInspector" in read_source_cleaned(repo_root, rel_rs):
                     inspector_live = True
                     break
     if not inspector_live:
@@ -197,6 +219,10 @@ def has_timestamp_noop_stub(code: str) -> bool:
         depth = 1
         n = len(cleaned)
         while i < n and depth > 0:
+            skipped = _skip_rust_non_code_at(cleaned, i)
+            if skipped is not None:
+                i = skipped
+                continue
             c = cleaned[i]
             if c == "{":
                 depth += 1
@@ -313,13 +339,27 @@ def check_packaging_artifacts(repo_root: Path) -> Dict[str, Any]:
     for svc in ("coturn", "caddy"):
         if svc not in comp_low:
             raise AssertionError(f"docker-compose.yml missing required self-hosted service {svc!r}")
-    for bad in ("api.telegram.org", "149.154.", "91.108.", "stun.l.google.com"):
-        if bad in comp_low or bad in df_txt.lower():
-            raise AssertionError(f"Packaging artifact contains forbidden external endpoint {bad!r}")
 
     bk_txt = required["backup"].read_text(encoding="utf-8")
     if not bk_txt.startswith("#!") or "sqlite" not in bk_txt.lower():
         raise AssertionError("scripts/backup_sqlite.sh missing shebang or sqlite backup command")
+
+    packaging_scans = (
+        ("Dockerfile", df_txt, ""),
+        ("docker-compose.yml", comp_txt, ".yml"),
+        ("scripts/backup_sqlite.sh", bk_txt, ".sh"),
+    )
+    for rel_name, raw_txt, ext in packaging_scans:
+        cleaned = strip_comments_preserve_lines(raw_txt, ext)
+        for line_no, line in enumerate(cleaned.splitlines(), start=1):
+            if not line.strip():
+                continue
+            for pat in (CLASS_A_INFRA_RE, CLASS_A_SECONDARY_RE, CLASS_B_TME_RE):
+                m = pat.search(line)
+                if m:
+                    raise AssertionError(
+                        f"Packaging artifact {rel_name}:{line_no} contains forbidden external endpoint {m.group(0)!r}"
+                    )
 
     doc_txt = required["deploy_doc"].read_text(encoding="utf-8")
     if len(doc_txt.strip()) < 200:

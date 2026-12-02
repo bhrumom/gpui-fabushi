@@ -107,6 +107,7 @@ impl BrowserSessionBackend for MockWatchBrowserBackend {
             text_excerpt: "Mock page text".to_string(),
             interactive_elements: Vec::new(),
             redacted_field_count: 0,
+            ..Default::default()
         })
     }
     async fn eval_js(&self, _script: &str) -> Result<Value, BotBrowserError> {

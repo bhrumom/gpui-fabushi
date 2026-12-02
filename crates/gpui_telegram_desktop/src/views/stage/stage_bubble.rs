@@ -33,11 +33,12 @@ use super::cards_interactive::{
 use super::cards_media::{
     render_album_mosaic_card, render_animation_card, render_audio_card, render_media_bubble_card,
     render_sticker_card, render_video_note_card, render_voice_waveform_card, MediaCardAction,
+    DEFAULT_ALBUM_CARD_WIDTH, DEFAULT_ANIMATION_CARD_WIDTH, DEFAULT_MEDIA_CARD_WIDTH,
 };
 use super::document_contact_cards::{
     render_contact_card, render_document_card, render_webpage_preview_card,
 };
-use super::entities::{parse_rich_blocks, push_sanitized_no_breaks, RichBlock, StyledSegment};
+use super::entities::{parse_rich_blocks_cached, push_sanitized_no_breaks, RichBlock, StyledSegment};
 use super::entities_render::{
     render_rich_message_body_with_selection, render_selectable_plain_text, RichTextAction,
 };
@@ -429,6 +430,49 @@ fn measure_rich_line_width_px(
     f32::from(shaped.width).ceil()
 }
 
+/// Computes `(inner_content_width, outer_bubble_width)` for media/album/animation/document bubbles.
+///
+/// GPUI's Taffy flex column layout measures wrapped caption text against `min_w` whenever the
+/// enclosing bubble lacks a definite `w(...)`. Without an explicit bubble width, a 340px photo
+/// with a short CJK caption is measured at `APPLE_MSG_MIN_WIDTH` (~38px, 1 char per line),
+/// reserving ~450-500px of empty blank height underneath the rendered caption.
+pub(crate) fn compute_media_definite_widths(
+    content: &MessageContent,
+    meta: Option<&MessageRichMeta>,
+    is_apple_fullbleed_media: bool,
+    is_apple: bool,
+    scaled_classic_h_pad_one_side: f32,
+    eff_max_w: f32,
+) -> Option<(f32, f32)> {
+    let h_pad = if is_apple_fullbleed_media {
+        0.0
+    } else if is_apple {
+        24.0
+    } else {
+        scaled_classic_h_pad_one_side * 2.0
+    };
+    let max_inner = (eff_max_w - h_pad).max(160.0);
+
+    if meta.is_some_and(|m| m.document.is_some()) {
+        let inner_w = 320.0_f32.min(max_inner).max(220.0_f32.min(max_inner));
+        return Some((inner_w, (inner_w + h_pad).min(eff_max_w).max(inner_w)));
+    }
+    if meta.is_some_and(|m| m.contact.is_some()) {
+        return None;
+    }
+
+    let base_w = match content {
+        MessageContent::Media { .. } => DEFAULT_MEDIA_CARD_WIDTH,
+        MessageContent::Album { .. } => DEFAULT_ALBUM_CARD_WIDTH,
+        MessageContent::Animation { .. } => DEFAULT_ANIMATION_CARD_WIDTH,
+        MessageContent::Document { .. } => 320.0,
+        _ => return None,
+    };
+    let inner_w = base_w.min(max_inner).clamp(160.0, 410.0);
+    let bubble_w = (inner_w + h_pad).min(eff_max_w).max(inner_w);
+    Some((inner_w, bubble_w))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compute_definite_bubble_width(
     msg: &MessageItemModel,
@@ -442,6 +486,10 @@ fn compute_definite_bubble_width(
     eff_max_w: f32,
     window: &Window,
 ) -> Option<f32> {
+    use std::cell::RefCell;
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
     if meta.is_some_and(|m| m.contact.is_some() || m.document.is_some()) {
         return None;
     }
@@ -450,6 +498,129 @@ fn compute_definite_bubble_width(
         _ => return None,
     }
 
+    let is_apple = palette.is_apple_style();
+    let font_px = palette.scaled_px(palette.font_size_px as f32);
+    let cache_key = {
+        let mut h = DefaultHasher::new();
+        msg.id.hash(&mut h);
+        match &msg.content {
+            MessageContent::Text { text, is_edited } => {
+                0u8.hash(&mut h);
+                text.len().hash(&mut h);
+                text.hash(&mut h);
+                is_edited.hash(&mut h);
+            }
+            MessageContent::BotKeyboard { rows } => {
+                1u8.hash(&mut h);
+                rows.len().hash(&mut h);
+                for row in rows {
+                    row.len().hash(&mut h);
+                    for btn in row {
+                        btn.text.hash(&mut h);
+                    }
+                }
+            }
+            _ => {}
+        }
+        msg.timestamp.hash(&mut h);
+        if group.show_sender_name && !is_outgoing {
+            msg.sender_name.hash(&mut h);
+        }
+        group.show_sender_name.hash(&mut h);
+        is_outgoing.hash(&mut h);
+        is_apple.hash(&mut h);
+        lang_id.starts_with("zh").hash(&mut h);
+        font_px.to_bits().hash(&mut h);
+        palette.scaled_px(10.5).to_bits().hash(&mut h);
+        eff_min_w.to_bits().hash(&mut h);
+        eff_max_w.to_bits().hash(&mut h);
+        msg.reactions.len().hash(&mut h);
+        if let Some(ref reply) = msg.reply_to {
+            reply.sender_name.hash(&mut h);
+            reply.snippet.hash(&mut h);
+        }
+        if let Some(ref kb) = msg.bot_keyboard {
+            kb.len().hash(&mut h);
+            for row in kb {
+                for btn in row {
+                    btn.text.hash(&mut h);
+                }
+            }
+        }
+        if let Some(m) = meta {
+            m.webpage.is_some().hash(&mut h);
+            m.show_translation.hash(&mut h);
+            m.edit_date.is_some().hash(&mut h);
+            m.views_count.hash(&mut h);
+            if let Some(ref fwd) = m.forward_from {
+                fwd.sender_name.hash(&mut h);
+            }
+            m.entities.hash(&mut h);
+        }
+        let mut spoiler_count = 0u32;
+        let mut spoiler_xor = 0u64;
+        for &(mid, sid) in revealed_spoilers {
+            if mid == msg.id {
+                spoiler_count = spoiler_count.saturating_add(1);
+                spoiler_xor ^= (sid as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            }
+        }
+        spoiler_count.hash(&mut h);
+        spoiler_xor.hash(&mut h);
+        (
+            h.finish(),
+            match &msg.content {
+                MessageContent::Text { text, .. } => text.len(),
+                _ => 0,
+            },
+            eff_max_w.to_bits(),
+            font_px.to_bits(),
+        )
+    };
+
+    thread_local! {
+        static BUBBLE_WIDTH_CACHE: RefCell<HashMap<(u64, usize, u32, u32), Option<f32>>> =
+            RefCell::new(HashMap::with_capacity(256));
+    }
+    if let Some(cached) = BUBBLE_WIDTH_CACHE.with(|c| c.borrow().get(&cache_key).copied()) {
+        return cached;
+    }
+
+    let computed = compute_definite_bubble_width_uncached(
+        msg,
+        meta,
+        group,
+        is_outgoing,
+        revealed_spoilers,
+        palette,
+        lang_id,
+        eff_min_w,
+        eff_max_w,
+        window,
+    );
+    BUBBLE_WIDTH_CACHE.with(|c| {
+        let mut map = c.borrow_mut();
+        if map.len() >= 1024 {
+            map.clear();
+        }
+        map.insert(cache_key, computed);
+    });
+    computed
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_definite_bubble_width_uncached(
+    msg: &MessageItemModel,
+    meta: Option<&MessageRichMeta>,
+    group: BubbleGroupLayout,
+    is_outgoing: bool,
+    revealed_spoilers: &HashSet<(u64, usize)>,
+    palette: &TdesktopThemePalette,
+    lang_id: &str,
+    eff_min_w: f32,
+    eff_max_w: f32,
+    window: &Window,
+) -> Option<f32> {
     let is_apple = palette.is_apple_style();
     let pad_base = if is_apple { 26.0 } else { 22.0 };
     let horiz_pad = palette.scaled_px(pad_base) + if is_apple { 4.0 } else { 6.0 };
@@ -551,7 +722,7 @@ fn compute_definite_bubble_width(
             return Some(eff_max_w);
         }
         let explicit_entities = meta.map(|m| m.entities.as_slice()).unwrap_or(&[]);
-        let blocks = parse_rich_blocks(text, explicit_entities);
+        let blocks = parse_rich_blocks_cached(text, explicit_entities);
         let font_px = palette.scaled_px(palette.font_size_px as f32);
         let q_font = if is_apple {
             font_px
@@ -559,14 +730,14 @@ fn compute_definite_bubble_width(
             palette.scaled_px((palette.font_size_px as f32 - 0.5).max(12.0))
         };
 
-        for block in blocks {
+        for block in blocks.iter() {
             match block {
                 RichBlock::PreCode { .. } | RichBlock::Divider | RichBlock::Table { .. } => {
                     return Some(eff_max_w)
                 }
                 RichBlock::Paragraph(segs) => {
                     let line_w = measure_rich_line_width_px(
-                        &segs,
+                        segs,
                         font_px,
                         FontWeight::NORMAL,
                         revealed_spoilers,
@@ -593,7 +764,7 @@ fn compute_definite_bubble_width(
                         ((font_px * scale).round(), FontWeight::BOLD)
                     };
                     let line_w = measure_rich_line_width_px(
-                        &segments,
+                        segments,
                         h_px,
                         h_weight,
                         revealed_spoilers,
@@ -603,22 +774,22 @@ fn compute_definite_bubble_width(
                     needed_w = needed_w.max(line_w);
                 }
                 RichBlock::ListItem { bullet, indent, segments } => {
-                    let b_w = measure_single_line_width_px(&bullet, font_px, FontWeight::SEMIBOLD, window);
+                    let b_w = measure_single_line_width_px(bullet, font_px, FontWeight::SEMIBOLD, window);
                     let s_w = measure_rich_line_width_px(
-                        &segments,
+                        segments,
                         font_px,
                         FontWeight::NORMAL,
                         revealed_spoilers,
                         msg.id,
                         window,
                     );
-                    let line_w = ((indent as f32) * 12.0) + b_w + 6.0 + s_w + horiz_pad + 4.0;
+                    let line_w = ((*indent as f32) * 12.0) + b_w + 6.0 + s_w + horiz_pad + 4.0;
                     needed_w = needed_w.max(line_w);
                 }
                 RichBlock::Blockquote { lines, collapsed_default, .. } => {
                     let can_collapse = lines.len() > 4;
                     let extra = palette.scaled_px(22.0) + if can_collapse { 20.0 } else { 0.0 };
-                    let visible = if collapsed_default && can_collapse {
+                    let visible = if *collapsed_default && can_collapse {
                         &lines[..4]
                     } else {
                         &lines[..]
@@ -1058,35 +1229,6 @@ pub fn render_message_row_openbot<V: 'static>(
         }
     };
 
-    let body_el = if let Some(ref err_card) = structured_error {
-        render_structured_error_step_card(
-            msg_id,
-            err_card,
-            extra.error_expanded,
-            palette,
-            lang_id,
-            cx,
-            on_action.clone(),
-        )
-    } else {
-        render_bubble_inner_content_ext(
-            msg,
-            meta,
-            is_outgoing,
-            extra.long_expanded,
-            revealed_spoilers,
-            expanded_quotes,
-            copied_code_msg,
-            bot_assist,
-            extra.text_selection,
-            extra.pending_callback_buttons,
-            palette,
-            lang_id,
-            cx,
-            on_action.clone(),
-        )
-    };
-
     let eff_min_w = palette.scaled_px(if is_apple {
         APPLE_MSG_MIN_WIDTH
     } else {
@@ -1134,12 +1276,54 @@ pub fn render_message_row_openbot<V: 'static>(
         let classic_avail = (stage_w - 24.0 - 32.0 - 56.0 - avatar_skip - sel_skip).max(eff_min_w);
         palette.scaled_px(MSG_MAX_WIDTH).min(classic_avail).max(eff_min_w)
     };
+    let media_widths = compute_media_definite_widths(
+        &msg.content,
+        meta,
+        is_apple_fullbleed_media,
+        is_apple,
+        palette.scaled_px(11.0),
+        eff_max_w,
+    );
+    let media_inner_w = media_widths.map(|(inner, _)| inner).unwrap_or(eff_max_w);
+
+    let body_el = if let Some(ref err_card) = structured_error {
+        render_structured_error_step_card(
+            msg_id,
+            err_card,
+            extra.error_expanded,
+            palette,
+            lang_id,
+            cx,
+            on_action.clone(),
+        )
+    } else {
+        render_bubble_inner_content_ext(
+            msg,
+            meta,
+            is_outgoing,
+            extra.long_expanded,
+            media_inner_w,
+            revealed_spoilers,
+            expanded_quotes,
+            copied_code_msg,
+            bot_assist,
+            extra.text_selection,
+            extra.pending_callback_buttons,
+            palette,
+            lang_id,
+            cx,
+            on_action.clone(),
+        )
+    };
+
     let definite_w = if structured_error.is_some() {
         Some(eff_max_w.min(640.0).max(320.0))
     } else if is_browser_takeover_card {
         Some(eff_max_w.min(540.0).max(300.0))
     } else if is_agent_plan_card {
         Some(eff_max_w.min(480.0).max(280.0))
+    } else if let Some((_, media_bubble_w)) = media_widths {
+        Some(media_bubble_w)
     } else {
         compute_definite_bubble_width(
             msg,
@@ -2485,6 +2669,7 @@ fn render_bubble_inner_content_ext<V: 'static>(
     meta: Option<&MessageRichMeta>,
     is_outgoing: bool,
     long_expanded: bool,
+    max_media_width: f32,
     revealed_spoilers: &HashSet<(u64, usize)>,
     expanded_quotes: &HashSet<(u64, usize)>,
     copied_code_msg: Option<u64>,
@@ -2634,6 +2819,7 @@ fn render_bubble_inner_content_ext<V: 'static>(
             render_media_bubble_card(
                 msg_id, *media_type, url, local_path, *width, *height, *duration_secs,
                 *file_size_bytes, caption.as_deref(), *is_streaming, is_spoiler, invert_caption,
+                max_media_width,
                 revealed_spoilers, expanded_quotes, copied_code_msg, explicit_entities,
                 palette, lang_id, is_outgoing, text_selection, cx,
                 move |this, ma, cx| a_m(this, BubbleUiAction::Media(ma), cx),
@@ -2645,6 +2831,7 @@ fn render_bubble_inner_content_ext<V: 'static>(
             let a_m = on_action.clone();
             render_album_mosaic_card(
                 msg_id, items, caption.as_deref(), is_spoiler, invert_caption,
+                max_media_width,
                 revealed_spoilers, expanded_quotes,
                 copied_code_msg, explicit_entities, palette, lang_id, is_outgoing, text_selection, cx,
                 move |this, ma, cx| a_m(this, BubbleUiAction::Media(ma), cx),
@@ -2786,13 +2973,19 @@ fn render_bubble_inner_content_ext<V: 'static>(
                     .unwrap_or(0.0),
             };
             let a_d = on_action.clone();
-            let mut col = div().flex().flex_col().gap(px(4.0)).child(render_document_card(
-                msg_id,
-                &doc_meta,
-                palette,
-                cx,
-                move |this, mid, u, n, cx| a_d(this, BubbleUiAction::DownloadDoc(mid, u, n), cx),
-            ));
+            let mut col = div()
+                .w_full()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(render_document_card(
+                    msg_id,
+                    &doc_meta,
+                    palette,
+                    cx,
+                    move |this, mid, u, n, cx| a_d(this, BubbleUiAction::DownloadDoc(mid, u, n), cx),
+                ));
             if let Some(cap) = caption.as_deref().filter(|c| !c.trim().is_empty()) {
                 let a_rt = on_action.clone();
                 col = col.child(render_rich_message_body_with_selection(
@@ -2864,6 +3057,7 @@ fn render_bubble_inner_content_ext<V: 'static>(
                 caption.as_deref(),
                 is_spoiler,
                 invert_caption,
+                max_media_width,
                 revealed_spoilers,
                 expanded_quotes,
                 copied_code_msg,
@@ -4331,4 +4525,65 @@ mod tests {
         let layout_sent = compute_openbot_bubble_layout(&sent_msg, grp, false, false, &pal, "en");
         assert!(!layout_sent.pending_error_retry);
     }
+
+    #[std::prelude::v1::test]
+    fn compute_media_definite_widths_pins_media_bubbles_and_clamps_narrow_viewports() {
+        let photo = MessageContent::Media {
+            media_type: crate::views::stage::cards::MediaType::Photo,
+            url: "file:///tmp/shot.png".to_string(),
+            width: 1200,
+            height: 800,
+            duration_secs: None,
+            file_size_bytes: 120_000,
+            caption: Some("帮我分析这张图里的错误原因".to_string()),
+            is_streaming: false,
+        };
+        // Apple full-bleed media (h_pad = 0): bubble_w == inner_w == 340
+        assert_eq!(
+            compute_media_definite_widths(&photo, None, true, true, 12.0, 520.0),
+            Some((340.0, 340.0))
+        );
+        // Apple non-fullbleed media (h_pad = 24): inner_w = 340, bubble_w = 364
+        assert_eq!(
+            compute_media_definite_widths(&photo, None, false, true, 12.0, 520.0),
+            Some((340.0, 364.0))
+        );
+        // Narrow viewport clamping (eff_max_w = 240, classic h_pad = 24): max_inner = 216
+        assert_eq!(
+            compute_media_definite_widths(&photo, None, false, false, 12.0, 240.0),
+            Some((216.0, 240.0))
+        );
+
+        let album = MessageContent::Album {
+            items: Vec::new(),
+            caption: Some("2 photos".to_string()),
+        };
+        assert_eq!(
+            compute_media_definite_widths(&album, None, true, true, 12.0, 520.0),
+            Some((325.0, 325.0))
+        );
+
+        let anim = MessageContent::Animation {
+            file_id: "anim_1".to_string(),
+            width: 320,
+            height: 240,
+            duration_secs: 4,
+            mime_type: "image/gif".to_string(),
+            caption: None,
+        };
+        assert_eq!(
+            compute_media_definite_widths(&anim, None, true, true, 12.0, 520.0),
+            Some((320.0, 320.0))
+        );
+
+        let text = MessageContent::Text {
+            text: "plain text".to_string(),
+            is_edited: false,
+        };
+        assert_eq!(
+            compute_media_definite_widths(&text, None, false, true, 12.0, 520.0),
+            None
+        );
+    }
 }
+

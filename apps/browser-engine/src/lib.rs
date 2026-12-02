@@ -78,12 +78,13 @@ const MAX_PUMP_DELAY: Duration = Duration::from_secs(1);
 const BUSY_PUMP_DELAY: Duration = Duration::from_millis(16);
 #[cfg(not(target_os = "macos"))]
 const BUSY_FOR: Duration = Duration::from_secs(3);
-/// macOS pumps the AppKit run loop every 4 ms while a tab is awake, relaxing to 50 ms when idle
-/// (0 tabs or all tabs hidden) to avoid 250 Hz idle wakeups.
+/// macOS pumps the AppKit run loop up to ~60 Hz while a tab is awake (CEF still wakes sooner via
+/// `Event::Pump` when Chromium schedules immediate work), relaxing to 250 ms (4 Hz) when idle
+/// (0 tabs or all tabs hidden) to eliminate 250 Hz wakeups and thermal load.
 #[cfg(target_os = "macos")]
-const MAX_PUMP_DELAY: Duration = Duration::from_millis(4);
+const MAX_PUMP_DELAY: Duration = Duration::from_millis(16);
 #[cfg(target_os = "macos")]
-const IDLE_PUMP_DELAY: Duration = Duration::from_millis(50);
+const IDLE_PUMP_DELAY: Duration = Duration::from_millis(250);
 #[cfg(target_os = "macos")]
 const BUSY_PUMP_DELAY: Duration = MAX_PUMP_DELAY;
 #[cfg(target_os = "macos")]
@@ -563,11 +564,9 @@ pub fn run_browser(
         }
         #[cfg(target_os = "macos")]
         {
-            if manager.has_awake_tabs() {
-                mac_app::pump_run_loop(0.002);
-            } else {
-                mac_app::pump_run_loop(0.0);
-            }
+            // Non-blocking drain of pending AppKit/CoreFoundation sources; `rx.recv_timeout` below
+            // handles sleeping cleanly until the next CEF `Event::Pump` or IPC message.
+            mac_app::pump_run_loop(0.0);
         }
         manager.poll_frames();
 

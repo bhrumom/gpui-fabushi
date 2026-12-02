@@ -1433,10 +1433,20 @@ async fn observe_terminal_target(
     let mut last_activity = Instant::now();
     let stall_limit = stall_timeout_secs.map(|s| Duration::from_secs(s.max(5)));
     let mut pending_lines: Vec<String> = Vec::new();
-    let mut flush_tick = tokio::time::interval(Duration::from_millis(160));
-    flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
+        let timer_dur: Option<Duration> = if !pending_lines.is_empty() {
+            Some(Duration::from_millis(160))
+        } else {
+            stall_limit.map(|limit| limit.saturating_sub(last_activity.elapsed()))
+        };
+        let timer_fut = async {
+            match timer_dur {
+                Some(d) => tokio::time::sleep(d).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+
         tokio::select! {
             ev = rx.recv() => {
                 match ev {
@@ -1556,7 +1566,7 @@ async fn observe_terminal_target(
                     }
                 }
             }
-            _ = flush_tick.tick() => {
+            _ = timer_fut => {
                 if !pending_lines.is_empty() {
                     let note = pending_lines.last().map(|l| truncate_str(l.trim(), 80));
                     rt.append_output_lines(&watch_id, std::mem::take(&mut pending_lines), note);
@@ -1629,6 +1639,7 @@ async fn observe_browser_target(
     let mut last_change_at = Instant::now();
     let mut last_frame_count: u64 = 0;
     let mut consecutive_probe_errors: u32 = 0;
+    let mut unchanged_ticks: u32 = 0;
     let mut ticks: u64 = 0;
 
     loop {
@@ -1716,6 +1727,11 @@ async fn observe_browser_target(
                 let text_changed = last_text_hash.as_deref() != Some(obs.text_hash.as_str())
                     || obs.text_len != last_text_len;
                 let frame_progressed = health.frame_count > last_frame_count;
+                if text_changed || frame_progressed {
+                    unchanged_ticks = 0;
+                } else {
+                    unchanged_ticks = unchanged_ticks.saturating_add(1);
+                }
                 if text_changed {
                     let delta = obs.text_len as isize - last_text_len as isize;
                     last_text_hash = Some(obs.text_hash.clone());
@@ -1952,7 +1968,19 @@ async fn observe_browser_target(
         }
 
         ticks += 1;
-        tokio::time::sleep(interval).await;
+        // Adaptive poll backoff when DOM & frames are static: cuts passive CDP traffic ~3x while
+        // snapping back to `interval` immediately on any page update.
+        let sleep_dur = if unchanged_ticks >= 3 {
+            let max_backoff = if text_stable_secs.is_some() {
+                Duration::from_millis(2_000)
+            } else {
+                Duration::from_millis(2_500)
+            };
+            (interval * 2).min(max_backoff).max(interval)
+        } else {
+            interval
+        };
+        tokio::time::sleep(sleep_dur).await;
     }
 }
 
@@ -1969,6 +1997,7 @@ async fn observe_file_target(
     let initial_size = initial_meta.as_ref().map(|m| m.len());
     let mut last_size = initial_size;
     let mut last_size_change = Instant::now();
+    let mut last_read_sig: Option<(u64, Option<std::time::SystemTime>)> = None;
 
     loop {
         match tokio::fs::metadata(&path).await {
@@ -2031,24 +2060,28 @@ async fn observe_file_target(
                         }
                     }
                     FileWatchCondition::Contains { needle } => {
-                        if let Ok(content) = tokio::fs::read_to_string(&path).await {
-                            if content.contains(needle) {
-                                let summary = format!("File '{path_str}' now contains '{needle}'");
-                                rt.append_output_lines(&watch_id, vec![summary.clone()], Some(summary.clone()));
-                                let _ = fire_tx
-                                    .send(TargetTrigger {
-                                        reason: WakeupReason::FileChanged,
-                                        summary,
-                                        payload: json!({
-                                            "path": path_str,
-                                            "needle": needle,
-                                            "tail": tail_chars(&content, 2000),
-                                        }),
-                                        exit_code: None,
-                                        suggested_next_action: None,
-                                    })
-                                    .await;
-                                return;
+                        let sig = (cur_size, cur_mtime);
+                        if last_read_sig != Some(sig) {
+                            if let Ok(content) = tokio::fs::read_to_string(&path).await {
+                                last_read_sig = Some(sig);
+                                if content.contains(needle) {
+                                    let summary = format!("File '{path_str}' now contains '{needle}'");
+                                    rt.append_output_lines(&watch_id, vec![summary.clone()], Some(summary.clone()));
+                                    let _ = fire_tx
+                                        .send(TargetTrigger {
+                                            reason: WakeupReason::FileChanged,
+                                            summary,
+                                            payload: json!({
+                                                "path": path_str,
+                                                "needle": needle,
+                                                "tail": tail_chars(&content, 2000),
+                                            }),
+                                            exit_code: None,
+                                            suggested_next_action: None,
+                                        })
+                                        .await;
+                                    return;
+                                }
                             }
                         }
                     }
@@ -2056,6 +2089,7 @@ async fn observe_file_target(
             }
             Err(_) => {
                 last_size = None;
+                last_read_sig = None;
                 last_size_change = Instant::now();
             }
         }

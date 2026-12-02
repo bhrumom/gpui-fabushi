@@ -118,7 +118,7 @@ pub(crate) fn handle_typed_cdp_call(
         }
         t.cdp_ledger.lock().unwrap().app_attached = true;
         if t.render_mode.is_awake() {
-            crate::input_fps::boost(tab_id, &t.host);
+            crate::input_fps::boost(tab_id, &t.host, t.render_mode.is_visible());
         }
         if let Err(msg) = t
             .input_guard

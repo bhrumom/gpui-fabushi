@@ -1493,7 +1493,7 @@ fn paint_grok_avatar(
 
         if is_actively_animating {
             crate::components::bloub_avatar::live_avatar::schedule_throttled_window_frame(
-                window, cx, 24,
+                window, cx, 10,
             );
         }
         (bob, bounce, spin_deg, blink_scale, gx, gy)

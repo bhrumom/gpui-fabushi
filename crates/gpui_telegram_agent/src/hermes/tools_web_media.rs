@@ -46,6 +46,7 @@ pub async fn execute_web_media_tool(
         "browser_navigate" => tool_browser_navigate(args, ctx).await,
         "browser_snapshot" => tool_browser_snapshot(args, ctx).await,
         "browser_click" => tool_browser_click(args, ctx).await,
+        "browser_hover" => tool_browser_hover(args, ctx).await,
         "browser_type" => tool_browser_type(args, ctx).await,
         "browser_screenshot" => tool_browser_screenshot(args, ctx).await,
         "browser_press_key" => tool_browser_press_key(args, ctx).await,
@@ -756,6 +757,7 @@ fn parse_semantic_locator(args: &Value, allow_text_field: bool) -> SemanticLocat
         }
     });
     SemanticLocator {
+        ref_id: get_opt("ref_id"),
         test_id: get_opt("test_id"),
         aria_label: get_opt("aria_label"),
         role: get_opt("role"),
@@ -766,7 +768,8 @@ fn parse_semantic_locator(args: &Value, allow_text_field: bool) -> SemanticLocat
 }
 
 fn has_non_css_semantic_fields(locator: &SemanticLocator) -> bool {
-    locator.test_id.is_some()
+    locator.ref_id.is_some()
+        || locator.test_id.is_some()
         || locator.aria_label.is_some()
         || locator.role.is_some()
         || locator.text_anchor.is_some()
@@ -798,8 +801,15 @@ async fn emit_session_live_frame(
         .ok()
         .and_then(|r| r.ok())
         .unwrap_or_default();
+    // Performance: when a live native CEF surface is attached (`cef_surface_target().is_some()`)
+    // and we do not need a static takeover snapshot, the desktop UI renders directly from the
+    // live CEF shared-memory framebuffer and discards `png_bytes`. Skip the expensive CDP
+    // PNG capture + 250ms retry sleep on every click/navigate!
+    let skip_png_capture =
+        pre_captured_png.is_none() && !needs_takeover && backend.cef_surface_target().is_some();
     let png_bytes = match pre_captured_png {
         Some(bytes) if !bytes.is_empty() => bytes,
+        _ if skip_png_capture => Vec::new(),
         _ => {
             let first = tokio::time::timeout(
                 std::time::Duration::from_millis(2500),
@@ -976,8 +986,95 @@ fn serialize_tool_json<T: Serialize>(tool_name: &str, value: &T) -> HermesToolRe
     }
 }
 
+fn parse_png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    // PNG signature (8 bytes) + IHDR length (4) + "IHDR" (4) + width (4) + height (4) = 24 bytes
+    if bytes.len() < 24 || &bytes[0..8] != b"\x89PNG\r\n\x1a\n" || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    if w == 0 || h == 0 {
+        return None;
+    }
+    Some((w, h))
+}
+
+fn format_snapshot_for_llm(snapshot: &BrowserSnapshot) -> String {
+    let mut out = String::with_capacity(2048);
+    out.push_str(&format!("URL: {}\n", snapshot.url));
+    if !snapshot.title.is_empty() {
+        out.push_str(&format!("Title: {}\n", snapshot.title));
+    }
+    if let Some(vp) = &snapshot.viewport {
+        out.push_str(&format!(
+            "Viewport (CSS px): {:.0}x{:.0} (dpr={:.2})\n",
+            vp.width, vp.height, vp.device_pixel_ratio
+        ));
+    }
+    let total = snapshot.interactive_elements.len();
+    out.push_str(&format!(
+        "Interactive controls ({total}; prefer `ref_id` with browser_click / browser_hover / browser_type):\n"
+    ));
+    for el in &snapshot.interactive_elements {
+        out.push_str("- [");
+        out.push_str(&el.ref_id);
+        out.push(']');
+        if el.in_overlay {
+            out.push_str(" [overlay]");
+        } else if !el.in_viewport && el.rect.is_some() {
+            out.push_str(" [offscreen]");
+        }
+        let kind = el.role.as_deref().filter(|s| !s.is_empty()).unwrap_or(&el.tag);
+        out.push(' ');
+        out.push_str(kind);
+        let primary_label = el
+            .aria_label
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| (!el.text.is_empty()).then_some(el.text.as_str()))
+            .or_else(|| el.placeholder.as_deref().filter(|s| !s.is_empty()));
+        if let Some(label) = primary_label {
+            out.push_str(&format!(" {:?}", label));
+            if let Some(aria) = el.aria_label.as_deref().filter(|s| !s.is_empty()) {
+                if !el.text.is_empty() && aria != el.text && !aria.contains(&el.text) {
+                    out.push_str(&format!(" text={:?}", el.text));
+                }
+            }
+        }
+        if let Some(val) = el.value.as_deref().filter(|s| !s.is_empty()) {
+            out.push_str(&format!(" value={:?}", val));
+        }
+        if el.disabled {
+            out.push_str(" [disabled]");
+        }
+        if let Some(exp) = el.expanded {
+            out.push_str(if exp { " [expanded]" } else { " [collapsed]" });
+        }
+        if el.selected == Some(true) {
+            out.push_str(" [selected]");
+        }
+        if let Some(rect) = &el.rect {
+            let cx = (rect.x + rect.width / 2.0).round() as i64;
+            let cy = (rect.y + rect.height / 2.0).round() as i64;
+            out.push_str(&format!(" @({cx},{cy})"));
+        }
+        if !el.selector.is_empty() {
+            out.push_str(&format!(" css={}", el.selector));
+        }
+        out.push('\n');
+    }
+    if !snapshot.text_excerpt.trim().is_empty() {
+        out.push_str("\nPage text excerpt:\n");
+        out.push_str(snapshot.text_excerpt.trim());
+    }
+    out
+}
+
 fn snapshot_to_tool_result(snapshot: &BrowserSnapshot) -> HermesToolResult {
-    serialize_tool_json("browser_snapshot", snapshot)
+    match serde_json::to_value(snapshot) {
+        Ok(val) => HermesToolResult::ok("browser_snapshot", format_snapshot_for_llm(snapshot), Some(val)),
+        Err(e) => HermesToolResult::err("browser_snapshot", format!("Failed serializing result: {e}")),
+    }
 }
 
 fn normalize_selector_for_sensitivity(selector: &str) -> String {
@@ -1266,7 +1363,7 @@ async fn tool_browser_click(args: Value, ctx: &HermesToolContext) -> HermesToolR
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let locator = parse_semantic_locator(&args, false);
+    let locator = parse_semantic_locator(&args, true);
     let effective_selector = selector.or(locator.css_selector.as_deref());
     let x = args.get("x").and_then(|v| v.as_f64());
     let y = args.get("y").and_then(|v| v.as_f64());
@@ -1304,6 +1401,18 @@ async fn tool_browser_click(args: Value, ctx: &HermesToolContext) -> HermesToolR
                     serde_json::to_value(&r).map_err(|e| BotBrowserError::Cdp(e.to_string()))
                 })
             } else if let (Some(px), Some(py)) = (x, y) {
+                let _ = backend
+                    .dispatch_pointer_event(PointerInputEvent {
+                        kind: PointerEventKind::Move,
+                        x: px,
+                        y: py,
+                        button: PointerButton::None,
+                        click_count: 0,
+                        delta_x: 0.0,
+                        delta_y: 0.0,
+                        modifiers: 0,
+                    })
+                    .await;
                 match backend
                     .dispatch_pointer_event(PointerInputEvent {
                         kind: PointerEventKind::Down,
@@ -1317,26 +1426,29 @@ async fn tool_browser_click(args: Value, ctx: &HermesToolContext) -> HermesToolR
                     })
                     .await
                 {
-                    Ok(()) => backend
-                        .dispatch_pointer_event(PointerInputEvent {
-                            kind: PointerEventKind::Up,
-                            x: px,
-                            y: py,
-                            button: PointerButton::Left,
-                            click_count: 1,
-                            delta_x: 0.0,
-                            delta_y: 0.0,
-                            modifiers: 0,
-                        })
-                        .await
-                        .map(|()| {
-                            json!({ "ok": true, "operation": "click_coords", "x": px, "y": py })
-                        }),
+                    Ok(()) => {
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                        backend
+                            .dispatch_pointer_event(PointerInputEvent {
+                                kind: PointerEventKind::Up,
+                                x: px,
+                                y: py,
+                                button: PointerButton::Left,
+                                click_count: 1,
+                                delta_x: 0.0,
+                                delta_y: 0.0,
+                                modifiers: 0,
+                            })
+                            .await
+                            .map(|()| {
+                                json!({ "ok": true, "operation": "click_coords", "x": px, "y": py })
+                            })
+                    }
                     Err(e) => Err(e),
                 }
             } else {
                 Err(BotBrowserError::Cdp(
-                    "Provide a semantic locator / 'selector' or ('x', 'y')".to_string(),
+                    "Provide a ref_id / semantic locator / 'selector' or ('x', 'y')".to_string(),
                 ))
             }
         };
@@ -1413,7 +1525,124 @@ async fn tool_browser_click(args: Value, ctx: &HermesToolContext) -> HermesToolR
             Err(e) => HermesToolResult::err("browser_click", e.to_string()),
         };
     }
-    HermesToolResult::err("browser_click", "Provide either 'selector' or ('x', 'y')")
+    HermesToolResult::err("browser_click", "Provide a ref_id / semantic locator / 'selector' or ('x', 'y')")
+}
+
+async fn tool_browser_hover(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
+    let locator = parse_semantic_locator(&args, true);
+    let x = args.get("x").and_then(|v| v.as_f64());
+    let y = args.get("y").and_then(|v| v.as_f64());
+
+    if ctx.browser_sessions.is_some() {
+        let acquired = match resolve_and_lock_session("browser_hover", &args, ctx, None).await {
+            Ok(a) => a,
+            Err(err_res) => return err_res,
+        };
+        let sess = acquired.session();
+        let opt_loc = (!locator.is_empty()).then(|| locator.clone());
+        let gate_info = match sess.prepare_step("browser_hover", opt_loc.clone(), None).await {
+            Ok(g) => g,
+            Err(e) => return HermesToolResult::err("browser_hover", e.to_string()),
+        };
+        let start = Instant::now();
+        let backend = sess.backend();
+        let hover_res: Result<Value, BotBrowserError> = if !locator.is_empty() {
+            backend.hover_locator(&locator).await.and_then(|r| {
+                serde_json::to_value(&r).map_err(|e| BotBrowserError::Cdp(e.to_string()))
+            })
+        } else if let (Some(px), Some(py)) = (x, y) {
+            backend
+                .dispatch_pointer_event(PointerInputEvent {
+                    kind: PointerEventKind::Move,
+                    x: px,
+                    y: py,
+                    button: PointerButton::None,
+                    click_count: 0,
+                    delta_x: 0.0,
+                    delta_y: 0.0,
+                    modifiers: 0,
+                })
+                .await
+                .map(|()| json!({ "ok": true, "operation": "hover_coords", "x": px, "y": py }))
+        } else {
+            Err(BotBrowserError::Cdp(
+                "Provide a ref_id / semantic locator / 'selector' or ('x', 'y')".to_string(),
+            ))
+        };
+        let elapsed_ms = start.elapsed().as_millis() as u64;
+        return match hover_res {
+            Ok(val) => {
+                let page_url = sess.backend().current_url().await.ok();
+                sess.emit_step_completed(
+                    gate_info.step_index,
+                    "browser_hover",
+                    elapsed_ms,
+                    opt_loc,
+                    page_url.clone(),
+                );
+                emit_session_live_frame(
+                    sess,
+                    page_url.as_deref(),
+                    "浏览器运行中",
+                    false,
+                    None,
+                    None,
+                )
+                .await;
+                let output = serde_json::to_string_pretty(&val).unwrap_or_default();
+                attach_resumed_context(
+                    HermesToolResult::ok("browser_hover", output, Some(val)),
+                    &gate_info,
+                )
+            }
+            Err(e) => {
+                sess.emit_step_failed(
+                    gate_info.step_index,
+                    "browser_hover",
+                    elapsed_ms,
+                    e.to_string(),
+                );
+                HermesToolResult::err("browser_hover", e.to_string())
+            }
+        };
+    }
+
+    let backend = match resolve_fallback_backend("browser_hover", &args, ctx).await {
+        Ok(b) => b,
+        Err(err_res) => return err_res,
+    };
+    if !locator.is_empty() {
+        return match backend.hover_locator(&locator).await {
+            Ok(res) => serialize_tool_json("browser_hover", &res),
+            Err(e) => HermesToolResult::err("browser_hover", e.to_string()),
+        };
+    }
+    if let (Some(px), Some(py)) = (x, y) {
+        return match backend
+            .dispatch_pointer_event(PointerInputEvent {
+                kind: PointerEventKind::Move,
+                x: px,
+                y: py,
+                button: PointerButton::None,
+                click_count: 0,
+                delta_x: 0.0,
+                delta_y: 0.0,
+                modifiers: 0,
+            })
+            .await
+        {
+            Ok(()) => HermesToolResult::ok(
+                "browser_hover",
+                format!("Hovered coordinates ({px}, {py})"),
+                Some(json!({ "ok": true, "operation": "hover_coords", "x": px, "y": py })),
+            ),
+            Err(e) => HermesToolResult::err("browser_hover", e.to_string()),
+        };
+    }
+    HermesToolResult::err(
+        "browser_hover",
+        "Provide a ref_id / semantic locator / 'selector' or ('x', 'y')",
+    )
 }
 
 async fn tool_browser_type(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
@@ -1720,20 +1949,82 @@ async fn tool_browser_screenshot(args: Value, ctx: &HermesToolContext) -> Hermes
         }
     }
 
-    let b64 = base64_encode(&png_bytes);
-    let res = HermesToolResult::ok(
-        "browser_screenshot",
-        format!("Captured browser screenshot ({} bytes)", png_bytes.len()),
-        Some(json!({ "format": "png", "byte_len": png_bytes.len(), "output_path": out_path })),
-    )
-    .with_artifact(HermesToolArtifact {
-        kind: "image".into(),
-        name: "browser_screenshot.png".into(),
-        mime_type: "image/png".into(),
-        path: out_path,
-        data_base64: Some(b64),
-        metadata: json!({ "source": "cef_engine" }),
+    let img_dims = parse_png_dimensions(&png_bytes);
+    let viewport_meta = if let Some(ref sess) = session_opt {
+        let js = "({ width: Number(window.innerWidth || 0), height: Number(window.innerHeight || 0), device_pixel_ratio: Number(window.devicePixelRatio || 1) })";
+        tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            sess.backend().eval_js(js),
+        )
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+    } else {
+        None
+    };
+    let vp_w = viewport_meta
+        .as_ref()
+        .and_then(|v| v.get("width"))
+        .and_then(Value::as_f64)
+        .filter(|&w| w > 0.0);
+    let vp_h = viewport_meta
+        .as_ref()
+        .and_then(|v| v.get("height"))
+        .and_then(Value::as_f64)
+        .filter(|&h| h > 0.0);
+    let dpr = viewport_meta
+        .as_ref()
+        .and_then(|v| v.get("device_pixel_ratio"))
+        .and_then(Value::as_f64)
+        .filter(|&d| d > 0.0)
+        .or_else(|| match (img_dims, vp_w) {
+            (Some((iw, _)), Some(vw)) if vw > 0.0 => Some((iw as f64) / vw),
+            _ => None,
+        });
+
+    let mut summary = format!("Captured browser screenshot ({} bytes", png_bytes.len());
+    if let Some((iw, ih)) = img_dims {
+        summary.push_str(&format!(", image={}x{}px", iw, ih));
+    }
+    if let (Some(vw), Some(vh)) = (vp_w, vp_h) {
+        summary.push_str(&format!(
+            ", viewport={:.0}x{:.0} CSS px, dpr={:.2}; click/hover x,y use CSS viewport pixels",
+            vw,
+            vh,
+            dpr.unwrap_or(1.0)
+        ));
+    }
+    summary.push(')');
+
+    let mut structured = json!({
+        "format": "png",
+        "byte_len": png_bytes.len(),
+        "output_path": out_path,
+        "coordinate_space": "css_pixels",
     });
+    if let Some((iw, ih)) = img_dims {
+        structured["image_width"] = json!(iw);
+        structured["image_height"] = json!(ih);
+    }
+    if let (Some(vw), Some(vh)) = (vp_w, vp_h) {
+        structured["viewport_width"] = json!(vw);
+        structured["viewport_height"] = json!(vh);
+    }
+    if let Some(d) = dpr {
+        structured["device_pixel_ratio"] = json!(d);
+    }
+
+    let b64 = base64_encode(&png_bytes);
+    let res = HermesToolResult::ok("browser_screenshot", summary, Some(structured)).with_artifact(
+        HermesToolArtifact {
+            kind: "image".into(),
+            name: "browser_screenshot.png".into(),
+            mime_type: "image/png".into(),
+            path: out_path,
+            data_base64: Some(b64),
+            metadata: json!({ "source": "cef_engine" }),
+        },
+    );
     if let Some(ref gate_info) = gate_info_opt {
         attach_resumed_context(res, gate_info)
     } else {
@@ -1852,11 +2143,11 @@ async fn tool_browser_scroll(args: Value, ctx: &HermesToolContext) -> HermesTool
 }
 
 async fn tool_browser_wait_for(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
-    let locator = parse_semantic_locator(&args, false);
+    let locator = parse_semantic_locator(&args, true);
     if locator.is_empty() {
         return HermesToolResult::err(
             "browser_wait_for",
-            "Provide a semantic locator (test_id, aria_label, role, text_anchor, name_attr) or selector",
+            "Provide a ref_id, semantic locator (test_id, aria_label, role, text_anchor/text, name_attr), or selector",
         );
     }
     let timeout_ms = args
@@ -1922,11 +2213,11 @@ async fn tool_browser_extract_text(args: Value, ctx: &HermesToolContext) -> Herm
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let locator = parse_semantic_locator(&args, false);
+    let locator = parse_semantic_locator(&args, true);
     if locator.is_empty() {
         return HermesToolResult::err(
             "browser_extract_text",
-            "Provide a semantic locator (test_id, aria_label, role, text_anchor, name_attr) or selector",
+            "Provide a ref_id, semantic locator (test_id, aria_label, role, text_anchor/text, name_attr), or selector",
         );
     }
     if is_sensitive_locator(&locator, selector) {
@@ -4226,4 +4517,64 @@ mod tests {
 
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn test_format_snapshot_for_llm_and_parse_png_dimensions() {
+        let snap = BrowserSnapshot {
+            url: "https://gemini.google.com/app".to_string(),
+            origin: "https://gemini.google.com".to_string(),
+            title: "Gemini".to_string(),
+            text_excerpt: "Tools menu open".to_string(),
+            viewport: Some(bot_browser::ViewportMetrics {
+                width: 1280.0,
+                height: 800.0,
+                device_pixel_ratio: 2.0,
+            }),
+            interactive_elements: vec![
+                bot_browser::DomNodeSnapshot {
+                    ref_id: "el_1".to_string(),
+                    tag: "button".to_string(),
+                    role: Some("menuitem".to_string()),
+                    text: "制作视频".to_string(),
+                    in_overlay: true,
+                    in_viewport: true,
+                    selected: Some(true),
+                    rect: Some(bot_browser::ElementRect {
+                        x: 200.0,
+                        y: 410.0,
+                        width: 180.0,
+                        height: 40.0,
+                        device_pixel_ratio: 2.0,
+                    }),
+                    ..Default::default()
+                },
+                bot_browser::DomNodeSnapshot {
+                    ref_id: "el_2".to_string(),
+                    tag: "button".to_string(),
+                    role: Some("button".to_string()),
+                    aria_label: Some("工具".to_string()),
+                    expanded: Some(true),
+                    in_viewport: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let formatted = format_snapshot_for_llm(&snap);
+        assert!(formatted.contains("Viewport (CSS px): 1280x800 (dpr=2.00)"));
+        assert!(formatted.contains("[el_1] [overlay] menuitem \"制作视频\" [selected] @(290,430)"));
+        assert!(formatted.contains("[el_2] button \"工具\" [expanded]"));
+
+        // Minimal valid PNG signature + IHDR chunk (2560x1600)
+        let mut png_hdr = Vec::new();
+        png_hdr.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png_hdr.extend_from_slice(&13u32.to_be_bytes());
+        png_hdr.extend_from_slice(b"IHDR");
+        png_hdr.extend_from_slice(&2560u32.to_be_bytes());
+        png_hdr.extend_from_slice(&1600u32.to_be_bytes());
+        assert_eq!(parse_png_dimensions(&png_hdr), Some((2560, 1600)));
+        assert_eq!(parse_png_dimensions(b"not a png"), None);
+        assert_eq!(parse_png_dimensions(&png_hdr[..20]), None);
+    }
 }
+

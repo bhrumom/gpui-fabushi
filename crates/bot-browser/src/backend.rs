@@ -271,6 +271,55 @@ pub trait BrowserSessionBackend: Send + Sync {
 
     async fn click_locator(&self, locator: &SemanticLocator)
     -> Result<ActionOutcome, BotBrowserError>;
+
+    async fn hover_locator(
+        &self,
+        locator: &SemanticLocator,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        let started = Instant::now();
+        if locator.is_empty() {
+            return Err(BotBrowserError::LocatorNotFound(
+                "empty semantic locator".to_string(),
+            ));
+        }
+        let script = build_resolve_locator_js(locator, true, false)?;
+        let val = self.eval_js(&script).await?;
+        let resolved: ResolvedLocatorPayload = parse_resolved_value(val, "hover_locator")?;
+        if !resolved.found {
+            return Err(BotBrowserError::LocatorNotFound(locator.display_label()));
+        }
+        let rect = resolved.rect.as_ref();
+        let cx = resolved
+            .center_x
+            .or_else(|| rect.map(|r| r.x + r.width / 2.0));
+        let cy = resolved
+            .center_y
+            .or_else(|| rect.map(|r| r.y + r.height / 2.0));
+        if let (Some(x), Some(y)) = (cx, cy) {
+            self.dispatch_pointer_event(PointerInputEvent {
+                kind: PointerEventKind::Move,
+                x,
+                y,
+                button: PointerButton::None,
+                click_count: 0,
+                delta_x: 0.0,
+                delta_y: 0.0,
+                modifiers: 0,
+            })
+            .await?;
+        }
+        Ok(ActionOutcome {
+            ok: true,
+            operation: "hover_locator".to_string(),
+            duration_ms: started.elapsed().as_millis() as u64,
+            matched_strategy: resolved.strategy,
+            matched_selector: resolved.selector,
+            x: cx,
+            y: cy,
+            extracted_text: None,
+        })
+    }
+
     async fn fill_locator(
         &self,
         locator: &SemanticLocator,
@@ -945,7 +994,8 @@ impl BrowserSessionBackend for CdpBrowserBackend {
         let mut clicked_y = None;
         let rect = resolved.rect.as_ref();
         let has_box = rect.is_some_and(|r| r.width > 0.0 && r.height > 0.0);
-        let click_res = if has_box {
+        let use_coords = has_box && resolved.hit_verified != Some(false);
+        let click_res = if use_coords {
             let cx = resolved
                 .center_x
                 .unwrap_or_else(|| rect.map_or(0.0, |r| r.x + r.width / 2.0));
@@ -955,10 +1005,53 @@ impl BrowserSessionBackend for CdpBrowserBackend {
             clicked_x = Some(cx);
             clicked_y = Some(cy);
             self.bridge.click_coords(cx, cy).await.map(|_| ())
-        } else if let Some(sel) = resolved.selector.as_deref() {
-            self.bridge.click_selector(sel).await.map(|_| ())
         } else {
-            Err(BotBrowserError::LocatorNotFound(label.clone()))
+            // Element has zero-size box or center point was obscured/in nested shadow DOM:
+            // dispatch synthetic pointer+mouse+click directly on the resolved element reference.
+            let dom_click_js = r####"(() => {
+  const el = window.__fabushiLastResolved;
+  if (!el || !el.isConnected) return "MISSING";
+  const r = typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
+  const cx = r ? r.x + r.width / 2 : 0;
+  const cy = r ? r.y + r.height / 2 : 0;
+  const opts = { bubbles: true, cancelable: true, composed: true, clientX: cx, clientY: cy, button: 0 };
+  try {
+    if (typeof PointerEvent === "function") {
+      el.dispatchEvent(new PointerEvent("pointerover", opts));
+      el.dispatchEvent(new PointerEvent("pointerenter", Object.assign({}, opts, { bubbles: false })));
+      el.dispatchEvent(new PointerEvent("pointerdown", Object.assign({}, opts, { buttons: 1 })));
+    }
+    el.dispatchEvent(new MouseEvent("mouseover", opts));
+    el.dispatchEvent(new MouseEvent("mouseenter", Object.assign({}, opts, { bubbles: false })));
+    el.dispatchEvent(new MouseEvent("mousedown", Object.assign({}, opts, { buttons: 1 })));
+    if (typeof PointerEvent === "function") {
+      el.dispatchEvent(new PointerEvent("pointerup", opts));
+    }
+    el.dispatchEvent(new MouseEvent("mouseup", opts));
+  } catch (_) {}
+  if (typeof el.click === "function") {
+    el.click();
+  } else {
+    el.dispatchEvent(new MouseEvent("click", opts));
+  }
+  return "CLICKED";
+})()"####;
+            let eval_res = self.bridge.evaluate_script(dom_click_js).await;
+            let dom_ok = eval_res
+                .as_ref()
+                .ok()
+                .and_then(extract_eval_value)
+                .and_then(|v| v.as_str())
+                == Some("CLICKED");
+            if dom_ok {
+                clicked_x = resolved.center_x;
+                clicked_y = resolved.center_y;
+                Ok(())
+            } else if let Some(sel) = resolved.selector.as_deref() {
+                self.bridge.click_selector(sel).await.map(|_| ())
+            } else {
+                Err(BotBrowserError::LocatorNotFound(label.clone()))
+            }
         };
 
         if let Err(e) = click_res {
@@ -975,6 +1068,71 @@ impl BrowserSessionBackend for CdpBrowserBackend {
             matched_selector: resolved.selector,
             x: clicked_x,
             y: clicked_y,
+            extracted_text: None,
+        })
+    }
+
+    async fn hover_locator(
+        &self,
+        locator: &SemanticLocator,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        let started = Instant::now();
+        let label = locator.display_label();
+        let resolved = match self.resolve_locator_internal(locator, true, false).await {
+            Ok(r) => r,
+            Err(e) => {
+                self.record_op("hover_locator", &label, started, false, Some(e.to_string()));
+                return Err(e);
+            }
+        };
+
+        let rect = resolved.rect.as_ref();
+        let has_box = rect.is_some_and(|r| r.width > 0.0 && r.height > 0.0);
+        let hover_x = resolved
+            .center_x
+            .or_else(|| rect.map(|r| r.x + r.width / 2.0));
+        let hover_y = resolved
+            .center_y
+            .or_else(|| rect.map(|r| r.y + r.height / 2.0));
+
+        let hover_res = if has_box {
+            let cx = hover_x.unwrap_or(0.0);
+            let cy = hover_y.unwrap_or(0.0);
+            self.bridge.hover_coords(cx, cy).await.map(|_| ())
+        } else {
+            let dom_hover_js = r####"(() => {
+  const el = window.__fabushiLastResolved;
+  if (!el || !el.isConnected) return "MISSING";
+  const opts = { bubbles: true, cancelable: true, composed: true };
+  try {
+    if (typeof PointerEvent === "function") {
+      el.dispatchEvent(new PointerEvent("pointerover", opts));
+      el.dispatchEvent(new PointerEvent("pointerenter", Object.assign({}, opts, { bubbles: false })));
+      el.dispatchEvent(new PointerEvent("pointermove", opts));
+    }
+    el.dispatchEvent(new MouseEvent("mouseover", opts));
+    el.dispatchEvent(new MouseEvent("mouseenter", Object.assign({}, opts, { bubbles: false })));
+    el.dispatchEvent(new MouseEvent("mousemove", opts));
+  } catch (_) {}
+  return "HOVERED";
+})()"####;
+            self.bridge.evaluate_script(dom_hover_js).await.map(|_| ())
+        };
+
+        if let Err(e) = hover_res {
+            self.record_op("hover_locator", &label, started, false, Some(e.to_string()));
+            return Err(e);
+        }
+
+        let duration_ms = self.record_op("hover_locator", &label, started, true, None);
+        Ok(ActionOutcome {
+            ok: true,
+            operation: "hover_locator".to_string(),
+            duration_ms,
+            matched_strategy: resolved.strategy,
+            matched_selector: resolved.selector,
+            x: hover_x,
+            y: hover_y,
             extracted_text: None,
         })
     }
@@ -1560,6 +1718,8 @@ struct ResolvedLocatorPayload {
     #[serde(default)]
     center_y: Option<f64>,
     #[serde(default)]
+    hit_verified: Option<bool>,
+    #[serde(default)]
     text: Option<String>,
 }
 
@@ -1592,7 +1752,7 @@ fn parse_eval_json<T: for<'de> Deserialize<'de>>(
     parse_resolved_value(val.clone(), op_name)
 }
 
-fn build_resolve_locator_js(
+pub fn build_resolve_locator_js(
     locator: &SemanticLocator,
     scroll_into_view: bool,
     focus: bool,
@@ -1608,12 +1768,29 @@ fn build_resolve_locator_js(
   const loc = __LOC_JSON__;
   const shouldScroll = __SCROLL_FLAG__;
   const shouldFocus = __FOCUS_FLAG__;
+  const vw = Number(window.innerWidth || document.documentElement.clientWidth || 0);
+  const vh = Number(window.innerHeight || document.documentElement.clientHeight || 0);
+
+  const CONTAINER_ROLES = new Set([
+    "menu", "menubar", "listbox", "dialog", "alertdialog", "region", "group", "list",
+    "navigation", "main", "tabpanel", "toolbar", "tree", "grid", "table", "application",
+    "presentation", "none", "form", "document", "banner", "contentinfo", "complementary",
+    "feed", "directory", "status", "log", "marquee", "timer", "note", "article", "section",
+    "rowgroup", "row"
+  ]);
+  const ACTIONABLE_ROLES = new Set([
+    "button", "link", "menuitem", "menuitemradio", "menuitemcheckbox", "option", "tab",
+    "textbox", "searchbox", "combobox", "checkbox", "radio", "switch", "treeitem",
+    "slider", "spinbutton"
+  ]);
 
   function isVisible(el) {
     if (!el || el.nodeType !== 1) return false;
+    if (el.hidden || el.getAttribute("aria-hidden") === "true" || el.hasAttribute("inert")) return false;
     try {
-      const style = window.getComputedStyle(el);
-      if (style && (style.display === "none" || style.visibility === "hidden" || style.opacity === "0")) {
+      const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+      const style = win.getComputedStyle(el);
+      if (style && (style.display === "none" || style.visibility === "hidden" || style.visibility === "collapse" || style.opacity === "0")) {
         return false;
       }
     } catch (_) {}
@@ -1624,12 +1801,152 @@ fn build_resolve_locator_js(
     return (el.offsetWidth || 0) > 0 || (el.offsetHeight || 0) > 0 || (typeof el.getClientRects === "function" && el.getClientRects().length > 0);
   }
 
-  function pickPreferred(candidates) {
-    if (!candidates || candidates.length === 0) return null;
-    for (const el of candidates) {
-      if (isVisible(el)) return el;
+  function isInActiveOverlay(el) {
+    let cur = el;
+    let depth = 0;
+    while (cur && cur.nodeType === 1 && depth < 14) {
+      const role = String(cur.getAttribute("role") || "").toLowerCase();
+      if (role === "menu" || role === "menubar" || role === "listbox" || role === "dialog" || role === "alertdialog") {
+        return true;
+      }
+      if (cur.getAttribute("aria-modal") === "true") return true;
+      const tag = String(cur.tagName || "").toLowerCase();
+      if (tag === "dialog" && cur.hasAttribute("open")) return true;
+      try {
+        if (typeof cur.matches === "function" && cur.matches(
+          ".cdk-overlay-pane, .cdk-overlay-container, [data-radix-popper-content-wrapper], [data-floating-ui-portal], .MuiPopover-root, .MuiMenu-paper, .ant-dropdown, .ant-popover, .tippy-box, [popover]:popover-open"
+        )) {
+          return true;
+        }
+      } catch (_) {}
+      cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
+      depth++;
     }
-    return candidates[0];
+    return false;
+  }
+
+  function isInViewport(el, ox, oy) {
+    if (vw <= 0 || vh <= 0 || typeof el.getBoundingClientRect !== "function") return true;
+    const r = el.getBoundingClientRect();
+    if (!r) return false;
+    const x = Number(r.x || 0) + ox;
+    const y = Number(r.y || 0) + oy;
+    return (x + Number(r.width || 0) > 0) && (x < vw) && (y + Number(r.height || 0) > 0) && (y < vh);
+  }
+
+  function isDecorativeIconNode(node) {
+    if (!node || node.nodeType !== 1) return false;
+    const tag = String(node.tagName || "").toLowerCase();
+    if (tag === "mat-icon" || tag === "svg" || tag === "script" || tag === "style" || tag === "noscript" || tag === "template") {
+      return true;
+    }
+    if (node.hidden || (typeof node.getAttribute === "function" && node.getAttribute("aria-hidden") === "true")) {
+      return true;
+    }
+    const cls = typeof node.className === "string" ? node.className : "";
+    if (cls && /(?:^|\s)(?:material-icons|material-symbols(?:-outlined|-rounded|-sharp)?|mat-icon|google-symbols|fa-[a-z0-9-]+)(?:\s|$)/.test(cls)) {
+      return true;
+    }
+    return false;
+  }
+
+  function elementText(el) {
+    if (!el || el.nodeType !== 1) return "";
+    const parts = [];
+    const stack = [el];
+    let guard = 0;
+    while (stack.length > 0 && guard < 256) {
+      guard++;
+      const cur = stack.pop();
+      if (!cur) continue;
+      if (cur.nodeType === 3) {
+        const s = String(cur.nodeValue || "").replace(/\s+/g, " ").trim();
+        if (s) parts.push(s);
+        continue;
+      }
+      if (cur.nodeType !== 1) continue;
+      if (cur !== el && isDecorativeIconNode(cur)) continue;
+      if (cur.shadowRoot && cur.shadowRoot.childNodes) {
+        for (let i = cur.shadowRoot.childNodes.length - 1; i >= 0; i--) {
+          stack.push(cur.shadowRoot.childNodes[i]);
+        }
+      }
+      if (cur.childNodes) {
+        for (let i = cur.childNodes.length - 1; i >= 0; i--) {
+          stack.push(cur.childNodes[i]);
+        }
+      }
+    }
+    const joined = parts.join(" ").replace(/\s+/g, " ").trim();
+    if (joined) return joined;
+    return String(
+      el.getAttribute("aria-label") ||
+      el.getAttribute("title") ||
+      el.getAttribute("placeholder") ||
+      el.getAttribute("alt") ||
+      ""
+    ).replace(/\s+/g, " ").trim();
+  }
+
+  function isActionableInteractive(el) {
+    if (!el || el.nodeType !== 1) return false;
+    const tag = String(el.tagName || "").toLowerCase();
+    const role = String(el.getAttribute("role") || "").toLowerCase();
+    if (tag === "button" || tag === "a" || tag === "input" || tag === "select" || tag === "textarea" || tag === "summary" || tag === "label") {
+      return true;
+    }
+    const ce = el.getAttribute("contenteditable");
+    if (ce !== null && ce !== "false") return true;
+    if (ACTIONABLE_ROLES.has(role)) return true;
+    if (role && CONTAINER_ROLES.has(role)) return false;
+    if (el.hasAttribute("aria-haspopup") || el.hasAttribute("aria-expanded")) return true;
+    const ti = el.getAttribute("tabindex");
+    if (ti !== null && ti !== "-1") return true;
+    return false;
+  }
+
+  function getFrameOffset(el) {
+    let ox = 0;
+    let oy = 0;
+    let curDoc = el && el.ownerDocument;
+    let guard = 0;
+    while (curDoc && curDoc !== document && guard < 6) {
+      guard++;
+      const win = curDoc.defaultView;
+      const frameEl = win && win.frameElement;
+      if (!frameEl || typeof frameEl.getBoundingClientRect !== "function") break;
+      const fr = frameEl.getBoundingClientRect();
+      ox += Number(fr.x || 0);
+      oy += Number(fr.y || 0);
+      curDoc = frameEl.ownerDocument;
+    }
+    return { ox, oy };
+  }
+
+  function pickPreferred(candidates, anchorLower) {
+    if (!candidates || candidates.length === 0) return null;
+    const scored = candidates.map((el, idx) => {
+      const vis = isVisible(el) ? 1 : 0;
+      const ov = isInActiveOverlay(el) ? 1 : 0;
+      const off = getFrameOffset(el);
+      const vp = isInViewport(el, off.ox, off.oy) ? 1 : 0;
+      const txt = elementText(el);
+      const txtLower = txt.toLowerCase();
+      const exact = anchorLower ? (txtLower === anchorLower ? 1 : 0) : 0;
+      const act = isActionableInteractive(el) ? 1 : 0;
+      const len = txt.length || 9999;
+      return { el, idx, vis, ov, vp, exact, act, len };
+    });
+    scored.sort((a, b) =>
+      (b.vis - a.vis) ||
+      (b.ov - a.ov) ||
+      (b.exact - a.exact) ||
+      (b.act - a.act) ||
+      (b.vp - a.vp) ||
+      (a.len - b.len) ||
+      (a.idx - b.idx)
+    );
+    return scored[0].el;
   }
 
   function isSensitive(el) {
@@ -1685,6 +2002,7 @@ fn build_resolve_locator_js(
     if (tag === "button") return "button";
     if (tag === "textarea") return "textbox";
     if (tag === "select") return "combobox";
+    if (tag === "summary") return "button";
     if (tag === "input") {
       const tp = String(el.getAttribute("type") || "text").toLowerCase();
       if (tp === "submit" || tp === "button" || tp === "reset") return "button";
@@ -1696,103 +2014,153 @@ fn build_resolve_locator_js(
     return "";
   }
 
-  function elementText(el) {
-    const raw = (el.textContent || el.getAttribute("aria-label") || el.getAttribute("placeholder") || "");
-    return String(raw).replace(/\s+/g, " ").trim();
+  let cachedDeepRoots = null;
+  function getDeepRoots() {
+    if (cachedDeepRoots) return cachedDeepRoots;
+    const roots = [document];
+    const queue = [document];
+    let guard = 0;
+    while (queue.length > 0 && guard < 64) {
+      guard++;
+      const cur = queue.shift();
+      let all = [];
+      try { all = Array.from(cur.querySelectorAll("*")); } catch (_) {}
+      for (const el of all) {
+        if (el.shadowRoot) {
+          roots.push(el.shadowRoot);
+          queue.push(el.shadowRoot);
+        }
+        if (String(el.tagName || "").toLowerCase() === "iframe") {
+          try {
+            if (el.contentDocument) {
+              roots.push(el.contentDocument);
+              queue.push(el.contentDocument);
+            }
+          } catch (_) {}
+        }
+      }
+    }
+    cachedDeepRoots = roots;
+    return roots;
   }
 
-  let matched = null;
-  let strategy = null;
+  function deepQueryAll(sel) {
+    const out = [];
+    for (const r of getDeepRoots()) {
+      try {
+        const list = r.querySelectorAll(sel);
+        for (const el of list) out.push(el);
+      } catch (_) {}
+    }
+    return out;
+  }
+
   let cachedAllEls = null;
   function getAllEls() {
     if (!cachedAllEls) {
-      cachedAllEls = Array.from(document.querySelectorAll("*"));
+      cachedAllEls = deepQueryAll("*");
     }
     return cachedAllEls;
   }
+
   function escapeAttrVal(v) {
     return String(v).replace(/\\/g, "\\\\").replace(/"/g, '\\"');
   }
 
-  if (loc.test_id) {
-    let cands = [];
-    try {
-      cands = Array.from(document.querySelectorAll('[data-testid="' + escapeAttrVal(loc.test_id) + '"]'));
-    } catch (_) {
+  let matched = null;
+  let strategy = null;
+
+  // 0. Direct O(1) ref_id lookup from latest snapshot (zero DOM mutation)
+  if (loc.ref_id && window.__fabushiSnapshot && window.__fabushiSnapshot.refs) {
+    const entry = window.__fabushiSnapshot.refs.get(String(loc.ref_id));
+    if (entry && entry.el && entry.el.isConnected) {
+      matched = entry.el;
+      strategy = "ref_id";
+    }
+  }
+
+  if (!matched && loc.test_id) {
+    let cands = deepQueryAll('[data-testid="' + escapeAttrVal(loc.test_id) + '"]');
+    if (cands.length === 0) {
       cands = getAllEls().filter(el => el.getAttribute && el.getAttribute("data-testid") === loc.test_id);
     }
-    matched = pickPreferred(cands);
+    matched = pickPreferred(cands, null);
     if (matched) strategy = "test_id";
   }
 
   if (!matched && loc.aria_label) {
     const roleWant = loc.role ? String(loc.role).toLowerCase() : null;
-    let cands = [];
-    try {
-      cands = Array.from(document.querySelectorAll('[aria-label="' + escapeAttrVal(loc.aria_label) + '"]'));
-    } catch (_) {
-      cands = getAllEls().filter(el => el.getAttribute && el.getAttribute("aria-label") === loc.aria_label);
+    let cands = deepQueryAll('[aria-label="' + escapeAttrVal(loc.aria_label) + '"]');
+    if (cands.length === 0) {
+      const wantLower = String(loc.aria_label).trim().toLowerCase();
+      cands = getAllEls().filter(el => {
+        const al = el.getAttribute && el.getAttribute("aria-label");
+        return al && String(al).trim().toLowerCase() === wantLower;
+      });
     }
     if (roleWant) {
-      matched = pickPreferred(cands.filter(el => implicitRole(el) === roleWant));
+      matched = pickPreferred(cands.filter(el => implicitRole(el) === roleWant), null);
     }
-    if (!matched) matched = pickPreferred(cands);
+    if (!matched) matched = pickPreferred(cands, null);
     if (matched) strategy = "aria_label";
   }
 
   if (!matched && loc.name_attr) {
-    let cands = [];
-    try {
-      cands = Array.from(document.querySelectorAll('[name="' + escapeAttrVal(loc.name_attr) + '"]'));
-    } catch (_) {
+    let cands = deepQueryAll('[name="' + escapeAttrVal(loc.name_attr) + '"]');
+    if (cands.length === 0) {
       cands = getAllEls().filter(el => el.getAttribute && el.getAttribute("name") === loc.name_attr);
     }
-    matched = pickPreferred(cands);
+    matched = pickPreferred(cands, null);
     if (matched) strategy = "name_attr";
   }
 
   if (!matched && loc.role && loc.text_anchor) {
     const roleWant = String(loc.role).toLowerCase();
     const anchor = String(loc.text_anchor).replace(/\s+/g, " ").trim().toLowerCase();
-    const targeted = Array.from(document.querySelectorAll('a, button, input, select, textarea, h1, h2, h3, h4, h5, h6, [role], [contenteditable="true"]'));
+    const targeted = deepQueryAll('a, button, input, select, textarea, summary, h1, h2, h3, h4, h5, h6, [role], [contenteditable]:not([contenteditable="false"])');
     const roleCands = targeted.filter(el => implicitRole(el) === roleWant);
     const exact = roleCands.filter(el => elementText(el).toLowerCase() === anchor);
     const partial = exact.length > 0 ? exact : roleCands.filter(el => elementText(el).toLowerCase().includes(anchor));
-    matched = pickPreferred(partial);
+    matched = pickPreferred(partial, anchor);
     if (matched) strategy = "role_and_text";
   }
 
   if (!matched && loc.text_anchor) {
     const anchor = String(loc.text_anchor).replace(/\s+/g, " ").trim().toLowerCase();
-    const interactive = Array.from(document.querySelectorAll("a, button, input, select, textarea, [role], label"));
+    // Exclude container roles (menu, listbox, dialog, region, group, etc.) so partial matches
+    // never snap to an outer popup container instead of the specific menuitem/button inside it.
+    const rawInteractive = deepQueryAll('a, button, input, select, textarea, summary, [role], label, [tabindex]:not([tabindex="-1"]), [aria-haspopup], [contenteditable]:not([contenteditable="false"])');
+    const interactive = rawInteractive.filter(isActionableInteractive);
     const iExact = interactive.filter(el => elementText(el).toLowerCase() === anchor);
     const iPart = iExact.length > 0 ? iExact : interactive.filter(el => elementText(el).toLowerCase().includes(anchor));
-    matched = pickPreferred(iPart);
+    // Prefer leaf interactive controls over outer interactive wrappers when both match
+    const leafInteractive = iPart.filter(el => !iPart.some(other => other !== el && el.contains(other)));
+    matched = pickPreferred(leafInteractive.length > 0 ? leafInteractive : iPart, anchor);
     if (!matched) {
       const leafCands = getAllEls().filter(el => {
         const tag = String(el.tagName || "").toLowerCase();
         if (tag === "html" || tag === "body" || tag === "script" || tag === "style" || tag === "svg") return false;
+        const r = String(el.getAttribute("role") || "").toLowerCase();
+        if (r && CONTAINER_ROLES.has(r)) return false;
         return elementText(el).toLowerCase().includes(anchor);
       });
-      leafCands.sort((a, b) => elementText(a).length - elementText(b).length);
-      matched = pickPreferred(leafCands.slice(0, 64));
+      const deepest = leafCands.filter(el => !leafCands.some(other => other !== el && el.contains(other)));
+      matched = pickPreferred((deepest.length > 0 ? deepest : leafCands).slice(0, 64), anchor);
     }
     if (matched) strategy = "text_anchor";
   }
 
   if (!matched && loc.css_selector) {
-    try {
-      const cands = Array.from(document.querySelectorAll(loc.css_selector));
-      matched = pickPreferred(cands);
-      if (matched) strategy = "css_selector";
-    } catch (_) {}
+    const cands = deepQueryAll(loc.css_selector);
+    matched = pickPreferred(cands, null);
+    if (matched) strategy = "css_selector";
   }
 
   if (!matched && loc.role) {
     const roleWant = String(loc.role).toLowerCase();
-    const targeted = Array.from(document.querySelectorAll('a, button, input, select, textarea, h1, h2, h3, h4, h5, h6, [role], [contenteditable="true"]'));
+    const targeted = deepQueryAll('a, button, input, select, textarea, summary, h1, h2, h3, h4, h5, h6, [role], [contenteditable]:not([contenteditable="false"])');
     const cands = targeted.filter(el => implicitRole(el) === roleWant);
-    matched = pickPreferred(cands);
+    matched = pickPreferred(cands, null);
     if (matched) strategy = "role";
   }
 
@@ -1800,24 +2168,103 @@ fn build_resolve_locator_js(
     return JSON.stringify({ found: false });
   }
 
+  try { window.__fabushiLastResolved = matched; } catch (_) {}
+
+  // Only scrollIntoView if the element is actually outside the viewport — avoids dismissing
+  // open Angular Material / Radix / MUI popups that close on scroll events.
   if (shouldScroll && typeof matched.scrollIntoView === "function") {
-    try { matched.scrollIntoView({ block: "nearest", inline: "nearest" }); } catch (_) {}
+    const preOff = getFrameOffset(matched);
+    if (!isInViewport(matched, preOff.ox, preOff.oy)) {
+      try { matched.scrollIntoView({ block: "nearest", inline: "nearest" }); } catch (_) {}
+    }
   }
   if (shouldFocus && typeof matched.focus === "function") {
     try { matched.focus(); } catch (_) {}
   }
 
-  const r = typeof matched.getBoundingClientRect === "function" ? matched.getBoundingClientRect() : null;
+  const finalOff = getFrameOffset(matched);
+  const rRaw = typeof matched.getBoundingClientRect === "function" ? matched.getBoundingClientRect() : null;
   const dpr = Number(window.devicePixelRatio || 1);
-  const rect = r ? {
-    x: Number(r.x || 0),
-    y: Number(r.y || 0),
-    width: Number(r.width || 0),
-    height: Number(r.height || 0),
+  const rect = rRaw ? {
+    x: Number(rRaw.x || 0) + finalOff.ox,
+    y: Number(rRaw.y || 0) + finalOff.oy,
+    width: Number(rRaw.width || 0),
+    height: Number(rRaw.height || 0),
     device_pixel_ratio: dpr
   } : null;
-  const cx = rect && rect.width > 0 ? rect.x + rect.width / 2 : null;
-  const cy = rect && rect.height > 0 ? rect.y + rect.height / 2 : null;
+
+  function deepElementFromPoint(px, py) {
+    if (typeof document.elementFromPoint !== "function") return null;
+    let doc = document;
+    let lx = px;
+    let ly = py;
+    let cur = null;
+    for (let i = 0; i < 8; i++) {
+      let hit = null;
+      try { hit = doc.elementFromPoint(lx, ly); } catch (_) { break; }
+      if (!hit || hit === cur) break;
+      cur = hit;
+      if (hit.shadowRoot && typeof hit.shadowRoot.elementFromPoint === "function") {
+        doc = hit.shadowRoot;
+        continue;
+      }
+      if (String(hit.tagName || "").toLowerCase() === "iframe") {
+        try {
+          if (hit.contentDocument && typeof hit.contentDocument.elementFromPoint === "function") {
+            const fr = hit.getBoundingClientRect();
+            lx -= Number(fr.x || 0);
+            ly -= Number(fr.y || 0);
+            doc = hit.contentDocument;
+            continue;
+          }
+        } catch (_) {}
+      }
+      break;
+    }
+    return cur;
+  }
+
+  function isTargetHit(target, hit) {
+    if (!target || !hit) return false;
+    if (target === hit) return true;
+    try {
+      if (typeof target.contains === "function" && target.contains(hit)) return true;
+      if (typeof hit.contains === "function" && hit.contains(target)) return true;
+    } catch (_) {}
+    // Check shadow host chain from hit up to target
+    let cur = hit;
+    let guard = 0;
+    while (cur && guard < 12) {
+      guard++;
+      if (cur === target) return true;
+      cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
+    }
+    return false;
+  }
+
+  let cx = rect && rect.width > 0 ? rect.x + rect.width / 2 : null;
+  let cy = rect && rect.height > 0 ? rect.y + rect.height / 2 : null;
+  let hitVerified = null;
+  if (rect && rect.width > 0 && rect.height > 0 && typeof document.elementFromPoint === "function") {
+    const probes = [
+      [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5],
+      [rect.x + rect.width * 0.25, rect.y + rect.height * 0.5],
+      [rect.x + rect.width * 0.75, rect.y + rect.height * 0.5],
+      [rect.x + rect.width * 0.5, rect.y + rect.height * 0.25],
+      [rect.x + rect.width * 0.5, rect.y + rect.height * 0.75]
+    ];
+    hitVerified = false;
+    for (const [px, py] of probes) {
+      const hit = deepElementFromPoint(px, py);
+      if (isTargetHit(matched, hit)) {
+        cx = px;
+        cy = py;
+        hitVerified = true;
+        break;
+      }
+    }
+  }
+
   const sensitive = isSensitive(matched);
   const tag = String(matched.tagName || "").toLowerCase();
   let safeText = "";
@@ -1825,7 +2272,7 @@ fn build_resolve_locator_js(
     if ((tag === "input" || tag === "textarea" || tag === "select") && typeof matched.value === "string" && matched.value.length > 0) {
       safeText = matched.value;
     } else {
-      safeText = String(matched.innerText || matched.textContent || "").trim();
+      safeText = elementText(matched);
     }
   }
 
@@ -1838,6 +2285,7 @@ fn build_resolve_locator_js(
     rect,
     center_x: cx,
     center_y: cy,
+    hit_verified: hitVerified,
     text: safeText
   });
 })()"####;
@@ -2689,6 +3137,26 @@ mod native_viewport_tests {
             )),
             "Emulation.setDeviceMetricsOverride(1280, 800) must NOT emit a 1280px Resize on UI-attached tab_b"
         );
+    }
+
+    #[test]
+    fn dom_first_snapshot_and_locator_js_include_shadow_overlay_ref_id_and_viewport() {
+        let snap_js = crate::cdp::build_capture_snapshot_js(None).expect("build snapshot js");
+        assert!(snap_js.contains("shadowRoot"), "snapshot JS must pierce open Shadow DOM");
+        assert!(snap_js.contains("window.__fabushiSnapshot"), "snapshot JS must store non-DOM ref map");
+        assert!(snap_js.contains("in_overlay"), "snapshot JS must tag active overlay items");
+        assert!(snap_js.contains("in_viewport"), "snapshot JS must tag viewport visibility");
+        assert!(snap_js.contains("mat-icon"), "snapshot JS must strip decorative icon ligatures");
+        assert!(snap_js.contains("device_pixel_ratio"), "snapshot JS must return CSS viewport metrics");
+
+        let loc = SemanticLocator::by_ref_id("el_7");
+        assert!(!loc.is_empty());
+        assert_eq!(loc.display_label(), "ref_id=el_7");
+        let resolve_js = build_resolve_locator_js(&loc, true, false).expect("build resolve js");
+        assert!(resolve_js.contains("\"ref_id\":\"el_7\""), "locator JSON must serialize ref_id");
+        assert!(resolve_js.contains("window.__fabushiSnapshot"), "resolver must lookup ref_id map first");
+        assert!(resolve_js.contains("isInActiveOverlay"), "resolver must prefer active overlay candidates");
+        assert!(resolve_js.contains("isInViewport"), "resolver must avoid unnecessary scrollIntoView");
     }
 }
 

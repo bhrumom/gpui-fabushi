@@ -332,6 +332,33 @@ impl RowHeightCache {
         self.dirty = false;
     }
 
+    /// O(1) prefix-sum update when only the tail message changed (e.g., live bot streaming).
+    /// Falls back to a full rebuild if the cache is dirty or its length no longer matches.
+    pub fn update_last_row_height(&mut self, messages: &[MessageItemModel]) {
+        let Some(last) = messages.last() else {
+            self.prefix_sums.clear();
+            self.total_height = 0.0;
+            self.dirty = false;
+            return;
+        };
+        if self.dirty || self.prefix_sums.len() != messages.len() {
+            self.rebuild_prefix_sums(messages);
+            return;
+        }
+        let last_idx = messages.len() - 1;
+        self.measured_heights.remove(&last.id);
+        let prev_sum = if last_idx > 0 {
+            self.prefix_sums[last_idx - 1]
+        } else {
+            0.0
+        };
+        let attached_prev = compute_attachment(messages, last_idx).0;
+        let h = Self::estimate_row_height(last, attached_prev);
+        let next_total = prev_sum + h;
+        self.prefix_sums[last_idx] = next_total;
+        self.total_height = next_total;
+    }
+
     pub fn visible_range(
         &self,
         scroll_top: f32,
@@ -2017,6 +2044,83 @@ impl ConversationStage {
         toggled
     }
 
+    /// Collapses all `AgentPlanCard` entries in `chat_id` (optionally excluding `except_msg_id`),
+    /// returning the list of message IDs whose collapsed state transitioned to `true`.
+    /// Mirrors OpenBot's single-active-plan UX where completed/older task checklists fold cleanly
+    /// into a compact summary row and can be re-persisted to SQLite.
+    pub fn collapse_agent_plan_cards_returning_ids(
+        &mut self,
+        chat_id: u64,
+        except_msg_id: Option<u64>,
+    ) -> Vec<u64> {
+        let mut changed_active = false;
+        let mut collapsed_ids: Vec<u64> = Vec::new();
+        let mut collapse_list = |list: &mut Vec<MessageItemModel>| -> bool {
+            let mut hit = false;
+            for msg in list.iter_mut() {
+                if except_msg_id == Some(msg.id) {
+                    continue;
+                }
+                if let MessageContent::AgentPlanCard(ref mut plan) = msg.content {
+                    if !plan.collapsed {
+                        plan.collapsed = true;
+                        hit = true;
+                        if !collapsed_ids.contains(&msg.id) {
+                            collapsed_ids.push(msg.id);
+                        }
+                    }
+                }
+            }
+            hit
+        };
+        if self.is_viewing_main_chat(chat_id) && collapse_list(&mut self.messages) {
+            changed_active = true;
+        }
+        if let Some(hist) = self.chat_histories.get_mut(&chat_id) {
+            let _ = collapse_list(hist);
+        }
+        if changed_active {
+            self.row_height_cache.mark_dirty();
+            self.row_height_cache.rebuild_prefix_sums(&self.messages);
+        }
+        collapsed_ids
+    }
+
+    /// Collapses all `AgentPlanCard` entries in `chat_id` (optionally excluding `except_msg_id`),
+    /// returning `true` if any card's collapsed state changed.
+    pub fn collapse_agent_plan_cards(&mut self, chat_id: u64, except_msg_id: Option<u64>) -> bool {
+        !self
+            .collapse_agent_plan_cards_returning_ids(chat_id, except_msg_id)
+            .is_empty()
+    }
+
+    /// Finds the most recent still-active (containing at least one non-`Completed` step)
+    /// `AgentPlanCard` from `sender_id` near the tail of `chat_id` so multi-turn continuations
+    /// update the existing live checklist in-place instead of spawning duplicate `任务 0/3` cards.
+    pub fn find_recent_active_plan_card(&self, chat_id: u64, sender_id: u64) -> Option<u64> {
+        let list: &[MessageItemModel] = if self.is_viewing_main_chat(chat_id) {
+            &self.messages
+        } else {
+            self.chat_histories.get(&chat_id)?.as_slice()
+        };
+        list.iter().rev().take(12).find_map(|msg| {
+            if msg.sender_id != sender_id {
+                return None;
+            }
+            if let MessageContent::AgentPlanCard(ref plan) = msg.content {
+                let has_incomplete = !plan.steps.is_empty()
+                    && plan
+                        .steps
+                        .iter()
+                        .any(|s| s.status != AgentPlanStepStatus::Completed);
+                if has_incomplete {
+                    return Some(msg.id);
+                }
+            }
+            None
+        })
+    }
+
     /// Inserts or updates a live collapsible OpenBot `任务 done/total` card in-place for a turn,
     /// preserving any user collapse state when updating steps.
     #[allow(clippy::too_many_arguments)]
@@ -2035,6 +2139,9 @@ impl ConversationStage {
             if let Some(existing) = list.iter_mut().find(|m| m.id == msg_id) {
                 if let MessageContent::AgentPlanCard(ref old_plan) = existing.content {
                     new_plan.collapsed = old_plan.collapsed;
+                    if !old_plan.plan_id.is_empty() {
+                        new_plan.plan_id = old_plan.plan_id.clone();
+                    }
                 }
                 existing.content = MessageContent::AgentPlanCard(new_plan.clone());
                 true
@@ -2059,6 +2166,7 @@ impl ConversationStage {
         };
         if self.is_viewing_main_chat(chat_id) {
             if !preserve_collapsed(&mut self.messages, &mut plan) {
+                self.collapse_agent_plan_cards(chat_id, Some(msg_id));
                 self.add_message(make_model(plan.clone()));
             } else {
                 let hist = self.chat_histories.entry(chat_id).or_default();
@@ -2075,6 +2183,11 @@ impl ConversationStage {
         } else {
             let hist = self.chat_histories.entry(chat_id).or_default();
             if !preserve_collapsed(hist, &mut plan) {
+                for m in hist.iter_mut() {
+                    if let MessageContent::AgentPlanCard(ref mut old) = m.content {
+                        old.collapsed = true;
+                    }
+                }
                 hist.push(make_model(plan));
             }
         }
@@ -2113,21 +2226,25 @@ impl ConversationStage {
             is_pinned: false,
         };
         if self.active_chat_id == Some(chat_id) {
-            if let Some(existing) = self.messages.iter_mut().find(|m| m.id == msg_id) {
-                existing.content = MessageContent::Text {
+            if let Some(pos) = self.messages.iter().rposition(|m| m.id == msg_id) {
+                self.messages[pos].content = MessageContent::Text {
                     text: text.clone(),
                     is_edited: false,
                 };
                 if let Some(hist) = self.chat_histories.get_mut(&chat_id) {
-                    if let Some(hm) = hist.iter_mut().find(|m| m.id == msg_id) {
+                    if let Some(hm) = hist.iter_mut().rev().find(|m| m.id == msg_id) {
                         hm.content = MessageContent::Text {
                             text,
                             is_edited: false,
                         };
                     }
                 }
-                self.row_height_cache.mark_dirty();
-                self.row_height_cache.rebuild_prefix_sums(&self.messages);
+                if pos + 1 == self.messages.len() {
+                    self.row_height_cache.update_last_row_height(&self.messages);
+                } else {
+                    self.row_height_cache.mark_dirty();
+                    self.row_height_cache.rebuild_prefix_sums(&self.messages);
+                }
                 if self.is_anchored_to_bottom {
                     self.scroll_to_bottom();
                 }
@@ -2136,7 +2253,7 @@ impl ConversationStage {
             }
         } else {
             let hist = self.chat_histories.entry(chat_id).or_default();
-            if let Some(hm) = hist.iter_mut().find(|m| m.id == msg_id) {
+            if let Some(hm) = hist.iter_mut().rev().find(|m| m.id == msg_id) {
                 hm.content = MessageContent::Text {
                     text,
                     is_edited: false,
@@ -3963,6 +4080,31 @@ impl ConversationStage {
     }
 }
 
+/// Computes a cosine-pulsed opacity in `[min_alpha, 1.0]` driven by wall time and schedules
+/// a low-power throttled view tick at `target_fps` (completely paused when window is unfocused),
+/// replacing continuous 60-120 Hz GPUI `.with_animation(...).repeat()` loops.
+pub(crate) fn compute_low_power_pulse_opacity(
+    now_ms: u64,
+    period_ms: u64,
+    min_alpha: f32,
+    target_fps: u32,
+    window: &Window,
+    cx: &mut App,
+) -> f32 {
+    if !window.is_window_active() && !window.is_window_hovered() {
+        return 1.0;
+    }
+    crate::components::bloub_avatar::live_avatar::schedule_throttled_window_frame(
+        window,
+        cx,
+        target_fps,
+    );
+    let p = period_ms.max(1);
+    let phase = ((now_ms % p) as f32) / (p as f32);
+    let wave = 0.5 - 0.5 * (phase * std::f32::consts::TAU).cos();
+    (min_alpha + (1.0 - min_alpha) * wave).clamp(0.0, 1.0)
+}
+
 impl Default for ConversationStage {
     fn default() -> Self {
         Self::new()
@@ -3971,6 +4113,11 @@ impl Default for ConversationStage {
 
 impl Render for ConversationStage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        for evicted in super::stage::cards::bot_assist_card::drain_evicted_assist_card_images() {
+            if std::sync::Arc::strong_count(&evicted) <= 1 {
+                let _ = window.drop_image(evicted);
+            }
+        }
         if self.focus_handle.is_none() {
             self.focus_handle = Some(cx.focus_handle());
         }
@@ -3988,8 +4135,8 @@ impl Render for ConversationStage {
 
         let viewport_h = self.effective_viewport_height();
         let raw_scroll_top = f32::from(-self.scroll_handle.offset().y).max(0.0);
-        let overscan_px = 600.0;
-        let (start_idx, end_idx) = if total_msgs <= 64 {
+        let overscan_px = 280.0;
+        let (start_idx, end_idx) = if total_msgs <= 24 {
             (0, total_msgs.saturating_sub(1))
         } else {
             let max_scroll_top = (self.row_height_cache.total_height + 60.0 - viewport_h).max(0.0);
@@ -4386,6 +4533,43 @@ impl Render for ConversationStage {
             })
         };
 
+        let stage_now = stage_now_ms();
+        let streaming_cursor_opacity = if self.streaming_bot_draft.is_some() {
+            compute_low_power_pulse_opacity(stage_now, 850, 0.25, 4, window, cx)
+        } else {
+            1.0
+        };
+        let thinking_presentation = self.resolve_thinking_presentation(stage_now as i64);
+        let active_room_live = (thinking_presentation == StageThinkingPresentation::RoomFloor)
+            .then(|| self.active_room_agent_state(stage_now as i64).cloned())
+            .flatten();
+        let channel_shimmer_opacity = if active_room_live.is_some() {
+            compute_low_power_pulse_opacity(stage_now, 2250, 0.55, 6, window, cx)
+        } else {
+            1.0
+        };
+        let bot_activity_shimmer_opacity = if thinking_presentation
+            == StageThinkingPresentation::BotActivity
+            && is_apple
+        {
+            let elapsed_secs = self
+                .bot_activity_started_at_ms
+                .map(|s| stage_now.saturating_sub(s) / 1000)
+                .unwrap_or(0);
+            let has_live_steps = !self.live_agent_steps.is_empty();
+            let act_layout = compute_agent_activity_layout(
+                true,
+                elapsed_secs,
+                !has_live_steps,
+                self.reduced_motion,
+            );
+            act_layout
+                .shimmer_active
+                .then(|| compute_low_power_pulse_opacity(stage_now, 2250, 0.48, 6, window, cx))
+        } else {
+            None
+        };
+
         let transcript = div()
             .relative()
             .flex_1()
@@ -4496,14 +4680,8 @@ impl Render for ConversationStage {
                             .text_size(px(13.5))
                             .font_weight(FontWeight::BOLD)
                             .text_color(accent_col)
-                            .child("▍")
-                            .with_animation(
-                                "streaming-bot-draft-cursor-pulse",
-                                Animation::new(Duration::from_millis(850))
-                                    .repeat()
-                                    .with_easing(pulsating_between(0.25, 1.0)),
-                                |d, delta| d.opacity(delta),
-                            );
+                            .opacity(streaming_cursor_opacity)
+                            .child("▍");
                         el.child(
                             div()
                                 .id("stage-streaming-bot-draft-bubble")
@@ -4560,13 +4738,7 @@ impl Render for ConversationStage {
                         )
                     })
                     .when_some(
-                        {
-                            let now_ms = stage_now_ms() as i64;
-                            (self.resolve_thinking_presentation(now_ms)
-                                == StageThinkingPresentation::RoomFloor)
-                                .then(|| self.active_room_agent_state(now_ms).cloned())
-                                .flatten()
-                        },
+                        active_room_live,
                         |el, live| {
                             let is_dark = self.palette.mode.is_dark();
                             let ob = self.palette.openbot_palette();
@@ -4583,7 +4755,7 @@ impl Render for ConversationStage {
                             let handoff_trail = live.format_handoff_trail(lang);
                             let elapsed_secs = self
                                 .bot_activity_started_at_ms
-                                .map(|s| stage_now_ms().saturating_sub(s) / 1000)
+                                .map(|s| stage_now.saturating_sub(s) / 1000)
                                 .unwrap_or(0);
                             let has_live_bot_activity = !self.bot_activity_state.is_empty()
                                 && !self.bot_activity_state.eq_ignore_ascii_case("idle");
@@ -4647,6 +4819,7 @@ impl Render for ConversationStage {
                                 .flex()
                                 .items_center()
                                 .gap(px(5.0))
+                                .opacity(channel_shimmer_opacity)
                                 .child(
                                     div()
                                         .text_size(px(13.0))
@@ -4667,14 +4840,7 @@ impl Render for ConversationStage {
                                             .text_color(ob.text_dim())
                                             .child(format!("{}:{:02}", elapsed_secs / 60, elapsed_secs % 60)),
                                     )
-                                })
-                                .with_animation(
-                                    "openbot-channel-activity-shimmer",
-                                    Animation::new(Duration::from_millis(2250))
-                                        .repeat()
-                                        .with_easing(pulsating_between(0.55, 1.0)),
-                                    |d, delta| d.opacity(delta),
-                                );
+                                });
                             el.child(
                                 div()
                                     .id("stage-sand-activity-line")
@@ -4712,8 +4878,7 @@ impl Render for ConversationStage {
                         },
                     )
                     .when(
-                        self.resolve_thinking_presentation(stage_now_ms() as i64)
-                            == StageThinkingPresentation::BotActivity,
+                        thinking_presentation == StageThinkingPresentation::BotActivity,
                         |el| {
                             let status_label = self.format_bot_activity_label();
                             if is_apple {
@@ -4724,7 +4889,7 @@ impl Render for ConversationStage {
                                 let seed = format!("bot_{}_{}", chat_id_val, self.chat_title);
                                 let elapsed_secs = self
                                     .bot_activity_started_at_ms
-                                    .map(|s| stage_now_ms().saturating_sub(s) / 1000)
+                                    .map(|s| stage_now.saturating_sub(s) / 1000)
                                     .unwrap_or(0);
                                 let has_live_steps = !self.live_agent_steps.is_empty();
                                 let act_layout = compute_agent_activity_layout(
@@ -4748,19 +4913,13 @@ impl Render for ConversationStage {
                                 );
                                 let steps_open = self.bot_activity_steps_expanded;
                                 let hover_bg = ob.hover();
-                                let shimmer_label: AnyElement = if act_layout.shimmer_active {
+                                let shimmer_label: AnyElement = if let Some(alpha) = bot_activity_shimmer_opacity {
                                     div()
                                         .text_size(px(13.0))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(ob.text_muted())
+                                        .opacity(alpha)
                                         .child(status_label)
-                                        .with_animation(
-                                            "openbot-agent-activity-shimmer",
-                                            Animation::new(Duration::from_millis(2250))
-                                                .repeat()
-                                                .with_easing(pulsating_between(0.48, 1.0)),
-                                            |d, delta| d.opacity(delta),
-                                        )
                                         .into_any_element()
                                 } else {
                                     div()
@@ -6117,4 +6276,99 @@ mod tests {
         group_stage.is_group_chat = true;
         assert!(group_stage.is_effective_group_chat());
     }
+
+    #[std::prelude::v1::test]
+    fn plan_card_auto_collapses_older_cards_and_reuses_recent_active_card() {
+        let mut stage = ConversationStage::new();
+        stage.set_chat(90, "Fabushi", "bot", "FA", 0x007CF7);
+
+        let plan_a = AgentPlanCardModel {
+            plan_id: "plan-a".into(),
+            title: Some("任务".into()),
+            steps: vec![
+                AgentPlanStepItem {
+                    id: "1".into(),
+                    text: "打开目标页面".into(),
+                    status: AgentPlanStepStatus::InProgress,
+                },
+                AgentPlanStepItem {
+                    id: "2".into(),
+                    text: "选择制作视频".into(),
+                    status: AgentPlanStepStatus::Pending,
+                },
+            ],
+            collapsed: false,
+        };
+        stage.upsert_agent_plan_card(90, 8001, 500, "Fabushi", "FA", 0x007CF7, "10:00", plan_a);
+        assert_eq!(stage.find_recent_active_plan_card(90, 500), Some(8001));
+        assert_eq!(stage.find_recent_active_plan_card(90, 999), None);
+
+        // Inserting a second distinct plan card auto-collapses the older plan card (single-active-plan).
+        let plan_b = AgentPlanCardModel {
+            plan_id: "plan-b".into(),
+            title: Some("任务".into()),
+            steps: vec![
+                AgentPlanStepItem {
+                    id: "1".into(),
+                    text: "步骤一".into(),
+                    status: AgentPlanStepStatus::Completed,
+                },
+                AgentPlanStepItem {
+                    id: "2".into(),
+                    text: "步骤二".into(),
+                    status: AgentPlanStepStatus::InProgress,
+                },
+            ],
+            collapsed: false,
+        };
+        stage.upsert_agent_plan_card(90, 8002, 500, "Fabushi", "FA", 0x007CF7, "10:05", plan_b);
+        match &stage.messages[0].content {
+            MessageContent::AgentPlanCard(p) => {
+                assert!(p.collapsed, "older plan card must auto-collapse when a new plan card appears");
+            }
+            other => panic!("expected AgentPlanCard at 0, got {other:?}"),
+        }
+        match &stage.messages[1].content {
+            MessageContent::AgentPlanCard(p) => {
+                assert!(!p.collapsed, "newest active plan card stays expanded");
+            }
+            other => panic!("expected AgentPlanCard at 1, got {other:?}"),
+        }
+        assert_eq!(stage.find_recent_active_plan_card(90, 500), Some(8002));
+
+        // Turn completion collapses all active plan cards cleanly.
+        assert!(stage.collapse_agent_plan_cards(90, None));
+        assert!(!stage.collapse_agent_plan_cards(90, None), "second call is a no-op");
+        for m in &stage.messages {
+            if let MessageContent::AgentPlanCard(p) = &m.content {
+                assert!(p.collapsed);
+            }
+        }
+    }
+
+    #[std::prelude::v1::test]
+    fn row_height_cache_update_last_row_height_matches_full_rebuild() {
+        let mut stage = ConversationStage::new();
+        stage.set_chat(91, "Perf", "bot", "PF", 0x007CF7);
+        stage.add_incoming_message(1, "hello");
+        stage.add_incoming_message(2, "short");
+
+        let mut fast = RowHeightCache::new();
+        fast.rebuild_prefix_sums(&stage.messages);
+
+        // Simulate streaming token growth on the tail message.
+        if let Some(last) = stage.messages.last_mut() {
+            last.content = MessageContent::Text {
+                text: "Line 1\nLine 2\nLine 3\nLine 4\nLine 5\nLine 6\nLine 7\nLine 8".to_string(),
+                is_edited: false,
+            };
+        }
+        fast.update_last_row_height(&stage.messages);
+
+        let mut reference = RowHeightCache::new();
+        reference.rebuild_prefix_sums(&stage.messages);
+        assert_eq!(fast.prefix_sums, reference.prefix_sums);
+        assert_eq!(fast.total_height, reference.total_height);
+    }
 }
+

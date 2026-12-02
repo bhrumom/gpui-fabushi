@@ -318,6 +318,7 @@ impl BrowserSessionBackend for LiveSyncMockBackend {
                 text_excerpt: "微信公众平台扫码登录".to_string(),
                 interactive_elements: Vec::new(),
                 redacted_field_count: 0,
+                ..Default::default()
             })
         })
     }

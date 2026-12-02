@@ -43,6 +43,10 @@ impl TabRenderMode {
     pub(crate) fn is_awake(self) -> bool {
         !matches!(self, Self::Hidden { .. })
     }
+
+    pub(crate) fn is_visible(self) -> bool {
+        matches!(self, Self::Visible)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,10 +153,10 @@ fn apply_render_effect(
                 );
             }
             t.awake.store(true, Ordering::Release);
-            let fps = if crate::input_fps::is_boosted(id) {
-                crate::input_fps::AGENT_INPUT_FPS.max(crate::input_fps::pane_fps())
-            } else {
+            let fps = if visible {
                 crate::input_fps::pane_fps()
+            } else {
+                crate::input_fps::AGENT_INPUT_FPS
             };
             t.host.set_windowless_frame_rate(fps);
             t.host.was_hidden(0);
@@ -164,6 +168,8 @@ fn apply_render_effect(
             unfreeze.then_some(false)
         }
         RenderModeEffect::BecameVisible => {
+            crate::input_fps::clear(id);
+            t.host.set_windowless_frame_rate(crate::input_fps::pane_fps());
             if focused {
                 t.host.set_focus(1);
             }
@@ -172,6 +178,8 @@ fn apply_render_effect(
             None
         }
         RenderModeEffect::BecameBackground => {
+            crate::input_fps::clear(id);
+            t.host.set_windowless_frame_rate(crate::input_fps::AGENT_INPUT_FPS);
             if !t.is_popup {
                 t.host.set_focus(0);
             }
@@ -581,8 +589,13 @@ impl EngineManager {
                     existing.host.set_focus(i32::from(id == tab_id));
                 }
             }
-        } else if self.lifecycle_mode == LifecycleMode::Legacy {
-            self.visible_tabs.remove(&tab_id);
+        } else {
+            if let Some(t) = self.tabs.get(&tab_id) {
+                t.host.set_windowless_frame_rate(crate::input_fps::AGENT_INPUT_FPS);
+            }
+            if self.lifecycle_mode == LifecycleMode::Legacy {
+                self.visible_tabs.remove(&tab_id);
+            }
         }
         self.sync_tab_visibility();
     }

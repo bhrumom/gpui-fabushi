@@ -1,5 +1,48 @@
 [
   {
+    "version": "2.1.26",
+    "date": "2026-12-02",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.1.26",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "improved",
+          "items": [
+            "全面升级内置浏览器 AI 自动化为「DOM 控件优先」架构（同步覆盖 CEF/CDP 与 macOS WKWebView）：支持穿透 Shadow DOM 与同源 iframe、自动识别 Angular Material / Radix / MUI / Popover 弹层菜单与 `[overlay]` 优先级排序、剔除图标字形连字噪声、为每个交互控件建立零 DOM 污染的 `ref_id` 快速直达定位表，并新增 `browser_hover` 悬停工具、5 点穿透命中检测与 Retina 截图 CSS 视口换算说明，彻底解决复杂网页（如 Gemini 工具菜单选择「制作视频」）盲点截图误选的问题。",
+            "极致优化运行期功耗与发热表现（同步发布浏览器引擎 Revision 4）：CEF macOS 主循环与离屏帧率大幅降载（最高 60 FPS，后台 AI 自动化标签锁定 15 FPS，空闲 4 Hz，6 秒无 CDP 活动自动释放唤醒租约，浏览器工作区隐藏或遮挡时自动冻结离屏渲染）；桌面端移除 3 处 60–120Hz 持续动画循环、新增富文本解析与气泡测宽缓存、流式行高 O(1) 尾部更新、AppShell 脏检查门控、头像量化帧缓存（活跃 15 FPS / 后台 8 FPS）并修复浏览器预览帧与辅助卡片 GPU 纹理泄漏；Agent 监视器改为事件驱动与自适应退避轮询。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "对齐 OpenBot 单任务卡片体验，解决每发一条消息就反复弹出「任务 0/3」卡片的刷屏问题：仅在包含 3 步及以上独立阶段的多步任务中创建任务清单；同一持续任务在多轮对话中就地复用当前活跃卡片；新建任务卡片或回合结束/中断时自动折叠旧卡片并持久化折叠状态，并在新回合自动清理已完成的旧待办。",
+            "修复发送图片、相册、动图与文档消息附带说明文字时气泡底部出现大面积空白的布局缺陷：为所有媒体类气泡计算显式确定宽度并约束内部容器与说明文本宽度，消除 GPUI Taffy Flex 布局按最小宽度错误折行预留高度的问题。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "improved",
+          "items": [
+            "Upgraded built-in browser AI automation to a DOM-first architecture across both CEF/CDP and macOS WKWebView: pierces open Shadow DOM and same-origin iframes, prioritizes active overlay/popover menu items (`[overlay]`), strips icon font ligature noise, binds non-invasive `ref_id` handles (`window.__fabushiSnapshot`), adds `browser_hover` plus 5-point hit-testing with synthetic click fallback, and reports CSS viewport dimensions alongside Retina screenshots so agents click exact controls directly instead of guessing from screenshots.",
+            "Comprehensive active-workload power and thermal optimization (with Browser Engine Revision 4): reduced CEF macOS run-loop and off-screen FPS ceilings (60 FPS cap visible, 15 FPS background agent tabs, 4 Hz idle, 6s auto-expiring unthrottled CDP lease, automatic hidden/occluded workspace throttling); removed continuous 60–120 Hz GPUI `.with_animation().repeat()` loops, added bounded rich-text and bubble-width caches, O(1) streaming tail row-height updates, AppShell observer dirty gating, quantized plush avatar pose caching (15 FPS active / 8 FPS passive), fixed preview/assist GPU texture leaks, and made Agent watch runtime event-driven with adaptive poll backoff."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Aligned task checklist cards with OpenBot's single-active-plan UX to eliminate per-message `Task 0/3` spam: checklists are now reserved for genuine multi-step tasks (3+ milestones), follow-up turns reuse the active plan card in place, completed/older checklists auto-collapse on turn completion or when superseded (persisted to SQLite), and finished todos are pruned at turn start.",
+            "Fixed excessive empty vertical whitespace beneath captions in photo, video, album, animation, and document message bubbles by assigning explicit definite widths to media bubbles and constraining inner caption wrappers so GPUI's Taffy flex layout never measures captions at minimum bubble width."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.1.25",
     "date": "2026-12-02",
     "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.1.25",

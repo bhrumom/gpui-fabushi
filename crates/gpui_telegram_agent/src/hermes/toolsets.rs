@@ -1360,7 +1360,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "todo_write",
             ToolsetId::Todo,
-            "Update or replace the structured session task checklist.",
+            "Update or replace the structured session task checklist. ONLY use for genuinely complex multi-phase tasks (3+ distinct milestones across multiple tool calls); NEVER call for simple replies, single-target checks, brief follow-up turns, or trivial actions.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1394,7 +1394,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "plan_create",
             ToolsetId::Planning,
-            "Create a structured implementation plan with ordered steps and optional todo sync.",
+            "Create a structured implementation plan with ordered steps and optional todo sync. ONLY use when a task truly requires multi-phase coordination (3+ milestones); skip for simple questions or single-step follow-ups.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1557,7 +1557,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "browser_snapshot",
             ToolsetId::Browser,
-            "Capture a redacted DOM accessibility/text snapshot of the active built-in browser session (password/OTP input values are forced to [REDACTED]).",
+            "Capture a live DOM interactive control & accessibility snapshot (with Shadow DOM/iframe piercing, overlay/menu items prioritized at the top, stable `ref_id`s like `e1`/`e2`, and CSS viewport metrics). Password/OTP values are forced to [REDACTED]. Always call this first (and after opening any dropdown/menu/dialog) before clicking or typing.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1572,19 +1572,21 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "browser_click",
             ToolsetId::Browser,
-            "Click an element by semantic locator (test_id, aria_label, role, text_anchor, name_attr), CSS selector, or page coordinates in the active browser session.",
+            "Click a DOM element in the active browser session. ALWAYS prefer `ref_id` from the latest `browser_snapshot` (fastest and most accurate, especially for open dropdowns/menus/overlays), or semantic locators (`text_anchor`/`text`, `role`, `aria_label`, `test_id`, `name_attr`, `selector`). Only pass CSS viewport coordinates (`x`, `y`) as a last resort when no DOM control exists.",
             json!({
                 "type": "object",
                 "properties": {
                     "session_id": { "type": "string" },
+                    "ref_id": { "type": "string", "description": "Preferred element reference from latest browser_snapshot (e.g. 'e1', 'e2')" },
                     "selector": { "type": "string" },
                     "test_id": { "type": "string" },
                     "aria_label": { "type": "string" },
                     "role": { "type": "string" },
                     "text_anchor": { "type": "string" },
+                    "text": { "type": "string", "description": "Alias for text_anchor" },
                     "name_attr": { "type": "string" },
-                    "x": { "type": "number" },
-                    "y": { "type": "number" },
+                    "x": { "type": "number", "description": "Last-resort CSS viewport X coordinate (not Retina image pixels)" },
+                    "y": { "type": "number", "description": "Last-resort CSS viewport Y coordinate (not Retina image pixels)" },
                     "cdp_url": { "type": "string" }
                 }
             }),
@@ -1592,14 +1594,39 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             false,
         ),
         HermesToolSpec::new(
+            "browser_hover",
+            ToolsetId::Browser,
+            "Move the pointer over a DOM element (by `ref_id` from `browser_snapshot`, semantic locator, CSS selector, or CSS viewport `x`/`y`) to reveal hover menus, tooltips, or submenus without clicking.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "ref_id": { "type": "string", "description": "Preferred element reference from latest browser_snapshot (e.g. 'e1')" },
+                    "selector": { "type": "string" },
+                    "test_id": { "type": "string" },
+                    "aria_label": { "type": "string" },
+                    "role": { "type": "string" },
+                    "text_anchor": { "type": "string" },
+                    "text": { "type": "string", "description": "Alias for text_anchor" },
+                    "name_attr": { "type": "string" },
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "cdp_url": { "type": "string" }
+                }
+            }),
+            ToolRiskLevel::Low,
+            false,
+        ),
+        HermesToolSpec::new(
             "browser_type",
             ToolsetId::Browser,
-            "Type non-secret text into a focused or selected element in the active browser session (refuses password/OTP fields; use vault_request_card / vault_fill for credentials).",
+            "Type non-secret text into a focused or selected element (prefer `ref_id` from `browser_snapshot` or semantic locator) in the active browser session (refuses password/OTP fields; use vault_request_card / vault_fill for credentials).",
             json!({
                 "type": "object",
                 "properties": {
                     "session_id": { "type": "string" },
                     "text": { "type": "string" },
+                    "ref_id": { "type": "string", "description": "Preferred element reference from latest browser_snapshot" },
                     "selector": { "type": "string" },
                     "test_id": { "type": "string" },
                     "aria_label": { "type": "string" },
@@ -1618,7 +1645,7 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "browser_screenshot",
             ToolsetId::Browser,
-            "Capture a crisp PNG screenshot of the active synchronized built-in browser session and refresh the live preview card in chat (do not open saved PNG files via shell/Preview).",
+            "Capture a visual PNG screenshot of the active browser session (also returns `viewport_width`, `viewport_height`, `device_pixel_ratio`, and `image_width`/`image_height`). Prefer `browser_snapshot` + `ref_id` for clicking/typing; reserve screenshots for visual inspection or canvas/custom controls (do not open saved PNG files via shell/Preview).",
             json!({
                 "type": "object",
                 "properties": {
@@ -1666,16 +1693,18 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "browser_wait_for",
             ToolsetId::Browser,
-            "Wait until an element matching a semantic locator or CSS selector appears in the active browser session.",
+            "Wait until an element matching a `ref_id`, semantic locator, or CSS selector appears in the active browser session.",
             json!({
                 "type": "object",
                 "properties": {
                     "session_id": { "type": "string" },
+                    "ref_id": { "type": "string" },
                     "selector": { "type": "string" },
                     "test_id": { "type": "string" },
                     "aria_label": { "type": "string" },
                     "role": { "type": "string" },
                     "text_anchor": { "type": "string" },
+                    "text": { "type": "string" },
                     "name_attr": { "type": "string" },
                     "timeout_ms": { "type": "integer", "minimum": 50, "maximum": 30000 },
                     "cdp_url": { "type": "string" }
@@ -1687,16 +1716,18 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
         HermesToolSpec::new(
             "browser_extract_text",
             ToolsetId::Browser,
-            "Extract visible text from a non-sensitive element matching a semantic locator or CSS selector in the active browser session.",
+            "Extract visible text from a non-sensitive element matching a `ref_id`, semantic locator, or CSS selector in the active browser session.",
             json!({
                 "type": "object",
                 "properties": {
                     "session_id": { "type": "string" },
+                    "ref_id": { "type": "string" },
                     "selector": { "type": "string" },
                     "test_id": { "type": "string" },
                     "aria_label": { "type": "string" },
                     "role": { "type": "string" },
                     "text_anchor": { "type": "string" },
+                    "text": { "type": "string" },
                     "name_attr": { "type": "string" },
                     "output_key": { "type": "string" },
                     "cdp_url": { "type": "string" }

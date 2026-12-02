@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use crate::theme::{tg_icon, IconName, TdesktopThemePalette};
 use crate::i18n::tr_key_or;
 use super::entities::{
-    parse_rich_blocks, push_sanitized_no_breaks, DiffEntityKind, RichBlock, RichEntity,
+    parse_rich_blocks_cached, push_sanitized_no_breaks, DiffEntityKind, RichBlock, RichEntity,
     StyledSegment,
 };
 use super::openbot_stage_chrome::{
@@ -76,7 +76,7 @@ pub fn render_rich_message_body_with_selection<V: 'static>(
     on_action: impl Fn(&mut V, RichTextAction, &mut Context<V>) + Clone + 'static,
 ) -> AnyElement {
     let is_apple_out = palette.is_apple_style() && is_outgoing;
-    let blocks = parse_rich_blocks(text, explicit_entities);
+    let blocks = parse_rich_blocks_cached(text, explicit_entities);
     let font_px = palette.scaled_px(palette.font_size_px as f32);
     let body_line_h = if palette.is_apple_style() {
         (font_px * 1.48).round().max(font_px + 7.0)
@@ -85,7 +85,7 @@ pub fn render_rich_message_body_with_selection<V: 'static>(
     };
     let mut col = div().flex().flex_col().gap(px(if palette.is_apple_style() { 4.0 } else { 3.0 })).w_full().min_w(px(0.0));
 
-    for (block_idx, block) in blocks.into_iter().enumerate() {
+    for (block_idx, block) in blocks.as_ref().clone().into_iter().enumerate() {
         match block {
             RichBlock::Paragraph(segs) => {
                 col = col.child(render_inline_segments(

@@ -2146,6 +2146,7 @@ mod tests {
                 text_excerpt: self.snapshot_text.lock().clone(),
                 interactive_elements: Vec::new(),
                 redacted_field_count: 0,
+                ..Default::default()
             })
         }
         async fn eval_js(&self, _script: &str) -> Result<Value, BotBrowserError> {
@@ -2456,6 +2457,7 @@ mod tests {
                     selector: "#f_nonhint".into(),
                     frame_origin: None,
                     rect: None,
+                    ..Default::default()
                 },
                 DomNodeSnapshot {
                     ref_id: "n2".into(),
@@ -2473,9 +2475,11 @@ mod tests {
                     selector: "#note".into(),
                     frame_origin: None,
                     rect: None,
+                    ..Default::default()
                 },
             ],
             redacted_field_count: 0,
+            ..Default::default()
         };
         redact_snapshot_for_observation(&mut snap);
         assert_eq!(snap.url, "https://example.com/form?api_key=[REDACTED]&zipcode=10001#top");

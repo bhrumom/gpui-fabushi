@@ -159,18 +159,28 @@ impl<V: Clone> BoundedCache<V> {
     }
 
     fn insert(&mut self, key: String, value: V) {
+        let _ = self.insert_returning_evicted(key, value);
+    }
+
+    fn insert_returning_evicted(&mut self, key: String, value: V) -> Vec<V> {
+        let mut evicted = Vec::new();
         if let Some(pos) = self.order.iter().position(|k| k == &key) {
             self.order.remove(pos);
         }
-        self.entries.insert(key.clone(), value);
+        if let Some(prev) = self.entries.insert(key.clone(), value) {
+            evicted.push(prev);
+        }
         self.order.push_back(key);
         while self.entries.len() > self.limit {
             if let Some(oldest) = self.order.pop_front() {
-                self.entries.remove(&oldest);
+                if let Some(old_val) = self.entries.remove(&oldest) {
+                    evicted.push(old_val);
+                }
             } else {
                 break;
             }
         }
+        evicted
     }
 }
 
@@ -3100,6 +3110,104 @@ pub fn cached_static_plush_render_image(
     let rendered = rgba_to_gpui_render_image(rgba);
     cache.lock().insert(key, rendered.clone());
     rendered
+}
+
+/// Computes a quantized visual-pose hash of `PlushFrameSample` so periodic working/breathing/sleep
+/// avatar cycles reuse cached `RenderImage` textures instead of re-compositing RGBA buffers on
+/// CPU and re-uploading Metal textures every frame.
+fn plush_pose_signature(sample: &PlushFrameSample, pixel_size: u32) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    sample.character.as_ref().map(std::mem::discriminant).hash(&mut h);
+    std::mem::discriminant(&sample.shape).hash(&mut h);
+    std::mem::discriminant(&sample.state).hash(&mut h);
+    std::mem::discriminant(&sample.expression).hash(&mut h);
+    sample.ink_hex.hash(&mut h);
+    sample.avant_body_asset.hash(&mut h);
+    sample.apres_body_asset.hash(&mut h);
+    sample.notify_color.hash(&mut h);
+    pixel_size.hash(&mut h);
+    ((sample.body_alpha * 32.0).round() as i32).hash(&mut h);
+    ((sample.breath_sy * 120.0).round() as i32).hash(&mut h);
+    ((sample.eye_scale * 50.0).round() as i32).hash(&mut h);
+    std::mem::discriminant(&sample.transition_sample.corps).hash(&mut h);
+    sample.transition_sample.fini.hash(&mut h);
+    sample.transition_sample.bascule.hash(&mut h);
+    ((sample.transition_sample.sx * 32.0).round() as i32).hash(&mut h);
+    ((sample.transition_sample.sy * 32.0).round() as i32).hash(&mut h);
+    ((sample.transition_sample.melange * 32.0).round() as i32).hash(&mut h);
+    for eye in &sample.eyes {
+        ((eye.transform.open * 32.0).round() as i32).hash(&mut h);
+        ((eye.transform.alpha * 32.0).round() as i32).hash(&mut h);
+        eye.transform.culled.hash(&mut h);
+        for m in eye.transform.matrix {
+            ((m * 16.0).round() as i32).hash(&mut h);
+        }
+        ((eye.pad_opacity * 32.0).round() as i32).hash(&mut h);
+        ((eye.translate_x * 2.0).round() as i32).hash(&mut h);
+        ((eye.translate_y * 2.0).round() as i32).hash(&mut h);
+        eye.lid.is_some().hash(&mut h);
+        eye.closed_arc
+            .map(|a| ((a.opacity * 32.0).round() as i32, (a.bend_y * 4.0).round() as i32))
+            .hash(&mut h);
+    }
+    sample.busy_dots.len().hash(&mut h);
+    for b in &sample.busy_dots {
+        (
+            b.x.round() as i32,
+            b.y.round() as i32,
+            (b.size * 2.0).round() as i32,
+            (b.opacity * 16.0).round() as i32,
+        )
+            .hash(&mut h);
+    }
+    sample.sleep_zs.len().hash(&mut h);
+    for z in &sample.sleep_zs {
+        (
+            z.x.round() as i32,
+            z.y.round() as i32,
+            (z.opacity * 16.0).round() as i32,
+        )
+            .hash(&mut h);
+    }
+    sample
+        .notif_ball
+        .as_ref()
+        .map(|b| {
+            (
+                b.x.round() as i32,
+                b.y.round() as i32,
+                (b.size * 2.0).round() as i32,
+                (b.opacity * 16.0).round() as i32,
+            )
+        })
+        .hash(&mut h);
+    h.finish()
+}
+
+/// Returns a cached animated plush `RenderImage` keyed by quantized visual pose along with any
+/// evicted cache entries that the caller should release via `window.drop_image(...)` when their
+/// `Arc::strong_count` reaches 1.
+pub fn cached_animated_plush_render_image(
+    sample: &PlushFrameSample,
+    pixel_size: u32,
+) -> (Arc<gpui::RenderImage>, Vec<Arc<gpui::RenderImage>>) {
+    const MAX_ANIMATED_PLUSH_CACHE_ENTRIES: usize = 128;
+    static ANIMATED_PLUSH_CACHE: OnceLock<Mutex<BoundedCache<Arc<gpui::RenderImage>>>> =
+        OnceLock::new();
+    let cache = ANIMATED_PLUSH_CACHE
+        .get_or_init(|| Mutex::new(BoundedCache::new(MAX_ANIMATED_PLUSH_CACHE_ENTRIES)));
+    let sig = plush_pose_signature(sample, pixel_size);
+    let key = format!("{sig:016x}:{pixel_size}");
+    if let Some(hit) = cache.lock().get(&key) {
+        return (hit, Vec::new());
+    }
+    let rgba = composite_plush_rgba(sample, pixel_size);
+    let rendered = rgba_to_gpui_render_image(rgba);
+    let evicted = cache
+        .lock()
+        .insert_returning_evicted(key, rendered.clone());
+    (rendered, evicted)
 }
 
 fn cached_plush_render_image(sample: &PlushFrameSample, pixel_size: u32) -> Arc<gpui::RenderImage> {

@@ -1,13 +1,13 @@
 //! Full UTF-16 Message Entities & Rich Text Parser for Telegram Desktop ConversationStage.
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DiffEntityKind {
     Insert,
     Delete,
     Replace,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum EntityKind {
     Bold,
     Italic,
@@ -34,7 +34,7 @@ pub enum EntityKind {
     DiffReplace,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RichEntity {
     pub offset_utf16: usize,
     pub length_utf16: usize,
@@ -181,6 +181,58 @@ pub fn parse_rich_blocks(text: &str, explicit: &[RichEntity]) -> Vec<RichBlock> 
         return build_blocks_from_explicit(text, explicit);
     }
     parse_markdown_and_tokens(text)
+}
+
+/// Bounded cache for [`parse_rich_blocks`] keyed by `(hash(text, explicit), text.len(), explicit.len())`
+/// with exact content equality verification on hit. Prevents parsing the same message twice per frame
+/// (bubble width measurement + body rendering) and across repeated repaints.
+pub fn parse_rich_blocks_cached(
+    text: &str,
+    explicit: &[RichEntity],
+) -> std::sync::Arc<Vec<RichBlock>> {
+    use std::collections::hash_map::DefaultHasher;
+    use std::collections::HashMap;
+    use std::hash::{Hash, Hasher};
+    use std::sync::{Arc, OnceLock};
+
+    struct CachedRichEntry {
+        text: String,
+        explicit: Vec<RichEntity>,
+        blocks: Arc<Vec<RichBlock>>,
+    }
+
+    static RICH_BLOCK_CACHE: OnceLock<parking_lot::Mutex<HashMap<(u64, usize, usize), CachedRichEntry>>> =
+        OnceLock::new();
+
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    explicit.hash(&mut hasher);
+    let key = (hasher.finish(), text.len(), explicit.len());
+
+    let cache = RICH_BLOCK_CACHE.get_or_init(|| parking_lot::Mutex::new(HashMap::with_capacity(256)));
+    {
+        let guard = cache.lock();
+        if let Some(entry) = guard.get(&key) {
+            if entry.text == text && entry.explicit.as_slice() == explicit {
+                return Arc::clone(&entry.blocks);
+            }
+        }
+    }
+
+    let blocks = Arc::new(parse_rich_blocks(text, explicit));
+    let mut guard = cache.lock();
+    if guard.len() >= 512 {
+        guard.clear();
+    }
+    guard.insert(
+        key,
+        CachedRichEntry {
+            text: text.to_owned(),
+            explicit: explicit.to_vec(),
+            blocks: Arc::clone(&blocks),
+        },
+    );
+    blocks
 }
 
 fn build_blocks_from_explicit(text: &str, explicit: &[RichEntity]) -> Vec<RichBlock> {
@@ -1462,3 +1514,25 @@ pub fn parse_composer_markup_to_entities(
 pub fn strip_composer_formatting(raw: &str) -> String {
     parse_composer_markup_to_entities(raw).0
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_rich_blocks_cached_reuses_arc_on_repeated_input_and_differentiates_inputs() {
+        let text = "**Bold** and `code` with [link](https://example.com)";
+        let first = parse_rich_blocks_cached(text, &[]);
+        let second = parse_rich_blocks_cached(text, &[]);
+        assert!(
+            std::sync::Arc::ptr_eq(&first, &second),
+            "repeated calls with identical input must hit the bounded cache"
+        );
+        assert_eq!(&*first, &parse_rich_blocks(text, &[]));
+
+        let other = parse_rich_blocks_cached("Different message", &[]);
+        assert!(!std::sync::Arc::ptr_eq(&first, &other));
+        assert_ne!(&*first, &*other);
+    }
+}
+

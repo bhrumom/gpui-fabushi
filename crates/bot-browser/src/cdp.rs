@@ -17,7 +17,7 @@ use zeroize::Zeroizing;
 
 use crate::types::{
     BotBrowserError, BrowserCookie, BrowserSnapshot, DecryptedSecret, DomNodeSnapshot, ElementRect,
-    NormalizedClickPoint, NormalizedOrigin,
+    NormalizedClickPoint, NormalizedOrigin, ViewportMetrics,
 };
 
 const DEFAULT_CDP_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
@@ -544,6 +544,16 @@ impl CdpBridge {
         self.dispatch_mouse_click(x, y).await
     }
 
+    pub async fn hover_coords(&self, x: f64, y: f64) -> Result<Value, BotBrowserError> {
+        let _guard = self.acquire_public_guard()?;
+        self.transport
+            .send_command(
+                "Input.dispatchMouseEvent",
+                json!({ "type": "mouseMoved", "x": x, "y": y, "button": "none" }),
+            )
+            .await
+    }
+
     pub async fn insert_text(&self, text: &str) -> Result<Value, BotBrowserError> {
         let _guard = self.acquire_public_guard()?;
         self.transport
@@ -755,217 +765,7 @@ impl CdpBridge {
         root_selector: Option<&str>,
     ) -> Result<BrowserSnapshot, BotBrowserError> {
         let _guard = self.acquire_public_guard()?;
-
-        let root_json = match root_selector {
-            Some(sel) => serde_json::to_string(sel)
-                .map_err(|e| BotBrowserError::Cdp(format!("invalid root selector: {e}")))?,
-            None => "null".to_string(),
-        };
-
-        let script_template = r####"(() => {
-  const rootSel = __ROOT_SEL__;
-  const root = rootSel ? document.querySelector(rootSel) : (document.body || document.documentElement);
-  const pageUrl = String(window.location.href || "");
-  const pageOrigin = String(window.location.origin || "");
-  const title = String(document.title || "");
-
-  function cssPath(el) {
-    if (el.id) {
-      try { return "#" + CSS.escape(el.id); } catch (_) { return "#" + el.id; }
-    }
-    const tid = el.getAttribute("data-testid");
-    if (tid) {
-      return '[data-testid="' + String(tid).replace(/"/g, '\\"') + '"]';
-    }
-    const tag = (el.tagName || "div").toLowerCase();
-    const nm = el.getAttribute("name");
-    if (nm) {
-      return tag + '[name="' + String(nm).replace(/"/g, '\\"') + '"]';
-    }
-    const parts = [];
-    let cur = el;
-    while (cur && cur.nodeType === 1 && parts.length < 5) {
-      const t = cur.tagName.toLowerCase();
-      let idx = 1;
-      let sib = cur.previousElementSibling;
-      while (sib) {
-        if (sib.tagName === cur.tagName) idx++;
-        sib = sib.previousElementSibling;
-      }
-      parts.unshift(t + ":nth-of-type(" + idx + ")");
-      cur = cur.parentElement;
-    }
-    return parts.join(" > ");
-  }
-
-  function isSensitiveField(el) {
-    if (!el || el.nodeType !== 1) return false;
-    const inputType = String(el.getAttribute("type") || el.type || "").toLowerCase();
-    const ac = String(el.getAttribute("autocomplete") || "").toLowerCase();
-    const nm = String(el.getAttribute("name") || "").toLowerCase();
-    const eid = String(el.getAttribute("id") || "").toLowerCase();
-    const aria = String(el.getAttribute("aria-label") || "").toLowerCase();
-    const ph = String(el.getAttribute("placeholder") || "").toLowerCase();
-    const tid = String(el.getAttribute("data-testid") || "").toLowerCase();
-    const hay = [ac, nm, eid, aria, ph, tid].join(" ");
-    if (
-      inputType === "password" ||
-      ac.includes("password") ||
-      ac === "one-time-code" ||
-      hay.includes("password") ||
-      hay.includes("passwd") ||
-      hay.includes("passcode") ||
-      hay.includes("pwd") ||
-      hay.includes("totp") ||
-      hay.includes("one-time-code") ||
-      hay.includes("secret") ||
-      hay.includes("api_key") ||
-      hay.includes("apikey") ||
-      hay.includes("auth_token") ||
-      hay.includes("access_token") ||
-      hay.includes("ct0")
-    ) {
-      return true;
-    }
-    const tag = String(el.tagName || "").toLowerCase();
-    const isInputLike = tag === "input" || tag === "textarea" || el.getAttribute("contenteditable") === "true" || el.getAttribute("role") === "textbox";
-    if (isInputLike) {
-      return /(?:^|[^a-z0-9])(otp|token|pin)(?:[^a-z0-9]|$)/.test(hay);
-    }
-    return /(?:^|[^a-z0-9])(otp|auth_token|access_token)(?:[^a-z0-9]|$)/.test(hay);
-  }
-
-  function isHiddenOrIgnoredTag(el) {
-    if (!el || el.nodeType !== 1) return false;
-    const tag = String(el.tagName || "").toLowerCase();
-    if (tag === "script" || tag === "style" || tag === "noscript" || tag === "template" || tag === "svg") {
-      return true;
-    }
-    if (el.hidden || el.getAttribute("aria-hidden") === "true") return true;
-    return false;
-  }
-
-  function extractReadOnlyRedactedText(rootNode, maxChars) {
-    if (!rootNode) return "";
-    if (isSensitiveField(rootNode)) return "[REDACTED]";
-    if (typeof document.createTreeWalker !== "function" || typeof NodeFilter === "undefined") {
-      return String(rootNode.textContent || "").slice(0, maxChars);
-    }
-    const out = [];
-    let totalLen = 0;
-    const redactedAncestors = new WeakSet();
-    const walker = document.createTreeWalker(rootNode, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
-      acceptNode(node) {
-        if (node.nodeType === 1) {
-          if (isHiddenOrIgnoredTag(node)) return NodeFilter.FILTER_REJECT;
-          if (isSensitiveField(node)) {
-            redactedAncestors.add(node);
-            return NodeFilter.FILTER_ACCEPT;
-          }
-          return NodeFilter.FILTER_SKIP;
-        }
-        return NodeFilter.FILTER_ACCEPT;
-      }
-    });
-    let cur;
-    while ((cur = walker.nextNode())) {
-      if (totalLen >= maxChars) break;
-      if (cur.nodeType === 1) {
-        out.push("[REDACTED]");
-        totalLen += 11;
-        // Skip subtree of sensitive node without mutating DOM.
-        continue;
-      }
-      // Check whether any ancestor up to rootNode was marked sensitive.
-      let p = cur.parentElement;
-      let insideSensitive = false;
-      while (p && p !== rootNode) {
-        if (redactedAncestors.has(p) || isHiddenOrIgnoredTag(p)) {
-          insideSensitive = true;
-          break;
-        }
-        p = p.parentElement;
-      }
-      if (insideSensitive) continue;
-      const raw = String(cur.nodeValue || "").replace(/\s+/g, " ").trim();
-      if (!raw) continue;
-      out.push(raw);
-      totalLen += raw.length + 1;
-    }
-    return out.join("\n").slice(0, maxChars);
-  }
-
-  // Strictly read-only extraction: NEVER mutates live DOM Text nodes (which breaks streaming
-  // Angular/Lit/React SPAs like Gemini) and avoids forced synchronous `innerText` reflow storms.
-  let textExcerpt = root ? extractReadOnlyRedactedText(root, 12000) : "";
-
-  const candidates = root
-    ? Array.from(root.querySelectorAll('a, button, input, select, textarea, [data-testid], [role="button"], [role="link"], [role="textbox"], [role="tab"], [role="menuitem"], [role="checkbox"], [role="switch"], [contenteditable="true"]')).slice(0, 160)
-    : [];
-  let redactedCount = 0;
-  const leakedStrings = [];
-  const dpr = Number(window.devicePixelRatio || 1);
-  const interactive_elements = candidates.map((el, idx) => {
-    const sensitive = isSensitiveField(el);
-    if (sensitive) {
-      redactedCount += 1;
-      const sv = typeof el.value === "string" ? el.value.trim() : "";
-      if (sv.length >= 3) leakedStrings.push(sv);
-      const st = String(el.textContent || "").trim();
-      if (st.length >= 3) leakedStrings.push(st);
-    }
-    const rectRaw = typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
-    const rect = rectRaw ? {
-      x: Number(rectRaw.x || 0),
-      y: Number(rectRaw.y || 0),
-      width: Number(rectRaw.width || 0),
-      height: Number(rectRaw.height || 0),
-      device_pixel_ratio: dpr
-    } : null;
-    const frameOrigin = (el.ownerDocument && el.ownerDocument.location && el.ownerDocument.location.origin) || pageOrigin || null;
-    const rawVal = typeof el.value === "string" ? el.value : null;
-    const value = sensitive ? "[REDACTED]" : (rawVal !== null ? rawVal.slice(0, 500) : null);
-    const text = sensitive
-      ? "[REDACTED]"
-      : String(el.textContent || el.getAttribute("aria-label") || el.getAttribute("placeholder") || "").replace(/\s+/g, " ").trim().slice(0, 200);
-    return {
-      ref_id: "el_" + (idx + 1),
-      tag: String(el.tagName || "").toLowerCase(),
-      input_type: el.getAttribute("type") || (typeof el.type === "string" ? el.type : null),
-      name: el.getAttribute("name"),
-      id: el.getAttribute("id"),
-      aria_label: el.getAttribute("aria-label"),
-      placeholder: el.getAttribute("placeholder"),
-      test_id: el.getAttribute("data-testid"),
-      role: el.getAttribute("role"),
-      autocomplete: el.getAttribute("autocomplete"),
-      text,
-      value,
-      is_password: sensitive,
-      selector: cssPath(el),
-      frame_origin: frameOrigin,
-      rect
-    };
-  });
-
-  if (leakedStrings.length > 0 && textExcerpt) {
-    for (const s of leakedStrings) {
-      if (s && textExcerpt.includes(s)) {
-        textExcerpt = textExcerpt.split(s).join("[REDACTED]");
-      }
-    }
-  }
-
-  return JSON.stringify({
-    url: pageUrl,
-    origin: pageOrigin,
-    title,
-    text_excerpt: textExcerpt,
-    interactive_elements,
-    redacted_field_count: redactedCount
-  });
-})()"####;
-        let script = script_template.replace("__ROOT_SEL__", &root_json);
+        let script = build_capture_snapshot_js(root_selector)?;
 
         let res = self
             .transport
@@ -1399,6 +1199,7 @@ impl CdpBridge {
                 json!({ "type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1 }),
             )
             .await?;
+        tokio::time::sleep(Duration::from_millis(25)).await;
         self.transport
             .send_command(
                 "Input.dispatchMouseEvent",
@@ -1575,6 +1376,481 @@ fn default_true() -> bool {
     true
 }
 
+pub fn build_capture_snapshot_js(root_selector: Option<&str>) -> Result<String, BotBrowserError> {
+    let root_json = match root_selector {
+        Some(sel) => serde_json::to_string(sel)
+            .map_err(|e| BotBrowserError::Cdp(format!("invalid root selector: {e}")))?,
+        None => "null".to_string(),
+    };
+
+    let script_template = r####"(() => {
+  const rootSel = __ROOT_SEL__;
+  const root = rootSel ? document.querySelector(rootSel) : (document.body || document.documentElement);
+  const pageUrl = String(window.location.href || "");
+  const pageOrigin = String(window.location.origin || "");
+  const title = String(document.title || "");
+  const vw = Number(window.innerWidth || document.documentElement.clientWidth || 0);
+  const vh = Number(window.innerHeight || document.documentElement.clientHeight || 0);
+  const dpr = Number(window.devicePixelRatio || 1);
+
+  const CONTAINER_ROLES = new Set([
+    "menu", "menubar", "listbox", "dialog", "alertdialog", "region", "group", "list",
+    "navigation", "main", "tabpanel", "toolbar", "tree", "grid", "table", "application",
+    "presentation", "none", "form", "document", "banner", "contentinfo", "complementary",
+    "feed", "directory", "status", "log", "marquee", "timer", "note", "article", "section",
+    "rowgroup", "row"
+  ]);
+  const ACTIONABLE_ROLES = new Set([
+    "button", "link", "menuitem", "menuitemradio", "menuitemcheckbox", "option", "tab",
+    "textbox", "searchbox", "combobox", "checkbox", "radio", "switch", "treeitem",
+    "slider", "spinbutton"
+  ]);
+
+  function cssEscapeIdent(val) {
+    try {
+      if (window.CSS && typeof CSS.escape === "function") return CSS.escape(val);
+    } catch (_) {}
+    return String(val).replace(/[^a-zA-Z0-9_-]/g, "\\$&");
+  }
+
+  function isUniqueSelector(sel, el) {
+    if (!sel) return false;
+    try {
+      const scope = (el && typeof el.getRootNode === "function" ? el.getRootNode() : null) || document;
+      if (!scope || typeof scope.querySelectorAll !== "function") return false;
+      const list = scope.querySelectorAll(sel);
+      return list.length === 1 && list[0] === el;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function cssPath(el) {
+    if (!el || el.nodeType !== 1) return "";
+    if (el.id) {
+      const idSel = "#" + cssEscapeIdent(el.id);
+      if (isUniqueSelector(idSel, el)) return idSel;
+    }
+    const tid = el.getAttribute("data-testid");
+    if (tid) {
+      const tidSel = '[data-testid="' + String(tid).replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"]';
+      if (isUniqueSelector(tidSel, el)) return tidSel;
+    }
+    const tag = (el.tagName || "div").toLowerCase();
+    const nm = el.getAttribute("name");
+    if (nm) {
+      const nmSel = tag + '[name="' + String(nm).replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"]';
+      if (isUniqueSelector(nmSel, el)) return nmSel;
+    }
+    const parts = [];
+    let cur = el;
+    while (cur && cur.nodeType === 1 && parts.length < 16) {
+      const t = (cur.tagName || "div").toLowerCase();
+      if (cur !== el && cur.id) {
+        const ancIdSel = "#" + cssEscapeIdent(cur.id);
+        if (isUniqueSelector(ancIdSel, cur)) {
+          parts.unshift(ancIdSel);
+          const joinedWithId = parts.join(" > ");
+          if (isUniqueSelector(joinedWithId, el)) return joinedWithId;
+          break;
+        }
+      }
+      let idx = 1;
+      let sib = cur.previousElementSibling;
+      while (sib) {
+        if (sib.tagName === cur.tagName) idx++;
+        sib = sib.previousElementSibling;
+      }
+      parts.unshift(t + ":nth-of-type(" + idx + ")");
+      const candidate = parts.join(" > ");
+      if (isUniqueSelector(candidate, el)) return candidate;
+      if (t === "html") break;
+      cur = cur.parentElement;
+    }
+    return parts.join(" > ");
+  }
+
+  function isDecorativeIconNode(node) {
+    if (!node || node.nodeType !== 1) return false;
+    const tag = String(node.tagName || "").toLowerCase();
+    if (tag === "mat-icon" || tag === "svg" || tag === "script" || tag === "style" || tag === "noscript" || tag === "template") {
+      return true;
+    }
+    if (node.hidden || (typeof node.getAttribute === "function" && node.getAttribute("aria-hidden") === "true")) {
+      return true;
+    }
+    const cls = typeof node.className === "string" ? node.className : "";
+    if (cls && /(?:^|\s)(?:material-icons|material-symbols(?:-outlined|-rounded|-sharp)?|mat-icon|google-symbols|fa-[a-z0-9-]+)(?:\s|$)/.test(cls)) {
+      return true;
+    }
+    return false;
+  }
+
+  function cleanElementText(el) {
+    if (!el || el.nodeType !== 1) return "";
+    const parts = [];
+    const stack = [el];
+    let guard = 0;
+    while (stack.length > 0 && guard < 256) {
+      guard++;
+      const cur = stack.pop();
+      if (!cur) continue;
+      if (cur.nodeType === 3) {
+        const s = String(cur.nodeValue || "").replace(/\s+/g, " ").trim();
+        if (s) parts.push(s);
+        continue;
+      }
+      if (cur.nodeType !== 1) continue;
+      if (cur !== el && isDecorativeIconNode(cur)) continue;
+      if (cur.shadowRoot && cur.shadowRoot.childNodes) {
+        for (let i = cur.shadowRoot.childNodes.length - 1; i >= 0; i--) {
+          stack.push(cur.shadowRoot.childNodes[i]);
+        }
+      }
+      if (cur.childNodes) {
+        for (let i = cur.childNodes.length - 1; i >= 0; i--) {
+          stack.push(cur.childNodes[i]);
+        }
+      }
+    }
+    const joined = parts.join(" ").replace(/\s+/g, " ").trim();
+    if (joined) return joined;
+    return String(
+      el.getAttribute("aria-label") ||
+      el.getAttribute("title") ||
+      el.getAttribute("placeholder") ||
+      el.getAttribute("alt") ||
+      ""
+    ).replace(/\s+/g, " ").trim();
+  }
+
+  function isSensitiveField(el) {
+    if (!el || el.nodeType !== 1) return false;
+    const inputType = String(el.getAttribute("type") || el.type || "").toLowerCase();
+    const ac = String(el.getAttribute("autocomplete") || "").toLowerCase();
+    const nm = String(el.getAttribute("name") || "").toLowerCase();
+    const eid = String(el.getAttribute("id") || "").toLowerCase();
+    const aria = String(el.getAttribute("aria-label") || "").toLowerCase();
+    const ph = String(el.getAttribute("placeholder") || "").toLowerCase();
+    const tid = String(el.getAttribute("data-testid") || "").toLowerCase();
+    const hay = [ac, nm, eid, aria, ph, tid].join(" ");
+    if (
+      inputType === "password" ||
+      ac.includes("password") ||
+      ac === "one-time-code" ||
+      hay.includes("password") ||
+      hay.includes("passwd") ||
+      hay.includes("passcode") ||
+      hay.includes("pwd") ||
+      hay.includes("totp") ||
+      hay.includes("one-time-code") ||
+      hay.includes("secret") ||
+      hay.includes("api_key") ||
+      hay.includes("apikey") ||
+      hay.includes("auth_token") ||
+      hay.includes("access_token") ||
+      hay.includes("ct0")
+    ) {
+      return true;
+    }
+    const tag = String(el.tagName || "").toLowerCase();
+    const isInputLike = tag === "input" || tag === "textarea" || el.getAttribute("contenteditable") === "true" || el.getAttribute("role") === "textbox";
+    if (isInputLike) {
+      return /(?:^|[^a-z0-9])(otp|token|pin)(?:[^a-z0-9]|$)/.test(hay);
+    }
+    return /(?:^|[^a-z0-9])(otp|auth_token|access_token)(?:[^a-z0-9]|$)/.test(hay);
+  }
+
+  function isHiddenOrIgnoredTag(el) {
+    if (!el || el.nodeType !== 1) return false;
+    const tag = String(el.tagName || "").toLowerCase();
+    if (tag === "script" || tag === "style" || tag === "noscript" || tag === "template" || tag === "svg") {
+      return true;
+    }
+    if (el.hidden || el.getAttribute("aria-hidden") === "true") return true;
+    return false;
+  }
+
+  function extractReadOnlyRedactedText(rootNode, maxChars) {
+    if (!rootNode) return "";
+    if (isSensitiveField(rootNode)) return "[REDACTED]";
+    if (typeof document.createTreeWalker !== "function" || typeof NodeFilter === "undefined") {
+      return String(rootNode.textContent || "").slice(0, maxChars);
+    }
+    const out = [];
+    let totalLen = 0;
+    const redactedAncestors = new WeakSet();
+    const walker = document.createTreeWalker(rootNode, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+      acceptNode(node) {
+        if (node.nodeType === 1) {
+          if (isHiddenOrIgnoredTag(node)) return NodeFilter.FILTER_REJECT;
+          if (isSensitiveField(node)) {
+            redactedAncestors.add(node);
+            return NodeFilter.FILTER_ACCEPT;
+          }
+          return NodeFilter.FILTER_SKIP;
+        }
+        return NodeFilter.FILTER_ACCEPT;
+      }
+    });
+    let cur;
+    while ((cur = walker.nextNode())) {
+      if (totalLen >= maxChars) break;
+      if (cur.nodeType === 1) {
+        out.push("[REDACTED]");
+        totalLen += 11;
+        continue;
+      }
+      let p = cur.parentElement;
+      let insideSensitive = false;
+      while (p && p !== rootNode) {
+        if (redactedAncestors.has(p) || isHiddenOrIgnoredTag(p)) {
+          insideSensitive = true;
+          break;
+        }
+        p = p.parentElement;
+      }
+      if (insideSensitive) continue;
+      const raw = String(cur.nodeValue || "").replace(/\s+/g, " ").trim();
+      if (!raw) continue;
+      out.push(raw);
+      totalLen += raw.length + 1;
+    }
+    return out.join("\n").slice(0, maxChars);
+  }
+
+  function isElementVisible(el, rect) {
+    if (!el || el.nodeType !== 1) return false;
+    if (el.hidden || el.getAttribute("aria-hidden") === "true" || el.hasAttribute("inert")) return false;
+    try {
+      const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+      const style = win.getComputedStyle(el);
+      if (style && (style.display === "none" || style.visibility === "hidden" || style.visibility === "collapse" || style.opacity === "0")) {
+        return false;
+      }
+    } catch (_) {}
+    if (!rect || (rect.width <= 0 && rect.height <= 0)) return false;
+    return true;
+  }
+
+  function isInActiveOverlay(el) {
+    let cur = el;
+    let depth = 0;
+    while (cur && cur.nodeType === 1 && depth < 14) {
+      const role = String(cur.getAttribute("role") || "").toLowerCase();
+      if (role === "menu" || role === "menubar" || role === "listbox" || role === "dialog" || role === "alertdialog") {
+        return true;
+      }
+      if (cur.getAttribute("aria-modal") === "true") return true;
+      const tag = String(cur.tagName || "").toLowerCase();
+      if (tag === "dialog" && cur.hasAttribute("open")) return true;
+      try {
+        if (typeof cur.matches === "function" && cur.matches(
+          ".cdk-overlay-pane, .cdk-overlay-container, [data-radix-popper-content-wrapper], [data-floating-ui-portal], .MuiPopover-root, .MuiMenu-paper, .ant-dropdown, .ant-popover, .tippy-box, [popover]:popover-open"
+        )) {
+          return true;
+        }
+      } catch (_) {}
+      cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
+      depth++;
+    }
+    return false;
+  }
+
+  function isActionableCandidate(el) {
+    if (!el || el.nodeType !== 1) return false;
+    const tag = String(el.tagName || "").toLowerCase();
+    const role = String(el.getAttribute("role") || "").toLowerCase();
+    if (tag === "button" || tag === "input" || tag === "select" || tag === "textarea" || tag === "summary") {
+      return !(tag === "input" && String(el.getAttribute("type") || "").toLowerCase() === "hidden");
+    }
+    if (tag === "a" && (el.hasAttribute("href") || el.getAttribute("role") || el.getAttribute("tabindex") !== null)) {
+      return true;
+    }
+    const ce = el.getAttribute("contenteditable");
+    if (ce !== null && ce !== "false") return true;
+    if (ACTIONABLE_ROLES.has(role)) return true;
+    if (role && CONTAINER_ROLES.has(role)) return false;
+    if (el.hasAttribute("aria-haspopup") || el.hasAttribute("aria-expanded")) return true;
+    const ti = el.getAttribute("tabindex");
+    if (ti !== null && ti !== "-1") {
+      const txt = cleanElementText(el);
+      return txt.length > 0 && txt.length <= 200;
+    }
+    if (el.hasAttribute("data-testid")) {
+      const txt = cleanElementText(el);
+      return txt.length > 0 && txt.length <= 200;
+    }
+    return false;
+  }
+
+  const INTERACTIVE_SELECTOR =
+    'a, button, input, select, textarea, summary, [data-testid], [role="button"], [role="link"], [role="textbox"], [role="searchbox"], [role="tab"], [role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], [role="option"], [role="checkbox"], [role="radio"], [role="switch"], [role="combobox"], [role="treeitem"], [role="slider"], [role="spinbutton"], [aria-haspopup], [aria-expanded], [tabindex]:not([tabindex="-1"]), [contenteditable]:not([contenteditable="false"])';
+
+  const seen = new Set();
+  const collected = [];
+  let orderCounter = 0;
+
+  function collectFromRoot(container, ox, oy, depth) {
+    if (!container || depth > 4 || collected.length >= 900) return;
+    let matchedNodes = [];
+    try {
+      matchedNodes = Array.from(container.querySelectorAll(INTERACTIVE_SELECTOR));
+    } catch (_) {
+      matchedNodes = [];
+    }
+    for (const el of matchedNodes) {
+      if (seen.has(el)) continue;
+      seen.add(el);
+      if (!isActionableCandidate(el)) continue;
+      const rRaw = typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
+      if (!isElementVisible(el, rRaw)) continue;
+      const rx = Number(rRaw.x || 0) + ox;
+      const ry = Number(rRaw.y || 0) + oy;
+      const rw = Number(rRaw.width || 0);
+      const rh = Number(rRaw.height || 0);
+      const inVp = (vw <= 0 || vh <= 0) || (rx + rw > 0 && rx < vw && ry + rh > 0 && ry < vh);
+      const inOv = isInActiveOverlay(el);
+      const tier = inOv ? (inVp ? 0 : 1) : (inVp ? 2 : 3);
+      collected.push({
+        el,
+        ox,
+        oy,
+        tier,
+        order: orderCounter++,
+        inOv,
+        inVp,
+        rect: { x: rx, y: ry, width: rw, height: rh, device_pixel_ratio: dpr }
+      });
+      if (collected.length >= 900) break;
+    }
+
+    // Traverse open Shadow DOM roots and same-origin iframes
+    let allDesc = [];
+    try {
+      allDesc = Array.from(container.querySelectorAll("*"));
+    } catch (_) {
+      allDesc = [];
+    }
+    for (const node of allDesc) {
+      if (collected.length >= 900) break;
+      if (node.shadowRoot) {
+        collectFromRoot(node.shadowRoot, ox, oy, depth + 1);
+      }
+      if (String(node.tagName || "").toLowerCase() === "iframe") {
+        try {
+          const fdoc = node.contentDocument;
+          if (fdoc && fdoc.body) {
+            const fr = typeof node.getBoundingClientRect === "function" ? node.getBoundingClientRect() : { x: 0, y: 0 };
+            collectFromRoot(fdoc.body, ox + Number(fr.x || 0), oy + Number(fr.y || 0), depth + 1);
+          }
+        } catch (_) {}
+      }
+    }
+  }
+
+  // Strictly read-only extraction: NEVER mutates live DOM Text nodes (which breaks streaming
+  // Angular/Lit/React SPAs like Gemini) and avoids forced synchronous `innerText` reflow storms.
+  let textExcerpt = root ? extractReadOnlyRedactedText(root, 12000) : "";
+
+  if (root) {
+    collectFromRoot(root, 0, 0, 0);
+    // Also ensure active overlay portals appended directly under document.body are captured even when rootSel is narrowed.
+    if (rootSel && document.body && root !== document.body) {
+      try {
+        const portals = document.querySelectorAll('.cdk-overlay-container, [role="menu"], [role="listbox"], [role="dialog"], dialog[open], [popover]:popover-open');
+        for (const p of portals) {
+          collectFromRoot(p, 0, 0, 1);
+        }
+      } catch (_) {}
+    }
+  }
+
+  collected.sort((a, b) => (a.tier - b.tier) || (a.order - b.order));
+  const selectedItems = collected.slice(0, 220);
+
+  const prevRev = (window.__fabushiSnapshot && Number(window.__fabushiSnapshot.rev)) || 0;
+  const refMap = new Map();
+  let redactedCount = 0;
+  const leakedStrings = [];
+
+  const interactive_elements = selectedItems.map((item, idx) => {
+    const el = item.el;
+    const refId = "el_" + (idx + 1);
+    refMap.set(refId, { el, ox: item.ox, oy: item.oy });
+
+    const sensitive = isSensitiveField(el);
+    if (sensitive) {
+      redactedCount += 1;
+      const sv = typeof el.value === "string" ? el.value.trim() : "";
+      if (sv.length >= 3) leakedStrings.push(sv);
+      const st = String(el.textContent || "").trim();
+      if (st.length >= 3) leakedStrings.push(st);
+    }
+    const frameOrigin = (el.ownerDocument && el.ownerDocument.location && el.ownerDocument.location.origin) || pageOrigin || null;
+    const rawVal = typeof el.value === "string" ? el.value : null;
+    const value = sensitive ? "[REDACTED]" : (rawVal !== null ? rawVal.slice(0, 500) : null);
+    const text = sensitive ? "[REDACTED]" : cleanElementText(el).slice(0, 200);
+    const disabled = Boolean(el.disabled) || el.getAttribute("aria-disabled") === "true";
+    const expAttr = el.getAttribute("aria-expanded");
+    const expanded = expAttr === "true" ? true : (expAttr === "false" ? false : null);
+    const selAttr = el.getAttribute("aria-selected") || el.getAttribute("aria-checked") || el.getAttribute("aria-pressed");
+    const selected = selAttr === "true" ? true : (selAttr === "false" ? false : null);
+
+    return {
+      ref_id: refId,
+      tag: String(el.tagName || "").toLowerCase(),
+      input_type: el.getAttribute("type") || (typeof el.type === "string" ? el.type : null),
+      name: el.getAttribute("name"),
+      id: el.getAttribute("id"),
+      aria_label: el.getAttribute("aria-label"),
+      placeholder: el.getAttribute("placeholder"),
+      test_id: el.getAttribute("data-testid"),
+      role: el.getAttribute("role"),
+      autocomplete: el.getAttribute("autocomplete"),
+      text,
+      value,
+      is_password: sensitive,
+      selector: cssPath(el),
+      frame_origin: frameOrigin,
+      rect: item.rect,
+      in_overlay: item.inOv,
+      in_viewport: item.inVp,
+      disabled,
+      expanded,
+      selected
+    };
+  });
+
+  try {
+    window.__fabushiSnapshot = { rev: prevRev + 1, refs: refMap };
+  } catch (_) {}
+
+  if (leakedStrings.length > 0 && textExcerpt) {
+    for (const s of leakedStrings) {
+      if (s && textExcerpt.includes(s)) {
+        textExcerpt = textExcerpt.split(s).join("[REDACTED]");
+      }
+    }
+  }
+
+  return JSON.stringify({
+    url: pageUrl,
+    origin: pageOrigin,
+    title,
+    text_excerpt: textExcerpt,
+    interactive_elements,
+    redacted_field_count: redactedCount,
+    viewport: {
+      width: vw,
+      height: vh,
+      device_pixel_ratio: dpr
+    }
+  });
+})()"####;
+    Ok(script_template.replace("__ROOT_SEL__", &root_json))
+}
+
 #[derive(Deserialize)]
 struct RawBrowserSnapshot {
     #[serde(default)]
@@ -1589,6 +1865,8 @@ struct RawBrowserSnapshot {
     interactive_elements: Vec<RawDomNodeSnapshot>,
     #[serde(default)]
     redacted_field_count: usize,
+    #[serde(default)]
+    viewport: Option<ViewportMetrics>,
 }
 
 #[derive(Deserialize)]
@@ -1622,6 +1900,16 @@ struct RawDomNodeSnapshot {
     frame_origin: Option<String>,
     #[serde(default)]
     rect: Option<ElementRect>,
+    #[serde(default)]
+    in_overlay: bool,
+    #[serde(default)]
+    in_viewport: bool,
+    #[serde(default)]
+    disabled: bool,
+    #[serde(default)]
+    expanded: Option<bool>,
+    #[serde(default)]
+    selected: Option<bool>,
 }
 
 fn sanitize_snapshot(raw: RawBrowserSnapshot) -> BrowserSnapshot {
@@ -1670,6 +1958,11 @@ fn sanitize_snapshot(raw: RawBrowserSnapshot) -> BrowserSnapshot {
             selector: node.selector,
             frame_origin: node.frame_origin,
             rect: node.rect,
+            in_overlay: node.in_overlay,
+            in_viewport: node.in_viewport,
+            disabled: node.disabled,
+            expanded: node.expanded,
+            selected: node.selected,
         });
     }
 
@@ -1685,6 +1978,7 @@ fn sanitize_snapshot(raw: RawBrowserSnapshot) -> BrowserSnapshot {
         text_excerpt,
         interactive_elements: elements,
         redacted_field_count: redacted_count.max(raw.redacted_field_count),
+        viewport: raw.viewport,
     }
 }
 

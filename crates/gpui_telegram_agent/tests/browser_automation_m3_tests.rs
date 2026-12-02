@@ -379,6 +379,7 @@ impl BrowserSessionBackend for LiveHttpMockBackend {
                 selector: el["selector"].as_str().unwrap_or("").to_string(),
                 frame_origin: Some(origin.clone()),
                 rect: None,
+                ..Default::default()
             })
             .collect();
         Ok(BrowserSnapshot {
@@ -388,6 +389,7 @@ impl BrowserSessionBackend for LiveHttpMockBackend {
             text_excerpt: page["text_excerpt"].as_str().unwrap_or("").to_string(),
             interactive_elements: elements,
             redacted_field_count: 0,
+            ..Default::default()
         })
     }
 
@@ -1522,6 +1524,7 @@ impl RemediationBackend {
                 text_excerpt: "Clean page".to_string(),
                 interactive_elements: Vec::new(),
                 redacted_field_count: 0,
+                ..Default::default()
             }),
             extracted: SyncMutex::new("Clean extracted text".to_string()),
             cookies: SyncMutex::new(Vec::new()),
@@ -1918,6 +1921,7 @@ async fn test_m3_url_query_preservation_and_all_secret_leak_vectors_remediated()
                 selector: "#f_nonhint".into(),
                 frame_origin: None,
                 rect: None,
+                ..Default::default()
             },
             DomNodeSnapshot {
                 ref_id: "el_note".into(),
@@ -1935,9 +1939,11 @@ async fn test_m3_url_query_preservation_and_all_secret_leak_vectors_remediated()
                 selector: "#note".into(),
                 frame_origin: None,
                 rect: None,
+                ..Default::default()
             },
         ],
         redacted_field_count: 0,
+        ..Default::default()
     };
 
     let sess = host.browser_registry().register_active_backend(

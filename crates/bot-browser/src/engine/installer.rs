@@ -18,7 +18,7 @@ use crate::engine::engine_log::{Ended, is_reparse_or_symlink};
 /// CEF 156 build paired with `apps/browser-engine/Cargo.lock`.
 pub const CEF_VERSION: &str = "156.0.26";
 /// Engine wire/binary revision checked by packaging scripts (`package-linux.sh`, `package-release.sh`, `package-windows.ps1`).
-pub const ENGINE_REVISION: u32 = 3;
+pub const ENGINE_REVISION: u32 = 4;
 /// Approximate user-facing download size shown before the index gives the exact byte count.
 pub const ENGINE_DOWNLOAD_MB: u32 = 150;
 

@@ -196,6 +196,10 @@ struct InnerState {
     focused_tab: Option<u64>,
     /// User's currently viewed browser tab so opening background agent tabs never hides/freezes it.
     user_visible_tab: Option<u64>,
+    /// Whether the desktop browser pane is currently visible and unoccluded. When false, no tabs
+    /// are reported in `SetVisibleTabs` so Chromium throttles/sleeps hidden tabs (only actively
+    /// unthrottled agent tabs stay awake at 15 FPS).
+    ui_visible: bool,
     /// Tabs currently attached to the desktop `BrowserWorkspace` tab strip (exempt from idle reap).
     ui_attached_tabs: BTreeSet<u64>,
     /// Last known `(url, agent_driven)` of closed tabs so accidental/unexpected closes can resurrect.
@@ -260,6 +264,9 @@ impl InnerState {
     /// Computes the union of visible tabs (`user_visible_tab` + `focused_tab`) that exist on the
     /// engine so background agent tabs never steal visibility and freeze the user's viewed tab.
     fn compute_visible_tab_ids(&self) -> Vec<u64> {
+        if !self.ui_visible {
+            return Vec::new();
+        }
         let mut ids: Vec<u64> = Vec::with_capacity(2);
         for cand in [self.user_visible_tab, self.focused_tab].into_iter().flatten() {
             if self.tabs.iter().any(|t| t.id == cand && t.has_engine_tab) && !ids.contains(&cand) {
@@ -353,6 +360,7 @@ impl CefEngineHost {
                 tabs: Vec::new(),
                 focused_tab: None,
                 user_visible_tab: None,
+                ui_visible: true,
                 ui_attached_tabs: BTreeSet::new(),
                 last_known_tab_urls: HashMap::new(),
                 unthrottled_tabs: BTreeSet::new(),
@@ -2280,7 +2288,7 @@ impl CefEngineHost {
                 guard.pending_opens.push((tab_id, target_url.clone()));
             }
             let mut visible_ids = guard.compute_visible_tab_ids();
-            if connected && !visible_ids.contains(&tab_id) {
+            if connected && guard.ui_visible && !visible_ids.contains(&tab_id) {
                 visible_ids.push(tab_id);
             }
             let try_connect = !connected
@@ -2608,7 +2616,7 @@ impl CefEngineHost {
                 guard.focused_tab = Some(tab_id);
             }
             let mut visible_ids = guard.compute_visible_tab_ids();
-            if connected && !visible_ids.contains(&tab_id) {
+            if connected && guard.ui_visible && !visible_ids.contains(&tab_id) {
                 visible_ids.push(tab_id);
             }
             (
@@ -2680,25 +2688,62 @@ impl CefEngineHost {
         true
     }
 
+    /// Returns whether `tab_id` is currently held unthrottled for active agent automation.
+    pub fn is_tab_unthrottled(&self, tab_id: u64) -> bool {
+        self.inner
+            .lock()
+            .ok()
+            .is_some_and(|g| g.unthrottled_tabs.contains(&tab_id))
+    }
+
     /// Keeps a tab's CEF renderer awake and painting in the background (e.g. for agent automation
     /// tabs so screenshots and live previews render even before the browser side panel is opened).
     pub fn set_tab_unthrottled(&self, tab_id: u64, active: bool) {
-        if let Ok(mut guard) = self.inner.lock() {
+        let changed = if let Ok(mut guard) = self.inner.lock() {
             if active {
-                guard.unthrottled_tabs.insert(tab_id);
+                guard.unthrottled_tabs.insert(tab_id)
             } else {
-                guard.unthrottled_tabs.remove(&tab_id);
+                guard.unthrottled_tabs.remove(&tab_id)
             }
+        } else {
+            true
+        };
+        if !changed && !active {
+            return;
         }
         self.send(HostMsg::SetTabUnthrottled { tab_id, active });
         self.wake();
+    }
+
+    /// Updates whether the desktop browser split pane is visible and unoccluded. When `false`,
+    /// emits an empty `SetVisibleTabs` so CEF puts user tabs into low-power hidden mode (1 FPS +
+    /// `was_hidden(1)`), saving GPU and compositor CPU while the user works in chat.
+    pub fn set_ui_visible(&self, visible: bool) {
+        let maybe_visible_ids = if let Ok(mut guard) = self.inner.lock() {
+            if guard.ui_visible == visible {
+                return;
+            }
+            guard.ui_visible = visible;
+            Some(guard.compute_visible_tab_ids())
+        } else {
+            None
+        };
+        if let Some(tab_ids) = maybe_visible_ids {
+            self.send(HostMsg::SetVisibleTabs { tab_ids });
+            self.wake();
+        }
+    }
+
+    /// Requests Tier 2 Chromium Page Lifecycle freeze/unfreeze for a hidden tab.
+    pub fn freeze_tab(&self, tab_id: u64, frozen: bool) {
+        self.send(HostMsg::FreezeTab { tab_id, frozen });
     }
 
     pub fn focus_tab(&self, tab_id: u64) {
         self.touch_tab_user_activity(tab_id);
         let mut resend_resize: Option<(f32, f32, f32)> = None;
         let mut resend_zoom: Option<f64> = None;
-        let mut visible_ids: Vec<u64> = vec![tab_id];
+        let mut visible_ids: Vec<u64> = Vec::new();
         let mut tab_missing_with_history = false;
         if let Ok(mut guard) = self.inner.lock() {
             guard.user_visible_tab = Some(tab_id);
@@ -2727,9 +2772,9 @@ impl CefEngineHost {
             if !found && guard.last_known_tab_urls.contains_key(&tab_id) {
                 tab_missing_with_history = true;
             }
-            let computed = guard.compute_visible_tab_ids();
-            if !computed.is_empty() {
-                visible_ids = computed;
+            visible_ids = guard.compute_visible_tab_ids();
+            if guard.ui_visible && visible_ids.is_empty() {
+                visible_ids.push(tab_id);
             }
         }
         if tab_missing_with_history {

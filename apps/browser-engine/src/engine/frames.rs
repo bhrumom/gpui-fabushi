@@ -11,11 +11,11 @@ use cef::PaintElementType;
 use super::EngineManager;
 
 impl EngineManager {
-    /// Updates the display-matched off-screen frame rate on all live non-boosted tabs.
+    /// Updates the display-matched off-screen frame rate on all live visible non-boosted tabs.
     pub(super) fn set_frame_rate(&self, fps: u32) {
         let Some(clamped) = crate::input_fps::set_pane_fps(fps) else { return };
         for (&tab_id, t) in &self.tabs {
-            if t.render_mode.is_awake() && !crate::input_fps::is_boosted(tab_id) {
+            if t.render_mode.is_visible() && !crate::input_fps::is_boosted(tab_id) {
                 t.host.set_windowless_frame_rate(clamped);
             }
         }

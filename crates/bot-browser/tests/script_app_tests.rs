@@ -172,6 +172,7 @@ impl BrowserSessionBackend for LiveHttpTestBackend {
             text_excerpt: String::new(),
             interactive_elements: Vec::new(),
             redacted_field_count: 0,
+            ..Default::default()
         })
     }
     async fn eval_js(&self, _script: &str) -> Result<Value, BotBrowserError> {

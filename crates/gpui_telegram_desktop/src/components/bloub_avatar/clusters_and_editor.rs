@@ -33,8 +33,8 @@ use super::image_normalizer::{
 use super::plush_felt::*;
 use super::silhouettes::*;
 
-pub const AVATAR_FPS: u32 = 30;
-pub const BACKGROUND_AVATAR_FPS: u32 = 20;
+pub const AVATAR_FPS: u32 = 15;
+pub const BACKGROUND_AVATAR_FPS: u32 = 8;
 pub const PLUSH_BODY_SCALE: f32 = 1.15;
 pub const AVATAR_OPTICAL_BOX_RATIO: f32 = 1.28;
 pub const AVATAR_OPTICAL_OFFSET_RATIO: f32 = -0.14;

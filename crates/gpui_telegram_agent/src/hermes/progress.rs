@@ -164,7 +164,7 @@ pub fn parse_plan_steps_from_tool_result(
         }
     }
 
-    if steps.is_empty() {
+    if steps.len() < 2 {
         None
     } else {
         Some((title, steps))
@@ -323,6 +323,13 @@ pub fn human_step_label(tool_name: &str, arguments: &Value, is_zh: bool) -> (Str
                     "正在点击网页元素".to_string()
                 } else {
                     "Clicking on page".to_string()
+                }
+            }
+            "browser_hover" => {
+                if is_zh {
+                    "正在悬停网页元素".to_string()
+                } else {
+                    "Hovering on page".to_string()
                 }
             }
             "browser_type" | "browser_press_key" | "vault_fill" => {

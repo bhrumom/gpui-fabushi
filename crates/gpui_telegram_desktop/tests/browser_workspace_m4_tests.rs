@@ -609,6 +609,7 @@ impl BrowserSessionBackend for HttpBackedMockBrowserBackend {
                 text_excerpt: "mock dom".to_string(),
                 interactive_elements: Vec::new(),
                 redacted_field_count: 0,
+                ..Default::default()
             })
         })
     }
@@ -2429,6 +2430,7 @@ impl BrowserSessionBackend for AdversarialNavBackend {
                 text_excerpt: String::new(),
                 interactive_elements: Vec::new(),
                 redacted_field_count: 0,
+                ..Default::default()
             })
         })
     }

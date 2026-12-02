@@ -14,16 +14,18 @@ use std::time::{Duration, Instant};
 
 use cef::{BrowserHost, ImplBrowserHost};
 
-pub const MIN_PANE_FPS: i32 = 60;
-pub const MAX_PANE_FPS: i32 = 240;
-pub const AGENT_INPUT_FPS: i32 = 60;
+pub const MIN_PANE_FPS: i32 = 15;
+pub const DEFAULT_PANE_FPS: i32 = 60;
+pub const MAX_PANE_FPS: i32 = 60;
+pub const AGENT_INPUT_FPS: i32 = 15;
 const IDLE_AFTER: Duration = Duration::from_secs(1);
 
 /// Current display-matched pane FPS (0 = uninitialized, seeded lazily from the OS display).
 static PANE_FPS: AtomicI32 = AtomicI32::new(0);
 
 thread_local! {
-    static BOOSTED: RefCell<HashMap<u64, (Instant, BrowserHost)>> = RefCell::new(HashMap::new());
+    /// Per-tab boost entry: `(expires_at, host, restore_fps)`.
+    static BOOSTED: RefCell<HashMap<u64, (Instant, BrowserHost, i32)>> = RefCell::new(HashMap::new());
 }
 
 #[cfg(windows)]
@@ -39,16 +41,16 @@ fn query_default_fps() -> i32 {
     if ok && mode.dmDisplayFrequency >= MIN_PANE_FPS as u32 {
         mode.dmDisplayFrequency.clamp(MIN_PANE_FPS as u32, MAX_PANE_FPS as u32) as i32
     } else {
-        MIN_PANE_FPS
+        DEFAULT_PANE_FPS
     }
 }
 
 #[cfg(not(windows))]
 fn query_default_fps() -> i32 {
-    MIN_PANE_FPS
+    DEFAULT_PANE_FPS
 }
 
-/// Target windowless frame rate for normal browsing tabs (matches the display refresh rate).
+/// Target windowless frame rate for normal visible browsing tabs (capped at [`MAX_PANE_FPS`]).
 pub fn pane_fps() -> i32 {
     let cur = PANE_FPS.load(Ordering::Relaxed);
     if cur != 0 {
@@ -74,15 +76,22 @@ pub fn is_boosted(tab_id: u64) -> bool {
     BOOSTED.with(|b| b.borrow().contains_key(&tab_id))
 }
 
-/// An agent's input call for tab `tab_id` arrived.
-pub fn boost(tab_id: u64, host: &BrowserHost) {
-    let target = AGENT_INPUT_FPS.max(pane_fps());
+/// An agent's input call for tab `tab_id` arrived. Visible tabs run up to `pane_fps()`, while
+/// background-awake tabs stay capped at [`AGENT_INPUT_FPS`] (15 FPS) so off-screen automation
+/// never burns full 60-120 Hz Chromium Viz GPU bandwidth.
+pub fn boost(tab_id: u64, host: &BrowserHost, visible: bool) {
+    let target = if visible {
+        pane_fps().min(MAX_PANE_FPS)
+    } else {
+        AGENT_INPUT_FPS
+    };
+    let restore = target;
     BOOSTED.with(|b| {
         let mut b = b.borrow_mut();
         if !b.contains_key(&tab_id) {
             host.set_windowless_frame_rate(target);
         }
-        b.insert(tab_id, (Instant::now() + IDLE_AFTER, host.clone()));
+        b.insert(tab_id, (Instant::now() + IDLE_AFTER, host.clone(), restore));
     });
 }
 
@@ -94,15 +103,14 @@ pub fn clear(tab_id: u64) {
     });
 }
 
-/// Returns each tab whose agent input stopped to the pane's display-matched rate.
+/// Returns each tab whose agent input stopped to its visibility-appropriate rate.
 pub fn relax(now: Instant) {
-    let target = pane_fps();
     BOOSTED.with(|b| {
-        b.borrow_mut().retain(|_, (until, host)| {
+        b.borrow_mut().retain(|_, (until, host, restore_fps)| {
             if *until > now {
                 return true;
             }
-            host.set_windowless_frame_rate(target);
+            host.set_windowless_frame_rate(*restore_fps);
             false
         });
     });

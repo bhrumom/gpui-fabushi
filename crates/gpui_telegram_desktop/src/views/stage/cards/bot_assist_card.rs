@@ -84,11 +84,29 @@ pub fn cached_png_render_image(bytes: &[u8]) -> Option<Arc<gpui::RenderImage>> {
         })?;
 
     let mut guard = cache.lock();
-    if guard.len() >= 64 {
-        guard.pop_front();
+    if guard.len() >= 24 {
+        if let Some((_, _, evicted)) = guard.pop_front() {
+            evicted_assist_card_images().lock().push(evicted);
+        }
     }
     guard.push_back((key_hash, key_len, Arc::clone(&decoded)));
     Some(decoded)
+}
+
+fn evicted_assist_card_images() -> &'static Mutex<Vec<Arc<gpui::RenderImage>>> {
+    static EVICTED: OnceLock<Mutex<Vec<Arc<gpui::RenderImage>>>> = OnceLock::new();
+    EVICTED.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Drains evicted assist-card preview textures so the stage can call `window.drop_image(...)`
+/// and free Metal/GPU texture memory instead of leaking atlas slots.
+pub(crate) fn drain_evicted_assist_card_images() -> Vec<Arc<gpui::RenderImage>> {
+    let mut guard = evicted_assist_card_images().lock();
+    if guard.is_empty() {
+        Vec::new()
+    } else {
+        std::mem::take(&mut *guard)
+    }
 }
 
 /// Non-secret local card model embedded inside `MessageContent::LocalBotAssistCard`.

@@ -345,6 +345,7 @@ impl BrowserSessionBackend for LocalHttpBackend {
             text_excerpt: body,
             interactive_elements: Vec::new(),
             redacted_field_count: 0,
+            ..Default::default()
         })
     }
     async fn eval_js(&self, _script: &str) -> Result<Value, BotBrowserError> {

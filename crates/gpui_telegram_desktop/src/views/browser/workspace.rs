@@ -244,6 +244,18 @@ impl BrowserSessionBackend for SingleFlightNavBackend {
         self.inner.click_locator(locator)
     }
 
+    fn hover_locator<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        locator: &'life1 SemanticLocator,
+    ) -> NavBoxFuture<'async_trait, Result<ActionOutcome, BotBrowserError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.inner.hover_locator(locator)
+    }
+
     fn fill_locator<'life0, 'life1, 'life2, 'async_trait>(
         &'life0 self,
         locator: &'life1 SemanticLocator,
@@ -1076,6 +1088,14 @@ impl BrowserWorkspace {
         }
     }
 
+    fn sync_cef_visibility(&self, cx: &mut Context<Self>) {
+        let is_shown = self.workspace_visible && !self.is_workspace_occluded();
+        self.cef_host.set_ui_visible(is_shown);
+        if let Some(ref surface) = self.cef_surface {
+            surface.update(cx, |s, scx| s.set_visible(is_shown, scx));
+        }
+    }
+
     pub fn set_occluded(&mut self, occluded: bool, cx: &mut Context<Self>) {
         let was_workspace_occluded = self.is_workspace_occluded();
         self.external_occluded = occluded;
@@ -1083,6 +1103,7 @@ impl BrowserWorkspace {
             self.set_native_webview_hidden(true);
         }
         if was_workspace_occluded != self.is_workspace_occluded() {
+            self.sync_cef_visibility(cx);
             self.sync_cdp_surface_interactivity(cx);
             if !self.is_cdp_surface_visible() {
                 if let Some(ref surface) = self.cdp_surface {
@@ -1096,6 +1117,7 @@ impl BrowserWorkspace {
     pub fn set_workspace_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
         let was_workspace_occluded = self.is_workspace_occluded();
         self.workspace_visible = visible;
+        self.sync_cef_visibility(cx);
         if visible && self.active_engine == BrowserEngineKind::CefEngine {
             if !Self::is_headless_or_offline_env()
                 && self.cef_host.is_installed()
@@ -1899,7 +1921,7 @@ impl BrowserWorkspace {
 
         if let Some(img) = surf_img {
             let (w, h) = surf_img_size.unwrap_or((1280, 800));
-            self.update_active_tab_preview(img, w, h);
+            self.update_active_tab_preview(img, w, h, cx);
         }
 
         if !surf_refreshing && !surf_navigating {
@@ -2348,7 +2370,7 @@ impl BrowserWorkspace {
         };
         if let Some(img) = surf_img {
             let (w, h) = surf_img_size.unwrap_or((1280, 800));
-            self.update_active_tab_preview(img, w, h);
+            self.update_active_tab_preview(img, w, h, cx);
             self.last_preview_sync_at = std::time::Instant::now();
         }
         if !meta_changed && ui_events.is_empty() {
@@ -3092,10 +3114,20 @@ impl BrowserWorkspace {
         cx.emit(BrowserWorkspaceEvent::TabsUpdated);
     }
 
-    pub fn update_active_tab_preview(&mut self, img: Arc<RenderImage>, width: u32, height: u32) {
+    pub fn update_active_tab_preview(
+        &mut self,
+        img: Arc<RenderImage>,
+        width: u32,
+        height: u32,
+        cx: &mut Context<Self>,
+    ) {
         let now_ms = Self::now_epoch_ms();
         if let Some(tab) = self.session.active_tab_mut() {
-            tab.preview.image = Some(img);
+            if let Some(prev) = tab.preview.image.replace(Arc::clone(&img)) {
+                if !Arc::ptr_eq(&prev, &img) && Arc::strong_count(&prev) <= 1 {
+                    cx.drop_image(prev, None);
+                }
+            }
             tab.preview.width = width;
             tab.preview.height = height;
             tab.preview.failed = false;
@@ -3113,7 +3145,7 @@ impl BrowserWorkspace {
                 };
                 if let Some(image) = img {
                     let (w, h) = sz.unwrap_or((1280, 800));
-                    self.update_active_tab_preview(image, w, h);
+                    self.update_active_tab_preview(image, w, h, cx);
                     cx.emit(BrowserWorkspaceEvent::TabsUpdated);
                     cx.notify();
                     return;
@@ -3127,7 +3159,7 @@ impl BrowserWorkspace {
             };
             if let Some(image) = img {
                 let (w, h) = sz.unwrap_or((1280, 800));
-                self.update_active_tab_preview(image, w, h);
+                self.update_active_tab_preview(image, w, h, cx);
                 cx.emit(BrowserWorkspaceEvent::TabsUpdated);
                 cx.notify();
                 return;

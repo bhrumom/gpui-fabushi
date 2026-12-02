@@ -2654,6 +2654,13 @@ impl AppShell {
 
     /// Drains pending user intents queued by `ConversationStage` and routes each to shell actions or RPCs.
     pub fn handle_stage_pending_actions(&mut self, cx: &mut Context<Self>) {
+        let _ = self.handle_stage_pending_actions_tracked(cx);
+    }
+
+    /// Same as [`Self::handle_stage_pending_actions`], returning `true` iff at least one pending
+    /// stage action or shell-visible state transition was drained.
+    pub(crate) fn handle_stage_pending_actions_tracked(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut handled_any = false;
         let lang = self.active_lang_id();
         let active_chat = resolve_active_target_chat_id(
             self.stage.read(cx).active_chat_id,
@@ -2704,7 +2711,43 @@ impl AppShell {
                 ),
             )
         });
+        if call_v
+            || call_vid
+            || media_single.is_some()
+            || open_url_req.is_some()
+            || open_url_external
+            || media_gal_items.is_some()
+            || media_gal_legacy.is_some()
+            || iv_url.is_some()
+            || reply_req.is_some()
+            || edit_req.is_some()
+            || fwd_ids.is_some()
+            || del_ids.is_some()
+            || pin_req.is_some()
+            || tr_id.is_some()
+            || poll_vote.is_some()
+            || !react_reqs.is_empty()
+            || voice_play.is_some()
+            || video_note_play.is_some()
+            || dl_req.is_some()
+            || drops.is_some()
+            || open_prof.is_some()
+            || clear_hist
+            || export_chat
+            || toggle_mute
+            || change_wallpaper
+            || toggle_pin_chat
+            || set_ttl_secs.is_some()
+            || toggle_block_peer
+            || delete_or_leave_chat
+            || bot_act.is_some()
+            || bot_btn_act.is_some()
+            || open_html_widget.is_some()
+        {
+            handled_any = true;
+        }
         if self.stage.read(cx).more_menu_open && self.sidebar.read(cx).is_plus_menu_open {
+            handled_any = true;
             self.sidebar.update(cx, |sb, sb_cx| {
                 sb.cancel_compose_mode();
                 sb_cx.notify();
@@ -3076,6 +3119,22 @@ impl AppShell {
                 st.pending_in_chat_search.take(),
             )
         });
+        if poll_vote_multi.is_some()
+            || poll_retract.is_some()
+            || poll_close.is_some()
+            || poll_voters.is_some()
+            || todo_toggle.is_some()
+            || todo_append_prompt.is_some()
+            || reaction_voters_req.is_some()
+            || via_bot_click.is_some()
+            || scheduled_action.is_some()
+            || saved_tag_action.is_some()
+            || hashtag_click.is_some()
+            || mention_click.is_some()
+            || in_chat_search_req.is_some()
+        {
+            handled_any = true;
+        }
         if let Some(tag) = hashtag_click {
             let normalized = if tag.trim().starts_with('#') {
                 tag.trim().to_string()
@@ -3906,16 +3965,19 @@ impl AppShell {
         let leave_from_inspector = self.inspector.update(cx, |insp, _| insp.take_pending_leave_chat());
         let delete_or_leave_chat = delete_or_leave_chat || leave_from_inspector;
         if delete_or_leave_chat {
+            handled_any = true;
             self.open_leave_or_delete_chat_modal(cx);
         }
         let bot_assist_act = self
             .stage
             .update(cx, |st, _| st.pending_bot_assist_action.take());
         if let Some(act) = bot_assist_act {
+            handled_any = true;
             self.handle_bot_assist_card_action(act, cx);
         }
         let stage_act = self.stage.update(cx, |st, _| st.take_stage_action());
         if let Some(act) = stage_act {
+            handled_any = true;
             match act {
                 StageAction::OpenSenderDm {
                     user_id,
@@ -4007,7 +4069,7 @@ impl AppShell {
                                 self.show_non_chat_toast(msg, 2800, cx);
                             }
                             self.sync_model_picker_to_stage(cx);
-                            return;
+                            return handled_any;
                         }
                     }
                     let viewer_uid = self.session_sync.user_id;
@@ -4310,6 +4372,7 @@ impl AppShell {
         if let Some((btn_msg_id, btn)) = bot_btn_act {
             self.handle_stage_bot_button(btn_msg_id, btn, cx);
         }
+        handled_any
     }
 }
 

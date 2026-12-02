@@ -271,6 +271,8 @@ pub struct CefEngineSurface {
     wake_generation: u64,
     last_host_state_generation: u64,
     last_frame_notify_at: Instant,
+    visible: bool,
+    last_user_input_at: Instant,
 }
 
 impl EventEmitter<CefEngineSurfaceEvent> for CefEngineSurface {}
@@ -319,10 +321,40 @@ impl CefEngineSurface {
             wake_generation: 0,
             last_host_state_generation: initial_state_gen,
             last_frame_notify_at: Instant::now() - Duration::from_secs(1),
+            visible: true,
+            last_user_input_at: Instant::now() - Duration::from_secs(10),
         };
         this.attach_host_waker(cx);
         this.sync_latest_frame(cx);
         this
+    }
+
+    /// Updates whether this browser surface is currently shown and unoccluded. When hidden,
+    /// pure video frame uploads are paused to save Metal/GPU texture allocation and CPU copies.
+    pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if self.visible == visible {
+            return;
+        }
+        self.visible = visible;
+        if visible {
+            if self.sync_latest_frame(cx) {
+                self.last_frame_notify_at = Instant::now();
+            }
+            cx.notify();
+        }
+    }
+
+    fn frame_sync_interval(&self) -> Duration {
+        if !self.interactive_enabled {
+            // AI-watching mode: 10 FPS live preview is plenty smooth and cuts Metal uploads 6x.
+            Duration::from_millis(100)
+        } else if self.last_user_input_at.elapsed() < Duration::from_millis(1500) {
+            // Active human scrolling/typing/hovering: full 60 FPS responsiveness.
+            Duration::from_millis(16)
+        } else {
+            // Passive visible browsing (no recent user input): 30 FPS saves half the GPU copies.
+            Duration::from_millis(33)
+        }
     }
 
     fn attach_host_waker(&mut self, cx: &mut Context<Self>) {
@@ -335,25 +367,33 @@ impl CefEngineSurface {
         self.host.set_waker(waker);
 
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
-            const MIN_FRAME_INTERVAL: Duration = Duration::from_millis(16);
             while rx.next().await.is_some() {
                 // Coalesce burst wakes in the channel.
                 while rx.try_recv().is_ok() {}
 
-                // Pace pure video frame updates to <= 60 FPS while letting tab/engine state
-                // transitions pass through immediately.
-                let wait_dur = weak
+                // Pace pure video frame updates adaptively (60 FPS during active user input,
+                // 30 FPS when visible & idle, 10 FPS during AI watch, paused when hidden) while
+                // letting tab/engine state transitions pass through immediately.
+                let decision = weak
                     .read_with(app, |this, _| {
                         let state_changed =
                             this.host.state_generation() != this.last_host_state_generation;
                         if state_changed {
-                            None
+                            (true, None)
+                        } else if !this.visible {
+                            (false, None)
                         } else {
-                            MIN_FRAME_INTERVAL.checked_sub(this.last_frame_notify_at.elapsed())
+                            let interval = this.frame_sync_interval();
+                            (true, interval.checked_sub(this.last_frame_notify_at.elapsed()))
                         }
                     })
-                    .ok()
-                    .flatten();
+                    .ok();
+                let Some((should_proceed, wait_dur)) = decision else {
+                    break;
+                };
+                if !should_proceed {
+                    continue;
+                }
                 if let Some(d) = wait_dur {
                     if d >= Duration::from_millis(2) {
                         app.background_executor().timer(d).await;
@@ -366,12 +406,16 @@ impl CefEngineSurface {
                         if this.wake_generation != gen_id {
                             return false;
                         }
-                        let frame_updated = this.sync_latest_frame(cx);
                         let cur_state_gen = this.host.state_generation();
                         let state_changed = cur_state_gen != this.last_host_state_generation;
                         if state_changed {
                             this.last_host_state_generation = cur_state_gen;
                         }
+                        let frame_updated = if this.visible {
+                            this.sync_latest_frame(cx)
+                        } else {
+                            false
+                        };
                         if frame_updated || state_changed {
                             this.last_frame_notify_at = Instant::now();
                             cx.notify();
@@ -1546,6 +1590,7 @@ impl Render for CefEngineSurface {
                 if !this.interactive_enabled {
                     return;
                 }
+                this.last_user_input_at = Instant::now();
                 let Some(bounds) = *this.viewport_bounds.lock() else {
                     return;
                 };
@@ -1700,6 +1745,7 @@ impl Render for CefEngineSurface {
                 if !this.interactive_enabled {
                     return;
                 }
+                this.last_user_input_at = Instant::now();
                 let Some(bounds) = *this.viewport_bounds.lock() else {
                     return;
                 };
@@ -1731,6 +1777,7 @@ impl Render for CefEngineSurface {
                 if !this.interactive_enabled {
                     return;
                 }
+                this.last_user_input_at = Instant::now();
                 let key = ev.keystroke.key.as_str();
                 let m = ev.keystroke.modifiers;
                 let primary = if cfg!(target_os = "macos") {

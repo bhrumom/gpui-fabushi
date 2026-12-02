@@ -6244,9 +6244,30 @@ impl HermesEngine {
         let mut empty_recovery_attempted = false;
         let mut turn_awaits_user = false;
         let mut turn_touched_plan = false;
+        let mut last_emitted_plan: Option<(Option<String>, Vec<HermesPlanStep>)> = None;
         let mut grace_synthesis_reason: Option<&'static str> = None;
         let mut shown_narrations: HashSet<String> = HashSet::new();
         let mut commentary_seq = 0usize;
+
+        // OpenBot `startClaudePlanTurn` parity: prune completed/cancelled checklist items from
+        // previous turns so stale done tasks do not bleed into a fresh turn's plan card.
+        if let Ok(mut store) = self.inner.todos.lock() {
+            if let Some(items) = store.by_session.get_mut(session_id) {
+                let all_done = items.iter().all(|it| {
+                    matches!(
+                        it.status,
+                        tools_file::TodoStatus::Completed | tools_file::TodoStatus::Cancelled
+                    )
+                });
+                if all_done {
+                    items.clear();
+                } else {
+                    items.retain(|it| {
+                        !matches!(it.status, tools_file::TodoStatus::Cancelled)
+                    });
+                }
+            }
+        }
 
         for iter in 1..=max_iters {
             if cancel_flag.load(Ordering::SeqCst) {
@@ -6313,7 +6334,6 @@ impl HermesEngine {
                     match sev {
                         ProviderStreamEvent::ThinkingDelta(t) => {
                             let ev = HermesEvent::ThinkingDelta { text: t };
-                            stream_events.push(ev.clone());
                             if tx_stream.send(ev).await.is_err() {
                                 break;
                             }
@@ -6324,7 +6344,6 @@ impl HermesEngine {
                                 text: t,
                                 accumulated: acc.clone(),
                             };
-                            stream_events.push(ev.clone());
                             if tx_stream.send(ev).await.is_err() {
                                 break;
                             }
@@ -6337,7 +6356,6 @@ impl HermesEngine {
                                 text: delta,
                                 accumulated: buf.clone(),
                             };
-                            stream_events.push(ev.clone());
                             if tx_stream.send(ev).await.is_err() {
                                 break;
                             }
@@ -7019,12 +7037,16 @@ impl HermesEngine {
                             &start_args_val,
                             result.structured.as_ref(),
                         ) {
-                            let plan_ev = HermesEvent::PlanUpdated {
-                                title: plan_title,
-                                steps: plan_steps,
-                            };
-                            recorded.push(plan_ev.clone());
-                            let _ = tx.send(plan_ev).await;
+                            let plan_sig = (plan_title.clone(), plan_steps.clone());
+                            if last_emitted_plan.as_ref() != Some(&plan_sig) {
+                                last_emitted_plan = Some(plan_sig);
+                                let plan_ev = HermesEvent::PlanUpdated {
+                                    title: plan_title,
+                                    steps: plan_steps,
+                                };
+                                recorded.push(plan_ev.clone());
+                                let _ = tx.send(plan_ev).await;
+                            }
                         }
                     }
 
@@ -7281,7 +7303,7 @@ impl HermesEngine {
                 let (ptx, mut prx) = mpsc::channel::<ProviderStreamEvent>(64);
                 let tx_stream = tx.clone();
                 let mut forwarder_guard = SynthAbortOnDrop(Some(tokio::spawn(async move {
-                    let mut stream_events = Vec::new();
+                    let stream_events: Vec<HermesEvent> = Vec::new();
                     let mut acc = String::new();
                     loop {
                         let sev_opt = tokio::select! {
@@ -7295,7 +7317,6 @@ impl HermesEngine {
                         match sev {
                             ProviderStreamEvent::ThinkingDelta(t) => {
                                 let ev = HermesEvent::ThinkingDelta { text: t };
-                                stream_events.push(ev.clone());
                                 if tx_stream.send(ev).await.is_err() {
                                     break;
                                 }
@@ -7306,7 +7327,6 @@ impl HermesEngine {
                                     text: t,
                                     accumulated: acc.clone(),
                                 };
-                                stream_events.push(ev.clone());
                                 if tx_stream.send(ev).await.is_err() {
                                     break;
                                 }
@@ -7317,7 +7337,6 @@ impl HermesEngine {
                                     text: delta,
                                     accumulated: acc.clone(),
                                 };
-                                stream_events.push(ev.clone());
                                 if tx_stream.send(ev).await.is_err() {
                                     break;
                                 }

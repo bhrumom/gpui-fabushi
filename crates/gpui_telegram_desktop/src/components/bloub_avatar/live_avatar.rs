@@ -36,7 +36,8 @@ use super::clusters_and_editor::{
     cached_ui_felt_webp_shared, compute_working_badge_layout,
 };
 use super::plush_felt::{
-    PlushCharacterId, PlushFeltRenderer, bloub_shape_to_engine, cached_static_plush_render_image,
+    PlushCharacterId, PlushFeltRenderer, bloub_shape_to_engine,
+    cached_animated_plush_render_image, cached_static_plush_render_image,
     composite_plush_rgba, plush_pixels, rgba_to_gpui_render_image, small_size_eye_scale,
 };
 use super::silhouettes::{
@@ -1037,7 +1038,7 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                                     {
                                         AVATAR_FPS
                                     } else {
-                                        resolved.fps.max(BACKGROUND_AVATAR_FPS)
+                                        resolved.fps.min(BACKGROUND_AVATAR_FPS).max(1)
                                     };
                                     requested_fps = Some(target_fps);
                                     let min_dt = 1.0 / f64::from(target_fps.max(1));
@@ -1048,12 +1049,19 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                                     let anim_t = now_sec + resolved.initial_phase;
                                     let sample = renderer.sample_plush_frame(anim_t, false);
                                     let img_to_paint = if need_fresh {
-                                        let rgba = composite_plush_rgba(&sample, target_pixels);
-                                        let fresh = rgba_to_gpui_render_image(rgba);
-                                        if let Some(old) = rt.retired_image.take() {
-                                            to_drop.push(old);
+                                        let (fresh, evicted) =
+                                            cached_animated_plush_render_image(&sample, target_pixels);
+                                        to_drop.extend(evicted);
+                                        let same_frame = rt
+                                            .current_image
+                                            .as_ref()
+                                            .is_some_and(|cur| Arc::ptr_eq(cur, &fresh));
+                                        if !same_frame {
+                                            if let Some(old) = rt.retired_image.take() {
+                                                to_drop.push(old);
+                                            }
+                                            rt.retired_image = rt.current_image.replace(fresh.clone());
                                         }
-                                        rt.retired_image = rt.current_image.replace(fresh.clone());
                                         rt.current_image_pixels = target_pixels;
                                         rt.last_frame_sec = now_sec;
                                         fresh
@@ -1084,7 +1092,9 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                     };
 
                     for stale in to_drop {
-                        let _ = window.drop_image(stale);
+                        if Arc::strong_count(&stale) <= 1 {
+                            let _ = window.drop_image(stale);
+                        }
                     }
 
                     match plan {
@@ -1410,11 +1420,11 @@ mod tests {
 
     #[test]
     fn throttled_view_tick_dedup_upgrades_faster_fps_and_isolates_views() {
+        let cap_ms = (1000 / u64::from(AVATAR_FPS)).max(33);
         assert_eq!(throttled_frame_interval_ms(0), 1000);
         assert_eq!(throttled_frame_interval_ms(10), 100);
-        assert_eq!(throttled_frame_interval_ms(20), 50);
-        assert_eq!(throttled_frame_interval_ms(AVATAR_FPS), 33);
-        assert_eq!(throttled_frame_interval_ms(120), 33);
+        assert_eq!(throttled_frame_interval_ms(AVATAR_FPS), cap_ms);
+        assert_eq!(throttled_frame_interval_ms(120), cap_ms);
 
         let mut ticks: HashMap<(u64, u64), ThrottledViewTick> = HashMap::new();
         let win1_view_a = (1, 10);

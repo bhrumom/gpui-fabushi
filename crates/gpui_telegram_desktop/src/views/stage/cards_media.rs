@@ -43,6 +43,10 @@ pub fn resample_waveform_100(samples: &[u8]) -> [u8; 100] {
     out
 }
 
+pub const DEFAULT_MEDIA_CARD_WIDTH: f32 = 340.0;
+pub const DEFAULT_ALBUM_CARD_WIDTH: f32 = 325.0;
+pub const DEFAULT_ANIMATION_CARD_WIDTH: f32 = 320.0;
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_media_bubble_card<V: 'static>(
     msg_id: u64,
@@ -57,6 +61,7 @@ pub fn render_media_bubble_card<V: 'static>(
     is_streaming: bool,
     is_spoiler_media: bool,
     invert_caption: bool,
+    max_card_width: f32,
     revealed_spoilers: &HashSet<(u64, usize)>,
     expanded_quotes: &HashSet<(u64, usize)>,
     copied_code_msg: Option<u64>,
@@ -71,7 +76,9 @@ pub fn render_media_bubble_card<V: 'static>(
     let is_apple = palette.is_apple_style();
     let has_caption = caption.is_some_and(|c| !c.trim().is_empty());
     let aspect = if height > 0 && width > 0 { width as f32 / height as f32 } else { 1.33 };
-    let render_w = 340.0f32.clamp(160.0, 410.0);
+    let render_w = DEFAULT_MEDIA_CARD_WIDTH
+        .min(max_card_width.max(160.0))
+        .clamp(160.0, 410.0);
     let render_h = (render_w / aspect).clamp(150.0, 320.0);
     let is_video = matches!(media_type, MediaType::Video);
     let img_src = resolve_image_source(url, local_path);
@@ -219,17 +226,25 @@ pub fn render_media_bubble_card<V: 'static>(
         );
         if is_apple {
             div()
+                .w_full()
+                .min_w(px(0.0))
                 .px(px(13.0))
                 .when(invert_caption, |d| d.pt(px(8.0)))
                 .when(!invert_caption, |d| d.pb(px(2.0)))
                 .child(body)
                 .into_any_element()
         } else {
-            body
+            div().w_full().min_w(px(0.0)).child(body).into_any_element()
         }
     });
 
-    let mut container = div().flex().flex_col().gap(px(if is_apple { 8.0 } else { 6.0 }));
+    let mut container = div()
+        .w(px(render_w))
+        .min_w(px(render_w))
+        .max_w(px(render_w))
+        .flex()
+        .flex_col()
+        .gap(px(if is_apple { 8.0 } else { 6.0 }));
     if invert_caption {
         if let Some(cap_node) = caption_el {
             container = container.child(cap_node);
@@ -251,6 +266,7 @@ pub fn render_album_mosaic_card<V: 'static>(
     caption: Option<&str>,
     is_spoiler_media: bool,
     invert_caption: bool,
+    max_card_width: f32,
     revealed_spoilers: &HashSet<(u64, usize)>,
     expanded_quotes: &HashSet<(u64, usize)>,
     copied_code_msg: Option<u64>,
@@ -262,6 +278,9 @@ pub fn render_album_mosaic_card<V: 'static>(
     cx: &mut Context<V>,
     on_action: impl Fn(&mut V, MediaCardAction, &mut Context<V>) + Clone + 'static,
 ) -> AnyElement {
+    let album_w = DEFAULT_ALBUM_CARD_WIDTH
+        .min(max_card_width.max(160.0))
+        .clamp(160.0, 410.0);
     let count = items.len().min(10);
     let spoiler_revealed = !is_spoiler_media || revealed_spoilers.contains(&(msg_id, usize::MAX));
     let render_tile = |idx: usize, w: f32, h: f32, extra_count: usize| -> AnyElement {
@@ -339,7 +358,7 @@ pub fn render_album_mosaic_card<V: 'static>(
 
     let build_row = |indices: &[usize], row_h: f32| -> AnyElement {
         let cols = indices.len().max(1);
-        let tile_w = (325.0 - 3.0 * (cols.saturating_sub(1) as f32)) / cols as f32;
+        let tile_w = (album_w - 3.0 * (cols.saturating_sub(1) as f32)) / cols as f32;
         let mut row = div().flex().gap(px(3.0));
         for &idx in indices {
             row = row.child(render_tile(idx, tile_w, row_h, 0));
@@ -353,13 +372,13 @@ pub fn render_album_mosaic_card<V: 'static>(
             .text_color(rgb(palette.text_secondary))
             .child("[Empty Album]")
             .into_any_element(),
-        1 => render_tile(0, 325.0, 220.0, 0),
+        1 => render_tile(0, album_w, 220.0, 0),
         2 => build_row(&[0, 1], 180.0),
         3 => div()
             .flex()
             .flex_col()
             .gap(px(3.0))
-            .child(render_tile(0, 325.0, 170.0, 0))
+            .child(render_tile(0, album_w, 170.0, 0))
             .child(build_row(&[1, 2], 120.0))
             .into_any_element(),
         4 => div()
@@ -387,7 +406,7 @@ pub fn render_album_mosaic_card<V: 'static>(
             .flex()
             .flex_col()
             .gap(px(3.0))
-            .child(render_tile(0, 325.0, 130.0, 0))
+            .child(render_tile(0, album_w, 130.0, 0))
             .child(build_row(&[1, 2, 3], 92.0))
             .child(build_row(&[4, 5, 6], 92.0))
             .into_any_element(),
@@ -422,6 +441,7 @@ pub fn render_album_mosaic_card<V: 'static>(
     let act_spoiler = on_action.clone();
     let grid_wrapped = div()
         .relative()
+        .w(px(album_w))
         .overflow_hidden()
         .when(is_apple && !has_caption, |el| el.rounded(px(18.0)))
         .when(is_apple && has_caption && !invert_caption, |el| {
@@ -481,17 +501,25 @@ pub fn render_album_mosaic_card<V: 'static>(
         );
         if is_apple {
             div()
+                .w_full()
+                .min_w(px(0.0))
                 .px(px(13.0))
                 .when(invert_caption, |d| d.pt(px(8.0)))
                 .when(!invert_caption, |d| d.pb(px(2.0)))
                 .child(body)
                 .into_any_element()
         } else {
-            body
+            div().w_full().min_w(px(0.0)).child(body).into_any_element()
         }
     });
 
-    let mut col = div().flex().flex_col().gap(px(if is_apple { 8.0 } else { 6.0 }));
+    let mut col = div()
+        .w(px(album_w))
+        .min_w(px(album_w))
+        .max_w(px(album_w))
+        .flex()
+        .flex_col()
+        .gap(px(if is_apple { 8.0 } else { 6.0 }));
     if invert_caption {
         if let Some(cap_node) = caption_el {
             col = col.child(cap_node);
@@ -1031,6 +1059,7 @@ pub fn render_animation_card<V: 'static>(
     caption: Option<&str>,
     is_spoiler_media: bool,
     invert_caption: bool,
+    max_card_width: f32,
     revealed_spoilers: &HashSet<(u64, usize)>,
     expanded_quotes: &HashSet<(u64, usize)>,
     copied_code_msg: Option<u64>,
@@ -1042,12 +1071,16 @@ pub fn render_animation_card<V: 'static>(
     cx: &mut Context<V>,
     on_action: impl Fn(&mut V, MediaCardAction, &mut Context<V>) + Clone + 'static,
 ) -> AnyElement {
+    let is_apple = palette.is_apple_style();
+    let has_caption = caption.is_some_and(|c| !c.trim().is_empty());
     let aspect = if width > 0 && height > 0 {
         width as f32 / height as f32
     } else {
         1.33
     };
-    let render_w = 320.0_f32;
+    let render_w = DEFAULT_ANIMATION_CARD_WIDTH
+        .min(max_card_width.max(160.0))
+        .clamp(160.0, 410.0);
     let render_h = (render_w / aspect).clamp(140.0, 280.0);
     let img_src = resolve_image_source(file_id, local_path);
     let spoiler_revealed = !is_spoiler_media || revealed_spoilers.contains(&(msg_id, usize::MAX));
@@ -1064,7 +1097,14 @@ pub fn render_animation_card<V: 'static>(
         .relative()
         .w(px(render_w))
         .h(px(render_h))
-        .rounded(px(12.0))
+        .when(is_apple && !has_caption, |el| el.rounded(px(18.0)))
+        .when(is_apple && has_caption && !invert_caption, |el| {
+            el.rounded_tl(px(18.0)).rounded_tr(px(18.0))
+        })
+        .when(is_apple && has_caption && invert_caption, |el| {
+            el.rounded_bl(px(18.0)).rounded_br(px(18.0))
+        })
+        .when(!is_apple, |el| el.rounded(px(12.0)))
         .overflow_hidden()
         .bg(TdesktopThemePalette::rgba_with_alpha(palette.modal_bg, 0.92))
         .cursor_pointer()
@@ -1127,7 +1167,7 @@ pub fn render_animation_card<V: 'static>(
 
     let caption_el = caption.filter(|c| !c.trim().is_empty()).map(|cap| {
         let act_rt = on_action.clone();
-        render_rich_message_body_with_selection(
+        let body = render_rich_message_body_with_selection(
             msg_id,
             cap,
             explicit_entities,
@@ -1140,10 +1180,28 @@ pub fn render_animation_card<V: 'static>(
             text_selection,
             cx,
             move |this, r_act, cx| act_rt(this, MediaCardAction::RichText(r_act), cx),
-        )
+        );
+        if is_apple {
+            div()
+                .w_full()
+                .min_w(px(0.0))
+                .px(px(13.0))
+                .when(invert_caption, |d| d.pt(px(8.0)))
+                .when(!invert_caption, |d| d.pb(px(2.0)))
+                .child(body)
+                .into_any_element()
+        } else {
+            div().w_full().min_w(px(0.0)).child(body).into_any_element()
+        }
     });
 
-    let mut col = div().flex().flex_col().gap(px(6.0));
+    let mut col = div()
+        .w(px(render_w))
+        .min_w(px(render_w))
+        .max_w(px(render_w))
+        .flex()
+        .flex_col()
+        .gap(px(if is_apple { 8.0 } else { 6.0 }));
     if invert_caption {
         if let Some(c) = caption_el {
             col = col.child(c);

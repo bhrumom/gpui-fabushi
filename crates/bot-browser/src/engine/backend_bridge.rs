@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -29,6 +30,10 @@ use crate::types::{
     NormalizedOrigin, SemanticLocator,
 };
 
+/// How long an agent-driven CEF tab stays unthrottled after its last CDP command before
+/// automatically releasing back to hidden/throttled (1 FPS) mode if the browser pane is closed.
+const AGENT_UNTHROTTLED_IDLE_LEASE: Duration = Duration::from_secs(6);
+
 /// Implements [`CdpTransport`] by forwarding CDP commands over [`CefEngineHost`]'s Unix socket,
 /// translating methods that `apps/browser-engine` handles natively (navigation, history, viewport
 /// resize, cookies, close) and sanitizing policy-guarded parameters so agent tools never fail with
@@ -36,11 +41,16 @@ use crate::types::{
 pub struct CefEngineCdpTransport {
     host: Arc<CefEngineHost>,
     tab_id: u64,
+    activity_gen: Arc<AtomicU64>,
 }
 
 impl CefEngineCdpTransport {
     pub fn new(host: Arc<CefEngineHost>, tab_id: u64) -> Self {
-        Self { host, tab_id }
+        Self {
+            host,
+            tab_id,
+            activity_gen: Arc::new(AtomicU64::new(0)),
+        }
     }
 
     pub fn host(&self) -> &Arc<CefEngineHost> {
@@ -49,6 +59,26 @@ impl CefEngineCdpTransport {
 
     pub fn tab_id(&self) -> u64 {
         self.tab_id
+    }
+
+    /// Marks this agent tab as temporarily unthrottled and schedules an automatic idle release
+    /// after [`AGENT_UNTHROTTLED_IDLE_LEASE`] if no newer CDP activity arrives.
+    fn bump_unthrottled_lease(&self, ensure_active: bool) {
+        let lease_gen = self.activity_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        if ensure_active && !self.host.is_tab_unthrottled(self.tab_id) {
+            self.host.set_tab_unthrottled(self.tab_id, true);
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let host = Arc::clone(&self.host);
+            let tab_id = self.tab_id;
+            let activity_gen = Arc::clone(&self.activity_gen);
+            handle.spawn(async move {
+                tokio::time::sleep(AGENT_UNTHROTTLED_IDLE_LEASE).await;
+                if activity_gen.load(Ordering::Acquire) == lease_gen {
+                    host.set_tab_unthrottled(tab_id, false);
+                }
+            });
+        }
     }
 
     async fn wait_for_navigation_settle(&self, target_url: &str, timeout: Duration) -> Result<String, BotBrowserError> {
@@ -181,8 +211,11 @@ fn cdp_json_to_wire_cookie(v: &Value) -> Option<WireCookie> {
 #[async_trait]
 impl CdpTransport for CefEngineCdpTransport {
     async fn send_command(&self, method: &str, mut params: Value) -> Result<Value, BotBrowserError> {
-        if method != "Browser.close" && !self.host.is_tab_alive(self.tab_id) {
-            let _ = self.host.respawn_tab(self.tab_id, None);
+        if method != "Browser.close" {
+            if !self.host.is_tab_alive(self.tab_id) {
+                let _ = self.host.respawn_tab(self.tab_id, None);
+            }
+            self.bump_unthrottled_lease(true);
         }
         match method {
             // Native CEF navigation: `apps/browser-engine` routes navigation through `HostMsg::Navigate`
@@ -565,6 +598,13 @@ impl BrowserSessionBackend for CefEngineBackend {
         locator: &SemanticLocator,
     ) -> Result<ActionOutcome, BotBrowserError> {
         self.cdp_delegate.click_locator(locator).await
+    }
+
+    async fn hover_locator(
+        &self,
+        locator: &SemanticLocator,
+    ) -> Result<ActionOutcome, BotBrowserError> {
+        self.cdp_delegate.hover_locator(locator).await
     }
 
     async fn fill_locator(
@@ -1030,7 +1070,9 @@ impl SessionTransportFactory for CefEngineSessionFactory {
             .lock()
             .expect("session tabs mutex")
             .insert(session_id.to_owned(), tab_id);
-        Ok(Arc::new(CefEngineCdpTransport::new(host, tab_id)))
+        let transport = Arc::new(CefEngineCdpTransport::new(host, tab_id));
+        transport.bump_unthrottled_lease(false);
+        Ok(transport)
     }
 
     async fn close_transport(
@@ -1046,6 +1088,7 @@ impl SessionTransportFactory for CefEngineSessionFactory {
         if let Some(tab_id) = removed_tab {
             let host = self.host.lock().expect("cef host mutex").clone();
             if let Some(h) = host {
+                h.set_tab_unthrottled(tab_id, false);
                 h.close_tab(tab_id);
             }
         }

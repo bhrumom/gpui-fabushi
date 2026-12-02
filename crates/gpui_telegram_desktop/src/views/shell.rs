@@ -4701,7 +4701,7 @@ impl Render for AppShell {
         } else if self.is_authenticated && !cdp_surface_focused && !self.focus_handle.is_focused(window) {
             self.focus_handle.focus(window);
         }
-        if !self.should_native_webview_own_keyboard(cx) {
+        if window.is_window_active() && !self.should_native_webview_own_keyboard(cx) {
             self.restore_native_host_focus(window);
         }
         self.bot_browser.last_rendered_cdp_surface_focused = cdp_surface_focused;

@@ -1218,6 +1218,7 @@ impl AppShell {
         let mut prev_side_chats_search_focused = false;
         let mut prev_card_field: Option<(String, crate::views::stage::cards::BotAssistLoginField)> =
             None;
+        let mut prev_stage_chrome_fp: Option<u64> = None;
         cx.observe(&self.stage, move |shell, st, cx| {
             let (
                 bot_start_clicked,
@@ -1352,9 +1353,15 @@ impl AppShell {
             } else {
                 cur_card_field
             };
+            let mut shell_dirty = bot_start_clicked
+                || bot_assist_act.is_some()
+                || stage_any_input_focused_now
+                || stage_input_closing
+                || card_field_switched;
             if let Some(old_cid) = shell.last_observed_toast_chat_id {
                 if cur_chat_id != Some(old_cid) {
                     shell.composer.update(cx, |c, _| c.clear_bot_reply_keyboard());
+                    shell_dirty = true;
                 }
             }
             shell.reconcile_chat_scoped_toasts(cx);
@@ -1371,15 +1378,82 @@ impl AppShell {
             if let Some(act) = bot_assist_act {
                 shell.handle_bot_assist_card_action(act, cx);
             }
-            shell.handle_stage_pending_actions(cx);
+            if shell.handle_stage_pending_actions_tracked(cx) {
+                shell_dirty = true;
+            }
             let insp_open = st.read(cx).is_inspector_open;
             shell.inspector.update(cx, |insp, insp_cx| {
                 if !insp.floating_card_mode && insp.is_open != insp_open {
                     insp.is_open = insp_open;
                     insp_cx.notify();
+                    shell_dirty = true;
                 }
             });
-            cx.notify();
+            let stage_chrome_fp = {
+                use std::collections::hash_map::DefaultHasher;
+                use std::hash::{Hash, Hasher};
+                let s = st.read(cx);
+                let mut h = DefaultHasher::new();
+                s.active_chat_id.hash(&mut h);
+                s.chat_title.hash(&mut h);
+                s.chat_subtitle.hash(&mut h);
+                s.chat_avatar_initials.hash(&mut h);
+                s.chat_avatar_url.hash(&mut h);
+                s.active_fabushi_bot
+                    .as_ref()
+                    .map(|b| {
+                        (
+                            b.bot_user_id,
+                            &b.display_name,
+                            &b.avatar_shape,
+                            &b.avatar_color,
+                            &b.execution_state,
+                        )
+                    })
+                    .hash(&mut h);
+                s.is_bot_chat.hash(&mut h);
+                s.is_effective_group_chat().hash(&mut h);
+                s.group_member_tiles.len().hash(&mut h);
+                s.group_member_briefs.len().hash(&mut h);
+                s.bot_activity_state.hash(&mut h);
+                s.active_thread_id.hash(&mut h);
+                s.thread_tabs.hash(&mut h);
+                s.active_model_label.hash(&mut h);
+                s.active_thinking_effort.hash(&mut h);
+                s.model_picker_open.hash(&mut h);
+                s.pinned_popover_entries().len().hash(&mut h);
+                s.pinned_popover_open.hash(&mut h);
+                s.search_open.hash(&mut h);
+                s.more_menu_open.hash(&mut h);
+                s.is_inspector_open.hash(&mut h);
+                s.is_bot_companion_open.hash(&mut h);
+                s.effective_stage_width().to_bits().hash(&mut h);
+                s.message_ttl_seconds.hash(&mut h);
+                s.is_channel_isolated.hash(&mut h);
+                s.is_archived_chat.hash(&mut h);
+                s.provider_connected.hash(&mut h);
+                s.pending_model_badge.hash(&mut h);
+                s.reduced_motion.hash(&mut h);
+                s.window_glass.hash(&mut h);
+                s.thread_tab_menu_id.hash(&mut h);
+                s.show_bot_start_bar.hash(&mut h);
+                s.profile_popover_open.hash(&mut h);
+                s.context_popover_open.hash(&mut h);
+                s.context_usage
+                    .as_ref()
+                    .map(|u| (u.used_tokens, u.window_tokens, u.compacting))
+                    .hash(&mut h);
+                s.active_side_panel_width_px.to_bits().hash(&mut h);
+                s.compact_floating_overlay.hash(&mut h);
+                h.finish()
+            };
+            if prev_stage_chrome_fp != Some(stage_chrome_fp) {
+                prev_stage_chrome_fp = Some(stage_chrome_fp);
+                shell_dirty = true;
+            }
+            if shell_dirty {
+                cx.notify();
+            }
         })
         .detach();
         cx.observe(&self.composer, move |shell, comp, cx| {

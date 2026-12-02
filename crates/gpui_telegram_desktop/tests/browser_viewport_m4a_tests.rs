@@ -357,6 +357,7 @@ impl BrowserSessionBackend for MockViewportBackend {
                 text_excerpt: String::new(),
                 interactive_elements: Vec::new(),
                 redacted_field_count: 0,
+                ..Default::default()
             })
         })
     }

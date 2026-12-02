@@ -282,6 +282,17 @@ pub struct ElementRect {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct ViewportMetrics {
+    pub width: f64,
+    pub height: f64,
+    pub device_pixel_ratio: f64,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct DomNodeSnapshot {
     pub ref_id: String,
     pub tag: String,
@@ -300,9 +311,19 @@ pub struct DomNodeSnapshot {
     pub selector: String,
     pub frame_origin: Option<String>,
     pub rect: Option<ElementRect>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub in_overlay: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub in_viewport: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub disabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expanded: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected: Option<bool>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct BrowserSnapshot {
     pub url: String,
     pub origin: String,
@@ -310,6 +331,8 @@ pub struct BrowserSnapshot {
     pub text_excerpt: String,
     pub interactive_elements: Vec<DomNodeSnapshot>,
     pub redacted_field_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewport: Option<ViewportMetrics>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -665,6 +688,8 @@ pub enum BrowserBackendKind {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SemanticLocator {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub test_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aria_label: Option<String>,
@@ -679,6 +704,13 @@ pub struct SemanticLocator {
 }
 
 impl SemanticLocator {
+    pub fn by_ref_id(ref_id: impl Into<String>) -> Self {
+        Self {
+            ref_id: Some(ref_id.into()),
+            ..Default::default()
+        }
+    }
+
     pub fn from_test_id(id: impl Into<String>) -> Self {
         Self {
             test_id: Some(id.into()),
@@ -736,6 +768,7 @@ impl SemanticLocator {
 
     pub fn is_empty(&self) -> bool {
         [
+            &self.ref_id,
             &self.test_id,
             &self.aria_label,
             &self.role,
@@ -748,6 +781,9 @@ impl SemanticLocator {
     }
 
     pub fn display_label(&self) -> String {
+        if let Some(rid) = self.ref_id.as_deref().filter(|s| !s.trim().is_empty()) {
+            return format!("ref_id={rid}");
+        }
         if let Some(tid) = self.test_id.as_deref().filter(|s| !s.trim().is_empty()) {
             return format!("test_id={tid}");
         }

@@ -4734,6 +4734,7 @@ impl AppShell {
             let mut active_text_stream_start_ms: Option<u64> = None;
             let mut active_text_accumulated = String::new();
             let mut turn_id_for_plan = format!("turn-{}", client.next_client_nonce());
+            let mut active_plan_card_id: Option<u64> = None;
             let mut turn_finished = false;
             let mut turn_entered_sleep = false;
             let mut sleep_status_detail: Option<String> = None;
@@ -4956,10 +4957,9 @@ impl AppShell {
                     Ok(HermesEvent::ThinkingDelta { text }) => {
                         thought_buf.push_str(&text);
                         let latest_section = thought_buf
-                            .split("\n\n")
+                            .rsplit("\n\n")
                             .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .last()
+                            .find(|s| !s.is_empty())
                             .unwrap_or("");
                         let heading = extract_thought_title(latest_section);
                         let effective_label = if !heading.is_empty() {
@@ -5207,7 +5207,7 @@ impl AppShell {
                         );
                     }
                     Ok(HermesEvent::PlanUpdated { title, steps }) => {
-                        if steps.is_empty() {
+                        if steps.len() < 2 {
                             continue;
                         }
                         let mapped_steps: Vec<AgentPlanStepItem> = steps
@@ -5237,32 +5237,60 @@ impl AppShell {
                         ));
                         let name = bot_name_ui.clone();
                         let init = bot_initials.clone();
-                        let _ = weak.update(app, |shell, cx| {
-                            if !fence.is_valid(shell) {
-                                return;
-                            }
-                            let card_local_id = shell
-                                .bot_browser
-                                .allocate_local_msg_id(&plan_model.plan_id, chat_id);
-                            shell.stage.update(cx, |st, st_cx| {
-                                st.upsert_agent_plan_card(
+                        let existing_plan_id = active_plan_card_id;
+                        let resolved_id = weak
+                            .update(app, |shell, cx| {
+                                if !fence.is_valid(shell) {
+                                    return None;
+                                }
+                                let reused_id = existing_plan_id.or_else(|| {
+                                    shell
+                                        .stage
+                                        .read(cx)
+                                        .find_recent_active_plan_card(chat_id, sender_uid)
+                                });
+                                let card_local_id = reused_id.unwrap_or_else(|| {
+                                    shell
+                                        .bot_browser
+                                        .allocate_local_msg_id(&plan_model.plan_id, chat_id)
+                                });
+                                let collapsed_ids = shell.stage.update(cx, |st, st_cx| {
+                                    let collapsed = if reused_id.is_none() {
+                                        st.collapse_agent_plan_cards_returning_ids(
+                                            chat_id,
+                                            Some(card_local_id),
+                                        )
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    st.upsert_agent_plan_card(
+                                        chat_id,
+                                        card_local_id,
+                                        sender_uid,
+                                        &name,
+                                        &init,
+                                        bot_color,
+                                        &ts,
+                                        plan_model,
+                                    );
+                                    st_cx.notify();
+                                    collapsed
+                                });
+                                for old_id in collapsed_ids {
+                                    shell.persist_local_chat_message_from_stage(chat_id, old_id, cx);
+                                }
+                                shell.persist_local_chat_message_from_stage(
                                     chat_id,
                                     card_local_id,
-                                    sender_uid,
-                                    &name,
-                                    &init,
-                                    bot_color,
-                                    &ts,
-                                    plan_model,
+                                    cx,
                                 );
-                                st_cx.notify();
-                            });
-                            shell.persist_local_chat_message_from_stage(
-                                chat_id,
-                                card_local_id,
-                                cx,
-                            );
-                        });
+                                Some(card_local_id)
+                            })
+                            .ok()
+                            .flatten();
+                        if let Some(id) = resolved_id {
+                            active_plan_card_id = Some(id);
+                        }
                     }
                     Ok(HermesEvent::ToolStart {
                         tool_call_id,
@@ -5684,7 +5712,12 @@ impl AppShell {
                                 }
                                 sb_cx.notify();
                             });
-                            shell.stage.update(cx, |st, st_cx| {
+                            let collapsed_plan_ids = shell.stage.update(cx, |st, st_cx| {
+                                let collapsed = if !is_sleeping_done {
+                                    st.collapse_agent_plan_cards_returning_ids(chat_id, None)
+                                } else {
+                                    Vec::new()
+                                };
                                 if st.active_chat_id == Some(chat_id) {
                                     st.set_live_agent_steps(Vec::new());
                                     if is_sleeping_done {
@@ -5718,7 +5751,11 @@ impl AppShell {
                                     }
                                 }
                                 st_cx.notify();
+                                collapsed
                             });
+                            for plan_id in collapsed_plan_ids {
+                                shell.persist_local_chat_message_from_stage(chat_id, plan_id, cx);
+                            }
                             shell.composer.update(cx, |c, ccx| {
                                 c.set_agent_busy(false);
                                 ccx.notify();
@@ -5797,12 +5834,20 @@ impl AppShell {
                             if !fence.is_valid(shell) {
                                 return;
                             }
-                            shell.stage.update(cx, |st, st_cx| {
+                            let collapsed_plan_ids = shell.stage.update(cx, |st, st_cx| {
+                                let collapsed =
+                                    st.collapse_agent_plan_cards_returning_ids(chat_id, None);
                                 if st.active_chat_id == Some(chat_id) {
                                     st.set_live_agent_steps(Vec::new());
                                     st_cx.notify();
+                                } else if !collapsed.is_empty() {
+                                    st_cx.notify();
                                 }
+                                collapsed
                             });
+                            for plan_id in collapsed_plan_ids {
+                                shell.persist_local_chat_message_from_stage(chat_id, plan_id, cx);
+                            }
                             shell.composer.update(cx, |c, ccx| {
                                 c.set_agent_busy(false);
                                 ccx.notify();
@@ -5839,13 +5884,20 @@ impl AppShell {
                         sb.set_bot_execution_state(chat_id, "idle");
                         sb_cx.notify();
                     });
-                    shell.stage.update(cx, |st, st_cx| {
+                    let collapsed_plan_ids = shell.stage.update(cx, |st, st_cx| {
+                        let collapsed = st.collapse_agent_plan_cards_returning_ids(chat_id, None);
                         if st.active_chat_id == Some(chat_id) {
                             st.set_live_agent_steps(Vec::new());
                             st.set_bot_activity("idle", None);
                             st_cx.notify();
+                        } else if !collapsed.is_empty() {
+                            st_cx.notify();
                         }
+                        collapsed
                     });
+                    for plan_id in collapsed_plan_ids {
+                        shell.persist_local_chat_message_from_stage(chat_id, plan_id, cx);
+                    }
                     shell.composer.update(cx, |c, ccx| {
                         c.set_agent_busy(false);
                         ccx.notify();
@@ -7205,6 +7257,35 @@ impl AppShell {
                 let mut cur_url = String::new();
                 let mut cur_title = String::new();
                 let mut live_cef_png: Vec<u8> = Vec::new();
+                let chat_id_opt = Self::extract_chat_id_from_browser_session_id(&session_id)
+                    .or_else(|| {
+                        resolve_active_target_chat_id(
+                            self.stage.read(cx).active_chat_id,
+                            self.sidebar.read(cx).active_chat_id,
+                        )
+                    });
+                let card_id_opt = chat_id_opt.map(|chat_id| {
+                    self.stage
+                        .read(cx)
+                        .next_browser_live_card_id_for_session(chat_id, &session_id)
+                });
+                let existing_snapshot = card_id_opt.as_deref().and_then(|cid| {
+                    self.stage
+                        .read(cx)
+                        .find_bot_assist_card(cid)
+                        .and_then(|c| match &c.payload {
+                            AssistCardPayload::BrowserLivePreview {
+                                target_url,
+                                page_title,
+                                png_bytes,
+                                ..
+                            } => Some((target_url.clone(), page_title.clone(), png_bytes.clone())),
+                            _ => None,
+                        })
+                });
+                let existing_has_png = existing_snapshot
+                    .as_ref()
+                    .is_some_and(|(_, _, png)| !png.is_empty());
                 let live_sess_opt = self.bot_browser.browser_registry.get_session(&session_id);
                 if let Some(ref live_sess) = live_sess_opt {
                     let backend = live_sess.backend();
@@ -7218,10 +7299,12 @@ impl AppShell {
                                 cur_title = tab.title;
                             }
                         }
-                        if let Some(sf) = cef_host.tab_surface(cef_tid) {
-                            if let Some(frame) = sf.latest() {
-                                if let Ok(png) = frame.to_png_bytes() {
-                                    live_cef_png = png;
+                        if chat_id_opt.is_some() && !existing_has_png {
+                            if let Some(sf) = cef_host.tab_surface(cef_tid) {
+                                if let Some(frame) = sf.latest() {
+                                    if let Ok(png) = frame.to_png_bytes() {
+                                        live_cef_png = png;
+                                    }
                                 }
                             }
                         }
@@ -7252,33 +7335,9 @@ impl AppShell {
                         }
                     });
                 }
-                let chat_id_opt = Self::extract_chat_id_from_browser_session_id(&session_id)
-                    .or_else(|| {
-                        resolve_active_target_chat_id(
-                            self.stage.read(cx).active_chat_id,
-                            self.sidebar.read(cx).active_chat_id,
-                        )
-                    });
-                if let Some(chat_id) = chat_id_opt {
-                    let card_id = self
-                        .stage
-                        .read(cx)
-                        .next_browser_live_card_id_for_session(chat_id, &session_id);
+                if let (Some(chat_id), Some(card_id)) = (chat_id_opt, card_id_opt) {
                     // Preserve any already-captured screenshot, URL, and title from the preceding
                     // `FrameUpdated` event instead of wiping `png_bytes` to an empty black frame.
-                    let existing_snapshot = self
-                        .stage
-                        .read(cx)
-                        .find_bot_assist_card(&card_id)
-                        .and_then(|c| match &c.payload {
-                            AssistCardPayload::BrowserLivePreview {
-                                target_url,
-                                page_title,
-                                png_bytes,
-                                ..
-                            } => Some((target_url.clone(), page_title.clone(), png_bytes.clone())),
-                            _ => None,
-                        });
                     if let Some((ref prev_url, ref prev_title, ref prev_png)) = existing_snapshot {
                         if (cur_url.trim().is_empty()
                             || cur_url.trim().eq_ignore_ascii_case("about:blank"))

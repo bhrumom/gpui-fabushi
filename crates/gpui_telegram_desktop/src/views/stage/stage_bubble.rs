@@ -3342,6 +3342,27 @@ fn friendly_provider_label_for_error(pid: Option<&str>, kind: Option<&str>) -> S
         .unwrap_or_else(|| "AI 服务商".to_string())
 }
 
+fn extract_protocol_error_snippet(raw: &str) -> Option<String> {
+    let lower = raw.to_ascii_lowercase();
+    for marker in ["provider protocol error:", "provider upstream http 400:"] {
+        if let Some(pos) = lower.find(marker) {
+            let rest = raw[pos + marker.len()..].trim();
+            let first = rest
+                .split(" | ")
+                .next()
+                .unwrap_or(rest)
+                .lines()
+                .next()
+                .unwrap_or(rest)
+                .trim();
+            if !first.is_empty() {
+                return Some(first.chars().take(120).collect());
+            }
+        }
+    }
+    None
+}
+
 fn build_actionable_provider_reason(
     raw: &str,
     pid: Option<&str>,
@@ -3379,6 +3400,16 @@ fn build_actionable_provider_reason(
         }
         "rate_limited" => {
             format!("{provider_lbl} 触发频率或配额限制 (429)，可稍后重试或在顶部切换其他可用服务商")
+        }
+        "protocol_error" => {
+            if let Some(detail) = extract_protocol_error_snippet(raw) {
+                format!("{provider_lbl} 请求协议或上下文异常：{detail}")
+            } else {
+                format!("{provider_lbl} 请求协议或参数异常，请重试或压缩当前会话上下文")
+            }
+        }
+        "upstream_error" => {
+            format!("{provider_lbl} 上游服务暂时异常 (5xx)，请稍后重试或在顶部切换其他可用模型")
         }
         _ => {
             if supports_relogin {
@@ -3522,8 +3553,7 @@ pub fn extract_structured_error_payload(text: &str) -> Option<StructuredErrorCar
             || trimmed.contains("status=")
             || trimmed.contains("fieldViolations")
             || trimmed.contains("function_declarations");
-        let is_provider_auth_error = lower.contains("provider_error")
-            || lower.contains("provider authentication error")
+        let has_explicit_auth_signal = lower.contains("provider authentication error")
             || lower.contains("invalid_grant")
             || lower.contains("oauth token refresh failed")
             || lower.contains("token refresh failed")
@@ -3535,6 +3565,28 @@ pub fn extract_structured_error_payload(text: &str) -> Option<StructuredErrorCar
             || lower.contains("authentication_error")
             || lower.contains("invalid api key")
             || lower.contains("missing api key");
+        let is_rate_limited = lower.contains("http 429") || lower.contains("rate limited");
+        let is_protocol_or_bad_request = !has_explicit_auth_signal
+            && (lower.contains("provider protocol error")
+                || lower.contains("no tool output found")
+                || lower.contains("no tool call found")
+                || lower.contains("provider upstream http 400")
+                || lower.contains("invalid_request_error")
+                || lower.contains("context_length_exceeded")
+                || lower.contains("maximum context length"));
+        let is_upstream_5xx = !has_explicit_auth_signal
+            && (lower.contains("provider upstream http 5")
+                || lower.contains("http 500")
+                || lower.contains("http 502")
+                || lower.contains("http 503")
+                || lower.contains("http 504")
+                || lower.contains("service unavailable")
+                || lower.contains("overloaded"));
+        let is_provider_auth_error = has_explicit_auth_signal
+            || (lower.contains("provider_error")
+                && !is_rate_limited
+                && !is_protocol_or_bad_request
+                && !is_upstream_5xx);
         let is_provider_prefix = matches!(
             prefix,
             "⚠️ **AI 服务请求失败"
@@ -3546,6 +3598,7 @@ pub fn extract_structured_error_payload(text: &str) -> Option<StructuredErrorCar
         let is_provider_error = is_provider_prefix
             || is_provider_auth_error
             || lower.contains("all providers exhausted")
+            || lower.contains("provider protocol error")
             || lower.contains("provider transport error")
             || lower.contains("provider rate limited")
             || lower.contains("provider upstream http");
@@ -3578,8 +3631,12 @@ pub fn extract_structured_error_payload(text: &str) -> Option<StructuredErrorCar
             };
 
             let unavailable_code = if is_provider_error {
-                if lower.contains("http 429") || lower.contains("rate limited") {
+                if is_rate_limited {
                     Some("rate_limited".to_string())
+                } else if is_protocol_or_bad_request {
+                    Some("protocol_error".to_string())
+                } else if is_upstream_5xx {
+                    Some("upstream_error".to_string())
                 } else {
                     Some(
                         gpui_telegram_agent::hermes::providers::classify_provider_auth_error_code(
@@ -3668,6 +3725,10 @@ fn render_structured_error_step_card<V: 'static>(
     let cta_bg = ob.surface_light();
     let cta_fg = ob.text_on_light();
 
+    let is_non_auth_request_err = matches!(
+        err.unavailable_code.as_deref(),
+        Some("protocol_error" | "upstream_error" | "rate_limited")
+    );
     let recovery_opt = err.is_provider_error.then(|| {
         let pid = err.failed_provider_id.as_deref().unwrap_or("");
         let kind = err.failed_provider_kind.as_deref();
@@ -3683,13 +3744,13 @@ fn render_structured_error_step_card<V: 'static>(
 
     let (badge_bg, badge_fg, card_border, badge_lbl): (gpui::Hsla, gpui::Rgba, gpui::Hsla, &str) =
         match recovery_opt.as_ref().map(|r| r.tone) {
-            Some(UnavailableBadgeTone::Expired) => (
+            Some(UnavailableBadgeTone::Expired) if !is_non_auth_request_err => (
                 gpui::hsla(0.09, 0.85, 0.50, 0.16),
                 gpui::rgb(0xF59E0B),
                 gpui::hsla(0.09, 0.85, 0.50, 0.42),
                 tr_str(lang_id, "已过期", "Expired"),
             ),
-            Some(UnavailableBadgeTone::Network) => (
+            Some(UnavailableBadgeTone::Network) if !is_non_auth_request_err => (
                 gpui::hsla(0.58, 0.72, 0.52, 0.16),
                 gpui::rgb(0x38BDF8),
                 gpui::hsla(0.58, 0.72, 0.52, 0.42),
@@ -3712,6 +3773,7 @@ fn render_structured_error_step_card<V: 'static>(
         };
 
     let recovery_bar = recovery_opt.map(|recovery| {
+        let show_relogin_cta = recovery.supports_browser_relogin && !is_non_auth_request_err;
         let pid_opt = err.failed_provider_id.clone();
         let kind_hint = err
             .failed_provider_kind
@@ -3738,7 +3800,7 @@ fn render_structured_error_step_card<V: 'static>(
             .items_center()
             .gap(px(6.0))
             .pt(px(2.0))
-            .when(recovery.supports_browser_relogin && !pid_reauth.is_empty(), |row| {
+            .when(show_relogin_cta && !pid_reauth.is_empty(), |row| {
                 let kh = kind_hint.clone();
                 let pr = pid_reauth.clone();
                 let relogin_label = if lang_id.starts_with("zh") {
@@ -3783,12 +3845,12 @@ fn render_structured_error_step_card<V: 'static>(
                     .h(px(26.0))
                     .px(px(9.0))
                     .rounded(px(6.5))
-                    .bg(if recovery.supports_browser_relogin {
+                    .bg(if show_relogin_cta {
                         bg_control
                     } else {
                         cta_bg
                     })
-                    .when(recovery.supports_browser_relogin, |el| {
+                    .when(show_relogin_cta, |el| {
                         el.border_1()
                             .border_color(border_strong)
                             .hover(move |s| s.bg(hover_bg))
@@ -3797,7 +3859,7 @@ fn render_structured_error_step_card<V: 'static>(
                     .items_center()
                     .text_size(px(11.5))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(if recovery.supports_browser_relogin {
+                    .text_color(if show_relogin_cta {
                         ob.text_primary()
                     } else {
                         cta_fg
@@ -4191,6 +4253,26 @@ mod tests {
             card3.concise_reason.contains("重新登录"),
             "expected re-login hint for Codex, got: {}",
             card3.concise_reason
+        );
+
+        let codex_protocol_err = "⚠️ **AI 服务请求失败**\n\nAll providers exhausted: codex:rickloveharry@gmail.com/gpt-6.2-sol: Provider protocol error: No tool output found for function call call_683f9a5ee2ad48a5921b715d41a9a37a. | codex:rickloveharry@gmail.com/gpt-4o: Provider upstream HTTP 400: unsupported model";
+        let card4 = extract_structured_error_payload(codex_protocol_err)
+            .expect("Codex protocol error must render as structured card");
+        assert!(card4.is_provider_error);
+        assert!(
+            !card4.is_provider_auth_error,
+            "Protocol error must NOT be misclassified as an authentication failure"
+        );
+        assert_eq!(card4.unavailable_code.as_deref(), Some("protocol_error"));
+        assert!(
+            !card4.concise_reason.contains("认证失败"),
+            "Protocol error copy must NOT claim auth failed: {}",
+            card4.concise_reason
+        );
+        assert!(
+            card4.concise_reason.contains("No tool output found"),
+            "Protocol error copy should surface the actual protocol reason: {}",
+            card4.concise_reason
         );
     }
 

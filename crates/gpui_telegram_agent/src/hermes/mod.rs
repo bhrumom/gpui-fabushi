@@ -1889,16 +1889,19 @@ impl CommandHost for EngineCommandHost<'_> {
     }
 
     fn compact_context(&mut self, focus: Option<&str>) -> std::result::Result<String, String> {
-        let msgs = self
+        let mut msgs = self
             .engine
             .store()
             .get_messages(&self.session_id, None)
             .map_err(|e| e.to_string())?;
+        self.engine.heal_session_tool_history(&self.session_id, &mut msgs);
         let ctx_msgs: Vec<ContextMessage> = msgs
             .iter()
             .map(|m| ContextMessage {
                 role: m.role.clone(),
                 content: m.content.clone(),
+                reasoning: m.reasoning.clone(),
+                tool_calls_json: m.tool_calls_json.clone(),
                 tool_call_id: m.tool_call_id.clone(),
                 tool_name: m.tool_name.clone(),
                 pinned: false,
@@ -1920,7 +1923,7 @@ impl CommandHost for EngineCommandHost<'_> {
             .map(|f| format!("[Focus: {}]\n", f.trim()))
             .unwrap_or_default();
 
-        let replacement: Vec<AppendMessageRequest> = outcome
+        let replacement_raw: Vec<AppendMessageRequest> = outcome
             .messages
             .into_iter()
             .enumerate()
@@ -1935,8 +1938,8 @@ impl CommandHost for EngineCommandHost<'_> {
                     session_id: self.session_id.clone(),
                     role: m.role,
                     content: content.clone(),
-                    reasoning: None,
-                    tool_calls_json: None,
+                    reasoning: m.reasoning,
+                    tool_calls_json: m.tool_calls_json,
                     tool_call_id: m.tool_call_id,
                     tool_name: m.tool_name,
                     token_count: estimate_tokens(&content) as i64,
@@ -1944,6 +1947,7 @@ impl CommandHost for EngineCommandHost<'_> {
                 }
             })
             .collect();
+        let (replacement, _) = repair_append_messages_tool_pairing(&replacement_raw);
 
         self.engine
             .store()
@@ -3835,6 +3839,39 @@ impl HermesEngine {
         )
     }
 
+    /// Self-heals interrupted/orphaned tool-call history persisted in SQLite (e.g., after an
+    /// aborted tool turn, app crash/restart, or older compaction bug) so future turns never fail
+    /// with upstream `No tool output found for function call ...` protocol errors.
+    fn heal_session_tool_history(&self, session_id: &str, records: &mut Vec<MessageRecord>) -> bool {
+        let (repaired_reqs, changed) = repair_message_records_tool_pairing(records);
+        if !changed {
+            return false;
+        }
+        tracing::warn!(
+            session_id = %session_id,
+            before_count = records.len(),
+            after_count = repaired_reqs.len(),
+            "Self-healed interrupted or orphaned tool call history in session"
+        );
+        match self
+            .inner
+            .store
+            .replace_session_messages(session_id, repaired_reqs)
+        {
+            Ok(persisted) => {
+                *records = persisted;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    session_id = %session_id,
+                    error = %err,
+                    "Failed to persist self-healed session messages; outbound sanitization will still protect this turn"
+                );
+            }
+        }
+        true
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn run_session_compaction_internal(
         &self,
@@ -3851,6 +3888,9 @@ impl HermesEngine {
     ) -> std::result::Result<(Vec<MessageRecord>, ContextCompactionSnapshot, SessionContextState), String>
     {
         let mut guard = self.load_context_guard(session_id);
+        let mut working_history = history_records.to_vec();
+        self.heal_session_tool_history(session_id, &mut working_history);
+        let history_records = &working_history;
         let before_state = self.build_session_context_state(
             session_id,
             chosen_model,
@@ -3872,6 +3912,8 @@ impl HermesEngine {
             .map(|m| ContextMessage {
                 role: m.role.clone(),
                 content: m.content.clone(),
+                reasoning: m.reasoning.clone(),
+                tool_calls_json: m.tool_calls_json.clone(),
                 tool_call_id: m.tool_call_id.clone(),
                 tool_name: m.tool_name.clone(),
                 // Allow earlier compaction summaries to fold into a fresh rolling summary.
@@ -3952,7 +3994,7 @@ impl HermesEngine {
             .map(|f| format!("[Focus: {f}]\n"))
             .unwrap_or_default();
 
-        let replacement: Vec<AppendMessageRequest> = outcome
+        let replacement_raw: Vec<AppendMessageRequest> = outcome
             .messages
             .into_iter()
             .enumerate()
@@ -3967,8 +4009,8 @@ impl HermesEngine {
                     session_id: session_id.to_string(),
                     role: m.role,
                     content: content.clone(),
-                    reasoning: None,
-                    tool_calls_json: None,
+                    reasoning: m.reasoning,
+                    tool_calls_json: m.tool_calls_json,
                     tool_call_id: m.tool_call_id,
                     tool_name: m.tool_name,
                     token_count: estimate_tokens(&content) as i64,
@@ -3976,6 +4018,7 @@ impl HermesEngine {
                 }
             })
             .collect();
+        let (replacement, _) = repair_append_messages_tool_pairing(&replacement_raw);
 
         let new_records = self
             .inner
@@ -5950,6 +5993,7 @@ impl HermesEngine {
             .store
             .get_messages(session_id, None)
             .unwrap_or_default();
+        self.heal_session_tool_history(session_id, &mut history_records);
 
         let turn_index = history_records
             .iter()
@@ -6592,6 +6636,49 @@ impl HermesEngine {
                 token_count: estimate_tokens(&resp.content) as i64,
                 created_at: None,
             });
+            // Guarantee every persisted assistant `tool_call` receives a paired `role="tool"`
+            // record in SQLite even if this task is aborted mid-tool-execution (Stop button,
+            // follow-up message interruption, stream disconnect, or panic).
+            struct PendingToolCallsDropGuard {
+                engine: HermesEngine,
+                session_id: String,
+                pending: Vec<(String, String)>,
+            }
+            impl PendingToolCallsDropGuard {
+                fn mark_completed(&mut self, call_id: &str) {
+                    if let Some(pos) = self.pending.iter().position(|(id, _)| id == call_id) {
+                        self.pending.remove(pos);
+                    }
+                }
+            }
+            impl Drop for PendingToolCallsDropGuard {
+                fn drop(&mut self) {
+                    for (call_id, tool_name) in self.pending.drain(..) {
+                        let content = providers::build_interrupted_tool_result_content(&tool_name);
+                        let _ = self.engine.inner.store.append_message(AppendMessageRequest {
+                            id: None,
+                            session_id: self.session_id.clone(),
+                            role: "tool".into(),
+                            content: content.clone(),
+                            reasoning: None,
+                            tool_calls_json: None,
+                            tool_call_id: Some(call_id),
+                            tool_name: Some(tool_name),
+                            token_count: estimate_tokens(&content) as i64,
+                            created_at: None,
+                        });
+                    }
+                }
+            }
+            let mut pending_tools_guard = PendingToolCallsDropGuard {
+                engine: self.clone(),
+                session_id: session_id.to_string(),
+                pending: normalized_calls
+                    .iter()
+                    .map(|tc| (tc.id.clone(), tc.name.clone()))
+                    .collect(),
+            };
+
             let mut asst_with_tools = ProviderChatMessage::assistant_with_tools(
                 resp.content.clone(),
                 normalized_calls.clone(),
@@ -6609,6 +6696,28 @@ impl HermesEngine {
             let mut call_idx = 0usize;
             while call_idx < normalized_calls.len() {
                 if cancel_flag.load(Ordering::SeqCst) {
+                    for tc in &normalized_calls[call_idx..] {
+                        let cancelled_msg =
+                            providers::build_interrupted_tool_result_content(&tc.name);
+                        let _ = self.inner.store.append_message(AppendMessageRequest {
+                            id: None,
+                            session_id: session_id.to_string(),
+                            role: "tool".into(),
+                            content: cancelled_msg.clone(),
+                            reasoning: None,
+                            tool_calls_json: None,
+                            tool_call_id: Some(tc.id.clone()),
+                            tool_name: Some(tc.name.clone()),
+                            token_count: estimate_tokens(&cancelled_msg) as i64,
+                            created_at: None,
+                        });
+                        pending_tools_guard.mark_completed(&tc.id);
+                        llm_messages.push(ProviderChatMessage::tool_result(
+                            tc.id.clone(),
+                            tc.name.clone(),
+                            cancelled_msg,
+                        ));
+                    }
                     break;
                 }
 
@@ -6654,6 +6763,7 @@ impl HermesEngine {
                         token_count: estimate_tokens(&skipped_msg) as i64,
                         created_at: None,
                     });
+                    pending_tools_guard.mark_completed(&tc.id);
                     llm_messages.push(ProviderChatMessage::tool_result(
                         tc.id.clone(),
                         tc.name.clone(),
@@ -6664,6 +6774,7 @@ impl HermesEngine {
                 } else if batch_end - call_idx >= 2 {
                     // Emit ToolStart for all calls in the parallel read-only batch first.
                     let mut join_set = tokio::task::JoinSet::new();
+                    let mut batch_start_args: HashMap<usize, Value> = HashMap::new();
                     for idx in call_idx..batch_end {
                         let tc = &normalized_calls[idx];
                         tool_calls_count += 1;
@@ -6672,6 +6783,7 @@ impl HermesEngine {
                             Ok(v) => v.clone(),
                             Err(_) => Value::String(tc.arguments.clone()),
                         };
+                        batch_start_args.insert(idx, start_args_val.clone());
                         let start_ev = HermesEvent::ToolStart {
                             tool_call_id: tc.id.clone(),
                             tool_name: tc.name.clone(),
@@ -6720,6 +6832,28 @@ impl HermesEngine {
                     while let Some(joined) = join_set.join_next().await {
                         if let Ok(item) = joined {
                             executed_slice.push(item);
+                        }
+                    }
+                    // Ensure no parallel tool call is ever silently dropped if its task panicked or aborted.
+                    let completed_indices: HashSet<usize> =
+                        executed_slice.iter().map(|(i, _, _, _)| *i).collect();
+                    for idx in call_idx..batch_end {
+                        if !completed_indices.contains(&idx) {
+                            let tc = &normalized_calls[idx];
+                            let fallback_args = batch_start_args
+                                .remove(&idx)
+                                .unwrap_or_else(|| Value::String(tc.arguments.clone()));
+                            let fallback_res = HermesToolResult::err(
+                                &tc.name,
+                                "Parallel tool execution aborted unexpectedly before returning output.",
+                            )
+                            .with_call_id(tc.id.clone());
+                            executed_slice.push((
+                                idx,
+                                fallback_args,
+                                fallback_res,
+                                tc.arguments.trim().to_string(),
+                            ));
                         }
                     }
                     executed_slice.sort_by_key(|(idx, _, _, _)| *idx);
@@ -6923,6 +7057,7 @@ impl HermesEngine {
                         token_count: estimate_tokens(&output_for_model) as i64,
                         created_at: None,
                     });
+                    pending_tools_guard.mark_completed(&tc.id);
 
                     llm_messages.push(ProviderChatMessage::tool_result(
                         tc.id.clone(),
@@ -6938,6 +7073,7 @@ impl HermesEngine {
 
                 call_idx = batch_end;
             }
+            drop(pending_tools_guard);
 
             if let Some(spec) = suspended_spec {
                 final_response_text = spec.user_message.clone();
@@ -8089,6 +8225,275 @@ fn tiers_from_assembled(assembled: &AssembledPrompt) -> Vec<SystemPromptTier> {
     tiers
 }
 
+fn parse_record_tool_calls(tool_calls_json: Option<&str>) -> Vec<ProviderToolCall> {
+    tool_calls_json
+        .and_then(|s| serde_json::from_str::<Vec<ProviderToolCall>>(s).ok())
+        .unwrap_or_default()
+}
+
+/// Repairs persisted or compacted `AppendMessageRequest` sequences so every assistant message with
+/// `tool_calls_json` is immediately followed by matching `role == "tool"` responses for every
+/// `tool_call_id`, and no orphaned or duplicate `role == "tool"` messages remain.
+fn repair_append_messages_tool_pairing(
+    messages: &[AppendMessageRequest],
+) -> (Vec<AppendMessageRequest>, bool) {
+    struct PendingSlot {
+        orig_id: String,
+        effective_id: String,
+        tool_name: String,
+        matched_idx: Option<usize>,
+        matched_contiguous: bool,
+    }
+
+    let mut out = Vec::with_capacity(messages.len());
+    let mut consumed_tool_indices = HashSet::<usize>::new();
+    let mut used_call_ids = HashSet::<String>::new();
+    let mut changed = false;
+
+    for idx in 0..messages.len() {
+        if consumed_tool_indices.contains(&idx) {
+            continue;
+        }
+        let msg = &messages[idx];
+        match msg.role.as_str() {
+            "tool" => {
+                // Orphan tool message without a preceding matching assistant tool call.
+                changed = true;
+            }
+            "assistant" => {
+                let mut tool_calls = parse_record_tool_calls(msg.tool_calls_json.as_deref());
+                if tool_calls.is_empty() {
+                    out.push(msg.clone());
+                    continue;
+                }
+
+                let mut asst = msg.clone();
+                let mut calls_modified = false;
+                let mut slots: Vec<PendingSlot> = Vec::with_capacity(tool_calls.len());
+
+                for (tc_idx, tc) in tool_calls.iter_mut().enumerate() {
+                    let orig_id = tc.id.trim().to_string();
+                    let effective_id = if orig_id.is_empty() {
+                        calls_modified = true;
+                        let base = format!("call_{tc_idx}");
+                        if !used_call_ids.contains(&base) {
+                            base
+                        } else {
+                            let mut cand = format!("call_{idx}_{tc_idx}");
+                            let mut suffix = 1usize;
+                            while used_call_ids.contains(&cand) {
+                                cand = format!("call_{idx}_{tc_idx}_{suffix}");
+                                suffix += 1;
+                            }
+                            cand
+                        }
+                    } else if used_call_ids.contains(&orig_id) {
+                        calls_modified = true;
+                        let mut cand = format!("{orig_id}_r{idx}_{tc_idx}");
+                        let mut suffix = 1usize;
+                        while used_call_ids.contains(&cand) {
+                            cand = format!("{orig_id}_r{idx}_{tc_idx}_{suffix}");
+                            suffix += 1;
+                        }
+                        cand
+                    } else {
+                        if tc.id != orig_id {
+                            calls_modified = true;
+                        }
+                        orig_id.clone()
+                    };
+                    tc.id = effective_id.clone();
+                    used_call_ids.insert(effective_id.clone());
+                    slots.push(PendingSlot {
+                        orig_id,
+                        effective_id,
+                        tool_name: tc.name.clone(),
+                        matched_idx: None,
+                        matched_contiguous: false,
+                    });
+                }
+
+                if calls_modified {
+                    changed = true;
+                    asst.tool_calls_json = serde_json::to_string(&tool_calls).ok();
+                }
+                let session_id = asst.session_id.clone();
+                let asst_created_at = asst.created_at;
+                out.push(asst);
+
+                // Pass 1: match contiguous `role == "tool"` messages immediately after assistant.
+                let mut contiguous_order: Vec<(usize, usize)> = Vec::new();
+                let mut j = idx + 1;
+                while j < messages.len() && messages[j].role == "tool" {
+                    if !consumed_tool_indices.contains(&j) {
+                        let tid = messages[j]
+                            .tool_call_id
+                            .as_deref()
+                            .map(str::trim)
+                            .unwrap_or("");
+                        let tname = messages[j]
+                            .tool_name
+                            .as_deref()
+                            .map(str::trim)
+                            .unwrap_or("");
+                        let matched_slot = if !tid.is_empty() {
+                            slots.iter().position(|s| {
+                                s.matched_idx.is_none()
+                                    && (s.orig_id == tid
+                                        || (s.orig_id.is_empty() && s.effective_id == tid))
+                            })
+                        } else {
+                            slots
+                                .iter()
+                                .position(|s| {
+                                    s.matched_idx.is_none()
+                                        && !tname.is_empty()
+                                        && s.tool_name == tname
+                                })
+                                .or_else(|| {
+                                    slots.iter().position(|s| {
+                                        s.matched_idx.is_none() && s.orig_id.is_empty()
+                                    })
+                                })
+                                .or_else(|| slots.iter().position(|s| s.matched_idx.is_none()))
+                        };
+
+                        consumed_tool_indices.insert(j);
+                        if let Some(slot_idx) = matched_slot {
+                            slots[slot_idx].matched_idx = Some(j);
+                            slots[slot_idx].matched_contiguous = true;
+                            contiguous_order.push((slot_idx, j));
+                        } else {
+                            changed = true;
+                        }
+                    }
+                    j += 1;
+                }
+
+                // Pass 2: rescue any late/out-of-order matching `role == "tool"` record written after
+                // a concurrent user turn, unless shadowed by a later assistant reusing the same ID.
+                if slots.iter().any(|s| s.matched_idx.is_none()) {
+                    let mut shadowed_ids = HashSet::<String>::new();
+                    for k in j..messages.len() {
+                        if consumed_tool_indices.contains(&k) {
+                            continue;
+                        }
+                        if messages[k].role == "assistant" {
+                            for later_tc in
+                                parse_record_tool_calls(messages[k].tool_calls_json.as_deref())
+                            {
+                                let lid = later_tc.id.trim();
+                                if !lid.is_empty() {
+                                    shadowed_ids.insert(lid.to_string());
+                                }
+                            }
+                        } else if messages[k].role == "tool" {
+                            let tid = messages[k]
+                                .tool_call_id
+                                .as_deref()
+                                .map(str::trim)
+                                .unwrap_or("");
+                            if !tid.is_empty() && !shadowed_ids.contains(tid) {
+                                if let Some(slot_idx) = slots
+                                    .iter()
+                                    .position(|s| s.matched_idx.is_none() && s.orig_id == tid)
+                                {
+                                    slots[slot_idx].matched_idx = Some(k);
+                                    consumed_tool_indices.insert(k);
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                for (slot_idx, msg_idx) in contiguous_order {
+                    let mut tool_rec = messages[msg_idx].clone();
+                    let expected_id = slots[slot_idx].effective_id.clone();
+                    if tool_rec.tool_call_id.as_deref() != Some(expected_id.as_str()) {
+                        tool_rec.tool_call_id = Some(expected_id);
+                        changed = true;
+                    }
+                    if tool_rec
+                        .tool_name
+                        .as_deref()
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .is_empty()
+                        && !slots[slot_idx].tool_name.is_empty()
+                    {
+                        tool_rec.tool_name = Some(slots[slot_idx].tool_name.clone());
+                    }
+                    out.push(tool_rec);
+                }
+
+                for slot in slots {
+                    if slot.matched_contiguous {
+                        continue;
+                    }
+                    if let Some(msg_idx) = slot.matched_idx {
+                        let mut tool_rec = messages[msg_idx].clone();
+                        tool_rec.tool_call_id = Some(slot.effective_id);
+                        if tool_rec
+                            .tool_name
+                            .as_deref()
+                            .map(str::trim)
+                            .unwrap_or("")
+                            .is_empty()
+                            && !slot.tool_name.is_empty()
+                        {
+                            tool_rec.tool_name = Some(slot.tool_name);
+                        }
+                        out.push(tool_rec);
+                    } else {
+                        changed = true;
+                        let content =
+                            providers::build_interrupted_tool_result_content(&slot.tool_name);
+                        out.push(AppendMessageRequest {
+                            id: None,
+                            session_id: session_id.clone(),
+                            role: "tool".into(),
+                            content: content.clone(),
+                            reasoning: None,
+                            tool_calls_json: None,
+                            tool_call_id: Some(slot.effective_id),
+                            tool_name: Some(slot.tool_name),
+                            token_count: estimate_tokens(&content) as i64,
+                            created_at: asst_created_at,
+                        });
+                    }
+                }
+            }
+            _ => {
+                out.push(msg.clone());
+            }
+        }
+    }
+
+    (out, changed)
+}
+
+fn repair_message_records_tool_pairing(
+    records: &[MessageRecord],
+) -> (Vec<AppendMessageRequest>, bool) {
+    let as_reqs: Vec<AppendMessageRequest> = records
+        .iter()
+        .map(|rec| AppendMessageRequest {
+            id: Some(rec.id.clone()),
+            session_id: rec.session_id.clone(),
+            role: rec.role.clone(),
+            content: rec.content.clone(),
+            reasoning: rec.reasoning.clone(),
+            tool_calls_json: rec.tool_calls_json.clone(),
+            tool_call_id: rec.tool_call_id.clone(),
+            tool_name: rec.tool_name.clone(),
+            token_count: rec.token_count,
+            created_at: Some(rec.created_at),
+        })
+        .collect();
+    repair_append_messages_tool_pairing(&as_reqs)
+}
+
 fn records_to_provider_messages(
     records: &[MessageRecord],
     current_user_msg_id: &str,
@@ -8140,7 +8545,7 @@ fn records_to_provider_messages(
             _ => out.push(ProviderChatMessage::user(content)),
         }
     }
-    out
+    providers::sanitize_provider_messages(&out).0
 }
 
 const GRACE_SYNTHESIS_NOTICE: &str = "[System Notice] Tool iteration budget reached (safety step ceiling). Do NOT call any more tools; clearly state that the turn paused at the automatic step ceiling, summarize everything verified and accomplished so far, and state the exact next step so execution can resume cleanly without repeating work.";
@@ -9783,6 +10188,430 @@ mod tests {
             }),
             "expected internal continuation nudge before iteration 3"
         );
+    }
+
+    /// Starts a strict mock Codex Responses HTTP server that enforces OpenAI's real invariant:
+    /// every `function_call` item in `input` MUST have a matching `function_call_output`, and every
+    /// `function_call_output` MUST have a preceding `function_call`. Violations immediately return
+    /// an SSE `response.failed` event (`No tool output found for function call ...`), matching the
+    /// exact production error!
+    async fn spawn_strict_codex_mock_server(
+        sse_responses: Vec<String>,
+    ) -> (
+        std::net::SocketAddr,
+        Arc<Mutex<Vec<Value>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_srv = Arc::clone(&captured);
+        let queue = Arc::new(Mutex::new(std::collections::VecDeque::from(sse_responses)));
+        let queue_srv = Arc::clone(&queue);
+
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let captured_conn = Arc::clone(&captured_srv);
+                let queue_conn = Arc::clone(&queue_srv);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    loop {
+                        let Ok(n) = sock.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                header_end = Some(pos + 4);
+                                let hdrs = String::from_utf8_lossy(&buf[..pos]);
+                                for line in hdrs.lines() {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.trim().eq_ignore_ascii_case("content-length") {
+                                            content_len = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(he) = header_end {
+                            if buf.len() >= he + content_len {
+                                break;
+                            }
+                        }
+                    }
+                    let body_val = header_end
+                        .and_then(|he| serde_json::from_slice::<Value>(&buf[he..he + content_len]).ok())
+                        .unwrap_or(Value::Null);
+                    captured_conn.lock().unwrap().push(body_val.clone());
+
+                    // Enforce strict Codex Responses `function_call` <-> `function_call_output` pairing.
+                    let mut protocol_err: Option<String> = None;
+                    if let Some(items) = body_val.get("input").and_then(Value::as_array) {
+                        let mut seen_calls = Vec::<String>::new();
+                        let mut seen_outputs = HashSet::<String>::new();
+                        for item in items {
+                            match item.get("type").and_then(Value::as_str) {
+                                Some("function_call") => {
+                                    if let Some(cid) = item.get("call_id").and_then(Value::as_str) {
+                                        seen_calls.push(cid.to_string());
+                                    }
+                                }
+                                Some("function_call_output") => {
+                                    let cid = item
+                                        .get("call_id")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or_default();
+                                    if !seen_calls.iter().any(|c| c == cid) {
+                                        protocol_err = Some(format!(
+                                            "No tool call found for function call output with call_id {cid}."
+                                        ));
+                                        break;
+                                    }
+                                    seen_outputs.insert(cid.to_string());
+                                }
+                                _ => {}
+                            }
+                        }
+                        if protocol_err.is_none() {
+                            for cid in &seen_calls {
+                                if !seen_outputs.contains(cid) {
+                                    protocol_err = Some(format!(
+                                        "No tool output found for function call {cid}."
+                                    ));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    let sse_body = if let Some(err_msg) = protocol_err {
+                        format!(
+                            "event: response.failed\ndata: {}\n\n",
+                            json!({
+                                "type": "response.failed",
+                                "response": {
+                                    "status": "failed",
+                                    "error": { "message": err_msg }
+                                }
+                            })
+                        )
+                    } else {
+                        queue_conn
+                            .lock()
+                            .unwrap()
+                            .pop_front()
+                            .unwrap_or_else(|| {
+                                "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}]}}\n\n".to_string()
+                            })
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        sse_body.len(),
+                        sse_body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        (addr, captured, handle)
+    }
+
+    #[tokio::test]
+    async fn test_self_heals_corrupted_sqlite_session_with_orphaned_codex_function_call() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let engine = HermesEngine::new(HermesEngineConfig {
+            workspace_root: tmp.path().to_path_buf(),
+            ..Default::default()
+        })
+        .unwrap();
+        let sid = "s_poisoned_codex_session";
+
+        // Reproduce the exact corrupted SQLite history from an interrupted turn:
+        // assistant persisted `call_683f9a5ee2ad48a5921b715d41a9a37a`, then user sent "继续"
+        // without any matching `role="tool"` output ever recorded.
+        let _ = engine
+            .store()
+            .create_session(CreateSessionRequest {
+                id: Some(sid.into()),
+                source: Some("desktop_local_fabushi".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        engine.store().append_message(AppendMessageRequest {
+            id: None,
+            session_id: sid.into(),
+            role: "user".into(),
+            content: "在莲华藏世界发表文章".into(),
+            ..Default::default()
+        }).unwrap();
+        engine.store().append_message(AppendMessageRequest {
+            id: None,
+            session_id: sid.into(),
+            role: "assistant".into(),
+            content: "已确认进入空白编辑器，会在干净的编辑器里重新填入。".into(),
+            tool_calls_json: Some(
+                serde_json::to_string(&vec![ProviderToolCall {
+                    id: "call_683f9a5ee2ad48a5921b715d41a9a37a".into(),
+                    name: "browser_type".into(),
+                    arguments: r#"{"text":"article"}"#.into(),
+                    thought_signature: None,
+                }])
+                .unwrap(),
+            ),
+            ..Default::default()
+        }).unwrap();
+        engine.store().append_message(AppendMessageRequest {
+            id: None,
+            session_id: sid.into(),
+            role: "user".into(),
+            content: "继续".into(),
+            ..Default::default()
+        }).unwrap();
+
+        let ok_sse = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"end_turn\":true,\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{\"type\":\"output_text\",\"text\":\"已恢复会话并继续执行。\"}]}],\"usage\":{\"input_tokens\":50,\"output_tokens\":12,\"total_tokens\":62}}}\n\n".to_string();
+        let (addr, captured, srv) = spawn_strict_codex_mock_server(vec![ok_sse]).await;
+
+        let mut codex_cfg = providers::ProviderConfig::openai_compatible(
+            "codex:test@example.com",
+            "Codex Test",
+            format!("http://{addr}/backend-api/codex"),
+            "gpt-6.2-sol",
+            "tok",
+        );
+        codex_cfg.api_mode = providers::ApiMode::CodexResponses;
+        engine.providers().register_provider(codex_cfg);
+        let _ = engine
+            .providers()
+            .set_active("codex:test@example.com", Some("gpt-6.2-sol"));
+        engine.providers().set_allow_local_fallback(false);
+
+        let res = engine
+            .run_turn(HermesTurnRequest::new("继续").with_session(sid))
+            .await
+            .expect("poisoned session must self-heal and succeed against strict Codex Responses server");
+        srv.abort();
+
+        assert_eq!(res.response_text, "已恢复会话并继续执行。");
+
+        // Verify the outbound Codex payload had the synthetic function_call_output right after the call.
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        let input = reqs[0]["input"].as_array().unwrap();
+        let fc_idx = input
+            .iter()
+            .position(|i| {
+                i["type"] == "function_call"
+                    && i["call_id"] == "call_683f9a5ee2ad48a5921b715d41a9a37a"
+            })
+            .expect("function_call present");
+        assert_eq!(input[fc_idx + 1]["type"], "function_call_output");
+        assert_eq!(
+            input[fc_idx + 1]["call_id"],
+            "call_683f9a5ee2ad48a5921b715d41a9a37a"
+        );
+
+        // Verify SQLite itself was permanently healed with the paired tool record.
+        let persisted = engine.store().get_messages(sid, None).unwrap();
+        assert!(
+            persisted.iter().any(|m| {
+                m.role == "tool"
+                    && m.tool_call_id.as_deref() == Some("call_683f9a5ee2ad48a5921b715d41a9a37a")
+            }),
+            "SQLite session must permanently contain the repaired tool output record"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_aborted_turn_mid_tool_execution_leaves_valid_session_for_followup_turn() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let engine = HermesEngine::new(HermesEngineConfig {
+            workspace_root: tmp.path().to_path_buf(),
+            ..Default::default()
+        })
+        .unwrap();
+        let sid = "s_aborted_mid_tool";
+
+        // Iter 1 requests a slow shell command (`sleep 30`), giving us a deterministic window to abort
+        // the turn handle right while the tool is executing (after assistant tool_calls was persisted).
+        let call_sse = concat!(
+            "event: response.output_item.done\n",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"fc_abort\",\"call_id\":\"call_mid_abort_1\",\"type\":\"function_call\",\"name\":\"terminal\",\"arguments\":\"{\\\"command\\\":\\\"sleep 30\\\"}\"}}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":30,\"output_tokens\":10,\"total_tokens\":40}}}\n\n",
+        )
+        .to_string();
+        let followup_sse = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"end_turn\":true,\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{\"type\":\"output_text\",\"text\":\"中断后继续正常完成。\"}]}],\"usage\":{\"input_tokens\":60,\"output_tokens\":15,\"total_tokens\":75}}}\n\n".to_string();
+
+        let (addr, _captured, srv) =
+            spawn_strict_codex_mock_server(vec![call_sse, followup_sse]).await;
+
+        let mut codex_cfg = providers::ProviderConfig::openai_compatible(
+            "codex:abort@example.com",
+            "Codex Abort Test",
+            format!("http://{addr}/backend-api/codex"),
+            "gpt-6.2-sol",
+            "tok",
+        );
+        codex_cfg.api_mode = providers::ApiMode::CodexResponses;
+        engine.providers().register_provider(codex_cfg);
+        let _ = engine
+            .providers()
+            .set_active("codex:abort@example.com", Some("gpt-6.2-sol"));
+        engine.providers().set_allow_local_fallback(false);
+
+        let (mut rx, handle) = engine
+            .start_turn_stream_with_handle(HermesTurnRequest::new("run slow command").with_session(sid))
+            .expect("start stream");
+
+        // Wait until ToolStart confirms the assistant tool_call is persisted and tool is running.
+        let mut saw_tool_start = false;
+        while let Ok(Some(ev)) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await
+        {
+            if matches!(ev, HermesEvent::ToolStart { ref tool_call_id, .. } if tool_call_id == "call_mid_abort_1") {
+                saw_tool_start = true;
+                break;
+            }
+        }
+        assert!(saw_tool_start, "expected ToolStart for call_mid_abort_1");
+
+        // Hard-abort the turn handle mid-tool-execution (exactly like Stop button or follow-up message).
+        handle.abort();
+        let _ = handle.await;
+
+        // PendingToolCallsDropGuard must have synchronously persisted the interrupted tool output.
+        let after_abort = engine.store().get_messages(sid, None).unwrap();
+        assert!(
+            after_abort.iter().any(|m| {
+                m.role == "tool" && m.tool_call_id.as_deref() == Some("call_mid_abort_1")
+            }),
+            "Drop guard must persist synthetic interrupted tool output on task abort"
+        );
+
+        // Follow-up "继续" turn must succeed cleanly against the strict Codex Responses server.
+        let followup = engine
+            .run_turn(HermesTurnRequest::new("继续").with_session(sid))
+            .await
+            .expect("follow-up turn after mid-tool abort must succeed");
+        srv.abort();
+        assert_eq!(followup.response_text, "中断后继续正常完成。");
+    }
+
+    #[tokio::test]
+    async fn test_compaction_with_tool_calls_stays_valid_for_strict_codex_responses() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let engine = HermesEngine::new(HermesEngineConfig {
+            workspace_root: tmp.path().to_path_buf(),
+            ..Default::default()
+        })
+        .unwrap();
+        let sid = "s_compact_tools_codex";
+        let _ = engine
+            .store()
+            .create_session(CreateSessionRequest {
+                id: Some(sid.into()),
+                source: Some("desktop_local_fabushi".into()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        for i in 1..=4 {
+            let cid = format!("call_cmp_{i}");
+            engine.store().append_message(AppendMessageRequest {
+                id: None,
+                session_id: sid.into(),
+                role: "user".into(),
+                content: format!("Step {i}: inspect editor state"),
+                ..Default::default()
+            }).unwrap();
+            engine.store().append_message(AppendMessageRequest {
+                id: None,
+                session_id: sid.into(),
+                role: "assistant".into(),
+                content: format!("Inspecting step {i}"),
+                tool_calls_json: Some(
+                    serde_json::to_string(&vec![ProviderToolCall {
+                        id: cid.clone(),
+                        name: "browser_snapshot".into(),
+                        arguments: "{}".into(),
+                        thought_signature: None,
+                    }])
+                    .unwrap(),
+                ),
+                ..Default::default()
+            }).unwrap();
+            engine.store().append_message(AppendMessageRequest {
+                id: None,
+                session_id: sid.into(),
+                role: "tool".into(),
+                content: format!("{{\"step\":{i},\"ok\":true}}"),
+                tool_call_id: Some(cid),
+                tool_name: Some("browser_snapshot".into()),
+                ..Default::default()
+            }).unwrap();
+            engine.store().append_message(AppendMessageRequest {
+                id: None,
+                session_id: sid.into(),
+                role: "assistant".into(),
+                content: format!("Completed step {i}."),
+                ..Default::default()
+            }).unwrap();
+        }
+
+        let summary_sse = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{\"type\":\"output_text\",\"text\":\"## Goal\\nPublish article\\n## Progress\\nSteps 1-3 completed.\"}]}],\"usage\":{\"input_tokens\":40,\"output_tokens\":20,\"total_tokens\":60}}}\n\n".to_string();
+        let followup_sse = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"end_turn\":true,\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{\"type\":\"output_text\",\"text\":\"压缩后继续执行成功。\"}]}],\"usage\":{\"input_tokens\":50,\"output_tokens\":10,\"total_tokens\":60}}}\n\n".to_string();
+        let (addr, _captured, srv) =
+            spawn_strict_codex_mock_server(vec![summary_sse, followup_sse]).await;
+
+        let mut codex_cfg = providers::ProviderConfig::openai_compatible(
+            "codex:cmp@example.com",
+            "Codex Compact Test",
+            format!("http://{addr}/backend-api/codex"),
+            "gpt-6.2-sol",
+            "tok",
+        );
+        codex_cfg.api_mode = providers::ApiMode::CodexResponses;
+        engine.providers().register_provider(codex_cfg);
+        let _ = engine
+            .providers()
+            .set_active("codex:cmp@example.com", Some("gpt-6.2-sol"));
+        engine.providers().set_allow_local_fallback(false);
+
+        let _state = engine
+            .compact_session_async(
+                sid,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                ContextCompactionReason::Manual,
+            )
+            .await
+            .expect("manual compaction must succeed");
+
+        // Follow-up turn must pass strict Codex pairing validation (no wiped tool_calls_json / orphan tool outputs!).
+        let followup = engine
+            .run_turn(HermesTurnRequest::new("继续").with_session(sid))
+            .await
+            .expect("turn after compaction must succeed against strict Codex Responses");
+        srv.abort();
+        assert_eq!(followup.response_text, "压缩后继续执行成功。");
     }
 }
 

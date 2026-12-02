@@ -1,5 +1,36 @@
 [
   {
+    "version": "2.1.24",
+    "date": "2026-12-02",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.1.24",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "彻底修复 Codex / ChatGPT 对话因中断工具调用导致永久报错 `No tool output found for function call ...` 的根因：新增写入期 Drop 守卫、取消/并行任务异常兜底与串行化中止机制，防止工具中断留下孤立 `function_call`；并在读取会话历史与全部出站协议（Codex Responses / OpenAI Chat / Anthropic / Gemini / Magpie 网关）自动自愈配对，已有受损会话发送下一条消息即可自动恢复。",
+            "修复上下文自动/手动压缩丢失 `tool_calls_json` 及在 `head/middle/tail/pinned` 边界切碎工具调用配对的问题，完整保留 `tool_calls_json` 与 `reasoning` 并在回写 SQLite 前执行配对校验。",
+            "移除 ChatGPT Codex OAuth 回退列表中不兼容的 `gpt-4o` 模型（改为 Codex 原生兼容模型），并修复 UI 错误卡片将协议错误或 HTTP 400/5xx 误报为「认证失败或凭据无效」及误导弹出「重新登录」按钮的问题。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed permanent `No tool output found for function call ...` Codex/ChatGPT session errors after interrupted tool turns: added a write-time `PendingToolCallsDropGuard`, mid-batch cancel/JoinSet recovery, serialized prior-turn abort before starting follow-up turns, automatic SQLite session self-healing on load, and universal outbound tool-call/output pairing sanitization across Codex Responses, OpenAI Chat, Anthropic, Gemini/Vertex, and Magpie Gateway.",
+            "Fixed context compaction dropping `tool_calls_json` or splitting tool-call pairs across head/middle/tail/pinned boundaries by preserving `tool_calls_json` and `reasoning` on `ContextMessage` and repairing pairing before persisting compacted history.",
+            "Removed unsupported `gpt-4o` from ChatGPT Codex OAuth fallback models and fixed error cards misclassifying protocol/HTTP 400/5xx failures as authentication failures with misleading Re-login prompts."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.1.23",
     "date": "2026-12-02",
     "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.1.23",

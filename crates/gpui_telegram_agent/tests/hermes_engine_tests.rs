@@ -493,6 +493,8 @@ fn test_context_refs_workspace_discovery_compressor_and_3tier_prompt() {
         ContextMessage {
             role: "user".into(),
             content: "Critical invariant: never drop pending approvals.".into(),
+            reasoning: None,
+            tool_calls_json: None,
             tool_call_id: None,
             tool_name: None,
             pinned: true,

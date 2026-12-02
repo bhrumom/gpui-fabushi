@@ -658,6 +658,10 @@ fn is_cjk(ch: char) -> bool {
 pub struct ContextMessage {
     pub role: String,
     pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls_json: Option<String>,
     pub tool_call_id: Option<String>,
     pub tool_name: Option<String>,
     pub pinned: bool,
@@ -668,14 +672,32 @@ impl ContextMessage {
         Self {
             role: role.into(),
             content: content.into(),
+            reasoning: None,
+            tool_calls_json: None,
             tool_call_id: None,
             tool_name: None,
             pinned: false,
         }
     }
 
+    pub fn has_tool_calls(&self) -> bool {
+        if self.role != "assistant" {
+            return false;
+        }
+        self.tool_calls_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .and_then(|val| val.as_array().map(|arr| !arr.is_empty()))
+            .unwrap_or(false)
+    }
+
     pub fn estimated_tokens(&self) -> usize {
-        estimate_tokens(&self.content) + 4
+        let tc_tokens = self
+            .tool_calls_json
+            .as_deref()
+            .map(estimate_tokens)
+            .unwrap_or(0);
+        estimate_tokens(&self.content) + tc_tokens + 4
     }
 }
 
@@ -1160,6 +1182,19 @@ impl ContextCompressor {
             head_end += 1;
             head_non_sys += 1;
         }
+        // Never end `head` inside an `assistant(tool_calls) -> tool...` exchange:
+        // move the incomplete exchange cleanly into `middle` so it is summarized as a unit.
+        if head_end > sys_end
+            && (messages[head_end - 1].has_tool_calls()
+                || (head_end < messages.len() && messages[head_end].role == "tool"))
+        {
+            while head_end > sys_end && messages[head_end - 1].role == "tool" {
+                head_end -= 1;
+            }
+            if head_end > sys_end && messages[head_end - 1].has_tool_calls() {
+                head_end -= 1;
+            }
+        }
 
         let mut tail_start = messages.len().saturating_sub(eff_tail);
         if tail_start <= head_end {
@@ -1178,14 +1213,25 @@ impl ContextCompressor {
         let middle = &messages[head_end..tail_start];
         let tail = &messages[tail_start..];
 
+        // Partition `middle` in atomic tool-call groups so pinned items never split a tool call
+        // from its tool result(s).
         let mut pinned_middle = Vec::new();
         let mut to_summarize = Vec::new();
-        for msg in middle {
-            if msg.pinned {
-                pinned_middle.push(msg.clone());
-            } else {
-                to_summarize.push(msg);
+        let mut m_idx = 0usize;
+        while m_idx < middle.len() {
+            let mut group_end = m_idx + 1;
+            if middle[m_idx].has_tool_calls() {
+                while group_end < middle.len() && middle[group_end].role == "tool" {
+                    group_end += 1;
+                }
             }
+            let group = &middle[m_idx..group_end];
+            if group.iter().any(|m| m.pinned) {
+                pinned_middle.extend(group.iter().cloned());
+            } else {
+                to_summarize.extend(group.iter());
+            }
+            m_idx = group_end;
         }
         if to_summarize.is_empty() {
             return None;
@@ -1214,7 +1260,25 @@ impl ContextCompressor {
                 .as_deref()
                 .map(|t| format!(" ({t})"))
                 .unwrap_or_default();
-            let snippet = cap_chars(msg.content.trim(), 1_600).0;
+            let raw_text = if msg.content.trim().is_empty() && msg.has_tool_calls() {
+                let called: Vec<String> = msg
+                    .tool_calls_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                    .and_then(|v| v.as_array().cloned())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|item| item.get("name").and_then(|n| n.as_str()).map(ToString::to_string))
+                    .collect();
+                if called.is_empty() {
+                    "[called tools]".to_string()
+                } else {
+                    format!("[called tools: {}]", called.join(", "))
+                }
+            } else {
+                msg.content.trim().to_string()
+            };
+            let snippet = cap_chars(&raw_text, 1_600).0;
             let entry = format!("[{role}{tool_tag}]: {snippet}\n");
             if total_chars + entry.len() > MAX_TRANSCRIPT_CHARS {
                 transcript.push_str("\n[... earlier excerpt truncated for compaction budget ...]\n");
@@ -1270,6 +1334,8 @@ impl ContextCompressor {
         compacted.push(ContextMessage {
             role: "system".into(),
             content: decorated.clone(),
+            reasoning: None,
+            tool_calls_json: None,
             tool_call_id: None,
             tool_name: None,
             pinned: true,
@@ -1321,6 +1387,8 @@ impl ContextCompressor {
         compacted.push(ContextMessage {
             role: "system".into(),
             content: summary_markdown.clone(),
+            reasoning: None,
+            tool_calls_json: None,
             tool_call_id: None,
             tool_name: None,
             pinned: true,
@@ -2008,5 +2076,95 @@ mod tests {
         // Too few tokens (< 200k) -> skip
         cache_guard.last_actual_context_tokens = Some(120_000);
         assert!(!cache_guard.should_compact_before_cache_expiry(1_000_000 + 54 * 60_000, 60 * 60_000));
+    }
+
+    #[test]
+    fn test_context_compressor_preserves_tool_calls_and_never_splits_pairs() {
+        let compressor = ContextCompressor::new(CompressionConfig {
+            context_window_tokens: 400,
+            trigger_ratio: 0.5,
+            preserve_head_turns: 2,
+            preserve_tail_turns: 2,
+            max_summary_chars: 2000,
+        });
+
+        let head_tc_json = r#"[{"id":"call_h1","name":"browser_navigate","arguments":"{}"}]"#;
+        let tail_tc_json = r#"[{"id":"call_t1","name":"browser_type","arguments":"{}"}]"#;
+
+        let msgs = vec![
+            ContextMessage::new("user", "Publish the article"),
+            // Index 1 is an assistant tool call whose tool result is at index 2.
+            // With preserve_head_turns=2, a naive partition would put index 1 in head and index 2 in middle!
+            ContextMessage {
+                role: "assistant".into(),
+                content: "Opening editor".into(),
+                reasoning: Some("thinking".into()),
+                tool_calls_json: Some(head_tc_json.into()),
+                tool_call_id: None,
+                tool_name: None,
+                pinned: false,
+            },
+            ContextMessage {
+                role: "tool".into(),
+                content: "editor opened".into(),
+                reasoning: None,
+                tool_calls_json: None,
+                tool_call_id: Some("call_h1".into()),
+                tool_name: Some("browser_navigate".into()),
+                pinned: false,
+            },
+            ContextMessage::new("assistant", "Editor is ready."),
+            ContextMessage::new("user", "Fill in the content"),
+            // Tail boundary lands at index 6 (`tool` call_t1): compressor must back up to index 5
+            // and keep tool_calls_json intact on index 5!
+            ContextMessage {
+                role: "assistant".into(),
+                content: "Typing body".into(),
+                reasoning: None,
+                tool_calls_json: Some(tail_tc_json.into()),
+                tool_call_id: None,
+                tool_name: None,
+                pinned: false,
+            },
+            ContextMessage {
+                role: "tool".into(),
+                content: "typed ok".into(),
+                reasoning: None,
+                tool_calls_json: None,
+                tool_call_id: Some("call_t1".into()),
+                tool_name: Some("browser_type".into()),
+                pinned: false,
+            },
+            ContextMessage::new("user", "继续"),
+        ];
+
+        let outcome = compressor.compress(&msgs, true);
+        assert!(outcome.compressed);
+
+        // Head must NOT contain the split assistant(call_h1) without its tool result.
+        assert!(
+            !outcome.messages.iter().any(|m| {
+                m.tool_calls_json
+                    .as_deref()
+                    .is_some_and(|s| s.contains("call_h1"))
+            }),
+            "head boundary must move incomplete tool call group into middle summary"
+        );
+        // Tail MUST contain BOTH assistant(call_t1) WITH tool_calls_json preserved AND tool(call_t1).
+        let asst_pos = outcome
+            .messages
+            .iter()
+            .position(|m| {
+                m.role == "assistant"
+                    && m.tool_calls_json
+                        .as_deref()
+                        .is_some_and(|s| s.contains("call_t1"))
+            })
+            .expect("tail assistant message must preserve tool_calls_json");
+        assert_eq!(outcome.messages[asst_pos + 1].role, "tool");
+        assert_eq!(
+            outcome.messages[asst_pos + 1].tool_call_id.as_deref(),
+            Some("call_t1")
+        );
     }
 }

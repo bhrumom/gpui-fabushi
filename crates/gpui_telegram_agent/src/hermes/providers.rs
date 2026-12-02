@@ -1103,10 +1103,23 @@ pub fn subscription_to_provider_config(sub: &SubscriptionAccount) -> ProviderCon
             if !sub.source_path.is_empty() {
                 headers.insert("x-codex-source-path".to_string(), sub.source_path.clone());
             }
+            let default_mdl = sub
+                .default_model
+                .clone()
+                .filter(|m| !m.trim().is_empty())
+                .unwrap_or_else(|| "codex-mini-latest".to_string());
+            let mut fallbacks = Vec::new();
+            for candidate in [default_mdl.as_str(), "gpt-6.1-sol", "codex-mini-latest"] {
+                if !candidate.trim().is_empty()
+                    && !fallbacks.iter().any(|existing: &String| existing.eq_ignore_ascii_case(candidate))
+                {
+                    fallbacks.push(candidate.to_string());
+                }
+            }
             (
                 ApiMode::CodexResponses,
-                sub.default_model.clone().unwrap_or_else(|| "codex-mini-latest".to_string()),
-                vec!["gpt-4o".to_string(), "codex-mini-latest".to_string()],
+                default_mdl,
+                fallbacks,
                 Some("codex".to_string()),
                 sub.access_token.is_none(),
             )
@@ -6887,7 +6900,267 @@ pub fn resolve_endpoint_url(base_url: &str, suffix: &str) -> String {
     }
 }
 
+/// Deterministic error marker injected when an earlier turn's tool call was interrupted
+/// before its tool result could be recorded (e.g. task abort, user stop, crash, or compaction).
+pub const INTERRUPTED_TOOL_RESULT_MARKER: &str =
+    "Tool execution was interrupted before producing output in a previous turn.";
+
+/// Builds a deterministic non-fatal JSON error payload for an interrupted/aborted tool call.
+/// Must remain byte-stable across retries to preserve prompt caching.
+pub fn build_interrupted_tool_result_content(tool_name: &str) -> String {
+    let name = if tool_name.trim().is_empty() {
+        "tool"
+    } else {
+        tool_name.trim()
+    };
+    json!({
+        "ok": false,
+        "aborted": true,
+        "action_executed": false,
+        "tool": name,
+        "error": INTERRUPTED_TOOL_RESULT_MARKER,
+        "hint": "The previous turn was interrupted before this tool finished. Do not assume this call succeeded; inspect current state and continue cleanly."
+    })
+    .to_string()
+}
+
+/// Canonicalizes conversation history so every wire protocol's tool-call pairing invariant holds:
+/// 1. Every assistant `tool_call` has a non-empty, conversation-unique `call_id`.
+/// 2. Every assistant message with `tool_calls` is immediately followed by exactly one matching
+///    `ProviderMessageRole::Tool` message per `call_id` (relocating late/out-of-order outputs when
+///    safe, or synthesizing a deterministic interrupted tool output when missing).
+/// 3. Orphaned or duplicate `ProviderMessageRole::Tool` messages with no matching preceding
+///    assistant `tool_call` are dropped so strict APIs (Codex Responses, OpenAI Chat, Anthropic,
+///    Gemini/Vertex) never reject the request with protocol 400 errors.
+/// 4. Already-valid conversations are returned unchanged (`changed == false`) for prompt-cache parity.
+pub fn sanitize_provider_messages(
+    messages: &[ProviderChatMessage],
+) -> (Vec<ProviderChatMessage>, bool) {
+    struct PendingCallSlot {
+        orig_id: String,
+        effective_id: String,
+        tool_name: String,
+        matched_msg_idx: Option<usize>,
+        matched_contiguous: bool,
+    }
+
+    let mut out = Vec::with_capacity(messages.len());
+    let mut consumed_tool_indices = std::collections::HashSet::<usize>::new();
+    let mut used_call_ids = std::collections::HashSet::<String>::new();
+    let mut changed = false;
+
+    for idx in 0..messages.len() {
+        if consumed_tool_indices.contains(&idx) {
+            continue;
+        }
+        let msg = &messages[idx];
+        match msg.role {
+            ProviderMessageRole::System | ProviderMessageRole::User => {
+                out.push(msg.clone());
+            }
+            ProviderMessageRole::Tool => {
+                // Orphan tool output with no matching preceding assistant tool call.
+                changed = true;
+            }
+            ProviderMessageRole::Assistant if msg.tool_calls.is_empty() => {
+                out.push(msg.clone());
+            }
+            ProviderMessageRole::Assistant => {
+                let mut asst = msg.clone();
+                let mut slots: Vec<PendingCallSlot> = Vec::with_capacity(asst.tool_calls.len());
+
+                for (tc_idx, tc) in asst.tool_calls.iter_mut().enumerate() {
+                    let orig_id = tc.id.trim().to_string();
+                    let effective_id = if orig_id.is_empty() {
+                        changed = true;
+                        let base = format!("call_{tc_idx}");
+                        if !used_call_ids.contains(&base) {
+                            base
+                        } else {
+                            let mut cand = format!("call_{idx}_{tc_idx}");
+                            let mut suffix = 1usize;
+                            while used_call_ids.contains(&cand) {
+                                cand = format!("call_{idx}_{tc_idx}_{suffix}");
+                                suffix += 1;
+                            }
+                            cand
+                        }
+                    } else if used_call_ids.contains(&orig_id) {
+                        changed = true;
+                        let mut cand = format!("{orig_id}_r{idx}_{tc_idx}");
+                        let mut suffix = 1usize;
+                        while used_call_ids.contains(&cand) {
+                            cand = format!("{orig_id}_r{idx}_{tc_idx}_{suffix}");
+                            suffix += 1;
+                        }
+                        cand
+                    } else {
+                        if tc.id != orig_id {
+                            changed = true;
+                        }
+                        orig_id.clone()
+                    };
+                    tc.id = effective_id.clone();
+                    used_call_ids.insert(effective_id.clone());
+                    slots.push(PendingCallSlot {
+                        orig_id,
+                        effective_id,
+                        tool_name: tc.name.clone(),
+                        matched_msg_idx: None,
+                        matched_contiguous: false,
+                    });
+                }
+
+                out.push(asst);
+
+                // Pass 1: match contiguous `Tool` messages immediately following this assistant turn.
+                let mut contiguous_order: Vec<(usize, usize)> = Vec::new();
+                let mut j = idx + 1;
+                while j < messages.len() && messages[j].role == ProviderMessageRole::Tool {
+                    if !consumed_tool_indices.contains(&j) {
+                        let tid = messages[j]
+                            .tool_call_id
+                            .as_deref()
+                            .map(str::trim)
+                            .unwrap_or("");
+                        let tname = messages[j]
+                            .name
+                            .as_deref()
+                            .map(str::trim)
+                            .unwrap_or("");
+                        let matched_slot = if !tid.is_empty() {
+                            slots.iter().position(|s| {
+                                s.matched_msg_idx.is_none()
+                                    && (s.orig_id == tid
+                                        || (s.orig_id.is_empty() && s.effective_id == tid))
+                            })
+                        } else {
+                            slots
+                                .iter()
+                                .position(|s| {
+                                    s.matched_msg_idx.is_none()
+                                        && !tname.is_empty()
+                                        && s.tool_name == tname
+                                })
+                                .or_else(|| {
+                                    slots.iter().position(|s| {
+                                        s.matched_msg_idx.is_none() && s.orig_id.is_empty()
+                                    })
+                                })
+                                .or_else(|| slots.iter().position(|s| s.matched_msg_idx.is_none()))
+                        };
+
+                        consumed_tool_indices.insert(j);
+                        if let Some(slot_idx) = matched_slot {
+                            slots[slot_idx].matched_msg_idx = Some(j);
+                            slots[slot_idx].matched_contiguous = true;
+                            contiguous_order.push((slot_idx, j));
+                        } else {
+                            // Duplicate or unrelated orphan tool output within the contiguous block.
+                            changed = true;
+                        }
+                    }
+                    j += 1;
+                }
+
+                // Pass 2: if any slots remain unmatched, look for a late/out-of-order matching
+                // `Tool` message later in history (e.g. a concurrent-turn write race), stopping for
+                // a given `orig_id` if a subsequent assistant turn reuses that same ID.
+                if slots.iter().any(|s| s.matched_msg_idx.is_none()) {
+                    let mut shadowed_ids = std::collections::HashSet::<String>::new();
+                    for k in j..messages.len() {
+                        if consumed_tool_indices.contains(&k) {
+                            continue;
+                        }
+                        match messages[k].role {
+                            ProviderMessageRole::Assistant => {
+                                for later_tc in &messages[k].tool_calls {
+                                    let lid = later_tc.id.trim();
+                                    if !lid.is_empty() {
+                                        shadowed_ids.insert(lid.to_string());
+                                    }
+                                }
+                            }
+                            ProviderMessageRole::Tool => {
+                                let tid = messages[k]
+                                    .tool_call_id
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .unwrap_or("");
+                                if !tid.is_empty() && !shadowed_ids.contains(tid) {
+                                    if let Some(slot_idx) = slots.iter().position(|s| {
+                                        s.matched_msg_idx.is_none() && s.orig_id == tid
+                                    }) {
+                                        slots[slot_idx].matched_msg_idx = Some(k);
+                                        consumed_tool_indices.insert(k);
+                                        changed = true;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+
+                // Emit contiguous matched tool results in exact original order (zero cache churn).
+                for (slot_idx, msg_idx) in contiguous_order {
+                    let mut tool_msg = messages[msg_idx].clone();
+                    let expected_id = slots[slot_idx].effective_id.clone();
+                    if tool_msg.tool_call_id.as_deref() != Some(expected_id.as_str()) {
+                        tool_msg.tool_call_id = Some(expected_id);
+                        changed = true;
+                    }
+                    if tool_msg
+                        .name
+                        .as_deref()
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .is_empty()
+                        && !slots[slot_idx].tool_name.is_empty()
+                    {
+                        tool_msg.name = Some(slots[slot_idx].tool_name.clone());
+                    }
+                    out.push(tool_msg);
+                }
+
+                // Emit any relocated out-of-order matches and synthesize deterministic outputs
+                // for any interrupted/missing tool calls.
+                for slot in slots {
+                    if slot.matched_contiguous {
+                        continue;
+                    }
+                    if let Some(msg_idx) = slot.matched_msg_idx {
+                        let mut tool_msg = messages[msg_idx].clone();
+                        tool_msg.tool_call_id = Some(slot.effective_id);
+                        if tool_msg
+                            .name
+                            .as_deref()
+                            .map(str::trim)
+                            .unwrap_or("")
+                            .is_empty()
+                            && !slot.tool_name.is_empty()
+                        {
+                            tool_msg.name = Some(slot.tool_name);
+                        }
+                        out.push(tool_msg);
+                    } else {
+                        changed = true;
+                        out.push(ProviderChatMessage::tool_result(
+                            slot.effective_id,
+                            slot.tool_name.clone(),
+                            build_interrupted_tool_result_content(&slot.tool_name),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    (out, changed)
+}
+
 pub fn build_chat_completions_payload(req: &ProviderRequest) -> Value {
+    let (sanitized_messages, _) = sanitize_provider_messages(&req.messages);
     let mut messages_json = Vec::new();
     let system_text = req.combined_system_prompt();
     if !system_text.is_empty() {
@@ -6897,7 +7170,7 @@ pub fn build_chat_completions_payload(req: &ProviderRequest) -> Value {
         }));
     }
 
-    for msg in &req.messages {
+    for msg in &sanitized_messages {
         match msg.role {
             ProviderMessageRole::System => {
                 messages_json.push(json!({
@@ -7014,8 +7287,9 @@ pub fn build_chat_completions_payload(req: &ProviderRequest) -> Value {
 }
 
 pub fn build_codex_responses_payload(req: &ProviderRequest) -> Value {
+    let (sanitized_messages, _) = sanitize_provider_messages(&req.messages);
     let mut input_items = Vec::new();
-    for msg in &req.messages {
+    for msg in &sanitized_messages {
         match msg.role {
             ProviderMessageRole::System => {
                 input_items.push(json!({
@@ -7133,6 +7407,7 @@ pub fn build_codex_responses_payload(req: &ProviderRequest) -> Value {
 }
 
 pub fn build_anthropic_messages_payload(req: &ProviderRequest) -> Value {
+    let (sanitized_messages, _) = sanitize_provider_messages(&req.messages);
     let mut system_blocks = Vec::new();
     for (idx, tier) in req.system_tiers.iter().enumerate() {
         if tier.text.trim().is_empty() {
@@ -7149,7 +7424,7 @@ pub fn build_anthropic_messages_payload(req: &ProviderRequest) -> Value {
     }
 
     let mut raw_messages: Vec<Value> = Vec::new();
-    for msg in &req.messages {
+    for msg in &sanitized_messages {
         match msg.role {
             ProviderMessageRole::System => {
                 if !msg.content.trim().is_empty() {
@@ -7182,6 +7457,21 @@ pub fn build_anthropic_messages_payload(req: &ProviderRequest) -> Value {
                     blocks.push(block);
                 } else if let (Some(cc), Some(last)) = (&msg.cache_control, blocks.last_mut()) {
                     last["cache_control"] = json!({ "type": cc.cache_type });
+                }
+                let should_merge = raw_messages
+                    .last()
+                    .and_then(|last| last.get("role"))
+                    .and_then(Value::as_str)
+                    == Some("user");
+                if should_merge {
+                    if let Some(arr) = raw_messages
+                        .last_mut()
+                        .and_then(|last| last.get_mut("content"))
+                        .and_then(Value::as_array_mut)
+                    {
+                        arr.extend(blocks);
+                        continue;
+                    }
                 }
                 raw_messages.push(json!({
                     "role": "user",
@@ -9532,11 +9822,11 @@ pub fn parse_anthropic_messages_json(
 }
 
 fn provider_request_to_unified(req: &ProviderRequest) -> UnifiedRequest {
+    let (sanitized_messages, _) = sanitize_provider_messages(&req.messages);
     UnifiedRequest {
         model: req.model.clone(),
         system_prompt: req.combined_system_prompt(),
-        messages: req
-            .messages
+        messages: sanitized_messages
             .iter()
             .map(|m| UnifiedMessage {
                 role: match m.role {
@@ -13568,5 +13858,152 @@ http_headers = { "x-openai-actor-authorization" = "magpie", "X-Custom" = "yes" }
         assert_eq!(dones, 1);
         let resp = st.into_provider_response("codex", "gpt-5.4").expect("into_provider_response");
         assert_eq!(resp.content, "我先检查一下磁盘占用。");
+    }
+
+    #[test]
+    fn sanitize_provider_messages_repairs_interrupted_and_orphaned_tool_history_across_all_protocols() {
+        // 1. Valid history must be a lossless identity transform (prompt cache parity).
+        let valid = vec![
+            ProviderChatMessage::user("check status"),
+            ProviderChatMessage::assistant_with_tools(
+                "Checking...",
+                vec![ProviderToolCall {
+                    id: "call_valid_1".into(),
+                    name: "browser_snapshot".into(),
+                    arguments: "{}".into(),
+                    thought_signature: None,
+                }],
+                None,
+            ),
+            ProviderChatMessage::tool_result("call_valid_1", "browser_snapshot", "{\"ok\":true}"),
+            ProviderChatMessage::assistant("Done."),
+        ];
+        let (same, changed) = sanitize_provider_messages(&valid);
+        assert!(!changed, "clean history must not report modifications");
+        assert_eq!(same.len(), valid.len());
+
+        // 2. Interrupted tool calls + orphan tool output + partial parallel calls + out-of-order late output
+        let broken = vec![
+            // Leading orphan tool result (e.g., from legacy buggy compaction) -> must be dropped
+            ProviderChatMessage::tool_result("call_stale_orphan", "read_file", "stale"),
+            ProviderChatMessage::user("发表文章"),
+            ProviderChatMessage::assistant_with_tools(
+                "已确认进入空白编辑器，会在干净的编辑器里重新填入。",
+                vec![
+                    ProviderToolCall {
+                        id: "call_683f9a5ee2ad48a5921b715d41a9a37a".into(),
+                        name: "browser_type".into(),
+                        arguments: "{\"text\":\"hello\"}".into(),
+                        thought_signature: None,
+                    },
+                    ProviderToolCall {
+                        id: "call_parallel_done".into(),
+                        name: "browser_snapshot".into(),
+                        arguments: "{}".into(),
+                        thought_signature: None,
+                    },
+                ],
+                None,
+            ),
+            // Duplicate / unrelated orphan right inside the tool block
+            ProviderChatMessage::tool_result("call_unrelated", "terminal", "junk"),
+            // User sent "继续" before browser_type returned
+            ProviderChatMessage::user("继续"),
+            // Late-arriving real output for call_parallel_done after user message
+            ProviderChatMessage::tool_result("call_parallel_done", "browser_snapshot", "snapshot_ok"),
+        ];
+
+        let (fixed, was_changed) = sanitize_provider_messages(&broken);
+        assert!(was_changed);
+        // Expected order: User("发表文章"), Assistant(2 calls), Tool(call_683f... interrupted), Tool(call_parallel_done relocated), User("继续")
+        assert_eq!(fixed.len(), 5, "got: {fixed:?}");
+        assert_eq!(fixed[0].role, ProviderMessageRole::User);
+        assert_eq!(fixed[1].role, ProviderMessageRole::Assistant);
+        assert_eq!(fixed[2].role, ProviderMessageRole::Tool);
+        assert_eq!(
+            fixed[2].tool_call_id.as_deref(),
+            Some("call_683f9a5ee2ad48a5921b715d41a9a37a")
+        );
+        assert!(fixed[2].content.contains(INTERRUPTED_TOOL_RESULT_MARKER));
+        assert_eq!(fixed[3].role, ProviderMessageRole::Tool);
+        assert_eq!(fixed[3].tool_call_id.as_deref(), Some("call_parallel_done"));
+        assert_eq!(fixed[3].content, "snapshot_ok");
+        assert_eq!(fixed[4].role, ProviderMessageRole::User);
+        assert_eq!(fixed[4].content, "继续");
+
+        let req = ProviderRequest::new("gpt-6.2-sol", broken);
+
+        // Codex Responses API: every function_call must have a matching function_call_output and vice versa.
+        let codex = build_codex_responses_payload(&req);
+        let input = codex["input"].as_array().expect("codex input array");
+        let fc_ids: Vec<&str> = input
+            .iter()
+            .filter(|i| i["type"] == "function_call")
+            .filter_map(|i| i["call_id"].as_str())
+            .collect();
+        let fco_ids: Vec<&str> = input
+            .iter()
+            .filter(|i| i["type"] == "function_call_output")
+            .filter_map(|i| i["call_id"].as_str())
+            .collect();
+        assert_eq!(fc_ids.len(), 2);
+        assert_eq!(fc_ids, fco_ids, "every Codex function_call must be paired with function_call_output");
+
+        // OpenAI Chat Completions: assistant(tool_calls) immediately followed by 2 tool messages before user.
+        let chat = build_chat_completions_payload(&req);
+        let chat_msgs = chat["messages"].as_array().expect("chat messages");
+        assert_eq!(chat_msgs[1]["role"], "assistant");
+        assert_eq!(chat_msgs[2]["role"], "tool");
+        assert_eq!(chat_msgs[2]["tool_call_id"], "call_683f9a5ee2ad48a5921b715d41a9a37a");
+        assert_eq!(chat_msgs[3]["role"], "tool");
+        assert_eq!(chat_msgs[3]["tool_call_id"], "call_parallel_done");
+        assert_eq!(chat_msgs[4]["role"], "user");
+
+        // Anthropic Messages: assistant(tool_use) immediately followed by merged user(2 tool_result + text).
+        let anth = build_anthropic_messages_payload(&req);
+        let anth_msgs = anth["messages"].as_array().expect("anthropic messages");
+        assert_eq!(anth_msgs.len(), 3, "adjacent tool_result and user turns must merge cleanly");
+        assert_eq!(anth_msgs[1]["role"], "assistant");
+        assert_eq!(anth_msgs[2]["role"], "user");
+        let user_blocks = anth_msgs[2]["content"].as_array().unwrap();
+        assert_eq!(user_blocks[0]["type"], "tool_result");
+        assert_eq!(user_blocks[0]["tool_use_id"], "call_683f9a5ee2ad48a5921b715d41a9a37a");
+        assert_eq!(user_blocks[1]["type"], "tool_result");
+        assert_eq!(user_blocks[1]["tool_use_id"], "call_parallel_done");
+        assert_eq!(user_blocks[2]["type"], "text");
+        assert_eq!(user_blocks[2]["text"], "继续");
+
+        // Gemini / Vertex unified conversion: no orphan tool messages and both calls paired.
+        let unified = provider_request_to_unified(&req);
+        assert_eq!(unified.messages.len(), 5);
+        assert_eq!(unified.messages[2].role, UnifiedRole::Tool);
+        assert_eq!(unified.messages[3].role, UnifiedRole::Tool);
+    }
+
+    #[test]
+    fn codex_subscription_fallback_models_exclude_unsupported_gpt4o() {
+        let sub = SubscriptionAccount {
+            id: "codex:user@example.com".to_string(),
+            kind: SubscriptionKind::CodexChatGpt,
+            label: "Codex".to_string(),
+            email: Some("user@example.com".to_string()),
+            account_id: Some("acct_1".to_string()),
+            plan: Some("pro".to_string()),
+            active: true,
+            base_url: Some("https://chatgpt.com/backend-api/codex".to_string()),
+            protocol: ProtocolKind::CodexResponses,
+            default_model: Some("gpt-6.2-sol".to_string()),
+            source_path: String::new(),
+            expires_at_ms: None,
+            access_token: Some("tok".to_string()),
+            headers: Default::default(),
+        };
+        let cfg = subscription_to_provider_config(&sub);
+        assert!(
+            !cfg.fallback_models.iter().any(|m| m.eq_ignore_ascii_case("gpt-4o")),
+            "ChatGPT Codex OAuth must not fall back to unsupported gpt-4o: {:?}",
+            cfg.fallback_models
+        );
+        assert!(cfg.fallback_models.iter().any(|m| m == "gpt-6.1-sol"));
     }
 }

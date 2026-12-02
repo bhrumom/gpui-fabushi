@@ -4599,6 +4599,16 @@ impl AppShell {
                     None => prompt,
                 };
 
+                let prev_handle = {
+                    let mut guard = active_turns_bg.lock();
+                    guard.remove(&chat_id).map(|(_, h)| h)
+                };
+                if let Some(prev) = prev_handle {
+                    let _ = engine.cancel_session(&session_id_for_run);
+                    prev.abort();
+                    let _ = tokio::time::timeout(Duration::from_millis(250), prev).await;
+                }
+
                 let mut req = HermesTurnRequest::new(effective_prompt)
                     .with_chat_bot(chat_id as i64, bot_user_id.to_string())
                     .with_bot_name(bot_display_name_bg)

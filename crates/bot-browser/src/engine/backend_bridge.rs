@@ -586,7 +586,28 @@ impl BrowserSessionBackend for CefEngineBackend {
     }
 
     async fn snapshot_dom(&self) -> Result<BrowserSnapshot, BotBrowserError> {
-        self.cdp_delegate.snapshot_dom().await
+        let mut snap = self.cdp_delegate.snapshot_dom().await?;
+        snap.recent_downloads = self
+            .host
+            .recent_downloads()
+            .into_iter()
+            .take(10)
+            .map(|d| crate::types::BrowserDownloadedFile {
+                id: d.id,
+                name: d.name,
+                mime: d.mime,
+                state: match d.state {
+                    crate::engine::DownloadState::Pending => "pending".to_owned(),
+                    crate::engine::DownloadState::Completed => "completed".to_owned(),
+                    crate::engine::DownloadState::Failed => "failed".to_owned(),
+                },
+                bytes: d.bytes,
+                total_bytes: d.total_bytes,
+                path: d.path,
+                error: d.error,
+            })
+            .collect();
+        Ok(snap)
     }
 
     async fn eval_js(&self, script: &str) -> Result<Value, BotBrowserError> {

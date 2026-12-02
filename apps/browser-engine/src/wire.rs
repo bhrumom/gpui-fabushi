@@ -299,6 +299,17 @@ pub enum HostMsg {
     AnswerAuth { tab_id: u64, id: u64, username: Option<String>, password: Option<String> },
     /// The app's answer to a human download Save dialog (`EngineMsg::DownloadSaveRequest`); `None` cancels.
     AnswerDownloadSave { tab_id: u64, id: u64, path: Option<String> },
+    /// Starts a browser-authenticated download for `url` (e.g. an MP4 video that Chromium cannot
+    /// decode inline without proprietary H.264/AAC codecs), routing it through the human download
+    /// flow with an optional suggested filename and `auto_open` flag.
+    StartDownload {
+        tab_id: u64,
+        url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filename: Option<String>,
+        #[serde(default)]
+        auto_open: bool,
+    },
     /// Marks a tab as agent-driven (cancels native file choosers, skips `beforeunload`, rejects HTTP auth).
     SetAgentDriven { tab_id: u64, agent_driven: bool },
     /// Typed CDP call issued strictly by Rune's native Rust `experimental.browser` executors
@@ -496,9 +507,9 @@ pub enum EngineMsg {
     /// named shared fence to `frame_id` once it has read it, and the engine reuses the texture
     /// only after that.
     SharedFrame { tab_id: u64, frame_id: u64, width: u32, height: u32, texture: String, release_fence: String },
-    /// A download started, moved on or ended (agent-driven tabs only). An app from before it skips the message.
+    /// A download started, moved on or ended (human and agent downloads).
     Download { tab_id: u64, file: DownloadFile },
-    /// A human-initiated download (or right-click "Save image as…") awaiting an OS Save dialog path
+    /// A human-initiated download (or right-click "Save image as…") awaiting an OS Save path
     /// outside the engine profile and `opencode-page-downloads`.
     DownloadSaveRequest {
         tab_id: u64,
@@ -507,6 +518,21 @@ pub enum EngineMsg {
         mime: String,
         #[serde(default)]
         executable: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total_bytes: Option<u64>,
+        #[serde(default)]
+        auto_open: bool,
+    },
+    /// The page contains a video element that Chromium cannot decode inline (typically H.264/AAC
+    /// MP4 because the CEF binary omits proprietary codecs).
+    UnsupportedVideo {
+        tab_id: u64,
+        src: String,
+        filename: String,
+        mime: String,
+        page_url: String,
     },
     /// Linux: a tab's new linear ARGB8888 dmabufs, one file descriptor each, sent with this line
     /// (`SCM_RIGHTS`). Frames name them by `pool` and index.
@@ -595,27 +621,36 @@ pub enum EngineMsg {
     },
 }
 
-/// A file a page downloaded, kept in the engine's private downloads folder for the agent's tools
-/// (Desktop's browser keeps them the same way: `gui-plugins/src/browser/files.ts`).
+/// A file a page downloaded (either a human save to the user's Downloads folder or an agent-staged
+/// download).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DownloadFile {
-    /// `file_<n>`, unique in the engine's run.
+    /// `file_<n>` or `save_<n>`, unique in the engine's run.
     pub id: String,
     /// The name the page gave it.
     pub name: String,
     pub mime: String,
     /// Bytes received so far.
     pub bytes: u64,
+    /// Total expected bytes when known from HTTP headers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_bytes: Option<u64>,
     pub state: DownloadState,
     /// Where it is on this computer.
     pub path: String,
-    /// Why it failed: `too_large` (over 5 MiB, Desktop's limit), `canceled`, or Chromium's
+    /// Why it failed: `too_large`, `canceled`, or Chromium's
     /// interrupt reason (`network_failed`, `file_no_space`, ...).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     /// Source URL captured by the engine in `on_before_download` before any post-download redirect.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_url: Option<String>,
+    /// Whether this download was saved directly to a user-visible path via `AnswerDownloadSave`.
+    #[serde(default)]
+    pub user_save: bool,
+    /// Whether the desktop UI should automatically open the file once completed (e.g. "Play video").
+    #[serde(default)]
+    pub auto_open: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -577,6 +577,8 @@ pub struct BrowserWorkspace {
     #[cfg(target_os = "macos")]
     pending_profile_cookie_restore: bool,
     #[cfg(target_os = "macos")]
+    pending_wkwebview_cookies: Option<(Vec<bot_browser::BrowserCookie>, Option<String>)>,
+    #[cfg(target_os = "macos")]
     pending_dom_fill: Option<RecordedDomEvent>,
     #[cfg(target_os = "macos")]
     last_recorded_nav_url: Option<String>,
@@ -631,6 +633,7 @@ pub struct BrowserWorkspace {
     nav_request_generation: u64,
     last_synced_cef_state_gen: u64,
     last_preview_sync_at: std::time::Instant,
+    auto_opened_download_ids: std::collections::HashSet<String>,
 }
 
 impl BrowserWorkspace {
@@ -717,9 +720,13 @@ impl BrowserWorkspace {
         let cef_sub = cx.observe(&cef_surface, |this, surf, cx| {
             this.sync_from_cef_surface(&surf, cx);
         });
-        cx.subscribe(&cef_surface, |_, _, ev, cx| match ev {
+        cx.subscribe(&cef_surface, |this, _, ev, cx| match ev {
             CefEngineSurfaceEvent::OpenBrowserSettings => {
                 cx.emit(BrowserWorkspaceEvent::OpenBrowserSettings);
+            }
+            CefEngineSurfaceEvent::SwitchToNativeWkWebView { url } => {
+                this.switch_to_native_wkwebview_with_cookies(Some(url.clone()), cx);
+                cx.emit(BrowserWorkspaceEvent::SwitchToNativeWkWebView { url: url.clone() });
             }
         })
         .detach();
@@ -756,6 +763,8 @@ impl BrowserWorkspace {
             wkwebview_pending_url: Some(initial_url.clone()),
             #[cfg(target_os = "macos")]
             pending_profile_cookie_restore: false,
+            #[cfg(target_os = "macos")]
+            pending_wkwebview_cookies: None,
             #[cfg(target_os = "macos")]
             pending_dom_fill: None,
             #[cfg(target_os = "macos")]
@@ -811,6 +820,7 @@ impl BrowserWorkspace {
             last_preview_sync_at: std::time::Instant::now()
                 .checked_sub(std::time::Duration::from_secs(10))
                 .unwrap_or_else(std::time::Instant::now),
+            auto_opened_download_ids: std::collections::HashSet::new(),
         }
     }
 
@@ -2444,12 +2454,140 @@ impl BrowserWorkspace {
                     self.dock.tucked = false;
                     self.status_banner = Some(summary);
                 }
+                CefHostUiEvent::DownloadUpdated { tab_id: _, file } => {
+                    if file.state == bot_browser::engine::DownloadState::Completed
+                        && file.auto_open
+                        && !file.path.trim().is_empty()
+                        && self.auto_opened_download_ids.insert(file.id.clone())
+                    {
+                        crate::views::app_shell::shell_stage_actions::open_path_with_os(
+                            std::path::Path::new(&file.path),
+                            false,
+                        );
+                    }
+                    cx.emit(BrowserWorkspaceEvent::DownloadUpdated(file));
+                    fields_changed = true;
+                }
+                CefHostUiEvent::UnsupportedVideoDetected { .. } => {
+                    fields_changed = true;
+                }
                 CefHostUiEvent::CopiedImage { .. }
                 | CefHostUiEvent::DownloadSaveRequested { .. } => {}
             }
         }
         if fields_changed {
             self.sync_active_tab_from_fields(cx);
+            cx.notify();
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn wire_cookie_to_browser_cookie(
+        wc: &bot_browser::engine::WireCookie,
+    ) -> bot_browser::BrowserCookie {
+        let same_site = match wc.same_site {
+            bot_browser::engine::CookieSameSite::Strict => {
+                Some(bot_browser::SameSitePolicy::Strict)
+            }
+            bot_browser::engine::CookieSameSite::Lax => Some(bot_browser::SameSitePolicy::Lax),
+            bot_browser::engine::CookieSameSite::NoRestriction => {
+                Some(bot_browser::SameSitePolicy::None)
+            }
+            bot_browser::engine::CookieSameSite::Unspecified => None,
+        };
+        let host_only = !wc.host.starts_with('.');
+        bot_browser::BrowserCookie {
+            name: wc.name.clone(),
+            value: wc.value.clone(),
+            domain: wc.host.clone(),
+            path: if wc.path.is_empty() {
+                "/".to_string()
+            } else {
+                wc.path.clone()
+            },
+            secure: wc.secure,
+            http_only: wc.http_only,
+            same_site,
+            expires: wc
+                .expires
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .map(|v| v.round() as i64),
+            host_only,
+            session: wc.expires.is_none(),
+        }
+    }
+
+    /// Exports active CEF cookies and switches to macOS native `WKWebView` (with full hardware
+    /// H.264/AAC/MP4 playback) so the user stays signed in without re-authenticating.
+    pub fn switch_to_native_wkwebview_with_cookies(
+        &mut self,
+        url: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let target_url = url
+            .filter(|u| !u.trim().is_empty())
+            .or_else(|| (!self.current_url.trim().is_empty()).then(|| self.current_url.clone()));
+        #[cfg(target_os = "macos")]
+        {
+            let cef_host = Arc::clone(&self.cef_host);
+            let handle = resolve_browser_tokio_handle(self.tokio_handle.as_ref());
+            cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                let cookies = run_on_tokio(&handle, async move {
+                    cef_host.list_profile_cookies_async().await.unwrap_or_default()
+                })
+                .await
+                .unwrap_or_default();
+                let converted: Vec<bot_browser::BrowserCookie> = cookies
+                    .iter()
+                    .map(Self::wire_cookie_to_browser_cookie)
+                    .collect();
+                let _ = weak.update(app, |this, cx| {
+                    if let Some(ref u) = target_url {
+                        this.current_url = u.clone();
+                        this.url_input = u.clone();
+                    }
+                    if this.wkwebview.is_some() {
+                        this.set_engine_kind(BrowserEngineKind::WkWebView, cx);
+                        if let Some(ref wv) = this.wkwebview {
+                            let backend = wv.backend();
+                            let url_after = target_url.clone();
+                            let handle_imp =
+                                resolve_browser_tokio_handle(this.tokio_handle.as_ref());
+                            cx.spawn(async move |weak2: WeakEntity<Self>, app2: &mut AsyncApp| {
+                                if !converted.is_empty() {
+                                    let _ = run_on_tokio(&handle_imp, async move {
+                                        let _ = backend.import_cookies(&converted).await;
+                                    })
+                                    .await;
+                                }
+                                let _ = weak2.update(app2, |this2, cx2| {
+                                    if let (Some(ref mut wv2), Some(u)) =
+                                        (&mut this2.wkwebview, url_after.as_deref())
+                                    {
+                                        wv2.load_url(u);
+                                    }
+                                    cx2.notify();
+                                });
+                            })
+                            .detach();
+                        }
+                    } else {
+                        this.pending_wkwebview_cookies = Some((converted, target_url.clone()));
+                        this.wkwebview_pending_url = None;
+                        this.set_engine_kind(BrowserEngineKind::WkWebView, cx);
+                    }
+                });
+            })
+            .detach();
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            if let Some(u) = target_url {
+                let _ =
+                    crate::views::app_shell::provider_reauth::open_external_url_in_system_browser(
+                        &u,
+                    );
+            }
             cx.notify();
         }
     }
@@ -4853,6 +4991,7 @@ impl BrowserWorkspace {
             let cfg = WkWebViewConfig::browser_profile(&profile_id);
             if let Some((wv, mut wakeup_rx)) = EmbeddedWkWebView::attach_with_config(window, cfg) {
                 let backend: Arc<dyn BrowserSessionBackend> = wv.backend();
+                let backend_for_handoff = Arc::clone(&backend);
                 wv.set_dom_recording(self.recorder.is_dom_recording);
                 self.wkwebview = Some(wv);
                 self.register_current_backend_with_registry(backend, cx);
@@ -4876,7 +5015,28 @@ impl BrowserWorkspace {
                     })
                     .detach();
                 }
-                if let Some(pending) = self.wkwebview_pending_url.take() {
+                if let Some((cookies, url_after)) = self.pending_wkwebview_cookies.take() {
+                    let pending_fallback = self.wkwebview_pending_url.take();
+                    let nav_url = url_after.or(pending_fallback);
+                    let handle_imp = resolve_browser_tokio_handle(self.tokio_handle.as_ref());
+                    cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                        if !cookies.is_empty() {
+                            let _ = run_on_tokio(&handle_imp, async move {
+                                let _ = backend_for_handoff.import_cookies(&cookies).await;
+                            })
+                            .await;
+                        }
+                        let _ = weak.update(app, |this, cx| {
+                            if let (Some(ref mut wv), Some(u)) =
+                                (&mut this.wkwebview, nav_url.as_deref())
+                            {
+                                wv.load_url(u);
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                } else if let Some(pending) = self.wkwebview_pending_url.take() {
                     if let Some(ref mut wv) = self.wkwebview {
                         wv.load_url(&pending);
                     }
@@ -5459,3 +5619,51 @@ impl Render for BrowserWorkspace {
         )
     }
 }
+
+#[cfg(test)]
+mod wire_cookie_conversion_tests {
+    use super::BrowserWorkspace;
+
+    #[std::prelude::v1::test]
+    fn test_wire_cookie_to_browser_cookie_preserves_attributes() {
+        let wc = bot_browser::engine::WireCookie {
+            name: "SID".to_string(),
+            value: "secret-val".to_string(),
+            host: ".google.com".to_string(),
+            path: String::new(),
+            secure: true,
+            http_only: true,
+            same_site: bot_browser::engine::CookieSameSite::NoRestriction,
+            expires: Some(1_893_456_000.4),
+        };
+        let bc = BrowserWorkspace::wire_cookie_to_browser_cookie(&wc);
+        assert_eq!(bc.name, "SID");
+        assert_eq!(bc.value, "secret-val");
+        assert_eq!(bc.domain, ".google.com");
+        assert_eq!(bc.path, "/");
+        assert!(bc.secure);
+        assert!(bc.http_only);
+        assert!(!bc.host_only);
+        assert!(!bc.session);
+        assert_eq!(bc.same_site, Some(bot_browser::SameSitePolicy::None));
+        assert_eq!(bc.expires, Some(1_893_456_000));
+
+        let session_wc = bot_browser::engine::WireCookie {
+            name: "host_tok".to_string(),
+            value: "v2".to_string(),
+            host: "gemini.google.com".to_string(),
+            path: "/app".to_string(),
+            secure: false,
+            http_only: false,
+            same_site: bot_browser::engine::CookieSameSite::Strict,
+            expires: None,
+        };
+        let sbc = BrowserWorkspace::wire_cookie_to_browser_cookie(&session_wc);
+        assert!(sbc.host_only);
+        assert!(sbc.session);
+        assert_eq!(sbc.path, "/app");
+        assert_eq!(sbc.same_site, Some(bot_browser::SameSitePolicy::Strict));
+        assert_eq!(sbc.expires, None);
+    }
+}
+

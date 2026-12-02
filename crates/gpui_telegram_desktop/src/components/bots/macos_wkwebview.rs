@@ -4234,6 +4234,7 @@ fn sanitize_wk_snapshot(raw: RawWkSnapshot) -> BrowserSnapshot {
         interactive_elements: elements,
         redacted_field_count: redacted_count.max(raw.redacted_field_count),
         viewport: raw.viewport,
+        recent_downloads: Vec::new(),
     }
 }
 

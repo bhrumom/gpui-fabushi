@@ -26,6 +26,10 @@ use gpui::*;
 
 use crate::theme::openbot_palette::OpenBotPalette;
 use crate::views::app_shell::provider_reauth::open_external_url_in_system_browser;
+use crate::views::app_shell::shell_stage_actions::open_path_with_os;
+use crate::views::browser::engine_surface::{
+    format_download_bytes, format_download_dir_display, format_download_error_text,
+};
 use crate::views::browser::openbot_browser_chrome::{
     browser_profile_hue_color, openbot_browser_icon, render_browser_owner_avatar,
     OpenBotBrowserIcon,
@@ -45,6 +49,7 @@ use crate::views::browser::{BrowserEngineKind, BrowserWorkspaceEvent};
 #[derive(Debug, Clone, Default)]
 pub struct OpenCodeBrowserUiState {
     pub site_popover_open: bool,
+    pub downloads_popover_open: bool,
     pub options_more_tools_open: bool,
     pub device_toolbar_open: bool,
     pub device_preset_menu_open: bool,
@@ -67,6 +72,7 @@ pub struct OpenCodeBrowserUiState {
 impl OpenCodeBrowserUiState {
     pub fn has_open_popover(&self) -> bool {
         self.site_popover_open
+            || self.downloads_popover_open
             || self.options_more_tools_open
             || self.device_preset_menu_open
             || self.device_more_menu_open
@@ -76,6 +82,7 @@ impl OpenCodeBrowserUiState {
     pub fn close_popovers(&mut self) -> bool {
         let had = self.has_open_popover();
         self.site_popover_open = false;
+        self.downloads_popover_open = false;
         self.options_more_tools_open = false;
         self.device_preset_menu_open = false;
         self.device_more_menu_open = false;
@@ -637,6 +644,68 @@ impl BrowserWorkspace {
             }),
         );
 
+        let recent_dls = self.cef_host.recent_downloads();
+        let has_pending_dl = recent_dls.iter().any(|d| d.state == DownloadState::Pending);
+        let has_any_dl = !recent_dls.is_empty();
+        let downloads_btn = div()
+            .id("browser-downloads-btn")
+            .relative()
+            .w(px(28.0))
+            .h(px(28.0))
+            .rounded_full()
+            .flex_shrink_0()
+            .bg(if self.opencode_ui.downloads_popover_open {
+                ob.bg_control_active()
+            } else {
+                ob.bg_control()
+            })
+            .border_1()
+            .border_color(if has_pending_dl {
+                ob.accent()
+            } else {
+                ob.border_hairline()
+            })
+            .cursor_pointer()
+            .hover(|s| s.bg(ob.bg_control_hover()))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(openbot_browser_icon(
+                OpenBotBrowserIcon::Download,
+                13.5,
+                if has_pending_dl {
+                    ob.accent()
+                } else {
+                    ob.text_secondary()
+                },
+            ))
+            .when(has_any_dl, |btn| {
+                btn.child(
+                    div()
+                        .absolute()
+                        .top(px(3.0))
+                        .right(px(3.0))
+                        .w(px(6.0))
+                        .h(px(6.0))
+                        .rounded_full()
+                        .bg(if has_pending_dl {
+                            ob.accent()
+                        } else {
+                            ob.success()
+                        }),
+                )
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    let next = !this.opencode_ui.downloads_popover_open;
+                    this.close_all_browser_popovers();
+                    this.opencode_ui.downloads_popover_open = next;
+                    cx.notify();
+                    cx.stop_propagation();
+                }),
+            );
+
         let options_btn = div()
             .id("browser-page-menu-btn")
             .w(px(28.0))
@@ -841,6 +910,7 @@ impl BrowserWorkspace {
                     .items_center()
                     .gap(px(4.0))
                     .child(inspect_btn)
+                    .child(downloads_btn)
                     .child(options_btn),
             )
     }
@@ -848,7 +918,7 @@ impl BrowserWorkspace {
     /// Renders OpenCode's stacked notification, prompt, find, and device bars above the page
     /// in exact upstream order (`panel.luau:732-795` + `prompts/view.rs`):
     /// 1. Refusal notice bar (500ms activation delay)
-    /// 2. Command / Download failure bar
+    /// 2. Command failure bar
     /// 3. Blocked pop-up bar (500ms activation delay)
     /// 4. Site permission bar (500ms activation delay)
     /// 5. Find in page bar (36px)
@@ -870,51 +940,30 @@ impl BrowserWorkspace {
                 }
             }
 
-            // 2. Command / Download failure bar
+            // 2. Command failure bar (download status/failure bars render in CefEngineSurface so
+            // both Full View and Side Browser Panel display them uniformly without duplication).
             if let Some(ref msg) = self.opencode_ui.command_failure_notice {
                 bars.push(self.render_failure_bar("browser-command-failure", msg, false, ob, is_zh, cx));
-            } else if let Some(dl) = tab.downloads.last() {
-                if dl.state == DownloadState::Failed
-                    && self.opencode_ui.dismissed_download_error_id.as_deref()
-                        != Some(dl.id.as_str())
-                {
-                    let msg = match dl.error.as_deref() {
-                        Some("too_large") => {
-                            if is_zh {
-                                format!("文件 \"{}\" 过大，已拒绝下载。", dl.name)
-                            } else {
-                                format!("Could not download \"{}\": file is too large.", dl.name)
-                            }
-                        }
-                        Some("canceled") => {
-                            if is_zh {
-                                format!("已取消下载 \"{}\"。", dl.name)
-                            } else {
-                                format!("Download of \"{}\" was canceled.", dl.name)
-                            }
-                        }
-                        Some(other) => {
-                            if is_zh {
-                                format!("下载 \"{}\" 失败：{other}", dl.name)
-                            } else {
-                                format!("Download of \"{}\" failed: {other}", dl.name)
-                            }
-                        }
-                        None => {
-                            if is_zh {
-                                format!("下载 \"{}\" 失败。", dl.name)
-                            } else {
-                                format!("Download of \"{}\" failed.", dl.name)
-                            }
-                        }
-                    };
-                    bars.push(self.render_download_failure_bar(
-                        dl.id.clone(),
-                        &msg,
-                        ob,
-                        is_zh,
-                        cx,
-                    ));
+            } else if self.active_engine != BrowserEngineKind::CefEngine {
+                if let Some(dl) = tab.downloads.last() {
+                    if dl.state == DownloadState::Failed
+                        && self.opencode_ui.dismissed_download_error_id.as_deref()
+                            != Some(dl.id.as_str())
+                    {
+                        let reason = format_download_error_text(dl.error.as_deref(), is_zh);
+                        let msg = if is_zh {
+                            format!("下载 \"{}\" 失败：{reason}", dl.name)
+                        } else {
+                            format!("Download of \"{}\" failed: {reason}", dl.name)
+                        };
+                        bars.push(self.render_download_failure_bar(
+                            dl.id.clone(),
+                            &msg,
+                            ob,
+                            is_zh,
+                            cx,
+                        ));
+                    }
                 }
             }
 
@@ -2586,6 +2635,389 @@ impl BrowserWorkspace {
         )
     }
 
+    /// Renders the built-in browser Downloads popover anchored beneath the toolbar Downloads button.
+    pub(crate) fn render_opencode_downloads_popover(
+        &self,
+        ob: &OpenBotPalette,
+        is_zh: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.opencode_ui.downloads_popover_open {
+            return None;
+        }
+        let top_offset = BROWSER_FULL_TOP_HEIGHT_PX + BROWSER_ADDRESS_ROW_HEIGHT_PX + 2.0;
+        let downloads = self.cef_host.recent_downloads();
+        let dl_dir = self.cef_host.downloads_dir();
+        let dl_dir_display = format_download_dir_display("", &dl_dir);
+        let dl_dir_open = dl_dir.clone();
+        let has_clearable = downloads.iter().any(|d| d.state != DownloadState::Pending);
+
+        let mut list_col = div()
+            .id("browser-downloads-popover-list")
+            .w_full()
+            .max_h(px(300.0))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(4.0));
+
+        if downloads.is_empty() {
+            list_col = list_col.child(
+                div()
+                    .w_full()
+                    .py(px(22.0))
+                    .px(px(12.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(openbot_browser_icon(
+                        OpenBotBrowserIcon::Download,
+                        20.0,
+                        ob.text_muted(),
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(ob.text_secondary())
+                            .text_center()
+                            .child(if is_zh {
+                                "暂无下载记录"
+                            } else {
+                                "No recent downloads"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(ob.text_muted())
+                            .text_center()
+                            .child(if is_zh {
+                                format!("下载的文件将默认保存到 {dl_dir_display}")
+                            } else {
+                                format!("Files save to {dl_dir_display}")
+                            }),
+                    ),
+            );
+        } else {
+            let reveal_label = if cfg!(target_os = "macos") {
+                if is_zh { "访达" } else { "Finder" }
+            } else if is_zh {
+                "文件夹"
+            } else {
+                "Folder"
+            };
+            for (idx, dl) in downloads.iter().take(30).enumerate() {
+                let status_text = match dl.state {
+                    DownloadState::Pending => match dl.total_bytes.filter(|&t| t > 0) {
+                        Some(tot) => format!(
+                            "{} / {}",
+                            format_download_bytes(dl.bytes),
+                            format_download_bytes(tot)
+                        ),
+                        None => if is_zh {
+                            format!("下载中 · {}", format_download_bytes(dl.bytes))
+                        } else {
+                            format!("Downloading · {}", format_download_bytes(dl.bytes))
+                        },
+                    },
+                    DownloadState::Completed => {
+                        let folder = format_download_dir_display(&dl.path, &dl_dir);
+                        format!("{} · {folder}", format_download_bytes(dl.bytes))
+                    }
+                    DownloadState::Failed => format_download_error_text(dl.error.as_deref(), is_zh),
+                };
+                let icon_el = match dl.state {
+                    DownloadState::Pending => {
+                        openbot_browser_icon(OpenBotBrowserIcon::Download, 13.5, ob.accent())
+                    }
+                    DownloadState::Completed => {
+                        openbot_browser_icon(OpenBotBrowserIcon::Check, 13.5, ob.success())
+                    }
+                    DownloadState::Failed => {
+                        openbot_browser_icon(OpenBotBrowserIcon::TriangleAlert, 13.5, ob.warning())
+                    }
+                };
+                let mut row_actions = div().flex().items_center().gap(px(4.0)).flex_shrink_0();
+                if dl.state == DownloadState::Completed && !dl.path.trim().is_empty() {
+                    let open_p = std::path::PathBuf::from(&dl.path);
+                    let reveal_p = open_p.clone();
+                    row_actions = row_actions
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("browser-dl-item-open-{idx}")))
+                                .h(px(22.0))
+                                .px(px(7.0))
+                                .rounded(px(4.0))
+                                .bg(ob.accent())
+                                .hover(|s| s.bg(ob.accent_hover()))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(0xffffff))
+                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    open_path_with_os(&open_p, false);
+                                    cx.stop_propagation();
+                                })
+                                .child(if is_zh { "打开" } else { "Open" }),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("browser-dl-item-reveal-{idx}")))
+                                .h(px(22.0))
+                                .px(px(7.0))
+                                .rounded(px(4.0))
+                                .bg(ob.bg_control())
+                                .border_1()
+                                .border_color(ob.border_hairline())
+                                .hover(|s| s.bg(ob.bg_control_hover()))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .text_size(px(11.0))
+                                .text_color(ob.text_secondary())
+                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    open_path_with_os(&reveal_p, true);
+                                    cx.stop_propagation();
+                                })
+                                .child(reveal_label),
+                        );
+                }
+
+                let progress_frac = if dl.state == DownloadState::Pending {
+                    Some(match dl.total_bytes.filter(|&t| t > 0) {
+                        Some(tot) => ((dl.bytes as f32) / (tot as f32)).clamp(0.05, 1.0),
+                        None => 0.35,
+                    })
+                } else {
+                    None
+                };
+
+                list_col = list_col.child(
+                    div()
+                        .id(SharedString::from(format!("browser-dl-item-{idx}")))
+                        .w_full()
+                        .px(px(8.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .hover(|s| s.bg(ob.hover()))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(7.0))
+                                        .child(icon_el)
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(0.0))
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(1.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.0))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(ob.text_primary())
+                                                        .truncate()
+                                                        .child(dl.name.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.5))
+                                                        .text_color(ob.text_muted())
+                                                        .truncate()
+                                                        .child(status_text),
+                                                ),
+                                        ),
+                                )
+                                .child(row_actions),
+                        )
+                        .when_some(progress_frac, |row, frac| {
+                            row.child(
+                                div()
+                                    .w_full()
+                                    .h(px(3.0))
+                                    .rounded(px(1.5))
+                                    .overflow_hidden()
+                                    .bg(ob.bg_control_hover())
+                                    .child(
+                                        div()
+                                            .w(relative(frac))
+                                            .h(px(3.0))
+                                            .rounded(px(1.5))
+                                            .bg(ob.accent()),
+                                    ),
+                            )
+                        }),
+                );
+            }
+        }
+
+        let card = div()
+            .id("browser-downloads-popover")
+            .w(px(344.0))
+            .p(px(8.0))
+            .rounded(px(10.0))
+            .bg(ob.bg_surface())
+            .border_1()
+            .border_color(ob.border_strong_hairline())
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .w_full()
+                    .px(px(4.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w(px(0.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(ob.text_primary())
+                                    .child(if is_zh { "下载记录" } else { "Downloads" }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(ob.text_muted())
+                                    .truncate()
+                                    .child(dl_dir_display),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .id("browser-dl-open-folder-btn")
+                                    .h(px(24.0))
+                                    .px(px(8.0))
+                                    .rounded(px(5.0))
+                                    .bg(ob.bg_control())
+                                    .border_1()
+                                    .border_color(ob.border_hairline())
+                                    .hover(|s| s.bg(ob.bg_control_hover()))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .text_size(px(11.0))
+                                    .text_color(ob.text_primary())
+                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                        open_path_with_os(&dl_dir_open, false);
+                                        cx.stop_propagation();
+                                    })
+                                    .child(openbot_browser_icon(
+                                        OpenBotBrowserIcon::Folder,
+                                        11.5,
+                                        ob.text_secondary(),
+                                    ))
+                                    .child(if is_zh { "打开目录" } else { "Folder" }),
+                            )
+                            .when(has_clearable, |row| {
+                                row.child(
+                                    div()
+                                        .id("browser-dl-clear-btn")
+                                        .h(px(24.0))
+                                        .px(px(7.0))
+                                        .rounded(px(5.0))
+                                        .hover(|s| s.bg(ob.hover()))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(11.0))
+                                        .text_color(ob.text_muted())
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.cef_host.clear_completed_downloads();
+                                                cx.notify();
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child(if is_zh { "清空" } else { "Clear" }),
+                                )
+                            }),
+                    ),
+            )
+            .child(oc_divider(ob))
+            .child(list_col)
+            .child(oc_divider(ob))
+            .child(oc_menu_row(
+                "browser-dl-open-manager",
+                if is_zh {
+                    "打开全部下载管理器"
+                } else {
+                    "Open Downloads Manager"
+                },
+                None,
+                true,
+                false,
+                true,
+                ob,
+                cx.listener(|this, _, _, cx| {
+                    this.close_all_browser_popovers();
+                    cx.emit(BrowserWorkspaceEvent::OpenDownloadsManager);
+                    cx.notify();
+                    cx.stop_propagation();
+                }),
+            ));
+
+        Some(
+            deferred(
+                div()
+                    .id("browser-downloads-popover-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.opencode_ui.downloads_popover_open = false;
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(top_offset))
+                            .right(px(44.0))
+                            .child(card),
+                    ),
+            )
+            .with_priority(74)
+            .into_any_element(),
+        )
+    }
+
     /// Renders OpenCode's exact 220px `...` Options popover and nested `More tools` submenu (`options.luau`).
     pub(crate) fn render_opencode_options_menu(
         &self,
@@ -2824,6 +3256,22 @@ impl BrowserWorkspace {
                 }),
             ))
             .child(oc_divider(ob))
+            // Downloads popover trigger
+            .child(oc_menu_row(
+                "browser-menu-downloads",
+                if is_zh { "下载记录" } else { "Downloads" },
+                None,
+                true,
+                false,
+                false,
+                ob,
+                cx.listener(|this, _, _, cx| {
+                    this.close_all_browser_popovers();
+                    this.opencode_ui.downloads_popover_open = true;
+                    cx.notify();
+                    cx.stop_propagation();
+                }),
+            ))
             // More tools > submenu trigger
             .child(oc_menu_row(
                 "browser-menu-more",

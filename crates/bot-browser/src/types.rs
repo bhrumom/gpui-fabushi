@@ -323,6 +323,20 @@ pub struct DomNodeSnapshot {
     pub selected: Option<bool>,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct BrowserDownloadedFile {
+    pub id: String,
+    pub name: String,
+    pub mime: String,
+    pub state: String,
+    pub bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_bytes: Option<u64>,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct BrowserSnapshot {
     pub url: String,
@@ -333,6 +347,8 @@ pub struct BrowserSnapshot {
     pub redacted_field_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub viewport: Option<ViewportMetrics>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_downloads: Vec<BrowserDownloadedFile>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]

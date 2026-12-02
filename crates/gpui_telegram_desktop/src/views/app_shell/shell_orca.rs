@@ -640,6 +640,73 @@ impl AppShell {
                 );
                 self.refresh_browser_settings_async(cx);
             }
+            BrowserWorkspaceEvent::DownloadUpdated(file) => {
+                use crate::views::drawer::downloads_manager::{
+                    ManagedTransferItem, ManagedTransferStatus, TransferDirection,
+                };
+                let status = match file.state {
+                    bot_browser::engine::DownloadState::Pending => ManagedTransferStatus::Active,
+                    bot_browser::engine::DownloadState::Completed => {
+                        ManagedTransferStatus::Completed
+                    }
+                    bot_browser::engine::DownloadState::Failed => {
+                        if file.error.as_deref() == Some("canceled") {
+                            ManagedTransferStatus::Cancelled
+                        } else {
+                            ManagedTransferStatus::Failed
+                        }
+                    }
+                };
+                let total_bytes = file.total_bytes.unwrap_or(
+                    if file.state == bot_browser::engine::DownloadState::Completed {
+                        file.bytes
+                    } else {
+                        0
+                    },
+                );
+                let local_path = (!file.path.trim().is_empty())
+                    .then(|| std::path::PathBuf::from(&file.path));
+                self.downloads_manager.update(cx, |dm, dcx| {
+                    dm.upsert_transfer(ManagedTransferItem {
+                        transfer_id: format!("browser:{}", file.id),
+                        direction: TransferDirection::Download,
+                        file_id: file
+                            .source_url
+                            .clone()
+                            .unwrap_or_else(|| file.id.clone()),
+                        file_name: file.name.clone(),
+                        mime_type: if file.mime.trim().is_empty() {
+                            "application/octet-stream".to_string()
+                        } else {
+                            file.mime.clone()
+                        },
+                        transferred_bytes: file.bytes,
+                        total_bytes,
+                        speed_bytes_per_sec: 0,
+                        status,
+                        local_path,
+                        chat_id: None,
+                        message_id: None,
+                        error: file.error.clone(),
+                        updated_at_ms: chrono::Utc::now().timestamp_millis(),
+                    });
+                    dcx.notify();
+                });
+                cx.notify();
+            }
+            BrowserWorkspaceEvent::SwitchToNativeWkWebView { url: _ } => {
+                #[cfg(target_os = "macos")]
+                {
+                    self.open_browser_workspace(cx);
+                }
+            }
+            BrowserWorkspaceEvent::OpenDownloadsManager => {
+                self.downloads_manager.update(cx, |dm, dcx| {
+                    dm.is_open = true;
+                    dcx.notify();
+                });
+                cx.notify();
+            }
         }
     }
 }

@@ -20,7 +20,7 @@
 //!   set, preventing `tab_id` reuse collisions across reconnects / Linux `ReopenTabs` and pruning
 //!   `files` entries on `close_tab`.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -45,17 +45,17 @@ pub const DIR_NAME: &str = "opencode-page-downloads";
 const MARKER: &str = ".opencode-page-downloads";
 /// Marker proving the engine created an isolated downloads `pid-<pid>` folder.
 const ISOLATED_MARKER: &str = ".opencode-isolated-downloads";
-/// Desktop's limit on a file the agent's tools take (`plugin-browser/src/rpc.ts`).
-pub const MAX_FILE_BYTES: u64 = 5 * 1024 * 1024;
+/// Upper limit on a staged agent download (512 MiB so AI-generated MP4 videos and archives succeed).
+pub const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
 /// A tab's agent files at most: a page that keeps starting downloads stops at this many.
 pub const MAX_TAB_FILES: usize = 64;
 /// Maximum concurrent pending OS Save dialogs per tab instance.
 const MAX_PENDING_SAVES_PER_TAB: usize = 4;
 /// Maximum concurrent pending OS Save dialogs across the entire engine.
 const MAX_PENDING_SAVES_TOTAL: usize = 16;
-/// Maximum queued `SaveImage` URL markers per tab instance.
+/// Maximum queued `SaveImage` / video-download URL markers per tab instance.
 const MAX_PENDING_SAVE_IMAGES: usize = 8;
-/// How long a right-click `SaveImage` marker remains valid before expiring.
+/// How long a right-click `SaveImage` or video-download marker remains valid before expiring.
 const SAVE_IMAGE_TTL: Duration = Duration::from_secs(30);
 
 /// Profile and sibling isolated-downloads roots handed from `CefRuntime` to `Downloads::open`.
@@ -75,8 +75,20 @@ struct IsolatedStore {
 struct PendingSave {
     tab_gen: u64,
     item_id: u32,
+    name: String,
+    mime: String,
+    source_url: Option<String>,
+    total_bytes: Option<u64>,
+    auto_open: bool,
     tab_alive: Arc<AtomicBool>,
     callback: BeforeDownloadCallback,
+}
+
+struct PendingVideoDownload {
+    url: Option<String>,
+    filename: Option<String>,
+    auto_open: bool,
+    at: Instant,
 }
 
 /// Engine-wide download state across all tabs and `CefRequestContext`s.
@@ -95,13 +107,16 @@ pub struct Downloads {
     next_tab_gen: AtomicU64,
     /// Agent downloads keyed by `(tab_id, tab_gen, chromium_item_id)`.
     files: Mutex<HashMap<(u64, u64, u32), DownloadFile>>,
-    /// Active human-approved downloads keyed by `(tab_id, tab_gen, chromium_item_id)` so we cancel
-    /// them on tab close / context suspend without exposing them in `files` or enforcing 5 MiB.
-    user_saves: Mutex<HashSet<(u64, u64, u32)>>,
+    /// Active human-approved downloads keyed by `(tab_id, tab_gen, chromium_item_id)` so we emit
+    /// live progress/completion updates to the host UI without enforcing `MAX_FILE_BYTES` or
+    /// deleting user files on tab close.
+    user_saves: Mutex<HashMap<(u64, u64, u32), DownloadFile>>,
     /// Held human `BeforeDownloadCallback`s awaiting `HostMsg::AnswerDownloadSave`.
     pending_saves: Mutex<HashMap<(u64, u64), PendingSave>>,
     /// Verified right-click `SaveImage` URLs keyed by `(tab_id, tab_gen)`.
     pending_save_images: Mutex<HashMap<(u64, u64), VecDeque<(String, Instant)>>>,
+    /// Pending video Play/Download triggers keyed by `(tab_id, tab_gen)`.
+    pending_video_downloads: Mutex<HashMap<(u64, u64), VecDeque<PendingVideoDownload>>>,
 }
 
 impl Downloads {
@@ -132,9 +147,10 @@ impl Downloads {
             next_save_req: AtomicU64::new(1),
             next_tab_gen: AtomicU64::new(1),
             files: Mutex::new(HashMap::new()),
-            user_saves: Mutex::new(HashSet::new()),
+            user_saves: Mutex::new(HashMap::new()),
             pending_saves: Mutex::new(HashMap::new()),
             pending_save_images: Mutex::new(HashMap::new()),
+            pending_video_downloads: Mutex::new(HashMap::new()),
         })
     }
 
@@ -192,6 +208,69 @@ impl Downloads {
         matched
     }
 
+    /// Records an explicit video Play/Download action so the resulting download always routes
+    /// through the human save path (even on `agent_driven` tabs), preserves a clean `.mp4`
+    /// filename when Chromium suggests a generic name, and propagates `auto_open`.
+    pub fn mark_pending_video_download(
+        &self,
+        tab_id: u64,
+        tab_gen: u64,
+        url: Option<&str>,
+        filename: Option<String>,
+        auto_open: bool,
+    ) {
+        let now = Instant::now();
+        let norm_url = url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| strip_url_fragment(s).to_owned());
+        let clean_filename = filename
+            .map(|f| f.trim().to_owned())
+            .filter(|f| !f.is_empty());
+        let mut map = self.pending_video_downloads.lock().unwrap();
+        let queue = map.entry((tab_id, tab_gen)).or_default();
+        while queue.front().is_some_and(|e| now.duration_since(e.at) > SAVE_IMAGE_TTL) {
+            queue.pop_front();
+        }
+        if queue.len() >= MAX_PENDING_SAVE_IMAGES {
+            queue.pop_front();
+        }
+        queue.push_back(PendingVideoDownload {
+            url: norm_url,
+            filename: clean_filename,
+            auto_open,
+            at: now,
+        });
+    }
+
+    fn take_pending_video_download(
+        &self,
+        tab_id: u64,
+        tab_gen: u64,
+        orig_url: &str,
+        url: &str,
+    ) -> Option<(Option<String>, bool)> {
+        let now = Instant::now();
+        let orig = strip_url_fragment(orig_url);
+        let cur = strip_url_fragment(url);
+        let mut map = self.pending_video_downloads.lock().unwrap();
+        let queue = map.get_mut(&(tab_id, tab_gen))?;
+        while queue.front().is_some_and(|e| now.duration_since(e.at) > SAVE_IMAGE_TTL) {
+            queue.pop_front();
+        }
+        let pos = queue
+            .iter()
+            .position(|e| {
+                e.url.as_deref().is_some_and(|u| (!orig.is_empty() && u == orig) || u == cur)
+            })
+            .or_else(|| queue.iter().position(|e| e.url.is_none()));
+        let matched = pos.and_then(|i| queue.remove(i));
+        if queue.is_empty() {
+            map.remove(&(tab_id, tab_gen));
+        }
+        matched.map(|e| (e.filename, e.auto_open))
+    }
+
     /// Lazily creates `<isolated_base>/pid-<pid>` with lock + marker and `0o700` permissions.
     fn ensure_isolated_dir(&self) -> Option<PathBuf> {
         let mut iso = self.isolated.lock().unwrap();
@@ -218,9 +297,17 @@ impl Downloads {
         Some(dir)
     }
 
-    /// Resolves a held human Save dialog callback (`HostMsg::AnswerDownloadSave`). Returns whether
-    /// it answered a held request: the download then has its place, or was cancelled.
-    pub fn answer_save(&self, tab_id: u64, id: u64, path: Option<&str>, context_ready: bool) -> bool {
+    /// Resolves a held human Save callback (`HostMsg::AnswerDownloadSave`). Returns whether it
+    /// answered a held request: the download then starts streaming progress via `EngineMsg::Download`,
+    /// or is cancelled when `path` is `None`.
+    pub fn answer_save(
+        &self,
+        tab_id: u64,
+        id: u64,
+        path: Option<&str>,
+        context_ready: bool,
+        out_tx: &Output,
+    ) -> bool {
         let Some(pending) = self.pending_saves.lock().unwrap().remove(&(tab_id, id)) else {
             return false;
         };
@@ -234,7 +321,30 @@ impl Downloads {
         let Some(target_str) = target.to_str() else {
             return true;
         };
-        self.user_saves.lock().unwrap().insert((tab_id, pending.tab_gen, pending.item_id));
+        let final_name = target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty())
+            .map(str::to_owned)
+            .unwrap_or(pending.name);
+        let file = DownloadFile {
+            id: format!("save_{id}"),
+            name: final_name,
+            mime: pending.mime,
+            bytes: 0,
+            total_bytes: pending.total_bytes,
+            state: DownloadState::Pending,
+            path: target_str.to_owned(),
+            error: None,
+            source_url: pending.source_url,
+            user_save: true,
+            auto_open: pending.auto_open,
+        };
+        self.user_saves
+            .lock()
+            .unwrap()
+            .insert((tab_id, pending.tab_gen, pending.item_id), file.clone());
+        let _ = out_tx.send(EngineMsg::Download { tab_id, file });
         pending.callback.cont(Some(&CefString::from(target_str)), 0);
         true
     }
@@ -313,12 +423,13 @@ impl Downloads {
         self.user_saves
             .lock()
             .unwrap()
-            .retain(|&(tid, g, _)| !(tid == tab_id && g == tab_gen));
+            .retain(|&(tid, g, _), _| !(tid == tab_id && g == tab_gen));
         self.pending_saves
             .lock()
             .unwrap()
             .retain(|&(tid, _), p| !(tid == tab_id && p.tab_gen == tab_gen));
         self.pending_save_images.lock().unwrap().remove(&(tab_id, tab_gen));
+        self.pending_video_downloads.lock().unwrap().remove(&(tab_id, tab_gen));
         if let Some(dir) = &self.default_dir {
             let _ = std::fs::remove_dir(dir.join(tab_id.to_string()));
         }
@@ -332,6 +443,7 @@ impl Downloads {
         self.download_save_enabled.store(false, Ordering::Release);
         self.pending_saves.lock().unwrap().clear();
         self.pending_save_images.lock().unwrap().clear();
+        self.pending_video_downloads.lock().unwrap().clear();
         self.user_saves.lock().unwrap().clear();
         let drained: Vec<String> = self
             .files
@@ -584,18 +696,61 @@ wrap_download_handler! {
             }
 
             let raw_name = suggested_name.map(CefString::to_string).unwrap_or_default();
-            let clean_name = browser_policy::sanitize_download_name(&raw_name);
+            let mut clean_name = browser_policy::sanitize_download_name(&raw_name);
             let mime = browser_policy::sanitize_download_mime(&CefString::from(&item.mime_type()).to_string());
-            let dangerous = browser_policy::is_dangerous_download(&clean_name, &mime);
             let is_save_image = self.downloads.take_pending_save_image(self.tab_id, self.tab_gen, &orig_url, &url);
+            let video_hint = self.downloads.take_pending_video_download(self.tab_id, self.tab_gen, &orig_url, &url);
+            let is_video_action = video_hint.is_some();
+            let (hint_filename, auto_open) = video_hint.unwrap_or((None, false));
+            if let Some(hint) = hint_filename {
+                let lower = clean_name.to_ascii_lowercase();
+                let is_generic = lower == "file"
+                    || lower == "download"
+                    || lower == "video"
+                    || !clean_name.contains('.');
+                if is_generic {
+                    let clean_hint = browser_policy::sanitize_download_name(&hint);
+                    if !clean_hint.is_empty() && clean_hint != "file" {
+                        clean_name = clean_hint;
+                    }
+                }
+            }
+            if !clean_name.contains('.') {
+                let base_mime = mime.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+                let ext = match base_mime.as_str() {
+                    "video/mp4" => Some("mp4"),
+                    "video/webm" => Some("webm"),
+                    "video/quicktime" => Some("mov"),
+                    "audio/mpeg" => Some("mp3"),
+                    "audio/mp4" => Some("m4a"),
+                    "image/png" => Some("png"),
+                    "image/jpeg" => Some("jpg"),
+                    "image/webp" => Some("webp"),
+                    "application/pdf" => Some("pdf"),
+                    _ => None,
+                };
+                if let Some(ext) = ext {
+                    clean_name = browser_policy::sanitize_download_name(&format!("{clean_name}.{ext}"));
+                }
+            }
+            let dangerous = browser_policy::is_dangerous_download(&clean_name, &mime);
+            let total_bytes = u64::try_from(item.total_bytes()).ok().filter(|&n| n > 0);
+            let source_url = if !url.is_empty() {
+                Some(url.clone())
+            } else {
+                browser
+                    .and_then(|b| b.main_frame())
+                    .map(|f| CefString::from(&f.url()).to_string())
+                    .filter(|u| !u.is_empty())
+            };
             // Official `policy.ts:166-177`: the agent owns a download only while it drives the tab;
             // the person's own input reclaims it (`TabPrompts::user_reclaimed`).
             let is_agent = self.prompts.agent_driven.load(Ordering::Acquire)
                 && !self.prompts.user_reclaimed.load(Ordering::Acquire);
 
-            // The person's downloads and right-click "Save image as…" go to the OS Save dialog
-            // (official `chromium.ts:1055-1080`), never to agent-readable staging or `BrowserTab.files`.
-            if !is_agent || is_save_image {
+            // The person's downloads, right-click "Save image as…", and explicit video Play/Download
+            // triggers go through `DownloadSaveRequest` -> user's Downloads folder.
+            if !is_agent || is_save_image || is_video_action {
                 if !self.downloads.download_save_enabled() {
                     return 1;
                 }
@@ -613,6 +768,11 @@ wrap_download_handler! {
                     PendingSave {
                         tab_gen: self.tab_gen,
                         item_id: item.id(),
+                        name: clean_name.clone(),
+                        mime: mime.clone(),
+                        source_url: source_url.clone(),
+                        total_bytes,
+                        auto_open,
                         tab_alive: self.tab_alive.clone(),
                         callback: callback.clone(),
                     },
@@ -624,28 +784,26 @@ wrap_download_handler! {
                     name: clean_name,
                     mime,
                     executable: dangerous,
+                    source_url,
+                    total_bytes,
+                    auto_open,
                 });
                 return 1;
             }
             // Agent-driven tab download: stage in private per-context directory, capped & sanitized.
             let id = format!("file_{}", self.downloads.next_file.fetch_add(1, Ordering::Relaxed));
-            let source_url = if !url.is_empty() {
-                Some(url.clone())
-            } else {
-                browser
-                    .and_then(|b| b.main_frame())
-                    .map(|f| CefString::from(&f.url()).to_string())
-                    .filter(|u| !u.is_empty())
-            };
             let mut file = DownloadFile {
                 id,
                 name: clean_name.clone(),
                 mime: mime.clone(),
                 bytes: 0,
+                total_bytes,
                 state: DownloadState::Pending,
                 path: String::new(),
                 error: None,
                 source_url,
+                user_save: false,
+                auto_open: false,
             };
             let fail = |mut file: DownloadFile, why: &str| -> ::std::os::raw::c_int {
                 file.state = DownloadState::Failed;
@@ -707,7 +865,14 @@ wrap_download_handler! {
                 }
                 if let Some(item) = item {
                     let key = (self.tab_id, self.tab_gen, item.id());
-                    self.downloads.user_saves.lock().unwrap().remove(&key);
+                    if let Some(mut file) = self.downloads.user_saves.lock().unwrap().remove(&key)
+                        && alive
+                        && file.state == DownloadState::Pending
+                    {
+                        file.state = DownloadState::Failed;
+                        file.error = Some("canceled".to_owned());
+                        self.send(file);
+                    }
                     if let Some(mut file) = self.downloads.files.lock().unwrap().remove(&key) {
                         remove_file_folder(&file.path);
                         if alive && file.state == DownloadState::Pending {
@@ -721,12 +886,40 @@ wrap_download_handler! {
             }
             let Some(item) = item else { return };
             let key = (self.tab_id, self.tab_gen, item.id());
-            // Human saves stay invisible to `BrowserTab.files` and bypass the 5 MiB agent cap.
+            let bytes = u64::try_from(item.received_bytes()).unwrap_or_default();
+            let total_bytes = u64::try_from(item.total_bytes()).ok().filter(|&n| n > 0);
+            // Human saves bypass `MAX_FILE_BYTES`, never delete files on disk, and emit live
+            // progress + terminal completion/failure events to the desktop UI.
             {
                 let mut saves = self.downloads.user_saves.lock().unwrap();
-                if saves.contains(&key) {
-                    if item.is_complete() != 0 || item.is_canceled() != 0 || item.is_interrupted() != 0 {
-                        saves.remove(&key);
+                if let Some(file) = saves.get_mut(&key) {
+                    if let Some(tb) = total_bytes {
+                        file.total_bytes = Some(tb);
+                    }
+                    let step = bytes / (256 * 1024) != file.bytes / (256 * 1024);
+                    file.bytes = bytes;
+                    let terminal = if item.is_complete() != 0 {
+                        file.state = DownloadState::Completed;
+                        true
+                    } else if item.is_canceled() != 0 {
+                        file.state = DownloadState::Failed;
+                        file.error = Some("canceled".to_owned());
+                        true
+                    } else if item.is_interrupted() != 0 {
+                        file.state = DownloadState::Failed;
+                        file.error = Some(reason(item.interrupt_reason()));
+                        true
+                    } else {
+                        false
+                    };
+                    if terminal {
+                        let done = saves.remove(&key).unwrap();
+                        drop(saves);
+                        self.send(done);
+                    } else if step {
+                        let progress = file.clone();
+                        drop(saves);
+                        self.send(progress);
                     }
                     return;
                 }
@@ -736,7 +929,9 @@ wrap_download_handler! {
             if file.state != DownloadState::Pending {
                 return;
             }
-            let bytes = u64::try_from(item.received_bytes()).unwrap_or_default();
+            if let Some(tb) = total_bytes {
+                file.total_bytes = Some(tb);
+            }
             let step = bytes / (256 * 1024) != file.bytes / (256 * 1024);
             file.bytes = bytes;
             if bytes > MAX_FILE_BYTES {

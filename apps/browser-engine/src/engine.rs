@@ -668,13 +668,51 @@ impl EngineManager {
                 // A tab whose first navigation became this download has nothing to show once the
                 // download has its place or was cancelled (official `chromium.ts:1076-1083`); the app
                 // closes it if a page opened it (`closesUnshown`, `window-open.ts`).
-                if self.downloads.answer_save(tab_id, id, path.as_deref(), ready)
+                if self.downloads.answer_save(tab_id, id, path.as_deref(), ready, &self.out_tx)
                     && let Some(t) = self.tabs.get(&tab_id)
                     && !t.is_popup
                     && t.snap.lock().unwrap().document == 0
                     && t.browser.can_go_back() == 0 && !t.prompts.agent_owns_dialogs()
                 {
                     let _ = self.out_tx.send(EngineMsg::DownloadOnlyTab { tab_id });
+                }
+            }
+            HostMsg::StartDownload { tab_id, url, filename, auto_open } => {
+                if let Some(t) = self.tabs.get(&tab_id)
+                    && self.contexts.is_tab_ready(tab_id)
+                {
+                    let block_downloads = t.is_popup
+                        || t.preview.is_some()
+                        || matches!(
+                            t.context,
+                            crate::wire::ContextKind::Preview { .. }
+                                | crate::wire::ContextKind::Artifact { .. }
+                        );
+                    let trimmed = url.trim();
+                    if !block_downloads
+                        && browser_policy::download_url_allowed(trimmed)
+                        && !browser_policy::extension_origin(trimmed)
+                    {
+                        let fallback_name = filename
+                            .as_deref()
+                            .map(browser_policy::sanitize_download_name)
+                            .filter(|n| !n.is_empty() && n != "file")
+                            .unwrap_or_else(|| "video.mp4".to_owned());
+                        self.downloads.mark_pending_video_download(
+                            tab_id,
+                            t.download_gen,
+                            Some(trimmed),
+                            Some(fallback_name.clone()),
+                            auto_open,
+                        );
+                        let lower = trimmed.to_ascii_lowercase();
+                        if lower.starts_with("blob:") || lower.starts_with("data:") {
+                            let cdp = t.media_gate.trigger_blob_download_msg(trimmed, &fallback_name);
+                            let _ = t.host.send_dev_tools_message(Some(cdp.as_bytes()));
+                        } else {
+                            t.host.start_download(Some(&CefString::from(trimmed)));
+                        }
+                    }
                 }
             }
             HostMsg::SetAgentDriven { tab_id, agent_driven } => {
@@ -1340,6 +1378,7 @@ impl EngineManager {
             internal_picked.clone(), pending_clears.clone(), cdp_ledger.clone(), passkeys.clone(),
             media_gate.clone(), notification_gate.clone(), clipboard_gate.clone(), allowed_ext_ids.clone(), context_ready, self.prompt_shared.clone(), input_guard.clone(), emulation_scale.clone(),
             self.next_cdp_id.clone(), prompts.clone(), self.permissions.clone(),
+            self.downloads.clone(), download_gen,
             self.extensions.is_some(), self.events.clone(), self.out_tx.clone(),
         );
         let cdp_reg = host.add_dev_tools_message_observer(Some(&mut observer));

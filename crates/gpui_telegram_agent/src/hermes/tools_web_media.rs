@@ -1063,6 +1063,23 @@ fn format_snapshot_for_llm(snapshot: &BrowserSnapshot) -> String {
         }
         out.push('\n');
     }
+    if !snapshot.recent_downloads.is_empty() {
+        out.push_str("\nRecent browser downloads:\n");
+        for dl in &snapshot.recent_downloads {
+            let size_str = match dl.total_bytes {
+                Some(total) if total > 0 => format!("{} / {} bytes", dl.bytes, total),
+                _ => format!("{} bytes", dl.bytes),
+            };
+            out.push_str(&format!(
+                "- [{}] {} ({}) path={}",
+                dl.state, dl.name, size_str, dl.path
+            ));
+            if let Some(err) = dl.error.as_deref().filter(|s| !s.is_empty()) {
+                out.push_str(&format!(" error={err}"));
+            }
+            out.push('\n');
+        }
+    }
     if !snapshot.text_excerpt.trim().is_empty() {
         out.push_str("\nPage text excerpt:\n");
         out.push_str(snapshot.text_excerpt.trim());
@@ -4558,12 +4575,25 @@ mod tests {
                     ..Default::default()
                 },
             ],
+            recent_downloads: vec![bot_browser::BrowserDownloadedFile {
+                id: "save_1".to_string(),
+                name: "gemini-veo.mp4".to_string(),
+                path: "/Users/alice/Downloads/gemini-veo.mp4".to_string(),
+                mime: "video/mp4".to_string(),
+                bytes: 3_145_728,
+                total_bytes: Some(3_145_728),
+                state: "completed".to_string(),
+                error: None,
+            }],
             ..Default::default()
         };
         let formatted = format_snapshot_for_llm(&snap);
         assert!(formatted.contains("Viewport (CSS px): 1280x800 (dpr=2.00)"));
         assert!(formatted.contains("[el_1] [overlay] menuitem \"制作视频\" [selected] @(290,430)"));
         assert!(formatted.contains("[el_2] button \"工具\" [expanded]"));
+        assert!(formatted.contains("Recent browser downloads:"));
+        assert!(formatted.contains("gemini-veo.mp4"));
+        assert!(formatted.contains("path=/Users/alice/Downloads/gemini-veo.mp4"));
 
         // Minimal valid PNG signature + IHDR chunk (2560x1600)
         let mut png_hdr = Vec::new();

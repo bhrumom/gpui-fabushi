@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use bot_browser::engine::{
     ACTIVATION_DELAY_MS, AuthChallenge, CefEngineBackend, CefEngineCdpTransport, CefEngineHost,
-    ContextKind, CursorKind, Device, DialogKind, EngineIndex, EngineMsg, EngineRelease,
+    ContextKind, CursorKind, DialogKind, EngineIndex, EngineMsg, EngineRelease,
     EngineStatus, EngineTargetArtifact, FindEvent, FindState, HistoryStore, HostMsg, InputGuard,
     LoadFailureInfo, LoadFailureKind, MORE_DEVICE_PRESETS, PageContextMenu, PageDialog,
     PermissionDecision, PermissionKind, PermissionPrompt, Profile, QUICK_DEVICE_PRESETS,
@@ -37,6 +37,9 @@ use bot_browser::{BrowserBackendKind, BrowserSessionBackend, NormalizedOrigin, P
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
+
+#[cfg(unix)]
+static ENV_SOCKET_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[test]
 fn test_address_punycode_and_left_elision() {
@@ -512,14 +515,18 @@ async fn test_mock_cef_engine_socket_e2e_frames_prompts_and_cdp_bridge() {
         }
     });
 
-    // SAFETY: test runs single-threaded for this env var; remove immediately after connecting
-    unsafe {
-        std::env::set_var(bot_browser::engine::ENV_ENGINE_SOCKET, &sock_path);
-    }
     let host = CefEngineHost::new(dir.path().join("data"));
-    host.ensure_connected().expect("connect to mock CEF socket");
-    unsafe {
-        std::env::remove_var(bot_browser::engine::ENV_ENGINE_SOCKET);
+    {
+        let _guard = ENV_SOCKET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: serialized by ENV_SOCKET_LOCK across all tests in this binary.
+        unsafe {
+            std::env::set_var(bot_browser::engine::ENV_ENGINE_SOCKET, &sock_path);
+        }
+        let res = host.ensure_connected();
+        unsafe {
+            std::env::remove_var(bot_browser::engine::ENV_ENGINE_SOCKET);
+        }
+        res.expect("connect to mock CEF socket");
     }
 
     // Wait for Ready
@@ -862,4 +869,411 @@ async fn test_clear_browsing_data_offline_preserves_saved_site_permissions() {
     assert_eq!(perms[0].origin, "https://meet.example.com");
     assert_eq!(perms[0].setting, SiteSetting::Allow);
 }
+
+#[test]
+fn test_download_and_video_wire_protocol_backwards_compat() {
+    use bot_browser::engine::{DownloadFile, DownloadState};
+
+    // Legacy DownloadFile payload omitting new Rev 5 fields must deserialize cleanly.
+    let legacy_dl: DownloadFile = serde_json::from_value(json!({
+        "id": "file_1",
+        "name": "report.pdf",
+        "mime": "application/pdf",
+        "bytes": 4096,
+        "state": "completed",
+        "path": "/tmp/report.pdf"
+    }))
+    .expect("legacy DownloadFile must deserialize");
+    assert_eq!(legacy_dl.total_bytes, None);
+    assert!(!legacy_dl.user_save);
+    assert!(!legacy_dl.auto_open);
+    assert_eq!(legacy_dl.state, DownloadState::Completed);
+
+    // Legacy DownloadSaveRequest omitting source_url/total_bytes/auto_open must deserialize cleanly.
+    let legacy_req: EngineMsg = serde_json::from_value(json!({
+        "type": "download_save_request",
+        "tab_id": 7,
+        "id": 99,
+        "name": "video.mp4",
+        "mime": "video/mp4"
+    }))
+    .expect("legacy DownloadSaveRequest must deserialize");
+    match legacy_req {
+        EngineMsg::DownloadSaveRequest {
+            tab_id,
+            id,
+            name,
+            mime,
+            executable,
+            source_url,
+            total_bytes,
+            auto_open,
+        } => {
+            assert_eq!((tab_id, id), (7, 99));
+            assert_eq!(name, "video.mp4");
+            assert_eq!(mime, "video/mp4");
+            assert!(!executable);
+            assert_eq!(source_url, None);
+            assert_eq!(total_bytes, None);
+            assert!(!auto_open);
+        }
+        other => panic!("unexpected EngineMsg: {other:?}"),
+    }
+
+    // Round-trip Rev 5 UnsupportedVideo & StartDownload messages.
+    let uv = EngineMsg::UnsupportedVideo {
+        tab_id: 3,
+        src: "https://lh3.googleusercontent.com/video.mp4".to_string(),
+        filename: "gemini-clip.mp4".to_string(),
+        mime: "video/mp4".to_string(),
+        page_url: "https://gemini.google.com/app".to_string(),
+    };
+    let uv_back: EngineMsg =
+        serde_json::from_str(&serde_json::to_string(&uv).unwrap()).unwrap();
+    match uv_back {
+        EngineMsg::UnsupportedVideo {
+            tab_id,
+            src,
+            filename,
+            mime,
+            page_url,
+        } => {
+            assert_eq!(tab_id, 3);
+            assert!(src.contains("video.mp4"));
+            assert_eq!(filename, "gemini-clip.mp4");
+            assert_eq!(mime, "video/mp4");
+            assert_eq!(page_url, "https://gemini.google.com/app");
+        }
+        other => panic!("unexpected round-trip: {other:?}"),
+    }
+
+    let sd = HostMsg::StartDownload {
+        tab_id: 3,
+        url: "https://example.com/v.mp4".to_string(),
+        filename: Some("clip.mp4".to_string()),
+        auto_open: true,
+    };
+    let sd_back: HostMsg =
+        serde_json::from_str(&serde_json::to_string(&sd).unwrap()).unwrap();
+    match sd_back {
+        HostMsg::StartDownload {
+            tab_id,
+            url,
+            filename,
+            auto_open,
+        } => {
+            assert_eq!(tab_id, 3);
+            assert_eq!(url, "https://example.com/v.mp4");
+            assert_eq!(filename.as_deref(), Some("clip.mp4"));
+            assert!(auto_open);
+        }
+        other => panic!("unexpected round-trip: {other:?}"),
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_mock_cef_downloads_and_unsupported_video_e2e() {
+    use bot_browser::engine::{DownloadFile, DownloadState};
+    use std::sync::Mutex;
+
+    let dir = TempDir::new().unwrap();
+    let sock_path = dir.path().join("mock-dl-cef.sock");
+    let custom_downloads = dir.path().join("user-downloads");
+    let staged_dir = dir.path().join("staged-agent");
+    std::fs::create_dir_all(&staged_dir).unwrap();
+    let staged_agent_file = staged_dir.join("agent-video.mp4");
+    std::fs::write(&staged_agent_file, b"fake-mp4-data-1234").unwrap();
+
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let recorded_answers: Arc<Mutex<Vec<(u64, u64, Option<String>)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let recorded_start_downloads: Arc<Mutex<Vec<(u64, String, Option<String>, bool)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let answers_srv = Arc::clone(&recorded_answers);
+    let start_dl_srv = Arc::clone(&recorded_start_downloads);
+    let staged_path_srv = staged_agent_file.to_string_lossy().into_owned();
+
+    let server_handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let reader_stream = stream.try_clone().unwrap();
+        let mut reader = BufReader::new(reader_stream);
+        let mut line = String::new();
+
+        let send_msg = |s: &mut std::os::unix::net::UnixStream, msg: &EngineMsg| {
+            let mut raw = serde_json::to_string(msg).unwrap();
+            raw.push('\n');
+            s.write_all(raw.as_bytes()).unwrap();
+            s.flush().unwrap();
+        };
+
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            let trimmed = line.trim().to_owned();
+            line.clear();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(host_msg) = serde_json::from_str::<HostMsg>(&trimmed) else {
+                continue;
+            };
+            match host_msg {
+                HostMsg::Hello { .. } => {
+                    send_msg(
+                        &mut stream,
+                        &EngineMsg::Ready {
+                            chromium_major: 156,
+                            pid: 5150,
+                            downloads: true,
+                            policy: true,
+                            prompts: true,
+                            popups: true,
+                            find: true,
+                            context_menu: true,
+                            partitions: true,
+                            remote_proxy: false,
+                            agent_tools: true,
+                            preview: true,
+                            permission_sync: true,
+                            preview_credit: false,
+                            frame_authority: true,
+                            extensions: false,
+                            cookies: true,
+                            agent_files: false,
+                            passkeys: true,
+                            trace_isolation: false,
+                            menu_extras: true,
+                            tab_lifecycle: true,
+                            tab_hibernation: true,
+                            host_clipboard: true,
+                            x11_clipboard: false,
+                        },
+                    );
+                }
+                HostMsg::OpenTab { tab_id, url, .. } => {
+                    send_msg(
+                        &mut stream,
+                        &EngineMsg::TabUpdate {
+                            tab: TabSnapshot {
+                                tab_id,
+                                url: url.clone(),
+                                title: "Gemini".to_owned(),
+                                loading: false,
+                                can_go_back: false,
+                                can_go_forward: false,
+                                zoom: 1.0,
+                                cursor: CursorKind::Default,
+                                load_error: None,
+                                favicon: None,
+                                context: ContextKind::Default,
+                                preview: None,
+                                agent_driven: false,
+                                document: 1,
+                                audible: false,
+                            },
+                        },
+                    );
+                    // 1) Non-executable human download -> must auto-save without prompt
+                    send_msg(
+                        &mut stream,
+                        &EngineMsg::DownloadSaveRequest {
+                            tab_id,
+                            id: 101,
+                            name: "gemini-clip.mp4".to_string(),
+                            mime: "video/mp4".to_string(),
+                            executable: false,
+                            source_url: Some("https://gemini.google.com/media/1.mp4".to_string()),
+                            total_bytes: Some(2_048_000),
+                            auto_open: true,
+                        },
+                    );
+                    // 2) Executable download -> must wait for explicit user confirmation
+                    send_msg(
+                        &mut stream,
+                        &EngineMsg::DownloadSaveRequest {
+                            tab_id,
+                            id: 102,
+                            name: "installer.dmg".to_string(),
+                            mime: "application/x-apple-diskimage".to_string(),
+                            executable: true,
+                            source_url: Some("https://example.com/installer.dmg".to_string()),
+                            total_bytes: Some(12_000_000),
+                            auto_open: false,
+                        },
+                    );
+                    // 3) Agent-staged completed download -> host must mirror to downloads_dir
+                    send_msg(
+                        &mut stream,
+                        &EngineMsg::Download {
+                            tab_id,
+                            file: DownloadFile {
+                                id: "file_7".to_string(),
+                                name: "agent-video.mp4".to_string(),
+                                mime: "video/mp4".to_string(),
+                                bytes: 18,
+                                total_bytes: Some(18),
+                                state: DownloadState::Completed,
+                                path: staged_path_srv.clone(),
+                                error: None,
+                                source_url: Some("https://gemini.google.com/v/7.mp4".to_string()),
+                                user_save: false,
+                                auto_open: false,
+                            },
+                        },
+                    );
+                    // 4) Unsupported H.264/MP4 video detected on page
+                    send_msg(
+                        &mut stream,
+                        &EngineMsg::UnsupportedVideo {
+                            tab_id,
+                            src: "https://gemini.google.com/media/veo.mp4".to_string(),
+                            filename: "veo.mp4".to_string(),
+                            mime: "video/mp4".to_string(),
+                            page_url: url,
+                        },
+                    );
+                }
+                HostMsg::AnswerDownloadSave { tab_id, id, path } => {
+                    answers_srv.lock().unwrap().push((tab_id, id, path));
+                }
+                HostMsg::StartDownload {
+                    tab_id,
+                    url,
+                    filename,
+                    auto_open,
+                } => {
+                    start_dl_srv
+                        .lock()
+                        .unwrap()
+                        .push((tab_id, url, filename, auto_open));
+                }
+                HostMsg::Shutdown => break,
+                _ => {}
+            }
+        }
+    });
+
+    let host = CefEngineHost::new(dir.path().join("data"));
+    host.set_downloads_dir(custom_downloads.clone());
+    {
+        let _guard = ENV_SOCKET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: serialized by ENV_SOCKET_LOCK across all tests in this binary.
+        unsafe {
+            std::env::set_var(bot_browser::engine::ENV_ENGINE_SOCKET, &sock_path);
+        }
+        let res = host.ensure_connected();
+        unsafe {
+            std::env::remove_var(bot_browser::engine::ENV_ENGINE_SOCKET);
+        }
+        res.expect("connect to mock socket");
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && !host.status().is_ready() {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(host.status().is_ready());
+
+    let tab_id = host.open_tab("https://gemini.google.com/app", false, false);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        let ready = host.tab(tab_id).is_some_and(|t| {
+            t.unsupported_video.is_some()
+                && !t.pending_download_saves.is_empty()
+                && !t.downloads.is_empty()
+        }) && !recorded_answers.lock().unwrap().is_empty();
+        if ready {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // 1) Verify non-executable download auto-answered into custom_downloads
+    {
+        let answers = recorded_answers.lock().unwrap();
+        let auto_ans = answers
+            .iter()
+            .find(|(tid, id, _)| *tid == tab_id && *id == 101)
+            .expect("non-executable download must be auto-answered");
+        let saved_path = auto_ans.2.as_deref().expect("must provide target path");
+        assert!(
+            std::path::Path::new(saved_path).starts_with(&custom_downloads),
+            "expected path inside {}, got {saved_path}",
+            custom_downloads.display()
+        );
+        // Executable download 102 must NOT have been auto-answered
+        assert!(
+            !answers.iter().any(|(_, id, _)| *id == 102),
+            "executable download must wait for confirmation"
+        );
+    }
+
+    // 2) Confirm executable download explicitly -> must send AnswerDownloadSave
+    let tab = host.tab(tab_id).unwrap();
+    assert_eq!(tab.pending_download_saves.len(), 1);
+    assert_eq!(tab.pending_download_saves[0].id, 102);
+    assert_eq!(tab.pending_download_saves[0].name, "installer.dmg");
+    host.answer_download_save(tab_id, 102, true);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if recorded_answers.lock().unwrap().iter().any(|(_, id, _)| *id == 102) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let exec_ans = recorded_answers
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(_, id, _)| *id == 102)
+        .cloned()
+        .expect("executable download must be answered after confirmation");
+    assert!(
+        exec_ans
+            .2
+            .as_deref()
+            .is_some_and(|p| p.ends_with("installer.dmg"))
+    );
+
+    // 3) Verify agent-staged completed download was mirrored permanently into custom_downloads
+    let recent = host.recent_downloads();
+    let mirrored = recent
+        .iter()
+        .find(|d| d.id == "file_7")
+        .expect("mirrored agent download must appear in recent_downloads");
+    let mirrored_path = std::path::Path::new(&mirrored.path);
+    assert!(
+        mirrored_path.starts_with(&custom_downloads),
+        "agent download must mirror to downloads_dir, got {}",
+        mirrored.path
+    );
+    assert_eq!(std::fs::read(mirrored_path).unwrap(), b"fake-mp4-data-1234");
+
+    // 4) Verify UnsupportedVideo state + start_video_download + dismiss
+    let uv = host
+        .tab(tab_id)
+        .and_then(|t| t.unsupported_video)
+        .expect("unsupported_video must be populated");
+    assert_eq!(uv.filename, "veo.mp4");
+    host.start_video_download(tab_id, uv.src.clone(), Some(uv.filename.clone()), true);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if !recorded_start_downloads.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let starts = recorded_start_downloads.lock().unwrap().clone();
+    assert_eq!(starts.len(), 1);
+    assert_eq!(starts[0].0, tab_id);
+    assert_eq!(starts[0].1, "https://gemini.google.com/media/veo.mp4");
+    assert_eq!(starts[0].2.as_deref(), Some("veo.mp4"));
+    assert!(starts[0].3, "auto_open must be true");
+
+    host.dismiss_unsupported_video(tab_id);
+    assert!(host.tab(tab_id).unwrap().unsupported_video.is_none());
+
+    host.shutdown();
+    let _ = server_handle.join();
+}
+
 

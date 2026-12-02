@@ -4386,7 +4386,7 @@ fn parse_content_range_total(header: Option<&str>) -> Option<u64> {
     total_str.parse::<u64>().ok()
 }
 
-fn open_path_with_os(path: &std::path::Path, reveal_parent: bool) {
+pub(crate) fn open_path_with_os(path: &std::path::Path, reveal_parent: bool) {
     let target = if reveal_parent {
         path.parent().unwrap_or(path)
     } else {
@@ -4408,7 +4408,13 @@ fn open_path_with_os(path: &std::path::Path, reveal_parent: bool) {
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = std::process::Command::new("explorer").arg(target).spawn();
+        let mut cmd = std::process::Command::new("explorer");
+        if reveal_parent && path.is_file() {
+            cmd.arg(format!("/select,{}", path.display()));
+        } else {
+            cmd.arg(target);
+        }
+        let _ = cmd.spawn();
     }
 }
 
@@ -5238,13 +5244,33 @@ impl AppShell {
             DownloadsManagerAction::Retry(tid) => {
                 let item = self.downloads_manager.read(cx).items.iter().find(|i| i.transfer_id == tid).cloned();
                 if let Some(it) = item {
-                    match it.direction {
-                        TransferDirection::Download => {
-                            self.enqueue_file_download(it.file_id, it.file_name, it.chat_id.map(|c| (c, it.message_id.unwrap_or(0))), cx);
+                    if it.transfer_id.starts_with("browser:") {
+                        let url = it.file_id.trim();
+                        if url.starts_with("http://") || url.starts_with("https://") {
+                            if let Some(ref bw) = self.browser_workspace {
+                                let url_owned = url.to_string();
+                                let fname_owned = it.file_name.clone();
+                                bw.update(cx, |w, _| {
+                                    if let Some(cef_tab_id) = w.active_cef_tab_id() {
+                                        w.cef_host.start_video_download(
+                                            cef_tab_id,
+                                            url_owned,
+                                            Some(fname_owned),
+                                            false,
+                                        );
+                                    }
+                                });
+                            }
                         }
-                        TransferDirection::Upload => {
-                            if let Some(path) = it.local_path {
-                                self.upload_and_send_paths(vec![path], cx);
+                    } else {
+                        match it.direction {
+                            TransferDirection::Download => {
+                                self.enqueue_file_download(it.file_id, it.file_name, it.chat_id.map(|c| (c, it.message_id.unwrap_or(0))), cx);
+                            }
+                            TransferDirection::Upload => {
+                                if let Some(path) = it.local_path {
+                                    self.upload_and_send_paths(vec![path], cx);
+                                }
                             }
                         }
                     }

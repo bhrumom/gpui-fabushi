@@ -10538,6 +10538,76 @@ impl AppShell {
                     bot_browser::BrowserControlMode::Idle => {}
                 }
 
+                let (has_sp_dl, has_sp_dl_pending) = self
+                    .browser_workspace
+                    .as_ref()
+                    .map(|bw| {
+                        let dls = bw.read(cx).cef_host.recent_downloads();
+                        let pending = dls
+                            .iter()
+                            .any(|d| d.state == bot_browser::engine::DownloadState::Pending);
+                        (!dls.is_empty(), pending)
+                    })
+                    .unwrap_or((false, false));
+
+                right_controls = right_controls.child(
+                    div()
+                        .id("openbot-sp-br-downloads")
+                        .relative()
+                        .w(px(28.0))
+                        .h(px(28.0))
+                        .rounded_full()
+                        .bg(ob.bg_control())
+                        .border_1()
+                        .border_color(if has_sp_dl_pending {
+                            ob.accent()
+                        } else {
+                            ob.border_hairline()
+                        })
+                        .hover(|s| s.bg(ob.bg_control_hover()))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.bot_fusion.side_panel.browser_page_menu_open = false;
+                                this.downloads_manager.update(cx, |dm, dcx| {
+                                    dm.is_open = true;
+                                    dcx.notify();
+                                });
+                                cx.notify();
+                            }),
+                        )
+                        .child(crate::views::browser::openbot_browser_icon(
+                            crate::views::browser::OpenBotBrowserIcon::Download,
+                            13.5,
+                            if has_sp_dl_pending {
+                                ob.accent()
+                            } else {
+                                ob.text_secondary()
+                            },
+                        ))
+                        .when(has_sp_dl, |btn| {
+                            btn.child(
+                                div()
+                                    .absolute()
+                                    .top(px(3.0))
+                                    .right(px(3.0))
+                                    .w(px(6.0))
+                                    .h(px(6.0))
+                                    .rounded_full()
+                                    .bg(if has_sp_dl_pending {
+                                        ob.accent()
+                                    } else {
+                                        ob.success()
+                                    }),
+                            )
+                        }),
+                );
+
                 right_controls = right_controls.child(
                     div()
                         .id("openbot-sp-br-more")
@@ -10814,6 +10884,52 @@ impl AppShell {
                                     .child(if is_zh { "复制链接" } else { "Copy link" }),
                             );
                     }
+
+                    menu = menu.child(
+                        div()
+                            .id("openbot-sp-br-menu-open-dl-dir")
+                            .cursor_pointer()
+                            .h(px(30.0))
+                            .px(px(8.0))
+                            .rounded(px(6.0))
+                            .hover(|s| s.bg(ob.hover()))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .text_size(px(12.5))
+                            .text_color(ob.text_primary())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.bot_fusion.side_panel.browser_page_menu_open = false;
+                                    let dir = this
+                                        .browser_workspace
+                                        .as_ref()
+                                        .map(|bw| bw.read(cx).cef_host.downloads_dir())
+                                        .unwrap_or_else(|| {
+                                            crate::views::drawer::downloads_manager::resolve_default_downloads_dir(
+                                                &this.app_root_dir,
+                                            )
+                                        });
+                                    let _ = std::fs::create_dir_all(&dir);
+                                    crate::views::app_shell::shell_stage_actions::open_path_with_os(
+                                        &dir, false,
+                                    );
+                                    cx.notify();
+                                }),
+                            )
+                            .child(crate::views::browser::openbot_browser_icon(
+                                crate::views::browser::OpenBotBrowserIcon::Folder,
+                                13.0,
+                                ob.text_muted(),
+                            ))
+                            .child(if is_zh {
+                                "打开下载文件夹"
+                            } else {
+                                "Open Downloads folder"
+                            }),
+                    );
 
                     if is_cef_active {
                         menu = menu

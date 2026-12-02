@@ -42,9 +42,9 @@ use crate::engine::prompts::{
     SitePermissions, SiteSetting, TabPromptState,
 };
 use crate::engine::protocol::{
-    ContextKind, ContextMenuCommand, CursorKind, DownloadFile, EngineCapabilities, EngineMsg,
-    HostMsg, PageContextMenu, PermissionKind, PickedElement, PointerBtn, SitePermissionEntry,
-    TabSnapshot, WireCookie,
+    ContextKind, ContextMenuCommand, CursorKind, DownloadFile, DownloadState, EngineCapabilities,
+    EngineMsg, HostMsg, PageContextMenu, PermissionKind, PickedElement, PointerBtn,
+    SitePermissionEntry, TabSnapshot, WireCookie,
 };
 use crate::engine::residency::{ResidencyEvent, TabResidency, step_residency};
 use crate::engine::site::{SiteInfoEffect, SiteInfoEvent, SiteInfoState};
@@ -99,6 +99,26 @@ pub struct EngineDiagnosticsSnapshot {
     pub search_engine: SearchEngine,
 }
 
+/// Pending dangerous/executable download save awaiting explicit user confirmation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingDownloadSave {
+    pub id: u64,
+    pub name: String,
+    pub mime: String,
+    pub source_url: Option<String>,
+    pub total_bytes: Option<u64>,
+    pub auto_open: bool,
+}
+
+/// Inline `<video>` element reported by the CEF engine as unsupported (H.264/AAC MP4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnsupportedVideoInfo {
+    pub src: String,
+    pub filename: String,
+    pub mime: String,
+    pub page_url: String,
+}
+
 /// Complete OpenCode-aligned state for one CEF browser tab.
 #[derive(Clone, Debug)]
 pub struct CefTabState {
@@ -124,6 +144,8 @@ pub struct CefTabState {
     pub prompts: TabPromptState,
     pub context_menu: Option<PageContextMenu>,
     pub downloads: Vec<DownloadFile>,
+    pub pending_download_saves: Vec<PendingDownloadSave>,
+    pub unsupported_video: Option<UnsupportedVideoInfo>,
     pub residency: TabResidency,
     pub surface: Arc<TabSurfaceFrame>,
     pub has_engine_tab: bool,
@@ -162,7 +184,7 @@ impl CefTabState {
     }
 }
 
-/// Event emitted to host UI listeners when clipboard or navigation actions come back from CEF.
+/// Event emitted to host UI listeners when clipboard, download, video, or navigation actions arrive from CEF.
 #[derive(Clone, Debug)]
 pub enum CefHostUiEvent {
     CopiedText { tab_id: u64, text: String },
@@ -170,6 +192,8 @@ pub enum CefHostUiEvent {
     PopupOpened { opener_tab_id: u64, url: String, background: bool },
     PickedElement { tab_id: u64, element: PickedElement },
     DownloadSaveRequested { tab_id: u64, id: u64, name: String, mime: String, executable: bool },
+    DownloadUpdated { tab_id: u64, file: DownloadFile },
+    UnsupportedVideoDetected { tab_id: u64, info: UnsupportedVideoInfo },
 }
 
 struct ConnectionHandle {
@@ -188,6 +212,8 @@ struct InnerState {
     data_dir: PathBuf,
     engine_root: PathBuf,
     profile_dir: PathBuf,
+    downloads_dir: PathBuf,
+    recent_downloads: Vec<DownloadFile>,
     locale: String,
     search_engine: SearchEngine,
     status: EngineStatus,
@@ -342,6 +368,7 @@ impl CefEngineHost {
             EngineStatus::NotInstalled
         };
 
+        let downloads_dir = resolve_browser_downloads_dir(&data_dir, &profile_dir);
         let history = HistoryStore::open(data_dir.join("browser-history.sqlite"))
             .ok()
             .or_else(|| HistoryStore::open_in_memory().ok());
@@ -353,6 +380,8 @@ impl CefEngineHost {
                 data_dir,
                 engine_root,
                 profile_dir,
+                downloads_dir,
+                recent_downloads: Vec::new(),
                 locale: "zh-CN".to_owned(),
                 search_engine: SearchEngine::Google,
                 status: initial_status,
@@ -1948,14 +1977,25 @@ impl CefEngineHost {
                         }
                     }
                 }
-                EngineMsg::Download { tab_id, file } => {
+                EngineMsg::Download { tab_id, mut file } => {
+                    if file.state == DownloadState::Completed && !file.user_save {
+                        mirror_agent_download_to_user_dir(&guard.downloads_dir, &mut file);
+                    }
                     if let Some(tab) = guard.tabs.iter_mut().find(|t| t.id == tab_id) {
                         if let Some(existing) = tab.downloads.iter_mut().find(|d| d.id == file.id) {
-                            *existing = file;
+                            *existing = file.clone();
                         } else {
-                            tab.downloads.push(file);
+                            tab.downloads.push(file.clone());
+                        }
+                        if tab.downloads.len() > 64 {
+                            let excess = tab.downloads.len() - 64;
+                            tab.downloads.drain(0..excess);
                         }
                     }
+                    upsert_recent_download(&mut guard.recent_downloads, file.clone());
+                    guard
+                        .ui_events
+                        .push(CefHostUiEvent::DownloadUpdated { tab_id, file });
                 }
                 EngineMsg::DownloadSaveRequest {
                     tab_id,
@@ -1963,14 +2003,63 @@ impl CefEngineHost {
                     name,
                     mime,
                     executable,
+                    source_url,
+                    total_bytes,
+                    auto_open,
                 } => {
-                    guard.ui_events.push(CefHostUiEvent::DownloadSaveRequested {
-                        tab_id,
-                        id,
-                        name,
+                    if !executable {
+                        let dest = allocate_unique_download_path(
+                            &guard.downloads_dir,
+                            &guard.profile_dir,
+                            &name,
+                        )
+                        .and_then(|p| p.to_str().map(str::to_owned));
+                        followups.push(HostMsg::AnswerDownloadSave {
+                            tab_id,
+                            id,
+                            path: dest,
+                        });
+                    } else {
+                        if let Some(tab) = guard.tabs.iter_mut().find(|t| t.id == tab_id) {
+                            if !tab.pending_download_saves.iter().any(|p| p.id == id) {
+                                tab.pending_download_saves.push(PendingDownloadSave {
+                                    id,
+                                    name: name.clone(),
+                                    mime: mime.clone(),
+                                    source_url,
+                                    total_bytes,
+                                    auto_open,
+                                });
+                            }
+                        }
+                        guard.ui_events.push(CefHostUiEvent::DownloadSaveRequested {
+                            tab_id,
+                            id,
+                            name,
+                            mime,
+                            executable,
+                        });
+                    }
+                }
+                EngineMsg::UnsupportedVideo {
+                    tab_id,
+                    src,
+                    filename,
+                    mime,
+                    page_url,
+                } => {
+                    let info = UnsupportedVideoInfo {
+                        src,
+                        filename,
                         mime,
-                        executable,
-                    });
+                        page_url,
+                    };
+                    if let Some(tab) = guard.tabs.iter_mut().find(|t| t.id == tab_id) {
+                        tab.unsupported_video = Some(info.clone());
+                    }
+                    guard
+                        .ui_events
+                        .push(CefHostUiEvent::UnsupportedVideoDetected { tab_id, info });
                 }
                 EngineMsg::CopiedText { tab_id, text } => {
                     guard
@@ -2160,6 +2249,7 @@ impl CefEngineHost {
             if url_changed {
                 tab.find.step(FindEvent::DocumentChanged);
                 tab.zoom = saved_zoom;
+                tab.unsupported_video = None;
             }
             let desired_zoom = tab.effective_zoom();
             if (desired_zoom - snap.zoom).abs() > 0.005 {
@@ -2257,6 +2347,8 @@ impl CefEngineHost {
                 prompts,
                 context_menu: None,
                 downloads: Vec::new(),
+                pending_download_saves: Vec::new(),
+                unsupported_video: None,
                 residency: TabResidency::Active,
                 surface,
                 has_engine_tab: connected,
@@ -2584,6 +2676,8 @@ impl CefEngineHost {
                     .as_ref()
                     .map(|t| t.downloads.clone())
                     .unwrap_or_default(),
+                pending_download_saves: Vec::new(),
+                unsupported_video: None,
                 residency: TabResidency::Active,
                 surface: Arc::clone(&surface),
                 has_engine_tab: connected,
@@ -3508,6 +3602,110 @@ impl CefEngineHost {
                 username: username.clone(),
                 password: password.clone(),
             });
+        }
+        self.wake();
+    }
+
+    pub fn downloads_dir(&self) -> PathBuf {
+        self.inner
+            .lock()
+            .map(|g| g.downloads_dir.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_downloads_dir(&self, dir: PathBuf) {
+        if let Ok(mut guard) = self.inner.lock() {
+            if !dir.as_os_str().is_empty() && !path_is_inside(&dir, &guard.profile_dir) {
+                guard.downloads_dir = dir;
+            }
+        }
+        self.wake();
+    }
+
+    pub fn recent_downloads(&self) -> Vec<DownloadFile> {
+        self.inner
+            .lock()
+            .map(|g| g.recent_downloads.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn clear_completed_downloads(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard
+                .recent_downloads
+                .retain(|d| d.state == DownloadState::Pending);
+            for tab in &mut guard.tabs {
+                tab.downloads
+                    .retain(|d| d.state == DownloadState::Pending);
+            }
+        }
+        self.wake();
+    }
+
+    /// Resolves a held executable download confirmation (`approve == true` saves into
+    /// `downloads_dir` with a collision-safe filename; `false` cancels the download in CEF).
+    pub fn answer_download_save(&self, tab_id: u64, id: u64, approve: bool) {
+        let path_opt = {
+            let Ok(mut guard) = self.inner.lock() else {
+                return;
+            };
+            let downloads_dir = guard.downloads_dir.clone();
+            let profile_dir = guard.profile_dir.clone();
+            let pending = guard
+                .tabs
+                .iter_mut()
+                .find(|t| t.id == tab_id)
+                .and_then(|tab| {
+                    let pos = tab.pending_download_saves.iter().position(|p| p.id == id)?;
+                    Some(tab.pending_download_saves.remove(pos))
+                });
+            let Some(pending) = pending else {
+                return;
+            };
+            if approve {
+                allocate_unique_download_path(&downloads_dir, &profile_dir, &pending.name)
+                    .and_then(|p| p.to_str().map(str::to_owned))
+            } else {
+                None
+            }
+        };
+        self.send(HostMsg::AnswerDownloadSave {
+            tab_id,
+            id,
+            path: path_opt,
+        });
+        self.wake();
+    }
+
+    /// Triggers an authenticated browser download for `url` (typically an MP4 video that
+    /// minimal CEF cannot decode inline). When `auto_open` is true, the desktop UI opens the
+    /// downloaded file in the OS native video player once it finishes.
+    pub fn start_video_download(
+        &self,
+        tab_id: u64,
+        url: impl Into<String>,
+        filename: Option<String>,
+        auto_open: bool,
+    ) {
+        let url = url.into();
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.send(HostMsg::StartDownload {
+            tab_id,
+            url: trimmed.to_owned(),
+            filename,
+            auto_open,
+        });
+        self.wake();
+    }
+
+    pub fn dismiss_unsupported_video(&self, tab_id: u64) {
+        if let Ok(mut guard) = self.inner.lock() {
+            if let Some(tab) = guard.tabs.iter_mut().find(|t| t.id == tab_id) {
+                tab.unsupported_video = None;
+            }
         }
         self.wake();
     }
@@ -4547,3 +4745,205 @@ fn connect_unix_socket_with_retry(
         }
     }
 }
+
+fn path_is_inside(candidate: &Path, root: &Path) -> bool {
+    if root.as_os_str().is_empty() {
+        return false;
+    }
+    let norm_cand = std::fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
+    let norm_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        let mut c_iter = norm_cand.components();
+        for r_comp in norm_root.components() {
+            let Some(c_comp) = c_iter.next() else {
+                return false;
+            };
+            if !c_comp
+                .as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&r_comp.as_os_str().to_string_lossy())
+            {
+                return false;
+            }
+        }
+        true
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        norm_cand.starts_with(&norm_root)
+    }
+}
+
+pub(crate) fn resolve_browser_downloads_dir(data_dir: &Path, profile_dir: &Path) -> PathBuf {
+    if let Some(override_dir) = std::env::var_os("FABUSHI_BROWSER_DOWNLOADS_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+    {
+        if !path_is_inside(&override_dir, profile_dir) {
+            return override_dir;
+        }
+    }
+    #[cfg(windows)]
+    let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
+    #[cfg(not(windows))]
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    if let Some(home_dir) = home.filter(|p| !p.as_os_str().is_empty()) {
+        let user_downloads = home_dir.join("Downloads");
+        if !path_is_inside(&user_downloads, profile_dir) {
+            return user_downloads;
+        }
+    }
+    let fallback = data_dir.join("downloads");
+    if !path_is_inside(&fallback, profile_dir) {
+        return fallback;
+    }
+    std::env::temp_dir().join("fabushi-downloads")
+}
+
+pub(crate) fn allocate_unique_download_path(
+    downloads_dir: &Path,
+    profile_dir: &Path,
+    suggested_name: &str,
+) -> Option<PathBuf> {
+    if downloads_dir.as_os_str().is_empty() || path_is_inside(downloads_dir, profile_dir) {
+        return None;
+    }
+    if std::fs::create_dir_all(downloads_dir).is_err() {
+        return None;
+    }
+    let clean = browser_policy::sanitize_download_name(suggested_name);
+    let (stem, ext) = match clean.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && !e.is_empty() => (s.to_owned(), Some(e.to_owned())),
+        _ => (clean.clone(), None),
+    };
+    for idx in 0u32..10_000 {
+        let candidate_name = if idx == 0 {
+            clean.clone()
+        } else if let Some(ref ext) = ext {
+            format!("{stem} ({idx}).{ext}")
+        } else {
+            format!("{stem} ({idx})")
+        };
+        let candidate = downloads_dir.join(&candidate_name);
+        let crdownload = downloads_dir.join(format!("{candidate_name}.crdownload"));
+        if !candidate.exists() && !crdownload.exists() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn mirror_agent_download_to_user_dir(downloads_dir: &Path, file: &mut DownloadFile) {
+    if file.path.is_empty() {
+        return;
+    }
+    let src = Path::new(&file.path);
+    if !src.is_file() || path_is_inside(src, downloads_dir) {
+        return;
+    }
+    let src_parent = src.parent().unwrap_or(src);
+    let Some(dest) = allocate_unique_download_path(downloads_dir, src_parent, &file.name) else {
+        return;
+    };
+    if std::fs::copy(src, &dest).is_ok() {
+        if let Some(final_name) = dest.file_name().and_then(|n| n.to_str()) {
+            file.name = final_name.to_owned();
+        }
+        file.path = dest.to_string_lossy().into_owned();
+    }
+}
+
+fn upsert_recent_download(list: &mut Vec<DownloadFile>, file: DownloadFile) {
+    if let Some(existing) = list.iter_mut().find(|d| d.id == file.id) {
+        *existing = file;
+    } else {
+        list.insert(0, file);
+        if list.len() > 100 {
+            list.truncate(100);
+        }
+    }
+}
+
+#[cfg(test)]
+mod download_path_tests {
+    use super::*;
+
+    #[test]
+    fn test_allocate_unique_download_path_handles_collisions_and_rejects_profile_dir() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let profile_dir = tmp.path().join("profile");
+        let downloads_dir = tmp.path().join("downloads");
+        std::fs::create_dir_all(&profile_dir).unwrap();
+
+        // Paths inside profile_dir must be rejected.
+        assert!(
+            allocate_unique_download_path(&profile_dir.join("sub"), &profile_dir, "clip.mp4")
+                .is_none()
+        );
+
+        let p0 = allocate_unique_download_path(&downloads_dir, &profile_dir, "clip.mp4").unwrap();
+        assert_eq!(p0, downloads_dir.join("clip.mp4"));
+        std::fs::write(&p0, b"v1").unwrap();
+
+        // Collision on existing file -> "clip (1).mp4"
+        let p1 = allocate_unique_download_path(&downloads_dir, &profile_dir, "clip.mp4").unwrap();
+        assert_eq!(p1, downloads_dir.join("clip (1).mp4"));
+        // Active .crdownload partial must also be skipped -> "clip (2).mp4"
+        std::fs::write(downloads_dir.join("clip (1).mp4.crdownload"), b"partial").unwrap();
+        let p2 = allocate_unique_download_path(&downloads_dir, &profile_dir, "clip.mp4").unwrap();
+        assert_eq!(p2, downloads_dir.join("clip (2).mp4"));
+
+        // Extensionless filename collision
+        let e0 = allocate_unique_download_path(&downloads_dir, &profile_dir, "README").unwrap();
+        assert_eq!(e0, downloads_dir.join("README"));
+        std::fs::write(&e0, b"hi").unwrap();
+        let e1 = allocate_unique_download_path(&downloads_dir, &profile_dir, "README").unwrap();
+        assert_eq!(e1, downloads_dir.join("README (1)"));
+    }
+
+    #[test]
+    fn test_mirror_agent_download_to_user_dir_copies_and_updates_path() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let staged_dir = tmp.path().join("opencode-page-downloads");
+        let downloads_dir = tmp.path().join("user-downloads");
+        std::fs::create_dir_all(&staged_dir).unwrap();
+        let staged_file = staged_dir.join("gemini-video.mp4");
+        std::fs::write(&staged_file, b"mp4-payload-bytes").unwrap();
+
+        let mut dl = DownloadFile {
+            id: "file_1".to_string(),
+            name: "gemini-video.mp4".to_string(),
+            mime: "video/mp4".to_string(),
+            bytes: 17,
+            total_bytes: Some(17),
+            state: DownloadState::Completed,
+            path: staged_file.to_string_lossy().into_owned(),
+            error: None,
+            source_url: Some("https://example.com/gemini-video.mp4".to_string()),
+            user_save: false,
+            auto_open: false,
+        };
+        mirror_agent_download_to_user_dir(&downloads_dir, &mut dl);
+
+        let expected = downloads_dir.join("gemini-video.mp4");
+        assert_eq!(Path::new(&dl.path), expected.as_path());
+        assert_eq!(dl.name, "gemini-video.mp4");
+        assert_eq!(std::fs::read(&expected).unwrap(), b"mp4-payload-bytes");
+
+        // Second call when already inside downloads_dir must be a no-op (no duplicate copy).
+        mirror_agent_download_to_user_dir(&downloads_dir, &mut dl);
+        assert_eq!(Path::new(&dl.path), expected.as_path());
+        assert!(!downloads_dir.join("gemini-video (1).mp4").exists());
+    }
+
+    #[test]
+    fn test_resolve_browser_downloads_dir_avoids_profile_dir() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let data_dir = tmp.path().join("data");
+        let profile_dir = data_dir.join("profile");
+        let resolved = resolve_browser_downloads_dir(&data_dir, &profile_dir);
+        assert!(!path_is_inside(&resolved, &profile_dir));
+    }
+}
+

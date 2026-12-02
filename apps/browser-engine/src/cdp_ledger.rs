@@ -462,6 +462,8 @@ wrap_dev_tools_message_observer! {
         next_cdp_id: Arc<std::sync::atomic::AtomicI32>,
         prompts: Arc<crate::prompts::TabPrompts>,
         permissions: Arc<crate::permissions::PermissionTracker>,
+        downloads: Arc<crate::downloads::Downloads>,
+        download_gen: u64,
         extensions_active: bool,
         events: std::sync::mpsc::Sender<crate::Event>,
         out_tx: Output,
@@ -890,6 +892,44 @@ wrap_dev_tools_message_observer! {
                 && let Some(deny) = self.hold_media_ask(browser.as_deref(), ask)
             {
                 obs.send.push(deny);
+            }
+            if let Some(report) = mg.unsupported_video
+                && !self.is_preview
+                && !self.is_popup
+            {
+                let _ = self.out_tx.send(EngineMsg::UnsupportedVideo {
+                    tab_id: self.tab_id,
+                    src: report.src,
+                    filename: report.filename,
+                    mime: report.mime,
+                    page_url: report.page_url,
+                });
+            }
+            if let Some(trigger) = mg.video_download
+                && !self.is_preview
+                && !self.is_popup
+                && self.context_ready.load(std::sync::atomic::Ordering::Acquire)
+                && browser_policy::download_url_allowed(&trigger.src)
+                && !browser_policy::extension_origin(&trigger.src)
+            {
+                if trigger.hint_only {
+                    self.downloads.mark_pending_video_download(
+                        self.tab_id,
+                        self.download_gen,
+                        Some(&trigger.src),
+                        trigger.filename,
+                        trigger.auto_open,
+                    );
+                } else {
+                    let _ = self.events.send(crate::Event::Host(Box::new(
+                        crate::wire::HostMsg::StartDownload {
+                            tab_id: self.tab_id,
+                            url: trigger.src,
+                            filename: trigger.filename,
+                            auto_open: trigger.auto_open,
+                        },
+                    )));
+                }
             }
             let (ng_consumed, ng_effect) = self.notification_gate.observe_event(&method, &params, session_id.as_deref());
             match ng_effect {

@@ -187,13 +187,461 @@ pub fn media_gate_script(binding: &str, answer: &str) -> String {
     }} catch (_) {{}}
     recompute()
   }}
+  // Unsupported proprietary H.264/MP4 video fallback (only activates when Chromium lacks H.264).
+  let supportsH264 = true
+  try {{
+    const probe = typeof document !== "undefined" && document ? document.createElement("video") : null
+    if (probe && typeof probe.canPlayType === "function") {{
+      supportsH264 = !!(
+        probe.canPlayType('video/mp4; codecs="avc1.42E01E"') ||
+        probe.canPlayType('video/mp4; codecs="avc1.4D401E"') ||
+        probe.canPlayType('video/mp4; codecs="avc1.64001E"')
+      )
+    }}
+  }} catch (_) {{}}
+  let onVideoPlayFailed = null
+  if (!supportsH264 && typeof document !== "undefined" && document) {{
+    const isZh = /^zh/i.test((globalThis.navigator && globalThis.navigator.language) || "")
+    const overlays = new Map()
+    const dismissedVideos = WeakSetCtor ? new WeakSetCtor() : new Set()
+    const inspectedVideos = WeakSetCtor ? new WeakSetCtor() : new Set()
+    const reportedSrcs = new Set()
+    let reposRaf = null
+    let layoutListenersAttached = false
+    let scanTimer = null
+
+    const extractVideoMeta = (video) => {{
+      let src = ""
+      let mime = ""
+      try {{
+        src = String(video.currentSrc || video.src || video.getAttribute("src") || "").trim()
+        const sources = video.querySelectorAll ? video.querySelectorAll("source") : []
+        for (let i = 0; i < sources.length; i++) {{
+          const s = sources[i]
+          const sSrc = String(s.src || s.getAttribute("src") || "").trim()
+          const sType = String(s.type || s.getAttribute("type") || "").trim()
+          if (!src && sSrc) src = sSrc
+          if (!mime && sType) mime = sType
+        }}
+      }} catch (_) {{}}
+      let filename = "video.mp4"
+      try {{
+        if (src && /^https?:/i.test(src)) {{
+          const u = new URL(src, globalThis.location && globalThis.location.href)
+          const seg = decodeURIComponent((u.pathname || "").split("/").pop() || "").trim()
+          if (/\.(mp4|m4v|mov|webm)$/i.test(seg)) {{
+            filename = seg.slice(0, 96)
+          }}
+        }}
+        if (filename === "video.mp4" && document.title) {{
+          const safeTitle = String(document.title)
+            .replace(/[<>:"/\\|?*\x00-\x1f]/g, "_")
+            .replace(/\s+/g, " ")
+            .trim()
+            .slice(0, 48)
+          if (safeTitle) filename = safeTitle + ".mp4"
+        }}
+      }} catch (_) {{}}
+      if (!mime) mime = "video/mp4"
+      const page_url = String((globalThis.location && globalThis.location.href) || "").slice(0, 2048)
+      return {{ src: src.slice(0, 4096), filename, mime, page_url }}
+    }}
+
+    const isLikelyMp4 = (meta) => {{
+      const m = (meta.mime || "").toLowerCase()
+      const s = (meta.src || "").toLowerCase()
+      return (
+        m.includes("mp4") ||
+        m.includes("avc1") ||
+        m.includes("h264") ||
+        /\.mp4([?#]|$)|video%2fmp4|video\/mp4/.test(s)
+      )
+    }}
+
+    const removeOverlay = (video) => {{
+      const entry = overlays.get(video)
+      if (!entry) return
+      overlays.delete(video)
+      try {{
+        if (entry.ro) entry.ro.disconnect()
+      }} catch (_) {{}}
+      try {{
+        if (entry.host && entry.host.parentNode) entry.host.parentNode.removeChild(entry.host)
+      }} catch (_) {{}}
+      if (overlays.size === 0 && layoutListenersAttached) {{
+        layoutListenersAttached = false
+        try {{
+          globalThis.removeEventListener("scroll", scheduleReposition, true)
+          globalThis.removeEventListener("resize", scheduleReposition)
+        }} catch (_) {{}}
+      }}
+    }}
+
+    const repositionAll = () => {{
+      reposRaf = null
+      for (const [video, entry] of overlays.entries()) {{
+        try {{
+          if (!video.isConnected || (video.videoWidth > 0 && video.readyState >= 2)) {{
+            removeOverlay(video)
+            continue
+          }}
+          const rect = video.getBoundingClientRect()
+          const vw = globalThis.innerWidth || 0
+          const vh = globalThis.innerHeight || 0
+          const visible =
+            rect.width >= 90 &&
+            rect.height >= 54 &&
+            rect.bottom > 0 &&
+            rect.right > 0 &&
+            rect.top < vh &&
+            rect.left < vw
+          if (!visible) {{
+            entry.host.style.display = "none"
+            continue
+          }}
+          entry.host.style.display = "flex"
+          entry.host.style.left = Math.max(0, Math.round(rect.left)) + "px"
+          entry.host.style.top = Math.max(0, Math.round(rect.top)) + "px"
+          entry.host.style.width = Math.round(rect.width) + "px"
+          entry.host.style.height = Math.round(rect.height) + "px"
+        }} catch (_) {{
+          removeOverlay(video)
+        }}
+      }}
+    }}
+
+    const scheduleReposition = () => {{
+      if (reposRaf !== null) return
+      if (typeof globalThis.requestAnimationFrame === "function") {{
+        reposRaf = globalThis.requestAnimationFrame(repositionAll)
+      }} else if (setTimer) {{
+        reposRaf = setTimer(repositionAll, 32)
+      }}
+    }}
+
+    const triggerVideoAction = (meta, mode, btn) => {{
+      const src = meta && meta.src ? meta.src : ""
+      if (!src) return
+      const prevText = btn ? btn.textContent : ""
+      if (btn) {{
+        btn.textContent = isZh
+          ? (mode === "play" ? "正在准备播放…" : "正在下载…")
+          : (mode === "play" ? "Opening…" : "Downloading…")
+        btn.disabled = true
+        if (setTimer) {{
+          setTimer(() => {{
+            try {{
+              btn.textContent = prevText
+              btn.disabled = false
+            }} catch (_) {{}}
+          }}, 2400)
+        }}
+      }}
+      if (/^https?:/i.test(src)) {{
+        try {{
+          gate(JSON.stringify({{
+            video_action: mode,
+            src,
+            filename: meta.filename || "video.mp4",
+            hint_only: false,
+          }}))
+        }} catch (_) {{}}
+      }} else if (/^(blob|data):/i.test(src)) {{
+        try {{
+          gate(JSON.stringify({{
+            video_action: mode,
+            src,
+            filename: meta.filename || "video.mp4",
+            hint_only: true,
+          }}))
+        }} catch (_) {{}}
+        const fireBlobClick = () => {{
+          try {{
+            const a = document.createElement("a")
+            a.href = src
+            a.download = meta.filename || "video.mp4"
+            a.rel = "noopener"
+            a.style.display = "none"
+            ;(document.body || document.documentElement).appendChild(a)
+            a.click()
+            if (setTimer) setTimer(() => {{ try {{ a.remove() }} catch (_) {{}} }}, 120)
+          }} catch (_) {{}}
+        }}
+        if (setTimer) {{
+          setTimer(fireBlobClick, 50)
+        }} else {{
+          fireBlobClick()
+        }}
+      }}
+    }}
+
+    const attachOverlay = (video, meta) => {{
+      if (!video || !video.isConnected || dismissedVideos.has(video)) return
+      const existing = overlays.get(video)
+      if (existing) {{
+        existing.meta = meta
+        scheduleReposition()
+        return
+      }}
+      const host = document.createElement("div")
+      host.setAttribute("data-fabushi-video-overlay", "1")
+      host.style.cssText =
+        "position:fixed;z-index:2147483640;pointer-events:none;display:flex;align-items:flex-end;justify-content:center;padding:10px;box-sizing:border-box;"
+      const shadow = host.attachShadow({{ mode: "closed" }})
+      const style = document.createElement("style")
+      style.textContent =
+        ".bar{{pointer-events:auto;display:flex;flex-wrap:wrap;align-items:center;gap:6px;max-width:100%;padding:7px 10px;border-radius:10px;background:rgba(15,17,23,0.92);border:1px solid rgba(255,255,255,0.16);box-shadow:0 8px 24px rgba(0,0,0,0.42);font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;font-size:12px;color:#f3f4f6;backdrop-filter:blur(10px);}}" +
+        ".msg{{opacity:0.86;margin-right:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:220px;}}" +
+        "button{{appearance:none;border:none;border-radius:7px;padding:5px 10px;font-size:12px;font-weight:600;cursor:pointer;line-height:1.2;transition:opacity .12s;}}" +
+        "button:hover{{opacity:0.9;}}button:disabled{{opacity:0.6;cursor:default;}}" +
+        ".play{{background:#3b82f6;color:#fff;}}.dl{{background:rgba(255,255,255,0.14);color:#f3f4f6;}}" +
+        ".close{{background:transparent;color:rgba(255,255,255,0.65);padding:3px 6px;font-weight:500;}}"
+      const bar = document.createElement("div")
+      bar.className = "bar"
+      const msg = document.createElement("span")
+      msg.className = "msg"
+      msg.textContent = isZh ? "当前引擎不支持 MP4 在线播放" : "MP4 playback unavailable inline"
+      bar.appendChild(msg)
+      if (meta.src && /^(https?|blob|data):/i.test(meta.src)) {{
+        const playBtn = document.createElement("button")
+        playBtn.type = "button"
+        playBtn.className = "play"
+        playBtn.textContent = isZh ? "▶ 播放视频" : "▶ Play"
+        playBtn.addEventListener("click", (e) => {{
+          e.preventDefault()
+          e.stopPropagation()
+          triggerVideoAction(entry.meta, "play", playBtn)
+        }})
+        const dlBtn = document.createElement("button")
+        dlBtn.type = "button"
+        dlBtn.className = "dl"
+        dlBtn.textContent = isZh ? "⬇ 下载" : "⬇ Download"
+        dlBtn.addEventListener("click", (e) => {{
+          e.preventDefault()
+          e.stopPropagation()
+          triggerVideoAction(entry.meta, "download", dlBtn)
+        }})
+        bar.appendChild(playBtn)
+        bar.appendChild(dlBtn)
+      }}
+      const closeBtn = document.createElement("button")
+      closeBtn.type = "button"
+      closeBtn.className = "close"
+      closeBtn.textContent = "×"
+      closeBtn.addEventListener("click", (e) => {{
+        e.preventDefault()
+        e.stopPropagation()
+        dismissedVideos.add(video)
+        removeOverlay(video)
+      }})
+      bar.appendChild(closeBtn)
+      shadow.appendChild(style)
+      shadow.appendChild(bar)
+      const root = document.documentElement || document.body
+      if (!root) return
+      root.appendChild(host)
+      let ro = null
+      if (typeof globalThis.ResizeObserver === "function") {{
+        try {{
+          ro = new globalThis.ResizeObserver(scheduleReposition)
+          ro.observe(video)
+        }} catch (_) {{}}
+      }}
+      const entry = {{ host, ro, meta }}
+      overlays.set(video, entry)
+      if (!layoutListenersAttached) {{
+        layoutListenersAttached = true
+        try {{
+          globalThis.addEventListener("scroll", scheduleReposition, {{ capture: true, passive: true }})
+          globalThis.addEventListener("resize", scheduleReposition, {{ passive: true }})
+        }} catch (_) {{}}
+      }}
+      scheduleReposition()
+    }}
+
+    const markUnsupportedVideo = (video, forced) => {{
+      if (!video || video.tagName !== "VIDEO" || !video.isConnected) return
+      if (video.videoWidth > 0 && video.readyState >= 2) {{
+        removeOverlay(video)
+        return
+      }}
+      const meta = extractVideoMeta(video)
+      const errCode = video.error ? video.error.code : 0
+      const unsupported =
+        forced ||
+        errCode === 4 ||
+        errCode === 3 ||
+        (video.networkState === 3 && !!meta.src) ||
+        (video.readyState === 0 && video.videoWidth === 0 && !!meta.src && isLikelyMp4(meta) && video.preload !== "none")
+      if (!unsupported) return
+      const key = meta.src || meta.page_url
+      if (key && !reportedSrcs.has(key)) {{
+        reportedSrcs.add(key)
+        try {{
+          gate(JSON.stringify({{ unsupported_video: meta }}))
+        }} catch (_) {{}}
+      }}
+      attachOverlay(video, meta)
+    }}
+
+    onVideoPlayFailed = (video) => {{
+      markUnsupportedVideo(video, true)
+    }}
+
+    const collectVideos = (root, out, depth) => {{
+      if (!root || depth > 5 || out.length >= 24) return
+      try {{
+        if (root.querySelectorAll) {{
+          const vids = root.querySelectorAll("video")
+          for (let i = 0; i < vids.length && out.length < 24; i++) out.push(vids[i])
+          const all = root.querySelectorAll("*")
+          for (let i = 0; i < all.length && out.length < 24; i++) {{
+            if (all[i].shadowRoot) collectVideos(all[i].shadowRoot, out, depth + 1)
+          }}
+        }}
+      }} catch (_) {{}}
+    }}
+
+    const inspectVideo = (video) => {{
+      if (!video || video.tagName !== "VIDEO" || !video.isConnected) return
+      if (video.videoWidth > 0 && video.readyState >= 2) {{
+        removeOverlay(video)
+        return
+      }}
+      if (!inspectedVideos.has(video)) {{
+        inspectedVideos.add(video)
+        try {{
+          video.addEventListener("error", () => markUnsupportedVideo(video, false), {{ passive: true }})
+          video.addEventListener("loadeddata", () => {{
+            if (video.videoWidth > 0) removeOverlay(video)
+          }}, {{ passive: true }})
+          video.addEventListener("playing", () => {{
+            if (video.videoWidth > 0) removeOverlay(video)
+          }}, {{ passive: true }})
+        }} catch (_) {{}}
+      }}
+      markUnsupportedVideo(video, false)
+      if (setTimer) {{
+        setTimer(() => {{
+          try {{
+            if (!video.isConnected) return
+            if (video.videoWidth > 0 && video.readyState >= 2) {{
+              removeOverlay(video)
+              return
+            }}
+            const meta = extractVideoMeta(video)
+            if (meta.src && video.readyState === 0 && video.videoWidth === 0 && (video.preload !== "none" || video.networkState === 3)) {{
+              markUnsupportedVideo(video, true)
+            }}
+          }} catch (_) {{}}
+        }}, 1500)
+      }}
+    }}
+
+    const scanVideos = () => {{
+      scanTimer = null
+      const vids = []
+      collectVideos(document, vids, 0)
+      for (let i = 0; i < vids.length; i++) inspectVideo(vids[i])
+    }}
+
+    const scheduleScan = (delayMs) => {{
+      if (!setTimer) return
+      if (scanTimer !== null && clearTimer) clearTimer(scanTimer)
+      scanTimer = setTimer(scanVideos, delayMs)
+    }}
+
+    document.addEventListener("error", (e) => {{
+      try {{
+        const t = e && e.target
+        if (!t) return
+        if (t.tagName === "VIDEO") {{
+          markUnsupportedVideo(t, false)
+        }} else if (t.tagName === "SOURCE" && t.parentElement && t.parentElement.tagName === "VIDEO") {{
+          markUnsupportedVideo(t.parentElement, false)
+        }}
+      }} catch (_) {{}}
+    }}, {{ capture: true, passive: true }})
+
+    document.addEventListener("click", (e) => {{
+      try {{
+        const x = e.clientX
+        const y = e.clientY
+        if (typeof x !== "number" || typeof y !== "number") return
+        const vids = []
+        collectVideos(document, vids, 0)
+        for (let i = 0; i < vids.length; i++) {{
+          const v = vids[i]
+          if (v.videoWidth > 0 && v.readyState >= 2) continue
+          const r = v.getBoundingClientRect()
+          if (r.width >= 90 && r.height >= 54 && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) {{
+            if (setTimer) {{
+              setTimer(() => {{
+                if (v.isConnected && v.videoWidth === 0 && v.readyState === 0) {{
+                  const meta = extractVideoMeta(v)
+                  if (meta.src) markUnsupportedVideo(v, true)
+                }}
+              }}, 350)
+            }}
+          }}
+        }}
+      }} catch (_) {{}}
+    }}, {{ capture: true, passive: true }})
+
+    const startObserver = () => {{
+      scheduleScan(600)
+      if (typeof globalThis.MutationObserver === "function" && document.documentElement) {{
+        try {{
+          const mo = new globalThis.MutationObserver((muts) => {{
+            for (let i = 0; i < muts.length; i++) {{
+              const m = muts[i]
+              if (m.type === "attributes" && (m.target.tagName === "VIDEO" || m.target.tagName === "SOURCE")) {{
+                scheduleScan(300)
+                return
+              }}
+              if (m.addedNodes && m.addedNodes.length > 0) {{
+                for (let j = 0; j < m.addedNodes.length; j++) {{
+                  const n = m.addedNodes[j]
+                  if (n && n.nodeType === 1 && n.getAttribute && n.getAttribute("data-fabushi-video-overlay") === "1") continue
+                  if (n && n.nodeType === 1) {{
+                    scheduleScan(450)
+                    return
+                  }}
+                }}
+              }}
+            }}
+          }})
+          mo.observe(document.documentElement, {{ childList: true, subtree: true, attributes: true, attributeFilter: ["src"] }})
+        }} catch (_) {{}}
+      }}
+    }}
+
+    if (document.readyState === "loading") {{
+      document.addEventListener("DOMContentLoaded", startObserver, {{ once: true, passive: true }})
+    }} else {{
+      startObserver()
+    }}
+  }}
   if (MediaCtor && MediaCtor.prototype && typeof MediaCtor.prototype.play === "function") {{
     const origPlay = MediaCtor.prototype.play
     MediaCtor.prototype.play = function play() {{
       try {{
         if (this instanceof MediaCtor) trackEl(this)
       }} catch (_) {{}}
-      return origPlay.apply(this, arguments)
+      const res = origPlay.apply(this, arguments)
+      if (onVideoPlayFailed && this && this.tagName === "VIDEO" && res && typeof res.catch === "function") {{
+        const selfVideo = this
+        res.catch((err) => {{
+          try {{
+            const name = err && err.name ? String(err.name) : ""
+            const code = selfVideo.error ? selfVideo.error.code : 0
+            if (name === "NotSupportedError" || code === 4 || code === 3) {{
+              onVideoPlayFailed(selfVideo)
+            }}
+          }} catch (_) {{}}
+        }})
+      }}
+      return res
     }}
   }}
   if (typeof document !== "undefined" && document && typeof document.addEventListener === "function") {{
@@ -245,10 +693,39 @@ pub fn media_gate_script(binding: &str, answer: &str) -> String {
 }
 
 #[derive(Deserialize)]
+struct UnsupportedVideoWire {
+    #[serde(default)]
+    src: String,
+    #[serde(default)]
+    filename: String,
+    #[serde(default)]
+    mime: String,
+    #[serde(default)]
+    page_url: String,
+}
+
+#[derive(Deserialize)]
 #[serde(untagged)]
 enum BindingPayload {
-    Playback { playback: bool },
-    Ask { id: u32, audio: bool, video: bool },
+    Playback {
+        playback: bool,
+    },
+    Ask {
+        id: u32,
+        audio: bool,
+        video: bool,
+    },
+    UnsupportedVideo {
+        unsupported_video: UnsupportedVideoWire,
+    },
+    VideoAction {
+        video_action: String,
+        src: String,
+        #[serde(default)]
+        filename: Option<String>,
+        #[serde(default)]
+        hint_only: bool,
+    },
 }
 
 /// A held `getUserMedia` the pane must decide: who asks, for which devices, and the two CDP
@@ -260,6 +737,25 @@ pub struct MediaAsk {
     pub deny_msg: String,
 }
 
+/// An inline `<video>` element Chromium cannot decode because H.264/AAC proprietary codecs are
+/// absent from the minimal CEF build.
+#[derive(Clone, Debug)]
+pub struct UnsupportedVideoReport {
+    pub src: String,
+    pub filename: String,
+    pub mime: String,
+    pub page_url: String,
+}
+
+/// User clicked Play or Download on the in-page unsupported-video overlay.
+#[derive(Clone, Debug)]
+pub struct VideoDownloadTrigger {
+    pub src: String,
+    pub filename: Option<String>,
+    pub auto_open: bool,
+    pub hint_only: bool,
+}
+
 /// Result of observing one CDP event in [`TabMediaGate::observe_event`].
 #[derive(Default)]
 pub struct MediaGateOutcome {
@@ -269,6 +765,10 @@ pub struct MediaGateOutcome {
     pub snap_audible_changed: Option<bool>,
     /// `Some(audible)` whenever sound playback (`ExtTab.audible`) transitioned.
     pub playback_audible_changed: Option<bool>,
+    /// `Some(report)` when the page reported an unsupported H.264/MP4 video element.
+    pub unsupported_video: Option<UnsupportedVideoReport>,
+    /// `Some(trigger)` when the user clicked Play or Download on the in-page video overlay.
+    pub video_download: Option<VideoDownloadTrigger>,
 }
 
 #[derive(Default)]
@@ -356,6 +856,21 @@ impl TabMediaGate {
         self.build_cdp("Runtime.addBinding", json!({ "name": self.binding }), session_id)
     }
 
+    /// Triggers an in-page synthetic `<a download>` click for `blob:` / `data:` video URLs whose
+    /// bytes live inside the page's renderer storage key.
+    pub fn trigger_blob_download_msg(&self, url: &str, filename: &str) -> String {
+        let url_json = serde_json::to_string(url).unwrap_or_else(|_| "\"\"".to_owned());
+        let name_json = serde_json::to_string(filename).unwrap_or_else(|_| "\"video.mp4\"".to_owned());
+        let expr = format!(
+            "(() => {{ try {{ const a = document.createElement('a'); a.href = {url_json}; a.download = {name_json}; a.rel = 'noopener'; a.style.display = 'none'; (document.body || document.documentElement).appendChild(a); a.click(); setTimeout(() => a.remove(), 120); }} catch (_) {{}} }})()"
+        );
+        self.build_cdp(
+            "Runtime.evaluate",
+            json!({ "expression": expr, "userGesture": true }),
+            None,
+        )
+    }
+
     fn answer_msg(&self, ask_id: u32, allowed: bool, context_id: i64, session_id: Option<&str>) -> String {
         let answer_json = serde_json::to_string(&self.answer).unwrap_or_else(|_| "\"\"".to_owned());
         self.build_cdp(
@@ -365,8 +880,8 @@ impl TabMediaGate {
         )
     }
 
-    /// Observes a CDP event. Returns consumed status, any held `getUserMedia` ask, and whether
-    /// `snap.audible` or `ExtTab.audible` transitioned.
+    /// Observes a CDP event. Returns consumed status, any held `getUserMedia` ask, whether
+    /// `snap.audible` or `ExtTab.audible` transitioned, and any unsupported-video signals.
     pub fn observe_event(&self, method: &str, params: &Value, session_id: Option<&str>) -> MediaGateOutcome {
         let sid = session_id.unwrap_or("").to_owned();
         match method {
@@ -423,6 +938,7 @@ impl TabMediaGate {
                     ask: None,
                     snap_audible_changed: (next_snap != prev_snap).then_some(next_snap),
                     playback_audible_changed: (next_play != prev_play).then_some(next_play),
+                    ..Default::default()
                 }
             }
             "Runtime.bindingCalled" => {
@@ -430,7 +946,7 @@ impl TabMediaGate {
                     return MediaGateOutcome::default();
                 }
                 let payload = params["payload"].as_str().unwrap_or("");
-                if payload.len() > 256 {
+                if payload.len() > 8192 {
                     return MediaGateOutcome { consumed: true, ..Default::default() };
                 }
                 let Some(ctx_id) = params["executionContextId"].as_i64() else {
@@ -450,9 +966,9 @@ impl TabMediaGate {
                         let next_play = st.is_playback_audible();
                         MediaGateOutcome {
                             consumed: true,
-                            ask: None,
                             snap_audible_changed: (next_snap != prev_snap).then_some(next_snap),
                             playback_audible_changed: (next_play != prev_play).then_some(next_play),
+                            ..Default::default()
                         }
                     }
                     Ok(BindingPayload::Ask { id, audio, video }) => {
@@ -481,8 +997,58 @@ impl TabMediaGate {
                                 allow_msg: self.answer_msg(id, true, ctx_id, session),
                                 deny_msg: self.answer_msg(id, false, ctx_id, session),
                             }),
-                            snap_audible_changed: None,
-                            playback_audible_changed: None,
+                            ..Default::default()
+                        }
+                    }
+                    Ok(BindingPayload::UnsupportedVideo { unsupported_video }) => {
+                        let src: String = unsupported_video.src.trim().chars().take(4096).collect();
+                        let filename = browser_policy::sanitize_download_name(
+                            if unsupported_video.filename.trim().is_empty() {
+                                "video.mp4"
+                            } else {
+                                unsupported_video.filename.trim()
+                            },
+                        );
+                        let mime = browser_policy::sanitize_download_mime(
+                            if unsupported_video.mime.trim().is_empty() {
+                                "video/mp4"
+                            } else {
+                                unsupported_video.mime.trim()
+                            },
+                        );
+                        let page_url: String = unsupported_video.page_url.trim().chars().take(2048).collect();
+                        if src.is_empty() && page_url.is_empty() {
+                            return MediaGateOutcome { consumed: true, ..Default::default() };
+                        }
+                        MediaGateOutcome {
+                            consumed: true,
+                            unsupported_video: Some(UnsupportedVideoReport {
+                                src,
+                                filename,
+                                mime,
+                                page_url,
+                            }),
+                            ..Default::default()
+                        }
+                    }
+                    Ok(BindingPayload::VideoAction { video_action, src, filename, hint_only }) => {
+                        let src: String = src.trim().chars().take(4096).collect();
+                        let auto_open = video_action == "play";
+                        if src.is_empty() || (video_action != "play" && video_action != "download") {
+                            return MediaGateOutcome { consumed: true, ..Default::default() };
+                        }
+                        let filename = filename
+                            .map(|f| browser_policy::sanitize_download_name(&f))
+                            .filter(|f| !f.is_empty() && f != "file");
+                        MediaGateOutcome {
+                            consumed: true,
+                            video_download: Some(VideoDownloadTrigger {
+                                src,
+                                filename,
+                                auto_open,
+                                hint_only,
+                            }),
+                            ..Default::default()
                         }
                     }
                     Err(_) => MediaGateOutcome { consumed: true, ..Default::default() },

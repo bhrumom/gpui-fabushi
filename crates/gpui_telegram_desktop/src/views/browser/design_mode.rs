@@ -51,6 +51,14 @@ pub enum BrowserWorkspaceEvent {
     TabsUpdated,
     /// User clicked "Browser settings" in the browser menu, site info popover, or engine failure screen.
     OpenBrowserSettings,
+    /// Built-in browser download started, progressed, completed, or failed.
+    DownloadUpdated(bot_browser::engine::DownloadFile),
+    /// User chose to switch to macOS native WKWebView (with synced cookies) for inline H.264/MP4 playback.
+    SwitchToNativeWkWebView {
+        url: String,
+    },
+    /// User asked to open the app-wide Downloads Manager drawer.
+    OpenDownloadsManager,
 }
 
 /// Projected element rectangle in overlay-local pixels relative to `browser-cdp-viewport-host`.

@@ -153,12 +153,18 @@ pub struct DownloadFile {
     pub name: String,
     pub mime: String,
     pub bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_bytes: Option<u64>,
     pub state: DownloadState,
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_url: Option<String>,
+    #[serde(default)]
+    pub user_save: bool,
+    #[serde(default)]
+    pub auto_open: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -546,6 +552,14 @@ pub enum HostMsg {
     SyncSitePermissions { entries: Vec<SitePermissionEntry> },
     AnswerAuth { tab_id: u64, id: u64, username: Option<String>, password: Option<String> },
     AnswerDownloadSave { tab_id: u64, id: u64, path: Option<String> },
+    StartDownload {
+        tab_id: u64,
+        url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filename: Option<String>,
+        #[serde(default)]
+        auto_open: bool,
+    },
     SetAgentDriven { tab_id: u64, agent_driven: bool },
     Ping { request_id: u64 },
     Shutdown,
@@ -655,6 +669,19 @@ pub enum EngineMsg {
         mime: String,
         #[serde(default)]
         executable: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total_bytes: Option<u64>,
+        #[serde(default)]
+        auto_open: bool,
+    },
+    UnsupportedVideo {
+        tab_id: u64,
+        src: String,
+        filename: String,
+        mime: String,
+        page_url: String,
     },
     DmabufPool { tab_id: u64, pool: u64, buffers: u32, width: u32, height: u32, stride: u32, offset: u32, modifier: u64 },
     DmabufFrame { tab_id: u64, frame_id: u64, pool: u64, slot: u32 },

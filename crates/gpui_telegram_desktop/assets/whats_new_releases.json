@@ -1,5 +1,46 @@
 [
   {
+    "version": "2.1.27",
+    "date": "2026-12-02",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.1.27",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "彻底修复内置浏览器点击下载无反应或找不到保存位置的问题（同步发布浏览器引擎 Revision 5）：完整接通人工下载保存链路，普通文件自动防重名保存至系统「下载」目录（`~/Downloads`），可执行文件弹出安全确认条后再保存；同时将 AI 自动触发的下载上限提升至 512 MiB 并在完成后自动永久同步至系统「下载」目录，避免关闭标签页导致文件丢失，并向 AI 快照暴露近期下载文件路径。",
+            "彻底修复内置浏览器中网页 MP4 / H.264 视频（如 Gemini 生成视频）黑屏、时间显示 `0:00 / 0:00` 且无法点击播放的问题：CEF 引擎自动检测不支持解码的视频并注入可点击操作浮层，同时在侧边栏浏览器与全屏浏览器顶部弹出统一浮条，提供「下载并播放」（带登录态鉴权下载至 `~/Downloads` 后自动调用系统硬件视频播放器打开）、「下载」、macOS 一键「原生引擎播放」（自动无损迁移登录态 Cookie 至原生 WKWebView 硬件解码播放）与「系统浏览器」打开。"
+          ]
+        },
+        {
+          "type": "added",
+          "items": [
+            "新增全链路下载进度与文件管理入口：侧边栏浏览器与全屏浏览器顶部实时显示下载进度条、精确保存目录（`~/Downloads`）以及一键「打开」「在访达/资源管理器中显示」按钮；浏览器地址栏新增下载状态指示按钮与最近下载浮层，侧边栏浏览器工具栏新增「下载记录」与「打开下载文件夹」入口，并与全局「下载管理」抽屉实时同步。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed built-in browser downloads hanging silently or hiding saved files (with Browser Engine Revision 5): wired end-to-end human download saving with collision-safe auto-save into the OS Downloads folder (`~/Downloads`) and explicit confirmation for executable files; raised the agent download limit to 512 MiB, permanently mirrored completed agent downloads into `~/Downloads` so they survive tab closure, and surfaced recent download paths in agent browser snapshots.",
+            "Fixed embedded MP4 / H.264 videos (such as Gemini-generated videos) rendering blank at `0:00 / 0:00` and ignoring clicks in the minimal CEF engine: added automatic unsupported-video detection with a clickable in-page overlay plus a floating action bar in both the Side Browser Panel and Full Browser View offering one-click \"Download & Play\" (authenticated download to `~/Downloads` followed by automatic playback in the OS hardware player), \"Download\", macOS one-click \"Native WebKit\" handoff (migrating session cookies before loading), and \"External\" browser launch."
+          ]
+        },
+        {
+          "type": "added",
+          "items": [
+            "Added end-to-end browser download visibility and file access: floating progress and completion bars showing the exact save folder (`~/Downloads`) with one-click \"Open\" and \"Show in Finder / Explorer\" actions in both Side Panel and Full View, a toolbar download indicator and recent-downloads popover in the browser chrome, \"Downloads\" and \"Open Downloads folder\" actions in the Side Browser Panel, and live synchronization with the global Downloads Manager drawer."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.1.26",
     "date": "2026-12-02",
     "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.1.26",
@@ -7,7 +48,7 @@
       "notices": [],
       "groups": [
         {
-          "type": "improved",
+          "type": "changed",
           "items": [
             "全面升级内置浏览器 AI 自动化为「DOM 控件优先」架构（同步覆盖 CEF/CDP 与 macOS WKWebView）：支持穿透 Shadow DOM 与同源 iframe、自动识别 Angular Material / Radix / MUI / Popover 弹层菜单与 `[overlay]` 优先级排序、剔除图标字形连字噪声、为每个交互控件建立零 DOM 污染的 `ref_id` 快速直达定位表，并新增 `browser_hover` 悬停工具、5 点穿透命中检测与 Retina 截图 CSS 视口换算说明，彻底解决复杂网页（如 Gemini 工具菜单选择「制作视频」）盲点截图误选的问题。",
             "极致优化运行期功耗与发热表现（同步发布浏览器引擎 Revision 4）：CEF macOS 主循环与离屏帧率大幅降载（最高 60 FPS，后台 AI 自动化标签锁定 15 FPS，空闲 4 Hz，6 秒无 CDP 活动自动释放唤醒租约，浏览器工作区隐藏或遮挡时自动冻结离屏渲染）；桌面端移除 3 处 60–120Hz 持续动画循环、新增富文本解析与气泡测宽缓存、流式行高 O(1) 尾部更新、AppShell 脏检查门控、头像量化帧缓存（活跃 15 FPS / 后台 8 FPS）并修复浏览器预览帧与辅助卡片 GPU 纹理泄漏；Agent 监视器改为事件驱动与自适应退避轮询。"
@@ -26,7 +67,7 @@
       "notices": [],
       "groups": [
         {
-          "type": "improved",
+          "type": "changed",
           "items": [
             "Upgraded built-in browser AI automation to a DOM-first architecture across both CEF/CDP and macOS WKWebView: pierces open Shadow DOM and same-origin iframes, prioritizes active overlay/popover menu items (`[overlay]`), strips icon font ligature noise, binds non-invasive `ref_id` handles (`window.__fabushiSnapshot`), adds `browser_hover` plus 5-point hit-testing with synthetic click fallback, and reports CSS viewport dimensions alongside Retina screenshots so agents click exact controls directly instead of guessing from screenshots.",
             "Comprehensive active-workload power and thermal optimization (with Browser Engine Revision 4): reduced CEF macOS run-loop and off-screen FPS ceilings (60 FPS cap visible, 15 FPS background agent tabs, 4 Hz idle, 6s auto-expiring unthrottled CDP lease, automatic hidden/occluded workspace throttling); removed continuous 60–120 Hz GPUI `.with_animation().repeat()` loops, added bounded rich-text and bubble-width caches, O(1) streaming tail row-height updates, AppShell observer dirty gating, quantized plush avatar pose caching (15 FPS active / 8 FPS passive), fixed preview/assist GPU texture leaks, and made Agent watch runtime event-driven with adaptive poll backoff."

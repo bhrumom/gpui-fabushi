@@ -559,7 +559,7 @@ async fn t5_p0_1_redirect_ssrf_not_followed_and_p1_5_prod_foreign_handle_rejecte
         );
     }
 
-    // 2. Real HTTP 302 redirect -> internal loopback target MUST NOT be followed (0 hits).
+    // 2. Real HTTP 301/302/307/308 redirects -> internal loopback target MUST NOT be followed (0 hits).
     let internal_hits = Arc::new(AtomicUsize::new(0));
     let hits_clone = Arc::clone(&internal_hits);
     let internal_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -578,11 +578,18 @@ async fn t5_p0_1_redirect_ssrf_not_followed_and_p1_5_prod_foreign_handle_rejecte
     let redirect_target = format!("http://{internal_addr}/secret");
     let redirector_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let redirector_addr = redirector_listener.local_addr().unwrap();
-    let redirector_app = Router::new().fallback(any(move || {
+    let redirector_app = Router::new().fallback(any(move |req: axum::extract::Request| {
         let loc = redirect_target.clone();
         async move {
+            let code = req
+                .uri()
+                .query()
+                .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("code=")))
+                .and_then(|c| c.parse::<u16>().ok())
+                .and_then(|c| StatusCode::from_u16(c).ok())
+                .unwrap_or(StatusCode::FOUND);
             (
-                StatusCode::FOUND,
+                code,
                 [(header::LOCATION, HeaderValue::from_str(&loc).unwrap())],
             )
                 .into_response()
@@ -607,19 +614,25 @@ async fn t5_p0_1_redirect_ssrf_not_followed_and_p1_5_prod_foreign_handle_rejecte
     });
 
     let client = Client::new();
-    let resp = client
-        .get(format!(
-            "http://{pds_addr}/xrpc/app.bsky.actor.getProfile?actor=alice.redir.test"
-        ))
-        .header("atproto-proxy", "did:web:evil-redir.test#bsky_appview")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 502, "302 redirect upstream must be rejected 502");
+    for code in [301u16, 302, 307, 308] {
+        let resp = client
+            .get(format!(
+                "http://{pds_addr}/xrpc/app.bsky.actor.getProfile?actor=alice.redir.test&code={code}"
+            ))
+            .header("atproto-proxy", "did:web:evil-redir.test#bsky_appview")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            502,
+            "HTTP {code} redirect upstream must be rejected 502"
+        );
+    }
     assert_eq!(
         internal_hits.load(Ordering::SeqCst),
         0,
-        "Internal SSRF target MUST receive 0 requests on upstream 302 redirect"
+        "Internal SSRF target MUST receive 0 requests on upstream 301/302/307/308 redirects"
     );
 
     pds_handle.abort();
@@ -670,5 +683,201 @@ async fn t5_p0_1_redirect_ssrf_not_followed_and_p1_5_prod_foreign_handle_rejecte
         .unwrap();
     let bad_upd = prod_pds.update_handle(&auth, Handle::parse("victim-bank.example.com").unwrap());
     assert!(matches!(bad_upd, Err(PdsError::InvalidHandle(_))));
+}
+
+#[tokio::test]
+async fn t5_r2_service_auth_wildcard_takedown_and_mixed_case_nsid_blocked() {
+    use atproto_core::lexicon::com_atproto::admin::{
+        AdminSubject, StatusAttr, UpdateSubjectStatusInput,
+    };
+    use atproto_core::lexicon::com_atproto::server::{
+        CreateAccountInput, CreateAppPasswordInput, CreateSessionInput,
+    };
+    use atproto_core::syntax::Handle;
+    use atproto_pds::PdsError;
+    use atproto_pds::jwt::verify_service_auth_jwt;
+
+    let dir = TempDir::new().unwrap();
+    let cfg = PdsConfig::for_testing(dir.path(), "r2sec.test");
+    let pds = PdsService::new(cfg).unwrap();
+    let pds_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pds_addr = pds_listener.local_addr().unwrap();
+    let pds_router = pds.router();
+    let pds_handle = tokio::spawn(async move {
+        let _ = axum::serve(pds_listener, pds_router).await;
+    });
+
+    let created = pds
+        .create_account(CreateAccountInput {
+            handle: Handle::parse("alice.r2sec.test").unwrap(),
+            email: Some("alice@r2sec.test".to_owned()),
+            did: None,
+            invite_code: None,
+            verification_code: None,
+            verification_phone: None,
+            password: Some("Password123!".to_owned()),
+            recovery_key: None,
+            plc_op: None,
+        })
+        .unwrap();
+    let full_auth = pds.authenticate_access_token(&created.access_jwt).unwrap();
+
+    // Create both non-privileged and privileged app passwords.
+    let ap_nonpriv = pds
+        .create_app_password(
+            &full_auth,
+            CreateAppPasswordInput {
+                name: "nonpriv".to_owned(),
+                privileged: Some(false),
+            },
+        )
+        .unwrap();
+    let ap_priv = pds
+        .create_app_password(
+            &full_auth,
+            CreateAppPasswordInput {
+                name: "priv".to_owned(),
+                privileged: Some(true),
+            },
+        )
+        .unwrap();
+    let nonpriv_sess = pds
+        .create_session(CreateSessionInput {
+            identifier: "alice.r2sec.test".to_owned(),
+            password: ap_nonpriv.password.unwrap(),
+            auth_factor_token: None,
+            allow_takendown: None,
+        })
+        .unwrap();
+    let priv_sess = pds
+        .create_session(CreateSessionInput {
+            identifier: "alice.r2sec.test".to_owned(),
+            password: ap_priv.password.unwrap(),
+            auth_factor_token: None,
+            allow_takendown: None,
+        })
+        .unwrap();
+    let nonpriv_auth = pds.authenticate_access_token(&nonpriv_sess.access_jwt).unwrap();
+    let priv_auth = pds.authenticate_access_token(&priv_sess.access_jwt).unwrap();
+
+    // P0-NEW-1: Both non-privileged and privileged app passwords MUST be rejected on wildcard lxm=None!
+    assert!(matches!(
+        pds.get_service_auth(&nonpriv_auth, "did:web:ozone.test", None, None),
+        Err(PdsError::Forbidden(_))
+    ));
+    assert!(matches!(
+        pds.get_service_auth(&priv_auth, "did:web:ozone.test", None, None),
+        Err(PdsError::Forbidden(_))
+    ));
+
+    // P1-NEW-3: Mixed-case NSID authority rejected across getServiceAuth and atproto-proxy.
+    assert!(matches!(
+        pds.get_service_auth(
+            &full_auth,
+            "did:web:pds.test",
+            None,
+            Some("Com.Atproto.Server.createAppPassword")
+        ),
+        Err(PdsError::InvalidRequest(_))
+    ));
+    assert!(matches!(
+        pds.get_service_auth(
+            &nonpriv_auth,
+            "did:web:ozone.test",
+            None,
+            Some("Tools.Ozone.Team.addMember")
+        ),
+        Err(PdsError::Forbidden(_))
+    ));
+    assert!(matches!(
+        pds.get_service_auth(
+            &priv_auth,
+            "did:web:ozone.test",
+            None,
+            Some("Tools.Ozone.Team.addMember")
+        ),
+        Err(PdsError::Forbidden(_))
+    ));
+    assert!(matches!(
+        pds.get_service_auth(
+            &nonpriv_auth,
+            "did:web:chat.test",
+            None,
+            Some("Chat.Bsky.Convo.sendMessage")
+        ),
+        Err(PdsError::Forbidden(_))
+    ));
+
+    // Valid mixed-case non-protected NSID is canonicalized in the signed JWT lxm claim.
+    let canonical_out = pds
+        .get_service_auth(
+            &nonpriv_auth,
+            "did:web:appview.test",
+            None,
+            Some("App.Bsky.Feed.getTimeline"),
+        )
+        .unwrap();
+    let vk = pds.get_account_verifying_key(&created.did).unwrap();
+    let verified = verify_service_auth_jwt(
+        &canonical_out.token,
+        Some("did:web:appview.test"),
+        Some("app.bsky.feed.getTimeline"),
+        &vk,
+    )
+    .expect("mixed-case valid lxm should be signed as normalized lowercase authority");
+    assert_eq!(verified.lxm.as_deref(), Some("app.bsky.feed.getTimeline"));
+
+    // Mixed-case protected method via atproto-proxy returns 401 InvalidToken.
+    let http = Client::new();
+    let proxy_resp = http
+        .post(format!(
+            "http://{pds_addr}/xrpc/Com.Atproto.Server.createAppPassword"
+        ))
+        .header("atproto-proxy", "did:web:other.test#bsky_appview")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(proxy_resp.status(), 401);
+
+    // P0-NEW-2: Deactivated account keeps checkAccountStatus/activateAccount, but blocks getServiceAuth & uploadBlob.
+    pds.deactivate_account(&full_auth).unwrap();
+    assert!(!pds.check_account_status(&full_auth).unwrap().activated);
+    assert!(matches!(
+        pds.get_service_auth(&full_auth, "did:web:appview.test", None, Some("app.bsky.feed.getTimeline")),
+        Err(PdsError::RepoDeactivated(_))
+    ));
+    assert!(matches!(
+        pds.upload_blob(&full_auth, "text/plain", b"hello"),
+        Err(PdsError::RepoDeactivated(_))
+    ));
+    pds.activate_account(&full_auth).unwrap();
+    assert!(pds.check_account_status(&full_auth).unwrap().activated);
+
+    // P0-NEW-2: Admin takedown immediately blocks authenticate_access_token (getSession/uploadBlob/getServiceAuth).
+    pds.admin_update_subject_status(UpdateSubjectStatusInput {
+        subject: AdminSubject::RepoRef {
+            did: created.did.clone(),
+        },
+        takedown: Some(StatusAttr {
+            applied: true,
+            reference: Some("r2-takedown".to_owned()),
+        }),
+        deactivated: None,
+    })
+    .unwrap();
+    assert!(matches!(
+        pds.authenticate_access_token(&created.access_jwt),
+        Err(PdsError::AccountTakedown(_))
+    ));
+    assert!(matches!(
+        pds.get_service_auth(&full_auth, "did:web:appview.test", None, Some("app.bsky.feed.getTimeline")),
+        Err(PdsError::RepoTakendown(_))
+    ));
+    assert!(matches!(
+        pds.upload_blob(&full_auth, "text/plain", b"hello"),
+        Err(PdsError::RepoTakendown(_))
+    ));
+
+    pds_handle.abort();
 }
 

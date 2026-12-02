@@ -179,10 +179,22 @@ impl AtprotoStack {
             })
         }));
 
-        // Shared account #atproto verifying-key resolver backed by local PDS
+        // Shared account #atproto verifying-key resolver backed by local PDS (revokes takendown/suspended/deleted accounts)
         let pds_for_keys = pds.clone();
-        let key_resolver: bsky_appview::VerifyingKeyResolver =
-            Arc::new(move |did: &Did| pds_for_keys.get_account_verifying_key(did).ok());
+        let key_resolver: bsky_appview::VerifyingKeyResolver = Arc::new(move |did: &Did| {
+            let acct = pds_for_keys.store().get_account_by_did(did).ok().flatten()?;
+            if matches!(
+                acct.status,
+                Some(
+                    atproto_core::lexicon::com_atproto::server::AccountStatus::Takendown
+                        | atproto_core::lexicon::com_atproto::server::AccountStatus::Deleted
+                        | atproto_core::lexicon::com_atproto::server::AccountStatus::Suspended
+                )
+            ) {
+                return None;
+            }
+            atproto_core::crypto::VerifyingKey::from_multikey(&acct.signing_key_multikey).ok()
+        });
         appview.set_auth_resolver(Arc::clone(&key_resolver));
         ozone.set_auth_resolver(Arc::clone(&key_resolver));
         feedgen.set_key_resolver(key_resolver);
@@ -330,12 +342,11 @@ impl AtprotoStack {
         self.projector_callbacks.write().push(callback);
     }
 
-    /// Registers an account DID document across Relay, AppView, FeedGen, and Ozone.
+    /// Registers an account DID document with Relay for Sync 1.1 commit verification.
+    /// AppView, FeedGen, and Ozone resolve local account keys live via `key_resolver` so
+    /// account takedown/suspension revokes ES256K service-auth JWTs immediately.
     pub fn register_account_did_doc(&self, doc: DidDocument) {
-        self.relay.register_did_document(doc.clone());
-        self.appview.register_did_document(doc.clone());
-        self.feedgen.register_did_document(doc.clone());
-        self.ozone.register_did_document(doc);
+        self.relay.register_did_document(doc);
     }
 
     /// Marks an AT-URI as originated by legacy write-through so the Jetstream bot runner
@@ -390,9 +401,6 @@ impl AtprotoStack {
                         let did_doc = self.pds.get_did_document(&row.did).ok().flatten();
                         if let Some(ref doc) = did_doc {
                             self.relay.register_did_document(doc.clone());
-                            self.appview.register_did_document(doc.clone());
-                            self.feedgen.register_did_document(doc.clone());
-                            self.ozone.register_did_document(doc.clone());
                         }
                         if let Err(err) = self
                             .relay

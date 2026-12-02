@@ -820,8 +820,8 @@ fn t5_f02_content_hider_multi_label_takedown_and_show_pref() {
     assert!(!dec1.revealed);
     assert_eq!(dec1.label_val, "!takedown");
 
-    // Attack 2: !takedown / !hide with no_override=false + viewer pref "ignore" or "show" MUST still hide!
-    for forced_val in ["!takedown", "!hide", "!TAKEDOWN", "!HIDE"] {
+    // Attack 2: !takedown / !suspend / !hide with no_override=false + viewer pref "ignore" or "show" MUST still hide!
+    for forced_val in ["!takedown", "!suspend", "!hide", "!TAKEDOWN", "!SUSPEND", "!HIDE"] {
         let lbls = vec![BskyPostLabel {
             val: forced_val.to_string(),
             src_did: "did:plc:ozone1".to_string(),
@@ -835,9 +835,12 @@ fn t5_f02_content_hider_multi_label_takedown_and_show_pref() {
         let dec = evaluate_bsky_content_hider(&lbls, &prefs, true)
             .expect("forced label must never be skipped by ignore/show");
         assert!(dec.hidden && dec.no_override && !dec.revealed);
+        if forced_val.eq_ignore_ascii_case("!suspend") {
+            assert_eq!(dec.label_display, "Account Suspended");
+        }
     }
 
-    // Attack 3: toggle_bsky_content_hider_reveal MUST return false on !takedown/!hide even when no_override=false
+    // Attack 3: toggle_bsky_content_hider_reveal MUST return false on !takedown/!suspend/!hide even when no_override=false
     let mut st = CommunityWorkspaceState::default();
     st.bsky_post_overlay_mut("p_td").labels = vec![BskyPostLabel {
         val: "!takedown".to_string(),
@@ -848,6 +851,16 @@ fn t5_f02_content_hider_multi_label_takedown_and_show_pref() {
     }];
     assert!(!st.toggle_bsky_content_hider_reveal("p_td"));
     assert!(!st.is_bsky_hider_revealed("p_td"));
+
+    st.bsky_post_overlay_mut("p_susp").labels = vec![BskyPostLabel {
+        val: "!suspend".to_string(),
+        src_did: "did:plc:ozone1".to_string(),
+        labeler_name: "Ozone".to_string(),
+        no_override: false,
+        is_self_label: false,
+    }];
+    assert!(!st.toggle_bsky_content_hider_reveal("p_susp"));
+    assert!(!st.is_bsky_hider_revealed("p_susp"));
 
     st.bsky_post_overlay_mut("p_hd").labels = vec![BskyPostLabel {
         val: "!HIDE".to_string(),
@@ -922,6 +935,22 @@ fn t5_f02_compact_density_masks_content_hider_takedown() {
     let preview_zh = compact_post_preview_text_with_hider(&post, false, Some(&dec), "zh");
     assert!(!preview_zh.contains("TAKEDOWN_ILLEGAL_TITLE_LEAK"));
     assert!(!preview_zh.contains("TAKEDOWN_ILLEGAL_TEXT_LEAKED_IN_COMPACT_MODE"));
+
+    // Attack 6: !suspend MUST also mask raw title/body in Compact density mode!
+    let susp_labels = vec![BskyPostLabel {
+        val: "!suspend".to_string(),
+        src_did: "did:plc:ozone1".to_string(),
+        labeler_name: "Ozone".to_string(),
+        no_override: false,
+        is_self_label: false,
+    }];
+    let dec_susp = evaluate_bsky_content_hider(&susp_labels, &HashMap::new(), true)
+        .expect("!suspend decision");
+    assert!(dec_susp.hidden && dec_susp.no_override);
+    let preview_susp = compact_post_preview_text_with_hider(&post, false, Some(&dec_susp), "en");
+    assert!(!preview_susp.contains("TAKEDOWN_ILLEGAL_TITLE_LEAK"));
+    assert!(!preview_susp.contains("TAKEDOWN_ILLEGAL_TEXT_LEAKED_IN_COMPACT_MODE"));
+    assert!(preview_susp.contains("Account Suspended"));
 }
 
 #[test]

@@ -37,9 +37,14 @@ pub const PROTECTED_METHODS: [&str; 16] = [
     "com.atproto.server.revokeAppPassword",
 ];
 
-/// Returns `true` if `nsid` is one of the 16 protected PDS methods.
+/// Returns `true` if `nsid` (after canonical authority lowercasing) is one of the 16 protected PDS methods.
 pub fn is_protected_method(nsid: &str) -> bool {
-    PROTECTED_METHODS.contains(&nsid)
+    if let Ok(parsed) = Nsid::parse(nsid) {
+        let norm = parsed.normalize();
+        PROTECTED_METHODS.contains(&norm.as_str())
+    } else {
+        PROTECTED_METHODS.contains(&nsid)
+    }
 }
 
 /// Returns `true` if `ip` is a globally routable public unicast IP address (SSRF guard).
@@ -646,17 +651,19 @@ pub async fn pipethrough_request(
     body_bytes: bytes::Bytes,
     viewer: Option<ProxyViewerContext>,
 ) -> PdsResult<Response> {
-    Nsid::parse(nsid)
-        .map_err(|_| PdsError::InvalidRequest(format!("invalid XRPC NSID '{nsid}'")))?;
-    if is_protected_method(nsid) {
+    let norm = Nsid::parse(nsid)
+        .map_err(|_| PdsError::InvalidRequest(format!("invalid XRPC NSID '{nsid}'")))?
+        .normalize();
+    let norm_nsid = norm.as_str();
+    if is_protected_method(norm_nsid) {
         return Err(PdsError::InvalidToken(format!(
             "method '{nsid}' is protected and cannot be proxied"
         )));
     }
     let base = target.endpoint_url.as_str().trim_end_matches('/');
     let full_url = match query {
-        Some(q) if !q.is_empty() => format!("{base}/xrpc/{nsid}?{q}"),
-        _ => format!("{base}/xrpc/{nsid}"),
+        Some(q) if !q.is_empty() => format!("{base}/xrpc/{norm_nsid}?{q}"),
+        _ => format!("{base}/xrpc/{norm_nsid}"),
     };
 
     let req_method = reqwest::Method::from_bytes(method.as_str().as_bytes())
@@ -721,7 +728,7 @@ pub async fn pipethrough_request(
         && local_rev.as_str() > upstream_rev.as_str()
         && let Ok(mut json_body) = serde_json::from_slice::<Value>(&resp_bytes)
         && apply_read_after_write_overlay(
-            nsid,
+            norm_nsid,
             &v.did,
             &v.handle,
             v.local_profile.as_ref(),

@@ -2343,6 +2343,143 @@ async fn t5_f03_midflight_session_epoch_isolation() {
 }
 
 #[tokio::test]
+async fn t5_f03_midflight_create_session_and_create_account_no_hijack() {
+    use atproto_core::lexicon::com_atproto::server::{CreateAccountInput, CreateSessionInput};
+    use atproto_core::syntax::{Did, Handle};
+    use gpui_telegram_client::AtProtoSessionState;
+
+    let login_entered = Arc::new(tokio::sync::Notify::new());
+    let login_release = Arc::new(tokio::sync::Notify::new());
+    let signup_entered = Arc::new(tokio::sync::Notify::new());
+    let signup_release = Arc::new(tokio::sync::Notify::new());
+
+    let l_en = Arc::clone(&login_entered);
+    let l_rel = Arc::clone(&login_release);
+    let s_en = Arc::clone(&signup_entered);
+    let s_rel = Arc::clone(&signup_release);
+
+    let app = Router::new()
+        .route(
+            "/xrpc/com.atproto.server.createSession",
+            post(move || {
+                let en = Arc::clone(&l_en);
+                let rel = Arc::clone(&l_rel);
+                async move {
+                    en.notify_one();
+                    rel.notified().await;
+                    Json(json!({
+                        "accessJwt": "alice_stale_login_access_jwt",
+                        "refreshJwt": "alice_stale_login_refresh_jwt",
+                        "handle": "alice.r2.test",
+                        "did": "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa",
+                        "active": true
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/xrpc/com.atproto.server.createAccount",
+            post(move || {
+                let en = Arc::clone(&s_en);
+                let rel = Arc::clone(&s_rel);
+                async move {
+                    en.notify_one();
+                    rel.notified().await;
+                    Json(json!({
+                        "accessJwt": "alice_stale_signup_access_jwt",
+                        "refreshJwt": "alice_stale_signup_refresh_jwt",
+                        "handle": "alice2.r2.test",
+                        "did": "did:plc:cccccccccccccccccccccccc"
+                    }))
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let base_url = format!("http://{}", listener.local_addr().expect("addr"));
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let dir = tempfile::tempdir().expect("dir");
+    let client = open_client(&base_url, dir.path());
+    client.set_auth_session(make_auth_response(101, "alice", "alice_tok"));
+    let community = client.community();
+
+    // Launch both createSession and createAccount for Account A and wait until both are in-flight.
+    let comm1 = community.clone();
+    let login_task = tokio::spawn(async move {
+        comm1
+            .bsky_create_session(&CreateSessionInput {
+                identifier: "alice.r2.test".to_owned(),
+                password: "Password123!".to_owned(),
+                auth_factor_token: None,
+                allow_takendown: None,
+            })
+            .await
+    });
+    let comm2 = community.clone();
+    let signup_task = tokio::spawn(async move {
+        comm2
+            .bsky_create_account(&CreateAccountInput {
+                handle: Handle::parse("alice2.r2.test").unwrap(),
+                email: Some("alice2@r2.test".to_owned()),
+                did: None,
+                invite_code: None,
+                verification_code: None,
+                verification_phone: None,
+                password: Some("Password123!".to_owned()),
+                recovery_key: None,
+                plc_op: None,
+            })
+            .await
+    });
+
+    login_entered.notified().await;
+    signup_entered.notified().await;
+
+    // Switch to Account B and establish Bob's ATProto session while Alice's login/signup are mid-flight!
+    client.set_auth_session(make_auth_response(202, "bob", "bob_tok"));
+    let bob_did = Did::parse("did:plc:bbbbbbbbbbbbbbbbbbbbbbbb").unwrap();
+    community.set_atproto_session(Some(AtProtoSessionState {
+        did: bob_did.clone(),
+        handle: Handle::parse("bob.r2.test").unwrap(),
+        access_jwt: "bob_active_access_jwt".to_owned(),
+        refresh_jwt: "bob_active_refresh_jwt".to_owned(),
+        pds_url: base_url.clone(),
+        active: Some(true),
+        status: None,
+        last_repo_rev: None,
+        is_app_password: false,
+    }));
+
+    // Release Alice's stale responses.
+    login_release.notify_one();
+    signup_release.notify_one();
+    let _ = login_task.await.expect("login join").expect("login resp");
+    let _ = signup_task.await.expect("signup join").expect("signup resp");
+
+    // In-memory active session MUST remain Bob's DID & JWT (zero cross-account hijack)!
+    let active = community
+        .atproto_session()
+        .expect("Bob's active in-memory session must be preserved");
+    assert_eq!(active.did, bob_did);
+    assert_eq!(active.access_jwt, "bob_active_access_jwt");
+
+    // Local SQLite session MUST also remain Bob's!
+    let saved = community
+        .local_runtime()
+        .bsky_load_latest_session_local()
+        .expect("load session")
+        .expect("Bob session in SQLite");
+    assert_eq!(saved.did, bob_did);
+    assert_eq!(saved.access_jwt, "bob_active_access_jwt");
+
+    drop_client(client).await;
+    srv.abort();
+}
+
+#[tokio::test]
 async fn t5_f04_concurrent_refresh_no_cross_account_hijack() {
     let refresh_entered = Arc::new(tokio::sync::Notify::new());
     let refresh_release = Arc::new(tokio::sync::Notify::new());

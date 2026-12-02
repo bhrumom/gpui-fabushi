@@ -160,6 +160,16 @@ class TestTier5ProtocolServerAdversarial(unittest.TestCase):
                 f"Expected HTTP 400 SSRF rejection for atproto-proxy={proxy_hdr!r}, got {resp.status}",
             )
 
+        # Live HTTP 301/302/307/308 redirector SSRF refusal check (verifies 0 internal hits).
+        redir_res = self._local().run_cargo_test(
+            "atproto_pds",
+            "proxy_raw_wellknown_bots",
+            "t5_p0_1_redirect_ssrf_not_followed_and_p1_5_prod_foreign_handle_rejected",
+            min_passed=1,
+            timeout=600,
+        )
+        self.assertGreaterEqual(redir_res.total_passed, 1)
+
         # Verify redirect::Policy::none() is configured on all outbound ATProto HTTP clients.
         for rel in (
             "crates/atproto_pds/src/service.rs",
@@ -174,7 +184,7 @@ class TestTier5ProtocolServerAdversarial(unittest.TestCase):
             )
 
     def test_t5_ps_02_p0_2_proxy_nsid_traversal_and_lxm_validation(self) -> None:
-        """P0-2: Percent-encoded path traversal NSIDs and protected/malformed lxm values are rejected 400/401."""
+        """P0-2 + P1-NEW-3: Traversal NSIDs, mixed-case authority bypasses, and protected/malformed lxm values are rejected 400/401/403."""
         probe = self._probe()
         srv_did = probe.get_server_did_doc()["id"]
         traversal_paths = [
@@ -197,21 +207,30 @@ class TestTier5ProtocolServerAdversarial(unittest.TestCase):
             )
             self.assertNotEqual(status, 200)
 
-        # Protected method via atproto-proxy must be rejected 401 InvalidToken.
-        r_prot = probe.xrpc_post(
+        # Protected method via atproto-proxy (both lowercase and mixed-case authority) must be rejected 401.
+        for prot_nsid in (
             "com.atproto.server.createAppPassword",
-            {"name": "proxied-attempt"},
-            headers={"atproto-proxy": f"{srv_did}#bsky_appview"},
-        )
-        self.assertEqual(r_prot.status, 401)
+            "Com.Atproto.Server.createAppPassword",
+        ):
+            r_prot = probe.xrpc_post(
+                prot_nsid,
+                {"name": "proxied-attempt"},
+                headers={"atproto-proxy": f"{srv_did}#bsky_appview"},
+            )
+            self.assertEqual(
+                r_prot.status,
+                401,
+                f"Expected HTTP 401 for proxied {prot_nsid!r}, got {r_prot.status}",
+            )
 
-        # Malformed or protected lxm on getServiceAuth must return 400.
+        # Malformed or protected lxm (including mixed-case authority) on getServiceAuth must return 400.
         local = self._local()
         acct = local.create_pds_account("t5lxm")
         local_did = local.get_server_did_doc()["id"]
         for bad_lxm in (
             "../com.atproto.server.deleteAccount",
             "com.atproto.server.createAppPassword",
+            "Com.Atproto.Server.createAppPassword",
             "not/an/nsid",
         ):
             r_lxm = local.xrpc_get(
@@ -322,13 +341,106 @@ class TestTier5ProtocolServerAdversarial(unittest.TestCase):
             401,
         )
 
+        # 4. P0-NEW-2: PDS admin takedown immediately blocks HS256 (getSession/uploadBlob/getServiceAuth)
+        # AND revokes pre-existing ES256K service-auth JWTs across AppView, Ozone, and FeedGen!
+        acct_td = local.create_pds_account("t5tdk")
+        mod_tok, mod_basic = local.get_ozone_mod_auth()
+        local_did = local.get_server_did_doc()["id"]
+        local.xrpc_post(
+            "tools.ozone.team.addMember",
+            {"did": acct_td.did, "role": "tools.ozone.team.defs#roleModerator"},
+            token=mod_tok,
+            basic_auth=mod_basic,
+            expected_status=200,
+        )
+        es_appview = local.xrpc_get(
+            "com.atproto.server.getServiceAuth",
+            params={"aud": f"{local_did}#bsky_appview", "lxm": "app.bsky.feed.getTimeline"},
+            token=acct_td.access_jwt,
+            expected_status=200,
+        ).require_json()["token"]
+        es_ozone = local.xrpc_get(
+            "com.atproto.server.getServiceAuth",
+            params={"aud": f"{local_did}#atproto_labeler", "lxm": "tools.ozone.moderation.emitEvent"},
+            token=acct_td.access_jwt,
+            expected_status=200,
+        ).require_json()["token"]
+        es_feedgen = local.xrpc_get(
+            "com.atproto.server.getServiceAuth",
+            params={"aud": f"{local_did}#bsky_fg", "lxm": "app.bsky.feed.sendInteractions"},
+            token=acct_td.access_jwt,
+            expected_status=200,
+        ).require_json()["token"]
+
+        # Pre-takedown sanity: ES256K tokens work.
+        local.xrpc_get("app.bsky.feed.getTimeline", token=es_appview, expected_status=200)
+
+        # Apply PDS admin takedown -> HS256 AND pre-minted ES256K MUST all immediately fail!
+        local.xrpc_post(
+            "com.atproto.admin.updateSubjectStatus",
+            {
+                "subject": {"$type": "com.atproto.admin.defs#repoRef", "did": acct_td.did},
+                "takedown": {"applied": True, "ref": "t5-p0-new-2"},
+            },
+            basic_auth=local.get_admin_basic_auth(),
+            expected_status=200,
+        )
+        self.assertIn(
+            local.xrpc_get("com.atproto.server.getSession", token=acct_td.access_jwt).status,
+            (400, 401),
+        )
+        self.assertIn(
+            local.http_request(
+                "POST",
+                "/xrpc/com.atproto.repo.uploadBlob",
+                raw_body=MINIMAL_PNG_1X1,
+                content_type="image/png",
+                token=acct_td.access_jwt,
+            ).status,
+            (400, 401),
+        )
+        self.assertIn(
+            local.xrpc_get(
+                "com.atproto.server.getServiceAuth",
+                params={"aud": f"{local_did}#bsky_appview", "lxm": "app.bsky.feed.getTimeline"},
+                token=acct_td.access_jwt,
+            ).status,
+            (400, 401),
+        )
+        self.assertEqual(
+            local.xrpc_get("app.bsky.feed.getTimeline", token=es_appview).status, 401
+        )
+        self.assertEqual(
+            local.xrpc_post(
+                "tools.ozone.moderation.emitEvent",
+                {
+                    "event": {
+                        "$type": "tools.ozone.moderation.defs#modEventComment",
+                        "comment": "takendown mod replay",
+                    },
+                    "subject": {"$type": "com.atproto.admin.defs#repoRef", "did": acct.did},
+                    "createdBy": acct_td.did,
+                },
+                token=es_ozone,
+            ).status,
+            401,
+        )
+        self.assertEqual(
+            local.xrpc_post(
+                "app.bsky.feed.sendInteractions",
+                {"interactions": []},
+                token=es_feedgen,
+            ).status,
+            401,
+        )
+
     def test_t5_ps_04_p0_4_app_password_and_bot_token_privilege_escalation_blocked(self) -> None:
-        """P0-4: App Passwords and Mode 3 Bot tokens are blocked (403) from account/repo/handle/Ozone admin ops."""
+        """P0-4 + P0-NEW-1 + P1-NEW-3: AppPass, privileged AppPass, ES256K wildcard/wrong-lxm, mixed-case lxm, and Bot tokens blocked."""
         local = self._local()
         acct = local.create_pds_account("t5esc")
         mod_tok, mod_basic = local.get_ozone_mod_auth()
 
-        # Promote acct to Ozone RoleAdmin so only the SCOPE_ACCESS boundary blocks escalation via App Password.
+        # Promote acct to Ozone RoleAdmin so only the SCOPE_ACCESS / strict-lxm boundaries block escalation.
         local.xrpc_post(
             "tools.ozone.team.addMember",
             {"did": acct.did, "role": "tools.ozone.team.defs#roleAdmin"},
@@ -346,6 +458,18 @@ class TestTier5ProtocolServerAdversarial(unittest.TestCase):
         ap_jwt = local.xrpc_post(
             "com.atproto.server.createSession",
             {"identifier": acct.handle, "password": ap},
+            expected_status=200,
+        ).require_json()["accessJwt"]
+
+        ap_priv = local.xrpc_post(
+            "com.atproto.server.createAppPassword",
+            {"name": "priv-ap", "privileged": True},
+            token=acct.access_jwt,
+            expected_status=200,
+        ).require_json()["password"]
+        ap_priv_jwt = local.xrpc_post(
+            "com.atproto.server.createSession",
+            {"identifier": acct.handle, "password": ap_priv},
             expected_status=200,
         ).require_json()["accessJwt"]
 
@@ -379,15 +503,87 @@ class TestTier5ProtocolServerAdversarial(unittest.TestCase):
             403,
         )
         local_did = local.get_server_did_doc()["id"]
+        # Both lowercase and mixed-case Ozone/Chat lxm blocked for AppPass.
+        for bad_lxm in (
+            "tools.ozone.team.addMember",
+            "Tools.Ozone.Team.addMember",
+            "Chat.Bsky.Convo.sendMessage",
+        ):
+            self.assertEqual(
+                local.xrpc_get(
+                    "com.atproto.server.getServiceAuth",
+                    params={"aud": local_did, "lxm": bad_lxm},
+                    token=ap_jwt,
+                ).status,
+                403,
+                f"Non-priv AppPass should be forbidden for lxm={bad_lxm!r}",
+            )
+        # P0-NEW-1 + P1-NEW-3: Privileged AppPass blocked on wildcard lxm=None AND mixed-case Ozone lxm!
         self.assertEqual(
             local.xrpc_get(
                 "com.atproto.server.getServiceAuth",
-                params={"aud": local_did, "lxm": "tools.ozone.team.addMember"},
-                token=ap_jwt,
+                params={"aud": local_did},
+                token=ap_priv_jwt,
             ).status,
             403,
         )
+        self.assertEqual(
+            local.xrpc_get(
+                "com.atproto.server.getServiceAuth",
+                params={"aud": local_did, "lxm": "Tools.Ozone.Team.addMember"},
+                token=ap_priv_jwt,
+            ).status,
+            403,
+        )
+
+        # P0-NEW-1 Vector A: Non-priv AppPass mints ES256K for app.bsky.feed.getTimeline -> MUST fail on creations review-queue!
+        tl_es_jwt = local.xrpc_get(
+            "com.atproto.server.getServiceAuth",
+            params={"aud": f"{local_did}#atproto_labeler", "lxm": "app.bsky.feed.getTimeline"},
+            token=ap_jwt,
+            expected_status=200,
+        ).require_json()["token"]
+        self.assertIn(
+            local.http_request(
+                "GET", "/api/v1/creations/review-queue", token=tl_es_jwt
+            ).status,
+            (401, 403),
+        )
+        # Full SCOPE_ACCESS moderator token STILL succeeds 200 on review-queue.
+        self.assertEqual(
+            local.http_request(
+                "GET", "/api/v1/creations/review-queue", token=acct.access_jwt
+            ).status,
+            200,
+        )
+
+        # P0-NEW-1 Vector B: Wildcard (lxm=None) ES256K minted by SCOPE_ACCESS MUST fail 401 on Ozone & AppView!
+        wildcard_ozone = local.xrpc_get(
+            "com.atproto.server.getServiceAuth",
+            params={"aud": f"{local_did}#atproto_labeler"},
+            token=acct.access_jwt,
+            expected_status=200,
+        ).require_json()["token"]
+        wildcard_appview = local.xrpc_get(
+            "com.atproto.server.getServiceAuth",
+            params={"aud": f"{local_did}#bsky_appview"},
+            token=acct.access_jwt,
+            expected_status=200,
+        ).require_json()["token"]
+
         victim = local.create_pds_account("t5vic")
+        self.assertEqual(
+            local.xrpc_post(
+                "tools.ozone.team.addMember",
+                {"did": victim.did, "role": "tools.ozone.team.defs#roleAdmin"},
+                token=wildcard_ozone,
+            ).status,
+            401,
+        )
+        self.assertEqual(
+            local.xrpc_get("app.bsky.feed.getTimeline", token=wildcard_appview).status,
+            401,
+        )
         self.assertEqual(
             local.xrpc_post(
                 "tools.ozone.team.addMember",
@@ -403,7 +599,7 @@ class TestTier5ProtocolServerAdversarial(unittest.TestCase):
             403,
         )
 
-        # Mode 3 direct Bot token is equally blocked from account/admin ops.
+        # Mode 3 direct Bot token is equally blocked from account/admin ops & mixed-case lxm.
         _human, bot = local.create_human_and_bot(prefix="t5b3")
         bot_headers = {"Authorization": f"Bot {bot.bot_token}"}
         self.assertEqual(
@@ -430,6 +626,18 @@ class TestTier5ProtocolServerAdversarial(unittest.TestCase):
             ).status,
             403,
         )
+        for bot_bad_lxm, expected_codes in (
+            ("Tools.Ozone.Team.addMember", (403,)),
+            ("Chat.Bsky.Convo.sendMessage", (403,)),
+            ("Com.Atproto.Server.createAppPassword", (400,)),
+        ):
+            r_blxm = local.http_request(
+                "GET",
+                "/xrpc/com.atproto.server.getServiceAuth",
+                params={"aud": local_did, "lxm": bot_bad_lxm},
+                headers=bot_headers,
+            )
+            self.assertIn(r_blxm.status, expected_codes)
         self.assertIn(
             local.http_request(
                 "GET", "/api/v1/creations/review-queue", headers=bot_headers
@@ -438,7 +646,7 @@ class TestTier5ProtocolServerAdversarial(unittest.TestCase):
         )
 
     def test_t5_ps_05_p0_5_image_proxy_blocks_unreferenced_temp_and_takendown_blobs(self) -> None:
-        """P0-5: /img/{preset}/{did}/{cid} refuses unreferenced temp blobs and Ozone/PDS takendown actor blobs (404)."""
+        """P0-5 + P1-NEW-6: /img/{preset}/{did}/{cid} refuses temp blobs, per-blob subjectBlobCids takedowns, and actor takedowns (404)."""
         local = self._local()
         acct = local.create_pds_account("t5img")
 
@@ -462,7 +670,7 @@ class TestTier5ProtocolServerAdversarial(unittest.TestCase):
         )
 
         # Reference the blob in a committed post -> /img now serves 200 image/jpeg.
-        _create_post(
+        post_ref = _create_post(
             local,
             acct.access_jwt,
             acct.did,
@@ -472,13 +680,64 @@ class TestTier5ProtocolServerAdversarial(unittest.TestCase):
                 "images": [{"alt": "dot", "image": blob}],
             },
         )
-        r_ok = local.http_request("GET", f"/img/feed_thumbnail/{acct.did}/{cid}")
+        r_ok = local.http_request("GET", f"/img/feed_fullsize/{acct.did}/{cid}")
         self.assertEqual(r_ok.status, 200)
         self.assertIn("image/jpeg", r_ok.header("content-type"))
 
-        # Issue Ozone !takedown on the account DID -> /img immediately denies with 404.
+        # P1-NEW-6: Ozone modEventTakedown on post StrongRef with explicit subjectBlobCids -> /img returns 404!
         mod_tok, mod_basic = local.get_ozone_mod_auth()
         ozone_did = local.get_server_did_doc()["id"]
+        local.xrpc_post(
+            "tools.ozone.moderation.emitEvent",
+            {
+                "event": {
+                    "$type": "tools.ozone.moderation.defs#modEventTakedown",
+                    "comment": "per-blob takedown",
+                },
+                "subject": {
+                    "$type": "com.atproto.repo.strongRef",
+                    "uri": post_ref["uri"],
+                    "cid": post_ref["cid"],
+                },
+                "subjectBlobCids": [cid],
+                "createdBy": ozone_did,
+            },
+            token=mod_tok,
+            basic_auth=mod_basic,
+            expected_status=200,
+        )
+        self.assertEqual(
+            local.http_request("GET", f"/img/feed_fullsize/{acct.did}/{cid}").status,
+            404,
+            "Per-blob subjectBlobCids modEventTakedown must redact /img with 404",
+        )
+
+        # Reverse per-blob takedown -> /img serves 200 again before repo-level takedown check.
+        local.xrpc_post(
+            "tools.ozone.moderation.emitEvent",
+            {
+                "event": {
+                    "$type": "tools.ozone.moderation.defs#modEventReverseTakedown",
+                    "comment": "restore per-blob",
+                },
+                "subject": {
+                    "$type": "com.atproto.repo.strongRef",
+                    "uri": post_ref["uri"],
+                    "cid": post_ref["cid"],
+                },
+                "subjectBlobCids": [cid],
+                "createdBy": ozone_did,
+            },
+            token=mod_tok,
+            basic_auth=mod_basic,
+            expected_status=200,
+        )
+        self.assertEqual(
+            local.http_request("GET", f"/img/feed_fullsize/{acct.did}/{cid}").status,
+            200,
+        )
+
+        # Issue Ozone !takedown on the account DID -> /img immediately denies with 404.
         local.xrpc_post(
             "tools.ozone.moderation.emitEvent",
             {
@@ -894,6 +1153,19 @@ class TestTier5ProtocolServerAdversarial(unittest.TestCase):
                 raw_h.decode("utf-8", errors="replace"),
                 f"Forged Host header poisoned {path}",
             )
+
+        # P2-NEW-1: Forged non-canonical port on trusted host MUST NOT be reflected in did.json.
+        r_forged_port = self._local().http_request(
+            "GET",
+            "/.well-known/did.json",
+            headers={"X-Forwarded-Host": "connect.ombhrum.com:9999"},
+        )
+        self.assertEqual(r_forged_port.status, 200)
+        self.assertNotIn(
+            ":9999",
+            r_forged_port.text(),
+            f"Forged non-canonical port reflected in did.json: {r_forged_port.text()[:200]}",
+        )
 
     def test_t5_ps_12_p1_7_get_actor_likes_enforces_bidirectional_blocks(self) -> None:
         """P1-7: getActorLikes enforces bi-directional blocks (both blocker and blocked receive empty feed)."""

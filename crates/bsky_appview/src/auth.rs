@@ -178,10 +178,11 @@ impl AppViewAuthRegistry {
                         "unable to resolve verifying key for '{iss_did}'"
                     ))
                 })?;
-                let claims = verify_service_auth_jwt(token, None, None, &vk).map_err(|e| match e {
-                    PdsError::ExpiredToken(m) => AppViewError::ExpiredToken(m),
-                    other => AppViewError::InvalidToken(other.to_string()),
-                })?;
+                let claims =
+                    verify_service_auth_jwt(token, None, expected_lxm, &vk).map_err(|e| match e {
+                        PdsError::ExpiredToken(m) => AppViewError::ExpiredToken(m),
+                        other => AppViewError::InvalidToken(other.to_string()),
+                    })?;
                 let appview_frag = format!("{}#bsky_appview", service_did.as_str());
                 let notif_frag = format!("{}#bsky_notif", service_did.as_str());
                 if claims.aud != service_did.as_str()
@@ -191,13 +192,6 @@ impl AppViewAuthRegistry {
                     return Err(AppViewError::InvalidToken(format!(
                         "service auth aud '{}' does not match '{}'",
                         claims.aud, service_did
-                    )));
-                }
-                if let (Some(expected), Some(actual)) = (expected_lxm, claims.lxm.as_deref())
-                    && actual != expected
-                {
-                    return Err(AppViewError::InvalidToken(format!(
-                        "service auth lxm '{actual}' does not match expected '{expected}'"
                     )));
                 }
                 Ok(iss_did)

@@ -114,7 +114,7 @@ fn parse_cf_visitor_scheme(headers: &HeaderMap) -> Option<&'static str> {
     }
 }
 
-fn extract_hostname_only(raw: &str) -> Option<String> {
+fn extract_host_and_port(raw: &str) -> Option<(String, Option<u16>)> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.contains('/')
@@ -127,94 +127,142 @@ fn extract_hostname_only(raw: &str) -> Option<String> {
     }
     if let Some(rest) = trimmed.strip_prefix('[') {
         let (ip, tail) = rest.split_once(']')?;
-        if let Some(port_s) = tail.strip_prefix(':') {
-            port_s.parse::<u16>().ok()?;
-        } else if !tail.is_empty() {
+        let port = if let Some(port_s) = tail.strip_prefix(':') {
+            Some(port_s.parse::<u16>().ok()?)
+        } else if tail.is_empty() {
+            None
+        } else {
             return None;
-        }
-        return Some(ip.to_ascii_lowercase());
+        };
+        return Some((ip.to_ascii_lowercase(), port));
     }
-    let host_part = if let Some((h, port_s)) = trimmed.rsplit_once(':') {
-        port_s.parse::<u16>().ok()?;
-        h
+    let (host_part, port) = if let Some((h, port_s)) = trimmed.rsplit_once(':') {
+        (h, Some(port_s.parse::<u16>().ok()?))
     } else {
-        trimmed
+        (trimmed, None)
     };
     let clean = host_part.trim_end_matches('.').to_ascii_lowercase();
-    (!clean.is_empty()).then_some(clean)
+    (!clean.is_empty()).then_some((clean, port))
+}
+
+fn extract_hostname_only(raw: &str) -> Option<String> {
+    extract_host_and_port(raw).map(|(h, _)| h)
+}
+
+fn url_host_and_port(raw_url: &str) -> Option<(String, Option<u16>)> {
+    let parsed = url::Url::parse(raw_url.trim()).ok()?;
+    let host = parsed
+        .host_str()
+        .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+        .filter(|h| !h.is_empty())?;
+    Some((host, parsed.port()))
 }
 
 fn url_hostname_lower(raw_url: &str) -> Option<String> {
-    url::Url::parse(raw_url.trim())
-        .ok()?
-        .host_str()
-        .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
-        .filter(|h| !h.is_empty())
+    url_host_and_port(raw_url).map(|(h, _)| h)
 }
 
-fn is_trusted_public_host(candidate: &str, state: &AppState) -> bool {
-    let Some(host_only) = extract_hostname_only(candidate) else {
+fn default_public_scheme(state: &AppState) -> &'static str {
+    if let Ok(parsed) = url::Url::parse(state.atproto.public_url.trim()) {
+        if parsed.scheme() == "https" {
+            return "https";
+        }
+        if parsed.scheme() == "http" {
+            return "http";
+        }
+    }
+    if let Ok(parsed) = url::Url::parse(state.config.normalized_public_base_url())
+        && parsed.scheme() == "https"
+    {
+        return "https";
+    }
+    "http"
+}
+
+fn is_trusted_public_host(candidate: &str, proto: &str, state: &AppState) -> bool {
+    let Some((host_only, opt_port)) = extract_host_and_port(candidate) else {
         return false;
     };
 
-    // Official production Cloudflare gateway hosts
-    if matches!(host_only.as_str(), "connect.ombhrum.com" | "mcp.ombhrum.com") {
-        return true;
-    }
-
-    // Local/test bind hosts ONLY when running in dev/local/in-memory mode
     let allow_local = state.atproto.dev_mode
         || state.config.is_in_memory()
         || matches!(state.config.host.as_str(), "127.0.0.1" | "localhost" | "::1");
-    if allow_local && matches!(host_only.as_str(), "localhost" | "127.0.0.1" | "::1") {
+
+    let is_local_host = allow_local && matches!(host_only.as_str(), "localhost" | "127.0.0.1" | "::1");
+
+    let host_trusted = is_local_host
+        || matches!(host_only.as_str(), "connect.ombhrum.com" | "mcp.ombhrum.com")
+        || {
+            let pds_host = state
+                .atproto
+                .pds_hostname
+                .trim()
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            !pds_host.is_empty() && host_only == pds_host
+        }
+        || [
+            Some(state.atproto.public_url.as_str()),
+            Some(state.config.normalized_public_base_url()),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|u| url_hostname_lower(u).as_deref() == Some(host_only.as_str()))
+        || ["PDS_PUBLIC_URL", "PUBLIC_BASE_URL", "MCP_PUBLIC_BASE_URL"]
+            .into_iter()
+            .any(|k| {
+                std::env::var(k)
+                    .ok()
+                    .and_then(|v| url_hostname_lower(&v))
+                    .as_deref()
+                    == Some(host_only.as_str())
+            })
+        || std::env::var("PDS_HOSTNAME")
+            .ok()
+            .is_some_and(|env_host| {
+                env_host
+                    .trim()
+                    .trim_end_matches('.')
+                    .eq_ignore_ascii_case(&host_only)
+            })
+        || std::env::var("TRUSTED_PUBLIC_HOSTS").ok().is_some_and(|extra| {
+            extra
+                .split(',')
+                .any(|item| extract_hostname_only(item).as_deref() == Some(host_only.as_str()))
+        });
+
+    if !host_trusted {
+        return false;
+    }
+
+    let Some(port) = opt_port else {
+        return true;
+    };
+    if is_local_host {
         return true;
     }
 
-    let pds_host = state
-        .atproto
-        .pds_hostname
-        .trim()
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    if !pds_host.is_empty() && host_only == pds_host {
+    let is_canonical_port =
+        (proto == "https" && port == 443) || (proto == "http" && port == 80);
+    if is_canonical_port {
         return true;
     }
 
-    for configured_url in [
+    let port_explicitly_configured = [
         Some(state.atproto.public_url.as_str()),
         Some(state.config.normalized_public_base_url()),
     ]
     .into_iter()
     .flatten()
-    {
-        if url_hostname_lower(configured_url).as_deref() == Some(host_only.as_str()) {
-            return true;
-        }
-    }
+    .filter_map(url_host_and_port)
+    .any(|(h, p)| h == host_only && p == Some(port))
+        || ["PDS_PUBLIC_URL", "PUBLIC_BASE_URL", "MCP_PUBLIC_BASE_URL"]
+            .into_iter()
+            .filter_map(|k| std::env::var(k).ok())
+            .filter_map(|v| url_host_and_port(&v))
+            .any(|(h, p)| h == host_only && p == Some(port));
 
-    for env_key in ["PDS_PUBLIC_URL", "PUBLIC_BASE_URL", "MCP_PUBLIC_BASE_URL"] {
-        if let Ok(val) = std::env::var(env_key)
-            && url_hostname_lower(&val).as_deref() == Some(host_only.as_str())
-        {
-            return true;
-        }
-    }
-
-    if let Ok(env_host) = std::env::var("PDS_HOSTNAME")
-        && env_host.trim().trim_end_matches('.').eq_ignore_ascii_case(&host_only)
-    {
-        return true;
-    }
-
-    if let Ok(extra) = std::env::var("TRUSTED_PUBLIC_HOSTS") {
-        for item in extra.split(',') {
-            if extract_hostname_only(item).as_deref() == Some(host_only.as_str()) {
-                return true;
-            }
-        }
-    }
-
-    false
+    port_explicitly_configured
 }
 
 pub fn resolve_public_base_url(headers: &HeaderMap, state: &AppState) -> String {
@@ -229,15 +277,16 @@ pub fn resolve_public_base_url(headers: &HeaderMap, state: &AppState) -> String 
         .filter(|s| matches!(*s, "http" | "https"))
         .or_else(|| parse_cf_visitor_scheme(headers));
 
+    let proto = forwarded_proto.unwrap_or_else(|| default_public_scheme(state));
+
     let forwarded_host = headers
         .get("x-forwarded-host")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.split(',').next())
         .map(str::trim)
-        .filter(|s| is_trusted_public_host(s, state));
+        .filter(|s| is_trusted_public_host(s, proto, state));
 
     if let Some(fh) = forwarded_host {
-        let proto = forwarded_proto.unwrap_or("http");
         return format!("{proto}://{fh}");
     }
 
@@ -248,13 +297,12 @@ pub fn resolve_public_base_url(headers: &HeaderMap, state: &AppState) -> String 
         }
     }
 
-    let proto = forwarded_proto.unwrap_or("http");
     let host = headers
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.split(',').next())
         .map(str::trim)
-        .filter(|s| is_trusted_public_host(s, state));
+        .filter(|s| is_trusted_public_host(s, proto, state));
     if let Some(h) = host {
         format!("{proto}://{h}")
     } else if !state.atproto.public_url.trim().is_empty() {

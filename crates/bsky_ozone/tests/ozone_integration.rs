@@ -1107,3 +1107,140 @@ async fn ozone_automod_scam_redos_xss_duplicate_and_flood() {
         }
     }
 }
+
+#[tokio::test]
+async fn t5_r2_ozone_strict_lxm_and_blob_cid_takedown() {
+    let srv = spawn_ozone(None).await;
+    let mod_did = Did::parse("did:plc:r2mod111111111111111111").unwrap();
+    let mod_key = SigningKey::generate(KeyCurve::K256).unwrap();
+    let mod_vk = mod_key.verifying_key();
+    let mod_did_c = mod_did.clone();
+    srv.svc.set_auth_resolver(std::sync::Arc::new(move |did: &Did| {
+        if *did == mod_did_c {
+            Some(mod_vk.clone())
+        } else {
+            None
+        }
+    }));
+
+    // Register mod_did as RoleAdmin.
+    let add_res = srv
+        .client
+        .post(format!("{}/xrpc/tools.ozone.team.addMember", srv.base_url))
+        .header("Authorization", &srv.admin_basic)
+        .json(&AddMemberInput {
+            did: mod_did.clone(),
+            role: TeamRole::RoleAdmin,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(add_res.status(), StatusCode::OK);
+
+    // P0-NEW-1: Wildcard (lxm=None) ES256K JWT MUST be rejected 401 on tools.ozone.team.addMember and emitEvent!
+    let wildcard_jwt = issue_service_auth_jwt(
+        &mod_did,
+        &format!("{}#atproto_labeler", srv.service_did),
+        None,
+        None,
+        &mod_key,
+    )
+    .unwrap();
+    let wrong_lxm_jwt = issue_service_auth_jwt(
+        &mod_did,
+        &format!("{}#atproto_labeler", srv.service_did),
+        Some("app.bsky.feed.getTimeline"),
+        None,
+        &mod_key,
+    )
+    .unwrap();
+    let target_did = Did::parse("did:plc:r2target11111111111111").unwrap();
+    for bad_tok in [&wildcard_jwt, &wrong_lxm_jwt] {
+        let r_add = srv
+            .client
+            .post(format!("{}/xrpc/tools.ozone.team.addMember", srv.base_url))
+            .header("Authorization", format!("Bearer {bad_tok}"))
+            .json(&AddMemberInput {
+                did: target_did.clone(),
+                role: TeamRole::RoleAdmin,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            r_add.status(),
+            StatusCode::UNAUTHORIZED,
+            "Wildcard/wrong-lxm ES256K JWT must fail 401 on addMember"
+        );
+    }
+
+    // P1-NEW-6: modEventTakedown with explicit subjectBlobCids signs !takedown for "{did}/{cid}",
+    // and modEventReverseTakedown with subjectBlobCids negates it!
+    let emit_jwt = issue_service_auth_jwt(
+        &mod_did,
+        &format!("{}#atproto_labeler", srv.service_did),
+        Some("tools.ozone.moderation.emitEvent"),
+        None,
+        &mod_key,
+    )
+    .unwrap();
+    let blob_cid = CidV1::cid_for_raw(b"r2-test-blob-bytes");
+    let blob_uri = format!("{}/{blob_cid}", target_did.as_str());
+    let td_res = srv
+        .client
+        .post(format!(
+            "{}/xrpc/tools.ozone.moderation.emitEvent",
+            srv.base_url
+        ))
+        .header("Authorization", format!("Bearer {emit_jwt}"))
+        .json(&json!({
+            "event": { "$type": "tools.ozone.moderation.defs#modEventTakedown", "comment": "blob td" },
+            "subject": { "$type": "com.atproto.admin.defs#repoRef", "did": target_did.as_str() },
+            "subjectBlobCids": [blob_cid.to_string()],
+            "createdBy": mod_did.as_str()
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(td_res.status(), StatusCode::OK);
+
+    let active_after_td = srv
+        .svc
+        .query_active_labels(std::slice::from_ref(&blob_uri), &[])
+        .unwrap();
+    assert!(
+        active_after_td
+            .iter()
+            .any(|l| l.uri == blob_uri && l.val == "!takedown"),
+        "Expected active !takedown label for blob URI '{blob_uri}', got {active_after_td:?}"
+    );
+
+    let rev_res = srv
+        .client
+        .post(format!(
+            "{}/xrpc/tools.ozone.moderation.emitEvent",
+            srv.base_url
+        ))
+        .header("Authorization", format!("Bearer {emit_jwt}"))
+        .json(&json!({
+            "event": { "$type": "tools.ozone.moderation.defs#modEventReverseTakedown", "comment": "restore blob" },
+            "subject": { "$type": "com.atproto.admin.defs#repoRef", "did": target_did.as_str() },
+            "subjectBlobCids": [blob_cid.to_string()],
+            "createdBy": mod_did.as_str()
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rev_res.status(), StatusCode::OK);
+
+    let active_after_rev = srv
+        .svc
+        .query_active_labels(std::slice::from_ref(&blob_uri), &[])
+        .unwrap();
+    assert!(
+        !active_after_rev
+            .iter()
+            .any(|l| l.uri == blob_uri && l.val == "!takedown"),
+        "Expected !takedown label for '{blob_uri}' to be negated after reverse takedown"
+    );
+}

@@ -572,7 +572,11 @@ impl CommunityWorkspace {
                     let no_override = _parsed
                         .as_ref()
                         .and_then(|v| v.get("no_override").and_then(|b| b.as_bool()))
-                        .unwrap_or(val == "!hide" || val == "!takedown");
+                        .unwrap_or(
+                            val.eq_ignore_ascii_case("!hide")
+                                || val.eq_ignore_ascii_case("!takedown")
+                                || val.eq_ignore_ascii_case("!suspend"),
+                        );
                     let ov = self.state.bsky_post_overlay_mut(pid);
                     if !ov.labels.iter().any(|l| l.val == val) {
                         ov.labels.push(BskyPostLabel {
@@ -1441,7 +1445,9 @@ impl CommunityWorkspace {
                             ov.labels = labels
                                 .into_iter()
                                 .map(|l| {
-                                    let no_ov = l.val == "!hide" || l.val == "!takedown";
+                                    let no_ov = l.val.eq_ignore_ascii_case("!hide")
+                                        || l.val.eq_ignore_ascii_case("!takedown")
+                                        || l.val.eq_ignore_ascii_case("!suspend");
                                     BskyPostLabel {
                                         val: l.val,
                                         src_did: l.src.to_string(),

@@ -1,5 +1,48 @@
 [
   {
+    "version": "2.2.3",
+    "date": "2026-12-02",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.2.3",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "完成 Bluesky AT Protocol 第二轮对抗性安全加固（M7 Stage 2 R2）：严格强制校验 `getServiceAuth` ES256K 令牌的 `lxm` 并阻断所有 App Password 通配签发，在创作审校接口强制限定 Ozone `lxm`；对 PDS 下架/封禁账号（Takendown / Suspended / Deleted）同步即时吊销 HS256 会话与 AppView/Ozone/FeedGen 的 ES256K 密钥解析（移除陈旧本地用户 DID 缓存）；并对所有 XRPC 代理与权限判断统一规范化混合大小写 NSID 域名段。",
+            "补齐内容审核、媒体代理与客户端多账号会话隔离防护：Ozone `modEventTakedown` / `modEventReverseTakedown` 现对显式 `subjectBlobCids` 同步签发与撤销 `!takedown` 签名标签以即时拦截 `/img/*` 媒体访问；桌面端 `ContentHider` 强制锁定 `!suspend` 与 `!takedown`/`!hide` 不可被用户偏好或点击展开绕过；客户端 `bsky_create_session`/`bsky_create_account` 并发切号时基于 `session_epoch` 原子保护内存与本地会话不被陈旧响应劫持。",
+            "加固中继 `requestCrawl` 限流顺序（在 DNS 解析前即完成速率窗口与容量校验以阻断 NXDOMAIN 放大）及 OAuth / `.well-known` 转发主机端口与协议校验（拦截受信任域名上的伪造非标准端口并继承配置的 HTTPS 协议）。"
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "扩展 Tier 5 对抗测试与跨层回归覆盖：新增 HTTP 301/302/307/308 实时重定向 SSRF 拦截、ES256K 越权与下架复放、混合大小写 NSID、单 Blob 下架与恢复、并发登录切号竞争及动态工作区版本号 What's New 目录测试，并将热态 Tier 5 套件耗时优化至 60 秒以内。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Completed Round 2 Bluesky AT Protocol adversarial security hardening (M7 Stage 2 R2): enforced strict `lxm` verification on ES256K service-auth JWTs across Ozone, AppView, and Creations reviewer auth while blocking wildcard App Password minting; immediately revoked PDS-takendown/suspended/deleted accounts across both HS256 sessions and live ES256K key resolution (eliminating stale local user DID-document caching); and canonicalized mixed-case NSID authorities across all proxy and privilege gates.",
+            "Closed remaining moderation, media-proxy, and multi-account session isolation gaps: Ozone `modEventTakedown` and `modEventReverseTakedown` now sign and negate per-blob `subjectBlobCids` `!takedown` labels so `/img/*` redacts immediately with HTTP 404; Desktop `ContentHider` enforces forced `no_override` for `!suspend` alongside `!takedown`/`!hide`; client `bsky_create_session` and `bsky_create_account` atomically fence in-memory session commits against `session_epoch` during concurrent account switches.",
+            "Hardened Relay `requestCrawl` to enforce rate-limit and capacity checks before DNS resolution (blocking NXDOMAIN floods) and tightened OAuth/`.well-known` forwarded-host validation to reject forged non-canonical ports and inherit the configured HTTPS scheme."
+          ]
+        },
+        {
+          "type": "changed",
+          "items": [
+            "Expanded Tier 5 adversarial regression coverage across protocol, server, client, and desktop suites (live HTTP 301/302/307/308 redirect SSRF refusal, ES256K privilege/takedown proofs, mixed-case NSIDs, per-blob takedown/restore, mid-flight login race isolation, and dynamic workspace-version What's New verification) while optimizing warm Tier 5 execution under 60 seconds."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.2.2",
     "date": "2026-12-02",
     "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.2.2",

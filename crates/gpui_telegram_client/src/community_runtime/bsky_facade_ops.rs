@@ -398,11 +398,21 @@ impl CommunityClientFacade {
     ) -> Result<CreateAccountOutput> {
         let start_epoch = self.inner.session_epoch.load(Ordering::SeqCst);
         let client = self.atproto_client();
-        let resp = client.create_account(input).await.map_err(TelegramError::from)?;
-        if self.inner.session_epoch.load(Ordering::SeqCst) == start_epoch {
-            if let Some(sess) = client.session() {
-                self.mirror_bsky_session_local(start_epoch, sess).await;
+        let (resp, sess) = client
+            .create_account_detached(input)
+            .await
+            .map_err(TelegramError::from)?;
+        let committed = {
+            let mut guard = self.inner.atproto_session.write();
+            if self.inner.session_epoch.load(Ordering::SeqCst) == start_epoch {
+                *guard = Some(sess.clone());
+                true
+            } else {
+                false
             }
+        };
+        if committed {
+            self.mirror_bsky_session_local(start_epoch, sess).await;
             self.record_last_repo_rev(resp.repo_rev.as_deref());
         }
         Ok(resp.data)
@@ -414,11 +424,21 @@ impl CommunityClientFacade {
     ) -> Result<CreateSessionOutput> {
         let start_epoch = self.inner.session_epoch.load(Ordering::SeqCst);
         let client = self.atproto_client();
-        let resp = client.create_session(input).await.map_err(TelegramError::from)?;
-        if self.inner.session_epoch.load(Ordering::SeqCst) == start_epoch {
-            if let Some(sess) = client.session() {
-                self.mirror_bsky_session_local(start_epoch, sess).await;
+        let (resp, sess) = client
+            .create_session_detached(input)
+            .await
+            .map_err(TelegramError::from)?;
+        let committed = {
+            let mut guard = self.inner.atproto_session.write();
+            if self.inner.session_epoch.load(Ordering::SeqCst) == start_epoch {
+                *guard = Some(sess.clone());
+                true
+            } else {
+                false
             }
+        };
+        if committed {
+            self.mirror_bsky_session_local(start_epoch, sess).await;
             self.record_last_repo_rev(resp.repo_rev.as_deref());
         }
         Ok(resp.data)

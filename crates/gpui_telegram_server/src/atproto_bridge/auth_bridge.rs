@@ -169,15 +169,19 @@ pub async fn atproto_proxy_and_ssrf_middleware(
         .unwrap_or_default()
         .to_owned();
 
-    if Nsid::parse(&nsid).is_err() {
-        return xrpc_err(
-            StatusCode::BAD_REQUEST,
-            "InvalidRequest",
-            format!("invalid XRPC NSID '{nsid}'"),
-        );
-    }
+    let norm = match Nsid::parse(&nsid) {
+        Ok(parsed) => parsed.normalize(),
+        Err(_) => {
+            return xrpc_err(
+                StatusCode::BAD_REQUEST,
+                "InvalidRequest",
+                format!("invalid XRPC NSID '{nsid}'"),
+            );
+        }
+    };
+    let norm_nsid = norm.as_str();
 
-    if is_protected_method(&nsid) {
+    if is_protected_method(norm_nsid) {
         return xrpc_err(
             StatusCode::UNAUTHORIZED,
             "InvalidToken",
@@ -198,7 +202,7 @@ pub async fn atproto_proxy_and_ssrf_middleware(
         return next.run(req).await;
     }
 
-    execute_external_proxy(&state, req, &nsid, &target_did, &service_id).await
+    execute_external_proxy(&state, req, norm_nsid, &target_did, &service_id).await
 }
 
 fn check_strict_did_web_ssrf(target_did: &Did) -> Result<(), String> {
@@ -227,14 +231,18 @@ async fn execute_external_proxy(
     target_did: &Did,
     service_id: &str,
 ) -> Response {
-    if Nsid::parse(nsid).is_err() {
-        return xrpc_err(
-            StatusCode::BAD_REQUEST,
-            "InvalidRequest",
-            format!("invalid XRPC NSID '{nsid}'"),
-        );
-    }
-    if is_protected_method(nsid) {
+    let norm = match Nsid::parse(nsid) {
+        Ok(parsed) => parsed.normalize(),
+        Err(_) => {
+            return xrpc_err(
+                StatusCode::BAD_REQUEST,
+                "InvalidRequest",
+                format!("invalid XRPC NSID '{nsid}'"),
+            );
+        }
+    };
+    let norm_nsid = norm.as_str();
+    if is_protected_method(norm_nsid) {
         return xrpc_err(
             StatusCode::UNAUTHORIZED,
             "InvalidToken",
@@ -383,7 +391,7 @@ async fn execute_external_proxy(
         }
     };
 
-    let viewer = build_viewer_context_if_authed(pds, &parts.headers, target_did.as_str(), nsid);
+    let viewer = build_viewer_context_if_authed(pds, &parts.headers, target_did.as_str(), norm_nsid);
     let target = ResolvedProxyTarget {
         service_did: target_did.clone(),
         service_id: service_id.to_owned(),
@@ -393,7 +401,7 @@ async fn execute_external_proxy(
     match pipethrough_request(
         pds.http_client(),
         &target,
-        nsid,
+        norm_nsid,
         parts.method,
         parts.uri.query(),
         &parts.headers,

@@ -1387,6 +1387,7 @@ fn bsky_label_display_name(val: &str) -> String {
         "!hide" => "Content Hidden".to_string(),
         "!warn" => "Content Warning".to_string(),
         "!takedown" => "Takedown".to_string(),
+        "!suspend" => "Account Suspended".to_string(),
         _ => val.to_string(),
     }
 }
@@ -1396,11 +1397,12 @@ pub fn is_bsky_force_no_override_label(lbl: &BskyPostLabel) -> bool {
     let val = lbl.val.trim();
     lbl.no_override
         || val.eq_ignore_ascii_case("!takedown")
+        || val.eq_ignore_ascii_case("!suspend")
         || val.eq_ignore_ascii_case("!hide")
 }
 
 /// Evaluates all active ATProto/Ozone labels against viewer label preferences and reveal toggles,
-/// selecting the highest-severity decision (`!takedown` > `!hide`/`no_override` > `hide` > `warn`)
+/// selecting the highest-severity decision (`!takedown`/`!suspend` > `!hide`/`no_override` > `hide` > `warn`)
 /// so ordering or `"ignore"`/`"show"` preferences can never bypass forced moderation takedowns.
 pub fn evaluate_bsky_content_hider(
     labels: &[BskyPostLabel],
@@ -1435,7 +1437,9 @@ pub fn evaluate_bsky_content_hider(
             continue;
         }
 
-        let severity: u8 = if val.eq_ignore_ascii_case("!takedown") {
+        let severity: u8 = if val.eq_ignore_ascii_case("!takedown")
+            || val.eq_ignore_ascii_case("!suspend")
+        {
             4
         } else if is_force_no_override {
             3

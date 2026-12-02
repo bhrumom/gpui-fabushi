@@ -377,5 +377,29 @@ async fn t5_p1_8_crawl_rate_limit_and_p2_4_zstd_16mib_decompression_cap() {
         "Expected RelayError::RateLimitExceeded during requestCrawl host burst"
     );
     relay.shutdown();
+
+    // P2-NEW-2: In prod mode (dev_mode = false), NXDOMAIN burst MUST hit RateLimitExceeded BEFORE DNS!
+    let mut prod_cfg = RelayConfig::for_testing(dir.path().join("relay_prod_burst.sqlite"));
+    prod_cfg.dev_mode = false;
+    let prod_relay = RelayService::new(prod_cfg).unwrap();
+    let mut saw_prod_rate_limit = false;
+    for i in 0..12 {
+        match prod_relay
+            .request_crawl_public(&format!("nxdomain-flood-{i}.nonexistent.invalid"))
+            .await
+        {
+            Err(RelayError::RateLimitExceeded(_)) => {
+                saw_prod_rate_limit = true;
+                break;
+            }
+            Err(_) => {}
+            Ok(_) => panic!("NXDOMAIN host should never succeed in prod mode"),
+        }
+    }
+    assert!(
+        saw_prod_rate_limit,
+        "Expected RateLimitExceeded before DNS lookup during prod NXDOMAIN requestCrawl flood"
+    );
+    prod_relay.shutdown();
 }
 

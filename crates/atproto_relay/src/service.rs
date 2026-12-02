@@ -463,16 +463,17 @@ impl RelayService {
         self.max_tracked_hosts.store(max.max(1), Ordering::Relaxed);
     }
 
-    /// Registers an upstream PDS host via public `requestCrawl`, enforcing DNS-SSRF validation
-    /// when `!dev_mode`, bounded tracked-host caps, and a sliding-window burst rate limit.
+    /// Registers an upstream PDS host via public `requestCrawl`, enforcing bounded tracked-host
+    /// caps and sliding-window burst rate limiting BEFORE DNS-SSRF resolution (when `!dev_mode`).
     pub async fn request_crawl_public(&self, hostname: &str) -> RelayResult<HostInfo> {
         let normalized = validate_pds_host(hostname, self.config.dev_mode)?;
         self.ensure_host_allowed(&normalized)?;
+        self.check_and_record_public_crawl_quota(&normalized)?;
         if !self.config.dev_mode && !self.is_in_process_pds_host(&normalized) {
             let probe_url = format!("wss://{normalized}/xrpc/com.atproto.sync.subscribeRepos");
             validate_outbound_url_with_dns(&probe_url, false).await?;
         }
-        self.request_crawl(&normalized)
+        self.register_and_start_crawl(&normalized)
     }
 
     /// Registers an upstream PDS host via authenticated admin `/admin/pds/requestCrawl`.
@@ -486,8 +487,13 @@ impl RelayService {
     pub fn request_crawl(&self, hostname: &str) -> RelayResult<HostInfo> {
         let normalized = validate_pds_host(hostname, self.config.dev_mode)?;
         self.ensure_host_allowed(&normalized)?;
-        let already_tracked = self.store.get_host(&normalized)?.is_some();
-        if !already_tracked && !self.is_in_process_pds_host(&normalized) {
+        self.check_and_record_public_crawl_quota(&normalized)?;
+        self.register_and_start_crawl(&normalized)
+    }
+
+    fn check_and_record_public_crawl_quota(&self, normalized: &str) -> RelayResult<()> {
+        let already_tracked = self.store.get_host(normalized)?.is_some();
+        if !already_tracked && !self.is_in_process_pds_host(normalized) {
             let tracked = self.store.count_hosts()? as usize;
             let cap = self.max_tracked_hosts.load(Ordering::Relaxed);
             if tracked >= cap {
@@ -512,7 +518,7 @@ impl RelayService {
             }
             guard.push_back(now);
         }
-        self.register_and_start_crawl(&normalized)
+        Ok(())
     }
 
     fn register_and_start_crawl(&self, normalized: &str) -> RelayResult<HostInfo> {

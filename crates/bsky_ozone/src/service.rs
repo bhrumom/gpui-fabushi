@@ -345,8 +345,32 @@ impl OzoneService {
                     label_val,
                     false,
                     now.clone(),
-                    exp,
+                    exp.clone(),
                 )?);
+                if let Some(ref cids) = input.subject_blob_cids {
+                    let subj_did = subject_did(&input.subject);
+                    for raw_cid in cids {
+                        let cid_trimmed = raw_cid.trim();
+                        if cid_trimmed.is_empty() {
+                            continue;
+                        }
+                        let parsed_cid = cid_trimmed.parse::<atproto_core::cid::CidV1>().ok();
+                        let blob_uri = match &subj_did {
+                            Some(did) => format!("{did}/{cid_trimmed}"),
+                            None => cid_trimmed.to_owned(),
+                        };
+                        pending_signed_labels.push(sign_label(
+                            &self.inner.config.label_signing_key,
+                            &self.inner.config.service_did,
+                            &blob_uri,
+                            parsed_cid,
+                            "!takedown",
+                            false,
+                            now.clone(),
+                            exp.clone(),
+                        )?);
+                    }
+                }
             }
             ModEvent::ReverseTakedown(_) => {
                 let active = self.query_active_labels(std::slice::from_ref(&subj_uri), &[])?;
@@ -377,6 +401,30 @@ impl OzoneService {
                         now.clone(),
                         None,
                     )?);
+                }
+                if let Some(ref cids) = input.subject_blob_cids {
+                    let subj_did = subject_did(&input.subject);
+                    for raw_cid in cids {
+                        let cid_trimmed = raw_cid.trim();
+                        if cid_trimmed.is_empty() {
+                            continue;
+                        }
+                        let parsed_cid = cid_trimmed.parse::<atproto_core::cid::CidV1>().ok();
+                        let blob_uri = match &subj_did {
+                            Some(did) => format!("{did}/{cid_trimmed}"),
+                            None => cid_trimmed.to_owned(),
+                        };
+                        pending_signed_labels.push(sign_label(
+                            &self.inner.config.label_signing_key,
+                            &self.inner.config.service_did,
+                            &blob_uri,
+                            parsed_cid,
+                            "!takedown",
+                            true,
+                            now.clone(),
+                            None,
+                        )?);
+                    }
                 }
             }
             _ => {}

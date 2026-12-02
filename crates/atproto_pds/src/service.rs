@@ -288,11 +288,25 @@ impl PdsService {
             return Err(PdsError::ExpiredToken("session has been revoked".to_owned()));
         }
         let did = Did::parse(&claims.sub)?;
-        let _acct = self
+        let acct = self
             .inner
             .store
             .get_account_by_did(&did)?
             .ok_or_else(|| PdsError::InvalidToken("account no longer exists".to_owned()))?;
+        match acct.status {
+            Some(AccountStatus::Takendown) => {
+                return Err(PdsError::AccountTakedown(
+                    "Account has been taken down".to_owned(),
+                ));
+            }
+            Some(AccountStatus::Suspended) => {
+                return Err(PdsError::InvalidToken("account is suspended".to_owned()));
+            }
+            Some(AccountStatus::Deleted) => {
+                return Err(PdsError::InvalidToken("account has been deleted".to_owned()));
+            }
+            _ => {}
+        }
         Ok(AuthAccount {
             did,
             scope: claims.scope,
@@ -730,10 +744,19 @@ impl PdsService {
             .store
             .get_account_by_did(&did)?
             .ok_or_else(|| PdsError::InvalidToken("account not found".to_owned()))?;
-        if acct.status == Some(AccountStatus::Takendown) {
-            return Err(PdsError::AccountTakedown(
-                "Account has been taken down".to_owned(),
-            ));
+        match acct.status {
+            Some(AccountStatus::Takendown) => {
+                return Err(PdsError::AccountTakedown(
+                    "Account has been taken down".to_owned(),
+                ));
+            }
+            Some(AccountStatus::Suspended) => {
+                return Err(PdsError::InvalidToken("account is suspended".to_owned()));
+            }
+            Some(AccountStatus::Deleted) => {
+                return Err(PdsError::InvalidToken("account has been deleted".to_owned()));
+            }
+            _ => {}
         }
 
         let scope = if let Some(ref ap_name) = session.app_password_name {
@@ -871,44 +894,51 @@ impl PdsService {
         exp: Option<i64>,
         lxm: Option<&str>,
     ) -> PdsResult<GetServiceAuthOutput> {
-        if let Some(method) = lxm {
-            Nsid::parse(method).map_err(|_| {
-                PdsError::InvalidRequest(format!("invalid lxm NSID '{method}'"))
-            })?;
-            if is_protected_method(method) {
+        let acct = self
+            .inner
+            .store
+            .get_account_by_did(&auth.did)?
+            .ok_or_else(|| PdsError::RepoNotFound(format!("account '{}' not found", auth.did)))?;
+        Self::ensure_repo_active(&acct)?;
+
+        let normalized_lxm = if let Some(method) = lxm {
+            let norm = Nsid::parse(method)
+                .map_err(|_| PdsError::InvalidRequest(format!("invalid lxm NSID '{method}'")))?
+                .normalize();
+            let norm_str = norm.as_str();
+            if is_protected_method(norm_str) {
                 return Err(PdsError::InvalidRequest(format!(
                     "cannot mint service auth token for protected method '{method}'"
                 )));
             }
-            if method.starts_with("tools.ozone.") && auth.scope != SCOPE_ACCESS {
+            if norm_str.starts_with("tools.ozone.") && auth.scope != SCOPE_ACCESS {
                 return Err(PdsError::Forbidden(format!(
                     "app passwords cannot request service auth for Ozone method '{method}'"
                 )));
             }
-            if auth.scope == SCOPE_APP_PASS && is_privileged_lxm(method) {
+            if auth.scope == SCOPE_APP_PASS && is_privileged_lxm(norm_str) {
                 return Err(PdsError::Forbidden(format!(
                     "non-privileged app password cannot request service auth for '{method}'"
                 )));
             }
-        } else if auth.scope == SCOPE_APP_PASS {
+            Some(norm)
+        } else if auth.scope != SCOPE_ACCESS {
             return Err(PdsError::Forbidden(
-                "non-privileged app password must specify lxm for service auth".to_owned(),
+                "app passwords must specify lxm for service auth".to_owned(),
             ));
-        }
+        } else {
+            None
+        };
 
-        let signing_key = self.load_account_signing_key(&auth.did)?;
-        let token = issue_service_auth_jwt(&auth.did, aud, lxm, exp, &signing_key)?;
+        let signing_key = decrypt_signing_key(&acct.signing_key_enc, &self.inner.config.jwt_secret)?;
+        let token = issue_service_auth_jwt(
+            &auth.did,
+            aud,
+            normalized_lxm.as_ref().map(Nsid::as_str),
+            exp,
+            &signing_key,
+        )?;
         Ok(GetServiceAuthOutput { token })
-    }
-
-    /// Loads and decrypts an account's `#atproto` ECDSA signing key.
-    pub(crate) fn load_account_signing_key(&self, did: &Did) -> PdsResult<SigningKey> {
-        let acct = self
-            .inner
-            .store
-            .get_account_by_did(did)?
-            .ok_or_else(|| PdsError::RepoNotFound(format!("account '{did}' not found")))?;
-        decrypt_signing_key(&acct.signing_key_enc, &self.inner.config.jwt_secret)
     }
 
     /// Loads an account's `#atproto` verifying key for signature verification.
@@ -923,11 +953,13 @@ impl PdsService {
 }
 
 fn is_privileged_lxm(method: &str) -> bool {
-    method.starts_with("chat.bsky.")
-        || method.starts_with("com.atproto.server.")
-        || method.starts_with("com.atproto.admin.")
-        || method.starts_with("com.atproto.identity.")
-        || method.starts_with("tools.ozone.")
+    let norm_owned = Nsid::parse(method).ok().map(|n| n.normalize());
+    let m = norm_owned.as_ref().map_or(method, Nsid::as_str);
+    m.starts_with("chat.bsky.")
+        || m.starts_with("com.atproto.server.")
+        || m.starts_with("com.atproto.admin.")
+        || m.starts_with("com.atproto.identity.")
+        || m.starts_with("tools.ozone.")
 }
 
 impl PdsService {
@@ -1721,6 +1753,12 @@ impl PdsService {
         mime_type: &str,
         bytes: &[u8],
     ) -> PdsResult<UploadBlobOutput> {
+        let acct = self
+            .inner
+            .store
+            .get_account_by_did(&auth.did)?
+            .ok_or_else(|| PdsError::RepoNotFound(format!("account '{}' not found", auth.did)))?;
+        Self::ensure_repo_active(&acct)?;
         if bytes.len() as u64 > self.inner.config.blob_upload_limit {
             return Err(PdsError::PayloadTooLarge(format!(
                 "blob size {} exceeds PDS limit {}",

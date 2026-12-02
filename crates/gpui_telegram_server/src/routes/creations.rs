@@ -452,7 +452,11 @@ fn authenticate_creation_reviewer(
         ));
     }
 
-    match state.atproto.ozone.authenticate_header(Some(raw), None) {
+    match state
+        .atproto
+        .ozone
+        .authenticate_header(Some(raw), Some("tools.ozone.moderation.emitEvent"))
+    {
         Ok(caller) => {
             if matches!(
                 caller.role,

@@ -311,6 +311,12 @@ class BlueskyE2EEnv:
                     proc.wait(timeout=2.0)
                 except Exception:
                     pass
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
         try:
             self._tmp_ctx.cleanup()
         except OSError:

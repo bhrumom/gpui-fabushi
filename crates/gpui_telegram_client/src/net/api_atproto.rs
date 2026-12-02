@@ -1827,10 +1827,11 @@ impl AtProtoClient {
         .await
     }
 
-    pub async fn create_account(
+    /// Executes `com.atproto.server.createAccount` without mutating `self.session`.
+    pub async fn create_account_detached(
         &self,
         input: &CreateAccountInput,
-    ) -> Result<XrpcResponse<CreateAccountOutput>, AtProtoApiError> {
+    ) -> Result<(XrpcResponse<CreateAccountOutput>, AtProtoSessionState), AtProtoApiError> {
         let resp: XrpcResponse<CreateAccountOutput> = self
             .xrpc_procedure(
                 "com.atproto.server.createAccount",
@@ -1839,7 +1840,7 @@ impl AtProtoClient {
                 None,
             )
             .await?;
-        self.set_session(Some(AtProtoSessionState {
+        let sess = AtProtoSessionState {
             did: resp.data.did.clone(),
             handle: resp.data.handle.clone(),
             access_jwt: resp.data.access_jwt.clone(),
@@ -1849,14 +1850,24 @@ impl AtProtoClient {
             status: None,
             last_repo_rev: resp.repo_rev.clone(),
             is_app_password: false,
-        }));
+        };
+        Ok((resp, sess))
+    }
+
+    pub async fn create_account(
+        &self,
+        input: &CreateAccountInput,
+    ) -> Result<XrpcResponse<CreateAccountOutput>, AtProtoApiError> {
+        let (resp, sess) = self.create_account_detached(input).await?;
+        self.set_session(Some(sess));
         Ok(resp)
     }
 
-    pub async fn create_session(
+    /// Executes `com.atproto.server.createSession` without mutating `self.session`.
+    pub async fn create_session_detached(
         &self,
         input: &CreateSessionInput,
-    ) -> Result<XrpcResponse<CreateSessionOutput>, AtProtoApiError> {
+    ) -> Result<(XrpcResponse<CreateSessionOutput>, AtProtoSessionState), AtProtoApiError> {
         let resp: XrpcResponse<CreateSessionOutput> = self
             .xrpc_procedure(
                 "com.atproto.server.createSession",
@@ -1869,7 +1880,7 @@ impl AtProtoClient {
             && input.password.as_bytes().get(4) == Some(&b'-')
             && input.password.as_bytes().get(9) == Some(&b'-')
             && input.password.as_bytes().get(14) == Some(&b'-');
-        self.set_session(Some(AtProtoSessionState {
+        let sess = AtProtoSessionState {
             did: resp.data.did.clone(),
             handle: resp.data.handle.clone(),
             access_jwt: resp.data.access_jwt.clone(),
@@ -1879,7 +1890,16 @@ impl AtProtoClient {
             status: resp.data.status,
             last_repo_rev: resp.repo_rev.clone(),
             is_app_password: is_app_pass,
-        }));
+        };
+        Ok((resp, sess))
+    }
+
+    pub async fn create_session(
+        &self,
+        input: &CreateSessionInput,
+    ) -> Result<XrpcResponse<CreateSessionOutput>, AtProtoApiError> {
+        let (resp, sess) = self.create_session_detached(input).await?;
+        self.set_session(Some(sess));
         Ok(resp)
     }
 

@@ -126,9 +126,11 @@ pub async fn proxy_catchall(
     headers: HeaderMap,
     body: Bytes,
 ) -> PdsResult<Response> {
-    atproto_core::syntax::Nsid::parse(&nsid)
-        .map_err(|_| PdsError::InvalidRequest(format!("invalid XRPC NSID '{nsid}'")))?;
-    if is_protected_method(&nsid) {
+    let norm = atproto_core::syntax::Nsid::parse(&nsid)
+        .map_err(|_| PdsError::InvalidRequest(format!("invalid XRPC NSID '{nsid}'")))?
+        .normalize();
+    let norm_nsid = norm.as_str();
+    if is_protected_method(norm_nsid) {
         return Err(PdsError::InvalidToken(format!(
             "method '{nsid}' is protected and cannot be proxied"
         )));
@@ -141,7 +143,7 @@ pub async fn proxy_catchall(
     let target = resolve_proxy_target(
         pds.config(),
         pds.http_client(),
-        &nsid,
+        norm_nsid,
         proxy_header,
         |did| pds.get_did_document(did),
     )
@@ -154,7 +156,7 @@ pub async fn proxy_catchall(
         let token = extract_bearer_token(Some(auth_raw))?;
         let auth = pds.authenticate_access_token(token)?;
         let aud = target.service_did.as_str();
-        Some(pds.build_proxy_viewer_context(&auth, aud, &nsid)?)
+        Some(pds.build_proxy_viewer_context(&auth, aud, norm_nsid)?)
     } else {
         None
     };
@@ -162,7 +164,7 @@ pub async fn proxy_catchall(
     pipethrough_request(
         pds.http_client(),
         &target,
-        &nsid,
+        norm_nsid,
         method,
         uri.query(),
         &headers,

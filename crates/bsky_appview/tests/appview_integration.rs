@@ -2354,3 +2354,64 @@ async fn t5_p2_3_remote_feedgen_never_receives_raw_hs256_token_and_ssrf_blocked(
     fg_handle.abort();
 }
 
+#[tokio::test]
+async fn t5_r2_appview_strict_lxm_rejects_wildcard_and_mismatch() {
+    let dir = TempDir::new().unwrap();
+    let secret = b"appview-r2-lxm-secret".to_vec();
+    let (svc, base, _av_handle) =
+        spawn_appview(dir.path(), "did:web:appview-r2.test", Some(secret)).await;
+    let alice = TestActor::new("did:plc:r2av1111111111111111111", "alice.r2.test");
+    let alice_vk = alice.key.verifying_key();
+    let alice_did = alice.did.clone();
+    svc.set_auth_resolver(std::sync::Arc::new(move |did: &Did| {
+        if *did == alice_did {
+            Some(alice_vk.clone())
+        } else {
+            None
+        }
+    }));
+
+    let client = Client::new();
+    let aud = "did:web:appview-r2.test#bsky_appview";
+    let wildcard_jwt =
+        atproto_pds::jwt::issue_service_auth_jwt(&alice.did, aud, None, None, &alice.key).unwrap();
+    let wrong_lxm_jwt = alice.service_jwt(aud, Some("app.bsky.actor.getProfile"));
+    let exact_lxm_jwt = alice.service_jwt(aud, Some("app.bsky.feed.getTimeline"));
+
+    let r_wild = client
+        .get(format!("{base}/xrpc/app.bsky.feed.getTimeline"))
+        .header("Authorization", format!("Bearer {wildcard_jwt}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        r_wild.status(),
+        401,
+        "Wildcard (lxm=None) ES256K JWT MUST be rejected 401 on AppView getTimeline"
+    );
+
+    let r_wrong = client
+        .get(format!("{base}/xrpc/app.bsky.feed.getTimeline"))
+        .header("Authorization", format!("Bearer {wrong_lxm_jwt}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        r_wrong.status(),
+        401,
+        "Mismatched lxm ES256K JWT MUST be rejected 401 on AppView getTimeline"
+    );
+
+    let r_ok = client
+        .get(format!("{base}/xrpc/app.bsky.feed.getTimeline"))
+        .header("Authorization", format!("Bearer {exact_lxm_jwt}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        r_ok.status(),
+        200,
+        "Exact matching lxm ES256K JWT should succeed 200 on AppView getTimeline"
+    );
+}
+

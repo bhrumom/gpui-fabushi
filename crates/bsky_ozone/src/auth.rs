@@ -202,22 +202,16 @@ impl OzoneAuthRegistry {
                         "unable to resolve verifying key for '{iss_did}'"
                     ))
                 })?;
-                let claims = verify_service_auth_jwt(token, None, None, &vk).map_err(|e| match e {
-                    PdsError::ExpiredToken(m) => OzoneError::ExpiredToken(m),
-                    other => OzoneError::InvalidToken(other.to_string()),
-                })?;
+                let claims =
+                    verify_service_auth_jwt(token, None, expected_lxm, &vk).map_err(|e| match e {
+                        PdsError::ExpiredToken(m) => OzoneError::ExpiredToken(m),
+                        other => OzoneError::InvalidToken(other.to_string()),
+                    })?;
                 let expected_frag = format!("{}#atproto_labeler", service_did.as_str());
                 if claims.aud != service_did.as_str() && claims.aud != expected_frag {
                     return Err(OzoneError::InvalidToken(format!(
                         "service auth aud '{}' does not match '{}'",
                         claims.aud, service_did
-                    )));
-                }
-                if let (Some(expected), Some(actual)) = (expected_lxm, claims.lxm.as_deref())
-                    && actual != expected
-                {
-                    return Err(OzoneError::InvalidToken(format!(
-                        "service auth lxm '{actual}' does not match expected '{expected}'"
                     )));
                 }
                 Ok(iss_did)

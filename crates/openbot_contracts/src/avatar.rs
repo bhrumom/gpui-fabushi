@@ -143,58 +143,58 @@ impl EngineShapeId {
 
     pub const fn semantic_alias(self) -> &'static str {
         match self {
-            Self::Cercle => "moon",
-            Self::Galet => "bodhi",
-            Self::Squircle => "lotus",
-            Self::Capsule => "ruyi",
-            Self::Triangle => "mani",
-            Self::Hexagone => "zenhill",
+            Self::Cercle => "daisy",
+            Self::Galet => "lemon",
+            Self::Squircle => "blossom",
+            Self::Capsule => "persimmon",
+            Self::Triangle => "peach",
+            Self::Hexagone => "apple",
             Self::Nuage => "clover",
-            Self::Goutte => "dew",
-            Self::Carre => "lamp",
-            Self::Losange => "spark",
-            Self::Pentagone => "conch",
-            Self::Fantome => "sprout",
-            Self::Meduse => "canopy",
-            Self::Poulpe => "birdie",
+            Self::Goutte => "fig",
+            Self::Carre => "strawberry",
+            Self::Losange => "lotus",
+            Self::Pentagone => "tulip",
+            Self::Fantome => "pear",
+            Self::Meduse => "bellflower",
+            Self::Poulpe => "pomegranate",
         }
     }
 
     pub const fn label_zh(self) -> &'static str {
         match self {
-            Self::Cercle => "柔月华",
-            Self::Galet => "菩提心叶",
-            Self::Squircle => "心莲",
-            Self::Capsule => "如意祥云",
-            Self::Triangle => "摩尼宝珠",
-            Self::Hexagone => "须弥安丘",
-            Self::Nuage => "四叶曼陀罗",
-            Self::Goutte => "甘露滴",
-            Self::Carre => "无尽暖灯",
-            Self::Losange => "慧光星",
-            Self::Pentagone => "妙音贝",
-            Self::Fantome => "善根芽",
-            Self::Meduse => "清凉宝伞",
-            Self::Poulpe => "妙音小鸟",
+            Self::Cercle => "太阳花",
+            Self::Galet => "小柠檬",
+            Self::Squircle => "樱花",
+            Self::Capsule => "甜柿",
+            Self::Triangle => "水蜜桃",
+            Self::Hexagone => "苹果",
+            Self::Nuage => "四叶花",
+            Self::Goutte => "无花果",
+            Self::Carre => "小草莓",
+            Self::Losange => "莲花",
+            Self::Pentagone => "郁金香",
+            Self::Fantome => "甜雪梨",
+            Self::Meduse => "风铃花",
+            Self::Poulpe => "小石榴",
         }
     }
 
     pub const fn label_en(self) -> &'static str {
         match self {
-            Self::Cercle => "Moon Halo",
-            Self::Galet => "Bodhi Leaf",
-            Self::Squircle => "Soft Lotus",
-            Self::Capsule => "Ruyi Cloud",
-            Self::Triangle => "Mani Jewel",
-            Self::Hexagone => "Zen Hill",
+            Self::Cercle => "Sunny Daisy",
+            Self::Galet => "Sunny Lemon",
+            Self::Squircle => "Cherry Blossom",
+            Self::Capsule => "Sweet Persimmon",
+            Self::Triangle => "Sweet Peach",
+            Self::Hexagone => "Crisp Apple",
             Self::Nuage => "Clover Bloom",
-            Self::Goutte => "Amrita Dew",
-            Self::Carre => "Endless Lamp",
-            Self::Losange => "Indra Spark",
-            Self::Pentagone => "Conch Shell",
-            Self::Fantome => "Bodhi Sprout",
-            Self::Meduse => "Cozy Canopy",
-            Self::Poulpe => "Sweet Birdie",
+            Self::Goutte => "Sweet Fig",
+            Self::Carre => "Sweet Berry",
+            Self::Losange => "Lotus Bloom",
+            Self::Pentagone => "Tulip Bloom",
+            Self::Fantome => "Cozy Pear",
+            Self::Meduse => "Bellflower",
+            Self::Poulpe => "Pomegranate",
         }
     }
 
@@ -219,7 +219,7 @@ impl EngineShapeId {
 }
 
 /// 13 brand-supported silhouettes (`Exclude<ShapeId, "goutte">`).
-/// Wire IDs remain backward-compatible while visual silhouettes & labels use original Fabushi forms.
+/// Wire IDs remain backward-compatible while visual silhouettes & labels use original Flower & Fruit forms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum BloubShape {
@@ -273,87 +273,89 @@ impl BloubShape {
         }
     }
 
-    /// Semantic alias for each original Fabushi sutra-inspired avatar silhouette.
+    /// Semantic alias for each original Flower & Fruit avatar silhouette.
     pub const fn semantic_alias(self) -> &'static str {
         match self {
-            Self::Cercle => "moon",
-            Self::Galet => "bodhi",
-            Self::Squircle => "lotus",
-            Self::Capsule => "ruyi",
-            Self::Triangle => "mani",
-            Self::Hexagone => "zenhill",
+            Self::Cercle => "daisy",
+            Self::Galet => "lemon",
+            Self::Squircle => "blossom",
+            Self::Capsule => "persimmon",
+            Self::Triangle => "peach",
+            Self::Hexagone => "apple",
             Self::Nuage => "clover",
-            Self::Carre => "lamp",
-            Self::Losange => "spark",
-            Self::Pentagone => "conch",
-            Self::Fantome => "sprout",
-            Self::Meduse => "canopy",
-            Self::Poulpe => "birdie",
+            Self::Carre => "strawberry",
+            Self::Losange => "lotus",
+            Self::Pentagone => "tulip",
+            Self::Fantome => "pear",
+            Self::Meduse => "bellflower",
+            Self::Poulpe => "pomegranate",
         }
     }
 
     pub const fn label_zh(self) -> &'static str {
         match self {
-            Self::Cercle => "柔月华",
-            Self::Galet => "菩提心叶",
-            Self::Squircle => "心莲",
-            Self::Capsule => "如意祥云",
-            Self::Triangle => "摩尼宝珠",
-            Self::Hexagone => "须弥安丘",
-            Self::Nuage => "四叶曼陀罗",
-            Self::Carre => "无尽暖灯",
-            Self::Losange => "慧光星",
-            Self::Pentagone => "妙音贝",
-            Self::Fantome => "善根芽",
-            Self::Meduse => "清凉宝伞",
-            Self::Poulpe => "妙音小鸟",
+            Self::Cercle => "太阳花",
+            Self::Galet => "小柠檬",
+            Self::Squircle => "樱花",
+            Self::Capsule => "甜柿",
+            Self::Triangle => "水蜜桃",
+            Self::Hexagone => "苹果",
+            Self::Nuage => "四叶花",
+            Self::Carre => "小草莓",
+            Self::Losange => "莲花",
+            Self::Pentagone => "郁金香",
+            Self::Fantome => "甜雪梨",
+            Self::Meduse => "风铃花",
+            Self::Poulpe => "小石榴",
         }
     }
 
     pub const fn label_en(self) -> &'static str {
         match self {
-            Self::Cercle => "Moon Halo",
-            Self::Galet => "Bodhi Leaf",
-            Self::Squircle => "Soft Lotus",
-            Self::Capsule => "Ruyi Cloud",
-            Self::Triangle => "Mani Jewel",
-            Self::Hexagone => "Zen Hill",
+            Self::Cercle => "Sunny Daisy",
+            Self::Galet => "Sunny Lemon",
+            Self::Squircle => "Cherry Blossom",
+            Self::Capsule => "Sweet Persimmon",
+            Self::Triangle => "Sweet Peach",
+            Self::Hexagone => "Crisp Apple",
             Self::Nuage => "Clover Bloom",
-            Self::Carre => "Endless Lamp",
-            Self::Losange => "Indra Spark",
-            Self::Pentagone => "Conch Shell",
-            Self::Fantome => "Bodhi Sprout",
-            Self::Meduse => "Cozy Canopy",
-            Self::Poulpe => "Sweet Birdie",
+            Self::Carre => "Sweet Berry",
+            Self::Losange => "Lotus Bloom",
+            Self::Pentagone => "Tulip Bloom",
+            Self::Fantome => "Cozy Pear",
+            Self::Meduse => "Bellflower",
+            Self::Poulpe => "Pomegranate",
         }
     }
 
     pub fn parse(raw: &str) -> Option<Self> {
         let lower = raw.trim().to_ascii_lowercase();
         match lower.as_str() {
-            "cercle" | "moon" | "moon_halo" | "moon-halo" | "halo" => Some(Self::Cercle),
-            "galet" | "bodhi" | "bodhi_leaf" | "bodhi-leaf" | "leaf" => Some(Self::Galet),
-            "squircle" | "lotus" | "soft_lotus" | "soft-lotus" | "blossom" => Some(Self::Squircle),
-            "capsule" | "ruyi" | "ruyi_cloud" | "ruyi-cloud" | "auspicious_cloud" => {
-                Some(Self::Capsule)
-            }
-            "triangle" | "mani" | "mani_jewel" | "mani-jewel" | "jewel" | "pearl" => {
-                Some(Self::Triangle)
-            }
-            "hexagone" | "zenhill" | "zen_hill" | "zen-hill" | "hill" | "meru" => {
-                Some(Self::Hexagone)
-            }
+            "cercle" | "daisy" | "sunny_daisy" | "sunny-daisy" | "sunflower" | "moon"
+            | "moon_halo" | "moon-halo" | "halo" => Some(Self::Cercle),
+            "galet" | "lemon" | "sunny_lemon" | "sunny-lemon" | "citrus" | "bodhi"
+            | "bodhi_leaf" | "bodhi-leaf" | "leaf" => Some(Self::Galet),
+            "squircle" | "blossom" | "cherry_blossom" | "cherry-blossom" | "sakura"
+            | "soft_lotus" | "soft-lotus" => Some(Self::Squircle),
+            "capsule" | "persimmon" | "sweet_persimmon" | "sweet-persimmon" | "tangerine"
+            | "ruyi" | "ruyi_cloud" | "ruyi-cloud" | "auspicious_cloud" => Some(Self::Capsule),
+            "triangle" | "peach" | "sweet_peach" | "sweet-peach" | "mani" | "mani_jewel"
+            | "mani-jewel" | "jewel" | "pearl" => Some(Self::Triangle),
+            "hexagone" | "apple" | "crisp_apple" | "crisp-apple" | "zenhill" | "zen_hill"
+            | "zen-hill" | "hill" | "meru" => Some(Self::Hexagone),
             "nuage" | "clover" | "clover_bloom" | "clover-bloom" | "mandarava" => Some(Self::Nuage),
-            "carre" | "lamp" | "endless_lamp" | "endless-lamp" | "lantern" => Some(Self::Carre),
-            "losange" | "spark" | "indra_spark" | "indra-spark" | "star" => Some(Self::Losange),
-            "pentagone" | "conch" | "conch_shell" | "conch-shell" | "shell" => {
-                Some(Self::Pentagone)
-            }
-            "fantome" | "sprout" | "bodhi_sprout" | "bodhi-sprout" | "seed" => Some(Self::Fantome),
-            "meduse" | "canopy" | "cozy_canopy" | "cozy-canopy" | "parasol" => Some(Self::Meduse),
-            "poulpe" | "birdie" | "sweet_birdie" | "sweet-birdie" | "kalavinka" | "bird" => {
-                Some(Self::Poulpe)
-            }
+            "carre" | "strawberry" | "sweet_berry" | "sweet-berry" | "berry" | "lamp"
+            | "endless_lamp" | "endless-lamp" | "lantern" => Some(Self::Carre),
+            "losange" | "lotus" | "lotus_bloom" | "lotus-bloom" | "spark" | "indra_spark"
+            | "indra-spark" | "star" => Some(Self::Losange),
+            "pentagone" | "tulip" | "tulip_bloom" | "tulip-bloom" | "conch" | "conch_shell"
+            | "conch-shell" | "shell" => Some(Self::Pentagone),
+            "fantome" | "pear" | "cozy_pear" | "cozy-pear" | "sprout" | "bodhi_sprout"
+            | "bodhi-sprout" | "seed" => Some(Self::Fantome),
+            "meduse" | "bellflower" | "bell_flower" | "bell-flower" | "canopy" | "cozy_canopy"
+            | "cozy-canopy" | "parasol" => Some(Self::Meduse),
+            "poulpe" | "pomegranate" | "birdie" | "sweet_birdie" | "sweet-birdie" | "kalavinka"
+            | "bird" => Some(Self::Poulpe),
             _ => None,
         }
     }
@@ -1096,9 +1098,9 @@ static FLAT_SEED_RE: LazyLock<Regex> =
 pub fn named_silhouette(seed: &str) -> Option<BloubShape> {
     let caps = NAMED_SILHOUETTE_SEED_RE.captures(seed)?;
     match caps.get(1)?.as_str() {
-        "fantome" | "sprout" => Some(BloubShape::Fantome),
-        "meduse" | "canopy" => Some(BloubShape::Meduse),
-        "poulpe" | "birdie" => Some(BloubShape::Poulpe),
+        "fantome" | "pear" | "sprout" => Some(BloubShape::Fantome),
+        "meduse" | "bellflower" | "canopy" => Some(BloubShape::Meduse),
+        "poulpe" | "pomegranate" | "birdie" => Some(BloubShape::Poulpe),
         _ => None,
     }
 }

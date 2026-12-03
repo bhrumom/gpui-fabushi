@@ -553,23 +553,23 @@ pub const OPENBOT_PLUSH_AVATAR_PRESETS: [(&str, &str); 10] = [
     ("plush:malu", "Malu"),
     ("plush:yoshi", "Yoshi"),
     ("plush:fred", "Fred"),
-    ("plush:squircle", "Soft Lotus"),
+    ("plush:squircle", "Cherry Blossom"),
     ("plush:nuage", "Clover Bloom"),
-    ("plush:fantome", "Bodhi Sprout"),
-    ("plush:poulpe", "Sweet Birdie"),
+    ("plush:fantome", "Cozy Pear"),
+    ("plush:poulpe", "Pomegranate"),
 ];
 
 /// Curated Fabushi flat parametric avatar specs (`bloub:*`) shared by the Create Bot
 /// dialog and Bot Inspector avatar editor.
 pub const OPENBOT_BLOUB_AVATAR_PRESETS: [(&str, &str); 8] = [
-    ("bloub:squircle", "Soft Lotus"),
-    ("bloub:cercle", "Moon Halo"),
-    ("bloub:galet", "Bodhi Leaf"),
+    ("bloub:squircle", "Cherry Blossom"),
+    ("bloub:cercle", "Sunny Daisy"),
+    ("bloub:galet", "Sunny Lemon"),
     ("bloub:nuage", "Clover Bloom"),
-    ("bloub:hexagone", "Zen Hill"),
-    ("bloub:fantome", "Bodhi Sprout"),
-    ("bloub:meduse", "Cozy Canopy"),
-    ("bloub:poulpe", "Sweet Birdie"),
+    ("bloub:hexagone", "Crisp Apple"),
+    ("bloub:fantome", "Cozy Pear"),
+    ("bloub:meduse", "Bellflower"),
+    ("bloub:poulpe", "Pomegranate"),
 ];
 
 #[allow(clippy::too_many_arguments)]

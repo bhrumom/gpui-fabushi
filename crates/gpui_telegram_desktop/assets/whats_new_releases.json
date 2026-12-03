@@ -1,5 +1,34 @@
 [
   {
+    "version": "2.2.5",
+    "date": "2026-12-03",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.2.5",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "changed",
+          "items": [
+            "全面焕新全部 Bot 与社区头像为原创「花果」毛绒外形并升级长毛绒安哥拉毛质感：推出 6 款花朵（樱花、太阳花、四叶花、莲花、郁金香、风铃花）与 7 款可选水果（水蜜桃、苹果、甜柿、小柠檬、小草莓、甜雪梨、小石榴，另含内部隐藏款无花果），同步重制全部 39 个 3D 毛绒贴图、6 款 Crew 预设吉祥物、10 款服务器外形图标、8 款默认樱花服务器徽标、加载吉祥物与 2D 矢量轮廓。",
+            "完整保留原有 3D 渲染着色曲线（`tint_ramp`）、18 种配色、16 种灵动表情、眼球跟随/眨眼/呼吸动画及历史账号头像种子与线协议兼容，同时补齐花果语义别名、中英文名称与全部 14 种轮廓 × 16 种表情的极限视角零裁剪校验。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "changed",
+          "items": [
+            "Redesigned all Bot and community avatar shapes into original Flower & Fruit plush silhouettes with upgraded silky long-pile backlit angora fur texture: 6 flowers (Cherry Blossom, Sunny Daisy, Clover Bloom, Lotus Bloom, Tulip Bloom, Bellflower) and 7 selectable fruits (Sweet Peach, Crisp Apple, Sweet Persimmon, Sunny Lemon, Sweet Berry, Cozy Pear, Pomegranate, plus internal Sweet Fig), refreshing all 39 bundled 3D plush textures, 6 crew mascots, 10 server appearance icons, 8 automatic Cherry Blossom server logos, the lilac loading mascot, and 2D vector fallbacks.",
+            "Preserved the exact plush `tint_ramp`, 18 color choices, 16 eye expressions, 3D gaze/blink/breathing animations, and full backward compatibility for existing seeds and wire IDs while updating bilingual labels, semantic aliases, crew colliders, and verified zero eye clipping across all 14 shapes × 16 expressions."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.2.4",
     "date": "2026-12-02",
     "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.2.4",

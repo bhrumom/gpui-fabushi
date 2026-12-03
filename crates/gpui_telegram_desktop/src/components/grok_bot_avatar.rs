@@ -859,21 +859,21 @@ fn normalized_shape_cache() -> &'static [Vec<PathCmd>; 8] {
     static SHAPES: OnceLock<[Vec<PathCmd>; 8]> = OnceLock::new();
     SHAPES.get_or_init(|| {
         [
-            // blob -> 柔月华 (Moon Halo)
+            // blob -> 太阳花 (Sunny Daisy)
             normalize_artifact_commands(build_original_silhouette_commands(EngineShapeId::Cercle)),
-            // pebble -> 菩提心叶 (Bodhi Leaf)
+            // pebble -> 小柠檬 (Sunny Lemon)
             normalize_artifact_commands(build_original_silhouette_commands(EngineShapeId::Galet)),
-            // squircle -> 心莲 (Soft Lotus)
+            // squircle -> 樱花 (Cherry Blossom)
             normalize_artifact_commands(build_original_silhouette_commands(EngineShapeId::Squircle)),
-            // tablet -> 如意祥云 (Ruyi Cloud)
+            // tablet -> 甜柿 (Sweet Persimmon)
             normalize_artifact_commands(build_original_silhouette_commands(EngineShapeId::Capsule)),
-            // wedge -> 摩尼宝珠 (Mani Jewel)
+            // wedge -> 水蜜桃 (Sweet Peach)
             normalize_artifact_commands(build_original_silhouette_commands(EngineShapeId::Triangle)),
-            // hex -> 须弥安丘 (Zen Hill)
+            // hex -> 苹果 (Crisp Apple)
             normalize_artifact_commands(build_original_silhouette_commands(EngineShapeId::Hexagone)),
-            // cloud -> 四叶曼陀罗 (Clover Bloom)
+            // cloud -> 四叶花 (Clover Bloom)
             normalize_artifact_commands(build_original_silhouette_commands(EngineShapeId::Nuage)),
-            // teardrop -> 甘露滴 (Amrita Dew)
+            // teardrop -> 无花果 (Sweet Fig)
             normalize_artifact_commands(build_original_silhouette_commands(EngineShapeId::Goutte)),
         ]
     })

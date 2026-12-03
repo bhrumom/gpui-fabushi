@@ -152,7 +152,7 @@ fn fnv1a_utf16_and_bloub_avatar_parity() {
 }
 
 #[test]
-fn original_sutra_shape_aliases_and_labels_roundtrip() {
+fn original_flower_fruit_shape_aliases_and_labels_roundtrip() {
     use openbot_contracts::avatar::EngineShapeId;
     use std::collections::HashSet;
 
@@ -170,22 +170,28 @@ fn original_sutra_shape_aliases_and_labels_roundtrip() {
         assert_eq!(BloubShape::parse(&alias.to_ascii_uppercase()), Some(shape));
     }
 
-    // Internal hidden Amrita Dew (`goutte` / `dew`) must remain excluded from BloubShape
-    assert_eq!(EngineShapeId::Goutte.semantic_alias(), "dew");
-    assert_eq!(EngineShapeId::Goutte.label_zh(), "甘露滴");
-    assert_eq!(EngineShapeId::Goutte.label_en(), "Amrita Dew");
+    // Internal hidden Sweet Fig (`goutte` / `fig`) must remain excluded from BloubShape
+    assert_eq!(EngineShapeId::Goutte.semantic_alias(), "fig");
+    assert_eq!(EngineShapeId::Goutte.label_zh(), "无花果");
+    assert_eq!(EngineShapeId::Goutte.label_en(), "Sweet Fig");
     assert_eq!(EngineShapeId::Goutte.to_supported(), None);
     assert_eq!(BloubShape::parse("goutte"), None);
+    assert_eq!(BloubShape::parse("fig"), None);
     assert_eq!(BloubShape::parse("dew"), None);
 
-    // Semantic named silhouette seed overrides (`:sprout:face:`, `:canopy:face:`, `:birdie:flat:`)
-    let sprout = bloub_avatar_profile("agent-1:sprout:face:0", None, None);
-    assert_eq!(sprout.shape, BloubShape::Fantome);
-    let canopy = bloub_avatar_profile("agent-1:canopy:face:0", None, None);
-    assert_eq!(canopy.shape, BloubShape::Meduse);
-    let birdie = bloub_avatar_profile("agent-1:birdie:flat:0", None, None);
-    assert_eq!(birdie.shape, BloubShape::Poulpe);
-    assert_eq!(avatar_style_for_seed("agent-1:birdie:flat:0"), AvatarStyle::Flat);
+    // Semantic named silhouette seed overrides (`:pear:face:`, `:bellflower:face:`, `:pomegranate:flat:`)
+    let pear = bloub_avatar_profile("agent-1:pear:face:0", None, None);
+    assert_eq!(pear.shape, BloubShape::Fantome);
+    let bell = bloub_avatar_profile("agent-1:bellflower:face:0", None, None);
+    assert_eq!(bell.shape, BloubShape::Meduse);
+    let pome = bloub_avatar_profile("agent-1:pomegranate:flat:0", None, None);
+    assert_eq!(pome.shape, BloubShape::Poulpe);
+    assert_eq!(avatar_style_for_seed("agent-1:pomegranate:flat:0"), AvatarStyle::Flat);
+
+    // Backward-compatible legacy named silhouette seeds also resolve cleanly
+    assert_eq!(bloub_avatar_profile("agent-1:sprout:face:0", None, None).shape, BloubShape::Fantome);
+    assert_eq!(bloub_avatar_profile("agent-1:canopy:face:0", None, None).shape, BloubShape::Meduse);
+    assert_eq!(bloub_avatar_profile("agent-1:birdie:flat:0", None, None).shape, BloubShape::Poulpe);
 }
 
 #[test]

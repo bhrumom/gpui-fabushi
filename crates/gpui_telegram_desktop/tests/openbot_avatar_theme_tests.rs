@@ -67,16 +67,19 @@ fn encode_minimal_4frame_gif() -> Vec<u8> {
 
 #[test]
 fn ob_f03_parametric_bloub_geometry_expressions_states_and_gaze() {
-    // Golden radii checks for original Fabushi sutra-inspired silhouettes
-    let tri = engine_shape_radii(EngineShapeId::Triangle); // Mani Jewel
-    assert!((tri[0] - 0.8805).abs() < 1e-4);
-    assert!((tri[1] - 0.9037).abs() < 1e-4);
-    assert!((tri[48] - 1.047).abs() < 1e-3); // top pearl apex
-    let ruyi = engine_shape_radii(EngineShapeId::Capsule); // Ruyi Cloud
-    assert!((ruyi[0] - 1.016).abs() < 1e-4);
-    assert!(ruyi[0] > ruyi[16], "Ruyi Cloud should be wider horizontally than vertically");
+    // Golden radii checks for original Flower & Fruit silhouettes
+    let peach = engine_shape_radii(EngineShapeId::Triangle); // Sweet Peach
+    assert!((peach[0] - 0.9914).abs() < 1e-4);
+    assert!((peach[1] - 1.007).abs() < 1e-4);
+    assert!((peach[48] - 0.986).abs() < 1e-3); // soft peach peak
+    let persimmon = engine_shape_radii(EngineShapeId::Capsule); // Sweet Persimmon
+    assert!((persimmon[0] - 1.0063).abs() < 1e-4);
+    assert!(
+        persimmon[0] > persimmon[16],
+        "Sweet Persimmon should be wider horizontally than vertically"
+    );
 
-    // Seed resolution, empty seed "", goutte index-7 remap, and explicit --shape goutte/dew rejection
+    // Seed resolution, empty seed "", goutte index-7 remap, and explicit --shape goutte/fig rejection
     let d_std = evaluate_avatar_spec(&AvatarEvalRequest {
         seed: "agent-1".to_string(),
         style: Some("flat".to_string()),
@@ -97,12 +100,13 @@ fn ob_f03_parametric_bloub_geometry_expressions_states_and_gaze() {
 
     // Semantic aliases resolve to their canonical backward-compatible wire shapes
     for (alias, wire) in [
-        ("lotus", "squircle"),
-        ("moon", "cercle"),
-        ("bodhi", "galet"),
-        ("sprout", "fantome"),
-        ("canopy", "meduse"),
-        ("birdie", "poulpe"),
+        ("blossom", "squircle"),
+        ("daisy", "cercle"),
+        ("lemon", "galet"),
+        ("lotus", "losange"),
+        ("pear", "fantome"),
+        ("bellflower", "meduse"),
+        ("pomegranate", "poulpe"),
     ] {
         let ev = evaluate_avatar_spec(&AvatarEvalRequest {
             seed: "agent-1".to_string(),
@@ -131,7 +135,7 @@ fn ob_f03_parametric_bloub_geometry_expressions_states_and_gaze() {
     assert_eq!(d_remap.profile.expression, "timide");
     assert_eq!(d_remap.profile.color, "#f0b429");
 
-    for rejected in ["goutte", "dew"] {
+    for rejected in ["goutte", "fig", "dew"] {
         assert!(
             evaluate_avatar_spec(&AvatarEvalRequest {
                 seed: "agent-1".to_string(),

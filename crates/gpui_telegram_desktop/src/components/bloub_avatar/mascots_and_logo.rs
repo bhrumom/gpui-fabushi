@@ -66,45 +66,45 @@ impl ServerAppearanceShape {
 
     pub const fn semantic_alias(self) -> &'static str {
         match self {
-            Self::Squircle => "lotus",
-            Self::Cercle => "moon",
-            Self::Galet => "bodhi",
-            Self::Capsule => "ruyi",
-            Self::Carre => "lamp",
-            Self::Losange => "spark",
-            Self::Triangle => "mani",
-            Self::Pentagone => "conch",
-            Self::Hexagone => "zenhill",
+            Self::Squircle => "blossom",
+            Self::Cercle => "daisy",
+            Self::Galet => "lemon",
+            Self::Capsule => "persimmon",
+            Self::Carre => "strawberry",
+            Self::Losange => "lotus",
+            Self::Triangle => "peach",
+            Self::Pentagone => "tulip",
+            Self::Hexagone => "apple",
             Self::Nuage => "clover",
         }
     }
 
     pub const fn label_zh(self) -> &'static str {
         match self {
-            Self::Squircle => "心莲",
-            Self::Cercle => "柔月华",
-            Self::Galet => "菩提心叶",
-            Self::Capsule => "如意祥云",
-            Self::Carre => "无尽暖灯",
-            Self::Losange => "慧光星",
-            Self::Triangle => "摩尼宝珠",
-            Self::Pentagone => "妙音贝",
-            Self::Hexagone => "须弥安丘",
-            Self::Nuage => "四叶曼陀罗",
+            Self::Squircle => "樱花",
+            Self::Cercle => "太阳花",
+            Self::Galet => "小柠檬",
+            Self::Capsule => "甜柿",
+            Self::Carre => "小草莓",
+            Self::Losange => "莲花",
+            Self::Triangle => "水蜜桃",
+            Self::Pentagone => "郁金香",
+            Self::Hexagone => "苹果",
+            Self::Nuage => "四叶花",
         }
     }
 
     pub const fn label_en(self) -> &'static str {
         match self {
-            Self::Squircle => "Soft Lotus",
-            Self::Cercle => "Moon Halo",
-            Self::Galet => "Bodhi Leaf",
-            Self::Capsule => "Ruyi Cloud",
-            Self::Carre => "Endless Lamp",
-            Self::Losange => "Indra Spark",
-            Self::Triangle => "Mani Jewel",
-            Self::Pentagone => "Conch Shell",
-            Self::Hexagone => "Zen Hill",
+            Self::Squircle => "Cherry Blossom",
+            Self::Cercle => "Sunny Daisy",
+            Self::Galet => "Sunny Lemon",
+            Self::Capsule => "Sweet Persimmon",
+            Self::Carre => "Sweet Berry",
+            Self::Losange => "Lotus Bloom",
+            Self::Triangle => "Sweet Peach",
+            Self::Pentagone => "Tulip Bloom",
+            Self::Hexagone => "Crisp Apple",
             Self::Nuage => "Clover Bloom",
         }
     }
@@ -112,17 +112,24 @@ impl ServerAppearanceShape {
     pub fn parse(raw: &str) -> Option<Self> {
         let lower = raw.trim().to_ascii_lowercase();
         match lower.as_str() {
-            "squircle" | "lotus" | "soft_lotus" | "soft-lotus" | "blossom" => Some(Self::Squircle),
-            "cercle" | "moon" | "moon_halo" | "moon-halo" | "halo" => Some(Self::Cercle),
-            "galet" | "bodhi" | "bodhi_leaf" | "bodhi-leaf" | "leaf" => Some(Self::Galet),
-            "capsule" | "ruyi" | "ruyi_cloud" | "ruyi-cloud" => Some(Self::Capsule),
-            "carre" | "lamp" | "endless_lamp" | "endless-lamp" | "lantern" => Some(Self::Carre),
-            "losange" | "spark" | "indra_spark" | "indra-spark" | "star" => Some(Self::Losange),
-            "triangle" | "mani" | "mani_jewel" | "mani-jewel" | "jewel" => Some(Self::Triangle),
-            "pentagone" | "conch" | "conch_shell" | "conch-shell" | "shell" => {
-                Some(Self::Pentagone)
-            }
-            "hexagone" | "zenhill" | "zen_hill" | "zen-hill" | "hill" => Some(Self::Hexagone),
+            "squircle" | "blossom" | "cherry_blossom" | "cherry-blossom" | "sakura"
+            | "soft_lotus" | "soft-lotus" => Some(Self::Squircle),
+            "cercle" | "daisy" | "sunny_daisy" | "sunny-daisy" | "sunflower" | "moon"
+            | "moon_halo" | "moon-halo" | "halo" => Some(Self::Cercle),
+            "galet" | "lemon" | "sunny_lemon" | "sunny-lemon" | "citrus" | "bodhi"
+            | "bodhi_leaf" | "bodhi-leaf" | "leaf" => Some(Self::Galet),
+            "capsule" | "persimmon" | "sweet_persimmon" | "sweet-persimmon" | "tangerine"
+            | "ruyi" | "ruyi_cloud" | "ruyi-cloud" => Some(Self::Capsule),
+            "carre" | "strawberry" | "sweet_berry" | "sweet-berry" | "berry" | "lamp"
+            | "endless_lamp" | "endless-lamp" | "lantern" => Some(Self::Carre),
+            "losange" | "lotus" | "lotus_bloom" | "lotus-bloom" | "spark" | "indra_spark"
+            | "indra-spark" | "star" => Some(Self::Losange),
+            "triangle" | "peach" | "sweet_peach" | "sweet-peach" | "mani" | "mani_jewel"
+            | "mani-jewel" | "jewel" => Some(Self::Triangle),
+            "pentagone" | "tulip" | "tulip_bloom" | "tulip-bloom" | "conch" | "conch_shell"
+            | "conch-shell" | "shell" => Some(Self::Pentagone),
+            "hexagone" | "apple" | "crisp_apple" | "crisp-apple" | "zenhill" | "zen_hill"
+            | "zen-hill" | "hill" => Some(Self::Hexagone),
             "nuage" | "clover" | "clover_bloom" | "clover-bloom" | "mandarava" => Some(Self::Nuage),
             _ => None,
         }

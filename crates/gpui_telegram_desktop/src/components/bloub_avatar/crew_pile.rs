@@ -33,18 +33,18 @@ pub const CHARACTERS: [CrewCharacterCollider; 6] = [
         slug: "yoshi",
         ink_hex: "#e94741",
         engine_shape: EngineShapeId::Capsule,
-        cy: 0.480,
-        w: 0.654,
-        h: 0.556,
+        cy: 0.500,
+        w: 0.664,
+        h: 0.622,
     },
     CrewCharacterCollider {
         character: PlushCharacterId::Nexo,
         slug: "nexo",
         ink_hex: "#e45206",
         engine_shape: EngineShapeId::Squircle,
-        cy: 0.500,
-        w: 0.611,
-        h: 0.672,
+        cy: 0.501,
+        w: 0.651,
+        h: 0.650,
     },
     CrewCharacterCollider {
         character: PlushCharacterId::Malu,
@@ -52,47 +52,47 @@ pub const CHARACTERS: [CrewCharacterCollider; 6] = [
         ink_hex: "#9a55ef",
         engine_shape: EngineShapeId::Cercle,
         cy: 0.500,
-        w: 0.635,
-        h: 0.651,
+        w: 0.660,
+        h: 0.682,
     },
     CrewCharacterCollider {
         character: PlushCharacterId::Fred,
         slug: "fred",
         ink_hex: "#efb428",
         engine_shape: EngineShapeId::Hexagone,
-        cy: 0.483,
-        w: 0.576,
-        h: 0.531,
+        cy: 0.499,
+        w: 0.667,
+        h: 0.655,
     },
     CrewCharacterCollider {
         character: PlushCharacterId::Vita,
         slug: "vita",
         ink_hex: "#22c377",
         engine_shape: EngineShapeId::Hexagone,
-        cy: 0.483,
-        w: 0.576,
-        h: 0.531,
+        cy: 0.499,
+        w: 0.667,
+        h: 0.655,
     },
     CrewCharacterCollider {
         character: PlushCharacterId::Cloe,
         slug: "cloe",
         ink_hex: "#df2986",
         engine_shape: EngineShapeId::Triangle,
-        cy: 0.492,
-        w: 0.579,
-        h: 0.654,
+        cy: 0.499,
+        w: 0.663,
+        h: 0.645,
     },
 ];
 
 pub const CREW_SIZE: f64 = 168.0;
 pub const CREW_RADIUS: f64 = (0.25
     * CREW_SIZE
-    * ((0.654 + 0.556)
-        + (0.611 + 0.672)
-        + (0.635 + 0.651)
-        + (0.576 + 0.531)
-        + (0.576 + 0.531)
-        + (0.579 + 0.654)))
+    * ((0.664 + 0.622)
+        + (0.651 + 0.650)
+        + (0.660 + 0.682)
+        + (0.667 + 0.655)
+        + (0.667 + 0.655)
+        + (0.663 + 0.645)))
     / 6.0;
 pub const CREW_AREA: f64 = std::f64::consts::PI * CREW_RADIUS * CREW_RADIUS;
 

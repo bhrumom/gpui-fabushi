@@ -320,3 +320,86 @@ Please resume DIRECTLY at the final canonical 352-test Local E2E Tiers 1–4 ver
 3. **Stage 3**: Live GCP Deployment (`deploy-backend.yml` `preflight_only=false`, `verify_live_routes=true`) + verify live production at `https://connect.ombhrum.com` (`34.46.77.133:8080`) & pre-release E2E.
 4. **Stage 4**: Push tag & publish signed `v2.2.0` GitHub Release (`release.yml` + 21 assets) + Master `358/358` E2E Gate (`--all --mode all --live-url https://connect.ombhrum.com`) + `--tier 5`.
 5. **Stage 5 & Victory Audit**: Whole-Project 5-Agent Acceptance Gate (with non-skippable Forensic Auditor) followed by the mandatory independent Sentinel Victory Audit before reporting completion.
+## Follow-up — 2026-12-01T10:28:16Z
+https://github.com/telegramdesktop/tdesktop    你根据tdesktop的源码，全面使用rust重构融合到我们的项目里面，实现tlegram的所有功能，服务真实上线，全服务使用的自己的服务，不使用telegram的，只是实现和telergam一样的功能体验，之前是有一部分功能融合了，这次需要你们彻底完成所有融合，实现人类和bot一等公民的im软件，真实上线可用，完成所有后提交推送发布新版本。
+
+## Follow-up — 2026-12-01T11:22:56Z
+USER NEW DIRECTIVE (verbatim):
+"先把所有代码落盘了，及时提交推送最后再统一验证"
+
+Translation / intent for the orchestrator:
+- Prioritize landing all implementation code onto disk across milestones first.
+- Commit and push progress in a timely manner (checkpoint commits/pushes as code lands rather than waiting until everything is finished).
+- Defer heavy unified verification / full test sweeps until after all code has landed on disk (then perform unified verification at the end).
+
+## Follow-up — 2026-12-01T14:07:33Z
+https://github.com/telegramdesktop/tdesktop    你根据tdesktop的源码，全面使用rust重构融合到我们的项目里面，实现tlegram的所有功能，服务真实上线，全服务使用的自己的服务，不使用telegram的，只是实现和telergam一样的功能体验，之前是有一部分功能融合了，这次需要你们彻底完成所有融合，实现人类和bot一等公民的im软件，真实上线可用，完成所有后提交推送发布新版本。
+
+---
+[RESUMPTION CONTEXT — ENVIRONMENT RESTART RECOVERY]
+The previous teamwork subagent (`e25f2d6726e209b9c33090f3ffeba8ff`) and its child orchestrators were stopped because the agent's environment restarted mid-run. Do NOT restart from scratch.
+
+Prior recorded state already on disk in `/home/antigravity/bhrumom/gpui-telegram`:
+1. User's original request AND follow-up directive ("先把所有代码落盘了，及时提交推送最后再统一验证") are already recorded in `.agents/teamwork/ORIGINAL_REQUEST.md` and `PROJECT.md`.
+2. Project Orchestrator state is saved in `.agents/teamwork/orchestrator_tdesktop_fusion/` (`progress.md`, `BRIEFING.md`, `DISPATCH.md`).
+3. Completed & pushed to `origin/main`:
+   - Milestone M1 (`a4eea92`)
+   - Milestone M2 Part 1 (`2aa38f6`)
+   - E2E Testing Track (`tests/e2e_tdesktop_fusion/`, `scripts/run_tdesktop_fusion_e2e.py`, `TEST_INFRA.md` §13) already landed on disk (`E2E_CODE_LANDED`).
+4. Interrupted mid-step (uncommitted files already on disk):
+   - Milestone M2 Part 2 (`m2_worker_b_bot_api`): `V47` migration, `bot_ws.rs`, `telegram_bot_api_admin.rs`, `telegram_bot_api_media.rs`, `bot_event_hub.rs`, route wiring, and `m2_im_botapi_parity_tests.rs` are already modified/created in the working tree; it was finalizing compile/test verification prior to committing & pushing `feat(m2-part2)`.
+
+Please resume `orchestrator_tdesktop_fusion` directly from the existing state on disk, preserving the user's code-first + timely checkpoint commit/push + deferred unified M7 verification cadence, and continue through M2 Part 2 -> M2 Part 3 -> M3–M6 -> M7 unified verification, live deployment, release publication, and independent Victory Audit.
+
+## Follow-up — 2026-12-02T02:30:59Z
+https://github.com/telegramdesktop/tdesktop    你根据tdesktop的源码，全面使用rust重构融合到我们的项目里面，实现tlegram的所有功能，服务真实上线，全服务使用的自己的服务，不使用telegram的，只是实现和telergam一样的功能体验，之前是有一部分功能融合了，这次需要你们彻底完成所有融合，实现人类和bot一等公民的im软件，真实上线可用，完成所有后提交推送发布新版本。
+
+---
+[RESUMPTION CONTEXT — ENVIRONMENT RESTART RECOVERY (GEN 3)]
+The previous teamwork subagent (`dd050ad0129888d37cbf8caeeb237a35`) and its child orchestrators were stopped because the agent's environment restarted mid-run. Do NOT restart from scratch or re-do completed milestones.
+
+Completed & PUSHED to `origin/main` (Phase 1 100% DONE):
+- Milestone M1 (`a4eea92`)
+- Milestone M2 (`2aa38f6`, `521f257`, `aae6f3b`) + 356-test E2E suite (`e4ef4f9`)
+- Milestone M3 (`f442347`, `fbb3b4e`)
+- Milestone M4 (`3f40f43`, `e2e1dbb`)
+- Milestone M5 (`86d73e0`, `7cc5c62`)
+- Milestone M6 (`ed6aec9`) — self-hosted Docker/coturn/Caddy packaging, SQLite backup, live smoke, and `capability-coverage.json` 28/28 shard ledger closure.
+
+Current exact checkpoint on disk in `/home/antigravity/bhrumom/gpui-telegram`:
+- User original request + follow-up directive ("先把所有代码落盘了，及时提交推送最后再统一验证") are recorded in `.agents/teamwork/ORIGINAL_REQUEST.md` and `PROJECT.md`.
+- Orchestrator state is saved in `.agents/teamwork/orchestrator_tdesktop_fusion_gen2/` (`progress.md`, `BRIEFING.md`, `DISPATCH.md`) and `.agents/teamwork/sub_orch_m7a_e2e_gate_and_tiers/` (`progress.md`, `GATE_STATUS.md`, challenger handoffs in `.agents/teamwork/m7a_e2e_iter3_challenger_1` & `_2`).
+- Interrupted mid-step inside **Phase 2 / Milestone M7A**:
+  - Phase 0 Iter 3 Batch 1 already passed **3/3 (`APPROVE`/`APPROVE`/`CLEAN`)**; Batch 2 Challengers completed.
+  - `m7a_e2e_remediation_worker_3` was mid-way through fixing Challenger 1's 5 surgical harness P1s + top P2 hardening (uncommitted edits to `scripts/run_tdesktop_fusion_e2e.py` and `tests/e2e_tdesktop_fusion/*` are on disk in the working tree).
+
+Please resume directly from **Phase 2 / Milestone M7A** (inspecting `.agents/teamwork/orchestrator_tdesktop_fusion_gen2/progress.md` and `.agents/teamwork/sub_orch_m7a_e2e_gate_and_tiers/`), complete M7A (5/5 E2E Gate -> `TEST_READY.md` -> live Tiers 1–4 `356/356` + workspace tests & push) -> **M7B** (Tier 5 white-box adversarial hardening + Whole-Project 5-agent gate & Forensic Auditor) -> **M7C** (`v2.2.0` version bump/commit/push/tag, live cloud deploy `https://connect.ombhrum.com`, CI & GitHub Release verification) -> mandatory independent Sentinel Victory Audit.
+
+## Follow-up — 2026-12-02T08:40:23Z
+https://github.com/telegramdesktop/tdesktop    你根据tdesktop的源码，全面使用rust重构融合到我们的项目里面，实现tlegram的所有功能，服务真实上线，全服务使用的自己的服务，不使用telegram的，只是实现和telergam一样的功能体验，之前是有一部分功能融合了，这次需要你们彻底完成所有融合，实现人类和bot一等公民的im软件，真实上线可用，完成所有后提交推送发布新版本。
+
+---
+[RESUMPTION CONTEXT — GEN 4 AFTER DAILY QUOTA RESET]
+User replied: "继续" (at 2026-12-02T00:39:49-08:00, after the midnight Pacific Time quota reset).
+The previous teamwork subagent (`2c38e36e05b0a180f4d5d1ba36f6ba4e`, Gen 3) halted cleanly at `2026-12-02T05:40Z` when the previous day's remote DevBox time allowance ran out. Do NOT restart from scratch or redo completed steps.
+
+Verified Completed & PUSHED to `origin/main`:
+- **Phase 1 (M1–M6 + E2E authoring)**: 100% DONE & pushed (`a4eea92`, `2aa38f6`, `521f257`, `aae6f3b`, `e4ef4f9`, `f442347`, `fbb3b4e`, `3f40f43`, `e2e1dbb`, `86d73e0`, `7cc5c62`, `ed6aec9`).
+- **Phase 2 / M7A-0**: 100% DONE & pushed (`7879346` — Phase 0 Iter 4 strict 5/5 E2E Gate `APPROVE/APPROVE/CLEAN/APPROVE/APPROVE`, `TEST_READY.md` Section 10 `TDESKTOP_FULL_FUSION_E2E: READY` published bit-for-bit append-only, cleanly rebased onto `v2.1.24` `becbc6d`).
+
+Verified Completed on Disk (uncommitted above `7879346`, clean working tree ready to continue):
+- **Phase 2 / M7A-1 Step 1 (Tier 1)**: COMPLETE — 24 genuine desktop/proto/server defects fixed, **`224/224 PASS`** (`72+75+77` disjoint union, exit 0, `--self-test` 39/39, `--baseline` 7/7). Handoff: `.agents/teamwork/m7a1_tier1_worker/handoff.md`.
+- **Phase 2 / M7A-1 Step 2 (Tier 2)**: COMPLETE — 16 genuine boundary/security/purity defects fixed (0 E2E test edits), **`96/96 PASS`** + Tier 1 non-regression **`224/224 PASS`** = **`320/320` GREEN**! Fresh `target/debug/gpui_telegram_server` already built on disk. Handoff: `.agents/teamwork/m7a1_tier2_worker/handoff.md`.
+- **M7A-1 Step 3 (Tier 3)**: Was ~2m into initial run with ZERO source/test edits when halted.
+
+Exact Resume Point (inspect `.agents/teamwork/orchestrator_tdesktop_fusion_gen3/` and `.agents/teamwork/sub_orch_m7a1_tiers_1_to_4_and_tests/`):
+1. **Finish M7A-1**:
+   - Step 3: Tier 3 (`24/24 PASS`)
+   - Step 4: Tier 4 (`12/12 PASS`)
+   - Step 5: Combined `356/356 PASS` + `--self-test` (39/39) + `--baseline` (7/7) + full workspace Rust tests + `cargo check --workspace --all-targets` + `verify_ledger_closure.py` + zero-Telegram purity/stub scan + build garbage cleanup
+   - Step 6: Reviewer + Forensic Auditor gate & clean explicit-file commit/push to `origin/main` (including all Step 1–4 product fixes)
+2. **M7B**: Tier 5 white-box adversarial hardening loop + Whole-Project 5-Agent Gate & Forensic Auditor (binary veto) -> commit & push to `origin/main`.
+3. **M7C**: Bump workspace version to `2.2.0` -> commit, push, tag `v2.2.0` -> live cloud deploy to `https://connect.ombhrum.com` with live health/readiness/API verification -> verify CI (`ci.yml`) & GitHub Release (`release.yml` / `v2.2.0`).
+4. **Mandatory Independent Sentinel Victory Audit** (`VICTORY CONFIRMED` required before reporting final completion).
+
+User's prior directive ("先把所有代码落盘了，及时提交推送最后再统一验证") remains recorded in `.agents/teamwork/ORIGINAL_REQUEST.md` — all code is already landed and we are in the final unified verification, live deployment, and `v2.2.0` release phase.

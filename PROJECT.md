@@ -107,14 +107,14 @@ Every Survey feature (`BSKY-F01`..`BSKY-F31`) is assigned to a Milestone (`M1`�
 
 | # | Name | Scope | Dependencies | Status |
 |---|---|---|---|---|
-| **M1** | ATProto Core Protocol, Crypto, MST, CARv1 & Typed Lexicons | `BSKY-F01`..`BSKY-F05` | none | CODE_COMPLETE_PUSHED (`48400a5`, 67 files / 17.4k LOC, 24/24 interop test suites PASS, 0 warnings, Gate 6.2 CLEAN; unified 5-agent gate in M7) |
-| **M2** | Rust PDS, Relay + Jetstream & Self-Hosted Deployment Kit | `BSKY-F06`..`BSKY-F10` | M1 | CODE_COMPLETE_PUSHED (`aa479e1`, 56 files / 17.5k LOC, 17/17 tests PASS, 0 warnings, Gate 6.2 CLEAN; unified 5-agent gate in M7) |
-| **M3** | Rust AppView, Custom Feed Generator & Ozone Moderation/Labeler | `BSKY-F11`..`BSKY-F15` | M1, M2 | CODE_COMPLETE_PUSHED (`18ac8e1` / `6b73313`, 52 crate files / 25.8k LOC, 21/21 tests PASS, 0 warnings, Gate 6.2 CLEAN; unified 5-agent gate in M7) |
-| **M4** | Server Fusion, First-Class AI Bot ATProto Runtime & Live Gateway | `BSKY-F16`..`BSKY-F19` | M2, M3 | IN_PROGRESS (`sub_orch_m4_gen3`: `dafe3b694fb399739f3b607d6e3c36a8`; M3 green light sent, finishing Phase A -> Phase B implementation) |
-| **M5** | Client ATProto SDK, Online/Offline Facade & Bluesky Desktop Core | `BSKY-F20`..`BSKY-F25` | M4 | PHASE_A_READY (`sub_orch_m5_gen3`: `3b6e3d2e2a9492b433197281dc4d5444`; `SCOPE.md` ready, gated on M4 push) |
-| **M6** | Bluesky Desktop Secondary Screens, Ozone Console, PDS/Bot Studio & Test Alignment | `BSKY-F26`..`BSKY-F30` | M5 | PHASE_A_READY (`sub_orch_m6_gen3`: `8067061d903139d543fc44bb9044051e`; `SCOPE.md` ready, gated on M5 push) |
-| **E2E** | E2E Testing Track (`TEST_INFRA.md`, 4-Tier Opaque-Box Bluesky + AI Bot Suite, `TEST_READY.md`) | All `BSKY-F01`..`BSKY-F31` | none (parallel track) | CODE_COMPLETE_PUSHED (`53b9cea`, 358 tests T1=155/T2=155/T3=32/T4=16, 7/7 `--self-audit` PASS, `TEST_READY.md` §9 `BLUESKY_RUST_COMMUNITY_E2E: READY` published; unified M7 gate) |
-| **M7** | Final Milestone: E2E Tiers 1–4 → Tier 5 Adversarial → Live Deploy (`服务真实上线`) → Release Cut (`v2.2.0`) | All `BSKY-F01`..`BSKY-F31` | M6, E2E (`TEST_READY.md`) | PLANNED |
+| **M1** | ATProto Core Protocol, Crypto, MST, CARv1 & Typed Lexicons | `BSKY-F01`..`BSKY-F05` | none | DONE (`48400a5`, 67 files / 17.4k LOC, 26/26 interop tests PASS, 0 warnings; Whole-Project Gate `5/5 APPROVE / CLEAN`) |
+| **M2** | Rust PDS, Relay + Jetstream & Self-Hosted Deployment Kit | `BSKY-F06`..`BSKY-F10` | M1 | DONE (`aa479e1` / `35a156fd`, 56 files / 17.5k LOC, 0 warnings; Whole-Project Gate `5/5 APPROVE / CLEAN`) |
+| **M3** | Rust AppView, Custom Feed Generator & Ozone Moderation/Labeler | `BSKY-F11`..`BSKY-F15` | M1, M2 | DONE (`18ac8e1` / `6b73313` / `35a156fd`, 52 crate files / 25.8k LOC, 0 warnings; Whole-Project Gate `5/5 APPROVE / CLEAN`) |
+| **M4** | Server Fusion, First-Class AI Bot ATProto Runtime & Live Gateway | `BSKY-F16`..`BSKY-F19` | M2, M3 | DONE (`0dbda325` / `35a156fd`, 37 files, Cloudflare Gateway deployed `46702242782`, 0 warnings; Whole-Project Gate `5/5 APPROVE / CLEAN`) |
+| **M5** | Client ATProto SDK, Online/Offline Facade & Bluesky Desktop Core | `BSKY-F20`..`BSKY-F25` | M4 | DONE (`d0ea2460` / `f272f9bb` / `ec7eaac6` / `35a156fd`, 0 warnings; Whole-Project Gate `5/5 APPROVE / CLEAN`) |
+| **M6** | Bluesky Desktop Secondary Screens, Ozone Console, PDS/Bot Studio & Test Alignment | `BSKY-F26`..`BSKY-F30` | M5 | DONE (`8c92f960`/`fdc92779`/`5202a5da`/`eb81ff0b`/`35a156fd`, live `PROBE_CONTRACT_OK` 10 sections/59 M6 fields, 0 warnings; Whole-Project Gate `5/5 APPROVE / CLEAN`) |
+| **E2E** | E2E Testing Track (`TEST_INFRA.md`, 4-Tier Opaque-Box Bluesky + AI Bot Suite, `TEST_READY.md`) | All `BSKY-F01`..`BSKY-F31` | none (parallel track) | DONE (`53b9cea` + Tier 5 `35a156fd`, 358 Tiers 1–4 + 27 Tier 5 = 385 tests, 7/7 `--self-audit` PASS, `TEST_READY.md` §9 READY; Whole-Project Gate `5/5 APPROVE / CLEAN`) |
+| **M7** | Final Milestone: E2E Tiers 1–4 → Tier 5 Adversarial → Live Deploy (`服务真实上线`) → Release Cut (`v2.2.3`) | All `BSKY-F01`..`BSKY-F31` | M6, E2E (`TEST_READY.md`) | **DONE (`5/5` UNANIMOUS WHOLE-PROJECT GATE PASS)** — `HEAD == origin/main == v2.2.3 == 35a156fd`; Turbo CI `46933008073` (`4/4`); GCP Deploy `46933008063` (`https://connect.ombhrum.com` live @ `2.2.3`, WSS `101`); Release `46935210949` (`9/9`, signed non-draft `v2.2.3` `21/21` assets); **Master `358/358` E2E PASS + `27/27` Tier 5 PASS + `4/4` Baseline PASS + `7/7` Self-Audit PASS**; Stage 5 Gate: `Auditor=CLEAN`, `Rev1=APPROVE`, `Rev2=APPROVE`, `Chal1=APPROVE`, `Chal2=APPROVE` |
 
 ---
 

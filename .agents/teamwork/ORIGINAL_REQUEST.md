@@ -45,3 +45,278 @@ M5 has already gone through 9 full iterations (~14 hours) because verifiers/chal
 Please instruct `orchestrator_apple_sidebar_gen6` & `sub_orch_m5_gen9` that during M5 Iter 9 verification (and all subsequent milestones M6/M7):
 1. Strictly distinguish **P0/P1 functional/security blockers within milestone scope** from **P2 polish / pre-existing adjacent shell nits** (log P2/pre-existing nits as non-blocking notes rather than failing the gate!).
 2. Keep M5 Iter 9's verification wave laser-focused on closing M5 cleanly and advancing immediately into **M6 (Books, Music, Games, App Store)** so the user gets the complete working app without further delay.
+
+## Follow-up — 2026-12-01T10:13:30Z
+你使用rust重写bluesky，融合到我们的社区里面，按照bluesky设计去重构我们的社区，实现和bluesky一样的效果，保留ai bot作为一等公民的特性，服务真实上线，完全实现所有后推送发布新版本
+Bluesky 的所有开源代码都托管在 GitHub 的官方组织下：[github.com/bluesky-social](https://github.com/bluesky-social) 
+由于 Bluesky 采用的是去中心化的 AT Protocol 架构，它的代码按职责拆分在几个核心仓库中：
+仓库名称
+技术栈
+作用说明
+[social-app](https://github.com/bluesky-social/social-app)
+TypeScript / React Native
+官方客户端源码，一套代码同时编译 Web、iOS 和 Android 应用
+[atproto](https://github.com/bluesky-social/atproto)
+TypeScript
+AT Protocol 核心代码库，包含 PDS（个人数据服务器）、AppView（聚合视图服务）、官方 SDK 及协议规范
+[indigo](https://github.com/bluesky-social/indigo)
+Go
+AT Protocol 的 Go 语言高性能实现，包含全网数据中继服务（Relay）等基础设施
+[pds](https://github.com/bluesky-social/pds)
+Shell / Docker
+官方提供的 PDS 一键自托管部署脚本和配置文档
+[feed-generator](https://github.com/bluesky-social/feed-generator)
+TypeScript
+自定义推荐算法信息流（Custom Feeds）的官方开发模板
+[ozone](https://github.com/bluesky-social/ozone)
+TypeScript / Next.js
+独立的内容审核与标签打标服务（Moderation / Labeler）
+
+## Follow-up — 2026-12-01T11:22:22Z
+New user instruction (verbatim):
+"先把所有代码落盘了，及时提交推送最后再统一验证"
+
+Please record this directive and relay it to the Project Orchestrator (`fb129bce1f7d91267bf9ec43df6125d7`) immediately so the team prioritizes getting all implementation code written to disk, committing and pushing incrementally/promptly as milestones land, and performing unified end-to-end verification at the end (instead of blocking code landing on heavy intermediate verification loops). Let me know once acknowledged and relayed.
+
+## Follow-up — 2026-12-01T13:53:16Z
+你使用rust重写bluesky，融合到我们的社区里面，按照bluesky设计去重构我们的社区，实现和bluesky一样的效果，保留ai bot作为一等公民的特性，服务真实上线，完全实现所有后推送发布新版本
+Bluesky 的所有开源代码都托管在 GitHub 的官方组织下：[github.com/bluesky-social](https://github.com/bluesky-social) 
+由于 Bluesky 采用的是去中心化的 AT Protocol 架构，它的代码按职责拆分在几个核心仓库中：
+仓库名称
+技术栈
+作用说明
+[social-app](https://github.com/bluesky-social/social-app)
+TypeScript / React Native
+官方客户端源码，一套代码同时编译 Web、iOS 和 Android 应用
+[atproto](https://github.com/bluesky-social/atproto)
+TypeScript
+AT Protocol 核心代码库，包含 PDS（个人数据服务器）、AppView（聚合视图服务）、官方 SDK 及协议规范
+[indigo](https://github.com/bluesky-social/indigo)
+Go
+AT Protocol 的 Go 语言高性能实现，包含全网数据中继服务（Relay）等基础设施
+[pds](https://github.com/bluesky-social/pds)
+Shell / Docker
+官方提供的 PDS 一键自托管部署脚本和配置文档
+[feed-generator](https://github.com/bluesky-social/feed-generator)
+TypeScript
+自定义推荐算法信息流（Custom Feeds）的官方开发模板
+[ozone](https://github.com/bluesky-social/ozone)
+TypeScript / Next.js
+独立的内容审核与标签打标服务（Moderation / Labeler）
+
+---
+Additional user follow-up instruction (verbatim):
+> 先把所有代码落盘了，及时提交推送最后再统一验证
+
+---
+[ENVIRONMENT RESTART RECOVERY CONTEXT]
+The previous teamwork sentinel (`41c57089789c8f250b433cf7c852c4ba`) and its orchestrator (`fb129bce1f7d91267bf9ec43df6125d7`) were stopped due to an environment restart mid-execution. All on-disk state and git history remain intact:
+- Already committed and pushed to `origin/main`:
+  - `48400a5`: Milestone M1 (`crates/atproto_core`)
+  - `53b9cea`: Full 358-test 4-tier Bluesky + AI Bot E2E suite
+  - `aa479e1`: Milestone M2 (`crates/atproto_pds` + `crates/atproto_relay` + `infra/bluesky-pds/`)
+- Currently on disk (uncommitted, in progress before restart):
+  - `crates/bsky_ozone/` and `crates/bsky_feedgen/` (M3A completed, 10/10 integration tests passing)
+  - `crates/bsky_appview/` (M3B had written all 24 source files and was running/finishing integration tests before M3 commit & push)
+  - `PROJECT.md`, `Cargo.toml`, `Cargo.lock`, `.agents/teamwork/ORIGINAL_REQUEST.md`
+- Existing orchestrator state folder: `/home/antigravity/bhrumom/gpui-telegram/.agents/teamwork/orchestrator_bluesky/` (plus M3 sub-orchestrator / worker state folders under `.agents/teamwork/`).
+
+Please resume directly from the existing state without re-running Step 0 survey or redoing completed milestones (M1, E2E, M2, M3A). Continue under the user's Code-First Rapid Landing & Incremental Git Push cadence: finish M3B (`crates/bsky_appview`) tests + commit & push Milestone M3, then continue through M4, M5, M6, and M7 (unified verification, live GCP deployment, `v2.2.0` release, and mandatory independent Victory Audit).
+
+## Follow-up — 2026-12-01T14:07:11Z
+你使用rust重写bluesky，融合到我们的社区里面，按照bluesky设计去重构我们的社区，实现和bluesky一样的效果，保留ai bot作为一等公民的特性，服务真实上线，完全实现所有后推送发布新版本
+Bluesky 的所有开源代码都托管在 GitHub 的官方组织下：[github.com/bluesky-social](https://github.com/bluesky-social) 
+由于 Bluesky 采用的是去中心化的 AT Protocol 架构，它的代码按职责拆分在几个核心仓库中：
+仓库名称
+技术栈
+作用说明
+[social-app](https://github.com/bluesky-social/social-app)
+TypeScript / React Native
+官方客户端源码，一套代码同时编译 Web、iOS 和 Android 应用
+[atproto](https://github.com/bluesky-social/atproto)
+TypeScript
+AT Protocol 核心代码库，包含 PDS（个人数据服务器）、AppView（聚合视图服务）、官方 SDK 及协议规范
+[indigo](https://github.com/bluesky-social/indigo)
+Go
+AT Protocol 的 Go 语言高性能实现，包含全网数据中继服务（Relay）等基础设施
+[pds](https://github.com/bluesky-social/pds)
+Shell / Docker
+官方提供的 PDS 一键自托管部署脚本和配置文档
+[feed-generator](https://github.com/bluesky-social/feed-generator)
+TypeScript
+自定义推荐算法信息流（Custom Feeds）的官方开发模板
+[ozone](https://github.com/bluesky-social/ozone)
+TypeScript / Next.js
+独立的内容审核与标签打标服务（Moderation / Labeler）
+
+---
+Additional user follow-up instruction (verbatim):
+> 先把所有代码落盘了，及时提交推送最后再统一验证
+
+---
+[ENVIRONMENT RESTART RECOVERY CONTEXT — GEN3]
+The previous teamwork sentinel (`927b0b88d5b61e7ef7ebe030a17f7684`, gen2) stopped due to another environment restart while `m3b_appview_gen2_worker` was running M3B compile/test on `crates/bsky_appview`. All code and state remain intact on disk:
+- Already committed and pushed to `origin/main`:
+  - `48400a5`: Milestone M1 (`crates/atproto_core`)
+  - `53b9cea`: Full 358-test 4-tier Bluesky + AI Bot E2E suite
+  - `aa479e1`: Milestone M2 (`crates/atproto_pds` + `crates/atproto_relay` + `infra/bluesky-pds/`)
+- Already on disk (uncommitted, ready to test + push as Milestone M3):
+  - `crates/bsky_ozone/` & `crates/bsky_feedgen/` (M3A done, 10/10 tests PASS)
+  - `crates/bsky_appview/` (all 24 source files + `tests/appview_integration.rs` already written)
+  - `PROJECT.md`, `Cargo.toml`, `Cargo.lock`
+- Prior state folders: `.agents/teamwork/orchestrator_bluesky_gen2/` and `.agents/teamwork/sub_orch_m3_gen2/`
+
+Please resume directly and swiftly from M3B (compile & run `bsky_appview` + `bsky_feedgen` + `bsky_ozone` tests, fix any compile/test issues, immediately commit & push Milestone M3 to `origin/main` so work is safely persisted in git!), and then proceed directly through M4 -> M5 -> M6 -> M7 (unified verification, live GCP deploy, `v2.2.0` release, and mandatory independent Victory Audit) under the user's Code-First Rapid Landing & Incremental Git Push cadence. Do NOT re-run Step 0 survey or redo M1/E2E/M2/M3A.
+
+## Follow-up — 2026-12-01T22:17:44Z
+SANDBOX RECOVERED! The devbox sandbox automatically came back online and was just verified healthy (`echo sandbox_alive` succeeded, git HEAD cleanly at `5202a5da`, clean working tree aside from `PROJECT.md` and `.agents/teamwork/ORIGINAL_REQUEST.md`).
+
+Please immediately notify `Project Orchestrator Gen3` (`cdaf2764f94979f51cc57ad2e0196219`) to resume right now:
+1. Run M6 Wave 4 (59-field UI probe + 5 verbatim M6 tests + `tests/e2e_suite/tests/community_e2e_*.rs` alignment + push).
+2. Immediately proceed into M7 (`BSKY-F31`: `2.1.22 -> 2.2.0` bump, `deploy-backend.yml`, unified E2E Tiers 1–4 + Tier 5 Adversarial, Live GCP Deploy verified at `https://connect.ombhrum.com`, `v2.2.0` GitHub Release, Whole-Project 5-Agent Acceptance Gate).
+3. Run the mandatory independent Sentinel Victory Audit before final completion.
+
+No user intervention was needed — please resume full speed!
+
+## Follow-up — 2026-12-02T02:01:52Z
+你使用rust重写bluesky，融合到我们的社区里面，按照bluesky设计去重构我们的社区，实现和bluesky一样的效果，保留ai bot作为一等公民的特性，服务真实上线，完全实现所有后推送发布新版本
+Bluesky 的所有开源代码都托管在 GitHub 的官方组织下：[github.com/bluesky-social](https://github.com/bluesky-social) 
+由于 Bluesky 采用的是去中心化的 AT Protocol 架构，它的代码按职责拆分在几个核心仓库中：
+仓库名称
+技术栈
+作用说明
+[social-app](https://github.com/bluesky-social/social-app)
+TypeScript / React Native
+官方客户端源码，一套代码同时编译 Web、iOS 和 Android 应用
+[atproto](https://github.com/bluesky-social/atproto)
+TypeScript
+AT Protocol 核心代码库，包含 PDS（个人数据服务器）、AppView（聚合视图服务）、官方 SDK 及协议规范
+[indigo](https://github.com/bluesky-social/indigo)
+Go
+AT Protocol 的 Go 语言高性能实现，包含全网数据中继服务（Relay）等基础设施
+[pds](https://github.com/bluesky-social/pds)
+Shell / Docker
+官方提供的 PDS 一键自托管部署脚本和配置文档
+[feed-generator](https://github.com/bluesky-social/feed-generator)
+TypeScript
+自定义推荐算法信息流（Custom Feeds）的官方开发模板
+[ozone](https://github.com/bluesky-social/ozone)
+TypeScript / Next.js
+独立的内容审核与标签打标服务（Moderation / Labeler）
+
+---
+Additional user follow-up instruction (verbatim):
+> 先把所有代码落盘了，及时提交推送最后再统一验证
+
+---
+[ENVIRONMENT RESTART RECOVERY CONTEXT — GEN4 (FINAL MILESTONE M7 ONLY)]
+The previous teamwork sentinel (`918247cd02085a3968ebf185a5bfd2ce`, gen3) stopped due to an environment restart in the middle of **Final Milestone M7 Stage 1B**. **100% of Milestones M1–M6 + the 358-test E2E suite are ALREADY verified and pushed to `origin/main` (`eb81ff0b`)!**
+
+Current exact on-disk checkpoint:
+- `HEAD` on `origin/main` is `eb81ff0b`: M1 (`48400a5`), E2E (`53b9cea`), M2 (`aa479e1`), M3 (`18ac8e1`/`6b73313`), M4 (`0dbda325`), M5 (`d0ea2460`/`f272f9bb`/`ec7eaac6`), and M6 (`8c92f960`/`fdc92779`/`5202a5da`/`eb81ff0b`) are ALL DONE & PUSHED.
+- Full M7 plan already synthesized and approved in `.agents/teamwork/sub_orch_m7_gen3/SCOPE.md`.
+- Uncommitted M7 Stage 1A + Stage 1B batch-fix edits are ALREADY ON DISK (37 modified files including `2.1.22 -> 2.2.0` bump across `Cargo.toml`, `whats_new_releases.json`, macOS/Windows installers, `.github/workflows/{ci,deploy-backend}.yml`, plus all batch fixes across `atproto_core`, `atproto_pds`, `atproto_relay`, `bsky_appview`, `gpui_telegram_server`, and `tests/e2e_bluesky/`).
+- Before the restart, M7 Stage 1B had ALREADY passed: `--self-audit` (7/7), `--baseline` (4/4), Desktop 5-suite (99/99), Server 45/45 suites (100% GREEN), Local E2E discovery sweeps, and had finished writing all genuine batch fixes; it was literally running `Test 6 Bluesky crates & build server binary` right before re-running Local E2E Tiers 1–4 and pushing Stage 1!
+
+Please resume DIRECTLY at M7 Stage 1B (do NOT redo Step 0, M1–M6, or M7 Phase A prep; do NOT discard uncommitted M7 Stage 1 edits on disk):
+1. Finish M7 Stage 1B: test the 6 Bluesky crates + rebuild `gpui_telegram_server` binary + run Local E2E Tiers 1–4 (`scripts/run_bluesky_e2e.py`) to 100% PASS + commit & push Stage 1 (`2.2.0` bump, CI/deploy updates, and batch fixes) to `origin/main`!
+2. Stage 2: Run Tier 5 Adversarial Hardening (fix any genuine failures, push).
+3. Stage 3: Live GCP Deploy via `deploy-backend.yml` and verify live production endpoints at `https://connect.ombhrum.com` (`34.46.77.133:8080`) + Cloudflare gateway if changed.
+4. Stage 4: Push tag & publish signed `v2.2.0` GitHub Release (verify `release.yml` assets) + run `358/358` Master E2E Gate (including live production checks).
+5. Stage 5: Whole-Project 5-Agent Acceptance Gate (with non-skippable Forensic Auditor) + mandatory independent Sentinel Victory Audit before reporting completion.
+
+## Follow-up — 2026-12-02T02:37:47Z
+你使用rust重写bluesky，融合到我们的社区里面，按照bluesky设计去重构我们的社区，实现和bluesky一样的效果，保留ai bot作为一等公民的特性，服务真实上线，完全实现所有后推送发布新版本
+Bluesky 的所有开源代码都托管在 GitHub 的官方组织下：[github.com/bluesky-social](https://github.com/bluesky-social) 
+由于 Bluesky 采用的是去中心化的 AT Protocol 架构，它的代码按职责拆分在几个核心仓库中：
+仓库名称
+技术栈
+作用说明
+[social-app](https://github.com/bluesky-social/social-app)
+TypeScript / React Native
+官方客户端源码，一套代码同时编译 Web、iOS 和 Android 应用
+[atproto](https://github.com/bluesky-social/atproto)
+TypeScript
+AT Protocol 核心代码库，包含 PDS（个人数据服务器）、AppView（聚合视图服务）、官方 SDK 及协议规范
+[indigo](https://github.com/bluesky-social/indigo)
+Go
+AT Protocol 的 Go 语言高性能实现，包含全网数据中继服务（Relay）等基础设施
+[pds](https://github.com/bluesky-social/pds)
+Shell / Docker
+官方提供的 PDS 一键自托管部署脚本和配置文档
+[feed-generator](https://github.com/bluesky-social/feed-generator)
+TypeScript
+自定义推荐算法信息流（Custom Feeds）的官方开发模板
+[ozone](https://github.com/bluesky-social/ozone)
+TypeScript / Next.js
+独立的内容审核与标签打标服务（Moderation / Labeler）
+
+---
+Additional user follow-up instruction (verbatim):
+> 先把所有代码落盘了，及时提交推送最后再统一验证
+
+---
+[ENVIRONMENT RESTART RECOVERY CONTEXT — GEN5 (FINAL MILESTONE M7 STAGE 1B -> FINISH)]
+The previous teamwork sentinel (`80e501af0efa43ddcbd92d32ff6878e6`, gen4) stopped due to an environment restart during M7 Stage 1B Step 2C. **All M1–M6 + 358-test E2E are on `origin/main` (`eb81ff0b`), AND all M7 Stage 1A + 1B edits (37 files) + built `target/debug/gpui_telegram_server` (`2.2.0`) are intact on disk!**
+
+Exact already-verified steps in Gen4 (DO NOT redo Step 0, M1–M6, M7 Phase A, Step 1, Step 2A, or Step 2B):
+- Step 1 DONE: All 37 uncommitted Stage 1A/1B files audited (clean, zero `#![allow(...)]`).
+- Step 2A DONE: All 6 Bluesky crates **64/64 PASS** (`atproto_core` 26, `atproto_pds` 9, `atproto_relay` 8, `bsky_appview` 11, `bsky_feedgen` 4, `bsky_ozone` 6) + `target/debug/gpui_telegram_server` (`2.2.0`) built.
+- Step 2B DONE: All 9 affected `gpui_telegram_server` integration test suites **62/62 PASS**.
+- Full M7 plan is in `.agents/teamwork/sub_orch_m7_gen3/SCOPE.md` and prior progress in `.agents/teamwork/m7_w1_stage1b_gen4/progress.md`.
+
+Please resume DIRECTLY at Step 2C & push Stage 1 promptly (so the 37 Stage 1 files are safely persisted on `origin/main`!):
+1. Finish M7 Stage 1B: verify client/desktop E2E binaries built -> run `--self-audit -v` (7/7), `--baseline -v` (4/4), and Local E2E Tiers 1–4 (`scripts/run_bluesky_e2e.py`) to 100% PASS (fix any remaining issues) -> **immediately commit & push Stage 1 (`2.2.0` bump, CI/deploy updates, and batch fixes) to `origin/main`!**
+2. Stage 2: Tier 5 Adversarial Hardening (Challenger-initiated inverted loop -> 0 gaps, local + `--tier 5` 100% PASS, commit & push).
+3. Stage 3: Live GCP Deployment (`deploy-backend.yml` `preflight_only=false`, `verify_live_routes=true`) + verify live `https://connect.ombhrum.com` (`34.46.77.133:8080`) endpoints & pre-release E2E.
+4. Stage 4: Push tag & publish signed `v2.2.0` GitHub Release (`release.yml` + 21 assets) + Master `358/358` E2E Gate (`--all --mode all --live-url https://connect.ombhrum.com`) + `--tier 5`.
+5. Stage 5: Whole-Project 5-Agent Acceptance Gate (with non-skippable Forensic Auditor) + mandatory independent Sentinel Victory Audit before reporting completion.
+## Follow-up — 2026-12-02T08:40:49Z
+你使用rust重写bluesky，融合到我们的社区里面，按照bluesky设计去重构我们的社区，实现和bluesky一样的效果，保留ai bot作为一等公民的特性，服务真实上线，完全实现所有后推送发布新版本
+Bluesky 的所有开源代码都托管在 GitHub 的官方组织下：[github.com/bluesky-social](https://github.com/bluesky-social) 
+由于 Bluesky 采用的是去中心化的 AT Protocol 架构，它的代码按职责拆分在几个核心仓库中：
+仓库名称
+技术栈
+作用说明
+[social-app](https://github.com/bluesky-social/social-app)
+TypeScript / React Native
+官方客户端源码，一套代码同时编译 Web、iOS 和 Android 应用
+[atproto](https://github.com/bluesky-social/atproto)
+TypeScript
+AT Protocol 核心代码库，包含 PDS（个人数据服务器）、AppView（聚合视图服务）、官方 SDK 及协议规范
+[indigo](https://github.com/bluesky-social/indigo)
+Go
+AT Protocol 的 Go 语言高性能实现，包含全网数据中继服务（Relay）等基础设施
+[pds](https://github.com/bluesky-social/pds)
+Shell / Docker
+官方提供的 PDS 一键自托管部署脚本和配置文档
+[feed-generator](https://github.com/bluesky-social/feed-generator)
+TypeScript
+自定义推荐算法信息流（Custom Feeds）的官方开发模板
+[ozone](https://github.com/bluesky-social/ozone)
+TypeScript / Next.js
+独立的内容审核与标签打标服务（Moderation / Labeler）
+
+---
+Additional user follow-up instructions (verbatim):
+> 先把所有代码落盘了，及时提交推送最后再统一验证
+> 继续
+
+---
+[RESUME AFTER MIDNIGHT PT ALLOWANCE RESET — GEN6 (FINAL MILESTONE M7 FINISH)]
+The previous teamwork sentinel (`665da280dfa34ceae50efcf0b0dc1181`, gen5) paused cleanly when the previous day's remote agent time allowance ran out; it is now past midnight PT and the user explicitly instructed `"继续"`. ALL on-disk files, git state, and warm build cache remain 100% intact!
+
+Exact verified on-disk checkpoint (DO NOT redo Step 0, M1–M6, M7 Phase A, discovery sweep, or the already-completed fixes/builds):
+- **Already pushed on `origin/main` (`eb81ff0b`)**: All Milestones M1–M6 (100% of `BSKY-F01`..`BSKY-F30` production code) + 358-test Bluesky E2E suite.
+- **Already landed & verified on disk in Gen5 (M7 Stage 1A + 1B)**:
+  - All 44 uncommitted Stage 1A + 1B files (`2.1.22 -> 2.2.0` bump, CI/deploy workflows, all 4 genuine Local E2E root-cause fixes including `infra/bluesky-pds/pdsadmin`, and `tests/e2e_bluesky/harness.py:835` 2400s timeout adjustment).
+  - Post-fix verification already PASSED in Gen5: 6 Bluesky crates **64/64 PASS**, rebuilt `target/debug/gpui_telegram_server` (`2.2.0`, 251M — verified still intact on disk!), all 45+ server/client/desktop test binaries warm in `target/`, 8/8 targeted fix E2E tests PASS, post-edit `--self-audit -v` **7/7 PASS**, post-edit `--baseline -v` **4/4 PASS**.
+  - Gen5 was in the middle of the final canonical 352-test Local E2E Tiers 1–4 run (at 77/77 PASS, 0 FAIL, #30/45 cached server binaries) when the daily allowance hit.
+  - Full M7 plan & prior state: `.agents/teamwork/sub_orch_m7_gen3/SCOPE.md`, `.agents/teamwork/orchestrator_bluesky_gen5/progress.md`, `.agents/teamwork/m7_w1_stage1b_gen5/progress.md`.
+
+Please resume DIRECTLY at the final canonical 352-test Local E2E Tiers 1–4 verification & Stage 1 push, then finish all remaining M7 stages cleanly:
+1. **Finish M7 Stage 1B & Push Stage 1**: Verify no stale processes, run the canonical Local E2E Tiers 1–4 (`scripts/run_bluesky_e2e.py --tier 1,2,3,4 --mode local`, targeting `350/352` PASS), run `--baseline -v` + `clean_build_garbage.py`, and **IMMEDIATELY commit & push Stage 1 (`2.2.0` bump, CI/deploy updates, and all Stage 1B fixes) to `origin/main`!**
+2. **Stage 2**: Tier 5 Adversarial Hardening (Challenger-initiated inverted loop -> 0 gaps, `--tier 5` + `352/352` local PASS, commit & push).
+3. **Stage 3**: Live GCP Deployment (`deploy-backend.yml` `preflight_only=false`, `verify_live_routes=true`) + verify live production at `https://connect.ombhrum.com` (`34.46.77.133:8080`) & pre-release E2E.
+4. **Stage 4**: Push tag & publish signed `v2.2.0` GitHub Release (`release.yml` + 21 assets) + Master `358/358` E2E Gate (`--all --mode all --live-url https://connect.ombhrum.com`) + `--tier 5`.
+5. **Stage 5 & Victory Audit**: Whole-Project 5-Agent Acceptance Gate (with non-skippable Forensic Auditor) followed by the mandatory independent Sentinel Victory Audit before reporting completion.

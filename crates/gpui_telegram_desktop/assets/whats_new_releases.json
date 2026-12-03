@@ -1,5 +1,36 @@
 [
   {
+    "version": "2.2.4",
+    "date": "2026-12-02",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.2.4",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "彻底修复等待一段时间后打开操作浏览器并点击「我已完成」（或浏览器侧边栏「继续执行」/ 全屏操作栏「完成」）时 Bot 没有任何反应的根因：在 `BrowserControlGate` 引入活跃等待协程计数与 `user_resume_ai_checked()` 原子判定；点击完成后若当前仍有挂起的接管工具调用则原地唤醒并立即恢复对话中的思考/运行中反馈状态，若原回合已结束、采用了非阻塞接管（`wait_for_finish=false`）、二维码等待超时或应用重启后卡片由本地 SQLite 恢复，则自动重新绑定实时 CEF 页面会话并在原对话上下文上立即唤醒 Bot 接续执行。",
+            "修复长时间停留在人工接管页面（超过 180 秒）导致浏览器会话被空闲回收器关闭或恢复时读取 DOM 超时卡死的问题：`BrowserAutomationSession` 现会在所有 `WaitingForTakeover` / `UserTakeover` 状态下自动钉住 `BotBrowserOrchestrator` 会话防止被回收，并在恢复/取消/释放时自动解除钉住；同时为恢复时的 `current_url` / `page_title` / `snapshot_dom` 观测加上限时超时保护，避免长时间闲置页签阻塞续跑。",
+            "修复接管恢复后自动续跑与扫码登录联动缺陷：`HermesEngine` 仅在工具确实交出控制权等待用户时才置位 `turn_awaits_user`，接管已完成（`resumed: true`）时不再附带陈旧接管按钮或误杀后续自主续跑；Orchestrator 路径的 `human_assist_qr` 现与 `BrowserControlGate` 双向打通，用户在聊天卡片或浏览器栏点击「我已完成」/「取消」即可立刻结束等待并继续任务。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Fixed the root cause where opening the browser after a delay and clicking 'I'm done' (or the side-panel 'Resume' / full-view dock 'Done' buttons) left the bot completely idle with no response: added atomic active-waiter tracking (`user_resume_ai_checked()`) to `BrowserControlGate` so live suspended takeover calls wake in place and restore visible working/thinking UI immediately, while non-blocking takeovers (`wait_for_finish=false`), ended turns, expired QR waits, or SQLite-hydrated post-restart cards automatically rebind the live CEF tab and spawn a continuation turn on the canonical conversation session.",
+            "Prevented long takeover waits (>180s) from losing browser sessions or stalling on resume: `BrowserAutomationSession` now automatically pins and unpins `BotBrowserOrchestrator` sessions across all `WaitingForTakeover` and `UserTakeover` states so the idle reaper never closes an awaiting tab, and live post-takeover DOM/URL/title observations are bounded with explicit timeouts.",
+            "Fixed post-takeover autonomous continuation and QR-assist resume wiring: `HermesEngine` no longer latches `turn_awaits_user` or attaches stale takeover buttons once a takeover checkpoint has already resumed (`resumed: true`), and Orchestrator-backed `human_assist_qr` now races against `BrowserControlGate` so clicking 'I'm done' or 'Cancel' wakes or cancels immediately."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.2.3",
     "date": "2026-12-02",
     "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.2.3",

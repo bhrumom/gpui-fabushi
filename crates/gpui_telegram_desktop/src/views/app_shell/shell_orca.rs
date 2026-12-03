@@ -707,6 +707,17 @@ impl AppShell {
                 });
                 cx.notify();
             }
+            BrowserWorkspaceEvent::TakeoverResumed {
+                session_id,
+                had_active_waiter,
+            } => {
+                self.complete_browser_takeover_and_resume(
+                    None,
+                    session_id.clone(),
+                    Some(*had_active_waiter),
+                    cx,
+                );
+            }
         }
     }
 }

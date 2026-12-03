@@ -4554,3 +4554,66 @@ fn b1_regression_digit_overflow_to_lowercase_sensitive_key_never_bypasses_scanne
     }
 }
 
+#[tokio::test]
+async fn browser_control_gate_user_resume_ai_checked_distinguishes_active_waiter_from_idle() {
+    let gate = Arc::new(BrowserControlGate::new());
+
+    // Case A: Non-blocking takeover (`wait_for_finish = false`) with NO active waiter.
+    // Resuming must return `false` and transition cleanly to `Idle` (never bogus `AiControlling`).
+    gate.request_takeover("请扫码登录税务局");
+    assert!(matches!(
+        gate.mode(),
+        BrowserControlMode::WaitingForTakeover { .. }
+    ));
+    assert!(!gate.has_active_waiter());
+    assert!(
+        !gate.user_resume_ai_checked(),
+        "resume without an active waiter must report woke=false"
+    );
+    assert_eq!(
+        gate.mode(),
+        BrowserControlMode::Idle,
+        "resume without an active waiter must transition to Idle rather than locked AiControlling"
+    );
+
+    // Case B: Blocking takeover (`wait_for_finish = true`) with a live coroutine suspended.
+    // Resuming must return `true`, transition to `AiControlling`, and wake the waiter immediately.
+    gate.request_takeover("请完成扫码登录");
+    let gate_waiter = Arc::clone(&gate);
+    let waiter = tokio::spawn(async move { gate_waiter.wait_if_paused_or_cancelled(1).await });
+
+    // Wait until waiter has registered itself.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !gate.has_active_waiter() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "wait_if_paused_or_cancelled did not register waiter"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    assert!(
+        gate.user_resume_ai_checked(),
+        "resume with an active suspended waiter must report woke=true"
+    );
+    assert!(
+        matches!(gate.mode(), BrowserControlMode::AiControlling { .. }),
+        "resume with an active waiter must transition to AiControlling"
+    );
+    let waiter_res = tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .expect("waiter must wake immediately")
+        .expect("waiter task must not panic");
+    assert!(waiter_res.is_ok(), "waiter must resolve Ok(())");
+    assert!(
+        !gate.has_active_waiter(),
+        "RAII waiter guard must decrement active_waiters when waiter exits"
+    );
+
+    // Case C: Redundant resume call while already AiControlling must return `false` and keep AiControlling.
+    assert!(!gate.user_resume_ai_checked());
+    assert!(
+        matches!(gate.mode(), BrowserControlMode::AiControlling { .. }),
+        "second resume call must not clobber AiControlling mode"
+    );
+}

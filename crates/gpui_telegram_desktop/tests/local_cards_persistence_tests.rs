@@ -506,6 +506,9 @@ fn run_headless_target(target_key: &str) -> ! {
                     "full_restart_persistence_e2e" => {
                         body_full_restart_persistence_e2e(app).await
                     }
+                    "browser_takeover_complete_wakes_bot_e2e" => {
+                        body_browser_takeover_complete_wakes_bot_e2e(app).await
+                    }
                     other => Err(format!("unknown target: {other}")),
                 };
                 match ok {
@@ -1016,3 +1019,452 @@ fn appshell_e2e_error_and_browser_cards_survive_full_restart_and_subsequent_hist
         "full_restart_persistence_e2e",
     );
 }
+
+async fn body_browser_takeover_complete_wakes_bot_e2e(
+    app: &mut gpui::AsyncApp,
+) -> Result<(), String> {
+    use bot_browser::engine::CefEngineBackend;
+    use bot_browser::{BrowserControlMode, BrowserSessionBackend};
+    use gpui_telegram_agent::fabushi_bot::FabushiBotHost;
+    use gpui_telegram_agent::hermes::providers::ProviderConfig;
+    use gpui_telegram_proto::miniapp_contracts::FabushiBotSummaryDto;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex as StdMutex;
+
+    let dir = tempfile::TempDir::new().map_err(|e| e.to_string())?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    // 1. Mock Telegram server for chat 101 ("公司报税") + chat 202 ("其他助手").
+    let server_url = spawn_mock_server(rt.handle(), |path| {
+        if path.starts_with("/api/v1/auth/me") {
+            let body = serde_json::json!({
+                "user_id": 42,
+                "username": "founder",
+                "first_name": "Founder",
+                "session_id": "sid_takeover_e2e"
+            })
+            .to_string();
+            (200, body, 5)
+        } else if path == "/api/v1/chats" {
+            let body = serde_json::json!([
+                { "chat_id": 101, "title": "公司报税", "chat_type": 4, "is_bot": true, "last_message": "继续", "unread_count": 0 },
+                { "chat_id": 202, "title": "其他助手", "chat_type": 4, "is_bot": true, "last_message": "你好", "unread_count": 0 }
+            ])
+            .to_string();
+            (200, body, 5)
+        } else if path.starts_with("/api/v1/chats/101/messages") {
+            let body = serde_json::json!([
+                { "message_id": 10, "sender_id": 9, "text": "我继续办理广西谛曦 11 月所属期的个税扣缴。", "date": 1730000010000i64, "is_outgoing": false }
+            ])
+            .to_string();
+            (200, body, 5)
+        } else if path.starts_with("/api/v1/chats/202/messages") {
+            let body = serde_json::json!([
+                { "message_id": 1, "sender_id": 10, "text": "你好", "date": 1730000001000i64, "is_outgoing": false }
+            ])
+            .to_string();
+            (200, body, 5)
+        } else {
+            (200, "{}".to_string(), 0)
+        }
+    });
+
+    // 2. Mock OpenAI server recording every request body and call count.
+    let openai_calls = Arc::new(AtomicUsize::new(0));
+    let openai_bodies = Arc::new(StdMutex::new(Vec::<String>::new()));
+    let openai_calls_srv = Arc::clone(&openai_calls);
+    let openai_bodies_srv = Arc::clone(&openai_bodies);
+    let openai_addr = rt.block_on(async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let calls = Arc::clone(&openai_calls_srv);
+                let bodies = Arc::clone(&openai_bodies_srv);
+                tokio::spawn(async move {
+                    let mut buf = Vec::with_capacity(8192);
+                    let mut tmp = [0u8; 4096];
+                    let mut content_len = 0usize;
+                    let mut header_end = None;
+                    loop {
+                        let Ok(n) = sock.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                header_end = Some(pos + 4);
+                                let headers = String::from_utf8_lossy(&buf[..pos]);
+                                for line in headers.lines() {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.trim().eq_ignore_ascii_case("content-length") {
+                                            content_len = v.trim().parse::<usize>().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(hend) = header_end {
+                            if buf.len() >= hend + content_len {
+                                break;
+                            }
+                        }
+                    }
+                    let req_body = header_end
+                        .map(|h| String::from_utf8_lossy(&buf[h..]).to_string())
+                        .unwrap_or_default();
+                    let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    bodies.lock().unwrap().push(req_body);
+                    let reply_text = format!(
+                        "已检查自然人电子税务局页面并继续办理完成（第 {n} 次自动接续）。"
+                    );
+                    let resp_json = serde_json::json!({
+                        "id": format!("chatcmpl-takeover-{n}"),
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": reply_text
+                            },
+                            "finish_reason": "stop"
+                        }],
+                        "usage": { "prompt_tokens": 32, "completion_tokens": 20, "total_tokens": 52 }
+                    });
+                    let bytes = serde_json::to_vec(&resp_json).unwrap();
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        bytes.len()
+                    );
+                    let _ = sock.write_all(header.as_bytes()).await;
+                    let _ = sock.write_all(&bytes).await;
+                });
+            }
+        });
+        addr
+    });
+
+    seed_bot_profile(dir.path(), &server_url, 42, "tok_takeover_e2e");
+
+    let mut cfg = ClientConfig::default();
+    cfg.server_url = server_url.clone();
+    let client =
+        Arc::new(TelegramClient::open_with_dir(cfg, dir.path()).map_err(|e| e.to_string())?);
+    let _rt_guard = client.runtime().enter();
+
+    let host = Arc::new(
+        FabushiBotHost::new_unified_ephemeral("mock-gpt").map_err(|e| e.to_string())?,
+    );
+    let engine = host.core_engine();
+    let user_router = engine.providers_for_user("42");
+    for router in [engine.providers(), &user_router] {
+        router.register_provider(ProviderConfig::openai_compatible(
+            "mock_openai",
+            "Mock OpenAI",
+            format!("http://{openai_addr}/v1"),
+            "mock-gpt",
+            "sk-mock",
+        ));
+        let _ = router.set_active("mock_openai", Some("mock-gpt"));
+    }
+
+    let shell: Entity<AppShell> = app
+        .update(|cx| cx.new(|cx| AppShell::new_with_client(client.clone(), cx)))
+        .map_err(|e| e.to_string())?;
+
+    app.background_executor()
+        .timer(Duration::from_millis(250))
+        .await;
+
+    let sid = "local_chat_101_bot_9".to_string();
+    let sess = shell
+        .update(app, |sh, cx| {
+            sh.is_authenticated = true;
+            sh.session_sync.user_id = Some(42);
+            sh.attach_local_fabushi_host(Arc::clone(&host));
+            sh.miniapps.fabushi_bots = vec![FabushiBotSummaryDto {
+                agent_id: "tax_bot".into(),
+                bot_user_id: 9,
+                owner_user_id: 42,
+                username: "tax_bot".into(),
+                display_name: "公司报税".into(),
+                description: "报税助手".into(),
+                title: "公司报税".into(),
+                avatar_shape: String::new(),
+                avatar_color: String::new(),
+                preferred_model: "mock-gpt".into(),
+                thinking_level: String::new(),
+                approval_mode: String::new(),
+                toolset_preset: "safe".into(),
+                notify_on_agent_updates: true,
+                hidden_from_sidebar: false,
+                memory_entries_count: 0,
+                skills_count: 0,
+                execution_state: "idle".into(),
+                companion_chat_id: Some(101),
+                coding_agent: None,
+            }];
+            sh.session_sync.chat_peer_user_ids.insert(101, 9);
+            sh.sidebar.update(cx, |sb, _| sb.select_dialog(101));
+            sh.sync_selected_chat_inspector_and_stage(101, cx);
+
+            let cef_host = sh.ensure_cef_host();
+            let tid = cef_host.open_tab("https://etax.chinatax.gov.cn/web/home", false, true);
+            let backend: Arc<dyn BrowserSessionBackend> =
+                Arc::new(CefEngineBackend::new(Arc::clone(&cef_host), tid));
+            sh.bot_browser
+                .browser_registry
+                .register_active_backend(sid.clone(), backend)
+        })
+        .map_err(|e| e.to_string())?;
+
+    // =========================================================================
+    // Scenario A: Bot requested takeover (no active waiter: e.g. wait_for_finish=false,
+    // delayed click, or post-restart hydrated card). Clicking chat card "我已完成" MUST
+    // resolve the card AND automatically wake the bot with browser takeover context!
+    // =========================================================================
+    sess.control_gate().request_takeover("请扫码登录自然人电子税务局");
+    shell
+        .update(app, |sh, cx| {
+            sh.apply_browser_automation_event(
+                BrowserAutomationEvent::FrameUpdated {
+                    session_id: sid.clone(),
+                    url: "https://etax.chinatax.gov.cn/web/home".to_string(),
+                    title: "自然人电子税务局".to_string(),
+                    png_bytes: vec![137, 80, 78, 71],
+                    status_label: "等待中 · 须采取行动".to_string(),
+                    needs_takeover: true,
+                    takeover_reason: Some("请扫码登录自然人电子税务局".to_string()),
+                },
+                cx,
+            );
+            sh.handle_bot_assist_card_action(
+                BotAssistCardAction::CompleteBrowserTakeover {
+                    card_id: format!("browser_live_{sid}"),
+                    session_id: sid.clone(),
+                },
+                cx,
+            );
+        })
+        .map_err(|e| e.to_string())?;
+
+    shell
+        .read_with(app, |sh, cx| {
+            let st = sh.stage.read(cx);
+            if st.has_pending_browser_takeover() {
+                return Err("Scenario A: takeover card should be resolved immediately".into());
+            }
+            if sess.control_mode() != BrowserControlMode::Idle {
+                return Err(format!(
+                    "Scenario A: idle takeover resume must set control_mode=Idle, got {:?}",
+                    sess.control_mode()
+                ));
+            }
+            Ok(())
+        })
+        .map_err(|e| e.to_string())??;
+
+    let mut scenario_a_done = false;
+    for _ in 0..160 {
+        app.background_executor()
+            .timer(Duration::from_millis(25))
+            .await;
+        let done = shell
+            .read_with(app, |sh, cx| {
+                let has_reply = sh.stage.read(cx).messages.iter().any(|m| {
+                    matches!(
+                        &m.content,
+                        MessageContent::Text { text, .. } if text.contains("第 1 次自动接续")
+                    )
+                });
+                let idle = !sh.bot_browser.active_local_turns.lock().contains_key(&101);
+                openai_calls.load(Ordering::SeqCst) >= 1 && has_reply && idle
+            })
+            .map_err(|e| e.to_string())?;
+        if done {
+            scenario_a_done = true;
+            break;
+        }
+    }
+    if !scenario_a_done {
+        return Err(format!(
+            "Scenario A timed out waiting for bot wake-up (openai_calls={})",
+            openai_calls.load(Ordering::SeqCst)
+        ));
+    }
+    {
+        let bodies = openai_bodies.lock().unwrap();
+        let first_req = bodies.first().cloned().unwrap_or_default();
+        if !first_req.contains("BROWSER_TAKEOVER_COMPLETED")
+            || !first_req.contains("local_chat_101_bot_9")
+            || !first_req.contains("etax.chinatax.gov.cn")
+        {
+            return Err(format!(
+                "Scenario A continuation prompt missing expected browser context: {first_req}"
+            ));
+        }
+    }
+
+    // =========================================================================
+    // Scenario B: Full-view Browser dock "完成" button (`user_resume_ai_from_dock` ->
+    // `BrowserWorkspaceEvent::TakeoverResumed`) on an idle takeover MUST ALSO
+    // mark card #2 Completed and wake the bot automatically!
+    // =========================================================================
+    sess.control_gate().request_takeover("请完成二次实名验证");
+    shell
+        .update(app, |sh, cx| {
+            sh.apply_browser_automation_event(
+                BrowserAutomationEvent::TakeoverRequested {
+                    session_id: sid.clone(),
+                    reason: "请完成二次实名验证".to_string(),
+                    paused_at_step: 2,
+                },
+                cx,
+            );
+            let bw = sh.ensure_browser_workspace_background(cx);
+            bw.update(cx, |w, wcx| {
+                let _ = w.activate_tab(&sid, wcx);
+                w.active_session_id = sid.clone();
+                w.control_mode = sess.control_mode();
+                w.user_resume_ai_from_dock(wcx);
+            });
+        })
+        .map_err(|e| e.to_string())?;
+
+    let mut scenario_b_done = false;
+    for _ in 0..160 {
+        app.background_executor()
+            .timer(Duration::from_millis(25))
+            .await;
+        let done = shell
+            .read_with(app, |sh, cx| {
+                let card2_done = sh
+                    .stage
+                    .read(cx)
+                    .find_bot_assist_card("browser_live_local_chat_101_bot_9#2")
+                    .is_some_and(|c| c.status() == AssistCardStatus::Completed);
+                let has_reply2 = sh.stage.read(cx).messages.iter().any(|m| {
+                    matches!(
+                        &m.content,
+                        MessageContent::Text { text, .. } if text.contains("第 2 次自动接续")
+                    )
+                });
+                let idle = !sh.bot_browser.active_local_turns.lock().contains_key(&101);
+                card2_done && has_reply2 && idle && openai_calls.load(Ordering::SeqCst) >= 2
+            })
+            .map_err(|e| e.to_string())?;
+        if done {
+            scenario_b_done = true;
+            break;
+        }
+    }
+    if !scenario_b_done {
+        return Err(format!(
+            "Scenario B timed out waiting for dock Done wake-up (openai_calls={})",
+            openai_calls.load(Ordering::SeqCst)
+        ));
+    }
+
+    // =========================================================================
+    // Scenario C: Active suspended `wait_for_finish = true` waiter + user switched
+    // to another chat and back (resetting stage activity to idle). Clicking "我已完成"
+    // MUST wake the live waiter in-place, restore visible thinking/busy state, and
+    // NEVER spawn a duplicate OpenAI turn!
+    // =========================================================================
+    sess.control_gate().request_takeover("请扫码确认申报提交");
+    let sess_for_waiter = Arc::clone(&sess);
+    let waiter_handle =
+        rt.spawn(async move { sess_for_waiter.control_gate().wait_if_paused_or_cancelled(3).await });
+    for _ in 0..80 {
+        if sess.has_active_takeover_waiter() {
+            break;
+        }
+        app.background_executor()
+            .timer(Duration::from_millis(10))
+            .await;
+    }
+    if !sess.has_active_takeover_waiter() {
+        return Err("Scenario C: active waiter did not register in time".into());
+    }
+
+    shell
+        .update(app, |sh, cx| {
+            sh.apply_browser_automation_event(
+                BrowserAutomationEvent::TakeoverRequested {
+                    session_id: sid.clone(),
+                    reason: "请扫码确认申报提交".to_string(),
+                    paused_at_step: 3,
+                },
+                cx,
+            );
+            // Simulate switching to chat 202 and back to chat 101 so UI activity resets to idle.
+            sh.sidebar.update(cx, |sb, _| sb.select_dialog(202));
+            sh.sync_selected_chat_inspector_and_stage(202, cx);
+            sh.sidebar.update(cx, |sb, _| sb.select_dialog(101));
+            sh.sync_selected_chat_inspector_and_stage(101, cx);
+            sh.stage.update(cx, |st, _| st.set_bot_activity("idle", None));
+            sh.composer.update(cx, |c, _| c.set_agent_busy(false));
+
+            // Click "我已完成" on card #3.
+            sh.handle_bot_assist_card_action(
+                BotAssistCardAction::CompleteBrowserTakeover {
+                    card_id: "browser_live_local_chat_101_bot_9#3".to_string(),
+                    session_id: sid.clone(),
+                },
+                cx,
+            );
+        })
+        .map_err(|e| e.to_string())?;
+
+    let waiter_res = rt
+        .block_on(async { tokio::time::timeout(Duration::from_secs(2), waiter_handle).await })
+        .map_err(|_| "Scenario C: active waiter did not wake on CompleteBrowserTakeover".to_string())?
+        .map_err(|e| format!("Scenario C: waiter panicked: {e}"))?;
+    waiter_res.map_err(|e| format!("Scenario C: waiter returned error: {e}"))?;
+
+    // Give GPUI loop 300ms to prove NO duplicate turn was spawned.
+    app.background_executor()
+        .timer(Duration::from_millis(300))
+        .await;
+
+    shell
+        .read_with(app, |sh, cx| {
+            if openai_calls.load(Ordering::SeqCst) != 2 {
+                return Err(format!(
+                    "Scenario C must NOT spawn a duplicate turn when waking an active waiter (openai_calls={})",
+                    openai_calls.load(Ordering::SeqCst)
+                ));
+            }
+            let st = sh.stage.read(cx);
+            if st.bot_activity_state != "thinking" {
+                return Err(format!(
+                    "Scenario C must restore stage.bot_activity_state='thinking', got '{}'",
+                    st.bot_activity_state
+                ));
+            }
+            if !sh.composer.read(cx).is_agent_busy {
+                return Err("Scenario C must restore composer.is_agent_busy=true".into());
+            }
+            Ok(())
+        })
+        .map_err(|e| e.to_string())??;
+
+    Ok(())
+}
+
+#[test]
+fn appshell_e2e_browser_takeover_complete_wakes_idle_bot_and_preserves_active_waiter() {
+    spawn_headless_test(
+        "appshell_e2e_browser_takeover_complete_wakes_idle_bot_and_preserves_active_waiter",
+        "browser_takeover_complete_wakes_bot_e2e",
+    );
+}
+

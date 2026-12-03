@@ -1848,9 +1848,9 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
             json!({
                 "type": "object",
                 "properties": {
-                    "session_id": { "type": "string" },
-                    "reason": { "type": "string" },
-                    "wait_for_finish": { "type": "boolean" },
+                    "session_id": { "type": "string", "description": "Optional browser session_id (defaults to active browser tab)" },
+                    "reason": { "type": "string", "description": "Clear, concise explanation of what the user should complete in the browser" },
+                    "wait_for_finish": { "type": "boolean", "description": "Default true: suspend until the user clicks 'I'm done' / '我已完成' and return refreshed live URL & DOM so you continue seamlessly in the same turn. Only set false if you intentionally want to finish the turn immediately." },
                     "record_checkpoint": { "type": "boolean" }
                 },
                 "required": ["reason"]

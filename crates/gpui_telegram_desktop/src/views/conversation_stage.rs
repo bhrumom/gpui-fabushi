@@ -2520,6 +2520,25 @@ impl ConversationStage {
     /// Finds the `card_id` of an active (non-terminal: `AwaitingUser` or `TimedOutResumable`)
     /// `BrowserLivePreview` card in `chat_id` for `session_id` created in the current process, if any.
     pub fn find_active_browser_live_card_id(&self, chat_id: u64, session_id: &str) -> Option<String> {
+        self.find_pending_browser_live_card_id_inner(chat_id, session_id, false)
+    }
+
+    /// Finds the latest pending (`AwaitingUser` or `TimedOutResumable`) `BrowserLivePreview`
+    /// card in `chat_id` for `session_id`, including cards hydrated from prior app sessions.
+    pub fn find_pending_browser_live_card_id_any(
+        &self,
+        chat_id: u64,
+        session_id: &str,
+    ) -> Option<String> {
+        self.find_pending_browser_live_card_id_inner(chat_id, session_id, true)
+    }
+
+    fn find_pending_browser_live_card_id_inner(
+        &self,
+        chat_id: u64,
+        session_id: &str,
+        include_hydrated: bool,
+    ) -> Option<String> {
         let base_id = format!("browser_live_{session_id}");
         let prefix = format!("{base_id}#");
         let is_active_for_session = |m: &MessageItemModel| -> Option<String> {
@@ -2535,10 +2554,13 @@ impl ConversationStage {
             else {
                 return None;
             };
-            if self.hydrated_stale_browser_card_ids.contains(card_id) {
+            if !include_hydrated && self.hydrated_stale_browser_card_ids.contains(card_id) {
                 return None;
             }
-            let belongs = sid == session_id || card_id == &base_id || card_id.starts_with(&prefix);
+            let belongs = session_id.trim().is_empty()
+                || sid == session_id
+                || card_id == &base_id
+                || card_id.starts_with(&prefix);
             let is_active = matches!(
                 status,
                 bot_browser::AssistCardStatus::AwaitingUser

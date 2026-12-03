@@ -217,6 +217,8 @@ pub type TurnBrowserGuardMap = Arc<AsyncMutex<HashMap<String, AiTurnGuard>>>;
 pub struct BrowserAutomationSession {
     session_id: String,
     source: SyncRwLock<SessionBackendSource>,
+    registry_orchestrator: Option<Arc<SyncRwLock<Option<Arc<BotBrowserOrchestrator>>>>>,
+    takeover_pinned_orch: SyncMutex<Option<Arc<BotBrowserOrchestrator>>>,
     control_gate: Arc<BrowserControlGate>,
     ai_lock: Arc<AsyncMutex<()>>,
     steps_used: AtomicUsize,
@@ -230,6 +232,14 @@ pub struct BrowserAutomationSession {
     last_emitted_mode: Arc<SyncMutex<BrowserControlMode>>,
     event_tx: broadcast::Sender<BrowserAutomationEvent>,
     registry_event_tx: Option<broadcast::Sender<BrowserAutomationEvent>>,
+}
+
+impl Drop for BrowserAutomationSession {
+    fn drop(&mut self) {
+        if let Some(orch) = self.takeover_pinned_orch.get_mut().take() {
+            orch.unpin_session(&self.session_id);
+        }
+    }
 }
 
 struct WaitPauseGuard<'a> {
@@ -290,7 +300,7 @@ impl BrowserAutomationSession {
         source: SessionBackendSource,
         config: BrowserSessionConfig,
     ) -> Arc<Self> {
-        Self::new_with_registry_tx(session_id, source, config, None)
+        Self::new_with_registry_tx(session_id, source, config, None, None)
     }
 
     pub(crate) fn new_with_registry_tx(
@@ -298,6 +308,7 @@ impl BrowserAutomationSession {
         source: SessionBackendSource,
         config: BrowserSessionConfig,
         registry_event_tx: Option<broadcast::Sender<BrowserAutomationEvent>>,
+        registry_orchestrator: Option<Arc<SyncRwLock<Option<Arc<BotBrowserOrchestrator>>>>>,
     ) -> Arc<Self> {
         let sid = session_id.into();
         let cap = config.event_channel_capacity.max(16);
@@ -307,6 +318,8 @@ impl BrowserAutomationSession {
             trace: SyncMutex::new(BrowserActionTrace::new(&sid)),
             session_id: sid,
             source: SyncRwLock::new(source),
+            registry_orchestrator,
+            takeover_pinned_orch: SyncMutex::new(None),
             control_gate: Arc::new(BrowserControlGate::new()),
             ai_lock: Arc::new(AsyncMutex::new(())),
             steps_used: AtomicUsize::new(0),
@@ -403,14 +416,52 @@ impl BrowserAutomationSession {
         }
     }
 
-    fn emit_mode_if_changed(&self) {
+    fn sync_takeover_pin(&self, mode: &BrowserControlMode) {
+        let wants_pin = matches!(
+            mode,
+            BrowserControlMode::WaitingForTakeover { .. } | BrowserControlMode::UserTakeover { .. }
+        );
+        if wants_pin {
+            let mut pin_guard = self.takeover_pinned_orch.lock();
+            if pin_guard.is_none() {
+                let orch_opt = self
+                    .source
+                    .read()
+                    .orchestrator()
+                    .cloned()
+                    .or_else(|| {
+                        self.registry_orchestrator
+                            .as_ref()
+                            .and_then(|o| o.read().clone())
+                    });
+                if let Some(orch) = orch_opt {
+                    orch.pin_session(&self.session_id);
+                    *pin_guard = Some(orch);
+                }
+            }
+        } else if let Some(orch) = self.takeover_pinned_orch.lock().take() {
+            orch.unpin_session(&self.session_id);
+        }
+    }
+
+    pub(crate) fn emit_mode_if_changed(&self) {
+        let mode = self.control_gate.mode();
+        self.sync_takeover_pin(&mode);
         emit_mode_transition(
             &self.session_id,
-            self.control_gate.mode(),
+            mode,
             &self.last_emitted_mode,
             &self.event_tx,
             self.registry_event_tx.as_ref(),
         );
+    }
+
+    pub fn has_active_takeover_waiter(&self) -> bool {
+        self.control_gate.has_active_waiter()
+    }
+
+    pub fn register_takeover_waiter(&self) -> bot_browser::BrowserControlWaiterGuard<'_> {
+        self.control_gate.register_waiter()
     }
 
     pub fn user_take_over(&self) {
@@ -418,9 +469,16 @@ impl BrowserAutomationSession {
         self.emit_mode_if_changed();
     }
 
-    pub fn user_resume_ai(&self) {
-        self.control_gate.user_resume_ai();
+    /// Resumes AI control from a takeover pause and returns `true` iff a live suspended
+    /// automation waiter was woken by this call.
+    pub fn user_resume_ai_checked(&self) -> bool {
+        let woke_waiter = self.control_gate.user_resume_ai_checked();
         self.emit_mode_if_changed();
+        woke_waiter
+    }
+
+    pub fn user_resume_ai(&self) {
+        let _ = self.user_resume_ai_checked();
     }
 
     pub fn user_cancel_ai(&self) {
@@ -716,6 +774,7 @@ impl BrowserAutomationSession {
         };
 
         let mut wait_guard = WaitPauseGuard::new(self);
+        let _waiter_guard = wait_for_finish.then(|| self.control_gate.register_waiter());
         self.control_gate.request_takeover(clean_reason.clone());
         self.emit_mode_if_changed();
         self.emit_event(BrowserAutomationEvent::TakeoverRequested {
@@ -780,18 +839,23 @@ impl BrowserAutomationSession {
         &self,
     ) -> (Option<String>, Option<String>, Option<BrowserSnapshot>) {
         let backend = self.backend();
-        let url = backend
-            .current_url()
+        let url = tokio::time::timeout(Duration::from_secs(4), backend.current_url())
             .await
             .ok()
+            .and_then(|r| r.ok())
             .map(|u| redact_url_for_trace(&u));
-        let title = backend.page_title().await.ok();
-        let snapshot = match backend.snapshot_dom().await {
-            Ok(mut snap) => {
+        let title = tokio::time::timeout(Duration::from_secs(4), backend.page_title())
+            .await
+            .ok()
+            .and_then(|r| r.ok());
+        let snapshot = match tokio::time::timeout(Duration::from_secs(10), backend.snapshot_dom())
+            .await
+        {
+            Ok(Ok(mut snap)) => {
                 redact_snapshot_for_observation(&mut snap);
                 Some(snap)
             }
-            Err(_) => None,
+            _ => None,
         };
         (url, title, snapshot)
     }
@@ -991,6 +1055,7 @@ impl BrowserAutomationSession {
         max_wait: Duration,
     ) -> Result<QrAssistResult, BotBrowserError> {
         let mut wait_guard = WaitPauseGuard::new(self);
+        let _waiter_guard = self.control_gate.register_waiter();
         let backend = self.backend();
         let initial_cookies: HashMap<String, String> = backend
             .export_cookies(None)
@@ -1549,7 +1614,7 @@ fn tail_chars_str(s: &str, max: usize) -> String {
 /// spawning) and lazy built-in CEF / CDP session creation via `BotBrowserOrchestrator`.
 pub struct BrowserSessionRegistry {
     sessions: SyncRwLock<HashMap<String, Arc<BrowserAutomationSession>>>,
-    orchestrator: SyncRwLock<Option<Arc<BotBrowserOrchestrator>>>,
+    orchestrator: Arc<SyncRwLock<Option<Arc<BotBrowserOrchestrator>>>>,
     active_session_id: SyncRwLock<Option<String>>,
     default_config: SyncRwLock<BrowserSessionConfig>,
     event_tx: broadcast::Sender<BrowserAutomationEvent>,
@@ -1571,7 +1636,7 @@ impl BrowserSessionRegistry {
         let (event_tx, _) = broadcast::channel(cap);
         Self {
             sessions: SyncRwLock::new(HashMap::new()),
-            orchestrator: SyncRwLock::new(None),
+            orchestrator: Arc::new(SyncRwLock::new(None)),
             active_session_id: SyncRwLock::new(None),
             default_config: SyncRwLock::new(config),
             event_tx,
@@ -1588,6 +1653,11 @@ impl BrowserSessionRegistry {
 
     pub fn set_orchestrator(&self, orchestrator: Arc<BotBrowserOrchestrator>) {
         *self.orchestrator.write() = Some(orchestrator);
+        let existing: Vec<Arc<BrowserAutomationSession>> =
+            self.sessions.read().values().cloned().collect();
+        for sess in existing {
+            sess.sync_takeover_pin(&sess.control_mode());
+        }
     }
 
     pub fn orchestrator(&self) -> Option<Arc<BotBrowserOrchestrator>> {
@@ -1644,6 +1714,7 @@ impl BrowserSessionRegistry {
             SessionBackendSource::Registered(backend),
             self.default_config(),
             Some(self.event_tx.clone()),
+            Some(Arc::clone(&self.orchestrator)),
         );
         guard.insert(sid, Arc::clone(&session));
         session
@@ -1719,6 +1790,7 @@ impl BrowserSessionRegistry {
                 },
                 self.default_config(),
                 Some(self.event_tx.clone()),
+                Some(Arc::clone(&self.orchestrator)),
             );
             guard.insert(target_id.to_string(), Arc::clone(&session));
             drop(guard);

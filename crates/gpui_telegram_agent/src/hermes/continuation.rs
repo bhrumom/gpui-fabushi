@@ -260,6 +260,50 @@ pub fn is_user_wait_tool(tool_name: &str) -> bool {
     )
 }
 
+/// Returns `true` if the tool call actually yielded control to the user and expects the current
+/// turn to pause/finish waiting for user input. When a blocking takeover/QR/vault checkpoint has
+/// already been completed by the user (`resumed == true` / `qr_login_succeeded`), this returns
+/// `false` so autonomous continuation remains active for the rest of the turn.
+pub fn tool_yielded_to_user(
+    tool_name: &str,
+    success: bool,
+    structured: Option<&serde_json::Value>,
+) -> bool {
+    match tool_name {
+        "clarify" | "sleep_and_watch" => true,
+        "browser_request_takeover" | "miniapp_request_takeover" => {
+            if !success {
+                return true;
+            }
+            structured
+                .and_then(|v| v.get("resumed"))
+                .and_then(serde_json::Value::as_bool)
+                != Some(true)
+        }
+        "human_assist_qr" => {
+            if !success {
+                return true;
+            }
+            structured
+                .and_then(|v| v.get("status"))
+                .and_then(serde_json::Value::as_str)
+                != Some("qr_login_succeeded")
+        }
+        "vault_request_card" => {
+            if !success {
+                return false;
+            }
+            matches!(
+                structured
+                    .and_then(|v| v.get("status"))
+                    .and_then(serde_json::Value::as_str),
+                Some("awaiting_user" | "awaiting_user_takeover")
+            )
+        }
+        _ => false,
+    }
+}
+
 /// Returns `true` if a tool call is strictly read-only and safe to execute concurrently with
 /// other adjacent read-only calls (Codex `tools/parallel.rs` pattern).
 pub fn is_parallel_safe_tool(tool_name: &str, active_specs: &[HermesToolSpec]) -> bool {
@@ -639,6 +683,9 @@ pub fn stopped_before_next_step(answer: &str, tool_calls_count: usize) -> bool {
         "下一步开始",
         "接下来我将",
         "接下来我会",
+        "接下来我继续",
+        "接下来继续",
+        "我现在继续",
         "接下来将",
         "接下来直接",
         "接下来可以",

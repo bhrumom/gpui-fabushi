@@ -10736,11 +10736,17 @@ impl AppShell {
                                     MouseButton::Left,
                                     cx.listener(|this, _, _, cx| {
                                         cx.stop_propagation();
-                                        if let Some(ref bw) = this.browser_workspace {
-                                            bw.update(cx, |w, wcx| w.user_resume_ai(wcx));
-                                            this.sync_side_browser_pane_from_workspace(cx);
-                                        }
-                                        cx.notify();
+                                        let active_sid = this
+                                            .browser_workspace
+                                            .as_ref()
+                                            .map(|bw| bw.read(cx).active_session_id.clone())
+                                            .unwrap_or_default();
+                                        this.complete_browser_takeover_and_resume(
+                                            None,
+                                            active_sid,
+                                            None,
+                                            cx,
+                                        );
                                     }),
                                 )
                                 .child(if is_zh { "继续执行" } else { "Resume" }),

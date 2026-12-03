@@ -59,6 +59,11 @@ pub enum BrowserWorkspaceEvent {
     },
     /// User asked to open the app-wide Downloads Manager drawer.
     OpenDownloadsManager,
+    /// User explicitly clicked "Done" / "完成" inside the browser view to hand control back to AI.
+    TakeoverResumed {
+        session_id: String,
+        had_active_waiter: bool,
+    },
 }
 
 /// Projected element rectangle in overlay-local pixels relative to `browser-cdp-viewport-host`.

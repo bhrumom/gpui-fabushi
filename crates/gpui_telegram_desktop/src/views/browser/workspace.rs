@@ -3343,12 +3343,35 @@ impl BrowserWorkspace {
     }
 
     pub fn user_resume_ai(&mut self, cx: &mut Context<Self>) {
-        if let Some(ref session) = self.automation_session {
-            session.user_resume_ai();
+        let _ = self.user_resume_ai_checked(false, cx);
+    }
+
+    pub fn user_resume_ai_from_dock(&mut self, cx: &mut Context<Self>) {
+        let _ = self.user_resume_ai_checked(true, cx);
+    }
+
+    /// Resumes AI control on the active browser session and returns `true` iff a live
+    /// suspended takeover waiter was woken. When `emit_resume_event` is `true` and the
+    /// session was paused in takeover mode, emits `BrowserWorkspaceEvent::TakeoverResumed`
+    /// so `AppShell` can resolve the chat card and wake the bot if no turn was suspended.
+    pub fn user_resume_ai_checked(
+        &mut self,
+        emit_resume_event: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let was_paused = matches!(
+            self.control_mode(),
+            BrowserControlMode::WaitingForTakeover { .. }
+                | BrowserControlMode::UserTakeover { .. }
+        ) || self.session.active_tab().is_some_and(|t| t.user_control);
+        let had_active_waiter = if let Some(ref session) = self.automation_session {
+            let woke = session.user_resume_ai_checked();
             self.control_mode = session.control_mode();
+            woke
         } else {
             self.control_mode = BrowserControlMode::Idle;
-        }
+            false
+        };
         if let Some(tab) = self.session.active_tab_mut() {
             tab.user_control = false;
         }
@@ -3361,7 +3384,203 @@ impl BrowserWorkspace {
         );
         self.reconcile_dock_auto_tuck();
         cx.emit(BrowserWorkspaceEvent::TabsUpdated);
+        if emit_resume_event && was_paused {
+            cx.emit(BrowserWorkspaceEvent::TakeoverResumed {
+                session_id: self.active_session_id.clone(),
+                had_active_waiter,
+            });
+        }
         cx.notify();
+        had_active_waiter
+    }
+
+    /// Clears `user_control` on a specific tab (even when another tab/popup is active in UI).
+    pub fn clear_tab_user_control(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        if let Some(tab) = self.session.tab_by_id_mut(session_id) {
+            if tab.user_control {
+                tab.user_control = false;
+                cx.emit(BrowserWorkspaceEvent::TabsUpdated);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Reads the freshest live `(url, title)` for `session_id` (falling back to the active tab
+    /// or a matching host tab) so takeover resume prompts reflect the user's post-login page.
+    pub fn live_url_and_title_for_session(
+        &self,
+        session_id: &str,
+        url_hint: Option<&str>,
+    ) -> (Option<String>, Option<String>) {
+        let trimmed_sid = session_id.trim();
+        let sanitize_url = |u: &str| -> Option<String> {
+            let t = u.trim();
+            if t.is_empty() || t.eq_ignore_ascii_case("about:blank") {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        };
+        let sanitize_title = |t: &str| -> Option<String> {
+            let s = t.trim();
+            (!s.is_empty()).then(|| s.to_string())
+        };
+
+        if !trimmed_sid.is_empty() {
+            if let Some(&cef_tid) = self.tab_cef_ids.get(trimmed_sid) {
+                if let Some(ct) = self.cef_host.tab(cef_tid) {
+                    let u = sanitize_url(&ct.url);
+                    let t = sanitize_title(&ct.title);
+                    if u.is_some() || t.is_some() {
+                        return (u, t);
+                    }
+                }
+            }
+            if let Some(tab) = self.session.tab_by_id(trimmed_sid) {
+                let u = sanitize_url(&tab.url);
+                let t = sanitize_title(&tab.title);
+                if u.is_some() || t.is_some() {
+                    return (u, t);
+                }
+            }
+        }
+
+        if let Some(hint_host) = url_hint
+            .and_then(|u| bot_browser::NormalizedOrigin::parse(u).ok())
+            .map(|o| o.host().to_ascii_lowercase())
+        {
+            for tab in &self.session.tabs {
+                let live_ct = self
+                    .tab_cef_ids
+                    .get(&tab.id)
+                    .and_then(|&tid| self.cef_host.tab(tid));
+                let candidate_url = live_ct
+                    .as_ref()
+                    .and_then(|ct| sanitize_url(&ct.url))
+                    .or_else(|| sanitize_url(&tab.url));
+                if let Some(ref u) = candidate_url {
+                    if let Ok(o) = bot_browser::NormalizedOrigin::parse(u) {
+                        if o.host().eq_ignore_ascii_case(&hint_host) {
+                            let title = live_ct
+                                .as_ref()
+                                .and_then(|ct| sanitize_title(&ct.title))
+                                .or_else(|| sanitize_title(&tab.title));
+                            return (candidate_url, title);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(tid) = self.active_cef_tab_id() {
+            if let Some(ct) = self.cef_host.tab(tid) {
+                let u = sanitize_url(&ct.url);
+                let t = sanitize_title(&ct.title);
+                if u.is_some() || t.is_some() {
+                    return (u, t);
+                }
+            }
+        }
+        (
+            sanitize_url(&self.current_url),
+            sanitize_title(&self.page_title),
+        )
+    }
+
+    /// Binds a live CEF tab matching `session_id` (or `url_hint` host, or active navigated tab)
+    /// into `self.session_registry` under `session_id` so a resumed/restarted bot attaches directly
+    /// to the exact tab where the user just logged in instead of opening a fresh blank tab.
+    pub fn bind_live_cef_tab_for_session(
+        &mut self,
+        session_id: &str,
+        url_hint: Option<&str>,
+        open_if_missing: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<(
+        Arc<BrowserAutomationSession>,
+        Option<String>,
+        Option<String>,
+    )> {
+        let trimmed_sid = session_id.trim();
+        if trimmed_sid.is_empty() || self.active_engine != BrowserEngineKind::CefEngine {
+            return None;
+        }
+        let hint_url = url_hint
+            .map(str::trim)
+            .filter(|u| !u.is_empty() && !u.eq_ignore_ascii_case("about:blank"));
+        let hint_host = hint_url
+            .and_then(|u| bot_browser::NormalizedOrigin::parse(u).ok())
+            .map(|o| o.host().to_ascii_lowercase());
+
+        let mut resolved_cef_tid = self.tab_cef_ids.get(trimmed_sid).copied();
+
+        if resolved_cef_tid.is_none() {
+            if let Some(ref host) = hint_host {
+                for tab in &self.session.tabs {
+                    if let Some(&tid) = self.tab_cef_ids.get(&tab.id) {
+                        let candidate_url = self
+                            .cef_host
+                            .tab(tid)
+                            .map(|ct| ct.url)
+                            .filter(|u| !u.trim().is_empty())
+                            .unwrap_or_else(|| tab.url.clone());
+                        if let Ok(o) = bot_browser::NormalizedOrigin::parse(&candidate_url) {
+                            if o.host().eq_ignore_ascii_case(host) {
+                                resolved_cef_tid = Some(tid);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if resolved_cef_tid.is_none() {
+            if let Some(active_tid) = self.active_cef_tab_id() {
+                if let Some(ct) = self.cef_host.tab(active_tid) {
+                    let u = ct.url.trim();
+                    if !u.is_empty()
+                        && !u.eq_ignore_ascii_case("about:blank")
+                        && !u.eq_ignore_ascii_case(BROWSER_NEW_TAB_URL)
+                    {
+                        resolved_cef_tid = Some(active_tid);
+                    }
+                }
+            }
+        }
+
+        if resolved_cef_tid.is_none() && open_if_missing && self.cef_host.is_installed() {
+            let initial_url = hint_url.unwrap_or(BROWSER_NEW_TAB_URL);
+            let tid = self.ensure_cef_tab_for_key(trimmed_sid, initial_url, cx);
+            resolved_cef_tid = Some(tid);
+        }
+
+        let cef_tid = resolved_cef_tid?;
+        if !self.cef_host.is_tab_alive(cef_tid) {
+            if self.cef_host.is_installed() {
+                let _ = self.cef_host.respawn_tab(cef_tid, hint_url);
+            } else {
+                return None;
+            }
+        }
+        self.cef_host.set_tab_ui_attached(cef_tid, true);
+        self.tab_cef_ids.insert(trimmed_sid.to_string(), cef_tid);
+        let backend: Arc<dyn BrowserSessionBackend> = Arc::new(
+            bot_browser::engine::CefEngineBackend::new(Arc::clone(&self.cef_host), cef_tid),
+        );
+        let sess = self
+            .session_registry
+            .register_active_backend(trimmed_sid.to_string(), backend);
+        let live_tab = self.cef_host.tab(cef_tid);
+        let live_url = live_tab
+            .as_ref()
+            .map(|t| t.url.trim().to_string())
+            .filter(|u| !u.is_empty() && !u.eq_ignore_ascii_case("about:blank"));
+        let live_title = live_tab
+            .as_ref()
+            .map(|t| t.title.trim().to_string())
+            .filter(|t| !t.is_empty());
+        Some((sess, live_url, live_title))
     }
 
     pub fn user_cancel_ai(&mut self, cx: &mut Context<Self>) {

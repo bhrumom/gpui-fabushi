@@ -34,10 +34,11 @@ pub use design_mode::{
 pub use e2ee_sync::*;
 pub use script_app::{
     AutomationScriptApp, BrowserActionTrace, BrowserControlGate, BrowserControlMode,
-    CredentialVaultSecretResolver, DeterministicScriptRunner, InMemoryVaultSecretResolver,
-    RecordedActionKind, RecordedBrowserAction, SCRIPT_APP_SCHEMA_VERSION, ScriptAppMetadata,
-    ScriptCompiler, ScriptParameter, ScriptReplayReport, ScriptStep, TraceParameterBinding,
-    VaultSecretResolver, scan_json_value_for_secret_leaks, scan_text_for_secret_leaks,
+    BrowserControlWaiterGuard, CredentialVaultSecretResolver, DeterministicScriptRunner,
+    InMemoryVaultSecretResolver, RecordedActionKind, RecordedBrowserAction,
+    SCRIPT_APP_SCHEMA_VERSION, ScriptAppMetadata, ScriptCompiler, ScriptParameter,
+    ScriptReplayReport, ScriptStep, TraceParameterBinding, VaultSecretResolver,
+    scan_json_value_for_secret_leaks, scan_text_for_secret_leaks,
     validate_script_app_safe_for_publish,
 };
 pub use session_import::{

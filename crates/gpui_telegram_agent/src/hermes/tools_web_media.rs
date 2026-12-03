@@ -4237,7 +4237,7 @@ async fn tool_browser_request_takeover(args: Value, ctx: &HermesToolContext) -> 
             );
             let msg = if outcome.resumed {
                 format!(
-                    "User completed browser takeover for session '{}' (URL: {}, title: {}). Live DOM refreshed.",
+                    "User completed browser takeover for session '{}' (URL: {}, title: {}). Live DOM refreshed. Continue executing the remaining task now.",
                     outcome.session_id,
                     outcome.current_url.as_deref().unwrap_or("unknown"),
                     outcome.page_title.as_deref().unwrap_or(""),
@@ -4248,26 +4248,28 @@ async fn tool_browser_request_takeover(args: Value, ctx: &HermesToolContext) -> 
                     outcome.session_id, outcome.reason
                 )
             };
-            let res = HermesToolResult::ok(
+            let mut res = HermesToolResult::ok(
                 "browser_request_takeover",
                 msg,
                 serde_json::to_value(&outcome).ok(),
             )
-            .with_ui_action(ui_action)
-            .with_inline_buttons(vec![
-                HermesInlineButton {
-                    label: "Take Over".into(),
-                    callback_data: format!("browser_takeover:{sid}"),
-                },
-                HermesInlineButton {
-                    label: "Resume AI".into(),
-                    callback_data: format!("browser_resume:{sid}"),
-                },
-                HermesInlineButton {
-                    label: "Cancel AI".into(),
-                    callback_data: format!("browser_cancel:{sid}"),
-                },
-            ]);
+            .with_ui_action(ui_action);
+            if !outcome.resumed {
+                res = res.with_inline_buttons(vec![
+                    HermesInlineButton {
+                        label: "Take Over".into(),
+                        callback_data: format!("browser_takeover:{sid}"),
+                    },
+                    HermesInlineButton {
+                        label: "Resume AI".into(),
+                        callback_data: format!("browser_resume:{sid}"),
+                    },
+                    HermesInlineButton {
+                        label: "Cancel AI".into(),
+                        callback_data: format!("browser_cancel:{sid}"),
+                    },
+                ]);
+            }
             attach_resumed_context(res, &gate_info)
         }
         Err(e) => {
@@ -4766,25 +4768,25 @@ async fn tool_vault_request_card(args: Value, ctx: &HermesToolContext) -> Hermes
                             None,
                             outcome.current_url.or_else(|| Some(current_url)),
                         );
-                        attach_resumed_context(
-                            serialize_tool_json("vault_request_card", &card_res)
-                                .with_ui_action(ui_action)
-                                .with_inline_buttons(vec![
-                                    HermesInlineButton {
-                                        label: "Take Over".into(),
-                                        callback_data: format!("browser_takeover:{sid}"),
-                                    },
-                                    HermesInlineButton {
-                                        label: "Resume AI".into(),
-                                        callback_data: format!("browser_resume:{sid}"),
-                                    },
-                                    HermesInlineButton {
-                                        label: "Cancel AI".into(),
-                                        callback_data: format!("browser_cancel:{sid}"),
-                                    },
-                                ]),
-                            &gate_info,
-                        )
+                        let mut res = serialize_tool_json("vault_request_card", &card_res)
+                            .with_ui_action(ui_action);
+                        if !outcome.resumed {
+                            res = res.with_inline_buttons(vec![
+                                HermesInlineButton {
+                                    label: "Take Over".into(),
+                                    callback_data: format!("browser_takeover:{sid}"),
+                                },
+                                HermesInlineButton {
+                                    label: "Resume AI".into(),
+                                    callback_data: format!("browser_resume:{sid}"),
+                                },
+                                HermesInlineButton {
+                                    label: "Cancel AI".into(),
+                                    callback_data: format!("browser_cancel:{sid}"),
+                                },
+                            ]);
+                        }
+                        attach_resumed_context(res, &gate_info)
                     }
                     Err(e) => {
                         sess.emit_step_failed(
@@ -5087,16 +5089,99 @@ async fn tool_human_assist_qr(args: Value, ctx: &HermesToolContext) -> HermesToo
                     None,
                 )
                 .await;
-                let res = orchestrator
-                    .tool_human_assist_qr(
+                struct OrchQrPauseGuard<'a> {
+                    sess: &'a BrowserAutomationSession,
+                    armed: bool,
+                }
+                impl Drop for OrchQrPauseGuard<'_> {
+                    fn drop(&mut self) {
+                        if self.armed {
+                            self.sess.control_gate().complete_ai();
+                            self.sess.emit_mode_if_changed();
+                        }
+                    }
+                }
+                let mut pause_guard = OrchQrPauseGuard { sess, armed: true };
+                let _waiter_guard = sess.register_takeover_waiter();
+                sess.control_gate().request_takeover("请扫码完成登录");
+                sess.emit_mode_if_changed();
+                let res = tokio::select! {
+                    orch_res = orchestrator.tool_human_assist_qr(
                         sess.session_id(),
                         &task_id,
                         ctx.chat_id,
                         qr_selector,
                         success_url_contains,
                         auth_cookie_names,
-                    )
-                    .await;
+                    ) => {
+                        pause_guard.armed = false;
+                        if orch_res
+                            .as_ref()
+                            .is_ok_and(|qr| qr.status == "qr_login_succeeded")
+                        {
+                            sess.user_resume_ai();
+                        } else {
+                            sess.control_gate().complete_ai();
+                            sess.emit_mode_if_changed();
+                        }
+                        orch_res
+                    }
+                    gate_res = sess.control_gate().wait_if_paused_or_cancelled(gate_info.step_index) => {
+                        pause_guard.armed = false;
+                        sess.emit_mode_if_changed();
+                        let active_qr_card_id = orchestrator
+                            .list_cards_for_chat(ctx.chat_id)
+                            .into_iter()
+                            .rev()
+                            .find_map(|c| match c {
+                                bot_browser::AssistCardPayload::QrLogin {
+                                    card_id,
+                                    session_id,
+                                    status,
+                                    ..
+                                } if session_id == sess.session_id()
+                                    && status == bot_browser::AssistCardStatus::AwaitingUser =>
+                                {
+                                    Some(card_id)
+                                }
+                                _ => None,
+                            });
+                        match gate_res {
+                            Ok(()) => {
+                                let current_url = tokio::time::timeout(
+                                    std::time::Duration::from_secs(4),
+                                    sess.backend().current_url(),
+                                )
+                                .await
+                                .ok()
+                                .and_then(|r| r.ok())
+                                .map(|u| redact_url_for_trace(&u));
+                                if let Some(ref cid) = active_qr_card_id {
+                                    orchestrator.update_external_card_status(
+                                        cid,
+                                        ctx.chat_id,
+                                        bot_browser::AssistCardStatus::Completed,
+                                        None,
+                                        current_url.clone(),
+                                    );
+                                }
+                                Ok(bot_browser::orchestrator::QrAssistResult {
+                                    status: "qr_login_succeeded".to_string(),
+                                    card_id: active_qr_card_id.unwrap_or_default(),
+                                    redirected_url: current_url,
+                                    matched_cookie: None,
+                                    poll_attempts: 0,
+                                })
+                            }
+                            Err(e) => {
+                                if let Some(ref cid) = active_qr_card_id {
+                                    let _ = orchestrator.cancel_card(cid).await;
+                                }
+                                Err(e)
+                            }
+                        }
+                    }
+                };
                 let elapsed_ms = start.elapsed().as_millis() as u64;
                 return match res {
                     Ok(qr_res) => {

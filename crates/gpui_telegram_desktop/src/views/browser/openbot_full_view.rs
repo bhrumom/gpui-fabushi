@@ -1466,7 +1466,7 @@ impl BrowserWorkspace {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
-                                    this.user_resume_ai(cx);
+                                    this.user_resume_ai_from_dock(cx);
                                     cx.stop_propagation();
                                 }),
                             )
@@ -1583,7 +1583,7 @@ impl BrowserWorkspace {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
-                                    this.user_resume_ai(cx);
+                                    this.user_resume_ai_from_dock(cx);
                                     cx.stop_propagation();
                                 }),
                             )
@@ -1642,7 +1642,7 @@ impl BrowserWorkspace {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
-                                    this.user_resume_ai(cx);
+                                    this.user_resume_ai_from_dock(cx);
                                     cx.stop_propagation();
                                 }),
                             )

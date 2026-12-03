@@ -2972,3 +2972,403 @@ async fn test_m3_extract_text_sensitivity_parity_and_normalization_hardening() {
     }
     assert_eq!(backend.fills.lock().len(), benign_cases.len());
 }
+
+struct QrWaitingCdpTransport {
+    current_url: SyncMutex<String>,
+}
+
+#[async_trait]
+impl CdpTransport for QrWaitingCdpTransport {
+    async fn send_command(&self, method: &str, params: Value) -> Result<Value, BotBrowserError> {
+        match method {
+            "Page.navigate" => {
+                if let Some(url) = params.get("url").and_then(|v| v.as_str()) {
+                    *self.current_url.lock() = url.to_string();
+                }
+                Ok(json!({ "frameId": "main" }))
+            }
+            "Page.getFrameTree" => {
+                let u = self.current_url.lock().clone();
+                Ok(json!({ "frameTree": { "frame": { "url": u } } }))
+            }
+            "Page.captureScreenshot" => Ok(json!({
+                "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+            })),
+            "Network.getCookies" => Ok(json!({ "cookies": [] })),
+            "Runtime.evaluate" => {
+                let expr = params
+                    .get("expression")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if expr.contains("page_origin") {
+                    let u = self.current_url.lock().clone();
+                    let origin = NormalizedOrigin::parse(&u)
+                        .map(|o| o.as_str().to_string())
+                        .unwrap_or_else(|_| "https://etax.chinatax.gov.cn".to_string());
+                    let payload = json!({
+                        "page_origin": origin,
+                        "frame_origin": null,
+                        "href": u
+                    })
+                    .to_string();
+                    Ok(json!({ "result": { "value": payload } }))
+                } else if expr.contains("location.href") {
+                    let u = self.current_url.lock().clone();
+                    Ok(json!({ "result": { "value": u } }))
+                } else {
+                    Ok(json!({ "result": { "value": "自然人电子税务局" } }))
+                }
+            }
+            _ => Ok(json!({})),
+        }
+    }
+
+    async fn current_endpoint(&self) -> Result<String, BotBrowserError> {
+        Ok("http://127.0.0.1:0".to_string())
+    }
+}
+
+struct QrWaitingTransportFactory {
+    initial_url: String,
+}
+
+#[async_trait]
+impl SessionTransportFactory for QrWaitingTransportFactory {
+    async fn create_transport(
+        &self,
+        _session_id: &str,
+        _data_dir: &std::path::Path,
+        _origin_hint: Option<&NormalizedOrigin>,
+        _event_tx: &broadcast::Sender<BotBrowserEvent>,
+    ) -> Result<Arc<dyn CdpTransport>, BotBrowserError> {
+        Ok(Arc::new(QrWaitingCdpTransport {
+            current_url: SyncMutex::new(self.initial_url.clone()),
+        }))
+    }
+}
+
+#[tokio::test]
+async fn test_m3_takeover_session_pins_orchestrator_against_idle_reap_and_unpins_on_resume() {
+    let dir = TempDir::new().unwrap();
+    let host = FabushiBotHost::new_unified_ephemeral("mock-gpt").unwrap();
+    let cfg = OrchestratorConfig::new(dir.path());
+    let vault = Arc::new(
+        CredentialVault::open(dir.path().join("vault.db"), &MemoryMasterKeyStore::new()).unwrap(),
+    );
+    let orch = Arc::new(BotBrowserOrchestrator::with_transport_factory(
+        cfg,
+        vault,
+        Arc::new(QrWaitingTransportFactory {
+            initial_url: "https://etax.chinatax.gov.cn/login".to_string(),
+        }),
+    ));
+    host.set_bot_browser(Arc::clone(&orch));
+
+    let sid = "local_chat_404_bot_900001";
+    let ctx = HermesToolContext::new(dir.path())
+        .with_session(sid, 404)
+        .with_bot_browser(Arc::clone(&orch))
+        .with_browser_sessions(host.browser_registry());
+
+    // 1. Navigate via orchestrator-backed session so the orchestrator tracks `sid`.
+    let nav = HermesToolExecutor::execute(
+        "browser_navigate",
+        json!({ "session_id": sid, "url": "https://etax.chinatax.gov.cn/login" }),
+        &ctx,
+    )
+    .await;
+    assert!(nav.success, "browser_navigate failed: {}", nav.output);
+
+    // 2. Non-blocking takeover (`wait_for_finish: false`) must STILL pin `sid` in orchestrator
+    //    so waiting longer than 180s never lets the idle reaper destroy the tab/cookies.
+    let tk = HermesToolExecutor::execute(
+        "browser_request_takeover",
+        json!({
+            "session_id": sid,
+            "reason": "请扫码登录自然人电子税务局",
+            "wait_for_finish": false
+        }),
+        &ctx,
+    )
+    .await;
+    assert!(tk.success, "browser_request_takeover failed: {}", tk.output);
+    let sess = host
+        .browser_registry()
+        .get_session(sid)
+        .expect("session registered");
+    assert!(matches!(
+        sess.control_mode(),
+        BrowserControlMode::WaitingForTakeover { .. }
+    ));
+    assert!(
+        !sess.has_active_takeover_waiter(),
+        "wait_for_finish=false must not leave a dangling waiter count"
+    );
+    assert_eq!(
+        orch.reap_idle_sessions(Duration::ZERO).await.len(),
+        0,
+        "session awaiting user takeover must be pinned against idle reaping"
+    );
+
+    // 3. Resuming without an active waiter returns false, transitions cleanly to Idle, and unpins.
+    assert!(
+        !sess.user_resume_ai_checked(),
+        "resuming a non-blocking takeover must report woke=false"
+    );
+    assert_eq!(sess.control_mode(), BrowserControlMode::Idle);
+    assert_eq!(
+        orch.reap_idle_sessions(Duration::ZERO).await.len(),
+        1,
+        "once takeover completes to Idle, session must be unpinned and reapable"
+    );
+}
+
+#[tokio::test]
+async fn test_m3_orchestrator_human_assist_qr_wakes_immediately_on_user_resume_ai() {
+    let dir = TempDir::new().unwrap();
+    let host = FabushiBotHost::new_unified_ephemeral("mock-gpt").unwrap();
+    let mut cfg = OrchestratorConfig::new(dir.path());
+    cfg.qr_refresh_interval = Duration::from_millis(25);
+    cfg.qr_max_wait = Duration::from_secs(30);
+    let vault = Arc::new(
+        CredentialVault::open(dir.path().join("vault.db"), &MemoryMasterKeyStore::new()).unwrap(),
+    );
+    let orch = Arc::new(BotBrowserOrchestrator::with_transport_factory(
+        cfg,
+        vault,
+        Arc::new(QrWaitingTransportFactory {
+            initial_url: "https://etax.chinatax.gov.cn/qr-login".to_string(),
+        }),
+    ));
+    host.set_bot_browser(Arc::clone(&orch));
+
+    let sid = "local_chat_505_bot_900001";
+    let ctx = HermesToolContext::new(dir.path())
+        .with_session(sid, 1)
+        .with_chat_and_bot(Some(505), Some(900001))
+        .with_bot_browser(Arc::clone(&orch))
+        .with_browser_sessions(host.browser_registry());
+
+    // Pre-open session so `human_assist_qr` exercises the Orchestrator branch.
+    let nav = HermesToolExecutor::execute(
+        "browser_navigate",
+        json!({ "session_id": sid, "url": "https://etax.chinatax.gov.cn/qr-login" }),
+        &ctx,
+    )
+    .await;
+    assert!(nav.success);
+
+    let ctx_bg = ctx.clone();
+    let qr_task = tokio::spawn(async move {
+        HermesToolExecutor::execute(
+            "human_assist_qr",
+            json!({
+                "session_id": sid,
+                "qr_selector": "#qr",
+                "success_url_contains": "/never-matched-by-poll"
+            }),
+            &ctx_bg,
+        )
+        .await
+    });
+
+    // Wait until `human_assist_qr` enters WaitingForTakeover with an active waiter AND emits the QrLogin card.
+    let sess = host.browser_registry().get_session(sid).unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !(sess.has_active_takeover_waiter()
+        && matches!(
+            sess.control_mode(),
+            BrowserControlMode::WaitingForTakeover { .. }
+        )
+        && !orch.list_cards_for_chat(Some(505)).is_empty())
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "human_assist_qr did not enter WaitingForTakeover with active waiter and QrLogin card"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // While waiting, session must be pinned against idle reaper.
+    assert_eq!(orch.reap_idle_sessions(Duration::ZERO).await.len(), 0);
+
+    // Simulate user clicking "我已完成" in chat or browser dock.
+    let started_resume = tokio::time::Instant::now();
+    assert!(
+        sess.user_resume_ai_checked(),
+        "clicking '我已完成' during Orchestrator QR assist must wake the active waiter"
+    );
+
+    let qr_res = tokio::time::timeout(Duration::from_secs(3), qr_task)
+        .await
+        .expect("human_assist_qr must resolve immediately upon user resume instead of waiting 30s")
+        .expect("qr task panicked");
+    assert!(
+        started_resume.elapsed() < Duration::from_secs(2),
+        "QR resume took too long: {:?}",
+        started_resume.elapsed()
+    );
+    assert!(qr_res.success, "human_assist_qr failed: {}", qr_res.output);
+    assert_eq!(
+        qr_res
+            .structured
+            .as_ref()
+            .and_then(|v| v.get("status"))
+            .and_then(|v| v.as_str()),
+        Some("qr_login_succeeded")
+    );
+    let completed_qr_cards = orch
+        .list_cards_for_chat(Some(505))
+        .into_iter()
+        .filter(|c| c.status() == bot_browser::AssistCardStatus::Completed)
+        .count();
+    assert!(
+        completed_qr_cards >= 1,
+        "orchestrator QrLogin card must be marked Completed when user clicks '我已完成'"
+    );
+}
+
+#[tokio::test]
+async fn test_m3_hermes_loop_continues_autonomously_after_takeover_resume() {
+    let (base_url, site_state) = spawn_mock_web_server().await;
+    let host = FabushiBotHost::new_unified_ephemeral("mock-gpt").unwrap();
+
+    let sid = "local_chat_606_bot_900001";
+    let backend = LiveHttpMockBackend::new(base_url.clone(), Arc::clone(&site_state));
+    let sess = host
+        .browser_registry()
+        .register_active_backend(sid, backend as Arc<dyn BrowserSessionBackend>);
+
+    // 3-call LLM sequence:
+    //   1) Requests blocking takeover (`wait_for_finish: true`).
+    //   2) After user clicks "我已完成" (`resumed: true`), model emits a premature progress
+    //      handoff without tool calls ("我继续确认零收入明细，马上查询。"). Because takeover
+    //      ALREADY resumed, `turn_awaits_user` MUST stay false so AutonomousContinuationGuard
+    //      nudges the model into Call 3!
+    //   3) Model completes with `browser_snapshot` and final summary.
+    let (openai_base, call_count) = spawn_mock_openai_server(vec![
+        json!({
+            "id": "chatcmpl-tk-1",
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_tk_1",
+                        "type": "function",
+                        "function": {
+                            "name": "browser_request_takeover",
+                            "arguments": serde_json::to_string(&json!({
+                                "session_id": sid,
+                                "reason": "请扫码登录自然人电子税务局",
+                                "wait_for_finish": true
+                            })).unwrap()
+                        }
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }],
+            "usage": { "prompt_tokens": 40, "completion_tokens": 20, "total_tokens": 60 }
+        }),
+        json!({
+            "id": "chatcmpl-tk-2",
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "好的，登录已完成。接下来我继续确认 11 月所属期零收入明细并完成申报。"
+                },
+                "finish_reason": "stop"
+            }],
+            "usage": { "prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70 }
+        }),
+        json!({
+            "id": "chatcmpl-tk-3",
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_snap_3",
+                        "type": "function",
+                        "function": {
+                            "name": "browser_snapshot",
+                            "arguments": serde_json::to_string(&json!({
+                                "session_id": sid
+                            })).unwrap()
+                        }
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }],
+            "usage": { "prompt_tokens": 60, "completion_tokens": 20, "total_tokens": 80 }
+        }),
+        json!({
+            "id": "chatcmpl-tk-4",
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "已确认零收入明细保存完成，11 月所属期个税扣缴办理完毕。"
+                },
+                "finish_reason": "stop"
+            }],
+            "usage": { "prompt_tokens": 70, "completion_tokens": 20, "total_tokens": 90 }
+        }),
+    ])
+    .await;
+
+    let engine = host.core_engine();
+    let router = engine.providers();
+    router.register_provider(ProviderConfig::openai_compatible(
+        "mock_openai",
+        "Mock OpenAI",
+        openai_base,
+        "mock-gpt",
+        "sk-mock",
+    ));
+    router.set_active("mock_openai", Some("mock-gpt")).unwrap();
+
+    // Background user finishes login and clicks "我已完成".
+    let sess_bg = Arc::clone(&sess);
+    let site_bg = Arc::clone(&site_state);
+    let user_resume = tokio::spawn(async move {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !(sess_bg.has_active_takeover_waiter()
+            && matches!(
+                sess_bg.control_mode(),
+                BrowserControlMode::WaitingForTakeover { .. }
+            ))
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "agent did not suspend on browser_request_takeover"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        site_bg.lock().auth_verified = true;
+        assert!(
+            sess_bg.user_resume_ai_checked(),
+            "user resume must wake suspended browser_request_takeover waiter"
+        );
+    });
+
+    let mut req = full_turn_req("继续办理 11 月个税扣缴", sid);
+    req.chat_id = Some(606);
+    let reply = host
+        .core_engine()
+        .run_turn(req)
+        .await
+        .expect("Hermes turn must succeed");
+    user_resume.await.expect("user resume task panicked");
+
+    assert!(
+        call_count.load(Ordering::SeqCst) >= 4,
+        "after resumed takeover, AutonomousContinuationGuard must NOT be suppressed by turn_awaits_user (calls={})",
+        call_count.load(Ordering::SeqCst)
+    );
+    assert!(
+        reply.response_text.contains("办理完毕"),
+        "expected final post-continuation answer, got: {}",
+        reply.response_text
+    );
+}
+

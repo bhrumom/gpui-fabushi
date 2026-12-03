@@ -6930,8 +6930,23 @@ impl HermesEngine {
 
                 for (idx, start_args_val, result, canonical_args) in executed_slice {
                     let tc = &normalized_calls[idx];
-                    if continuation::is_user_wait_tool(&tc.name) {
+                    if continuation::tool_yielded_to_user(
+                        &tc.name,
+                        result.success,
+                        result.structured.as_ref(),
+                    ) {
                         turn_awaits_user = true;
+                    } else if matches!(
+                        tc.name.as_str(),
+                        "browser_request_takeover"
+                            | "miniapp_request_takeover"
+                            | "human_assist_qr"
+                            | "vault_request_card"
+                    ) && result.success
+                    {
+                        // User completed the interactive checkpoint and handed control back —
+                        // keep autonomous continuation active for the remainder of the turn.
+                        turn_awaits_user = false;
                     }
                     if matches!(tc.name.as_str(), "todo_write" | "plan_create") && result.success {
                         turn_touched_plan = true;

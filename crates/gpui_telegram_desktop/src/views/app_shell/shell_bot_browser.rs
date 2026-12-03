@@ -110,6 +110,15 @@ impl std::fmt::Debug for PendingDeviceSyncSession {
     }
 }
 
+/// Deferred continuation turn queued when the user clicks "I'm done" / "我已完成" while
+/// a non-blocking local turn (e.g. `wait_for_finish: false`) is still finishing its reply.
+#[derive(Clone, Debug)]
+pub struct PendingBrowserTakeoverResume {
+    pub target: LocalFabushiBotTarget,
+    pub hermes_session_id: Option<String>,
+    pub prompt: String,
+}
+
 /// AppShell-owned state tracking the local `BotBrowserOrchestrator`, in-process `FabushiBotHost`,
 /// client-side E2EE `UnlockedUserVaultKey`, Device Trust Ring state, and `card_id -> (chat_id, local_msg_id)`.
 pub struct ShellBotBrowserState {
@@ -158,6 +167,9 @@ pub struct ShellBotBrowserState {
     pub background_watch_tasks: Vec<BackgroundWatchTask>,
     /// Coalesced reactive wake-up events queued while a bot turn is already executing on `chat_id`.
     pub pending_watch_wakeups: HashMap<u64, VecDeque<WakeupEvent>>,
+    /// Coalesced browser takeover continuation turn queued when the user completes takeover
+    /// while a non-blocking turn on `chat_id` is still wrapping up.
+    pub pending_takeover_resumes: HashMap<u64, PendingBrowserTakeoverResume>,
     /// Per-chat consecutive automatic wake-up counter (reset on every user message; capped at 12).
     pub consecutive_auto_wakeups: HashMap<u64, u32>,
     /// Whether the floating `"Background Tasks"` popover above the composer is currently expanded.
@@ -225,6 +237,7 @@ impl ShellBotBrowserState {
             local_turn_seq: 0,
             background_watch_tasks: Vec::new(),
             pending_watch_wakeups: HashMap::new(),
+            pending_takeover_resumes: HashMap::new(),
             consecutive_auto_wakeups: HashMap::new(),
             tasks_popover_open: false,
             selected_background_task_id: None,
@@ -287,6 +300,7 @@ impl ShellBotBrowserState {
         self.local_turn_seq = self.local_turn_seq.wrapping_add(1);
         self.background_watch_tasks.clear();
         self.pending_watch_wakeups.clear();
+        self.pending_takeover_resumes.clear();
         self.consecutive_auto_wakeups.clear();
         self.tasks_popover_open = false;
         self.selected_background_task_id = None;
@@ -1765,9 +1779,24 @@ impl AppShell {
         );
     }
 
+    /// Returns `true` if `chat_id` currently has a live, unfinished local Fabushi bot turn,
+    /// pruning any stale already-finished `JoinHandle` entry automatically.
+    pub(crate) fn has_running_local_turn(&self, chat_id: u64) -> bool {
+        let mut guard = self.bot_browser.active_local_turns.lock();
+        match guard.get(&chat_id) {
+            Some((_, handle)) if !handle.is_finished() => true,
+            Some(_) => {
+                guard.remove(&chat_id);
+                false
+            }
+            None => false,
+        }
+    }
+
     /// Cancels an active 1:1 local Fabushi bot turn for `chat_id` and clears any pending queued wakeups.
     pub fn stop_active_local_turn(&mut self, chat_id: u64, _cx: &mut Context<Self>) -> bool {
         self.bot_browser.pending_watch_wakeups.remove(&chat_id);
+        self.bot_browser.pending_takeover_resumes.remove(&chat_id);
         if let Some((_, handle)) = self.bot_browser.active_local_turns.lock().remove(&chat_id) {
             handle.abort();
             return true;
@@ -5795,7 +5824,19 @@ impl AppShell {
                                 .detach();
                             }
                             shell.refresh_chat_context_usage(chat_id, cx);
-                            if let Some(next_wakeup) = shell
+                            if let Some(resume) = shell
+                                .bot_browser
+                                .pending_takeover_resumes
+                                .remove(&chat_id)
+                            {
+                                shell.spawn_local_fabushi_turn(
+                                    chat_id,
+                                    resume.target,
+                                    resume.hermes_session_id,
+                                    resume.prompt,
+                                    cx,
+                                );
+                            } else if let Some(next_wakeup) = shell
                                 .bot_browser
                                 .pending_watch_wakeups
                                 .get_mut(&chat_id)
@@ -5902,6 +5943,19 @@ impl AppShell {
                         c.set_agent_busy(false);
                         ccx.notify();
                     });
+                    if let Some(resume) = shell
+                        .bot_browser
+                        .pending_takeover_resumes
+                        .remove(&chat_id)
+                    {
+                        shell.spawn_local_fabushi_turn(
+                            chat_id,
+                            resume.target,
+                            resume.hermes_session_id,
+                            resume.prompt,
+                            cx,
+                        );
+                    }
                 });
             }
         })
@@ -7046,9 +7100,20 @@ impl AppShell {
     }
 
     fn extract_chat_id_from_browser_session_id(session_id: &str) -> Option<u64> {
-        let rest = session_id.strip_prefix("local_chat_")?;
+        let rest = session_id
+            .strip_prefix("local_chat_")
+            .or_else(|| session_id.strip_prefix("local_group_"))?;
         let digits = rest.split("_bot_").next()?;
         digits.parse::<u64>().ok().filter(|&cid| cid > 0)
+    }
+
+    fn extract_bot_id_from_browser_session_id(session_id: &str) -> Option<i64> {
+        let rest = session_id
+            .strip_prefix("local_chat_")
+            .or_else(|| session_id.strip_prefix("local_group_"))?;
+        let (_, bot_part) = rest.split_once("_bot_")?;
+        let digits = bot_part.split('_').next()?;
+        digits.parse::<i64>().ok().filter(|&bid| bid > 0)
     }
 
     fn derive_browser_origin(url: &str) -> String {
@@ -7695,18 +7760,45 @@ impl AppShell {
                     );
                 });
             } else {
-                bw.update(cx, |w, wcx| {
-                    if !w.activate_tab(sid, wcx) {
-                        if !(w.active_engine == crate::views::browser::BrowserEngineKind::CefEngine
-                            && w.cef_host().is_installed())
-                        {
-                            w.ensure_cdp_backend_ready(wcx);
-                        }
-                        if let Some(u) = target_url.map(str::trim).filter(|u| !u.is_empty()) {
-                            w.navigate(u, wcx);
-                        }
-                    }
+                let bound_cef = bw.update(cx, |w, wcx| {
+                    w.bind_live_cef_tab_for_session(sid, target_url, true, wcx)
                 });
+                if let Some((live_sess, live_url, live_title)) = bound_cef {
+                    let backend = live_sess.backend();
+                    let mode = live_sess.control_mode();
+                    let effective_url = live_url.or_else(|| {
+                        target_url
+                            .map(str::trim)
+                            .filter(|u| !u.is_empty())
+                            .map(ToString::to_string)
+                    });
+                    bw.update(cx, |w, wcx| {
+                        w.attach_live_bot_session(
+                            sid.clone(),
+                            backend,
+                            live_sess,
+                            effective_url,
+                            live_title,
+                            None,
+                            Some(mode),
+                            wcx,
+                        );
+                    });
+                } else {
+                    bw.update(cx, |w, wcx| {
+                        if !w.activate_tab(sid, wcx) {
+                            if !(w.active_engine
+                                == crate::views::browser::BrowserEngineKind::CefEngine
+                                && w.cef_host().is_installed())
+                            {
+                                w.ensure_cdp_backend_ready(wcx);
+                            }
+                            if let Some(u) = target_url.map(str::trim).filter(|u| !u.is_empty()) {
+                                w.navigate(u, wcx);
+                            }
+                        }
+                    });
+                }
             }
         } else {
             bw.update(cx, |w, wcx| {
@@ -8241,34 +8333,7 @@ impl AppShell {
                 card_id,
                 session_id,
             } => {
-                if let Some(live_sess) = self.bot_browser.browser_registry.get_session(&session_id)
-                {
-                    live_sess.user_resume_ai();
-                }
-                if let Some(ref bw) = self.browser_workspace {
-                    let sid = session_id.clone();
-                    bw.update(cx, |w, wcx| {
-                        if w.active_session_id == sid || sid.trim().is_empty() {
-                            w.user_resume_ai(wcx);
-                        }
-                    });
-                }
-                let cid_u64 = self.resolve_bot_card_chat_id(&card_id, None, cx);
-                self.stage.update(cx, |st, st_cx| {
-                    st.update_bot_assist_card_status(
-                        cid_u64,
-                        &card_id,
-                        AssistCardStatus::Completed,
-                        None,
-                        None,
-                        None,
-                        None,
-                    );
-                    st_cx.notify();
-                });
-                self.persist_bot_assist_card_by_id(cid_u64, &card_id, cx);
-                self.sync_side_browser_pane_from_workspace(cx);
-                cx.notify();
+                self.complete_browser_takeover_and_resume(Some(card_id), session_id, None, cx);
             }
             BotAssistCardAction::CancelBrowserTakeover {
                 card_id,
@@ -8283,10 +8348,15 @@ impl AppShell {
                     bw.update(cx, |w, wcx| {
                         if w.active_session_id == sid || sid.trim().is_empty() {
                             w.user_cancel_ai(wcx);
+                        } else {
+                            w.clear_tab_user_control(&sid, wcx);
                         }
                     });
                 }
                 let cid_u64 = self.resolve_bot_card_chat_id(&card_id, None, cx);
+                if let Some(cid) = cid_u64 {
+                    self.bot_browser.pending_takeover_resumes.remove(&cid);
+                }
                 self.stage.update(cx, |st, st_cx| {
                     st.update_bot_assist_card_status(
                         cid_u64,
@@ -8310,6 +8380,432 @@ impl AppShell {
                 self.handle_connector_card_quick_reauth(card_id, app_id, cx);
             }
         }
+    }
+
+    /// Builds the continuation prompt sent to wake a bot when the user clicks "我已完成" /
+    /// "I'm done" / "继续执行" / "完成" after the original turn is no longer suspended on
+    /// `BrowserControlGate` (e.g. `wait_for_finish: false`, app restart, QR expiry, or timeout).
+    pub(crate) fn build_browser_takeover_resume_prompt(
+        session_id: &str,
+        live_url: Option<&str>,
+        live_title: Option<&str>,
+        takeover_reason: Option<&str>,
+        is_zh: bool,
+    ) -> String {
+        let mut lines = Vec::new();
+        if is_zh {
+            lines.push(
+                "[BROWSER_TAKEOVER_COMPLETED] 用户已在内置浏览器中完成手动操作并点击了「我已完成」。"
+                    .to_string(),
+            );
+        } else {
+            lines.push(
+                "[BROWSER_TAKEOVER_COMPLETED] The user completed the manual browser step and clicked 'I'm done'."
+                    .to_string(),
+            );
+        }
+        if !session_id.trim().is_empty() {
+            lines.push(format!("- browser session_id: {}", session_id.trim()));
+        }
+        if let Some(u) = live_url.map(str::trim).filter(|s| !s.is_empty()) {
+            lines.push(format!("- current_url: {u}"));
+        }
+        if let Some(t) = live_title.map(str::trim).filter(|s| !s.is_empty()) {
+            lines.push(format!("- page_title: {t}"));
+        }
+        if let Some(r) = takeover_reason.map(str::trim).filter(|s| !s.is_empty()) {
+            lines.push(format!("- completed_step: {r}"));
+        }
+        if is_zh {
+            lines.push(
+                "请立即调用 browser_snapshot（使用上述 session_id）检查当前页面最新状态，并直接继续完成原定任务；不要重复要求已完成的操作，也不要停下来询问是否继续。"
+                    .to_string(),
+            );
+        } else {
+            lines.push(
+                "Immediately call browser_snapshot (using the session_id above) to inspect the latest page state and continue executing the original task without re-asking for the completed step or stopping to ask whether to proceed."
+                    .to_string(),
+            );
+        }
+        lines.join("\n")
+    }
+
+    /// Unified handler for completing a browser takeover from ANY UI surface:
+    /// - Chat `BrowserTakeoverCard` ("我已完成" / "I'm done")
+    /// - Side Panel Browser header ("继续执行" / "Resume")
+    /// - Full Browser View floating dock ("完成" / "Done")
+    ///
+    /// Guarantees the bot ALWAYS continues:
+    /// 1. If a live agent tool call (`request_takeover_and_wait`, `prepare_step`, `human_assist_qr`)
+    ///    is actively suspended on `BrowserControlGate`, wakes it in-place and immediately restores
+    ///    working/thinking UI feedback (even if the user switched chats/tabs while waiting).
+    /// 2. If NO live coroutine is suspended (e.g. `wait_for_finish = false`, long idle / QR expiry,
+    ///    app restart with SQLite-hydrated card, or prior turn finished), binds any live CEF tab in
+    ///    `BrowserWorkspace` back to `session_id` in `browser_registry` and automatically spawns (or
+    ///    queues behind an in-flight turn) a continuation turn on the canonical conversation session.
+    pub fn complete_browser_takeover_and_resume(
+        &mut self,
+        explicit_card_id: Option<String>,
+        session_id: String,
+        pre_resumed_waiter: Option<bool>,
+        cx: &mut Context<Self>,
+    ) {
+        let initial_sid = session_id.trim().to_string();
+        let explicit_cid = explicit_card_id
+            .as_deref()
+            .and_then(|cid| self.resolve_bot_card_chat_id(cid, None, cx));
+        let cid_u64 = explicit_cid
+            .or_else(|| Self::extract_chat_id_from_browser_session_id(&initial_sid))
+            .or_else(|| {
+                resolve_active_target_chat_id(
+                    self.stage.read(cx).active_chat_id,
+                    self.sidebar.read(cx).active_chat_id,
+                )
+            });
+
+        let resolved_card_id = explicit_card_id.clone().or_else(|| {
+            cid_u64.and_then(|cid| {
+                self.stage
+                    .read(cx)
+                    .find_pending_browser_live_card_id_any(cid, &initial_sid)
+            })
+        });
+
+        let card_meta = resolved_card_id.as_deref().and_then(|cid| {
+            self.stage
+                .read(cx)
+                .find_bot_assist_card(cid)
+                .and_then(|c| match &c.payload {
+                    AssistCardPayload::BrowserLivePreview {
+                        session_id: c_sid,
+                        target_url,
+                        origin,
+                        page_title,
+                        reason,
+                        status,
+                        ..
+                    } => Some((
+                        c_sid.clone(),
+                        target_url.clone(),
+                        origin.clone(),
+                        page_title.clone(),
+                        reason.clone(),
+                        matches!(
+                            status,
+                            AssistCardStatus::Completed
+                                | AssistCardStatus::SavedAndLoggedIn
+                                | AssistCardStatus::Cancelled
+                                | AssistCardStatus::Denied
+                                | AssistCardStatus::Expired
+                        ),
+                    )),
+                    _ => None,
+                })
+        });
+
+        let was_already_terminal =
+            explicit_card_id.is_some() && card_meta.as_ref().is_some_and(|m| m.5);
+
+        let effective_sid = if !initial_sid.is_empty() {
+            initial_sid
+        } else if let Some(ref meta) = card_meta {
+            if !meta.0.trim().is_empty() {
+                meta.0.trim().to_string()
+            } else {
+                self.browser_workspace
+                    .as_ref()
+                    .map(|bw| bw.read(cx).active_session_id.clone())
+                    .unwrap_or_default()
+            }
+        } else {
+            self.browser_workspace
+                .as_ref()
+                .map(|bw| bw.read(cx).active_session_id.clone())
+                .or_else(|| self.bot_browser.browser_registry.active_session_id())
+                .unwrap_or_default()
+        };
+
+        let final_cid =
+            cid_u64.or_else(|| Self::extract_chat_id_from_browser_session_id(&effective_sid));
+
+        // 1. Resume in-memory BrowserControlGate (if present) and record whether a live waiter woke.
+        let mut woke_active_waiter = pre_resumed_waiter.unwrap_or(false);
+        if pre_resumed_waiter.is_none() {
+            if !effective_sid.is_empty() {
+                if let Some(live_sess) =
+                    self.bot_browser.browser_registry.get_session(&effective_sid)
+                {
+                    woke_active_waiter |= live_sess.user_resume_ai_checked();
+                }
+            }
+            if let Some(ref bw) = self.browser_workspace {
+                let sid_clone = effective_sid.clone();
+                let bw_woke = bw.update(cx, |w, wcx| {
+                    if w.active_session_id == sid_clone || sid_clone.trim().is_empty() {
+                        w.user_resume_ai_checked(false, wcx)
+                    } else {
+                        w.clear_tab_user_control(&sid_clone, wcx);
+                        false
+                    }
+                });
+                woke_active_waiter |= bw_woke;
+            }
+        } else if let Some(ref bw) = self.browser_workspace {
+            if !effective_sid.is_empty() {
+                let sid_clone = effective_sid.clone();
+                bw.update(cx, |w, wcx| {
+                    w.clear_tab_user_control(&sid_clone, wcx);
+                });
+            }
+        }
+
+        // 2. Mark the takeover card Completed and persist to SQLite.
+        if let Some(ref card_id) = resolved_card_id {
+            self.stage.update(cx, |st, st_cx| {
+                st.update_bot_assist_card_status(
+                    final_cid,
+                    card_id,
+                    AssistCardStatus::Completed,
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+                st_cx.notify();
+            });
+            self.persist_bot_assist_card_by_id(final_cid, card_id, cx);
+        }
+        self.sync_side_browser_pane_from_workspace(cx);
+
+        if was_already_terminal {
+            cx.notify();
+            return;
+        }
+
+        let lang = self.active_lang_id().to_string();
+        let is_zh = lang.starts_with("zh");
+        let resuming_txt =
+            tr_str(&lang, "已接管完成，正在继续…", "Resuming after takeover…").to_string();
+
+        // 3. If a live suspended tool call WAS woken, immediately restore visible working/thinking
+        //    state (in case switching chats/tabs had reset `stage.bot_activity_state` to `idle`).
+        if woke_active_waiter {
+            if let Some(cid) = final_cid.filter(|&c| c > 0) {
+                self.sidebar.update(cx, |sb, sb_cx| {
+                    sb.set_typing(cid, Some(resuming_txt.clone()));
+                    sb.set_bot_execution_state(cid, "working");
+                    sb_cx.notify();
+                });
+                self.stage.update(cx, |st, st_cx| {
+                    if st.active_chat_id == Some(cid) {
+                        st.set_bot_activity("thinking", Some(resuming_txt.clone()));
+                        st.start_bot_activity_ticker(st_cx);
+                        st_cx.notify();
+                    }
+                });
+                if self.stage.read(cx).active_chat_id == Some(cid) {
+                    self.composer.update(cx, |c, ccx| {
+                        c.set_agent_busy(true);
+                        ccx.notify();
+                    });
+                }
+            }
+            cx.notify();
+            return;
+        }
+
+        // 4. NO live coroutine was suspended waiting on `BrowserControlGate`!
+        //    Bind any live CEF tab in BrowserWorkspace back to `effective_sid` so the resumed
+        //    bot inspects the exact logged-in page, then automatically wake the bot.
+        let card_url_hint = card_meta
+            .as_ref()
+            .map(|m| m.1.as_str())
+            .filter(|u| !u.trim().is_empty())
+            .or_else(|| {
+                card_meta
+                    .as_ref()
+                    .map(|m| m.2.as_str())
+                    .filter(|o| !o.trim().is_empty())
+            });
+        let mut live_url: Option<String> = None;
+        let mut live_title: Option<String> = None;
+
+        if !effective_sid.is_empty() {
+            let needs_binding = self
+                .bot_browser
+                .browser_registry
+                .get_session(&effective_sid)
+                .map(|sess| {
+                    sess.backend()
+                        .cef_surface_target()
+                        .is_some_and(|(host, tid)| !host.is_tab_alive(tid))
+                })
+                .unwrap_or(true);
+            if let Some(ref bw) = self.browser_workspace {
+                let sid_bind = effective_sid.clone();
+                let hint_owned = card_url_hint.map(ToString::to_string);
+                if needs_binding {
+                    let bound = bw.update(cx, |w, wcx| {
+                        w.bind_live_cef_tab_for_session(
+                            &sid_bind,
+                            hint_owned.as_deref(),
+                            false,
+                            wcx,
+                        )
+                    });
+                    if let Some((_, u, t)) = bound {
+                        live_url = u;
+                        live_title = t;
+                    }
+                }
+                if live_url.is_none() || live_title.is_none() {
+                    let (u, t) = bw
+                        .read(cx)
+                        .live_url_and_title_for_session(&sid_bind, hint_owned.as_deref());
+                    if live_url.is_none() {
+                        live_url = u;
+                    }
+                    if live_title.is_none() {
+                        live_title = t;
+                    }
+                }
+            }
+            if self
+                .bot_browser
+                .browser_registry
+                .get_session(&effective_sid)
+                .is_some()
+            {
+                self.bot_browser
+                    .browser_registry
+                    .set_active_session_id(Some(effective_sid.clone()));
+            }
+        }
+
+        let effective_url = live_url.or_else(|| card_url_hint.map(ToString::to_string));
+        let effective_title = live_title.or_else(|| {
+            card_meta
+                .as_ref()
+                .map(|m| m.3.trim().to_string())
+                .filter(|t| !t.is_empty())
+        });
+        let takeover_reason = card_meta.as_ref().and_then(|m| m.4.as_deref());
+
+        let Some(cid) = final_cid.filter(|&c| c > 0) else {
+            cx.notify();
+            return;
+        };
+        if !self.is_authenticated || self.session_sync.user_id.is_none() {
+            cx.notify();
+            return;
+        }
+        if !self.can_run_local_fabushi_turn(cx) {
+            if self.bot_browser.local_fabushi.is_some() {
+                let msg = tr_str(
+                    &lang,
+                    "当前本地 AI 模型未就绪，无法自动继续，请检查模型配置后重试",
+                    "Local AI provider is not ready; check provider settings to continue",
+                );
+                if self.is_chat_visible_for_toast(cid, cx) {
+                    self.show_chat_toast(cid, msg, 3200, cx);
+                }
+            }
+            cx.notify();
+            return;
+        }
+
+        let prompt = Self::build_browser_takeover_resume_prompt(
+            &effective_sid,
+            effective_url.as_deref(),
+            effective_title.as_deref(),
+            takeover_reason,
+            is_zh,
+        );
+        let bot_id_hint = Self::extract_bot_id_from_browser_session_id(&effective_sid);
+
+        if self.is_group_chat_by_id(cid, cx) {
+            let group_prompt = if let Some(bot_uid) = bot_id_hint {
+                self.miniapps
+                    .fabushi_bots
+                    .iter()
+                    .find(|fb| fb.bot_user_id == bot_uid && !fb.username.trim().is_empty())
+                    .map(|fb| {
+                        format!(
+                            "@{} {}",
+                            fb.username.trim().trim_start_matches('@'),
+                            prompt
+                        )
+                    })
+                    .unwrap_or(prompt)
+            } else {
+                prompt
+            };
+            self.dispatch_local_group_turn(cid, None, None, group_prompt, Vec::new(), cx);
+            cx.notify();
+            return;
+        }
+
+        let target = self.resolve_fabushi_bot_target(cid, cx).or_else(|| {
+            let bot_uid = bot_id_hint.unwrap_or(OFFICIAL_DEFAULT_BOT_USER_ID);
+            let display = self
+                .miniapps
+                .fabushi_bots
+                .iter()
+                .find(|fb| fb.bot_user_id == bot_uid)
+                .map(|fb| {
+                    if fb.display_name.trim().is_empty() {
+                        fb.username.clone()
+                    } else {
+                        fb.display_name.clone()
+                    }
+                })
+                .unwrap_or_else(|| {
+                    let st = self.stage.read(cx);
+                    if st.active_chat_id == Some(cid) && !st.chat_title.trim().is_empty() {
+                        st.chat_title.trim().to_string()
+                    } else {
+                        "Fabushi".to_string()
+                    }
+                });
+            Some(LocalFabushiBotTarget {
+                bot_user_id: bot_uid,
+                display_name: display,
+                provision_spec: None,
+            })
+        });
+
+        let Some(target) = target else {
+            cx.notify();
+            return;
+        };
+
+        // Always keep the canonical Hermes conversation session (`local_chat_{cid}_bot_{bot_uid}`)
+        // so full conversation history is preserved even if the browser tab had a custom ID.
+        if self.has_running_local_turn(cid) {
+            self.bot_browser.pending_takeover_resumes.insert(
+                cid,
+                PendingBrowserTakeoverResume {
+                    target,
+                    hermes_session_id: None,
+                    prompt,
+                },
+            );
+            self.sidebar.update(cx, |sb, sb_cx| {
+                sb.set_typing(cid, Some(resuming_txt.clone()));
+                sb.set_bot_execution_state(cid, "working");
+                sb_cx.notify();
+            });
+            self.stage.update(cx, |st, st_cx| {
+                if st.active_chat_id == Some(cid) {
+                    st.set_bot_activity("thinking", Some(resuming_txt));
+                    st.start_bot_activity_ticker(st_cx);
+                    st_cx.notify();
+                }
+            });
+        } else {
+            self.spawn_local_fabushi_turn(cid, target, None, prompt, cx);
+        }
+        cx.notify();
     }
 
     /// Resolves the active chat/bot identity for `BrowserDock` and tab owner avatars.

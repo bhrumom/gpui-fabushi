@@ -422,11 +422,23 @@ pub enum BrowserControlMode {
     },
 }
 
+/// RAII guard tracking an actively suspended takeover/pause waiter on [`BrowserControlGate`].
+pub struct BrowserControlWaiterGuard<'a> {
+    counter: &'a AtomicUsize,
+}
+
+impl Drop for BrowserControlWaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 pub struct BrowserControlGate {
     mode_tx: watch::Sender<BrowserControlMode>,
     _keep_rx: watch::Receiver<BrowserControlMode>,
     state: Mutex<BrowserControlMode>,
     active_step: AtomicUsize,
+    active_waiters: AtomicUsize,
     cancelled: AtomicBool,
     notify: Notify,
 }
@@ -445,6 +457,7 @@ impl BrowserControlGate {
             _keep_rx,
             state: Mutex::new(BrowserControlMode::Idle),
             active_step: AtomicUsize::new(0),
+            active_waiters: AtomicUsize::new(0),
             cancelled: AtomicBool::new(false),
             notify: Notify::new(),
         }
@@ -460,6 +473,23 @@ impl BrowserControlGate {
 
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
+    }
+
+    /// Registers an active waiter for the lifetime of the returned guard so UI resume actions
+    /// can distinguish waking a live suspended tool call from resuming a finished/rehydrated turn.
+    pub fn register_waiter(&self) -> BrowserControlWaiterGuard<'_> {
+        self.active_waiters.fetch_add(1, Ordering::AcqRel);
+        BrowserControlWaiterGuard {
+            counter: &self.active_waiters,
+        }
+    }
+
+    pub fn active_waiters(&self) -> usize {
+        self.active_waiters.load(Ordering::Acquire)
+    }
+
+    pub fn has_active_waiter(&self) -> bool {
+        self.active_waiters() > 0
     }
 
     pub fn reset(&self) {
@@ -527,24 +557,40 @@ impl BrowserControlGate {
         }
     }
 
-    pub fn user_resume_ai(&self) {
+    /// Resumes AI control from a takeover pause and returns `true` iff at least one live
+    /// coroutine was actively suspended waiting on this gate. When no waiter is active
+    /// (e.g. `wait_for_finish = false`, turn ended, or post-restart), transitions cleanly
+    /// to `Idle` instead of leaving the browser locked in a bogus `AiControlling` state.
+    pub fn user_resume_ai_checked(&self) -> bool {
         let step = self.active_step.load(Ordering::Acquire);
-        {
+        let woke_waiter = {
             let mut guard = self.state.lock();
-            if matches!(
+            let was_paused = matches!(
                 *guard,
                 BrowserControlMode::WaitingForTakeover { .. }
                     | BrowserControlMode::UserTakeover { .. }
-            ) {
-                let next = BrowserControlMode::AiControlling {
-                    active_step: step,
-                    status_text: "Resumed by user".to_string(),
+            );
+            let has_waiter = self.active_waiters.load(Ordering::Acquire) > 0;
+            if was_paused {
+                let next = if has_waiter {
+                    BrowserControlMode::AiControlling {
+                        active_step: step,
+                        status_text: "Resumed by user".to_string(),
+                    }
+                } else {
+                    BrowserControlMode::Idle
                 };
                 *guard = next.clone();
                 self.mode_tx.send_replace(next);
             }
-        }
+            was_paused && has_waiter
+        };
         self.notify.notify_waiters();
+        woke_waiter
+    }
+
+    pub fn user_resume_ai(&self) {
+        let _ = self.user_resume_ai_checked();
     }
 
     pub fn user_cancel_ai(&self) {
@@ -567,6 +613,7 @@ impl BrowserControlGate {
     }
 
     pub async fn wait_if_paused_or_cancelled(&self, step_idx: usize) -> Result<(), BotBrowserError> {
+        let _waiter_guard = self.register_waiter();
         loop {
             let notified = self.notify.notified();
             tokio::pin!(notified);

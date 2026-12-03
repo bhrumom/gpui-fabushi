@@ -59,8 +59,17 @@ impl AutoPairBuffer {
         }
     }
 
+    fn floor_char_boundary(s: &str, idx: usize) -> usize {
+        let mut pos = idx.min(s.len());
+        while pos > 0 && !s.is_char_boundary(pos) {
+            pos -= 1;
+        }
+        pos
+    }
+
     pub fn char_before(&self) -> Option<char> {
-        let pos = self.selection.map(|(s, _)| s).unwrap_or(self.cursor);
+        let raw_pos = self.selection.map(|(s, _)| s).unwrap_or(self.cursor);
+        let pos = Self::floor_char_boundary(&self.text, raw_pos);
         if pos == 0 {
             None
         } else {
@@ -69,7 +78,8 @@ impl AutoPairBuffer {
     }
 
     pub fn char_after(&self) -> Option<char> {
-        let pos = self.selection.map(|(_, e)| e).unwrap_or(self.cursor);
+        let raw_pos = self.selection.map(|(_, e)| e).unwrap_or(self.cursor);
+        let pos = Self::floor_char_boundary(&self.text, raw_pos);
         if pos >= self.text.len() {
             None
         } else {
@@ -78,10 +88,15 @@ impl AutoPairBuffer {
     }
 
     pub fn remove_pair(&mut self) -> bool {
-        if self.cursor > 0 && self.cursor < self.text.len() {
-            self.text.remove(self.cursor);
-            self.cursor -= 1;
-            self.text.remove(self.cursor);
+        let cur = Self::floor_char_boundary(&self.text, self.cursor);
+        if cur > 0 && cur < self.text.len() {
+            let Some(prev_ch) = self.text[..cur].chars().last() else {
+                return false;
+            };
+            let prev_start = cur - prev_ch.len_utf8();
+            self.text.remove(cur);
+            self.text.remove(prev_start);
+            self.cursor = prev_start;
             true
         } else {
             false
@@ -89,8 +104,9 @@ impl AutoPairBuffer {
     }
 
     pub fn skip_closing(&mut self) -> bool {
-        if self.cursor < self.text.len() {
-            self.cursor += 1;
+        let cur = Self::floor_char_boundary(&self.text, self.cursor);
+        if let Some(ch) = self.text[cur..].chars().next() {
+            self.cursor = cur + ch.len_utf8();
             true
         } else {
             false
@@ -99,13 +115,14 @@ impl AutoPairBuffer {
 
     pub fn wrap_selection(&mut self, opening: char, closing: char) -> bool {
         if let Some((from, till)) = self.selection {
-            let start = from.min(till);
-            let end = from.max(till);
+            let start = Self::floor_char_boundary(&self.text, from.min(till));
+            let end = Self::floor_char_boundary(&self.text, from.max(till));
             let selected = &self.text[start..end];
             let wrapped = format!("{}{}{}", opening, selected, closing);
+            let open_len = opening.len_utf8();
             self.text.replace_range(start..end, &wrapped);
-            self.selection = Some((start + 1, end + 1));
-            self.cursor = end + 1;
+            self.selection = Some((start + open_len, end + open_len));
+            self.cursor = end + open_len;
             true
         } else {
             false
@@ -113,9 +130,10 @@ impl AutoPairBuffer {
     }
 
     pub fn insert_pair(&mut self, opening: char, closing: char) -> bool {
+        let cur = Self::floor_char_boundary(&self.text, self.cursor);
         let pair = format!("{}{}", opening, closing);
-        self.text.insert_str(self.cursor, &pair);
-        self.cursor += 1;
+        self.text.insert_str(cur, &pair);
+        self.cursor = cur + opening.len_utf8();
         true
     }
 

@@ -1178,15 +1178,20 @@ pub async fn oauth_authorize_login(
     }
 
     let user_id_res = if let Some(pair_tok) = first_param(&params, "pair_token") {
-        match state.db.get_qr_session(pair_tok) {
-            Ok(Some(qr)) if qr.status == "confirmed" => qr
-                .session
-                .map(|s| s.user_id)
-                .ok_or_else(|| "QR pairing confirmed without session".to_string()),
-            Ok(Some(qr)) if qr.status == "expired" => {
+        match state.db.get_qr_session_row(pair_tok) {
+            Ok(Some((status, uid_opt, _, exp_ms))) if status == "confirmed" && exp_ms > now_ms => {
+                uid_opt
+                    .map(|u| u.0)
+                    .ok_or_else(|| "QR pairing confirmed without user".to_string())
+            }
+            Ok(Some((status, _, _, exp_ms)))
+                if status == "expired" || (status != "verified" && exp_ms <= now_ms) =>
+            {
                 Err("二维码已过期，请刷新页面 / QR code expired".to_string())
             }
-            Ok(Some(_)) => Err("请先在 Fabushi 客户端扫描并确认登录 / Waiting for QR confirmation".to_string()),
+            Ok(Some(_)) => {
+                Err("请先在 Fabushi 客户端扫描并确认登录 / Waiting for QR confirmation".to_string())
+            }
             _ => Err("无效的配对二维码 / Invalid QR pairing token".to_string()),
         }
     } else {
@@ -1316,12 +1321,12 @@ pub async fn oauth_authorize_qr_poll(
         return oauth_json_error(StatusCode::FORBIDDEN, "forbidden", "pair_token mismatch");
     }
 
-    match state.db.get_qr_session(q.pair_token.trim()) {
-        Ok(Some(qr)) if qr.status == "confirmed" => {
-            let Some(sess) = qr.session else {
+    match state.db.get_qr_session_row(q.pair_token.trim()) {
+        Ok(Some((status, uid_opt, _, exp_ms))) if status == "confirmed" && exp_ms > now_ms => {
+            let Some(uid) = uid_opt else {
                 return Json(json!({ "status": "pending" })).into_response();
             };
-            tx.authenticated_user_id = Some(sess.user_id);
+            tx.authenticated_user_id = Some(uid.0);
             state
                 .mcp_oauth_state
                 .pending_txs
@@ -1331,7 +1336,7 @@ pub async fn oauth_authorize_qr_poll(
             let user_cookie = random_b64url(24);
             state.mcp_oauth_state.user_cookies.write().insert(
                 sha256_hex(&user_cookie),
-                (sess.user_id, now_ms + OAUTH_USER_COOKIE_TTL_MS),
+                (uid.0, now_ms + OAUTH_USER_COOKIE_TTL_MS),
             );
             let set_user_cookie = build_set_cookie(
                 OAUTH_USER_COOKIE_NAME,
@@ -1341,7 +1346,7 @@ pub async fn oauth_authorize_qr_poll(
             );
             let mut resp = Json(json!({
                 "status": "confirmed",
-                "user_id": sess.user_id,
+                "user_id": uid.0,
             }))
             .into_response();
             if let Ok(hv) = HeaderValue::from_str(&set_user_cookie) {
@@ -1349,7 +1354,14 @@ pub async fn oauth_authorize_qr_poll(
             }
             resp
         }
-        Ok(Some(qr)) => Json(json!({ "status": qr.status })).into_response(),
+        Ok(Some((status, _, _, exp_ms))) => {
+            let eff = if status != "verified" && exp_ms <= now_ms {
+                "expired"
+            } else {
+                status.as_str()
+            };
+            Json(json!({ "status": eff })).into_response()
+        }
         Ok(None) => oauth_json_error(StatusCode::NOT_FOUND, "not_found", "QR pair session not found"),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, "database_error", &e.to_string()),
     }

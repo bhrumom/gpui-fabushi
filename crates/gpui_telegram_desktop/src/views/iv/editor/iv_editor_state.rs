@@ -93,10 +93,18 @@ impl IvEditorStateEditor {
         self.is_dirty = true;
     }
 
+    fn floor_char_boundary(s: &str, idx: usize) -> usize {
+        let mut pos = idx.min(s.len());
+        while pos > 0 && !s.is_char_boundary(pos) {
+            pos -= 1;
+        }
+        pos
+    }
+
     pub fn insert_text(&mut self, text: &str) -> bool {
         self.record_snapshot();
         if let Some(block) = self.blocks.get_mut(self.active_block_index) {
-            let pos = self.cursor_position.min(block.len());
+            let pos = Self::floor_char_boundary(block, self.cursor_position);
             block.insert_str(pos, text);
             self.cursor_position = pos + text.len();
             true
@@ -106,16 +114,19 @@ impl IvEditorStateEditor {
     }
 
     pub fn delete_backwards(&mut self) -> bool {
-        let can_delete = if let Some(block) = self.blocks.get(self.active_block_index) {
-            self.cursor_position > 0 && self.cursor_position <= block.len()
-        } else {
-            false
-        };
-        if can_delete {
+        let delete_start = self.blocks.get(self.active_block_index).and_then(|block| {
+            let cur = Self::floor_char_boundary(block, self.cursor_position);
+            if cur == 0 {
+                return None;
+            }
+            let prev = block[..cur].chars().last()?;
+            Some(cur - prev.len_utf8())
+        });
+        if let Some(prev_start) = delete_start {
             self.record_snapshot();
             if let Some(block) = self.blocks.get_mut(self.active_block_index) {
-                block.remove(self.cursor_position - 1);
-                self.cursor_position -= 1;
+                block.remove(prev_start);
+                self.cursor_position = prev_start;
                 return true;
             }
         }
@@ -125,7 +136,7 @@ impl IvEditorStateEditor {
     pub fn split_active_block(&mut self) -> bool {
         if let Some(block) = self.blocks.get(self.active_block_index).cloned() {
             self.record_snapshot();
-            let pos = self.cursor_position.min(block.len());
+            let pos = Self::floor_char_boundary(&block, self.cursor_position);
             let first_half = block[..pos].to_string();
             let second_half = block[pos..].to_string();
 
@@ -151,8 +162,8 @@ impl IvEditorStateEditor {
                     TextFormattingAction::Code => "`",
                     TextFormattingAction::Spoiler => "||",
                 };
-                let s = start.min(end).min(block.len());
-                let e = start.max(end).min(block.len());
+                let s = Self::floor_char_boundary(block, start.min(end));
+                let e = Self::floor_char_boundary(block, start.max(end));
                 let inner = &block[s..e];
                 let formatted = format!("{}{}{}", tag, inner, tag);
                 block.replace_range(s..e, &formatted);

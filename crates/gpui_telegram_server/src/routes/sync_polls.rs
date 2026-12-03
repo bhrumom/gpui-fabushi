@@ -46,13 +46,27 @@ async fn edit_impl(
         MessageContent::Text { text: trimmed.to_string(), entities }
     };
     let preview_text = crate::server::extract_message_content_text(&content);
-    let (_chat, _m, is_admin) = match check_active_membership(state, ChatId(chat_id), auth.user_id) { Ok(c) => c, Err(r) => return r };
+    let (chat, member_opt, is_admin) = match check_active_membership(state, ChatId(chat_id), auth.user_id) { Ok(c) => c, Err(r) => return r };
     let msg = match state.db.get_message(ChatId(chat_id), MsgId(msg_id)) {
-        Ok(Some(m)) => m,
-        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "not_found", "Message not found"),
+        Ok(Some(m)) if m.deleted_at_ms.is_none() => m,
+        Ok(_) => return err_resp(StatusCode::NOT_FOUND, "not_found", "Message not found"),
         Err(e) => return map_telegram_err(e),
     };
-    if msg.sender_id != auth.user_id && !is_admin { return err_resp(StatusCode::FORBIDDEN, "forbidden", "Cannot edit another user's message"); }
+    if msg.sender_id != auth.user_id {
+        let is_creator = chat.creator_id == auth.user_id;
+        let has_edit_right = is_admin
+            && (member_opt.as_ref().map(|m| m.admin_rights).unwrap_or(0)
+                & crate::messaging::permissions::ADMIN_RIGHTS_EDIT_MESSAGES)
+                != 0;
+        let blocked_creator_target = !is_creator && msg.sender_id == chat.creator_id && chat.chat_type != 3;
+        if (!is_creator && !has_edit_right) || blocked_creator_target {
+            return err_resp(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "Admin edit_messages permission required to edit another user's message",
+            );
+        }
+    }
     let before_json: Value = serde_json::from_str(&msg.content_json).unwrap_or(Value::Null);
     match state.message_pipeline.edit_message(ChatId(chat_id), MsgId(msg_id), content.clone()) {
         Ok(pts_update) => {

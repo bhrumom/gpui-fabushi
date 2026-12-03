@@ -299,7 +299,12 @@ impl ServerDatabase {
         })
     }
 
-    pub fn accept_qr_session(&self, pair_token: &str, user_id: UserId, session_json: &str) -> Result<bool> {
+    pub fn accept_qr_session(
+        &self,
+        pair_token: &str,
+        user_id: UserId,
+        session_json: Option<&str>,
+    ) -> Result<bool> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_conn(|conn| {
             let changed = conn.execute(
@@ -310,28 +315,78 @@ impl ServerDatabase {
         })
     }
 
+    pub fn get_qr_session_row(
+        &self,
+        pair_token: &str,
+    ) -> Result<Option<(String, Option<UserId>, Option<String>, i64)>> {
+        self.pool.with_reader(|conn| {
+            conn.query_row(
+                "SELECT status, user_id, session_json, expires_at_ms FROM qr_login_sessions WHERE pair_token = ?1",
+                params![pair_token],
+                |r| {
+                    let status: String = r.get(0)?;
+                    let uid: Option<i64> = r.get(1)?;
+                    let sess_json: Option<String> = r.get(2)?;
+                    let exp: i64 = r.get(3)?;
+                    Ok((
+                        status,
+                        uid.filter(|&v| v > 0).map(|v| UserId(v as u64)),
+                        sess_json,
+                        exp,
+                    ))
+                },
+            )
+            .optional()
+            .map_db()
+        })
+    }
+
+    pub fn attach_qr_session_json_if_empty(
+        &self,
+        pair_token: &str,
+        session_json: &str,
+    ) -> Result<bool> {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        self.pool.with_conn(|conn| {
+            let changed = conn.execute(
+                "UPDATE qr_login_sessions SET session_json = ?1 WHERE pair_token = ?2 AND status = 'confirmed' AND session_json IS NULL AND expires_at_ms > ?3",
+                params![session_json, pair_token, now_ms],
+            ).map_db()?;
+            Ok(changed > 0)
+        })
+    }
+
     pub fn get_qr_session(&self, pair_token: &str) -> Result<Option<QrPairStatusResponse>> {
         let now_ms = chrono::Utc::now().timestamp_millis();
-        self.pool.with_reader(|conn| {
-            let row: Option<(String, Option<String>, i64)> = conn.query_row(
-                "SELECT status, session_json, expires_at_ms FROM qr_login_sessions WHERE pair_token = ?1",
-                params![pair_token],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            ).optional().map_db()?;
-            Ok(row.map(|(status, sess_json, exp)| {
-                let effective = if status == "pending" && exp <= now_ms { "expired".to_string() } else { status };
-                let auth: Option<gpui_telegram_proto::contracts::AuthResponse> = sess_json.and_then(|s| serde_json::from_str(&s).ok());
-                let token = auth.as_ref().map(|a| a.token.clone());
-                QrPairStatusResponse { status: effective, pair_token: Some(pair_token.to_string()), session: auth, token, user: None }
-            }))
-        })
+        let Some((status, _uid, sess_json, exp)) = self.get_qr_session_row(pair_token)? else {
+            return Ok(None);
+        };
+        let effective = if status != "verified" && exp <= now_ms {
+            "expired".to_string()
+        } else {
+            status
+        };
+        let auth: Option<gpui_telegram_proto::contracts::AuthResponse> = if effective == "confirmed"
+        {
+            sess_json.and_then(|s| serde_json::from_str(&s).ok())
+        } else {
+            None
+        };
+        let token = auth.as_ref().map(|a| a.token.clone());
+        Ok(Some(QrPairStatusResponse {
+            status: effective,
+            pair_token: Some(pair_token.to_string()),
+            session: auth,
+            token,
+            user: None,
+        }))
     }
 
     pub fn consume_qr_session(&self, pair_token: &str) -> Result<bool> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_conn(|conn| {
             let changed = conn.execute(
-                "UPDATE qr_login_sessions SET status = 'verified' WHERE pair_token = ?1 AND status = 'confirmed' AND expires_at_ms > ?2",
+                "UPDATE qr_login_sessions SET status = 'verified', session_json = NULL WHERE pair_token = ?1 AND status = 'confirmed' AND expires_at_ms > ?2",
                 params![pair_token, now_ms],
             ).map_db()?;
             Ok(changed > 0)

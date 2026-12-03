@@ -509,7 +509,12 @@ impl ServerDatabase {
         })
     }
 
-    pub fn join_folder_link_chats(&self, user_id: UserId, chat_ids: &[i64]) -> Result<Vec<i64>> {
+    pub fn join_folder_link_chats(
+        &self,
+        user_id: UserId,
+        owner_user_id: UserId,
+        chat_ids: &[i64],
+    ) -> Result<Vec<i64>> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let mut joined = Vec::new();
         self.pool.with_transaction(|tx| {
@@ -517,17 +522,21 @@ impl ServerDatabase {
                 if cid <= 0 {
                     continue;
                 }
-                let chat_info: Option<(i32, Option<String>)> = tx
+                let chat_info: Option<(i32, Option<String>, i64)> = tx
                     .query_row(
-                        "SELECT chat_type, username FROM chats WHERE chat_id = ?1",
+                        "SELECT chat_type, username, creator_id FROM chats WHERE chat_id = ?1",
                         params![cid],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     )
                     .optional()
                     .map_err(|e| TelegramError::Database(e.to_string()))?;
-                let Some((chat_type, username)) = chat_info else {
+                let Some((chat_type, username, creator_id)) = chat_info else {
                     continue;
                 };
+                // Never auto-join 1:1 DMs (0), Bot DMs (4), or Saved/Secret chats (5) even if username is set.
+                if !matches!(chat_type, 1 | 2 | 3) {
+                    continue;
+                }
                 // Check existing membership or ban status
                 let existing_role: Option<String> = tx
                     .query_row(
@@ -547,10 +556,38 @@ impl ServerDatabase {
                         continue;
                     }
                 }
-                // Only auto-join public groups/channels (with username) or non-DM group chats where user isn't banned
-                let is_public_or_group =
-                    username.as_deref().is_some_and(|u| !u.trim().is_empty()) || chat_type == 1 || chat_type == 2;
-                if !is_public_or_group {
+                let has_public_username = username.as_deref().map(str::trim).is_some_and(|u| {
+                    !u.is_empty() && !u.to_ascii_lowercase().starts_with("dm_")
+                });
+                let owner_can_invite = if creator_id == owner_user_id.0 as i64 {
+                    true
+                } else {
+                    let owner_member: Option<(String, i64)> = tx
+                        .query_row(
+                            "SELECT role, admin_rights FROM chat_members WHERE chat_id = ?1 AND user_id = ?2",
+                            params![cid, owner_user_id.0 as i64],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .optional()
+                        .map_err(|e| TelegramError::Database(e.to_string()))?;
+                    owner_member.is_some_and(|(r, rights)| {
+                        let rl = r.trim().to_ascii_lowercase();
+                        matches!(rl.as_str(), "owner" | "creator")
+                            || (matches!(rl.as_str(), "admin" | "administrator")
+                                && ((rights as u32)
+                                    & crate::messaging::permissions::ADMIN_RIGHTS_INVITE_USERS)
+                                    != 0)
+                    })
+                };
+                // Never bypass an approval-only (request_needed=1) invite gate on non-public chats.
+                let has_approval_gate: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM chat_invites WHERE chat_id = ?1 AND is_revoked = 0 AND request_needed = 1)",
+                        params![cid],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(false);
+                if !has_public_username && (!owner_can_invite || has_approval_gate) {
                     continue;
                 }
                 if existing_role.is_some() {
@@ -562,8 +599,8 @@ impl ServerDatabase {
                 } else {
                     tx.execute(
                         r#"INSERT INTO chat_members (chat_id, user_id, role, permissions_bitmask, admin_title, admin_rights, banned_rights, until_date_ms, joined_at_ms, invited_by, updated_at_ms)
-                           VALUES (?1, ?2, 'member', 65535, NULL, 0, 0, NULL, ?3, NULL, ?3)"#,
-                        params![cid, user_id.0 as i64, now_ms],
+                           VALUES (?1, ?2, 'member', 65535, NULL, 0, 0, NULL, ?3, ?4, ?3)"#,
+                        params![cid, user_id.0 as i64, now_ms, owner_user_id.0 as i64],
                     )
                     .map_err(|e| TelegramError::Database(e.to_string()))?;
                 }

@@ -1610,7 +1610,8 @@ impl ConversationStage {
                 InteractiveCardAction::BotButton(msg_id, btn) => {
                     self.pending_bot_button_action = Some((msg_id, btn));
                 }
-                InteractiveCardAction::GenerativeButton(_msg_id, _btn_id, payload) => {
+                InteractiveCardAction::GenerativeButton(msg_id, _btn_id, payload) => {
+                    self.pending_bot_action_msg_id = Some(msg_id);
                     self.pending_bot_action = Some(payload);
                 }
                 InteractiveCardAction::BotAssist(ba) => match ba {
@@ -1825,9 +1826,19 @@ impl ConversationStage {
                 }
             }
             RichTextAction::CopyCode(code) => {
-                cx.write_to_clipboard(ClipboardItem::new_string(code));
-                let msg = tr_key_or(&self.lang_id, "lng_copied_to_clipboard", "Code copied").to_string();
-                self.show_toast_banner(msg, cx);
+                if self.no_forwards {
+                    let toast = crate::i18n::tr_str(
+                        &self.lang_id,
+                        "此会话禁止转发和复制内容",
+                        "Forwarding and copying are restricted in this chat",
+                    )
+                    .to_string();
+                    self.show_toast_banner(toast, cx);
+                } else {
+                    cx.write_to_clipboard(ClipboardItem::new_string(code));
+                    let msg = tr_key_or(&self.lang_id, "lng_copied_to_clipboard", "Code copied").to_string();
+                    self.show_toast_banner(msg, cx);
+                }
             }
             RichTextAction::OpenUrl(url) => {
                 self.pending_open_url = Some(url);
@@ -1848,6 +1859,7 @@ impl ConversationStage {
                 cx.notify();
             }
             RichTextAction::ClickBotCommand(cmd) => {
+                self.pending_bot_action_msg_id = None;
                 self.pending_bot_action = Some(cmd);
             }
         }
@@ -1969,7 +1981,7 @@ impl ConversationStage {
                 }
             }
             ContextMenuAction::Edit(msg_id) => {
-                if let Some(text) = self.copy_message_text(msg_id) {
+                if let Some(text) = self.editable_message_text(msg_id) {
                     self.pending_edit_message = Some((msg_id, text));
                 }
             }

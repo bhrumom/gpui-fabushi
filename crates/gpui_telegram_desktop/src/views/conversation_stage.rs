@@ -765,6 +765,7 @@ pub struct ConversationStage {
     pub pending_media_viewer_items: Option<(Vec<crate::views::media_viewer::MediaViewerItem>, usize)>,
     pub pending_iv_url: Option<(String, String)>,
     pub pending_bot_action: Option<String>,
+    pub pending_bot_action_msg_id: Option<u64>,
     pub pending_bot_button_action: Option<(u64, InlineButtonType)>,
     pub pending_callback_buttons: std::collections::HashSet<(u64, String)>,
     pub streaming_bot_draft: Option<(u64, String)>,
@@ -1033,6 +1034,7 @@ impl ConversationStage {
             pending_media_viewer_items: None,
             pending_iv_url: None,
             pending_bot_action: None,
+            pending_bot_action_msg_id: None,
             pending_bot_button_action: None,
             pending_callback_buttons: std::collections::HashSet::new(),
             streaming_bot_draft: None,
@@ -1269,6 +1271,11 @@ impl ConversationStage {
         if self.active_chat_id == Some(chat_id) {
             self.no_forwards = restricted;
         }
+    }
+
+    pub fn is_chat_no_forwards(&self, chat_id: u64) -> bool {
+        (self.active_chat_id == Some(chat_id) && self.no_forwards)
+            || self.chat_no_forwards.get(&chat_id).copied().unwrap_or(false)
     }
 
     /// Closes the topic-switcher popover and resets its hover/pin tracking state cleanly.
@@ -3028,6 +3035,10 @@ impl ConversationStage {
         self.is_bot_companion_open = false;
         self.is_channel_isolated = false;
         self.is_archived_chat = false;
+        self.no_forwards = false;
+        self.chat_no_forwards.clear();
+        self.pending_bot_action = None;
+        self.pending_bot_action_msg_id = None;
         self.direct_dm = DirectDmState::default();
         self.direct_dm_draft.clear();
         self.channel_activity =
@@ -3444,6 +3455,16 @@ impl ConversationStage {
 
     /// Copies the currently selected partial message text to clipboard and shows a toast banner.
     pub fn copy_selected_message_text_to_clipboard(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.no_forwards {
+            let toast = crate::i18n::tr_str(
+                &self.lang_id,
+                "此会话禁止转发和复制内容",
+                "Forwarding and copying are restricted in this chat",
+            )
+            .to_string();
+            self.show_toast_banner(toast, cx);
+            return false;
+        }
         if let Some(selected) = self.selected_text_for_copy() {
             cx.write_to_clipboard(ClipboardItem::new_string(selected));
             let toast = crate::i18n::tr_key_or(
@@ -3499,6 +3520,7 @@ impl ConversationStage {
             selection_bg,
             on_mouse_down,
         )
+        .with_no_forwards(self.no_forwards)
     }
 
     pub(crate) fn handle_selectable_text_mouse_down(

@@ -1,11 +1,16 @@
 use base64::{engine::general_purpose::STANDARD as BASE64_STD, Engine as _};
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use hkdf::Hkdf;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 pub const SPK_SIGN_DOMAIN: &[u8] = b"gpui-e2ee-spk-v1";
+const LOCAL_CACHE_AEAD_INFO: &[u8] = b"gpui-e2ee-local-cache-v1";
+const LOCAL_CACHE_AEAD_PREFIX: &str = "aead_v1:";
 
 #[derive(Error, Debug)]
 pub enum E2eeError {
@@ -226,4 +231,68 @@ pub fn compute_safety_number_emojis(local_ik: &[u8; 32], remote_ik: &[u8; 32]) -
         out.push_str(emoji);
     }
     out
+}
+
+fn derive_local_cache_key(master_key: &[u8; 32]) -> Result<[u8; 32], E2eeError> {
+    let hk = Hkdf::<Sha256>::new(None, master_key);
+    let mut out = [0u8; 32];
+    hk.expand(LOCAL_CACHE_AEAD_INFO, &mut out)
+        .map_err(|e| E2eeError::InvalidKey(format!("HKDF local cache key expand failed: {e}")))?;
+    Ok(out)
+}
+
+/// Seals sensitive local E2EE cache data at rest using ChaCha20-Poly1305 AEAD.
+pub fn seal_local_cache_blob(
+    master_key: &[u8; 32],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Result<String, E2eeError> {
+    let mut derived = derive_local_cache_key(master_key)?;
+    let cipher = ChaCha20Poly1305::new(Key::from_slice(&derived));
+    derived.zeroize();
+    let mut nonce = [0u8; 12];
+    getrandom::getrandom(&mut nonce)
+        .map_err(|e| E2eeError::InvalidKey(format!("CSPRNG nonce failed: {e}")))?;
+    let ciphertext = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce),
+            Payload {
+                msg: plaintext,
+                aad,
+            },
+        )
+        .map_err(|e| E2eeError::Storage(format!("Local cache AEAD seal failed: {e}")))?;
+    let mut combined = Vec::with_capacity(12 + ciphertext.len());
+    combined.extend_from_slice(&nonce);
+    combined.extend_from_slice(&ciphertext);
+    Ok(format!("{LOCAL_CACHE_AEAD_PREFIX}{}", b64_encode(&combined)))
+}
+
+/// Opens a sealed ChaCha20-Poly1305 AEAD local E2EE cache blob.
+pub fn open_local_cache_blob(
+    master_key: &[u8; 32],
+    aad: &[u8],
+    encoded: &str,
+) -> Result<Vec<u8>, E2eeError> {
+    let Some(b64) = encoded.strip_prefix(LOCAL_CACHE_AEAD_PREFIX) else {
+        return Err(E2eeError::DecryptionFailed(
+            "Missing aead_v1 prefix on local cache blob".into(),
+        ));
+    };
+    let raw = b64_decode_vec(b64)?;
+    if raw.len() < 12 + 16 {
+        return Err(E2eeError::DecryptionFailed(
+            "Truncated local cache AEAD blob".into(),
+        ));
+    }
+    let (nonce_bytes, ct) = raw.split_at(12);
+    let mut derived = derive_local_cache_key(master_key)?;
+    let cipher = ChaCha20Poly1305::new(Key::from_slice(&derived));
+    derived.zeroize();
+    cipher
+        .decrypt(
+            Nonce::from_slice(nonce_bytes),
+            Payload { msg: ct, aad },
+        )
+        .map_err(|e| E2eeError::DecryptionFailed(format!("Local cache AEAD open failed: {e}")))
 }

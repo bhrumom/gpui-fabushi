@@ -1544,6 +1544,21 @@ impl AppShell {
                 );
             }
             InlineButtonType::CopyText(text) => {
+                if active_chat.is_some_and(|cid| self.is_chat_no_forwards(cid, cx))
+                    || self.stage.read(cx).no_forwards
+                {
+                    let msg = tr_str(
+                        lang,
+                        "此会话禁止转发和复制内容",
+                        "Forwarding and copying are restricted in this chat",
+                    );
+                    if let Some(cid) = active_chat {
+                        self.show_chat_toast(cid, msg, 2400, cx);
+                    } else {
+                        self.show_toast(msg, 2400, cx);
+                    }
+                    return;
+                }
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
                 if let Some(cid) = active_chat {
                     self.show_chat_toast(cid, tr_str(lang, "已复制", "Copied"), 2000, cx);
@@ -1634,16 +1649,18 @@ impl AppShell {
                     return;
                 }
                 let lower = trimmed.to_ascii_lowercase();
-                if lower == "action_talk_mode"
+                let is_privileged_hermes_cb = lower == "action_talk_mode"
                     || lower == "talk_mode"
                     || lower.starts_with("talk:")
                     || lower == "action_remote_computer"
                     || lower == "remote_computer"
                     || lower.starts_with("computer:")
                     || lower.starts_with("approval:")
-                    || lower.starts_with("hermes:")
+                    || lower.starts_with("hermes:");
+                if is_privileged_hermes_cb
+                    && self.is_trusted_hermes_message_or_chat(Some(msg_id), active_chat, cx)
                 {
-                    self.execute_hermes_inline_callback(trimmed, cx);
+                    self.execute_hermes_inline_callback_from_message(Some(msg_id), trimmed, cx);
                     return;
                 }
                 let Some(cid) = active_chat else {
@@ -1682,18 +1699,37 @@ impl AppShell {
                 return;
             }
         }
-        cx.write_to_clipboard(ClipboardItem::new_string(trimmed.to_string()));
         let lower = trimmed.to_ascii_lowercase();
         if lower.starts_with("http://") || lower.starts_with("https://") {
-            #[cfg(target_os = "macos")]
-            let _ = std::process::Command::new("open").arg(trimmed).spawn();
-            #[cfg(target_os = "linux")]
-            let _ = std::process::Command::new("xdg-open").arg(trimmed).spawn();
-            #[cfg(target_os = "windows")]
-            let _ = std::process::Command::new("cmd")
-                .args(["/C", "start", "", trimmed])
-                .spawn();
+            match crate::views::app_shell::provider_reauth::validate_external_browser_url(trimmed) {
+                Ok(validated) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(validated.clone()));
+                    let _ = crate::views::app_shell::provider_reauth::open_external_url_in_system_browser(&validated);
+                    self.show_toast(
+                        format!("{}: {}", tr_str(lang, "已打开链接", "Opened URL"), validated),
+                        2400,
+                        cx,
+                    );
+                }
+                Err(_) => {
+                    self.show_toast(
+                        tr_str(lang, "已阻止不安全的链接", "Blocked unsafe URL"),
+                        2400,
+                        cx,
+                    );
+                }
+            }
+            return;
         }
+        if trimmed.chars().any(|c| c.is_control()) {
+            self.show_toast(
+                tr_str(lang, "已阻止不安全的链接", "Blocked unsafe URL"),
+                2400,
+                cx,
+            );
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(trimmed.to_string()));
         self.show_toast(
             format!("{}: {}", tr_str(lang, "已打开链接", "Opened URL"), trimmed),
             2400,

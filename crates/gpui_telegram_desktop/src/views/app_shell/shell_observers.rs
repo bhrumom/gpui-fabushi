@@ -358,34 +358,7 @@ impl AppShell {
                             return std::time::Duration::from_millis(wait_ms);
                         }
 
-                        let purged_store = shell.client.local_store.purge_expired_messages(now_ms);
-                        let mut purged_stage_count = 0usize;
-                        shell.stage.update(cx, |st, st_cx| {
-                            for (cid, mids) in &purged_store {
-                                let cid_u64 = u64::try_from(cid.0).unwrap_or(0);
-                                let id_set: std::collections::HashSet<u64> = mids
-                                    .iter()
-                                    .filter_map(|m| u64::try_from(m.0).ok())
-                                    .collect();
-                                if st.active_chat_id == Some(cid_u64) {
-                                    let b = st.messages.len();
-                                    st.messages.retain(|m| !id_set.contains(&m.id));
-                                    purged_stage_count += b.saturating_sub(st.messages.len());
-                                }
-                                if let Some(h) = st.chat_histories.get_mut(&cid_u64) {
-                                    let b = h.len();
-                                    h.retain(|m| !id_set.contains(&m.id));
-                                    purged_stage_count += b.saturating_sub(h.len());
-                                }
-                            }
-                            purged_stage_count += st.purge_expired_messages_before(now_ms);
-                            if purged_stage_count > 0 {
-                                st_cx.notify();
-                            }
-                        });
-                        if !purged_store.is_empty() || purged_stage_count > 0 {
-                            cx.notify();
-                        }
+                        let _ = shell.purge_expired_messages_now(now_ms, cx);
 
                         let next_store = shell.client.local_store.earliest_ttl_expiry_ms();
                         let next_stage = shell
@@ -416,6 +389,60 @@ impl AppShell {
             }
         })
         .detach();
+    }
+
+    /// Purges expired self-destructing messages across `LocalStore`, `ConversationStage`,
+    /// and `ShellE2eeState` decrypted plaintext cache (memory + disk).
+    pub fn purge_expired_messages_now(&mut self, now_ms: i64, cx: &mut Context<Self>) -> usize {
+        let purged_store = self.client.local_store.purge_expired_messages(now_ms);
+        let mut purged_stage_count = 0usize;
+        let mut expired_stage_ids: Vec<u64> = Vec::new();
+        for (cid, mids) in &purged_store {
+            let cid_u64 = u64::try_from(cid.0).unwrap_or(0);
+            let del_ids: Vec<u64> = mids.iter().filter_map(|m| u64::try_from(m.0).ok()).collect();
+            self.e2ee_state.remove_decrypted_plaintexts(
+                (cid_u64 > 0).then_some(cid_u64),
+                &del_ids,
+                &self.client.local_store,
+            );
+        }
+        self.stage.update(cx, |st, st_cx| {
+            for (cid, mids) in &purged_store {
+                let cid_u64 = u64::try_from(cid.0).unwrap_or(0);
+                let id_set: std::collections::HashSet<u64> = mids
+                    .iter()
+                    .filter_map(|m| u64::try_from(m.0).ok())
+                    .collect();
+                if st.active_chat_id == Some(cid_u64) {
+                    let b = st.messages.len();
+                    st.messages.retain(|m| !id_set.contains(&m.id));
+                    purged_stage_count += b.saturating_sub(st.messages.len());
+                }
+                if let Some(h) = st.chat_histories.get_mut(&cid_u64) {
+                    let b = h.len();
+                    h.retain(|m| !id_set.contains(&m.id));
+                    purged_stage_count += b.saturating_sub(h.len());
+                }
+            }
+            let (stage_n, ids) = st.purge_expired_messages_before_with_ids(now_ms);
+            purged_stage_count += stage_n;
+            expired_stage_ids = ids;
+            if purged_stage_count > 0 {
+                st_cx.notify();
+            }
+        });
+        if !expired_stage_ids.is_empty() {
+            self.e2ee_state.remove_decrypted_plaintexts(
+                None,
+                &expired_stage_ids,
+                &self.client.local_store,
+            );
+        }
+        let total = purged_stage_count + purged_store.len();
+        if total > 0 {
+            cx.notify();
+        }
+        total
     }
 
     pub(crate) fn stop_settings_mic_test_capture(&mut self, cx: &mut Context<Self>) {
@@ -2816,9 +2843,32 @@ impl AppShell {
                 .detach();
             }
             SettingsRouterEvent::OpenExportDataModal => {
-                let label = tr_str(self.active_lang_id(), "导出聊天数据", "Export Chat Data");
-                let title = self.stage.read(cx).chat_title.clone();
-                self.open_modal_dialog(label, ModalDialogKind::ExportData { chat_title: title }, 420.0, 360.0, cx);
+                let active_chat = crate::views::app_shell::resolve_active_target_chat_id(
+                    self.stage.read(cx).active_chat_id,
+                    self.sidebar.read(cx).active_chat_id,
+                );
+                if active_chat.is_some_and(|cid| self.is_chat_no_forwards(cid, cx)) {
+                    let lang = self.active_lang_id();
+                    self.show_toast(
+                        tr_str(
+                            lang,
+                            "此会话禁止导出和转发内容",
+                            "Chat export is disabled for content-protected chats",
+                        ),
+                        2600,
+                        cx,
+                    );
+                } else {
+                    let label = tr_str(self.active_lang_id(), "导出聊天数据", "Export Chat Data");
+                    let title = self.stage.read(cx).chat_title.clone();
+                    self.open_modal_dialog(
+                        label,
+                        ModalDialogKind::ExportData { chat_title: title },
+                        420.0,
+                        360.0,
+                        cx,
+                    );
+                }
             }
             SettingsRouterEvent::UpdateLocalStoragePrefs { max_cache_gb, retention_weeks } => {
                 self.update_preferences(cx, |p| {

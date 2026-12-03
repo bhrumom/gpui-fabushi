@@ -796,6 +796,8 @@ impl AppShell {
                                 .update(cx, |sb, _| sb.set_draft(chat_id, String::new()));
                         } else if cleared_server_draft
                             && !s.session_sync.has_unmodified_in_flight_send_draft(chat_id)
+                            && !s.e2ee_state.is_secret_chat(chat_id)
+                            && !s.e2ee_state.is_encrypted_group(chat_id)
                         {
                             s.session_sync.last_saved_draft_by_chat.remove(&chat_id);
                             let cur_text = s
@@ -873,10 +875,14 @@ impl AppShell {
                                 sb.set_draft(chat_id, trimmed.clone());
                                 sb_cx.notify();
                             });
-                            s.client.local_store.set_draft(
-                                gpui_telegram_core::types::ChatId(chat_id as i64),
-                                Some(restored_dto.clone()),
-                            );
+                            let is_e2ee_chat = s.e2ee_state.is_secret_chat(chat_id)
+                                || s.e2ee_state.is_encrypted_group(chat_id);
+                            if !is_e2ee_chat {
+                                s.client.local_store.set_draft(
+                                    gpui_telegram_core::types::ChatId(chat_id as i64),
+                                    Some(restored_dto.clone()),
+                                );
+                            }
                             if s.stage.read(cx).active_chat_id == Some(chat_id)
                                 && !s.composer.read(cx).is_compose_isolated
                                 && !s.is_compose_or_creation_modal_active(cx)
@@ -889,6 +895,7 @@ impl AppShell {
                                 });
                             }
                             if !is_unauthorized
+                                && !is_e2ee_chat
                                 && s.session_sync.last_saved_draft_by_chat.get(&chat_id)
                                     != Some(&trimmed)
                             {
@@ -1016,6 +1023,21 @@ impl AppShell {
         ) else {
             return;
         };
+        if self.e2ee_state.is_secret_chat(chat_id) || self.e2ee_state.is_encrypted_group(chat_id) {
+            let lang = self.active_lang_id();
+            self.show_chat_toast(
+                chat_id,
+                tr_str(
+                    lang,
+                    "端到端加密聊天暂不支持发送未加密附件",
+                    "Unencrypted attachments are disabled in E2EE Secret Chats",
+                )
+                .to_string(),
+                3000,
+                cx,
+            );
+            return;
+        }
         let Some(fence) = self.capture_client_fence() else {
             return;
         };

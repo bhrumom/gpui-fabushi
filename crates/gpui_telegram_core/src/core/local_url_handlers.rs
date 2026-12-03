@@ -36,7 +36,11 @@ impl LocalUrlHandlers {
     /// Converts HTTP/HTTPS `t.me`, `telegram.me`, `tc://` links into internal `tg://` links.
     pub fn try_convert_url_to_local(mut url: &str) -> String {
         if url.len() > 8192 {
-            url = &url[..8192];
+            let mut end = 8192;
+            while end > 0 && !url.is_char_boundary(end) {
+                end -= 1;
+            }
+            url = &url[..end];
         }
 
         let trimmed = url.trim();
@@ -122,12 +126,14 @@ impl LocalUrlHandlers {
             if parts.len() == 2 {
                 let m: i64 = parts[0].parse().ok()?;
                 let s: i64 = parts[1].parse().ok()?;
-                return Some(m * 60 + s);
+                return m.checked_mul(60)?.checked_add(s);
             } else if parts.len() == 3 {
                 let h: i64 = parts[0].parse().ok()?;
                 let m: i64 = parts[1].parse().ok()?;
                 let s: i64 = parts[2].parse().ok()?;
-                return Some(h * 3600 + m * 60 + s);
+                let h_sec = h.checked_mul(3600)?;
+                let m_sec = m.checked_mul(60)?;
+                return h_sec.checked_add(m_sec)?.checked_add(s);
             }
             return None;
         }
@@ -141,32 +147,35 @@ impl LocalUrlHandlers {
         let mut cur = 0i64;
         for ch in trimmed.chars() {
             if ch.is_ascii_digit() {
-                cur = cur * 10 + (ch as i64 - '0' as i64);
+                cur = cur.checked_mul(10)?.checked_add(ch as i64 - '0' as i64)?;
             } else {
                 match ch.to_ascii_lowercase() {
                     'h' => {
-                        total += cur * 3600;
+                        total = total.checked_add(cur.checked_mul(3600)?)?;
                         cur = 0;
                     }
                     'm' => {
-                        total += cur * 60;
+                        total = total.checked_add(cur.checked_mul(60)?)?;
                         cur = 0;
                     }
                     's' => {
-                        total += cur;
+                        total = total.checked_add(cur)?;
                         cur = 0;
                     }
                     _ => return None,
                 }
             }
         }
-        total += cur;
+        total = total.checked_add(cur)?;
         Some(total)
     }
 }
 
 fn strip_case_insensitive_prefix<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
-    if text.len() >= prefix.len() && text[..prefix.len()].eq_ignore_ascii_case(prefix) {
+    if text.len() >= prefix.len()
+        && text.is_char_boundary(prefix.len())
+        && text[..prefix.len()].eq_ignore_ascii_case(prefix)
+    {
         Some(&text[prefix.len()..])
     } else {
         None
@@ -282,4 +291,30 @@ fn default_registered_handlers() -> Vec<LocalUrlHandler> {
             target_action: "open_settings".to_string(),
         },
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_local_url_handlers_multibyte_and_overflow_safety() {
+        let emoji_input = "🚀".repeat(4);
+        assert_eq!(LocalUrlHandlers::try_convert_url_to_local(&emoji_input), emoji_input);
+
+        let cjk_input = "你好世界".repeat(3);
+        assert_eq!(LocalUrlHandlers::try_convert_url_to_local(&cjk_input), cjk_input);
+
+        let long_cjk = format!("a{}", "你".repeat(2731));
+        let truncated = LocalUrlHandlers::try_convert_url_to_local(&long_cjk);
+        assert!(truncated.len() <= 8192);
+        assert!(truncated.starts_with('a'));
+
+        assert_eq!(LocalUrlHandlers::parse_video_timestamp("999999999999999999:00"), None);
+        assert_eq!(LocalUrlHandlers::parse_video_timestamp("999999999999999999:00:00"), None);
+        assert_eq!(LocalUrlHandlers::parse_video_timestamp("999999999999999999999s"), None);
+        assert_eq!(LocalUrlHandlers::parse_video_timestamp("99999999999999999h"), None);
+        assert_eq!(LocalUrlHandlers::parse_video_timestamp("1h2m3s"), Some(3723));
+        assert_eq!(LocalUrlHandlers::parse_video_timestamp("12:34"), Some(754));
+    }
 }

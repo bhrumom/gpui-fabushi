@@ -615,6 +615,18 @@ impl ServerDatabase {
         })
     }
 
+    pub fn defer_scheduled_message(&self, scheduled_id: i64, next_scheduled_at_ms: i64) -> Result<()> {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        self.pool.with_conn(|conn| {
+            conn.execute(
+                "UPDATE scheduled_messages SET status = 'pending', scheduled_at_ms = ?1, updated_at_ms = ?2 WHERE scheduled_id = ?3",
+                params![next_scheduled_at_ms, now_ms, scheduled_id],
+            )
+            .map_db()?;
+            Ok(())
+        })
+    }
+
     // --- Area 2: Per-User Delete For Me ---
 
     pub fn hide_messages_for_user(&self, user_id: UserId, chat_id: ChatId, message_ids: &[MsgId], now_ms: i64) -> Result<usize> {

@@ -523,6 +523,21 @@ impl AppShell {
         ) else {
             return;
         };
+        if self.e2ee_state.is_secret_chat(cid) || self.e2ee_state.is_encrypted_group(cid) {
+            let lang = self.active_lang_id();
+            self.show_chat_toast(
+                cid,
+                tr_str(
+                    lang,
+                    "端到端加密私密聊天不支持发送未加密的内联机器人消息",
+                    "Unencrypted inline bot messages are disabled in E2EE Secret Chats",
+                )
+                .to_string(),
+                3000,
+                cx,
+            );
+            return;
+        }
         let Some(fence) = self.capture_client_fence() else {
             return;
         };

@@ -1646,18 +1646,22 @@ pub fn sanitize_webapp_custom_url(raw: &str) -> Option<String> {
         return None;
     }
     if let Some(rest) = lower.strip_prefix("https://") {
-        if rest.is_empty() || rest.starts_with('/') {
+        if rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\') {
             return None;
         }
         return Some(format!("https://{}", &trimmed[8..]));
     }
     if let Some(rest) = lower.strip_prefix("http://") {
-        if rest.is_empty() || rest.starts_with('/') {
+        if rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\') {
             return None;
         }
         return Some(format!("http://{}", &trimmed[7..]));
     }
-    if trimmed.starts_with('/') && !trimmed.starts_with("//") {
+    if trimmed.starts_with('/')
+        && !trimmed.starts_with("//")
+        && !trimmed.starts_with("/\\")
+        && !trimmed.contains('\\')
+    {
         return Some(trimmed.to_string());
     }
     None
@@ -2275,5 +2279,25 @@ mod tests {
                 false
             )
             .is_ok());
+    }
+
+    #[test]
+    fn test_sanitize_webapp_custom_url_blocks_origin_escape_and_control_chars() {
+        assert_eq!(sanitize_webapp_custom_url("/\\evil.com/phish"), None);
+        assert_eq!(sanitize_webapp_custom_url("/\\\\evil.com/phish"), None);
+        assert_eq!(sanitize_webapp_custom_url("/safe/path\\..\\evil"), None);
+        assert_eq!(sanitize_webapp_custom_url("https://\\evil.com"), None);
+        assert_eq!(sanitize_webapp_custom_url("http://\\evil.com"), None);
+        assert_eq!(sanitize_webapp_custom_url("/path\r\nInjected"), None);
+        assert_eq!(sanitize_webapp_custom_url("/path\0nul"), None);
+        assert_eq!(sanitize_webapp_custom_url("//evil.com/phish"), None);
+        assert_eq!(
+            sanitize_webapp_custom_url("/miniapps/demo/page?tab=1"),
+            Some("/miniapps/demo/page?tab=1".to_string())
+        );
+        assert_eq!(
+            sanitize_webapp_custom_url("https://connect.ombhrum.com/app/home"),
+            Some("https://connect.ombhrum.com/app/home".to_string())
+        );
     }
 }

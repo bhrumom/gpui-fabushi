@@ -48,7 +48,7 @@ pub fn parse_stamp(text: &str) -> Option<i64> {
         if val < 0 {
             return None;
         }
-        seconds = seconds * 60 + val;
+        seconds = seconds.checked_mul(60)?.checked_add(val)?;
     }
 
     let last = parts.last()?;
@@ -69,15 +69,26 @@ pub fn parse_stamp(text: &str) -> Option<i64> {
 
     let mut millis: i64 = 0;
     if !frac_str.is_empty() {
-        let digits = &frac_str[..frac_str.len().min(3)];
+        let mut end = frac_str.len().min(3);
+        while end > 0 && !frac_str.is_char_boundary(end) {
+            end -= 1;
+        }
+        let digits = &frac_str[..end];
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
         let val: i64 = digits.parse().ok()?;
         millis = val;
         for _ in digits.len()..3 {
-            millis *= 10;
+            millis = millis.checked_mul(10)?;
         }
     }
 
-    Some((seconds * 60 + whole) * 1000 + millis)
+    seconds
+        .checked_mul(60)?
+        .checked_add(whole)?
+        .checked_mul(1000)?
+        .checked_add(millis)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -165,5 +176,19 @@ impl EditorTrimTimeline {
         let span = (self.visible_till_ms - self.visible_from_ms).max(1) as f64;
         let offset = (time_ms - self.visible_from_ms).clamp(0, span as i64) as f64;
         ((offset / span) * width as f64).round() as i32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_stamp_multibyte_and_overflow_safety() {
+        assert_eq!(parse_stamp("0:01.🚀"), None);
+        assert_eq!(parse_stamp("999999999999999999:00"), None);
+        assert_eq!(parse_stamp("99999999999999999:00:00"), None);
+        assert_eq!(parse_stamp("01:02.5"), Some(62_500));
+        assert_eq!(parse_stamp("0:01.25"), Some(1_250));
     }
 }

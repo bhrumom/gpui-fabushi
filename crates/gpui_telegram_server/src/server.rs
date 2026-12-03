@@ -6529,26 +6529,57 @@ async fn chats_members_add(
     Path(chat_id): Path<i64>,
     Json(payload): Json<Value>,
 ) -> Response {
-    let (_chat, caller_member, is_creator, is_admin) = match check_chat_membership(&state.db, ChatId(chat_id), auth.user_id) {
+    let (chat, caller_member, is_creator, is_admin) = match check_chat_membership(&state.db, ChatId(chat_id), auth.user_id) {
         Ok(ctx) => ctx,
         Err(resp) => return resp.into_response(),
     };
 
-    if !is_creator && !is_admin && (caller_member.permissions_bitmask & ADMIN_RIGHTS_INVITE_USERS) == 0 {
+    if matches!(chat.chat_type, 0 | 4 | 5) {
         return (
             StatusCode::FORBIDDEN,
-            Json(json!({ "error": "forbidden", "message": "Member lacks invite permission" })),
-        ).into_response();
-    }
-
-    if !is_creator && is_admin && (caller_member.admin_rights & ADMIN_RIGHTS_INVITE_USERS) == 0 {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({ "error": "forbidden", "message": "Admin lacks invite permission" })),
+            Json(json!({ "error": "forbidden", "message": "Cannot add members to direct, bot, or saved chats" })),
         ).into_response();
     }
 
     let now_ms = chrono::Utc::now().timestamp_millis();
+
+    if chat.chat_type == 3 {
+        let can_invite_channel = is_creator
+            || (is_admin && (caller_member.admin_rights & ADMIN_RIGHTS_INVITE_USERS) != 0);
+        if !can_invite_channel {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "forbidden", "message": "Admin invite_users permission required to add channel subscribers" })),
+            ).into_response();
+        }
+    } else if !is_creator {
+        if is_admin {
+            if (caller_member.admin_rights & ADMIN_RIGHTS_INVITE_USERS) == 0 {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "error": "forbidden", "message": "Admin lacks invite permission" })),
+                ).into_response();
+            }
+        } else {
+            let restrictions = crate::messaging::permissions::effective_member_restrictions(
+                &state.db,
+                &chat,
+                Some(&caller_member),
+                false,
+                now_ms,
+            );
+            if (restrictions
+                & (crate::messaging::permissions::RESTRICT_ADD_PARTICIPANTS
+                    | crate::messaging::permissions::RESTRICT_VIEW_MESSAGES))
+                != 0
+            {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "error": "forbidden", "message": "Member is restricted from adding participants" })),
+                ).into_response();
+            }
+        }
+    }
     let mut user_ids: Vec<u64> = Vec::new();
     let mut push_uid = |uid: u64| {
         if uid > 0 && !user_ids.contains(&uid) {
@@ -6625,7 +6656,36 @@ async fn chats_members_add(
         }
     }
 
+    let can_unban = is_creator
+        || (is_admin && (caller_member.admin_rights & ADMIN_RIGHTS_BAN_USERS) != 0);
+    let mut users_to_add: Vec<u64> = Vec::with_capacity(user_ids.len());
     for &uid in &user_ids {
+        if let Ok(Some(existing)) = state.db.get_chat_member(ChatId(chat_id), UserId(uid)) {
+            let role = existing.role.trim().to_ascii_lowercase();
+            if matches!(role.as_str(), "banned" | "kicked") {
+                if !can_unban {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({
+                            "error": "forbidden",
+                            "message": "Cannot re-add a banned or kicked user without ban_users permission"
+                        })),
+                    ).into_response();
+                }
+                users_to_add.push(uid);
+            } else if role == "left" {
+                users_to_add.push(uid);
+            } else {
+                // Never overwrite an existing active owner/creator/admin/member/restricted row!
+                continue;
+            }
+        } else {
+            users_to_add.push(uid);
+        }
+    }
+
+    let mut actually_added: Vec<u64> = Vec::with_capacity(users_to_add.len());
+    for &uid in &users_to_add {
         let member = crate::db::schema::ChatMemberRecord {
             chat_id: ChatId(chat_id),
             user_id: UserId(uid),
@@ -6640,6 +6700,7 @@ async fn chats_members_add(
             updated_at_ms: now_ms,
         };
         if state.db.add_chat_member(&member).is_ok() {
+            actually_added.push(uid);
             state.gateway_hub.subscribe_chat(chat_id, UserId(uid));
             crate::messaging::permissions::record_admin_log_event(
                 &state.db, &state.gateway_hub, ChatId(chat_id), auth.user_id,
@@ -6673,7 +6734,7 @@ async fn chats_members_add(
 
     (
         StatusCode::OK,
-        Json(json!({ "success": true, "added": user_ids })),
+        Json(json!({ "success": true, "added": actually_added })),
     ).into_response()
 }
 
@@ -6888,7 +6949,7 @@ async fn chats_members_update(
         .admin_title
         .as_deref()
         .is_some_and(|t| t.trim().eq_ignore_ascii_case("lead"));
-    if promoting_lead {
+    if is_creator && promoting_lead {
         if let Ok(existing_members) = state.db.get_chat_members(ChatId(chat_id)) {
             for other_uid in existing_members {
                 if other_uid == UserId(user_id) {
@@ -7129,15 +7190,19 @@ async fn chats_topics_create(
     Path(chat_id): Path<i64>,
     Json(payload): Json<Value>,
 ) -> Response {
-    let (chat, _caller_member, _is_creator, is_admin) = match check_chat_membership(&state.db, ChatId(chat_id), auth.user_id) {
+    let (chat, caller_member, is_creator, is_admin) = match check_chat_membership(&state.db, ChatId(chat_id), auth.user_id) {
         Ok(ctx) => ctx,
         Err(resp) => return resp.into_response(),
     };
 
-    if !is_admin {
+    if !is_creator
+        && (!is_admin
+            || (caller_member.admin_rights & crate::messaging::permissions::ADMIN_RIGHTS_MANAGE_TOPICS)
+                == 0)
+    {
         return (
             StatusCode::FORBIDDEN,
-            Json(json!({ "error": "forbidden", "message": "Only administrators can create forum topics" })),
+            Json(json!({ "error": "forbidden", "message": "Admin manage_topics permission required to create forum topics" })),
         ).into_response();
     }
 
@@ -7237,15 +7302,19 @@ async fn chats_topics_update(
     Path((chat_id, topic_id)): Path<(i64, i64)>,
     Json(payload): Json<Value>,
 ) -> Response {
-    let (_chat, _caller_member, _is_creator, is_admin) = match check_chat_membership(&state.db, ChatId(chat_id), auth.user_id) {
+    let (_chat, caller_member, is_creator, is_admin) = match check_chat_membership(&state.db, ChatId(chat_id), auth.user_id) {
         Ok(ctx) => ctx,
         Err(resp) => return resp.into_response(),
     };
 
-    if !is_admin {
+    if !is_creator
+        && (!is_admin
+            || (caller_member.admin_rights & crate::messaging::permissions::ADMIN_RIGHTS_MANAGE_TOPICS)
+                == 0)
+    {
         return (
             StatusCode::FORBIDDEN,
-            Json(json!({ "error": "forbidden", "message": "Only administrators can update forum topics" })),
+            Json(json!({ "error": "forbidden", "message": "Admin manage_topics permission required to update forum topics" })),
         ).into_response();
     }
 
@@ -7310,15 +7379,19 @@ async fn chats_topics_delete(
     State(state): State<Arc<AppState>>,
     Path((chat_id, topic_id)): Path<(i64, i64)>,
 ) -> Response {
-    let (_chat, _caller_member, _is_creator, is_admin) = match check_chat_membership(&state.db, ChatId(chat_id), auth.user_id) {
+    let (_chat, caller_member, is_creator, is_admin) = match check_chat_membership(&state.db, ChatId(chat_id), auth.user_id) {
         Ok(ctx) => ctx,
         Err(resp) => return resp.into_response(),
     };
 
-    if !is_admin {
+    if !is_creator
+        && (!is_admin
+            || (caller_member.admin_rights & crate::messaging::permissions::ADMIN_RIGHTS_MANAGE_TOPICS)
+                == 0)
+    {
         return (
             StatusCode::FORBIDDEN,
-            Json(json!({ "error": "forbidden", "message": "Only administrators can delete forum topics" })),
+            Json(json!({ "error": "forbidden", "message": "Admin manage_topics permission required to delete forum topics" })),
         ).into_response();
     }
 
@@ -7622,10 +7695,21 @@ async fn admin_use_redeem_code(
 }
 
 async fn admin_create_redeem_code(
-    _auth: AuthBearer,
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Json(payload): Json<Value>,
 ) -> Response {
+    if !crate::routes::hermes::caller_is_admin(&state, auth.user_id) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "success": false,
+                "error": "forbidden",
+                "message": "Server administrator privileges required to create redeem codes"
+            })),
+        )
+            .into_response();
+    }
     let code_type = payload.get("plan").or_else(|| payload.get("type")).and_then(|v| v.as_str()).unwrap_or("monthly");
     let days: u32 = payload.get("duration_days").or_else(|| payload.get("days")).and_then(|v| v.as_u64()).map(|d| d as u32).unwrap_or_else(|| {
         match code_type {

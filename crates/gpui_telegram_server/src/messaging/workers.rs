@@ -44,22 +44,47 @@ pub fn deliver_scheduled_row(
             .as_ref()
             .is_some_and(|m| ServerDatabase::is_admin_member_role(&m.role));
 
+    let content: MessageContent = serde_json::from_str(&row.content_json)
+        .map_err(|e| TelegramError::Serialization(e.to_string()))?;
+
     if matches!(chat.chat_type, 0 | 4) {
         if let Ok(members) = db.get_chat_members(chat_id) {
             for peer_uid in members {
-                if peer_uid != sender_id
-                    && (db.is_user_blocked(peer_uid, sender_id).unwrap_or(false)
-                        || db.is_user_blocked(sender_id, peer_uid).unwrap_or(false))
-                {
-                    let _ = db.cancel_scheduled_message(row.scheduled_id);
-                    return Ok(None);
+                if peer_uid != sender_id {
+                    if db.is_user_blocked(peer_uid, sender_id).unwrap_or(false)
+                        || db.is_user_blocked(sender_id, peer_uid).unwrap_or(false)
+                    {
+                        let _ = db.cancel_scheduled_message(row.scheduled_id);
+                        return Ok(None);
+                    }
+                    if chat.chat_type == 0
+                        && !db.get_user(peer_uid).ok().flatten().is_some_and(|u| u.is_bot)
+                    {
+                        if !crate::routes::privacy::evaluate_privacy_rule(
+                            db,
+                            peer_uid,
+                            sender_id,
+                            crate::routes::privacy::PrivacyCategory::Messages,
+                        ) {
+                            let _ = db.cancel_scheduled_message(row.scheduled_id);
+                            return Ok(None);
+                        }
+                        if matches!(content, MessageContent::Voice(_) | MessageContent::VideoNote(_))
+                            && !crate::routes::privacy::evaluate_privacy_rule(
+                                db,
+                                peer_uid,
+                                sender_id,
+                                crate::routes::privacy::PrivacyCategory::VoiceMessages,
+                            )
+                        {
+                            let _ = db.cancel_scheduled_message(row.scheduled_id);
+                            return Ok(None);
+                        }
+                    }
                 }
             }
         }
     }
-
-    let content: MessageContent = serde_json::from_str(&row.content_json)
-        .map_err(|e| TelegramError::Serialization(e.to_string()))?;
 
     let restrictions = effective_member_restrictions(db, &chat, member_opt.as_ref(), is_admin, now_ms);
     if check_content_restrictions(restrictions, &content).is_err()
@@ -67,6 +92,14 @@ pub fn deliver_scheduled_row(
         || check_forum_topic_post_allowed(db, chat_id, row.topic_id.map(TopicId), is_admin).is_err()
     {
         let _ = db.cancel_scheduled_message(row.scheduled_id);
+        return Ok(None);
+    }
+
+    if let Err(retry_after) =
+        crate::messaging::permissions::check_slowmode(db, &chat, sender_id, is_admin, now_ms)
+    {
+        let defer_to = now_ms + (retry_after.max(1) as i64) * 1000;
+        let _ = db.defer_scheduled_message(row.scheduled_id, defer_to);
         return Ok(None);
     }
 

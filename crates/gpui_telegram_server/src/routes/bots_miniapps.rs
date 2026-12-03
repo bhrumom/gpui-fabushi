@@ -726,7 +726,7 @@ fn derive_ascii_bot_base(prompt: &str, domain_prefix: &str) -> String {
     joined.chars().take(26).collect()
 }
 
-fn extract_clean_subject(prompt: &str, fallback: &str) -> String {
+pub fn extract_clean_subject(prompt: &str, fallback: &str) -> String {
     let mut cleaned = prompt.trim().to_string();
     for prefix in [
         "/aibuild",
@@ -768,11 +768,13 @@ fn extract_clean_subject(prompt: &str, fallback: &str) -> String {
         "mini app",
         "bot",
     ] {
-        if let Some(pos) = cleaned.to_lowercase().find(tail) {
-            let head = cleaned[..pos].trim();
-            if head.chars().count() >= 2 {
-                cleaned = head.to_string();
-                break;
+        if let Some(pos) = cleaned.to_ascii_lowercase().find(tail) {
+            if let Some(head_raw) = cleaned.get(..pos) {
+                let head = head_raw.trim();
+                if head.chars().count() >= 2 {
+                    cleaned = head.to_string();
+                    break;
+                }
             }
         }
     }
@@ -8347,6 +8349,13 @@ pub async fn bots_media_previews_create(
             StatusCode::BAD_REQUEST,
             "invalid_file_id",
             "file_id is required",
+        );
+    }
+    if !state.db.user_can_access_media(auth.user_id, file_id).unwrap_or(false) {
+        return err_resp(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "You do not have access to the referenced media file",
         );
     }
     let kind = payload

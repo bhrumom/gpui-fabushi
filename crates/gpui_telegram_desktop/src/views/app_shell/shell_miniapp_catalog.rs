@@ -2301,34 +2301,36 @@ impl AppShell {
             );
             return true;
         }
-        if let Some(cid) = source_chat_id {
-            let peer_uid = self
-                .session_sync
-                .rich_chats_by_id
-                .get(&cid)
-                .and_then(|rc| rc.peer_user_id)
-                .or_else(|| self.session_sync.chat_peer_user_ids.get(&cid).copied());
-            if let Some(app) = self
-                .miniapps
-                .installed_miniapps
-                .iter()
-                .chain(self.miniapps.catalog_miniapps.iter())
-                .find(|a| {
-                    a.direct_chat_id == Some(cid as i64)
-                        || peer_uid.is_some_and(|pid| a.bot_user_id == pid as i64)
-                })
-                .cloned()
-            {
-                self.dispatch_miniapp_launch_target(
-                    &app.bot_username,
-                    &app.short_name,
-                    Some(cid),
-                    launch_mode,
-                    None,
-                    None,
-                    cx,
-                );
-                return true;
+        if raw_uri.trim().is_empty() {
+            if let Some(cid) = source_chat_id {
+                let peer_uid = self
+                    .session_sync
+                    .rich_chats_by_id
+                    .get(&cid)
+                    .and_then(|rc| rc.peer_user_id)
+                    .or_else(|| self.session_sync.chat_peer_user_ids.get(&cid).copied());
+                if let Some(app) = self
+                    .miniapps
+                    .installed_miniapps
+                    .iter()
+                    .chain(self.miniapps.catalog_miniapps.iter())
+                    .find(|a| {
+                        a.direct_chat_id == Some(cid as i64)
+                            || peer_uid.is_some_and(|pid| a.bot_user_id == pid as i64)
+                    })
+                    .cloned()
+                {
+                    self.dispatch_miniapp_launch_target(
+                        &app.bot_username,
+                        &app.short_name,
+                        Some(cid),
+                        launch_mode,
+                        None,
+                        None,
+                        cx,
+                    );
+                    return true;
+                }
             }
         }
         false

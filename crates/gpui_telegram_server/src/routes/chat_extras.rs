@@ -34,8 +34,37 @@ pub async fn chats_welcome(auth: AuthBearer, State(state): State<Arc<AppState>>)
     (StatusCode::CREATED, Json(chat_detail_with_flag(&state, auth.user_id, chat_id, "welcome_bot"))).into_response()
 }
 
+fn has_chat_admin_right(
+    chat: &crate::db::schema::ChatRecord,
+    member: Option<&crate::db::schema::ChatMemberRecord>,
+    user_id: gpui_telegram_core::types::UserId,
+    is_admin: bool,
+    required_bit: u32,
+) -> bool {
+    if chat.creator_id == user_id {
+        return true;
+    }
+    if !is_admin {
+        return false;
+    }
+    let rights = member.map(|m| m.admin_rights).unwrap_or(0);
+    (rights & required_bit) != 0
+}
+
 pub async fn invites_list(auth: AuthBearer, State(state): State<Arc<AppState>>, Path(chat_id): Path<i64>) -> Response {
-    if let Err(r) = check_active_membership(&state, ChatId(chat_id), auth.user_id) { return r; }
+    let (chat, member, is_admin) = match check_active_membership(&state, ChatId(chat_id), auth.user_id) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    if !has_chat_admin_right(
+        &chat,
+        member.as_ref(),
+        auth.user_id,
+        is_admin,
+        crate::messaging::permissions::ADMIN_RIGHTS_INVITE_USERS,
+    ) {
+        return err_resp(StatusCode::FORBIDDEN, "forbidden", "Admin invite_users permission required to list invite links");
+    }
     match state.db.list_chat_invites_with_base_url(ChatId(chat_id), state.config.normalized_public_base_url()) {
         Ok(invites) => (StatusCode::OK, Json(json!({ "invites": invites }))).into_response(),
         Err(e) => map_telegram_err(e),
@@ -43,8 +72,16 @@ pub async fn invites_list(auth: AuthBearer, State(state): State<Arc<AppState>>, 
 }
 
 pub async fn invites_create(auth: AuthBearer, State(state): State<Arc<AppState>>, Path(chat_id): Path<i64>, body: Bytes) -> Response {
-    let (_chat, _m, is_admin) = match check_active_membership(&state, ChatId(chat_id), auth.user_id) { Ok(c) => c, Err(r) => return r };
-    if !is_admin { return err_resp(StatusCode::FORBIDDEN, "forbidden", "Admin rights required to create invite links"); }
+    let (chat, member, is_admin) = match check_active_membership(&state, ChatId(chat_id), auth.user_id) { Ok(c) => c, Err(r) => return r };
+    if !has_chat_admin_right(
+        &chat,
+        member.as_ref(),
+        auth.user_id,
+        is_admin,
+        crate::messaging::permissions::ADMIN_RIGHTS_INVITE_USERS,
+    ) {
+        return err_resp(StatusCode::FORBIDDEN, "forbidden", "Admin invite_users permission required to create invite links");
+    }
     let payload = if body.is_empty() { json!({}) } else { match parse_json_object(&body) { Ok(v) => v, Err(r) => return r } };
     let title = payload.get("title").and_then(|v| v.as_str());
     let usage_limit = payload.get("usage_limit").and_then(|v| v.as_u64()).map(|v| v as u32);
@@ -72,8 +109,16 @@ pub async fn invites_create(auth: AuthBearer, State(state): State<Arc<AppState>>
 }
 
 pub async fn invites_revoke(auth: AuthBearer, State(state): State<Arc<AppState>>, Path((chat_id, invite_id)): Path<(i64, String)>) -> Response {
-    let (_chat, _m, is_admin) = match check_active_membership(&state, ChatId(chat_id), auth.user_id) { Ok(c) => c, Err(r) => return r };
-    if !is_admin { return err_resp(StatusCode::FORBIDDEN, "forbidden", "Admin rights required to revoke invite links"); }
+    let (chat, member, is_admin) = match check_active_membership(&state, ChatId(chat_id), auth.user_id) { Ok(c) => c, Err(r) => return r };
+    if !has_chat_admin_right(
+        &chat,
+        member.as_ref(),
+        auth.user_id,
+        is_admin,
+        crate::messaging::permissions::ADMIN_RIGHTS_INVITE_USERS,
+    ) {
+        return err_resp(StatusCode::FORBIDDEN, "forbidden", "Admin invite_users permission required to revoke invite links");
+    }
     match state.db.revoke_chat_invite(ChatId(chat_id), &invite_id) {
         Ok(true) => {
             crate::messaging::permissions::record_admin_log_event(
@@ -246,15 +291,63 @@ pub async fn folder_links_create(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(&folder.title);
-    let chat_ids: Vec<i64> = payload
+    let raw_chat_ids: Vec<i64> = payload
         .get("chat_ids")
         .and_then(|v| v.as_array())
         .map(|arr| arr.iter().filter_map(|x| x.as_i64()).collect())
         .unwrap_or_else(|| folder.include_chats.clone());
+    let mut validated_chat_ids: Vec<i64> = Vec::with_capacity(raw_chat_ids.len());
+    for cid in raw_chat_ids {
+        if cid <= 0 {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_folder_link_chat",
+                "Folder share links require valid positive chat IDs",
+            );
+        }
+        if validated_chat_ids.contains(&cid) {
+            continue;
+        }
+        let (chat, member, is_admin) = match check_active_membership(&state, ChatId(cid), auth.user_id) {
+            Ok(c) => c,
+            Err(_) => {
+                return err_resp(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    "You must be an active member of every chat included in a folder share link",
+                );
+            }
+        };
+        if !matches!(chat.chat_type, 1 | 2 | 3) {
+            return err_resp(
+                StatusCode::FORBIDDEN,
+                "invalid_folder_link_chat",
+                "Direct chats, bot chats, and saved messages cannot be shared via folder links",
+            );
+        }
+        let has_public_username = chat.username.as_deref().map(str::trim).is_some_and(|u| {
+            !u.is_empty() && !u.to_ascii_lowercase().starts_with("dm_")
+        });
+        let can_invite = has_chat_admin_right(
+            &chat,
+            member.as_ref(),
+            auth.user_id,
+            is_admin,
+            crate::messaging::permissions::ADMIN_RIGHTS_INVITE_USERS,
+        );
+        if !has_public_username && !can_invite {
+            return err_resp(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "Private chats in a folder share link require public username or admin invite_users permission",
+            );
+        }
+        validated_chat_ids.push(cid);
+    }
     let base = state.config.normalized_public_base_url();
     match state
         .db
-        .create_folder_link(auth.user_id, folder_id, title, &chat_ids, base)
+        .create_folder_link(auth.user_id, folder_id, title, &validated_chat_ids, base)
     {
         Ok(link) => (StatusCode::CREATED, Json(link)).into_response(),
         Err(e) => map_telegram_err(e),
@@ -296,15 +389,21 @@ pub async fn folder_link_join(
     Path(slug): Path<String>,
 ) -> Response {
     let base = state.config.normalized_public_base_url();
-    let (_owner, link) = match state.db.get_folder_link_by_slug(&slug, base) {
+    let (owner_user_id, link) = match state.db.get_folder_link_by_slug(&slug, base) {
         Ok(Some(v)) => v,
         Ok(None) => return err_resp(StatusCode::NOT_FOUND, "not_found", "Folder share link not found"),
         Err(e) => return map_telegram_err(e),
     };
-    let joined_chat_ids = match state.db.join_folder_link_chats(auth.user_id, &link.chat_ids) {
+    let joined_chat_ids = match state
+        .db
+        .join_folder_link_chats(auth.user_id, owner_user_id, &link.chat_ids)
+    {
         Ok(ids) => ids,
         Err(e) => return map_telegram_err(e),
     };
+    for &cid in &joined_chat_ids {
+        state.gateway_hub.subscribe_chat(cid, auth.user_id);
+    }
     let req = UpsertFolderRequest {
         id: 0,
         title: link.title.clone(),
@@ -377,8 +476,16 @@ pub async fn pins_list(auth: AuthBearer, State(state): State<Arc<AppState>>, Pat
 }
 
 pub async fn pins_pin(auth: AuthBearer, State(state): State<Arc<AppState>>, Path(chat_id): Path<i64>, body: Bytes) -> Response {
-    let (_chat, _m, is_admin) = match check_active_membership(&state, ChatId(chat_id), auth.user_id) { Ok(c) => c, Err(r) => return r };
-    if !is_admin { return err_resp(StatusCode::FORBIDDEN, "forbidden", "Admin rights required to pin messages"); }
+    let (chat, member, is_admin) = match check_active_membership(&state, ChatId(chat_id), auth.user_id) { Ok(c) => c, Err(r) => return r };
+    let can_pin = matches!(chat.chat_type, 0 | 4 | 5)
+        || has_chat_admin_right(
+            &chat,
+            member.as_ref(),
+            auth.user_id,
+            is_admin,
+            crate::messaging::permissions::ADMIN_RIGHTS_PIN_MESSAGES,
+        );
+    if !can_pin { return err_resp(StatusCode::FORBIDDEN, "forbidden", "Admin pin_messages permission required to pin messages"); }
     let payload = match parse_json_object(&body) { Ok(v) => v, Err(r) => return r };
     let msg_id = match payload.get("message_id").and_then(|v| v.as_i64()).filter(|&id| id > 0) {
         Some(id) => id,
@@ -406,8 +513,16 @@ pub async fn pins_pin(auth: AuthBearer, State(state): State<Arc<AppState>>, Path
 }
 
 pub async fn pins_unpin(auth: AuthBearer, State(state): State<Arc<AppState>>, Path(chat_id): Path<i64>, Query(q): Query<HashMap<String, String>>) -> Response {
-    let (_chat, _m, is_admin) = match check_active_membership(&state, ChatId(chat_id), auth.user_id) { Ok(c) => c, Err(r) => return r };
-    if !is_admin { return err_resp(StatusCode::FORBIDDEN, "forbidden", "Admin rights required to unpin messages"); }
+    let (chat, member, is_admin) = match check_active_membership(&state, ChatId(chat_id), auth.user_id) { Ok(c) => c, Err(r) => return r };
+    let can_pin = matches!(chat.chat_type, 0 | 4 | 5)
+        || has_chat_admin_right(
+            &chat,
+            member.as_ref(),
+            auth.user_id,
+            is_admin,
+            crate::messaging::permissions::ADMIN_RIGHTS_PIN_MESSAGES,
+        );
+    if !can_pin { return err_resp(StatusCode::FORBIDDEN, "forbidden", "Admin pin_messages permission required to unpin messages"); }
     let msg_id = q.get("message_id").and_then(|s| s.parse::<i64>().ok()).map(MsgId);
     match state.db.unpin_message(ChatId(chat_id), msg_id) {
         Ok(ids) => {
@@ -426,8 +541,16 @@ pub async fn pins_unpin(auth: AuthBearer, State(state): State<Arc<AppState>>, Pa
 }
 
 pub async fn pins_unpin_path(auth: AuthBearer, State(state): State<Arc<AppState>>, Path((chat_id, message_id)): Path<(i64, i64)>) -> Response {
-    let (_chat, _m, is_admin) = match check_active_membership(&state, ChatId(chat_id), auth.user_id) { Ok(c) => c, Err(r) => return r };
-    if !is_admin { return err_resp(StatusCode::FORBIDDEN, "forbidden", "Admin rights required to unpin messages"); }
+    let (chat, member, is_admin) = match check_active_membership(&state, ChatId(chat_id), auth.user_id) { Ok(c) => c, Err(r) => return r };
+    let can_pin = matches!(chat.chat_type, 0 | 4 | 5)
+        || has_chat_admin_right(
+            &chat,
+            member.as_ref(),
+            auth.user_id,
+            is_admin,
+            crate::messaging::permissions::ADMIN_RIGHTS_PIN_MESSAGES,
+        );
+    if !can_pin { return err_resp(StatusCode::FORBIDDEN, "forbidden", "Admin pin_messages permission required to unpin messages"); }
     match state.db.unpin_message(ChatId(chat_id), Some(MsgId(message_id))) {
         Ok(ids) => {
             broadcast_chat_event(&state, ChatId(chat_id), UpdateEvent::PinnedMessagesChanged {
@@ -498,8 +621,24 @@ pub async fn chat_clear_history(
     State(state): State<Arc<AppState>>,
     Path(chat_id): Path<i64>,
 ) -> Response {
-    if let Err(r) = check_active_membership(&state, ChatId(chat_id), auth.user_id) {
-        return r;
+    let (chat, member, is_admin) = match check_active_membership(&state, ChatId(chat_id), auth.user_id) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    if matches!(chat.chat_type, 1 | 2 | 3)
+        && !has_chat_admin_right(
+            &chat,
+            member.as_ref(),
+            auth.user_id,
+            is_admin,
+            crate::messaging::permissions::ADMIN_RIGHTS_DELETE_MESSAGES,
+        )
+    {
+        return err_resp(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Admin delete_messages permission required to clear group or channel history",
+        );
     }
     match state.db.clear_chat_history_with_ids(ChatId(chat_id), auth.user_id) {
         Ok(deleted_ids) => {
@@ -512,6 +651,19 @@ pub async fn chat_clear_history(
                     &state,
                     ChatId(chat_id),
                     UpdateEvent::DeleteMessages(tombstone),
+                );
+            }
+            if matches!(chat.chat_type, 1 | 2 | 3) {
+                crate::messaging::permissions::record_admin_log_event(
+                    &state.db,
+                    &state.gateway_hub,
+                    ChatId(chat_id),
+                    auth.user_id,
+                    "chat_history_cleared",
+                    None,
+                    None,
+                    None,
+                    Some(&json!({ "deleted_count": deleted_count })),
                 );
             }
             broadcast_chat_event(

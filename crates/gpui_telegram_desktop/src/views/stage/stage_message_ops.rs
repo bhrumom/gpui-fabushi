@@ -231,13 +231,17 @@ impl ConversationStage {
     }
 
     pub fn purge_expired_messages_before(&mut self, now_ms: i64) -> usize {
+        self.purge_expired_messages_before_with_ids(now_ms).0
+    }
+
+    pub fn purge_expired_messages_before_with_ids(&mut self, now_ms: i64) -> (usize, Vec<u64>) {
         let expired_ids: std::collections::HashSet<u64> = self
             .message_expirations
             .iter()
             .filter_map(|(&id, &exp)| (exp <= now_ms).then_some(id))
             .collect();
         if expired_ids.is_empty() {
-            return 0;
+            return (0, Vec::new());
         }
         for id in &expired_ids {
             self.message_expirations.remove(id);
@@ -257,7 +261,9 @@ impl ConversationStage {
             self.sync_pinned_tracker();
             self.row_height_cache.mark_dirty();
         }
-        removed.max(expired_ids.len())
+        let count = removed.max(expired_ids.len());
+        let ids: Vec<u64> = expired_ids.into_iter().collect();
+        (count, ids)
     }
 
     pub fn add_message(&mut self, message: MessageItemModel) {
@@ -870,10 +876,8 @@ impl ConversationStage {
         }
     }
 
-    pub fn copy_message_text(&self, msg_id: u64) -> Option<String> {
-        if self.no_forwards {
-            return None;
-        }
+    /// Extracts internal message text/caption for editing own messages even in `NoForwards` chats.
+    pub fn editable_message_text(&self, msg_id: u64) -> Option<String> {
         self.messages.iter().find(|m| m.id == msg_id).and_then(|m| match &m.content {
             MessageContent::Text { text, .. } => Some(text.clone()),
             MessageContent::Media { caption, .. }
@@ -892,6 +896,13 @@ impl ConversationStage {
             }
             _ => None,
         })
+    }
+
+    pub fn copy_message_text(&self, msg_id: u64) -> Option<String> {
+        if self.no_forwards {
+            return None;
+        }
+        self.editable_message_text(msg_id)
     }
 
     pub fn toggle_pin_message(&mut self, msg_id: u64) {

@@ -464,8 +464,30 @@ impl AppShell {
                 self.navigate_settings_to(SettingsSectionType::Credits, cx);
             }
             MainMenuCommand::ExportData => {
-                let title = self.stage.read(cx).chat_title.clone();
-                self.open_modal_dialog(tr_str(lang, "导出聊天数据", "Export Chat Data"), ModalDialogKind::ExportData { chat_title: title }, 420.0, 340.0, cx);
+                let active_chat = resolve_active_target_chat_id(
+                    self.stage.read(cx).active_chat_id,
+                    self.sidebar.read(cx).active_chat_id,
+                );
+                if active_chat.is_some_and(|cid| self.is_chat_no_forwards(cid, cx)) {
+                    self.show_toast(
+                        tr_str(
+                            lang,
+                            "此会话禁止导出和转发内容",
+                            "Chat export is disabled for content-protected chats",
+                        ),
+                        2600,
+                        cx,
+                    );
+                } else {
+                    let title = self.stage.read(cx).chat_title.clone();
+                    self.open_modal_dialog(
+                        tr_str(lang, "导出聊天数据", "Export Chat Data"),
+                        ModalDialogKind::ExportData { chat_title: title },
+                        420.0,
+                        340.0,
+                        cx,
+                    );
+                }
             }
             MainMenuCommand::ShortcutsLegend => self.open_modal_dialog(tr_str(lang, "键盘快捷键", "Keyboard Shortcuts"), ModalDialogKind::ShortcutsLegend, 460.0, 440.0, cx),
             MainMenuCommand::AboutTelegram => self.open_modal_dialog(
@@ -601,7 +623,22 @@ impl AppShell {
                     .detach();
                     return;
                 }
-                let from_chat = active_chat.unwrap_or(target_chat_id) as i64;
+                let from_chat_u64 = active_chat.unwrap_or(target_chat_id);
+                if self.is_chat_no_forwards(from_chat_u64, cx) {
+                    let lang = self.active_lang_id();
+                    self.show_chat_toast(
+                        from_chat_u64,
+                        tr_str(
+                            lang,
+                            "此会话禁止转发内容",
+                            "Forwarding is restricted in this chat",
+                        ),
+                        2600,
+                        cx,
+                    );
+                    return;
+                }
+                let from_chat = from_chat_u64 as i64;
                 cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
                     for mid in message_ids {
                         if !fence.preflight_ui(&weak, app).await {
@@ -940,12 +977,27 @@ impl AppShell {
                 }
             }
             ModalActionOutcome::RunChatExport { format_json } => {
-                if let (Some(cid), Some(fence)) = (active_chat, self.capture_client_fence()) {
-                    let chat_title = self.stage.read(cx).chat_title.clone();
-                    cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
-                        if !fence.preflight_ui(&weak, app).await {
-                            return;
-                        }
+                if let Some(cid) = active_chat {
+                    if self.is_chat_no_forwards(cid, cx) {
+                        let lang = self.active_lang_id();
+                        self.show_chat_toast(
+                            cid,
+                            tr_str(
+                                lang,
+                                "此会话禁止导出和转发内容",
+                                "Chat export is disabled for content-protected chats",
+                            ),
+                            2600,
+                            cx,
+                        );
+                        return;
+                    }
+                    if let Some(fence) = self.capture_client_fence() {
+                        let chat_title = self.stage.read(cx).chat_title.clone();
+                        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+                            if !fence.preflight_ui(&weak, app).await {
+                                return;
+                            }
                         let res = fence
                             .client
                             .export_chat_history_with_token(
@@ -988,6 +1040,7 @@ impl AppShell {
                             cx.notify();
                         });
                     }).detach();
+                    }
                 }
             }
             ModalActionOutcome::SendStarGift { title, stars, .. } => {
@@ -1013,6 +1066,8 @@ impl AppShell {
                 if let Some(cid) = active_chat {
                     let fence = self.capture_client_fence();
                     let lang = self.active_lang_id();
+                    self.e2ee_state
+                        .clear_decrypted_plaintexts_for_chat(cid, &self.client.local_store);
                     self.clear_persisted_local_messages_for_chat(cid);
                     self.sidebar.update(cx, |sb, sb_cx| {
                         sb.clear_history(cid);
@@ -2011,10 +2066,25 @@ impl AppShell {
                     );
                     return;
                 }
+                let from_chat_u64 = active_chat.unwrap_or(target_chat_id);
+                if self.is_chat_no_forwards(from_chat_u64, cx) {
+                    let lang = self.active_lang_id();
+                    self.show_chat_toast(
+                        from_chat_u64,
+                        tr_str(
+                            lang,
+                            "此会话禁止转发内容",
+                            "Forwarding is restricted in this chat",
+                        ),
+                        2600,
+                        cx,
+                    );
+                    return;
+                }
                 let Some(fence) = self.capture_client_fence() else {
                     return;
                 };
-                let from_chat = active_chat.unwrap_or(target_chat_id) as i64;
+                let from_chat = from_chat_u64 as i64;
                 let fwd_req = gpui_telegram_client::net::ForwardMessagesRequest {
                     from_chat_id: from_chat,
                     to_chat_id: target_chat_id as i64,

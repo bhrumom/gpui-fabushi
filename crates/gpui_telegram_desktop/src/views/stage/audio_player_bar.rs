@@ -118,6 +118,18 @@ impl GlobalAudioPlayerBar {
         self.tracks.get(self.current_index)
     }
 
+    pub fn pause_playback(&mut self) {
+        self.is_playing = false;
+    }
+
+    /// Clears playlist, hides the global audio bar, and resets state on account switch/logout.
+    pub fn reset_for_account_boundary(&mut self) {
+        self.set_playlist(Vec::new(), 0);
+        self.speed = 1.0;
+        self.pending_action = None;
+        self.playback_error = None;
+    }
+
     pub fn report_playback_error(&mut self, error: impl Into<String>) {
         self.is_playing = false;
         self.playback_error = Some(error.into());

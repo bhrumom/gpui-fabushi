@@ -1156,11 +1156,16 @@ impl AppShell {
                 }
                 let ids_to_delete: HashSet<u64> =
                     tombstone.message_ids.iter().filter_map(|id| u64::try_from(id.0).ok()).collect();
+                let del_ids: Vec<u64> = ids_to_delete.iter().copied().collect();
+                self.e2ee_state.remove_decrypted_plaintexts(
+                    (chat_u64 > 0).then_some(chat_u64),
+                    &del_ids,
+                    &self.client.local_store,
+                );
                 if chat_u64 > 0 {
                     self.client
                         .local_store
                         .delete_messages(ChatId(chat_u64 as i64), &tombstone.message_ids);
-                    let del_ids: Vec<u64> = ids_to_delete.iter().copied().collect();
                     self.client
                         .local_store
                         .delete_cached_historical_messages(chat_u64, &del_ids);
@@ -2264,6 +2269,11 @@ impl AppShell {
                     }
                     st_cx.notify();
                 });
+                if self.overlays.is_passcode_locked {
+                    // Never open modals, write clipboard, show toasts, or launch external URLs while locked.
+                    cx.notify();
+                    return;
+                }
                 let trimmed_text = text
                     .as_deref()
                     .map(str::trim)

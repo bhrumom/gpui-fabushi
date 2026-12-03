@@ -177,7 +177,7 @@ async fn scheduled_update_impl(
     sched_id: i64,
     payload: Value,
 ) -> Response {
-    let (_chat, _m, is_admin) = match check_active_membership(state, ChatId(chat_id), auth.user_id) {
+    let (chat, member_opt, is_admin) = match check_active_membership(state, ChatId(chat_id), auth.user_id) {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -196,10 +196,10 @@ async fn scheduled_update_impl(
             return err_resp(StatusCode::BAD_REQUEST, "invalid_schedule_time", "scheduled_at_ms must be in the future (<= 365 days)");
         }
     }
-    let new_content_json = if let Some(cval) = payload.get("content").filter(|v| !v.is_null()) {
+    let parsed_new_content: Option<MessageContent> = if let Some(cval) = payload.get("content").filter(|v| !v.is_null()) {
         let norm = normalize_content_value(cval);
         match serde_json::from_value::<MessageContent>(norm) {
-            Ok(c) => serde_json::to_string(&c).ok(),
+            Ok(c) => Some(c),
             Err(e) => return err_resp(StatusCode::BAD_REQUEST, "invalid_content", &format!("Invalid content: {e}")),
         }
     } else if let Some(txt) = payload.get("text").and_then(|v| v.as_str()) {
@@ -215,10 +215,42 @@ async fn scheduled_update_impl(
         if let Err(e) = gpui_telegram_proto::message::validate_message_entities(trimmed, &entities) {
             return err_resp(StatusCode::BAD_REQUEST, "invalid_entities", &e.to_string());
         }
-        serde_json::to_string(&MessageContent::Text { text: trimmed.to_string(), entities }).ok()
+        Some(MessageContent::Text { text: trimmed.to_string(), entities })
     } else {
         None
     };
+    if let Some(ref c) = parsed_new_content {
+        let restrictions = effective_member_restrictions(&state.db, &chat, member_opt.as_ref(), is_admin, now_ms);
+        if let Err(msg) = check_content_restrictions(restrictions, c) {
+            return err_resp(StatusCode::FORBIDDEN, "forbidden", msg);
+        }
+        if matches!(chat.chat_type, 0 | 4) {
+            if let Ok(members) = state.db.get_chat_members(ChatId(chat_id)) {
+                for peer_uid in members {
+                    if peer_uid != auth.user_id {
+                        if state.db.is_user_blocked(peer_uid, auth.user_id).unwrap_or(false)
+                            || state.db.is_user_blocked(auth.user_id, peer_uid).unwrap_or(false)
+                        {
+                            return err_resp(StatusCode::FORBIDDEN, "user_is_blocked", "Cannot schedule messages in a blocked direct chat");
+                        }
+                        if chat.chat_type == 0
+                            && !state.db.get_user(peer_uid).ok().flatten().is_some_and(|u| u.is_bot)
+                        {
+                            if !evaluate_privacy_rule(&state.db, peer_uid, auth.user_id, PrivacyCategory::Messages) {
+                                return err_resp(StatusCode::FORBIDDEN, "privacy_restricted", "Recipient's privacy settings forbid direct messages from this user");
+                            }
+                            if matches!(c, MessageContent::Voice(_) | MessageContent::VideoNote(_))
+                                && !evaluate_privacy_rule(&state.db, peer_uid, auth.user_id, PrivacyCategory::VoiceMessages)
+                            {
+                                return err_resp(StatusCode::FORBIDDEN, "privacy_restricted", "Recipient's privacy settings forbid voice/video messages from this user");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let new_content_json = parsed_new_content.as_ref().and_then(|c| serde_json::to_string(c).ok());
     let new_entities_json = payload.get("entities").and_then(|v| serde_json::to_string(v).ok());
     let send_when_online = payload.get("send_when_online").and_then(|v| v.as_bool());
     let repeat_period = payload.get("schedule_repeat_period").map(|v| v.as_i64().filter(|&p| p > 0));
@@ -345,7 +377,7 @@ async fn scheduled_send_now(
     State(state): State<Arc<AppState>>,
     Path((chat_id, msg_id)): Path<(i64, i64)>,
 ) -> Response {
-    let (_chat, _m, is_admin) = match check_active_membership(&state, ChatId(chat_id), auth.user_id) {
+    let (chat, _m, is_admin) = match check_active_membership(&state, ChatId(chat_id), auth.user_id) {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -356,6 +388,35 @@ async fn scheduled_send_now(
     };
     if existing.sender_id != auth.user_id.0 && !is_admin {
         return err_resp(StatusCode::FORBIDDEN, "forbidden", "Cannot deliver another user's scheduled message");
+    }
+    let now_ms = Utc::now().timestamp_millis();
+    let sender_uid = UserId(existing.sender_id);
+    let sender_is_admin = if sender_uid == auth.user_id {
+        is_admin
+    } else {
+        chat.creator_id == sender_uid
+            || state
+                .db
+                .get_chat_member(ChatId(chat_id), sender_uid)
+                .ok()
+                .flatten()
+                .is_some_and(|m| crate::db::ServerDatabase::is_admin_member_role(&m.role))
+    };
+    if let Err(retry_after) = check_slowmode(&state.db, &chat, sender_uid, sender_is_admin, now_ms) {
+        let mut resp = (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({
+                "error": "slowmode_wait",
+                "message": format!("Slow mode active; wait {retry_after}s before sending another message"),
+                "retry_after": retry_after,
+                "retry_after_seconds": retry_after,
+            })),
+        )
+            .into_response();
+        if let Ok(hv) = HeaderValue::from_str(&retry_after.to_string()) {
+            resp.headers_mut().insert("Retry-After", hv);
+        }
+        return resp;
     }
     let Some(claimed) = state.db.claim_single_scheduled_message(ChatId(chat_id), msg_id).ok().flatten() else {
         return err_resp(StatusCode::NOT_FOUND, "not_found", "Scheduled message already delivered or cancelled");
@@ -927,6 +988,35 @@ async fn messages_forward_batch(
         Ok(c) => c,
         Err(r) => return r,
     };
+    let mut dst_dm_peer_uid: Option<UserId> = None;
+    if matches!(dst_chat.chat_type, 0 | 4) {
+        if let Ok(members) = state.db.get_chat_members(ChatId(to_cid)) {
+            for peer_uid in members {
+                if peer_uid != auth.user_id {
+                    dst_dm_peer_uid = Some(peer_uid);
+                    if state.db.is_user_blocked(peer_uid, auth.user_id).unwrap_or(false)
+                        || state.db.is_user_blocked(auth.user_id, peer_uid).unwrap_or(false)
+                    {
+                        return err_resp(
+                            StatusCode::FORBIDDEN,
+                            "user_is_blocked",
+                            "Cannot forward messages into a blocked direct chat",
+                        );
+                    }
+                    if dst_chat.chat_type == 0
+                        && !state.db.get_user(peer_uid).ok().flatten().is_some_and(|u| u.is_bot)
+                        && !evaluate_privacy_rule(&state.db, peer_uid, auth.user_id, PrivacyCategory::Messages)
+                    {
+                        return err_resp(
+                            StatusCode::FORBIDDEN,
+                            "privacy_restricted",
+                            "Recipient's privacy settings forbid direct messages from this user",
+                        );
+                    }
+                }
+            }
+        }
+    }
     if let Err(msg) = check_channel_post_allowed(&dst_chat, auth.user_id, dst_member.as_ref(), dst_is_admin) {
         return err_resp(StatusCode::FORBIDDEN, "forbidden", msg);
     }
@@ -975,6 +1065,20 @@ async fn messages_forward_batch(
         }
         if let Err(msg) = check_content_restrictions(restrictions, &content) {
             return err_resp(StatusCode::FORBIDDEN, "restricted", msg);
+        }
+        if matches!(content, MessageContent::Voice(_) | MessageContent::VideoNote(_)) {
+            if let Some(peer_uid) = dst_dm_peer_uid {
+                if dst_chat.chat_type == 0
+                    && !state.db.get_user(peer_uid).ok().flatten().is_some_and(|u| u.is_bot)
+                    && !evaluate_privacy_rule(&state.db, peer_uid, auth.user_id, PrivacyCategory::VoiceMessages)
+                {
+                    return err_resp(
+                        StatusCode::FORBIDDEN,
+                        "privacy_restricted",
+                        "Recipient's privacy settings forbid voice/video messages from this user",
+                    );
+                }
+            }
         }
         let fwd_info = if drop_author {
             None

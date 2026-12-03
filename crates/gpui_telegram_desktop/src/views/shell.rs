@@ -1242,6 +1242,12 @@ impl AppShell {
             self.client
                 .local_store
                 .bind_account_scope(&scope.server_url, scope.user_id);
+            let account_dir = layout.prepare_account_dir(scope);
+            let dl_history_path = account_dir.join("downloads_history_v1.json");
+            self.downloads_manager.update(cx, |dm, dcx| {
+                dm.load_history(dl_history_path);
+                dcx.notify();
+            });
             return;
         }
         let account_dir = layout.prepare_account_dir(scope);
@@ -1279,6 +1285,11 @@ impl AppShell {
             .local_store
             .bind_account_scope(&scope.server_url, scope.user_id);
         self.client.bind_persistent_identity_dir(&account_dir);
+        let dl_history_path = account_dir.join("downloads_history_v1.json");
+        self.downloads_manager.update(cx, |dm, dcx| {
+            dm.load_history(dl_history_path);
+            dcx.notify();
+        });
         if self.preferences_dir != account_dir {
             self.reload_preferences_from_dir(&account_dir, true, cx);
         }
@@ -1352,6 +1363,14 @@ impl AppShell {
         self.clear_all_ime_preedits(cx);
         self.ime.clear_commit_fence();
         self.rtc_talk.reset_on_logout();
+        self.audio_player_bar.update(cx, |bar, bcx| {
+            bar.reset_for_account_boundary();
+            bcx.notify();
+        });
+        self.downloads_manager.update(cx, |dm, dcx| {
+            dm.reset_for_account_boundary();
+            dcx.notify();
+        });
         self.e2ee_state.reset_for_account_boundary();
         self.overlays.clear_overlays();
         self.overlays.is_passcode_locked = false;
@@ -3482,6 +3501,17 @@ impl AppShell {
         self.overlays.is_passcode_locked = true;
         self.overlays.passcode_unlock_input.clear();
         self.overlays.passcode_unlock_error = None;
+        self.global_search_modal = None;
+        self.channel_create_dialog = None;
+        self.orca_jump_palette = None;
+        self.overlays.media_viewer_overlay = None;
+        self.overlays.iv_viewer_overlay = None;
+        let _ = self.rtc_talk.audio_player.pause();
+        self.audio_player_bar.update(cx, |bar, bcx| {
+            bar.pause_playback();
+            bcx.notify();
+        });
+        self.window_runtime.controller.clear_all_toasts();
         self.clear_ime_and_blur_content_hub_for_transition(false, cx);
         self.blur_composer_and_cancel_ime(cx);
         self.occlude_browser_for_overlay(cx);
@@ -6257,20 +6287,24 @@ impl Render for AppShell {
             .when(self.overlays.whats_new.open, |el| {
                 el.child(self.render_whats_new_overlay(effective_vp_w, effective_vp_h, cx))
             })
-            .when(self.overlays.is_passcode_locked, |el| el.child(self.render_passcode_lock_overlay(cx)))
-            .when_some(
-                self.computers.pending_approvals.first().cloned(),
-                |el, pending| el.child(self.render_pending_computer_approval_banner(&pending, cx)),
-            )
-            .when(
-                self.bot_browser.first_creation_banner_open
-                    && self.bot_browser.last_recovery_key_notice.is_some(),
-                |el| el.child(self.render_vault_first_setup_notice_banner(cx)),
-            )
-            .when(has_blocking_overlay, |el| {
-                el.when_some(current_toast, |el, toast| {
-                    el.child(self.render_toast_banner(toast.text, pal, cx))
+            .when(!self.overlays.is_passcode_locked, |el| {
+                el.when_some(
+                    self.computers.pending_approvals.first().cloned(),
+                    |el, pending| el.child(self.render_pending_computer_approval_banner(&pending, cx)),
+                )
+                .when(
+                    self.bot_browser.first_creation_banner_open
+                        && self.bot_browser.last_recovery_key_notice.is_some(),
+                    |el| el.child(self.render_vault_first_setup_notice_banner(cx)),
+                )
+                .when(has_blocking_overlay, |el| {
+                    el.when_some(current_toast, |el, toast| {
+                        el.child(self.render_toast_banner(toast.text, pal, cx))
+                    })
                 })
+            })
+            .when(self.overlays.is_passcode_locked, |el| {
+                el.child(self.render_passcode_lock_overlay(cx))
             })
             .into_any_element()
     }

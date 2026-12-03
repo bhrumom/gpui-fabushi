@@ -170,6 +170,7 @@ pub struct RichTextSelectionContext {
     pub next_run_index: Rc<Cell<usize>>,
     pub on_mouse_down: Rc<dyn Fn(SelectableTextMouseDown, &mut Window, &mut App)>,
     pub selection_bg: Hsla,
+    pub no_forwards: bool,
 }
 
 impl RichTextSelectionContext {
@@ -187,7 +188,13 @@ impl RichTextSelectionContext {
             next_run_index: Rc::new(Cell::new(0)),
             on_mouse_down,
             selection_bg,
+            no_forwards: false,
         }
+    }
+
+    pub fn with_no_forwards(mut self, no_forwards: bool) -> Self {
+        self.no_forwards = no_forwards;
+        self
     }
 
     pub fn alloc_run_index(&self) -> usize {

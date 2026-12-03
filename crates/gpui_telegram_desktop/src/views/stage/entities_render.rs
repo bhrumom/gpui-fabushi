@@ -293,43 +293,44 @@ pub fn render_rich_message_body_with_selection<V: 'static>(
                                         .text_color(hdr_fg)
                                         .child(lang_label),
                                 )
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!("copy-code-{}-{}", msg_id, block_idx)))
-                                        .h(px(26.0))
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(4.0))
-                                        .px(px(7.0))
-                                        .rounded(px(6.0))
-                                        .cursor_pointer()
-                                        .hover(move |s| s.bg(copy_hover))
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                        .on_click(cx.listener(move |this, _ev, _window, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(code_copy.clone()));
-                                            act(this, RichTextAction::CopyCode(code_copy.clone()), cx);
-                                        }))
-                                        .child(openbot_stage_icon(
-                                            if is_copied {
-                                                OpenBotStageIcon::Check
-                                            } else {
-                                                OpenBotStageIcon::Copy
-                                            },
-                                            12.5,
-                                            copy_fg,
-                                        ))
-                                        .child(
-                                            div()
-                                                .text_size(px(if is_apple { 13.0 } else { 11.5 }))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(copy_fg)
-                                                .child(if is_copied {
-                                                    tr_key_or(lang_id, "lng_copied", "Copied")
+                                .when(!selection.is_some_and(|s| s.no_forwards), |el| {
+                                    el.child(
+                                        div()
+                                            .id(SharedString::from(format!("copy-code-{}-{}", msg_id, block_idx)))
+                                            .h(px(26.0))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .px(px(7.0))
+                                            .rounded(px(6.0))
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(copy_hover))
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                                act(this, RichTextAction::CopyCode(code_copy.clone()), cx);
+                                            }))
+                                            .child(openbot_stage_icon(
+                                                if is_copied {
+                                                    OpenBotStageIcon::Check
                                                 } else {
-                                                    tr_key_or(lang_id, "lng_copy", "Copy")
-                                                }),
-                                        ),
-                                ),
+                                                    OpenBotStageIcon::Copy
+                                                },
+                                                12.5,
+                                                copy_fg,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_size(px(if is_apple { 13.0 } else { 11.5 }))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(copy_fg)
+                                                    .child(if is_copied {
+                                                        tr_key_or(lang_id, "lng_copied", "Copied")
+                                                    } else {
+                                                        tr_key_or(lang_id, "lng_copy", "Copy")
+                                                    }),
+                                            ),
+                                    )
+                                }),
                         )
                         .child(
                             div()

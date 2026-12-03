@@ -785,6 +785,24 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let key = event.keystroke.key.as_str();
+        if self.is_authenticated && self.overlays.is_passcode_locked {
+            if event.keystroke.modifiers.platform || event.keystroke.modifiers.control {
+                if self.handle_shortcut_key(key, event.keystroke.modifiers.shift, cx) {
+                    cx.stop_propagation();
+                }
+                return;
+            }
+            if self.handle_non_char_key_with_alt(
+                key,
+                event.keystroke.modifiers.shift,
+                event.keystroke.modifiers.alt,
+                cx,
+            ) {
+                cx.stop_propagation();
+            }
+            return;
+        }
         if self.channel_create_dialog.is_some() || self.global_search_modal.is_some() {
             // Self-contained modal entities own their own FocusHandle, EntityInputHandler,
             // and key-down listener; never intercept or stop propagation here so macOS/Linux
@@ -795,7 +813,6 @@ impl AppShell {
             cx.stop_propagation();
             return;
         }
-        let key = event.keystroke.key.as_str();
 
         // 1. Handle Cmd / Ctrl shortcuts (Theme, Language, Navigation, Modals, Search, Paste)
         if event.keystroke.modifiers.platform || event.keystroke.modifiers.control {

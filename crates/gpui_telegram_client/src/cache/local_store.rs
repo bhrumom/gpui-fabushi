@@ -54,6 +54,7 @@ struct LocalCacheState {
     cached_contacts: Vec<ContactDto>,
     last_active_chat_id: Option<u64>,
     cached_user_display_name: Option<String>,
+    local_aead_key: Option<[u8; 32]>,
 }
 
 #[derive(Default, Clone)]
@@ -148,6 +149,7 @@ impl LocalStore {
             cached_contacts,
             last_active_chat_id,
             cached_user_display_name,
+            local_aead_key: None,
         };
         Ok(Self {
             state: Arc::new(RwLock::new(state)),
@@ -298,8 +300,11 @@ impl LocalStore {
             guard.cached_contacts.clear();
             guard.last_active_chat_id = None;
             guard.cached_user_display_name = None;
+            guard.local_aead_key = None;
         }
         if let Some(db) = &self.sqlite {
+            let key_path = db.base_dir().join(".e2ee_cache.key");
+            let _ = std::fs::remove_file(key_path);
             db.clear_all();
         }
         let hooks = self.clear_hooks.0.lock().clone();
@@ -1551,6 +1556,70 @@ impl LocalStore {
         if let Some(db) = &self.sqlite {
             let _ = db.delete_meta(key);
         }
+    }
+
+    fn ensure_local_aead_key(&self) -> Option<[u8; 32]> {
+        if let Some(k) = self.state.read().local_aead_key {
+            return Some(k);
+        }
+        let mut key_opt = None;
+        if let Some(db) = &self.sqlite {
+            let key_path = db.base_dir().join(".e2ee_cache.key");
+            if let Ok(bytes) = std::fs::read(&key_path) {
+                if bytes.len() == 32 {
+                    let mut arr = [0u8; 32];
+                    arr.copy_from_slice(&bytes);
+                    key_opt = Some(arr);
+                }
+            }
+            if key_opt.is_none() {
+                if let Ok(generated) = crate::e2ee::keys::random_32() {
+                    if let Some(parent) = key_path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    if std::fs::write(&key_path, generated).is_ok() {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            let _ = std::fs::set_permissions(
+                                &key_path,
+                                std::fs::Permissions::from_mode(0o600),
+                            );
+                        }
+                        key_opt = Some(generated);
+                    }
+                }
+            }
+        } else {
+            key_opt = crate::e2ee::keys::random_32().ok();
+        }
+        if let Some(k) = key_opt {
+            self.state.write().local_aead_key = Some(k);
+        }
+        key_opt
+    }
+
+    /// Stores a ChaCha20-Poly1305 AEAD-encrypted value in `cache_meta` so cleartext never reaches SQLite.
+    pub fn set_encrypted_cache_meta(&self, key: &str, plaintext: &str) -> bool {
+        let Some(aead_key) = self.ensure_local_aead_key() else {
+            return false;
+        };
+        let Ok(sealed) =
+            crate::e2ee::keys::seal_local_cache_blob(&aead_key, key.as_bytes(), plaintext.as_bytes())
+        else {
+            return false;
+        };
+        self.set_cache_meta(key, &sealed);
+        true
+    }
+
+    /// Reads and authenticates an AEAD-encrypted value from `cache_meta`.
+    /// Rejects unencrypted cleartext or tampered ciphertext.
+    pub fn get_encrypted_cache_meta(&self, key: &str) -> Option<String> {
+        let raw = self.get_cache_meta(key)?;
+        let aead_key = self.ensure_local_aead_key()?;
+        let pt = crate::e2ee::keys::open_local_cache_blob(&aead_key, key.as_bytes(), &raw).ok()?;
+        String::from_utf8(pt).ok()
     }
 
     pub fn creations_last_revision(&self) -> i64 {

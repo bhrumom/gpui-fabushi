@@ -438,42 +438,89 @@ pub async fn send_for_chat(state: &Arc<AppState>, auth_user: UserId, chat_id_raw
         if (src_chat.flags & gpui_telegram_core::types::ChatFlags::BIT_NO_FORWARDS) != 0 {
             return err_resp(StatusCode::FORBIDDEN, "forwards_protected", "Forwarding is disabled for this chat");
         }
-        if let Ok(Some(orig)) = state.db.get_message(ChatId(fc), MsgId(fm)) {
-            if !drop_author {
-                let link_allowed = crate::routes::privacy::evaluate_privacy_rule(
-                    &state.db,
-                    orig.sender_id,
-                    auth_user,
-                    crate::routes::privacy::PrivacyCategory::Forwards,
+        let orig = match state.db.get_message(ChatId(fc), MsgId(fm)) {
+            Ok(Some(m)) if m.deleted_at_ms.is_none() => m,
+            Ok(_) => {
+                return err_resp(
+                    StatusCode::NOT_FOUND,
+                    "message_not_found",
+                    "Cannot forward a missing or deleted message",
                 );
-                let from_name = state.db.get_user(orig.sender_id).ok().flatten().map(|u| u.first_name);
-                forward_info = Some(ForwardInfo {
-                    from_id: if link_allowed { PeerId::User(orig.sender_id) } else { PeerId::User(UserId(0)) },
-                    from_name,
-                    date: orig.date_ms / 1000,
-                    original_message_id: Some(MsgId(fm)),
-                });
             }
-            let mut fc_item = MessagePipeline::record_to_item(&orig).ok().map(|i| i.content);
-            if drop_captions {
-                if let Some(ref mut c) = fc_item {
-                    crate::routes::im_parity::strip_content_caption(c);
-                }
-            }
-            forwarded_content = fc_item;
+            Err(e) => return map_telegram_err(e),
+        };
+        if state
+            .db
+            .is_message_hidden_for_user(auth_user, ChatId(fc), MsgId(fm))
+            .unwrap_or(false)
+        {
+            return err_resp(
+                StatusCode::NOT_FOUND,
+                "message_not_found",
+                "Cannot forward a hidden or deleted message",
+            );
         }
+        if !drop_author {
+            let link_allowed = crate::routes::privacy::evaluate_privacy_rule(
+                &state.db,
+                orig.sender_id,
+                auth_user,
+                crate::routes::privacy::PrivacyCategory::Forwards,
+            );
+            let from_name = state.db.get_user(orig.sender_id).ok().flatten().map(|u| u.first_name);
+            forward_info = Some(ForwardInfo {
+                from_id: if link_allowed { PeerId::User(orig.sender_id) } else { PeerId::User(UserId(0)) },
+                from_name,
+                date: orig.date_ms / 1000,
+                original_message_id: Some(MsgId(fm)),
+            });
+        }
+        let mut fc_item = MessagePipeline::record_to_item(&orig).ok().map(|i| i.content);
+        if drop_captions {
+            if let Some(ref mut c) = fc_item {
+                crate::routes::im_parity::strip_content_caption(c);
+            }
+        }
+        forwarded_content = fc_item;
     }
     let mut content = if let Some(cval) = payload.get("content").filter(|v| !v.is_null()) {
         let normalized = crate::messaging::permissions::normalize_content_value(cval);
         match serde_json::from_value::<MessageContent>(normalized) {
-            Ok(c) => c,
+            Ok(c) => {
+                let maybe_fid = match &c {
+                    MessageContent::Media(m) => Some(m.file_id.as_str()),
+                    MessageContent::Voice(v) => Some(v.file_id.as_str()),
+                    MessageContent::VideoNote(v) => Some(v.file_id.as_str()),
+                    MessageContent::Photo { file_id, .. }
+                    | MessageContent::Video { file_id, .. }
+                    | MessageContent::Audio { file_id, .. }
+                    | MessageContent::Document { file_id, .. } => Some(file_id.as_str()),
+                    MessageContent::Sticker(s) => Some(s.file_id.as_str()),
+                    MessageContent::Animation(a) => Some(a.file_id.as_str()),
+                    _ => None,
+                };
+                if let Some(fid) = maybe_fid.map(str::trim).filter(|s| !s.is_empty()) {
+                    if !state.db.user_can_access_media(auth_user, fid).unwrap_or(false) {
+                        return err_resp(StatusCode::FORBIDDEN, "forbidden", "You do not have access to the referenced media file");
+                    }
+                }
+                c
+            }
             Err(e) => return err_resp(StatusCode::BAD_REQUEST, "invalid_content", &format!("Invalid content: {e}")),
         }
     } else if let Some(mid) = payload.get("media_id").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
         let caption = payload.get("text").and_then(|v| v.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
         match state.db.get_media_file(mid) {
-            Ok(Some((m, _, _))) if m.is_voice => MessageContent::Voice(VoiceItem { file_id: m.media_id, duration_seconds: m.duration_seconds.unwrap_or(1), waveform: m.waveform.unwrap_or_default(), mime_type: m.mime_type, size_bytes: m.size_bytes }),
-            Ok(Some((m, _, _))) => MessageContent::Media(MediaItem { file_id: m.media_id, file_name: Some(m.filename), mime_type: m.mime_type, size_bytes: m.size_bytes, width: m.width, height: m.height, duration_seconds: m.duration_seconds, thumbnail: None, caption }),
+            Ok(Some((m, _, _))) => {
+                if !state.db.user_can_access_media(auth_user, mid).unwrap_or(false) {
+                    return err_resp(StatusCode::FORBIDDEN, "forbidden", "You do not have access to the referenced media file");
+                }
+                if m.is_voice {
+                    MessageContent::Voice(VoiceItem { file_id: m.media_id, duration_seconds: m.duration_seconds.unwrap_or(1), waveform: m.waveform.unwrap_or_default(), mime_type: m.mime_type, size_bytes: m.size_bytes })
+                } else {
+                    MessageContent::Media(MediaItem { file_id: m.media_id, file_name: Some(m.filename), mime_type: m.mime_type, size_bytes: m.size_bytes, width: m.width, height: m.height, duration_seconds: m.duration_seconds, thumbnail: None, caption })
+                }
+            }
             _ => return err_resp(StatusCode::BAD_REQUEST, "media_not_found", "Referenced media_id not found"),
         }
     } else if let Some(txt) = payload.get("text").and_then(|v| v.as_str()) {

@@ -2004,6 +2004,42 @@ pub(crate) fn resolve_sendable_bot_target(
             Ok((cid, tg_private_chat_json(&user)))
         }
         BotTargetChat::GroupChat { chat } => {
+            if enforce_anti_loop {
+                let bot_uid = UserId(bot.bot_user_id as u64);
+                let member_opt = state.db.get_chat_member(chat.chat_id, bot_uid).ok().flatten();
+                let is_creator = chat.creator_id == bot_uid;
+                let is_admin = is_creator
+                    || member_opt
+                        .as_ref()
+                        .is_some_and(|m| crate::db::ServerDatabase::is_admin_member_role(&m.role));
+                if let Err(msg) = crate::messaging::permissions::check_channel_post_allowed(
+                    &chat,
+                    bot_uid,
+                    member_opt.as_ref(),
+                    is_admin,
+                ) {
+                    return Err(bot_err(StatusCode::FORBIDDEN, 403, &format!("Forbidden: {msg}")));
+                }
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                let restrictions = crate::messaging::permissions::effective_member_restrictions(
+                    &state.db,
+                    &chat,
+                    member_opt.as_ref(),
+                    is_admin,
+                    now_ms,
+                );
+                if (restrictions
+                    & (crate::messaging::permissions::RESTRICT_VIEW_MESSAGES
+                        | crate::messaging::permissions::RESTRICT_SEND_MESSAGES))
+                    != 0
+                {
+                    return Err(bot_err(
+                        StatusCode::FORBIDDEN,
+                        403,
+                        "Forbidden: bot is restricted from sending messages in this chat",
+                    ));
+                }
+            }
             if enforce_anti_loop && matches!(chat.chat_type, 1 | 2) {
                 let members = state.db.get_chat_members(chat.chat_id).unwrap_or_default();
                 let has_other_bot = members.iter().any(|uid| {
@@ -2033,6 +2069,57 @@ pub(crate) fn resolve_sendable_bot_target(
             Ok((chat.chat_id, tg_group_chat_json(&chat)))
         }
     }
+}
+
+pub(crate) fn enforce_bot_group_send_acl(
+    state: &AppState,
+    bot: &BotRegistryRecord,
+    chat_id: ChatId,
+    content: &MessageContent,
+    topic_id: Option<TopicId>,
+) -> std::result::Result<(), Response> {
+    let Ok(Some(chat)) = state.db.get_chat(chat_id) else {
+        return Ok(());
+    };
+    if !matches!(chat.chat_type, 1 | 2 | 3) {
+        return Ok(());
+    }
+    let bot_uid = UserId(bot.bot_user_id as u64);
+    let member_opt = state.db.get_chat_member(chat_id, bot_uid).ok().flatten();
+    let is_creator = chat.creator_id == bot_uid;
+    let is_admin = is_creator
+        || member_opt
+            .as_ref()
+            .is_some_and(|m| crate::db::ServerDatabase::is_admin_member_role(&m.role));
+    if let Err(msg) = crate::messaging::permissions::check_channel_post_allowed(
+        &chat,
+        bot_uid,
+        member_opt.as_ref(),
+        is_admin,
+    ) {
+        return Err(bot_err(StatusCode::FORBIDDEN, 403, &format!("Forbidden: {msg}")));
+    }
+    if let Err(msg) = crate::messaging::permissions::check_forum_topic_post_allowed(
+        &state.db,
+        chat_id,
+        topic_id,
+        is_admin,
+    ) {
+        return Err(bot_err(StatusCode::FORBIDDEN, 403, &format!("Forbidden: {msg}")));
+    }
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let restrictions = crate::messaging::permissions::effective_member_restrictions(
+        &state.db,
+        &chat,
+        member_opt.as_ref(),
+        is_admin,
+        now_ms,
+    );
+    if let Err(msg) = crate::messaging::permissions::check_content_restrictions(restrictions, content)
+    {
+        return Err(bot_err(StatusCode::FORBIDDEN, 403, &format!("Forbidden: {msg}")));
+    }
+    Ok(())
 }
 
 // ============================================================================
@@ -2425,6 +2512,9 @@ fn handle_send_message(
     let entities = parse_message_entities_from_params(params, text_raw);
 
     let content = MessageContent::text_with_entities(text_raw, entities.clone());
+    if let Err(resp) = enforce_bot_group_send_acl(state, bot, target_cid, &content, topic_id) {
+        return resp;
+    }
     let mut msg = MessageItem::new(
         MsgId(0),
         target_cid,
@@ -2699,11 +2789,11 @@ fn handle_delete_message(
         Ok(t) => t,
         Err(resp) => return resp,
     };
-    let cid = match target {
+    let (cid, group_chat_opt) = match target {
         BotTargetChat::PrivateUser {
             existing_chat: Some(c),
             ..
-        } => c.chat_id,
+        } => (c.chat_id, None),
         BotTargetChat::PrivateUser {
             existing_chat: None,
             ..
@@ -2714,22 +2804,48 @@ fn handle_delete_message(
                 "Bad Request: message to delete not found",
             )
         }
-        BotTargetChat::GroupChat { chat } => chat.chat_id,
+        BotTargetChat::GroupChat { chat } => (chat.chat_id, Some(chat)),
     };
     let msg_id = MsgId(msg_id_raw);
-    if state
+    let Some(msg) = state
         .db
         .get_message(cid, msg_id)
         .ok()
         .flatten()
-        .is_none()
-    {
+        .filter(|m| m.deleted_at_ms.is_none())
+    else {
         return bot_err(
             StatusCode::BAD_REQUEST,
             400,
             "Bad Request: message to delete not found",
         );
+    };
+    let bot_uid = UserId(bot.bot_user_id as u64);
+    if let Some(ref chat) = group_chat_opt {
+        if msg.sender_id != bot_uid {
+            let is_creator = chat.creator_id == bot_uid;
+            let has_delete_right = if is_creator {
+                true
+            } else if let Ok(Some(member)) = state.db.get_chat_member(chat.chat_id, bot_uid) {
+                let role = member.role.trim().to_ascii_lowercase();
+                matches!(role.as_str(), "owner" | "creator")
+                    || (matches!(role.as_str(), "admin" | "administrator")
+                        && (member.admin_rights
+                            & crate::messaging::permissions::ADMIN_RIGHTS_DELETE_MESSAGES)
+                            != 0)
+            } else {
+                false
+            };
+            if !has_delete_right {
+                return bot_err(
+                    StatusCode::FORBIDDEN,
+                    403,
+                    "Forbidden: bot lacks delete_messages permission",
+                );
+            }
+        }
     }
+    let before_json: Value = serde_json::from_str(&msg.content_json).unwrap_or(Value::Null);
     let prev_pins = state.db.list_pinned_messages(cid).unwrap_or_default();
     let removed_pinned = prev_pins.contains(&msg_id.0);
     match state
@@ -2737,7 +2853,22 @@ fn handle_delete_message(
         .delete_messages(cid, vec![msg_id], true)
     {
         Ok(pts) => {
+            state
+                .search_indexer
+                .delete_chat_message_nonblocking(cid.0.to_string(), msg_id.0.to_string());
+            state.search_indexer.commit_nonblocking();
             broadcast_chat_pts(state, cid, pts);
+            crate::messaging::permissions::record_admin_log_event(
+                &state.db,
+                &state.gateway_hub,
+                cid,
+                bot_uid,
+                "message_deleted",
+                Some(msg.sender_id),
+                Some(msg_id),
+                Some(&before_json),
+                None,
+            );
             if removed_pinned {
                 let pinned_ids = state.db.list_pinned_messages(cid).unwrap_or_default();
                 crate::routes::broadcast_chat_event(
@@ -2793,9 +2924,7 @@ fn resolve_bot_pin_target_chat(
                 let role = member.role.trim().to_ascii_lowercase();
                 matches!(role.as_str(), "owner" | "creator")
                     || (matches!(role.as_str(), "admin" | "administrator")
-                        && (member.admin_rights == 0
-                            || (member.admin_rights & crate::server::ADMIN_RIGHTS_PIN_MESSAGES)
-                                != 0))
+                        && (member.admin_rights & crate::server::ADMIN_RIGHTS_PIN_MESSAGES) != 0)
             } else {
                 false
             };

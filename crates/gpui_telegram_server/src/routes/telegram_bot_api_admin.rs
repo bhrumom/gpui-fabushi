@@ -152,7 +152,7 @@ fn require_bot_admin_right(
         return Ok(());
     }
     if matches!(role.as_str(), "admin" | "administrator")
-        && (required_bit == 0 || member.admin_rights == 0 || (member.admin_rights & required_bit) != 0)
+        && (required_bit == 0 || (member.admin_rights & required_bit) != 0)
     {
         return Ok(());
     }
@@ -192,13 +192,51 @@ pub(crate) fn handle_get_chat(
         Err(r) => return r,
     };
     match target {
-        BotTargetChat::PrivateUser { user, .. } => {
+        BotTargetChat::PrivateUser { user, existing_chat } => {
+            let bot_uid = UserId(bot.bot_user_id as u64);
+            if state.db.is_user_blocked(user.user_id, bot_uid).unwrap_or(false)
+                || state.db.is_user_blocked(bot_uid, user.user_id).unwrap_or(false)
+            {
+                return bot_err(
+                    StatusCode::FORBIDDEN,
+                    403,
+                    "Forbidden: bot was blocked by the user",
+                );
+            }
+            let has_perm = state
+                .db
+                .get_user_bot_permission(user.user_id.0 as i64, bot.bot_user_id)
+                .ok()
+                .is_some_and(|p| p.allows_write_to_pm || p.has_started_chat);
+            let shares_chat = existing_chat.is_some()
+                || has_perm
+                || state
+                    .db
+                    .list_user_chats(bot_uid)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .any(|c| state.db.is_user_in_chat(c.chat_id, user.user_id).unwrap_or(false));
+            if !shares_chat {
+                return bot_err(
+                    StatusCode::BAD_REQUEST,
+                    400,
+                    "Bad Request: chat not found",
+                );
+            }
             let mut obj = match tg_private_chat_json(&user) {
                 Value::Object(m) => m,
                 _ => Map::new(),
             };
-            if let Some(bio) = user.bio.as_deref().filter(|s| !s.trim().is_empty()) {
-                obj.insert("bio".into(), json!(bio));
+            let bio_allowed = crate::routes::privacy::evaluate_privacy_rule(
+                &state.db,
+                user.user_id,
+                bot_uid,
+                crate::routes::privacy::PrivacyCategory::Bio,
+            );
+            if bio_allowed {
+                if let Some(bio) = user.bio.as_deref().filter(|s| !s.trim().is_empty()) {
+                    obj.insert("bio".into(), json!(bio));
+                }
             }
             bot_ok(Value::Object(obj))
         }
@@ -500,7 +538,25 @@ pub(crate) fn handle_promote_chat_member(
     let Some(existing) = state.db.get_chat_member(chat.chat_id, target_uid).ok().flatten() else {
         return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: user is not a member of the chat");
     };
+    let bot_uid = UserId(bot.bot_user_id as u64);
+    let bot_is_creator = chat.creator_id == bot_uid;
+    let bot_member = state.db.get_chat_member(chat.chat_id, bot_uid).ok().flatten();
+    let bot_rights = bot_member.as_ref().map(|m| m.admin_rights).unwrap_or(0);
+    if !bot_is_creator && ServerDatabase::is_admin_member_role(&existing.role) && target_uid != bot_uid {
+        return bot_err(
+            StatusCode::FORBIDDEN,
+            403,
+            "Forbidden: only chat owner can modify existing administrators",
+        );
+    }
     let rights = parse_admin_rights(&Value::Object(params.clone())).unwrap_or(0);
+    if !bot_is_creator && (rights & !bot_rights) != 0 {
+        return bot_err(
+            StatusCode::FORBIDDEN,
+            403,
+            "Forbidden: cannot grant administrative rights the bot does not possess",
+        );
+    }
     let new_role = if rights == 0 { "member" } else { "admin" };
     let custom_title = param_str(params, "custom_title")
         .map(|s| s.trim().to_string())

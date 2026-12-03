@@ -62,17 +62,6 @@ impl ShellE2eeState {
     }
 
     pub fn hydrate_from_local_store(&mut self, store: &LocalStore) {
-        if let Some(raw) = store.get_cache_meta(E2EE_PLAINTEXT_CACHE_META_KEY) {
-            if let Ok(map) = serde_json::from_str::<HashMap<String, String>>(&raw) {
-                for (k, v) in map {
-                    if let Some((c_str, m_str)) = k.split_once(':') {
-                        if let (Ok(cid), Ok(mid)) = (c_str.parse::<u64>(), m_str.parse::<u64>()) {
-                            self.decrypted_plaintexts.insert((cid, mid), v);
-                        }
-                    }
-                }
-            }
-        }
         if let Some(raw) = store.get_cache_meta(E2EE_SECRET_CHATS_META_KEY) {
             if let Ok(map) = serde_json::from_str::<HashMap<String, SecretChatDto>>(&raw) {
                 for (k, sc) in map {
@@ -80,6 +69,19 @@ impl ShellE2eeState {
                         if sc.state != "destroyed" {
                             self.probed_non_secret_chats.remove(&cid);
                             self.secret_chats_by_id.insert(cid, sc);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(raw) = store.get_encrypted_cache_meta(E2EE_PLAINTEXT_CACHE_META_KEY) {
+            if let Ok(map) = serde_json::from_str::<HashMap<String, String>>(&raw) {
+                for (k, v) in map {
+                    if let Some((c_str, m_str)) = k.split_once(':') {
+                        if let (Ok(cid), Ok(mid)) = (c_str.parse::<u64>(), m_str.parse::<u64>()) {
+                            if !self.is_ttl_memory_only_chat(cid) {
+                                self.decrypted_plaintexts.insert((cid, mid), v);
+                            }
                         }
                     }
                 }
@@ -94,6 +96,12 @@ impl ShellE2eeState {
         }
     }
 
+    pub fn is_ttl_memory_only_chat(&self, chat_id: u64) -> bool {
+        self.secret_chats_by_id
+            .get(&chat_id)
+            .is_some_and(|sc| sc.ttl_seconds > 0)
+    }
+
     pub fn persist_plaintexts(&mut self, store: &LocalStore) {
         if self.decrypted_plaintexts.len() > MAX_CACHED_PLAINTEXTS {
             let mut keys: Vec<(u64, u64)> = self.decrypted_plaintexts.keys().copied().collect();
@@ -103,13 +111,19 @@ impl ShellE2eeState {
                 self.decrypted_plaintexts.remove(&k);
             }
         }
+        // Never persist messages for Secret Chats with self-destruct TTL > 0; keep them strictly memory-only.
         let ser_map: HashMap<String, &String> = self
             .decrypted_plaintexts
             .iter()
+            .filter(|((cid, _), _)| !self.is_ttl_memory_only_chat(*cid))
             .map(|((cid, mid), val)| (format!("{cid}:{mid}"), val))
             .collect();
+        if ser_map.is_empty() {
+            store.delete_cache_meta(E2EE_PLAINTEXT_CACHE_META_KEY);
+            return;
+        }
         if let Ok(json) = serde_json::to_string(&ser_map) {
-            store.set_cache_meta(E2EE_PLAINTEXT_CACHE_META_KEY, &json);
+            let _ = store.set_encrypted_cache_meta(E2EE_PLAINTEXT_CACHE_META_KEY, &json);
         }
     }
 
@@ -141,7 +155,46 @@ impl ShellE2eeState {
     ) {
         self.decrypted_plaintexts
             .insert((chat_id, msg_id), plaintext);
-        self.persist_plaintexts(store);
+        if !self.is_ttl_memory_only_chat(chat_id) {
+            self.persist_plaintexts(store);
+        }
+    }
+
+    pub fn remove_decrypted_plaintexts(
+        &mut self,
+        chat_id: Option<u64>,
+        msg_ids: &[u64],
+        store: &LocalStore,
+    ) -> usize {
+        if msg_ids.is_empty() {
+            return 0;
+        }
+        let id_set: HashSet<u64> = msg_ids.iter().copied().collect();
+        let before = self.decrypted_plaintexts.len();
+        self.decrypted_plaintexts.retain(|&(cid, mid), _| {
+            if !id_set.contains(&mid) {
+                return true;
+            }
+            match chat_id {
+                Some(target) if target > 0 => cid != target,
+                _ => false,
+            }
+        });
+        let removed = before.saturating_sub(self.decrypted_plaintexts.len());
+        if removed > 0 {
+            self.persist_plaintexts(store);
+        }
+        removed
+    }
+
+    pub fn clear_decrypted_plaintexts_for_chat(&mut self, chat_id: u64, store: &LocalStore) {
+        self.pending_outgoing_plaintexts.remove(&chat_id);
+        let before = self.decrypted_plaintexts.len();
+        self.decrypted_plaintexts
+            .retain(|&(cid, _), _| cid != chat_id);
+        if self.decrypted_plaintexts.len() != before {
+            self.persist_plaintexts(store);
+        }
     }
 
     pub fn lookup_decrypted_plaintext(&self, chat_id: u64, msg_id: u64) -> Option<&str> {
@@ -154,6 +207,7 @@ impl ShellE2eeState {
         let Some(cid) = u64::try_from(sc.chat_id).ok() else {
             return;
         };
+        let ttl_gt_zero = sc.ttl_seconds > 0;
         self.probed_non_secret_chats.remove(&cid);
         if let Some(ref k) = sc.initiator_public_key_b64 {
             if b64_decode_32(k).is_ok() {
@@ -169,6 +223,10 @@ impl ShellE2eeState {
         }
         self.secret_chats_by_id.insert(cid, sc);
         self.persist_secret_chats(store);
+        if ttl_gt_zero {
+            // Scrub any previously persisted entries for this TTL>0 Secret Chat from disk.
+            self.persist_plaintexts(store);
+        }
     }
 
     pub fn purge_chat(&mut self, chat_id: u64, store: &LocalStore) {
@@ -447,6 +505,15 @@ impl AppShell {
     pub fn bootstrap_e2ee_on_session_auth(&mut self, cx: &mut Context<Self>) {
         self.e2ee_state
             .hydrate_from_local_store(&self.client.local_store);
+        let secret_cids: Vec<u64> = self
+            .e2ee_state
+            .secret_chats_by_id
+            .keys()
+            .copied()
+            .collect();
+        for sc_cid in secret_cids {
+            self.enforce_secret_chat_no_forwards(sc_cid, cx);
+        }
         let Some(fence) = self.capture_client_fence() else {
             return;
         };
@@ -533,6 +600,7 @@ impl AppShell {
                             shell
                                 .e2ee_state
                                 .upsert_secret_chat(sc, &shell.client.local_store);
+                            shell.enforce_secret_chat_no_forwards(chat_id, cx);
                         }
                         if shell.stage.read(cx).active_chat_id == Some(chat_id) {
                             shell.push_e2ee_state_to_inspector_and_stage(chat_id, cx);
@@ -549,7 +617,20 @@ impl AppShell {
         .detach();
     }
 
+    /// Marks Secret Chats as `NoForwards` across both `ConversationStage` and `DownloadsManagerView`.
+    pub fn enforce_secret_chat_no_forwards(&mut self, chat_id: u64, cx: &mut Context<Self>) {
+        if self.e2ee_state.is_secret_chat(chat_id) {
+            self.stage.update(cx, |st, _| {
+                st.set_chat_no_forwards(chat_id, true);
+            });
+            self.downloads_manager.update(cx, |dm, _| {
+                dm.set_chat_no_forwards(chat_id, true);
+            });
+        }
+    }
+
     pub fn push_e2ee_state_to_inspector_and_stage(&mut self, chat_id: u64, cx: &mut Context<Self>) {
+        self.enforce_secret_chat_no_forwards(chat_id, cx);
         let self_uid = self.session_sync.user_id.unwrap_or(0);
         let lang = self.active_lang_id().to_string();
         let snapshot = self
@@ -583,6 +664,7 @@ impl AppShell {
                 let ttl = snap.ttl_seconds;
                 self.stage.update(cx, |st, scx| {
                     st.chat_subtitle = subtitle;
+                    st.set_chat_no_forwards(chat_id, true);
                     if ttl > 0 {
                         st.message_ttl_seconds = ttl;
                     }
@@ -669,6 +751,7 @@ impl AppShell {
                     shell
                         .e2ee_state
                         .upsert_secret_chat(sc, &shell.client.local_store);
+                    shell.enforce_secret_chat_no_forwards(chat_u64, cx);
                     if shell.stage.read(cx).active_chat_id == Some(chat_u64) {
                         shell.push_e2ee_state_to_inspector_and_stage(chat_u64, cx);
                     }

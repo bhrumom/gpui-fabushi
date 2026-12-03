@@ -1077,6 +1077,29 @@ impl GatewayHub {
         false
     }
 
+    fn can_edit_other_message_in_db(
+        db: &crate::db::ServerDatabase,
+        chat_id: ChatId,
+        user_id: UserId,
+        msg_sender_id: UserId,
+    ) -> bool {
+        let Ok(Some(chat)) = db.get_chat(chat_id) else {
+            return false;
+        };
+        if chat.creator_id == user_id {
+            return true;
+        }
+        if msg_sender_id == chat.creator_id && chat.chat_type != 3 {
+            return false;
+        }
+        if let Ok(Some(member)) = db.get_chat_member(chat_id, user_id) {
+            return crate::db::ServerDatabase::is_admin_member_role(&member.role)
+                && (member.admin_rights & crate::messaging::permissions::ADMIN_RIGHTS_EDIT_MESSAGES)
+                    != 0;
+        }
+        false
+    }
+
     pub fn broadcast_user_status(&self, user_id: UserId, is_online: bool) {
         let Some(db) = self.db.read().clone() else {
             return;
@@ -1466,8 +1489,10 @@ impl GatewayHub {
                     }
                     match db.get_message(req.chat_id, MsgId(req.message_id.0)) {
                         Ok(Some(rec)) if rec.deleted_at_ms.is_none() => {
-                            if rec.sender_id != user_id && !Self::is_admin_in_db(db, req.chat_id, user_id) {
-                                let _ = reply_tx.send(WsServerFrame::Error { code: 403, message: "Cannot edit another user's message".into(), details: None });
+                            if rec.sender_id != user_id
+                                && !Self::can_edit_other_message_in_db(db, req.chat_id, user_id, rec.sender_id)
+                            {
+                                let _ = reply_tx.send(WsServerFrame::Error { code: 403, message: "Cannot edit another user's message without edit_messages permission".into(), details: None });
                                 return;
                             }
                             prev_content_snapshot = Some((rec.sender_id, rec.content_json));

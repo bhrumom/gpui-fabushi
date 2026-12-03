@@ -261,14 +261,33 @@ pub async fn pair_accept(
     State(state): State<Arc<AppState>>,
     Json(req): Json<QrPairAcceptRequest>,
 ) -> Response {
-    let Some(user) = state.db.get_user(auth.user_id).ok().flatten() else {
+    if state.db.get_user(auth.user_id).ok().flatten().is_none() {
         return err_resp(StatusCode::NOT_FOUND, "user_not_found", "User not found");
-    };
-    let auth_resp = issue_persistent_session(&state, &user, "QR Paired Device");
-    let sess_json = serde_json::to_string(&auth_resp).unwrap_or_else(|_| "{}".into());
-    match state.db.accept_qr_session(&req.pair_token, auth.user_id, &sess_json) {
-        Ok(true) => (StatusCode::OK, Json(json!({ "ok": true, "status": "confirmed", "pair_token": req.pair_token }))).into_response(),
-        Ok(false) => err_resp(StatusCode::BAD_REQUEST, "invalid_or_expired_pair_token", "QR token invalid, expired, or already used"),
+    }
+    match state.db.accept_qr_session(&req.pair_token, auth.user_id, None) {
+        Ok(true) => {
+            let requires_2fa = state
+                .db
+                .get_two_factor_hash(auth.user_id)
+                .ok()
+                .flatten()
+                .is_some();
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "status": "confirmed",
+                    "pair_token": req.pair_token,
+                    "requires_2fa": requires_2fa,
+                })),
+            )
+                .into_response()
+        }
+        Ok(false) => err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid_or_expired_pair_token",
+            "QR token invalid, expired, or already used",
+        ),
         Err(e) => map_telegram_err(e),
     }
 }
@@ -277,16 +296,129 @@ pub async fn pair_poll(
     State(state): State<Arc<AppState>>,
     Path(pair_token): Path<String>,
 ) -> Response {
-    match state.db.get_qr_session(&pair_token) {
-        Ok(Some(mut s)) => {
-            if let Some(ref sess) = s.session {
-                s.user = state.db.get_user(UserId(sess.user_id)).ok().flatten().map(|u| user_record_to_profile(&state, &u));
-            }
-            (StatusCode::OK, Json(s)).into_response()
+    let now_ms = Utc::now().timestamp_millis();
+    let row = match state.db.get_qr_session_row(&pair_token) {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            return err_resp(
+                StatusCode::NOT_FOUND,
+                "pair_token_not_found",
+                "QR login session not found",
+            )
         }
-        Ok(None) => err_resp(StatusCode::NOT_FOUND, "pair_token_not_found", "QR login session not found"),
-        Err(e) => map_telegram_err(e),
+        Err(e) => return map_telegram_err(e),
+    };
+    let (status, uid_opt, sess_json_opt, exp_ms) = row;
+    if status == "verified" {
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "status": "verified",
+                "pair_token": pair_token,
+            })),
+        )
+            .into_response();
     }
+    if exp_ms <= now_ms {
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "status": "expired",
+                "pair_token": pair_token,
+            })),
+        )
+            .into_response();
+    }
+    if status != "confirmed" {
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "status": status,
+                "pair_token": pair_token,
+            })),
+        )
+            .into_response();
+    }
+    let Some(uid) = uid_opt else {
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "status": "pending",
+                "pair_token": pair_token,
+            })),
+        )
+            .into_response();
+    };
+    let has_2fa = state.db.get_two_factor_hash(uid).ok().flatten().is_some();
+    if has_2fa {
+        // Never mint or expose a live Bearer token while Cloud 2FA verification is pending.
+        let hint = state
+            .db
+            .get_two_factor_status(uid)
+            .ok()
+            .and_then(|st| st.hint);
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "status": "confirmed",
+                "pair_token": pair_token,
+                "requires_2fa": true,
+                "hint": hint,
+            })),
+        )
+            .into_response();
+    }
+    // Non-2FA account: reuse or lazily mint a single persistent session (reused on pair/verify without duplication).
+    let auth_opt: Option<gpui_telegram_proto::contracts::AuthResponse> = if let Some(raw) =
+        sess_json_opt
+    {
+        serde_json::from_str(&raw).ok()
+    } else if let Some(user) = state.db.get_user(uid).ok().flatten() {
+        let minted = issue_persistent_session(&state, &user, "QR Paired Device");
+        if let Ok(serialized) = serde_json::to_string(&minted) {
+            if state
+                .db
+                .attach_qr_session_json_if_empty(&pair_token, &serialized)
+                .unwrap_or(false)
+            {
+                Some(minted)
+            } else {
+                // Concurrent poller already attached a session; revoke our unused duplicate and reload.
+                state.session_manager.revoke_session(&minted.session_id);
+                let _ = state.session_store.revoke_session(&minted.session_id, "qr_poll_dedup");
+                state
+                    .db
+                    .get_qr_session_row(&pair_token)
+                    .ok()
+                    .flatten()
+                    .and_then(|(_, _, sj, _)| sj)
+                    .and_then(|s| serde_json::from_str(&s).ok())
+            }
+        } else {
+            Some(minted)
+        }
+    } else {
+        None
+    };
+    let user_dto = state
+        .db
+        .get_user(uid)
+        .ok()
+        .flatten()
+        .map(|u| user_record_to_profile(&state, &u));
+    let tok = auth_opt.as_ref().map(|a| a.token.clone());
+    (
+        StatusCode::OK,
+        Json(json!({
+            "status": "confirmed",
+            "pair_token": pair_token,
+            "requires_2fa": false,
+            "session": auth_opt,
+            "token": tok,
+            "user": user_dto,
+        })),
+    )
+        .into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -299,37 +431,87 @@ pub async fn pair_verify(
     State(state): State<Arc<AppState>>,
     Json(req): Json<PairVerifyReq>,
 ) -> Response {
-    let status = match state.db.get_qr_session(&req.pair_token) {
-        Ok(Some(s)) => s,
-        _ => return err_resp(StatusCode::UNAUTHORIZED, "invalid_pair_token", "Pair token not found or expired"),
+    let now_ms = Utc::now().timestamp_millis();
+    let (status, uid_opt, sess_json_opt, exp_ms) = match state.db.get_qr_session_row(&req.pair_token)
+    {
+        Ok(Some(r)) => r,
+        _ => {
+            return err_resp(
+                StatusCode::UNAUTHORIZED,
+                "invalid_pair_token",
+                "Pair token not found or expired",
+            )
+        }
     };
-    if status.status == "verified" {
-        return err_resp(StatusCode::GONE, "pair_token_already_used", "QR pair token has already been used");
+    if status == "verified" {
+        return err_resp(
+            StatusCode::GONE,
+            "pair_token_already_used",
+            "QR pair token has already been used",
+        );
     }
-    if status.status != "confirmed" {
-        return err_resp(StatusCode::UNAUTHORIZED, "pair_not_confirmed", "QR token has not been confirmed by an authenticated device");
+    if exp_ms <= now_ms {
+        return err_resp(
+            StatusCode::UNAUTHORIZED,
+            "invalid_pair_token",
+            "Pair token not found or expired",
+        );
     }
-    let Some(sess) = status.session else {
-        return err_resp(StatusCode::UNAUTHORIZED, "pair_not_confirmed", "QR token has not been confirmed by an authenticated device");
+    if status != "confirmed" {
+        return err_resp(
+            StatusCode::UNAUTHORIZED,
+            "pair_not_confirmed",
+            "QR token has not been confirmed by an authenticated device",
+        );
+    }
+    let Some(uid) = uid_opt else {
+        return err_resp(
+            StatusCode::UNAUTHORIZED,
+            "pair_not_confirmed",
+            "QR token has not been confirmed by an authenticated device",
+        );
     };
-    if let Ok(Some(hash)) = state.db.get_two_factor_hash(UserId(sess.user_id)) {
+    let two_factor_hash = state.db.get_two_factor_hash(uid).ok().flatten();
+    if let Some(ref hash) = two_factor_hash {
         let pw = req.cloud_password.as_deref().unwrap_or("");
-        if !verify_password(pw, &hash) {
-            return err_resp(StatusCode::UNAUTHORIZED, "two_factor_required", "Valid 2FA cloud password required");
+        if !verify_password(pw, hash) {
+            return err_resp(
+                StatusCode::UNAUTHORIZED,
+                "two_factor_required",
+                "Valid 2FA cloud password required",
+            );
         }
     }
+    let Some(user) = state.db.get_user(uid).ok().flatten() else {
+        return err_resp(StatusCode::NOT_FOUND, "user_not_found", "User not found");
+    };
     match state.db.consume_qr_session(&req.pair_token) {
         Ok(true) => {}
         Ok(false) => {
-            return err_resp(StatusCode::GONE, "pair_token_already_used", "QR pair token expired or already used");
+            return err_resp(
+                StatusCode::GONE,
+                "pair_token_already_used",
+                "QR pair token expired or already used",
+            );
         }
         Err(e) => return map_telegram_err(e),
     }
-    (StatusCode::OK, Json(json!({
-        "status": "verified", "verified": true, "pair_token": req.pair_token,
-        "user_id": sess.user_id, "session_id": sess.session_id,
-        "token": sess.token, "expires_at": sess.expires_at, "session": sess
-    }))).into_response()
+    let sess = if two_factor_hash.is_none() {
+        sess_json_opt
+            .and_then(|raw| serde_json::from_str::<gpui_telegram_proto::contracts::AuthResponse>(&raw).ok())
+            .unwrap_or_else(|| issue_persistent_session(&state, &user, "QR Paired Device"))
+    } else {
+        issue_persistent_session(&state, &user, "QR Paired Device")
+    };
+    (
+        StatusCode::OK,
+        Json(json!({
+            "status": "verified", "verified": true, "pair_token": req.pair_token,
+            "user_id": sess.user_id, "session_id": sess.session_id,
+            "token": sess.token, "expires_at": sess.expires_at, "session": sess
+        })),
+    )
+        .into_response()
 }
 
 pub async fn auth_sessions_list(auth: AuthBearer, State(state): State<Arc<AppState>>) -> Response {

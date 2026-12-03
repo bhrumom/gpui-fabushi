@@ -60,27 +60,37 @@ impl EmojiSuggestionsWidget {
             return None;
         }
 
-        let slice = &text[..cursor_pos];
-        let chars: Vec<char> = slice.chars().collect();
+        let mut safe_cursor = cursor_pos.min(text.len());
+        while safe_cursor > 0 && !text.is_char_boundary(safe_cursor) {
+            safe_cursor -= 1;
+        }
+        if safe_cursor == 0 {
+            self.hide();
+            return None;
+        }
+
+        let slice = &text[..safe_cursor];
+        let chars: Vec<(usize, char)> = slice.char_indices().collect();
         let len = chars.len();
 
         for i in (0..len).rev() {
-            if chars[i] == ':' {
+            if chars[i].1 == ':' {
                 // Check preceding char (must NOT be letter or digit)
-                if i > 0 && (chars[i - 1].is_alphanumeric()) {
+                if i > 0 && chars[i - 1].1.is_alphanumeric() {
                     self.hide();
                     return None;
                 }
                 // Check following char (cannot be space or empty)
-                if i + 1 == len || chars[i + 1].is_whitespace() {
+                if i + 1 == len || chars[i + 1].1.is_whitespace() {
                     self.hide();
                     return None;
                 }
 
-                let q: String = chars[i + 1..len].iter().collect();
+                let colon_byte = chars[i].0;
+                let q = slice[colon_byte + ':'.len_utf8()..].to_string();
                 self.query = q.clone();
-                self.query_start_position = i;
-                self.query_length = len - i;
+                self.query_start_position = colon_byte;
+                self.query_length = safe_cursor - colon_byte;
                 self.is_visible = true;
                 return Some(q);
             }

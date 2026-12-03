@@ -216,8 +216,19 @@ pub async fn contacts_list_all(auth: AuthBearer, State(state): State<Arc<AppStat
     let mut contacts = Vec::new();
     let mut seen = HashSet::new();
     if let Ok(list) = state.db.list_contacts(auth.user_id) {
-        for c in list {
-            seen.insert(UserId(c.user_id));
+        for mut c in list {
+            let target_uid = UserId(c.user_id);
+            seen.insert(target_uid);
+            if !c.is_bot
+                && !crate::routes::privacy::evaluate_privacy_rule(
+                    &state.db,
+                    target_uid,
+                    auth.user_id,
+                    crate::routes::privacy::PrivacyCategory::Phone,
+                )
+            {
+                c.phone = None;
+            }
             contacts.push(serde_json::to_value(&c).unwrap_or(json!({})));
         }
     }
@@ -228,10 +239,26 @@ pub async fn contacts_list_all(auth: AuthBearer, State(state): State<Arc<AppStat
                     for m in members {
                         if m != auth.user_id && seen.insert(m) {
                             if let Ok(Some(u)) = state.db.get_user(m) {
+                                let phone_visible = u.is_bot
+                                    || crate::routes::privacy::evaluate_privacy_rule(
+                                        &state.db,
+                                        u.user_id,
+                                        auth.user_id,
+                                        crate::routes::privacy::PrivacyCategory::Phone,
+                                    );
+                                let bio_visible = u.is_bot
+                                    || crate::routes::privacy::evaluate_privacy_rule(
+                                        &state.db,
+                                        u.user_id,
+                                        auth.user_id,
+                                        crate::routes::privacy::PrivacyCategory::Bio,
+                                    );
                                 contacts.push(json!({
                                     "user_id": u.user_id.0, "chat_id": ch.chat_id.0, "first_name": u.first_name,
-                                    "last_name": u.last_name, "username": u.username, "phone": u.phone,
-                                    "bio": u.bio, "is_bot": u.is_bot, "is_mutual": false,
+                                    "last_name": u.last_name, "username": u.username,
+                                    "phone": if phone_visible { u.phone } else { None },
+                                    "bio": if bio_visible { u.bio } else { None },
+                                    "is_bot": u.is_bot, "is_mutual": false,
                                 }));
                             }
                         }
@@ -343,7 +370,7 @@ pub async fn contacts_add_or_upsert(
         }
     });
 
-    let matched_existing_uid = if let Some(uid_num) = payload.get("user_id").and_then(|v| v.as_u64()) {
+    let matched_before_phone = if let Some(uid_num) = payload.get("user_id").and_then(|v| v.as_u64()) {
         Some(UserId(uid_num))
     } else if is_botfather_alias {
         Some(UserId(crate::db::miniapp_store::BOTFATHER_USER_ID))
@@ -358,13 +385,37 @@ pub async fn contacts_add_or_upsert(
             .map(|ex| ex.user_id)
     } else {
         None
-    }
-    .or_else(|| {
-        phone
-            .as_deref()
-            .and_then(|p| state.db.get_user_by_phone(p).ok().flatten())
-            .map(|ex| ex.user_id)
-    });
+    };
+
+    let matched_existing_uid = if matched_before_phone.is_some() {
+        matched_before_phone
+    } else if let Some(ref p) = phone {
+        if let Some(ex) = state.db.get_user_by_phone(p).ok().flatten() {
+            let allowed = ex.user_id == auth.user_id
+                || ex.is_bot
+                || crate::routes::privacy::evaluate_privacy_rule(
+                    &state.db,
+                    ex.user_id,
+                    auth.user_id,
+                    crate::routes::privacy::PrivacyCategory::PhoneDiscovery,
+                );
+            if !allowed {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({
+                        "error": "user_not_found",
+                        "message": "User not found. Please check the username or phone number."
+                    })),
+                )
+                    .into_response();
+            }
+            Some(ex.user_id)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     if require_existing && !pre_is_bot {
         match matched_existing_uid {
@@ -459,12 +510,28 @@ pub async fn contacts_add_or_upsert(
             let _ = state.db.create_user(&nu);
         }
     }
+    let existing_phone_visible = is_bot
+        || existing_user.is_none()
+        || crate::routes::privacy::evaluate_privacy_rule(
+            &state.db,
+            target_uid,
+            auth.user_id,
+            crate::routes::privacy::PrivacyCategory::Phone,
+        );
+    let existing_bio_visible = is_bot
+        || existing_user.is_none()
+        || crate::routes::privacy::evaluate_privacy_rule(
+            &state.db,
+            target_uid,
+            auth.user_id,
+            crate::routes::privacy::PrivacyCategory::Bio,
+        );
     let _ = state.db.upsert_contact(
         auth.user_id,
         target_uid,
         &first_name,
         last_name.as_deref(),
-        phone.as_deref(),
+        if existing_phone_visible { phone.as_deref() } else { None },
     );
 
     let creator_global_ttl = state
@@ -603,7 +670,7 @@ pub async fn contacts_add_or_upsert(
                 chat_type,
                 peer_type: 1,
                 title: full_title.clone(),
-                username: Some(format!("dm_{}_{}", auth.user_id.0, target_uid.0)),
+                username: None,
                 about: effective_bio.clone(),
                 creator_id: auth.user_id,
                 is_forum: false,
@@ -727,9 +794,17 @@ pub async fn contacts_add_or_upsert(
             "first_name": first_name,
             "last_name": last_name,
             "username": db_un,
-            "phone": phone,
+            "phone": if existing_phone_visible {
+                phone.or_else(|| existing_user.as_ref().and_then(|u| u.phone.clone()))
+            } else {
+                None
+            },
             "is_bot": is_bot,
-            "bio": effective_bio,
+            "bio": if existing_bio_visible {
+                effective_bio.or_else(|| existing_user.as_ref().and_then(|u| u.bio.clone()))
+            } else {
+                None
+            },
             "persona": persona,
             "system_prompt": bot_prompt,
             "model": model,

@@ -57,6 +57,9 @@ pub async fn stickers_create_set(auth: AuthBearer, State(state): State<Arc<AppSt
             .to_string();
         let width = s.get("width").and_then(|v| v.as_u64()).unwrap_or(512) as u32;
         let height = s.get("height").and_then(|v| v.as_u64()).unwrap_or(512) as u32;
+        if !file_id.is_empty() && !state.db.user_can_access_media(auth.user_id, file_id).unwrap_or(false) {
+            return err_resp(StatusCode::FORBIDDEN, "forbidden", "You do not have access to the referenced sticker media");
+        }
         let eff_fid = if file_id.is_empty() { format!("lottie_{}", Uuid::new_v4().simple()) } else { file_id.to_string() };
         parsed_stickers.push((emoji.to_string(), eff_fid, mime_type, width, height, lottie_json));
     }
@@ -85,11 +88,14 @@ pub async fn stickers_install(auth: AuthBearer, State(state): State<Arc<AppState
     }
 }
 
-pub async fn gifs_create(_auth: AuthBearer, State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+pub async fn gifs_create(auth: AuthBearer, State(state): State<Arc<AppState>>, body: Bytes) -> Response {
     let payload = match parse_json_object(&body) { Ok(v) => v, Err(r) => return r };
     let file_id = payload.get("file_id").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
     if file_id.is_empty() {
         return err_resp(StatusCode::BAD_REQUEST, "missing_file_id", "file_id is required");
+    }
+    if !state.db.user_can_access_media(auth.user_id, file_id).unwrap_or(false) {
+        return err_resp(StatusCode::FORBIDDEN, "forbidden", "You do not have access to the referenced GIF media");
     }
     let title = payload.get("title").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).unwrap_or("GIF");
     let tags = match payload.get("tags") {
@@ -101,6 +107,11 @@ pub async fn gifs_create(_auth: AuthBearer, State(state): State<Arc<AppState>>, 
     let height = payload.get("height").and_then(|v| v.as_u64()).unwrap_or(240) as u32;
     let mime_type = payload.get("mime_type").and_then(|v| v.as_str()).unwrap_or("video/mp4");
     let preview_file_id = payload.get("preview_file_id").and_then(|v| v.as_str());
+    if let Some(pfid) = preview_file_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if !state.db.user_can_access_media(auth.user_id, pfid).unwrap_or(false) {
+            return err_resp(StatusCode::FORBIDDEN, "forbidden", "You do not have access to the referenced GIF preview media");
+        }
+    }
     match state.db.create_gif(title, &tags, file_id, width, height, mime_type, preview_file_id) {
         Ok(gif) => (StatusCode::CREATED, Json(gif)).into_response(),
         Err(e) => map_telegram_err(e),
@@ -152,10 +163,15 @@ fn normalize_story_privacy_mode(raw: &str) -> Option<&'static str> {
 
 pub async fn stories_create(auth: AuthBearer, State(state): State<Arc<AppState>>, body: Bytes) -> Response {
     let payload = match parse_json_object(&body) { Ok(v) => v, Err(r) => return r };
-    let media_id = payload.get("media_id").and_then(|v| v.as_str());
+    let media_id = payload.get("media_id").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
     let media_url = payload.get("media_url").and_then(|v| v.as_str());
     if media_id.is_none() && media_url.is_none() {
         return err_resp(StatusCode::BAD_REQUEST, "missing_media", "media_id or media_url is required for story");
+    }
+    if let Some(mid) = media_id {
+        if !state.db.user_can_access_media(auth.user_id, mid).unwrap_or(false) {
+            return err_resp(StatusCode::FORBIDDEN, "forbidden", "You do not have access to the referenced story media");
+        }
     }
     let media_type = payload.get("media_type").and_then(|v| v.as_str()).unwrap_or("photo");
     let caption = payload.get("caption").and_then(|v| v.as_str());

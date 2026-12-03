@@ -207,8 +207,20 @@ impl DownloadsManagerView {
         chat_id.is_some_and(|cid| self.protected_chat_ids.contains(&cid))
     }
 
+    /// Resets all in-memory transfer state and history path across account boundaries.
+    pub fn reset_for_account_boundary(&mut self) {
+        self.is_open = false;
+        self.filter_tab = DownloadsFilterTab::All;
+        self.items.clear();
+        self.protected_chat_ids.clear();
+        self.pending_action = None;
+        self.history_path = None;
+        self.sync_provider();
+    }
+
     pub fn load_history(&mut self, path: PathBuf) {
         self.history_path = Some(path.clone());
+        self.items.clear();
         if let Ok(raw) = std::fs::read_to_string(&path) {
             if let Ok(mut loaded) = serde_json::from_str::<Vec<ManagedTransferItem>>(&raw) {
                 for item in &mut loaded {
@@ -225,9 +237,9 @@ impl DownloadsManagerView {
                         && self.is_chat_protected(it.chat_id))
                 });
                 self.items = loaded;
-                self.sync_provider();
             }
         }
+        self.sync_provider();
     }
 
     pub fn save_history(&self) -> std::io::Result<()> {

@@ -26,7 +26,7 @@ impl ByteRange {
     #[inline]
     pub fn length(&self) -> u64 {
         if self.end >= self.start {
-            self.end - self.start + 1
+            (self.end - self.start).saturating_add(1)
         } else {
             0
         }
@@ -132,5 +132,21 @@ impl RangeStreamAdapter {
             return Err(RangeError::NotSatisfiable(data.len() as u64));
         }
         Ok(&data[start..=end])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_byte_range_length_u64_max_no_overflow() {
+        let full = ByteRange {
+            start: 0,
+            end: u64::MAX,
+        };
+        assert_eq!(full.length(), u64::MAX);
+        assert_eq!(ByteRange { start: 5, end: 10 }.length(), 6);
+        assert_eq!(ByteRange { start: 10, end: 5 }.length(), 0);
     }
 }

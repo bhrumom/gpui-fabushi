@@ -280,6 +280,14 @@ async fn resolve_media_source(
     };
 
     if let Ok(Some((dto, _, _))) = state.db.get_media_file(val_str) {
+        let bot_uid = UserId(bot.bot_user_id as u64);
+        if !state.db.user_can_access_media(bot_uid, val_str).unwrap_or(false) {
+            return Err(bot_err(
+                StatusCode::FORBIDDEN,
+                403,
+                "Forbidden: bot does not have access to the referenced file_id",
+            ));
+        }
         return Ok(dto);
     }
 
@@ -325,13 +333,34 @@ async fn resolve_media_source(
             .filter(|s| !s.is_empty())
             .unwrap_or(default_mime)
             .to_string();
-        let bytes = resp.bytes().await.map_err(|e| {
+        let max_bytes = state.config.max_upload_bytes;
+        if let Some(cl) = resp.content_length() {
+            if cl as usize > max_bytes {
+                return Err(bot_err(
+                    StatusCode::BAD_REQUEST,
+                    400,
+                    &format!("Bad Request: remote file size ({cl} bytes) exceeds limit ({max_bytes} bytes)"),
+                ));
+            }
+        }
+        let mut bytes = Vec::new();
+        let mut resp = resp;
+        while let Some(chunk) = resp.chunk().await.map_err(|e| {
             bot_err(
                 StatusCode::BAD_REQUEST,
                 400,
                 &format!("Bad Request: failed reading remote URL: {e}"),
             )
-        })?;
+        })? {
+            if bytes.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(bot_err(
+                    StatusCode::BAD_REQUEST,
+                    400,
+                    &format!("Bad Request: remote file exceeds maximum allowed size ({max_bytes} bytes)"),
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
         let url_filename = validated
             .url
             .path_segments()
@@ -526,6 +555,13 @@ fn persist_and_broadcast_bot_message(
     let topic_id = param_i64(params, "message_thread_id")
         .filter(|&t| t > 0)
         .map(TopicId);
+    crate::routes::telegram_bot_api::enforce_bot_group_send_acl(
+        state,
+        bot,
+        target_cid,
+        &content,
+        topic_id,
+    )?;
     let markup_val = reply_markup_override.or_else(|| params.get("reply_markup"));
     let (kb_rows, reply_markup) = parse_reply_markup(markup_val);
 

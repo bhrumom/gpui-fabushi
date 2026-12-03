@@ -57,7 +57,10 @@ pub fn decide_frame_resize(
     let big_w = (original.0 as f64 * scale_big).round() as u32;
     let big_h = (original.1 as f64 * scale_big).round() as u32;
 
-    if big_w <= outer.0 && (big_h * min_visible_num <= outer.1 * min_visible_den) {
+    if big_w <= outer.0
+        && (u64::from(big_h) * u64::from(min_visible_num)
+            <= u64::from(outer.1) * u64::from(min_visible_den))
+    {
         return ExpandDecision {
             result: (big_w, big_h),
             expanding: true,
@@ -134,5 +137,17 @@ impl MediaStreamingUtilityStreaming {
 
     pub fn compute_pts(&self, pts: i64, num: i32, den: i32, duration: i64) -> i64 {
         frame_position_from_pts(pts, num, den, duration)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_decide_frame_resize_u32_max_no_overflow() {
+        let decision = decide_frame_resize((u32::MAX, u32::MAX), (100, 100), 1, 2);
+        assert!(decision.expanding);
+        assert_eq!(decision.result, (u32::MAX, u32::MAX));
     }
 }

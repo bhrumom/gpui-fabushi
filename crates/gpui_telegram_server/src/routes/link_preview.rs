@@ -222,34 +222,56 @@ fn parse_tag_attrs(tag_inner: &str) -> HashMap<String, String> {
     attrs
 }
 
-fn strip_tag_blocks(html: &str, tag_names: &[&str]) -> String {
+pub fn strip_tag_blocks(html: &str, tag_names: &[&str]) -> String {
     let mut current = html.to_string();
     for tag in tag_names {
         let open_pat = format!("<{tag}");
         let close_pat = format!("</{tag}");
-        loop {
+        let mut search_from = 0usize;
+        while search_from < current.len() {
             let lower = current.to_ascii_lowercase();
-            let Some(start) = lower.find(&open_pat) else {
+            let Some(rel_start) = lower[search_from..].find(&open_pat) else {
                 break;
             };
+            let start = search_from + rel_start;
             let after_tag = start + open_pat.len();
             if after_tag < lower.len() {
                 let next = lower.as_bytes()[after_tag];
                 if !matches!(next, b' ' | b'\t' | b'\n' | b'\r' | b'>' | b'/') {
-                    // Not actually this tag; advance by replacing opening '<' check safely
-                    break;
-                }
-            }
-            if let Some(close_rel) = lower[start..].find(&close_pat) {
-                let close_start = start + close_rel;
-                if let Some(gt_rel) = lower[close_start..].find('>') {
-                    let end = close_start + gt_rel + 1;
-                    current.replace_range(start..end, " ");
+                    search_from = after_tag;
                     continue;
                 }
             }
+            let mut close_search = after_tag;
+            let mut found_end: Option<usize> = None;
+            while close_search < lower.len() {
+                let Some(close_rel) = lower[close_search..].find(&close_pat) else {
+                    break;
+                };
+                let close_start = close_search + close_rel;
+                let after_close = close_start + close_pat.len();
+                if after_close < lower.len()
+                    && !matches!(
+                        lower.as_bytes()[after_close],
+                        b' ' | b'\t' | b'\n' | b'\r' | b'>'
+                    )
+                {
+                    close_search = after_close;
+                    continue;
+                }
+                if let Some(gt_rel) = lower[after_close..].find('>') {
+                    found_end = Some(after_close + gt_rel + 1);
+                }
+                break;
+            }
+            if let Some(end) = found_end {
+                current.replace_range(start..end, " ");
+                search_from = start + 1;
+                continue;
+            }
             if let Some(gt_rel) = lower[start..].find('>') {
                 current.replace_range(start..start + gt_rel + 1, " ");
+                search_from = start + 1;
             } else {
                 break;
             }

@@ -237,6 +237,12 @@ pub fn sign_webauthn_assertion(
             .decode(records[idx].private_key_b64.trim())
             .map_err(|e| format!("Corrupted passkey private key encoding: {e}"))?,
     );
+    if raw_sk.len() != 32 {
+        return Err(format!(
+            "Invalid P-256 passkey private key length: expected 32 bytes, got {}",
+            raw_sk.len()
+        ));
+    }
     let signing_key = SigningKey::from_bytes(raw_sk.as_slice().into())
         .map_err(|e| format!("Invalid P-256 passkey private key: {e}"))?;
 

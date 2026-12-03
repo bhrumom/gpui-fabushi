@@ -697,6 +697,8 @@ impl AppShell {
         if already_saved {
             return;
         }
+        let is_e2ee_chat = self.e2ee_state.is_secret_chat(chat_id)
+            || self.e2ee_state.is_encrypted_group(chat_id);
         let flushed_gen = self
             .session_sync
             .bump_draft_op_gen_and_clear_in_flight(chat_id);
@@ -708,6 +710,15 @@ impl AppShell {
             .insert(chat_id, text.clone());
         self.session_sync.draft_debounce_gen =
             self.session_sync.draft_debounce_gen.wrapping_add(1);
+        self.sidebar
+            .update(cx, |sb, _| sb.set_draft(chat_id, text.clone()));
+        if is_e2ee_chat {
+            // E2EE Secret Chats & Encrypted Groups NEVER persist or upload cleartext drafts.
+            self.client
+                .local_store
+                .set_draft(ChatId(chat_id as i64), None);
+            return;
+        }
         let active_topic_id = self.active_topic_id_for_chat(chat_id);
         let draft_dto = DraftDto {
             chat_id: chat_id as i64,
@@ -721,8 +732,6 @@ impl AppShell {
             ChatId(chat_id as i64),
             (!trimmed_empty).then(|| draft_dto.clone()),
         );
-        self.sidebar
-            .update(cx, |sb, _| sb.set_draft(chat_id, text.clone()));
         if let Some(fence) = self.capture_client_fence() {
             cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
                 if !fence.preflight_ui(&weak, app).await {
@@ -810,6 +819,16 @@ impl AppShell {
             .insert(chat_id, text.clone());
         self.sidebar
             .update(cx, |sb, _| sb.set_draft(chat_id, text.clone()));
+        if self.e2ee_state.is_secret_chat(chat_id) || self.e2ee_state.is_encrypted_group(chat_id) {
+            // E2EE Secret Chats & Encrypted Groups keep drafts strictly in-memory; never sync to server or SQLite.
+            self.session_sync.draft_debounce_gen =
+                self.session_sync.draft_debounce_gen.wrapping_add(1);
+            self.client
+                .local_store
+                .set_draft(ChatId(chat_id as i64), None);
+            let _ = token;
+            return;
+        }
         let active_topic_id = self.active_topic_id_for_chat(chat_id);
         let draft_dto = DraftDto {
             chat_id: chat_id as i64,
@@ -838,6 +857,8 @@ impl AppShell {
             let should_save = weak
                 .read_with(app, |shell, _| {
                     fence.is_valid(shell)
+                        && !shell.e2ee_state.is_secret_chat(chat_id)
+                        && !shell.e2ee_state.is_encrypted_group(chat_id)
                         && shell.session_sync.draft_debounce_gen == debounce_gen
                         && shell.session_sync.is_current_draft_op_gen(chat_id, op_gen)
                         && shell
@@ -2446,23 +2467,183 @@ impl AppShell {
         .detach();
     }
 
+    /// Returns `true` if `chat_id` is protected against forwarding/copying/exporting
+    /// (either via explicit `NoForwards` protection or because it is an E2EE Secret Chat).
+    pub fn is_chat_no_forwards(&self, chat_id: u64, cx: &gpui::App) -> bool {
+        self.e2ee_state.is_secret_chat(chat_id)
+            || self.stage.read(cx).is_chat_no_forwards(chat_id)
+            || self
+                .downloads_manager
+                .read(cx)
+                .is_chat_protected(Some(chat_id))
+    }
+
+    /// Returns `true` iff `sender_id` belongs to a verified trusted Hermes / Fabushi / OpenBot
+    /// system bot (the built-in official Fabushi bot or a Fabushi bot owned by the signed-in user).
+    pub fn is_trusted_hermes_sender_id(&self, sender_id: u64) -> bool {
+        use gpui_telegram_agent::fabushi_bot::OFFICIAL_DEFAULT_BOT_USER_ID;
+        use gpui_telegram_proto::miniapp_contracts::BOTFATHER_USER_ID;
+
+        if sender_id == 0 || sender_id == BOTFATHER_USER_ID as u64 {
+            return false;
+        }
+        if sender_id == OFFICIAL_DEFAULT_BOT_USER_ID as u64 {
+            return true;
+        }
+        let viewer_uid = self.session_sync.user_id;
+        if self.miniapps.fabushi_bots.iter().any(|fb| {
+            fb.bot_user_id == sender_id as i64
+                && fb.coding_agent.is_none()
+                && (fb.bot_user_id == OFFICIAL_DEFAULT_BOT_USER_ID
+                    || viewer_uid.is_some_and(|u| fb.owner_user_id == u as i64))
+        }) {
+            return true;
+        }
+        self.miniapps
+            .bot_profiles_cache
+            .values()
+            .map(|p| &p.bot)
+            .chain(self.miniapps.my_bots.iter())
+            .any(|b| {
+                b.bot_user_id == sender_id as i64
+                    && b.coding_agent.is_none()
+                    && (b.is_fabushi_bot || b.bot_user_id == OFFICIAL_DEFAULT_BOT_USER_ID)
+                    && (b.bot_user_id == OFFICIAL_DEFAULT_BOT_USER_ID
+                        || viewer_uid.is_some_and(|u| b.owner_user_id == u as i64))
+            })
+    }
+
+    /// Verifies that a privileged Hermes inline callback or slash-command click originated from a
+    /// verified trusted Hermes / Fabushi / OpenBot system sender (or local-only system card).
+    pub fn is_trusted_hermes_message_or_chat(
+        &self,
+        source_msg_id: Option<u64>,
+        active_chat: Option<u64>,
+        cx: &gpui::App,
+    ) -> bool {
+        if let Some(mid) = source_msg_id {
+            if let Some(msg) = self.stage.read(cx).messages.iter().find(|m| m.id == mid) {
+                if msg.sender_id == 0 && msg.is_local_only() {
+                    return true;
+                }
+                return self.is_trusted_hermes_sender_id(msg.sender_id);
+            }
+        }
+        active_chat.is_some_and(|cid| self.resolve_fabushi_bot_target(cid, cx).is_some())
+    }
+
     /// Dispatches Hermes inline callback commands, approvals, Talk Mode, Remote Computer, or Mini-Apps.
     pub fn execute_hermes_inline_callback(&mut self, raw_action: String, cx: &mut Context<Self>) {
+        self.execute_hermes_inline_callback_from_message(None, raw_action, cx);
+    }
+
+    /// Message-attributed entry point enforcing trusted Hermes sender identity before privileged dispatch.
+    pub fn execute_hermes_inline_callback_from_message(
+        &mut self,
+        source_msg_id: Option<u64>,
+        raw_action: String,
+        cx: &mut Context<Self>,
+    ) {
         if self.try_handle_or_swallow_apple_deep_link(&raw_action, true, cx) {
             return;
         }
         let trimmed = raw_action.trim().to_string();
         let lower = trimmed.to_ascii_lowercase();
         let lang = self.active_lang_id();
+        let active_chat = resolve_active_target_chat_id(
+            self.stage.read(cx).active_chat_id,
+            self.sidebar.read(cx).active_chat_id,
+        );
+        let trusted_hermes = self.is_trusted_hermes_message_or_chat(source_msg_id, active_chat, cx);
 
-        if matches!(
+        if parse_miniapp_uri(&trimmed).is_some() {
+            self.launch_miniapp_from_uri(&trimmed, active_chat, MiniAppLaunchMode::InlineKeyboard, cx);
+            return;
+        }
+
+        if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("url:") {
+            let url = if lower.starts_with("url:") {
+                trimmed.get(4..).unwrap_or("").trim().to_string()
+            } else {
+                trimmed.clone()
+            };
+            if active_chat.is_some_and(|cid| self.is_chat_no_forwards(cid, cx)) {
+                self.show_toast(
+                    tr_str(lang, "此会话禁止转发和复制内容", "Forwarding and copying are restricted in this chat"),
+                    2400,
+                    cx,
+                );
+                return;
+            }
+            cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
+            self.show_toast(
+                format!("{}: {}", tr_str(lang, "已复制链接", "Copied URL"), url),
+                2600,
+                cx,
+            );
+            return;
+        }
+
+        let is_open_providers = matches!(
             lower.as_str(),
             "hermes:open_ai_providers"
                 | "open_ai_providers"
                 | "action_open_ai_providers"
                 | "/providers"
                 | "/magpie"
-        ) {
+        );
+        let is_reauth_or_refresh =
+            trimmed.starts_with("hermes:reauth:") || trimmed.starts_with("hermes:refresh_provider:");
+        let is_talk_action = matches!(
+            lower.as_str(),
+            "action_talk_mode" | "talk_mode" | "talk:start" | "/talk" | "launch talk mode"
+        ) || lower.contains("talk_mode")
+            || lower.starts_with("talk:");
+        let is_computer_action = matches!(
+            lower.as_str(),
+            "action_remote_computer" | "remote_computer" | "computer:open" | "/computer" | "remote computer"
+        ) || lower.contains("remote_computer")
+            || lower.starts_with("computer:");
+        let is_privileged_rpc = lower.starts_with("approval:")
+            || lower.starts_with("/approve")
+            || lower.starts_with("/deny")
+            || lower.starts_with("hermes:");
+
+        if is_open_providers
+            || is_reauth_or_refresh
+            || is_talk_action
+            || is_computer_action
+            || is_privileged_rpc
+        {
+            if !trusted_hermes {
+                if trimmed.starts_with('/') {
+                    self.show_toast(
+                        tr_str(
+                            lang,
+                            "已阻止非信任机器人触发系统特权指令",
+                            "Blocked privileged system command from untrusted chat",
+                        ),
+                        2600,
+                        cx,
+                    );
+                } else if let Some(cid) = active_chat {
+                    let msg_id = source_msg_id.unwrap_or_else(|| {
+                        self.stage
+                            .read(cx)
+                            .messages
+                            .iter()
+                            .rev()
+                            .find(|m| !m.is_outgoing())
+                            .map(|m| m.id)
+                            .unwrap_or(0)
+                    });
+                    self.dispatch_real_bot_callback(cid, msg_id, trimmed, cx);
+                }
+                return;
+            }
+        }
+
+        if is_open_providers {
             self.open_ai_providers_settings(cx);
             return;
         }
@@ -2477,56 +2658,18 @@ impl AppShell {
             return;
         }
 
-        if matches!(
-            lower.as_str(),
-            "action_talk_mode" | "talk_mode" | "talk:start" | "/talk" | "launch talk mode"
-        ) || lower.contains("talk_mode")
-            || lower.starts_with("talk:")
-        {
+        if is_talk_action {
             self.nav_rail.update(cx, |r, _| r.set_active_destination(NavDestination::TalkMode));
             self.start_ai_talk_mode_session(false, cx);
             return;
         }
 
-        if matches!(
-            lower.as_str(),
-            "action_remote_computer" | "remote_computer" | "computer:open" | "/computer" | "remote computer"
-        ) || lower.contains("remote_computer")
-            || lower.starts_with("computer:")
-        {
+        if is_computer_action {
             self.nav_rail.update(cx, |r, _| r.set_active_destination(NavDestination::RemoteComputer));
             self.open_remote_computers_hub(cx);
             return;
         }
 
-        if parse_miniapp_uri(&trimmed).is_some() {
-            let active_chat = resolve_active_target_chat_id(
-                self.stage.read(cx).active_chat_id,
-                self.sidebar.read(cx).active_chat_id,
-            );
-            self.launch_miniapp_from_uri(&trimmed, active_chat, MiniAppLaunchMode::InlineKeyboard, cx);
-            return;
-        }
-
-        if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("url:") {
-            let url = if lower.starts_with("url:") {
-                trimmed.get(4..).unwrap_or("").trim().to_string()
-            } else {
-                trimmed.clone()
-            };
-            cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
-            self.show_toast(
-                format!("{}: {}", tr_str(lang, "已复制链接", "Copied URL"), url),
-                2600,
-                cx,
-            );
-            return;
-        }
-
-        let active_chat = resolve_active_target_chat_id(
-            self.stage.read(cx).active_chat_id,
-            self.sidebar.read(cx).active_chat_id,
-        );
         let bot_id = self.active_chat_bot_id(cx).or_else(|| {
             active_chat.and_then(|cid| {
                 self.session_sync
@@ -2538,11 +2681,7 @@ impl AppShell {
         });
         let session_id = self.rtc_talk.active_talk_session_id.clone();
 
-        if lower.starts_with("approval:")
-            || lower.starts_with("/approve")
-            || lower.starts_with("/deny")
-            || lower.starts_with("hermes:")
-        {
+        if is_privileged_rpc {
             let Some(call_fence) = self.capture_client_fence() else {
                 return;
             };
@@ -2643,15 +2782,16 @@ impl AppShell {
         if trimmed.starts_with('/') {
             self.append_non_composer_outgoing_text(trimmed, cx);
         } else if let Some(cid) = active_chat {
-            let msg_id = self
-                .stage
-                .read(cx)
-                .messages
-                .iter()
-                .rev()
-                .find(|m| !m.is_outgoing())
-                .map(|m| m.id)
-                .unwrap_or(0);
+            let msg_id = source_msg_id.unwrap_or_else(|| {
+                self.stage
+                    .read(cx)
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|m| !m.is_outgoing())
+                    .map(|m| m.id)
+                    .unwrap_or(0)
+            });
             self.dispatch_real_bot_callback(cid, msg_id, trimmed, cx);
         }
     }
@@ -2676,7 +2816,7 @@ impl AppShell {
             (reply_req, edit_req, fwd_ids, del_ids, pin_req, tr_id, poll_vote, react_reqs),
             (voice_play, video_note_play, dl_req, drops, open_prof),
             (clear_hist, export_chat, toggle_mute, change_wallpaper, toggle_pin_chat, set_ttl_secs, toggle_block_peer, delete_or_leave_chat),
-            (bot_act, bot_btn_act, open_html_widget),
+            (bot_act, bot_act_msg_id, bot_btn_act, open_html_widget),
         ) = self.stage.update(cx, |st, _| {
             (
                 (mem::take(&mut st.pending_call_request), mem::take(&mut st.pending_video_call)),
@@ -2710,6 +2850,7 @@ impl AppShell {
                 ),
                 (
                     st.pending_bot_action.take(),
+                    st.pending_bot_action_msg_id.take(),
                     st.pending_bot_button_action.take(),
                     st.pending_open_html_widget.take(),
                 ),
@@ -2790,16 +2931,53 @@ impl AppShell {
                 )
             {
                 let trimmed = url.trim();
-                let is_http = trimmed.starts_with("http://") || trimmed.starts_with("https://");
-                if is_http
-                    && self.preferences.browser.open_links_in_builtin_browser
-                    && !open_url_external
-                {
-                    self.open_url_in_builtin_browser(trimmed, cx);
+                let lower = trimmed.to_ascii_lowercase();
+                let is_http = lower.starts_with("http://") || lower.starts_with("https://");
+                if is_http {
+                    match crate::views::app_shell::provider_reauth::validate_external_browser_url(
+                        trimmed,
+                    ) {
+                        Ok(validated_url) => {
+                            if self.preferences.browser.open_links_in_builtin_browser
+                                && !open_url_external
+                            {
+                                self.open_url_in_builtin_browser(&validated_url, cx);
+                            } else {
+                                if !active_chat.is_some_and(|cid| self.is_chat_no_forwards(cid, cx))
+                                {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        validated_url.clone(),
+                                    ));
+                                }
+                                let _ = crate::views::app_shell::provider_reauth::open_external_url_in_system_browser(&validated_url);
+                                self.show_toast(
+                                    format!(
+                                        "{}: {}",
+                                        tr_str(lang, "已打开链接", "Opened URL"),
+                                        validated_url
+                                    ),
+                                    2400,
+                                    cx,
+                                );
+                            }
+                        }
+                        Err(_) => {
+                            self.show_toast(
+                                tr_str(lang, "已阻止不安全的链接", "Blocked unsafe URL"),
+                                2400,
+                                cx,
+                            );
+                        }
+                    }
+                } else if trimmed.chars().any(|c| c.is_control()) {
+                    self.show_toast(
+                        tr_str(lang, "已阻止不安全的链接", "Blocked unsafe URL"),
+                        2400,
+                        cx,
+                    );
                 } else {
-                    cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
-                    if is_http {
-                        let _ = crate::views::app_shell::provider_reauth::open_external_url_in_system_browser(trimmed);
+                    if !active_chat.is_some_and(|cid| self.is_chat_no_forwards(cid, cx)) {
+                        cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
                     }
                     self.show_toast(
                         format!("{}: {}", tr_str(lang, "已打开链接", "Opened URL"), url),
@@ -3790,8 +3968,26 @@ impl AppShell {
             self.open_modal_dialog(tr_str(lang, "清空聊天记录", "Clear History"), ModalDialogKind::ClearChatHistory { peer_name }, 390.0, 250.0, cx);
         }
         if export_chat {
-            let chat_title = self.stage.read(cx).chat_title.clone();
-            self.open_modal_dialog(tr_str(lang, "导出聊天", "Export Chat"), ModalDialogKind::ExportData { chat_title }, 400.0, 320.0, cx);
+            if active_chat.is_some_and(|cid| self.is_chat_no_forwards(cid, cx)) {
+                self.show_toast(
+                    tr_str(
+                        lang,
+                        "此会话禁止导出和转发内容",
+                        "Chat export is disabled for content-protected chats",
+                    ),
+                    2600,
+                    cx,
+                );
+            } else {
+                let chat_title = self.stage.read(cx).chat_title.clone();
+                self.open_modal_dialog(
+                    tr_str(lang, "导出聊天", "Export Chat"),
+                    ModalDialogKind::ExportData { chat_title },
+                    400.0,
+                    320.0,
+                    cx,
+                );
+            }
         }
         if let (true, Some(cid)) = (toggle_mute, active_chat) {
             toggle_chat_dialog_flag(self, cid, false, lang, cx);
@@ -4381,7 +4577,7 @@ impl AppShell {
             }
         }
         if let Some(act) = bot_act {
-            self.execute_hermes_inline_callback(act, cx);
+            self.execute_hermes_inline_callback_from_message(bot_act_msg_id, act, cx);
         }
         if let Some((btn_msg_id, btn)) = bot_btn_act {
             self.handle_stage_bot_button(btn_msg_id, btn, cx);

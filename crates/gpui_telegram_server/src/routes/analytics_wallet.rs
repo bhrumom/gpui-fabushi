@@ -552,7 +552,17 @@ fn render_chat_export_html(payload: &Value) -> String {
 }
 
 pub async fn chat_export(auth: AuthBearer, State(state): State<Arc<AppState>>, Path(chat_id): Path<i64>, Query(q): Query<HashMap<String, String>>) -> Response {
-    if let Err(r) = check_active_membership(&state, ChatId(chat_id), auth.user_id) { return r; }
+    let (chat, _, _) = match check_active_membership(&state, ChatId(chat_id), auth.user_id) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    if (chat.flags & gpui_telegram_core::types::ChatFlags::BIT_NO_FORWARDS) != 0 {
+        return err_resp(
+            StatusCode::FORBIDDEN,
+            "chat_forwards_restricted",
+            "Exporting chat history is disabled for protected (no_forwards) chats",
+        );
+    }
     crate::routes::enforce_ttl_expiry(&state).await;
     let limit = q.get("limit").and_then(|s| s.parse::<u32>().ok()).unwrap_or(500).clamp(1, 5000);
     let format = q

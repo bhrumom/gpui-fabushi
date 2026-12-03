@@ -247,8 +247,34 @@ pub async fn chats_list_clean(auth: AuthBearer, State(state): State<Arc<AppState
         let peer_user_id = peer.as_ref().map(|u| u.user_id.0);
         let peer_username = peer.as_ref().and_then(|u| u.username.clone());
         let peer_display_name = peer.as_ref().map(format_peer_display_name);
-        let peer_phone = peer.as_ref().and_then(|u| u.phone.clone());
-        let peer_bio = peer.as_ref().and_then(|u| u.bio.clone());
+        let peer_phone = peer.as_ref().and_then(|u| {
+            if u.is_bot
+                || crate::routes::privacy::evaluate_privacy_rule(
+                    &state.db,
+                    u.user_id,
+                    auth.user_id,
+                    crate::routes::privacy::PrivacyCategory::Phone,
+                )
+            {
+                u.phone.clone()
+            } else {
+                None
+            }
+        });
+        let peer_bio = peer.as_ref().and_then(|u| {
+            if u.is_bot
+                || crate::routes::privacy::evaluate_privacy_rule(
+                    &state.db,
+                    u.user_id,
+                    auth.user_id,
+                    crate::routes::privacy::PrivacyCategory::Bio,
+                )
+            {
+                u.bio.clone()
+            } else {
+                None
+            }
+        });
         let is_blocked = peer
             .as_ref()
             .and_then(|u| state.db.is_user_blocked(auth.user_id, u.user_id).ok())
@@ -632,8 +658,34 @@ pub(crate) fn chat_detail_json(state: &AppState, user_id: UserId, chat: &ChatRec
     let peer_user_id = peer.as_ref().map(|u| u.user_id.0);
     let peer_username = peer.as_ref().and_then(|u| u.username.clone());
     let peer_display_name = peer.as_ref().map(format_peer_display_name);
-    let peer_phone = peer.as_ref().and_then(|u| u.phone.clone());
-    let peer_bio = peer.as_ref().and_then(|u| u.bio.clone());
+    let peer_phone = peer.as_ref().and_then(|u| {
+        if u.is_bot
+            || crate::routes::privacy::evaluate_privacy_rule(
+                &state.db,
+                u.user_id,
+                user_id,
+                crate::routes::privacy::PrivacyCategory::Phone,
+            )
+        {
+            u.phone.clone()
+        } else {
+            None
+        }
+    });
+    let peer_bio = peer.as_ref().and_then(|u| {
+        if u.is_bot
+            || crate::routes::privacy::evaluate_privacy_rule(
+                &state.db,
+                u.user_id,
+                user_id,
+                crate::routes::privacy::PrivacyCategory::Bio,
+            )
+        {
+            u.bio.clone()
+        } else {
+            None
+        }
+    });
     let is_blocked = peer
         .as_ref()
         .and_then(|u| state.db.is_user_blocked(user_id, u.user_id).ok())

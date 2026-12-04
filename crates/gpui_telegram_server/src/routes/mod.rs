@@ -18,6 +18,7 @@ pub mod creator_bot;
 pub mod devices;
 pub mod e2ee;
 pub mod hermes;
+pub mod hermes_opencode;
 pub mod im_parity;
 pub mod integrations_api;
 pub mod link_preview;

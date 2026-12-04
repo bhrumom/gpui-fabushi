@@ -318,6 +318,7 @@ pub struct AppState {
     pub oauth_attempts: Arc<magpie_gateway::OAuthAttemptManager>,
     pub wellknown_registry: Arc<magpie_gateway::WellKnownRegistry>,
     pub integrations_runtime: Arc<crate::routes::integrations_api::IntegrationsRuntime>,
+    pub opencode_runtime: Arc<crate::routes::hermes_opencode::OpenCodeHttpRuntime>,
     _orca_temp_dir: Option<Arc<tempfile::TempDir>>,
 }
 
@@ -1224,6 +1225,14 @@ impl AppState {
         let wellknown_registry = Arc::new(magpie_gateway::WellKnownRegistry::new(Some(
             wellknown_cache_dir,
         )));
+        let opencode_data_root = if config.is_in_memory() {
+            orca_root.join("opencode")
+        } else {
+            std::path::PathBuf::from(&config.media_storage_path).join("opencode")
+        };
+        let opencode_runtime = Arc::new(
+            crate::routes::hermes_opencode::OpenCodeHttpRuntime::new(opencode_data_root),
+        );
         let started_at = std::time::Instant::now();
         Ok(Self {
             _shutdown_guard,
@@ -1295,6 +1304,7 @@ impl AppState {
             oauth_attempts,
             wellknown_registry,
             integrations_runtime,
+            opencode_runtime,
             _orca_temp_dir,
         })
     }
@@ -1598,6 +1608,7 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
         .merge(routes::link_preview::router())
         .merge(routes::billing::router())
         .merge(routes::integrations_api::router())
+        .merge(routes::hermes_opencode::router())
         .merge(routes::magpie_api::inference_router())
         // --- Public Routes ---
         .route("/health", get(health_check))
@@ -1837,7 +1848,7 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
         .route("/api/v1/fabushi/sessions/{id}/branch", post(routes::hermes::hermes_session_branch))
         .route("/api/v1/fabushi/sessions/{id}/compress", post(routes::hermes::hermes_session_compress))
         .route("/api/v1/fabushi/sessions/{id}/undo", post(routes::hermes::hermes_session_undo))
-        .route("/api/v1/fabushi/sessions/{id}/export", post(routes::hermes::hermes_session_export))
+        .route("/api/v1/fabushi/sessions/{id}/export", get(routes::hermes_opencode::session_export_get).post(routes::hermes::hermes_session_export))
         .route("/api/v1/fabushi/memory", get(routes::hermes::hermes_memory_get).put(routes::hermes::hermes_memory_put))
         .route("/api/v1/fabushi/memory/action", post(routes::hermes::hermes_memory_action))
         .route("/api/v1/fabushi/soul", get(routes::hermes::hermes_soul_get).put(routes::hermes::hermes_soul_put))
@@ -1888,7 +1899,7 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
         .route("/api/v1/hermes/sessions/{id}/branch", post(routes::hermes::hermes_session_branch))
         .route("/api/v1/hermes/sessions/{id}/compress", post(routes::hermes::hermes_session_compress))
         .route("/api/v1/hermes/sessions/{id}/undo", post(routes::hermes::hermes_session_undo))
-        .route("/api/v1/hermes/sessions/{id}/export", post(routes::hermes::hermes_session_export))
+        .route("/api/v1/hermes/sessions/{id}/export", get(routes::hermes_opencode::session_export_get).post(routes::hermes::hermes_session_export))
         .route("/api/v1/hermes/memory", get(routes::hermes::hermes_memory_get).put(routes::hermes::hermes_memory_put))
         .route("/api/v1/hermes/memory/action", post(routes::hermes::hermes_memory_action))
         .route("/api/v1/hermes/soul", get(routes::hermes::hermes_soul_get).put(routes::hermes::hermes_soul_put))

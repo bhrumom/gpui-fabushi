@@ -1028,6 +1028,7 @@ pub fn redact_secrets(input: &str) -> (String, usize) {
 
         // 2. Redact known token prefixes inside arbitrary prose/code
         for prefix in [
+            "fb_sk_",
             "sk-ant-",
             "sk-proj-",
             "sk-",
@@ -1834,7 +1835,8 @@ impl ValueBoundApprovalLedger {
 }
 
 /// Unified security facade combining `DangerRule` table, `ApprovalQueue`, `TirPolicy`,
-/// `AutoReviewPolicy`, `ValueBoundApprovalLedger`, and injection scanner.
+/// `AutoReviewPolicy`, `ValueBoundApprovalLedger`, OpenCode wildcard `PermissionPolicyEngine`,
+/// and injection scanner.
 #[derive(Debug, Clone)]
 pub struct SecurityEngine {
     pub rules: Vec<DangerRule>,
@@ -1842,6 +1844,7 @@ pub struct SecurityEngine {
     pub tir_policy: TirPolicy,
     pub auto_review: AutoReviewPolicy,
     pub value_bound_ledger: ValueBoundApprovalLedger,
+    pub permission_policy: crate::opencode::permissions::PermissionPolicyEngine,
 }
 
 impl SecurityEngine {
@@ -1852,6 +1855,7 @@ impl SecurityEngine {
             tir_policy: TirPolicy::for_workspace(workspace_root),
             auto_review: AutoReviewPolicy::default(),
             value_bound_ledger: ValueBoundApprovalLedger::new(),
+            permission_policy: crate::opencode::permissions::PermissionPolicyEngine::new(),
         }
     }
 
@@ -1882,6 +1886,68 @@ impl SecurityEngine {
 
     pub fn scan_output(&self, text: &str) -> InjectionScanResult {
         scan_content_for_injection(text)
+    }
+
+    /// Evaluates `(action, resource)` against the composable `override`/`fallback` wildcard
+    /// permission algebra with explicit [`crate::opencode::permissions::EvaluateOptions`].
+    pub fn evaluate_permission(
+        &self,
+        session_id: &str,
+        action: &str,
+        resource: &str,
+        opts: crate::opencode::permissions::EvaluateOptions,
+    ) -> crate::opencode::permissions::PermissionEvaluation {
+        self.permission_policy
+            .evaluate_for_session(session_id, action, resource, opts)
+    }
+
+    /// Evaluates `(action, resource)` honoring the project's `auto_accept` toggle and
+    /// non-bypassable `required: true` floor.
+    pub fn evaluate_permission_for_project(
+        &self,
+        project_id: &str,
+        session_id: &str,
+        action: &str,
+        resource: &str,
+        required: bool,
+    ) -> crate::opencode::permissions::PermissionEvaluation {
+        self.permission_policy
+            .evaluate_for_project(project_id, session_id, action, resource, required)
+    }
+
+    /// Sets per-project client-local `⇧⌘A` Auto-Accept toggle.
+    pub fn set_project_auto_accept(&mut self, project_id: impl Into<String>, enabled: bool) {
+        self.permission_policy.auto_accept.set_project(project_id, enabled);
+    }
+
+    /// Returns whether client-local Auto-Accept is active for `project_id`.
+    pub fn is_project_auto_accept(&self, project_id: &str) -> bool {
+        self.permission_policy.auto_accept.is_enabled(project_id)
+    }
+
+    /// Applies an interactive `once` / `always` / `reject` (with inline guidance) permission reply.
+    pub fn apply_permission_reply(
+        &mut self,
+        session_id: &str,
+        reply: crate::opencode::permissions::PermissionReplyRequest,
+    ) -> crate::opencode::permissions::PermissionReplyOutcome {
+        self.permission_policy.apply_reply(session_id, reply)
+    }
+
+    /// Records a tool call into the per-session 3x Doom-Loop detector.
+    pub fn record_tool_call_doom_loop(
+        &mut self,
+        session_id: &str,
+        tool_name: &str,
+        input: &Value,
+    ) -> crate::opencode::permissions::DoomLoopStatus {
+        self.permission_policy
+            .record_tool_call(session_id, tool_name, input)
+    }
+
+    /// Resets the per-session Doom-Loop streak after explicit user confirmation.
+    pub fn reset_doom_loop(&mut self, session_id: &str) {
+        self.permission_policy.reset_doom_loop(session_id);
     }
 }
 

@@ -3907,7 +3907,7 @@ impl HermesEngine {
         let started_inst = std::time::Instant::now();
         let compaction_id = format!("cmp_{}", Uuid::new_v4().simple());
 
-        let ctx_msgs: Vec<ContextMessage> = history_records
+        let mut ctx_msgs: Vec<ContextMessage> = history_records
             .iter()
             .map(|m| ContextMessage {
                 role: m.role.clone(),
@@ -3926,6 +3926,38 @@ impl HermesEngine {
         if comp_cfg.trigger_ratio <= 0.0 || comp_cfg.trigger_ratio > 1.0 {
             comp_cfg.trigger_ratio = CONTEXT_COMPACTION_THRESHOLD;
         }
+
+        // OpenCode Stage 1 stale tool-output pruning pass ahead of full LLM compaction (`OC-F24`).
+        let pruner_trigger = ((comp_cfg.context_window_tokens as f64)
+            * f64::from(comp_cfg.trigger_ratio))
+        .round()
+        .max(1_024.0) as usize;
+        let pruner = crate::opencode::tool_io::ContextPruner::new(
+            crate::opencode::tool_io::ContextPrunerConfig {
+                compaction_trigger_tokens: pruner_trigger,
+                ..Default::default()
+            },
+        );
+        let mut prunable: Vec<crate::opencode::tool_io::PrunableMessage> = ctx_msgs
+            .iter()
+            .enumerate()
+            .map(|(i, m)| crate::opencode::tool_io::PrunableMessage {
+                id: i.to_string(),
+                role: m.role.clone(),
+                tool_name: m.tool_name.clone(),
+                content: m.content.clone(),
+                already_pruned: false,
+            })
+            .collect();
+        let prune_report = pruner.prune_stale_tool_outputs(&mut prunable);
+        if prune_report.stage1_pruned_count > 0 {
+            for (dst, src) in ctx_msgs.iter_mut().zip(prunable.into_iter()) {
+                if src.already_pruned {
+                    dst.content = src.content;
+                }
+            }
+        }
+
         let compressor = ContextCompressor::new(comp_cfg);
 
         let Some(part) = compressor.partition(&ctx_msgs, force) else {

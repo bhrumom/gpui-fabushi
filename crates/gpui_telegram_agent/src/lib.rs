@@ -5,6 +5,7 @@ pub mod fabushi_bot;
 pub mod hermes;
 pub mod mcp;
 pub mod multi_agent;
+pub mod opencode;
 pub mod talk;
 pub mod tasks;
 pub mod wallet;

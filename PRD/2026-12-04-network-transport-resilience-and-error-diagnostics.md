@@ -68,3 +68,44 @@
    - 推送 `main` 与 `v2.2.6` 到 `bhrumom`，跟踪 GitHub Actions（`GPUI Telegram Turbo CI` 与 `GPUI Telegram Release Packaging`）全部通过。
 3. **完成后文档更新**：
    - 在本 PRD 中补充实施与 CI 验证过程中遇到的问题、解决过程及最终发布记录。
+
+## 5. 实施、CI 排障与发布记录（已完成）
+
+### 5.1 遇到的全部问题与解决方法
+
+1. **线上故障根因定位（未改动本地环境）**
+   - **现象**：桌面端访问 `https://chatgpt.com/backend-api/codex/responses` 报 `Provider transport error: HTTP request to ... failed: error sending request for url (...resp…)`。
+   - **根因**：本机 `v2rayN`（`sing-box`）仅开启 IPv4 TUN（`utun6 = 172.18.0.1/30`，`EnableIPv6Address = false`）且未开启系统代理；本机 Wi-Fi 具备公网 IPv6 且 DNS 将 IPv6 排在 IPv4 前，TCP 三次握手通过物理网卡 IPv6 建连成功后，在 TLS ClientHello 阶段触发直连链路 `Connection reset by peer (os error 54)`，Happy Eyeballs 不会再回退 IPv4。同时 `reqwest::Error` 的 `Display` 未展开底层 `source()` 链且前端 240 字符硬截断掩盖了根因。
+   - **解决**：
+     - 在 `magpie_gateway::http_proxy` 实现 `PreferredIpDnsResolver`（默认 `IpPreference::Ipv4First`，保留全部 IPv6 地址供 Happy Eyeballs 兜底，支持 `FABUSHI_IP_PREFERENCE` 覆盖），挂载至所有 `build_proxy_aware_http_client*` 入口及自更新器 `updater.rs`。
+     - 在 `ProviderRouter` 中增加预响应网络故障自愈重试（自动刷新系统代理缓存/连接池，并在无代理直连模式下切用反向 IP 协议族客户端重试 1 次）。
+     - 统一新增 `format_reqwest_error_chain` + `redact_url_query_secrets`，全链路展开去重后的 `Error::source()` 根因并脱敏 URL query 密钥；将桌面端报错卡片详情截断上限由 `240` 放宽至 `1000` 字符，并补齐底层网络/TLS 分类关键词。
+     - 远程并行提交 `8efe023e` 在此基础上进一步补充了 macOS 原生 CFNetwork PAC/代理读取、login-shell 代理、原生根证书与多路容灾。
+
+2. **CI 阶段暴露的原有未提交代码编译错误（5 处）**
+   - **问题**：随分支一同提交的原有未提交浏览器改动在 Windows/Linux CI 中报 5 处编译错误：`engine_surface.rs:1619` 对 `Option<HostDisplay>` 直接访问 `.host`；`workspace.rs:5038` 将枚举 `ChromeImportProbe` 当作结构体访问 `.cookie_db_path`；`workspace.rs:5066/5069/5070` 未限定 `bot_browser::SameSitePolicy`。
+   - **解决**：提交 `f1404622` 改为 `.map(|h| h.host).unwrap_or_else(...)`、对 `ChromeImportProbe::{Available, PermissionDeniedTcc, NotFound}` 进行穷尽匹配，并补全 `bot_browser::SameSitePolicy` 限定路径。
+
+3. **`bot-browser` 单元测试与新增白屏刷新重生逻辑冲突**
+   - **问题**：Linux Nextest 中 `backend::native_viewport_tests::cef_host_respawn_tab_reload_escalation_and_ui_viewport_protection` 在 `backend.rs:3223` 失败，因为原有改动在 `host.rs` 新增了 `unpainted_non_blank`（0 帧非空白页刷新立即 respawn），而旧测试在 0 帧状态下断言首次刷新不 respawn。
+   - **解决**：提交 `5a1f3cb5` 拆分为 `6a`（验证 0 帧非空白页首次刷新立即 `respawn_tab`）与 `6b`（先通过 `push_bgra` 渲染 1 帧模拟健康页，再验证首次原生刷新 + 二次无新帧升级 `respawn_tab`），随后 Linux Nextest 全部通过。
+
+4. **Release 打包阶段三端 CEF Browser Engine 编译失败**
+   - **问题**：`apps/browser-engine/src/engine/extensions.rs:575` 调用 `TabLifeSpanHandler::new` 仅传 5 个参数，遗漏了弹窗接管改动新增的 4 个参数，导致 macOS/Linux/Windows 三个 CEF Engine 打包 job 失败。
+   - **解决**：提交 `3aa4cd0d` 补齐 `self.events.clone(), None, None, None` 四个参数并更新 `v2.2.6` 标签重跑 Release 流水线。
+
+### 5.2 最终验证与发布结果
+
+- **核心提交链**：
+  - `a0fbd036`：`release(v2.2.6): adaptive dual-stack HTTP transport, full error diagnostics, OAuth popups & macOS passkey bridge`
+  - `f1404622`：`fix(browser): unwrap host_display option, match ChromeImportProbe variants, and qualify SameSitePolicy`
+  - `5a1f3cb5`：`test(bot-browser): cover unpainted reload respawn and paint frame before healthy reload test`
+  - `8efe023e`：`fix(transport,proxy): add macOS native CFNetwork PAC/proxy, login-shell proxy, native roots, multi-route failover & Codex token disk reload for v2.2.6`
+  - `3aa4cd0d`：`fix(browser-engine): pass missing TabLifeSpanHandler::new arguments in extensions.rs`（`tag: v2.2.6`）
+- **自动化测试与部署**：
+  - Linux Nextest 核心测试套件全部通过（`460/460`、`51/51`、`6/6`、`70/70`，覆盖 `magpie_gateway`、`gpui_telegram_agent`、`bot-browser`、`openbot_runtime` 等，零新增失败；仅存 1 条 `v2.2.5` 基线已有旧测试 `hermes_desktop_bugfix_tests:1757`）。
+  - `Deploy Backend Server to Cloud VM`（run `47315914561`）：**成功**。
+- **正式发布 (`v2.2.6`)**：
+  - 流水线 `GPUI Telegram Release Packaging`（run `47317825799`）：**9/9 任务全部成功**（macOS arm64 签名公证 + DMG 校验、Windows x86_64 安装包与便携版、Linux x86_64 归档、三端 OpenCode CEF 156 Browser Engine 与 `browser-engine-index.json`、`Verify Assets & Publish GitHub Release`）。
+  - Release 链接：`https://github.com/bhrumom/gpui-telegram/releases/tag/v2.2.6`（`isDraft: false`，发布于 `2026-12-04T11:52:59Z`，共 21 个构建资产）。
+

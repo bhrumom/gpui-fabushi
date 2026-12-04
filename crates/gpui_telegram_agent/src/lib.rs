@@ -10,8 +10,9 @@ pub mod talk;
 pub mod tasks;
 pub mod wallet;
 
-/// Canonical unified Fabushi Agent facade combining the multi-bot host (`fabushi_bot`)
-/// and the embedded pure-Rust agent execution runtime (`hermes`).
+/// Canonical unified Fabushi Agent facade combining the multi-bot host (`fabushi_bot`),
+/// the embedded pure-Rust agent execution runtime (`hermes`), and the absorbed pure-Rust
+/// agentic capabilities (`opencode`).
 pub mod fabushi {
     pub use crate::fabushi_bot::*;
     pub use crate::hermes::state_db::HermesStateStore as FabushiStateStore;
@@ -20,7 +21,8 @@ pub mod fabushi {
     };
     pub use crate::hermes::browser_session::{
         forward_events_to_mpsc, BrowserAutomationEvent, BrowserAutomationSession,
-        BrowserSessionConfig, BrowserSessionRegistry, StepGateInfo, TakeoverOutcome,
+        BrowserSafetyPolicy, BrowserSessionConfig, BrowserSessionRegistry, StepGateInfo,
+        TakeoverOutcome,
     };
     pub use crate::hermes::commands::{CommandDistilledScriptResult, CommandUiEffect};
     pub use crate::hermes::{
@@ -30,6 +32,9 @@ pub mod fabushi {
         HermesTurnResult as FabushiTurnResult, MessageQueueManager, QueuedMessage,
         RecordedToolStep, SessionRuntimeSettings,
     };
+    pub use crate::mcp::{register_reverse_mcp_bridge_tools, McpRuntimeBridge};
+    pub use crate::opencode::tool_io::ToolOutputSpiller as ToolOutputSpooler;
+    pub use crate::opencode::*;
     pub use bot_browser::{BrowserControlGate, BrowserControlMode};
     pub type FabushiAgentHost = crate::fabushi_bot::FabushiBotHost;
 }

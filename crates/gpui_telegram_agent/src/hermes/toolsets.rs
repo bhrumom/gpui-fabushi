@@ -1,6 +1,16 @@
 use crate::computer::{ComputerCloudProvider, ComputerLeaseBroker};
 use crate::mcp::{McpRegistry, ToolPermissionDock, ToolRiskLevel};
 use crate::multi_agent::GroupWorkspaceBridge;
+use crate::opencode::agents_config::{
+    AgentMode, BlockedError, DEFAULT_PLAN_REL_DIR, check_plan_mode_action, explore_mode_rules,
+};
+use crate::opencode::mcp_bridge::{McpCall, ReverseMcpBridge};
+use crate::opencode::permissions::{
+    EvaluateOptions, PermissionEffect, evaluate_permission_policy,
+};
+use crate::opencode::tool_io::{
+    ToolInputRepair, ToolOutputSpiller, format_tool_repair_feedback,
+};
 use crate::talk::TalkCoordinator;
 use mahayana_host_runtime::agents::agent_messaging::{
     SAND_CREATE_AGENT_TOOL_NAME, SAND_SEND_TO_AGENT_TOOL_NAME, SAND_UPDATE_AGENT_TOOL_NAME,
@@ -917,11 +927,17 @@ pub struct HermesToolContext {
     pub browser_ai_guards: Option<super::browser_session::TurnBrowserGuardMap>,
     pub terminal_backend: TerminalBackendConfig,
     pub watch_runtime: Option<Arc<WatchRuntime>>,
+    pub agent_mode: AgentMode,
+    pub plan_dir: PathBuf,
+    pub tool_output_spiller: Option<Arc<ToolOutputSpiller>>,
+    pub reverse_mcp_bridge: Option<Arc<ReverseMcpBridge>>,
 }
 
 impl HermesToolContext {
     pub fn new(workspace_root: impl Into<PathBuf>) -> Self {
         let root = workspace_root.into();
+        let plan_dir = root.join(DEFAULT_PLAN_REL_DIR);
+        let default_spiller = Arc::new(ToolOutputSpiller::new(root.join(".fabushi")));
         let http_client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(20))
             .user_agent("gpui_telegram_hermes/1.0")
@@ -963,7 +979,31 @@ impl HermesToolContext {
             browser_ai_guards: None,
             terminal_backend: TerminalBackendConfig::default(),
             watch_runtime: None,
+            agent_mode: AgentMode::Build,
+            plan_dir,
+            tool_output_spiller: Some(default_spiller),
+            reverse_mcp_bridge: None,
         }
+    }
+
+    pub fn with_agent_mode(mut self, mode: AgentMode) -> Self {
+        self.agent_mode = mode;
+        self
+    }
+
+    pub fn with_plan_dir(mut self, plan_dir: impl Into<PathBuf>) -> Self {
+        self.plan_dir = plan_dir.into();
+        self
+    }
+
+    pub fn with_tool_output_spiller(mut self, spiller: Arc<ToolOutputSpiller>) -> Self {
+        self.tool_output_spiller = Some(spiller);
+        self
+    }
+
+    pub fn with_reverse_mcp_bridge(mut self, bridge: Arc<ReverseMcpBridge>) -> Self {
+        self.reverse_mcp_bridge = Some(bridge);
+        self
     }
 
     pub fn with_session(mut self, session_id: impl Into<String>, turn_index: u64) -> Self {
@@ -3346,8 +3386,145 @@ pub fn find_tool_spec(name: &str) -> Option<HermesToolSpec> {
     all_builtin_tool_specs().into_iter().find(|s| s.name == name)
 }
 
-/// Central tool dispatch engine enforcing enablement, cancellation, TIR checks, and routing.
+/// Central tool dispatch engine enforcing enablement, cancellation, agent-mode Plan/Explore guards,
+/// schema-guided input repair, TIR checks, reverse desktop MCP routing, and bounded output spilling.
 pub struct HermesToolExecutor;
+
+fn extract_tool_resource(ctx: &HermesToolContext, args: &Value) -> String {
+    let raw = args
+        .get("path")
+        .or_else(|| args.get("file_path"))
+        .or_else(|| args.get("target"))
+        .or_else(|| args.get("destination"))
+        .or_else(|| args.get("directory"))
+        .or_else(|| args.get("cwd"))
+        .or_else(|| args.get("command"))
+        .or_else(|| args.get("url"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(raw) = raw else {
+        return "*".to_string();
+    };
+    let clean = raw.trim_start_matches("./").replace('\\', "/");
+    if !clean.starts_with('/') && !clean.contains("://") {
+        let joined = ctx.workspace_root.join(&clean);
+        if joined.starts_with(&ctx.plan_dir) {
+            return joined.to_string_lossy().replace('\\', "/");
+        }
+    }
+    clean
+}
+
+fn map_tool_to_opencode_action(tool_name: &str, is_read_only: bool) -> &'static str {
+    match tool_name {
+        "read_file" | "view_file" | "open_file" | "open_diff" => "read",
+        "search_files" | "grep" => "grep",
+        "glob" | "find_files" => "glob",
+        "list_dir" | "list_files" => "list",
+        "write_file" | "create_directory" | "mkdir" => "write",
+        "patch" => "patch",
+        "edit_file" | "delete_file" | "move_file" | "rename_file" | "workspace_rollback" => "edit",
+        "terminal" | "execute_code" | "shell" | "bash" | "open_terminal" => "bash",
+        _ if is_read_only => "read",
+        _ => "write",
+    }
+}
+
+fn enforce_agent_mode_guard(
+    ctx: &HermesToolContext,
+    tool_name: &str,
+    is_read_only: bool,
+    args: &Value,
+) -> std::result::Result<(), String> {
+    match ctx.agent_mode {
+        AgentMode::Build => Ok(()),
+        AgentMode::Plan => {
+            if is_read_only
+                || matches!(
+                    tool_name,
+                    "plan_create" | "todo_read" | "todo_write" | "toolset_list" | "clarify"
+                )
+            {
+                return Ok(());
+            }
+            let action = map_tool_to_opencode_action(tool_name, is_read_only);
+            let resource = extract_tool_resource(ctx, args);
+            if matches!(action, "edit" | "write" | "patch")
+                && matches!(
+                    tool_name,
+                    "write_file" | "patch" | "edit_file" | "delete_file" | "workspace_rollback"
+                )
+            {
+                check_plan_mode_action(&ctx.plan_dir, action, &resource)
+                    .map(|_| ())
+                    .map_err(|blocked| blocked.to_string())
+            } else {
+                Err(BlockedError::plan_mode_write_blocked(
+                    tool_name,
+                    resource,
+                    &ctx.plan_dir,
+                )
+                .to_string())
+            }
+        }
+        AgentMode::Explore => {
+            let action = map_tool_to_opencode_action(tool_name, is_read_only);
+            let resource = extract_tool_resource(ctx, args);
+            let rules = explore_mode_rules();
+            let eval = evaluate_permission_policy(
+                action,
+                &resource,
+                &rules,
+                &[],
+                EvaluateOptions::default(),
+            );
+            match eval.decision {
+                PermissionEffect::Allow if is_read_only => Ok(()),
+                PermissionEffect::Ask => Err(format!(
+                    "Explore mode requires explicit approval for '{tool_name}' on '{resource}': {}",
+                    eval.explanation
+                )),
+                _ => Err(format!(
+                    "Explore mode blocked '{tool_name}' on '{resource}': Explore agent is strictly read-only"
+                )),
+            }
+        }
+    }
+}
+
+fn finalize_tool_result(
+    mut res: HermesToolResult,
+    feedback_note: Option<String>,
+    ctx: &HermesToolContext,
+    start: Instant,
+) -> HermesToolResult {
+    if let Some(note) = feedback_note.filter(|n| !n.trim().is_empty()) {
+        if res.output.is_empty() {
+            res.output = note;
+        } else {
+            res.output.push_str("\n\n");
+            res.output.push_str(&note);
+        }
+    }
+
+    if let Some(ref spiller) = ctx.tool_output_spiller {
+        if res.output.len() > spiller.max_bytes || res.output.lines().count() > spiller.max_lines {
+            let spill_id = format!(
+                "{}_{}_{}",
+                res.tool_name,
+                ctx.turn_index,
+                uuid::Uuid::new_v4().simple()
+            );
+            let spilled = spiller.process(&spill_id, &res.output);
+            if spilled.truncated {
+                res.output = spilled.text_for_model;
+            }
+        }
+    }
+
+    res.with_duration(start.elapsed().as_millis() as u64)
+}
 
 impl HermesToolExecutor {
     pub fn list_specs(ctx: &HermesToolContext) -> Vec<HermesToolSpec> {
@@ -3358,9 +3535,9 @@ impl HermesToolExecutor {
             .unwrap_or_else(|_| (all_builtin_tool_specs(), true));
 
         if mcp_enabled {
+            let mut existing: std::collections::HashSet<String> =
+                specs.iter().map(|s| s.name.clone()).collect();
             if let Ok(reg) = ctx.mcp_registry.read() {
-                let mut existing: std::collections::HashSet<String> =
-                    specs.iter().map(|s| s.name.clone()).collect();
                 for tool in reg.list_tools() {
                     if !existing.insert(tool.name.clone()) {
                         continue;
@@ -3381,6 +3558,27 @@ impl HermesToolExecutor {
                         desc,
                         schema,
                         tool.risk_level,
+                        is_read_only,
+                    ));
+                }
+            }
+            if let Some(ref bridge) = ctx.reverse_mcp_bridge {
+                for bspec in bridge.tool_specs() {
+                    if !existing.insert(bspec.name.clone()) {
+                        continue;
+                    }
+                    let risk = if bspec.requires_browser_grant {
+                        ToolRiskLevel::High
+                    } else {
+                        ToolRiskLevel::ReadOnly
+                    };
+                    let is_read_only = !bspec.requires_browser_grant && bspec.name != "open_terminal";
+                    specs.push(HermesToolSpec::new(
+                        bspec.name,
+                        ToolsetId::Mcp,
+                        bspec.description,
+                        bspec.input_schema,
+                        risk,
                         is_read_only,
                     ));
                 }
@@ -3407,7 +3605,18 @@ impl HermesToolExecutor {
                 .with_duration(start.elapsed().as_millis() as u64);
         }
 
-        let Some(spec) = find_tool_spec(spec_name) else {
+        let (normalized_alias, alias_action) = ToolInputRepair::normalize_tool_name(spec_name);
+        let resolved_spec = find_tool_spec(spec_name).or_else(|| {
+            if normalized_alias == "shell" {
+                find_tool_spec("shell").or_else(|| find_tool_spec("terminal"))
+            } else if normalized_alias != spec_name {
+                find_tool_spec(&normalized_alias)
+            } else {
+                None
+            }
+        });
+
+        let Some(spec) = resolved_spec else {
             // Fall back to MCP registry if registered directly by tool name
             let mcp_exists = ctx
                 .mcp_registry
@@ -3415,6 +3624,10 @@ impl HermesToolExecutor {
                 .ok()
                 .is_some_and(|reg| reg.get(spec_name).is_some());
             if mcp_exists {
+                if let Err(reason) = enforce_agent_mode_guard(ctx, spec_name, false, &args) {
+                    return HermesToolResult::err(spec_name, reason)
+                        .with_duration(start.elapsed().as_millis() as u64);
+                }
                 let mut res = execute_agentic_tool(
                     "mcp_call",
                     json!({ "name": spec_name, "arguments": args }),
@@ -3422,12 +3635,61 @@ impl HermesToolExecutor {
                 )
                 .await;
                 res.tool_name = spec_name.to_string();
-                return res.with_duration(start.elapsed().as_millis() as u64);
+                return finalize_tool_result(res, None, ctx, start);
+            }
+            // Fall back to ReverseMcpBridge (desktop IDE & confined browser bridge)
+            if let Some(ref bridge) = ctx.reverse_mcp_bridge {
+                if let Some(bspec) = bridge.tool_specs().into_iter().find(|s| s.name == spec_name) {
+                    let mcp_enabled = ctx
+                        .toolsets
+                        .read()
+                        .map(|r| r.is_toolset_enabled(ToolsetId::Mcp))
+                        .unwrap_or(true);
+                    if !mcp_enabled {
+                        return HermesToolResult::err(
+                            spec_name,
+                            format!("Tool '{spec_name}' belongs to disabled toolset 'mcp'"),
+                        )
+                        .with_duration(start.elapsed().as_millis() as u64);
+                    }
+                    let repairer = ToolInputRepair::new();
+                    let (repaired_args, repair_note) =
+                        match repairer.repair_tool_input(spec_name, args.clone(), &bspec.input_schema)
+                        {
+                            Ok(rep) => (rep.repaired_input, rep.feedback_note),
+                            Err(err) => {
+                                return HermesToolResult::err(spec_name, err.to_string())
+                                    .with_duration(start.elapsed().as_millis() as u64);
+                            }
+                        };
+                    let is_ro = !bspec.requires_browser_grant && bspec.name != "open_terminal";
+                    if let Err(reason) =
+                        enforce_agent_mode_guard(ctx, spec_name, is_ro, &repaired_args)
+                    {
+                        return HermesToolResult::err(spec_name, reason)
+                            .with_duration(start.elapsed().as_millis() as u64);
+                    }
+                    let call = McpCall {
+                        call_id: format!("rmcp_{}", uuid::Uuid::new_v4().simple()),
+                        tool: spec_name.to_string(),
+                        arguments: repaired_args,
+                    };
+                    let res = match bridge.invoke(call) {
+                        Ok(out) => {
+                            let val = serde_json::to_value(&out).unwrap_or_else(|_| json!({}));
+                            let text = serde_json::to_string_pretty(&val).unwrap_or_default();
+                            HermesToolResult::ok(spec_name, text, Some(val))
+                        }
+                        Err(err) => HermesToolResult::err(spec_name, err.to_string()),
+                    };
+                    return finalize_tool_result(res, repair_note, ctx, start);
+                }
             }
             return HermesToolResult::err(spec_name, format!("Unknown Hermes tool '{spec_name}'"))
                 .with_duration(start.elapsed().as_millis() as u64);
         };
 
+        let effective_name = spec.name.as_str();
         let enabled = ctx
             .toolsets
             .read()
@@ -3435,13 +3697,47 @@ impl HermesToolExecutor {
             .unwrap_or(true);
         if !enabled {
             return HermesToolResult::err(
-                spec_name,
+                effective_name,
                 format!(
-                    "Tool '{spec_name}' belongs to disabled toolset '{}'",
+                    "Tool '{effective_name}' belongs to disabled toolset '{}'",
                     spec.toolset.as_str()
                 ),
             )
             .with_duration(start.elapsed().as_millis() as u64);
+        }
+
+        // Schema-guided input repair (`opencode::tool_io::ToolInputRepair`):
+        // coerces stringified JSON objects/arrays, numeric strings, and boolean strings,
+        // strips unknown keys on closed schemas, and records `<tool-repair>` feedback.
+        let repairer = ToolInputRepair::new();
+        let (args, feedback_note) =
+            match repairer.repair_tool_input(effective_name, args.clone(), &spec.parameters_schema)
+            {
+                Ok(mut rep) => {
+                    if let Some(act) = alias_action {
+                        rep.actions.insert(0, act);
+                        rep.feedback_note =
+                            format_tool_repair_feedback(effective_name, &rep.actions);
+                    }
+                    (rep.repaired_input, rep.feedback_note)
+                }
+                Err(err) => {
+                    if !args.is_object() {
+                        return HermesToolResult::err(effective_name, err.to_string())
+                            .with_duration(start.elapsed().as_millis() as u64);
+                    }
+                    let note = alias_action.and_then(|act| {
+                        format_tool_repair_feedback(effective_name, &[act])
+                    });
+                    (args, note)
+                }
+            };
+
+        // Live AgentMode enforcement (`Plan` read-only outside `.opencode/plan/*`, `Explore` read-only).
+        if let Err(reason) = enforce_agent_mode_guard(ctx, effective_name, spec.read_only, &args)
+        {
+            return HermesToolResult::err(effective_name, reason)
+                .with_duration(start.elapsed().as_millis() as u64);
         }
 
         const REMOTE_COMPUTER_TOOLS: &[&str] = &[
@@ -3458,11 +3754,11 @@ impl HermesToolExecutor {
         // TIR pre-execution check (note: terminal & execute_code also run full ApprovalQueue inside tools_terminal;
         // remote/cloud computer tools bypass local workspace path containment so remote paths like `/srv/app` work).
         if let Ok(sec) = ctx.security.read() {
-            if REMOTE_COMPUTER_TOOLS.contains(&spec_name) {
+            if REMOTE_COMPUTER_TOOLS.contains(&effective_name) {
                 let arg_len = serde_json::to_string(&args).map(|s| s.len()).unwrap_or(0);
                 if arg_len > sec.tir_policy.max_argument_bytes {
                     return HermesToolResult::err(
-                        spec_name,
+                        effective_name,
                         format!(
                             "Tool arguments exceed TIR max_argument_bytes ({} > {})",
                             arg_len, sec.tir_policy.max_argument_bytes
@@ -3471,17 +3767,17 @@ impl HermesToolExecutor {
                     .with_duration(start.elapsed().as_millis() as u64);
                 }
             } else {
-                match sec.pre_execute_check(spec_name, &args) {
+                match sec.pre_execute_check(effective_name, &args) {
                     TirVerdict::Block { reason } => {
-                        return HermesToolResult::err(spec_name, reason)
+                        return HermesToolResult::err(effective_name, reason)
                             .with_duration(start.elapsed().as_millis() as u64);
                     }
                     TirVerdict::Allow => {}
                     TirVerdict::RequireApproval { reason, .. } => {
-                        if !matches!(spec_name, "terminal" | "execute_code") {
+                        if !matches!(effective_name, "terminal" | "execute_code") {
                             return HermesToolResult::err(
-                                spec_name,
-                                format!("Tool '{spec_name}' requires approval: {reason}"),
+                                effective_name,
+                                format!("Tool '{effective_name}' requires approval: {reason}"),
                             )
                             .with_duration(start.elapsed().as_millis() as u64);
                         }
@@ -3491,12 +3787,12 @@ impl HermesToolExecutor {
         }
 
         let res = match spec.toolset {
-            ToolsetId::Core => execute_core_toolset_tool(spec_name, args, ctx).await,
+            ToolsetId::Core => execute_core_toolset_tool(effective_name, args, ctx).await,
             ToolsetId::File | ToolsetId::Workspace | ToolsetId::Todo | ToolsetId::Planning => {
-                execute_file_tool(spec_name, args, ctx).await
+                execute_file_tool(effective_name, args, ctx).await
             }
             ToolsetId::Terminal | ToolsetId::CodeExecution => {
-                execute_terminal_tool(spec_name, args, ctx).await
+                execute_terminal_tool(effective_name, args, ctx).await
             }
             ToolsetId::Web
             | ToolsetId::Browser
@@ -3504,9 +3800,9 @@ impl HermesToolExecutor {
             | ToolsetId::AudioStt
             | ToolsetId::Vision
             | ToolsetId::ImageGen
-            | ToolsetId::VideoGen => execute_web_media_tool(spec_name, args, ctx).await,
-            ToolsetId::ComputerUse => execute_computer_use_tool(spec_name, args, ctx).await,
-            ToolsetId::Skills => execute_skills_tool(spec_name, args, ctx).await,
+            | ToolsetId::VideoGen => execute_web_media_tool(effective_name, args, ctx).await,
+            ToolsetId::ComputerUse => execute_computer_use_tool(effective_name, args, ctx).await,
+            ToolsetId::Skills => execute_skills_tool(effective_name, args, ctx).await,
             ToolsetId::Subagents
             | ToolsetId::Cronjob
             | ToolsetId::Kanban
@@ -3518,11 +3814,11 @@ impl HermesToolExecutor {
             | ToolsetId::SessionSearch
             | ToolsetId::Memory
             | ToolsetId::Honcho
-            | ToolsetId::Voice => execute_agentic_tool(spec_name, args, ctx).await,
-            ToolsetId::PlatformIm => execute_platform_im_tool(spec_name, args, ctx).await,
+            | ToolsetId::Voice => execute_agentic_tool(effective_name, args, ctx).await,
+            ToolsetId::PlatformIm => execute_platform_im_tool(effective_name, args, ctx).await,
         };
 
-        res.with_duration(start.elapsed().as_millis() as u64)
+        finalize_tool_result(res, feedback_note, ctx, start)
     }
 }
 

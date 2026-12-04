@@ -208,6 +208,459 @@ fn persist_user_router(state: &AppState, user_id: UserId) {
         .persist_user_providers_state(&user_id.0.to_string());
 }
 
+fn magpie_provider_id_for_integration(canonical_id: &str) -> String {
+    let trimmed = canonical_id.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let slug: String = trimmed
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let compact = slug.trim_matches('_');
+        if compact.is_empty() {
+            "wellknown_org".to_string()
+        } else {
+            format!("wellknown_{compact}")
+        }
+    } else {
+        trimmed.to_ascii_lowercase()
+    }
+}
+
+fn integration_defaults(
+    canonical_id: &str,
+) -> (
+    Option<&'static str>,
+    &'static str,
+    ApiMode,
+    &'static str,
+    &'static str,
+    bool,
+) {
+    match canonical_id {
+        "openai" => (
+            Some("openai"),
+            "OpenAI",
+            ApiMode::ChatCompletions,
+            "https://api.openai.com/v1",
+            "gpt-4o",
+            false,
+        ),
+        "chatgpt" => (
+            None,
+            "ChatGPT",
+            ApiMode::CodexResponses,
+            "https://chatgpt.com/backend-api/codex",
+            "gpt-5.3-codex",
+            false,
+        ),
+        "anthropic" => (
+            Some("anthropic"),
+            "Anthropic Claude",
+            ApiMode::AnthropicMessages,
+            "https://api.anthropic.com/v1",
+            "claude-sonnet-4-20250514",
+            false,
+        ),
+        "claude-agent" => (
+            Some("anthropic"),
+            "Claude Code",
+            ApiMode::AnthropicMessages,
+            "https://api.anthropic.com/v1",
+            "claude-sonnet-4-20250514",
+            false,
+        ),
+        "xai" => (
+            Some("xai"),
+            "xAI Grok",
+            ApiMode::ChatCompletions,
+            "https://api.x.ai/v1",
+            "grok-3-beta",
+            false,
+        ),
+        "openrouter" => (
+            Some("openrouter"),
+            "OpenRouter",
+            ApiMode::ChatCompletions,
+            "https://openrouter.ai/api/v1",
+            "anthropic/claude-sonnet-4",
+            false,
+        ),
+        "google-vertex" => (
+            Some("google-vertex"),
+            "Google Vertex AI",
+            ApiMode::GeminiGenerateContent,
+            "https://us-central1-aiplatform.googleapis.com/v1",
+            "gemini-2.5-flash",
+            false,
+        ),
+        "google-ai-plan" => (
+            Some("google"),
+            "Google AI Plan",
+            ApiMode::GeminiGenerateContent,
+            "https://generativelanguage.googleapis.com/v1beta",
+            "gemini-2.5-flash",
+            false,
+        ),
+        "opencode" => (
+            Some("opencode-zen"),
+            "OpenCode",
+            ApiMode::ChatCompletions,
+            "https://opencode.ai/zen/v1",
+            "big-pickle",
+            false,
+        ),
+        "opencode-go" => (
+            Some("opencode-zen"),
+            "OpenCode Go",
+            ApiMode::ChatCompletions,
+            "https://opencode.ai/zen/v1",
+            "big-pickle",
+            false,
+        ),
+        "fabushi" => (
+            None,
+            "Fabushi Cloud / Go",
+            ApiMode::ChatCompletions,
+            "https://api.fabushi.ai/v1",
+            "fabushi-go",
+            false,
+        ),
+        "github-copilot" => (
+            None,
+            "GitHub Copilot",
+            ApiMode::ChatCompletions,
+            "https://api.githubcopilot.com",
+            "gpt-4o",
+            false,
+        ),
+        "ollama" => (
+            Some("ollama"),
+            "Ollama (Local)",
+            ApiMode::ChatCompletions,
+            "http://127.0.0.1:11434/v1",
+            "qwen3:8b",
+            true,
+        ),
+        "lmstudio" => (
+            Some("lmstudio"),
+            "LM Studio",
+            ApiMode::ChatCompletions,
+            "http://127.0.0.1:1234/v1",
+            "local-model",
+            true,
+        ),
+        "vllm" => (
+            None,
+            "vLLM (Local)",
+            ApiMode::ChatCompletions,
+            "http://127.0.0.1:8000/v1",
+            "default",
+            true,
+        ),
+        "poe" => (
+            None,
+            "Poe",
+            ApiMode::ChatCompletions,
+            "https://api.poe.com/v1",
+            "Claude-Sonnet-4",
+            false,
+        ),
+        "gitlab" => (
+            None,
+            "GitLab Duo",
+            ApiMode::ChatCompletions,
+            "https://gitlab.com/api/v4/ai",
+            "duo-chat",
+            false,
+        ),
+        "digitalocean" => (
+            None,
+            "DigitalOcean Gradient",
+            ApiMode::ChatCompletions,
+            "https://inference.do-ai.run/v1",
+            "llama3.3-70b-instruct",
+            false,
+        ),
+        "snowflake-cortex" => (
+            None,
+            "Snowflake Cortex",
+            ApiMode::ChatCompletions,
+            "https://snowflakecomputing.com/api/v2/cortex",
+            "claude-3-7-sonnet",
+            false,
+        ),
+        "azure" => (
+            None,
+            "Azure OpenAI",
+            ApiMode::ChatCompletions,
+            "https://models.inference.ai.azure.com",
+            "gpt-4o",
+            false,
+        ),
+        "amazon-bedrock" => (
+            None,
+            "Amazon Bedrock",
+            ApiMode::AnthropicMessages,
+            "https://bedrock-runtime.us-east-1.amazonaws.com",
+            "anthropic.claude-sonnet-4",
+            false,
+        ),
+        _ => (
+            None,
+            "",
+            ApiMode::ChatCompletions,
+            "https://api.openai.com/v1",
+            "gpt-4o-mini",
+            false,
+        ),
+    }
+}
+
+/// Bridges the user's active encrypted credential for `integration_id` in V51 `provider_credentials`
+/// straight into the user's live Magpie [`ProviderRouter`] (`state.fabushi_core().providers_for_user`)
+/// and persists the encrypted router snapshot so accounts linked via `/api/v1/integrations/*`
+/// immediately appear in Magpie/Hermes routing and `GET /api/v1/hermes/magpie/state`.
+///
+/// When all credentials for `integration_id` have been removed, evicts the corresponding provider
+/// from the user's `ProviderRouter` and reconciles the active provider cleanly.
+pub fn sync_active_integration_to_magpie(
+    state: &AppState,
+    user_id: UserId,
+    integration_id: &str,
+) {
+    use crate::routes::integrations_api::store::{
+        derive_credential_key, get_credential_decrypted, list_credentials,
+        normalize_stored_integration_id,
+    };
+    use magpie_gateway::CredentialValue;
+
+    let canonical_id = normalize_stored_integration_id(integration_id);
+    if canonical_id.is_empty() {
+        return;
+    }
+    let Ok(key) = derive_credential_key(state) else {
+        return;
+    };
+    let creds = match list_credentials(&state.db, &key, user_id, Some(&canonical_id)) {
+        Ok(list) => list,
+        Err(_) => return,
+    };
+    let provider_id = magpie_provider_id_for_integration(&canonical_id);
+    let router = user_router(state, user_id);
+
+    let Some(active_summary) = creds.iter().find(|c| c.active).or_else(|| creds.first()) else {
+        if router.remove_provider(&provider_id) {
+            router.reconcile_active_provider();
+            persist_user_router(state, user_id);
+        }
+        return;
+    };
+
+    let Ok(Some(decrypted)) =
+        get_credential_decrypted(&state.db, &key, user_id, &active_summary.credential_id)
+    else {
+        return;
+    };
+
+    let mut extra_headers: HashMap<String, String> = HashMap::new();
+    let mut meta_base_url = active_summary
+        .metadata
+        .get("baseUrl")
+        .or_else(|| active_summary.metadata.get("base_url"))
+        .or_else(|| active_summary.metadata.get("endpoint"))
+        .or_else(|| active_summary.metadata.get("instanceUrl"))
+        .or_else(|| active_summary.metadata.get("server"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let mut meta_model = active_summary
+        .metadata
+        .get("default_model")
+        .or_else(|| active_summary.metadata.get("model"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    if meta_base_url.is_none()
+        && (canonical_id.starts_with("http://") || canonical_id.starts_with("https://"))
+    {
+        if let Some(entry) = state.wellknown_registry.get_cached_entry(&canonical_id) {
+            if let Some(url_str) = entry
+                .resolved_config
+                .as_ref()
+                .and_then(|v| v.get("baseUrl").or_else(|| v.get("base_url")))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                meta_base_url = Some(url_str.to_string());
+            } else {
+                meta_base_url = Some(entry.origin);
+            }
+        } else {
+            meta_base_url = Some(canonical_id.clone());
+        }
+    }
+
+    let (secret_opt, no_key_required, is_subscription) = match &decrypted.value {
+        CredentialValue::Key { api_key } => (Some(api_key.clone()), false, false),
+        CredentialValue::OAuth {
+            access_token,
+            account_id,
+            ..
+        } => {
+            if let Some(acct) = account_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if canonical_id == "chatgpt" || canonical_id == "openai" {
+                    extra_headers.insert("ChatGPT-Account-Id".to_string(), acct.to_string());
+                }
+            }
+            (Some(access_token.clone()), false, true)
+        }
+        CredentialValue::External { settings, .. } => {
+            if meta_base_url.is_none() {
+                meta_base_url = settings
+                    .get("baseUrl")
+                    .or_else(|| settings.get("base_url"))
+                    .or_else(|| settings.get("endpoint"))
+                    .or_else(|| settings.get("instanceUrl"))
+                    .or_else(|| settings.get("server"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+            }
+            if meta_model.is_none() {
+                meta_model = settings
+                    .get("default_model")
+                    .or_else(|| settings.get("model"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+            }
+            let ext_secret = settings
+                .get("apiKey")
+                .or_else(|| settings.get("api_key"))
+                .or_else(|| settings.get("token"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let no_key = ext_secret.is_none();
+            (ext_secret, no_key, false)
+        }
+    };
+
+    let (preset_opt, default_name, default_mode, default_base_url, default_model, default_no_key) =
+        integration_defaults(&canonical_id);
+    let resolved_preset_id: Option<String> = preset_opt.map(ToOwned::to_owned).or_else(|| {
+        magpie_gateway::find_preset(&canonical_id).map(|p| p.id.clone())
+    });
+
+    let display_name = if !default_name.is_empty() {
+        if active_summary.label.trim().is_empty() {
+            default_name.to_string()
+        } else {
+            format!("{} ({})", default_name, active_summary.label.trim())
+        }
+    } else if !active_summary.label.trim().is_empty() {
+        active_summary.label.trim().to_string()
+    } else {
+        canonical_id.clone()
+    };
+
+    let mut cfg = if let Some(preset_id) = resolved_preset_id {
+        let input = MagpiePresetApplyInput {
+            preset_id,
+            region_id: active_summary
+                .metadata
+                .get("region")
+                .or_else(|| active_summary.metadata.get("region_id"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            api_key: secret_opt.clone(),
+            model_override: meta_model.clone(),
+            base_url_override: meta_base_url.clone(),
+            protocol_override: None,
+            custom_headers: extra_headers.clone(),
+            provider_id_override: Some(provider_id.clone()),
+            display_name_override: Some(display_name.clone()),
+            activate: false,
+        };
+        router.apply_magpie_preset(input).unwrap_or_else(|_| ProviderConfig {
+            id: provider_id.clone(),
+            name: display_name.clone(),
+            api_mode: default_mode,
+            base_url: meta_base_url
+                .clone()
+                .unwrap_or_else(|| default_base_url.to_string()),
+            default_model: meta_model
+                .clone()
+                .unwrap_or_else(|| default_model.to_string()),
+            ..Default::default()
+        })
+    } else {
+        ProviderConfig {
+            id: provider_id.clone(),
+            name: display_name,
+            api_mode: default_mode,
+            base_url: meta_base_url.unwrap_or_else(|| default_base_url.to_string()),
+            default_model: meta_model.unwrap_or_else(|| default_model.to_string()),
+            headers: extra_headers,
+            ..Default::default()
+        }
+    };
+
+    cfg.enabled = true;
+    cfg.is_subscription = is_subscription;
+    cfg.no_key_required = no_key_required || default_no_key;
+    if let Some(secret) = secret_opt.filter(|s| !s.trim().is_empty()) {
+        cfg.credentials = CredentialPool::with_single_key(
+            format!("{provider_id}_{}", active_summary.credential_id),
+            secret,
+        );
+    }
+
+    let chosen_model = cfg.default_model.clone();
+    let mode = cfg.api_mode;
+    router.register_provider(cfg.clone());
+    if !chosen_model.trim().is_empty() {
+        router.register_model_profile(ModelProfile {
+            id: chosen_model.clone(),
+            provider_id: provider_id.clone(),
+            model: chosen_model.clone(),
+            api_mode: mode,
+            input_cost_per_1m: 0.0,
+            output_cost_per_1m: 0.0,
+            context_window: 128_000,
+            supports_tools: true,
+            supports_reasoning: true,
+            supports_caching: true,
+        });
+    }
+
+    let snap = router.snapshot();
+    if router.needs_provider_selection()
+        || snap.active_provider_id.is_empty()
+        || snap.active_provider_id == "local_hermes"
+        || snap.active_provider_id == provider_id
+    {
+        let _ = router.set_active(&provider_id, Some(&chosen_model));
+    }
+
+    persist_user_router(state, user_id);
+}
+
 /// GET /api/v1/hermes/magpie/state
 pub async fn magpie_state_get(
     auth: AuthBearer,

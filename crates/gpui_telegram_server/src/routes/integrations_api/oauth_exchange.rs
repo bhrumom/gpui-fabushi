@@ -122,6 +122,7 @@ pub(crate) async fn finalize_oauth_outcome(
     )
     .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "store_error", &e.to_string()))?;
 
+    super::sync_active_integration_to_magpie(state, user_id, &summary.integration_id);
     *extra.saved_credential_id.write() = Some(summary.credential_id.clone());
     let _ = state.oauth_attempts.mark_oauth_attempt_complete(
         &ctx.attempt_id,
@@ -484,7 +485,9 @@ async fn finalize_parsed_token_response(
     }
 
     // ChatGPT: verify RS256 ID token against configured JWKS when id_token is present.
-    if extra.integration_id == "chatgpt" {
+    if extra.integration_id == "chatgpt"
+        || extra.method_id.eq_ignore_ascii_case("chatgpt-token-sharing")
+    {
         if let Some(id_token) = token_val
             .get("id_token")
             .and_then(Value::as_str)

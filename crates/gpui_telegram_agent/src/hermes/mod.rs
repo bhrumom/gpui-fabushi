@@ -40,6 +40,13 @@ pub use watch_runtime::{
 use crate::computer::{ComputerCloudProvider, ComputerLeaseBroker};
 use crate::mcp::{McpRegistry, ToolPermissionDock};
 use crate::multi_agent::GroupWorkspaceBridge;
+use crate::opencode::agents_config::{
+    AgentMode, ConfigError, DEFAULT_PLAN_REL_DIR, Delivery, LayeredConfigLoader, ModeSwitchResult,
+    OpenCodeConfig, SessionAgentModeState,
+};
+use crate::opencode::browser_policy::BrowserPolicy;
+use crate::opencode::mcp_bridge::ReverseMcpBridge;
+use crate::opencode::tool_io::{ToolOutputSpiller, sweep_expired_tool_outputs};
 use crate::talk::TalkCoordinator;
 use crate::tasks::CronRoutine;
 use chrono::Utc;
@@ -3374,6 +3381,10 @@ struct HermesEngineInner {
     permission_dock: RwLock<Option<Arc<ToolPermissionDock>>>,
     bound_agent_id: RwLock<Option<String>>,
     session_context_guards: RwLock<HashMap<String, ContextCompactionGuardState>>,
+    session_modes: RwLock<HashMap<String, SessionAgentModeState>>,
+    layered_config: RwLock<OpenCodeConfig>,
+    tool_output_spiller: Arc<ToolOutputSpiller>,
+    reverse_mcp_bridge: Arc<ReverseMcpBridge>,
 }
 
 #[derive(Clone)]
@@ -3513,6 +3524,47 @@ impl HermesEngine {
             config.data_dir.as_deref(),
         ));
 
+        let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+        let layered_config = match LayeredConfigLoader::load_from_dirs(
+            None,
+            config.data_dir.as_deref(),
+            Some(&config.workspace_root),
+        ) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                tracing::warn!(
+                    workspace = %config.workspace_root.display(),
+                    error = %err,
+                    "Failed to load layered opencode.json(c); continuing with defaults"
+                );
+                OpenCodeConfig::default()
+            }
+        };
+
+        let browser_sessions = Arc::new(BrowserSessionRegistry::new());
+        browser_sessions.set_safety_policy(BrowserPolicy::new(
+            config.workspace_root.clone(),
+            home_dir.clone(),
+        ));
+
+        let spiller_data_dir = config
+            .data_dir
+            .clone()
+            .unwrap_or_else(|| config.workspace_root.join(".fabushi"));
+        let tool_output_spiller = Arc::new(ToolOutputSpiller::new(&spiller_data_dir));
+        if config.data_dir.is_some() {
+            let _ = sweep_expired_tool_outputs(
+                &tool_output_spiller.spill_dir(),
+                std::time::SystemTime::now(),
+                tool_output_spiller.retention,
+            );
+        }
+
+        let reverse_mcp_bridge = Arc::new(ReverseMcpBridge::new(
+            config.workspace_root.clone(),
+            home_dir,
+        ));
+
         let inner = Arc::new(HermesEngineInner {
             store,
             memory,
@@ -3532,7 +3584,7 @@ impl HermesEngine {
             computer_broker: Arc::new(Mutex::new(ComputerLeaseBroker::new())),
             computer_provider: RwLock::new(None),
             bot_browser: RwLock::new(None),
-            browser_sessions: RwLock::new(Arc::new(BrowserSessionRegistry::new())),
+            browser_sessions: RwLock::new(browser_sessions),
             watch_runtime: RwLock::new(WatchRuntime::new()),
             todos: Arc::new(Mutex::new(TodoStore::new())),
             agentic_store: Arc::new(Mutex::new(LocalAgenticStore::new())),
@@ -3550,6 +3602,10 @@ impl HermesEngine {
             permission_dock: RwLock::new(None),
             bound_agent_id: RwLock::new(None),
             session_context_guards: RwLock::new(HashMap::new()),
+            session_modes: RwLock::new(HashMap::new()),
+            layered_config: RwLock::new(layered_config),
+            tool_output_spiller,
+            reverse_mcp_bridge,
             config,
         });
         Ok(Self { inner })
@@ -3569,6 +3625,77 @@ impl HermesEngine {
 
     pub fn store(&self) -> &HermesStateStore {
         &self.inner.store
+    }
+
+    /// Switches or queues the active primary [`AgentMode`] (`Build`, `Plan`, `Explore`) for a session.
+    /// Live turns and tool invocations on `session_id` immediately enforce `Plan` / `Explore` guards.
+    pub fn set_session_agent_mode(
+        &self,
+        session_id: &str,
+        mode: AgentMode,
+        delivery: Delivery,
+    ) -> ModeSwitchResult {
+        let mut guard = self
+            .inner
+            .session_modes
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = guard
+            .entry(session_id.to_string())
+            .or_insert_with(|| SessionAgentModeState::new(session_id.to_string(), AgentMode::Build));
+        entry.apply_choice(mode, delivery)
+    }
+
+    /// Returns the currently active primary [`AgentMode`] for `session_id` (defaulting to `Build`).
+    pub fn session_agent_mode(&self, session_id: &str) -> AgentMode {
+        self.inner
+            .session_modes
+            .read()
+            .ok()
+            .and_then(|g| g.get(session_id).map(|s| s.active_mode))
+            .unwrap_or(AgentMode::Build)
+    }
+
+    /// Returns the full [`SessionAgentModeState`] (active mode + queued next mode) for `session_id`.
+    pub fn session_agent_mode_state(&self, session_id: &str) -> SessionAgentModeState {
+        self.inner
+            .session_modes
+            .read()
+            .ok()
+            .and_then(|g| g.get(session_id).cloned())
+            .unwrap_or_else(|| SessionAgentModeState::new(session_id.to_string(), AgentMode::Build))
+    }
+
+    /// Returns the loaded layered `opencode.json(c)` configuration (`system > global > project`).
+    pub fn layered_opencode_config(&self) -> OpenCodeConfig {
+        self.inner
+            .layered_config
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    /// Reloads layered `opencode.json(c)` from global (`data_dir`) and workspace directories.
+    pub fn reload_layered_opencode_config(&self) -> std::result::Result<OpenCodeConfig, ConfigError> {
+        let cfg = LayeredConfigLoader::load_from_dirs(
+            None,
+            self.inner.config.data_dir.as_deref(),
+            Some(&self.inner.config.workspace_root),
+        )?;
+        if let Ok(mut guard) = self.inner.layered_config.write() {
+            *guard = cfg.clone();
+        }
+        Ok(cfg)
+    }
+
+    /// Returns the shared [`ReverseMcpBridge`] (`open_file`, `open_diff`, `open_terminal`, confined `browser_*`).
+    pub fn reverse_mcp_bridge(&self) -> Arc<ReverseMcpBridge> {
+        Arc::clone(&self.inner.reverse_mcp_bridge)
+    }
+
+    /// Returns the shared 2,000-line / 50 KiB [`ToolOutputSpiller`].
+    pub fn tool_output_spiller(&self) -> Arc<ToolOutputSpiller> {
+        Arc::clone(&self.inner.tool_output_spiller)
     }
 
     fn load_context_guard(&self, session_id: &str) -> ContextCompactionGuardState {
@@ -4957,6 +5084,10 @@ impl HermesEngine {
         ctx.group_workspace_bridge = self.group_workspace_bridge();
         ctx.permission_dock = self.permission_dock();
         ctx.bound_agent_id = self.bound_agent_id();
+        ctx.agent_mode = self.session_agent_mode(session_id);
+        ctx.plan_dir = self.inner.config.workspace_root.join(DEFAULT_PLAN_REL_DIR);
+        ctx.tool_output_spiller = Some(Arc::clone(&self.inner.tool_output_spiller));
+        ctx.reverse_mcp_bridge = Some(Arc::clone(&self.inner.reverse_mcp_bridge));
         ctx
     }
 
@@ -6068,6 +6199,28 @@ impl HermesEngine {
             .collect();
 
         let mut prefetch_hints: Vec<String> = resolved_refs.warnings.clone();
+        match tool_ctx.agent_mode {
+            AgentMode::Build => {}
+            AgentMode::Plan => {
+                prefetch_hints.push(format!(
+                    "[AgentMode=plan] You are operating in read-only Plan mode. Repository mutations outside '{}' (.opencode/plan/*) are blocked. Draft plans inside '{}' and ask the user to switch to Build mode before modifying source files.",
+                    tool_ctx.plan_dir.display(),
+                    tool_ctx.plan_dir.display(),
+                ));
+            }
+            AgentMode::Explore => {
+                prefetch_hints.push(
+                    "[AgentMode=explore] You are operating in strictly read-only Explore mode. Only read/glob/grep/list inspection tools are permitted.".to_string(),
+                );
+            }
+        }
+        let layered_cfg = self.layered_opencode_config();
+        if !layered_cfg.instructions.is_empty() {
+            prefetch_hints.push(format!(
+                "[LayeredConfig] Active instruction files: {}",
+                layered_cfg.instructions.join(", ")
+            ));
+        }
         let active_settings = self.session_settings(session_id);
         let turn_providers = self.resolve_providers(req.user_id.as_deref());
         let (active_prov, active_model, active_mode) = turn_providers.active_info();

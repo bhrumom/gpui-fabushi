@@ -194,7 +194,10 @@ pub async fn connect_key(
         activate: req.activate,
     };
     match insert_credential(&state.db, &key, input) {
-        Ok(summary) => (StatusCode::CREATED, Json(summary)).into_response(),
+        Ok(summary) => {
+            super::sync_active_integration_to_magpie(&state, auth.user_id, &summary.integration_id);
+            (StatusCode::CREATED, Json(summary)).into_response()
+        }
         Err(e) => map_telegram_err(e),
     }
 }
@@ -399,7 +402,10 @@ pub async fn connect_external(
         activate: req.activate,
     };
     match insert_credential(&state.db, &key, input) {
-        Ok(summary) => (StatusCode::CREATED, Json(summary)).into_response(),
+        Ok(summary) => {
+            super::sync_active_integration_to_magpie(&state, auth.user_id, &summary.integration_id);
+            (StatusCode::CREATED, Json(summary)).into_response()
+        }
         Err(e) => map_telegram_err(e),
     }
 }
@@ -592,6 +598,11 @@ pub async fn get_command_attempt(
                 };
                 match insert_credential(&state.db, &key, input) {
                     Ok(summary) => {
+                        super::sync_active_integration_to_magpie(
+                            &state,
+                            auth.user_id,
+                            &summary.integration_id,
+                        );
                         *meta.saved_credential_id.write() = Some(summary.credential_id.clone());
                         status.credential_id = Some(summary.credential_id);
                     }

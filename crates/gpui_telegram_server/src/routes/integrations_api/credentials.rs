@@ -175,7 +175,10 @@ pub async fn create_credential(
         activate: req.activate,
     };
     match insert_credential(&state.db, &key, input) {
-        Ok(summary) => (StatusCode::CREATED, Json(summary)).into_response(),
+        Ok(summary) => {
+            super::sync_active_integration_to_magpie(&state, auth.user_id, &summary.integration_id);
+            (StatusCode::CREATED, Json(summary)).into_response()
+        }
         Err(e) => map_telegram_err(e),
     }
 }
@@ -202,7 +205,10 @@ pub async fn patch_credential(
         activate: req.activate,
     };
     match update_credential(&state.db, &key, auth.user_id, &id, input) {
-        Ok(Some(summary)) => (StatusCode::OK, Json(summary)).into_response(),
+        Ok(Some(summary)) => {
+            super::sync_active_integration_to_magpie(&state, auth.user_id, &summary.integration_id);
+            (StatusCode::OK, Json(summary)).into_response()
+        }
         Ok(None) => err_resp(
             StatusCode::NOT_FOUND,
             "credential_not_found",
@@ -277,18 +283,21 @@ pub async fn delete_credential(
     };
 
     match db_delete_credential(&state.db, auth.user_id, &id) {
-        Ok(Some(outcome)) => (
-            StatusCode::OK,
-            Json(json!({
-                "ok": true,
-                "deleted_credential_id": outcome.deleted_credential_id,
-                "integration_id": outcome.integration_id,
-                "was_active": outcome.was_active,
-                "fallback_active_credential_id": outcome.fallback_active_credential_id,
-                "revoke": revoke_report,
-            })),
-        )
-            .into_response(),
+        Ok(Some(outcome)) => {
+            super::sync_active_integration_to_magpie(&state, auth.user_id, &outcome.integration_id);
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "deleted_credential_id": outcome.deleted_credential_id,
+                    "integration_id": outcome.integration_id,
+                    "was_active": outcome.was_active,
+                    "fallback_active_credential_id": outcome.fallback_active_credential_id,
+                    "revoke": revoke_report,
+                })),
+            )
+                .into_response()
+        }
         Ok(None) => err_resp(
             StatusCode::NOT_FOUND,
             "credential_not_found",
@@ -308,7 +317,10 @@ pub async fn activate_credential(
         Err(e) => return map_telegram_err(e),
     };
     match db_activate_credential(&state.db, &key, auth.user_id, &id) {
-        Ok(Some(summary)) => (StatusCode::OK, Json(summary)).into_response(),
+        Ok(Some(summary)) => {
+            super::sync_active_integration_to_magpie(&state, auth.user_id, &summary.integration_id);
+            (StatusCode::OK, Json(summary)).into_response()
+        }
         Ok(None) => err_resp(
             StatusCode::NOT_FOUND,
             "credential_not_found",
@@ -444,19 +456,31 @@ pub async fn import_credentials(
         Err(e) => return map_telegram_err(e),
     };
     match import_credentials_batch(&state.db, &key, auth.user_id, items) {
-        Ok(outcome) => (
-            StatusCode::OK,
-            Json(json!({
-                "ok": true,
-                "format": format,
-                "imported_count": outcome.imported_count,
-                "skipped_count": outcome.skipped_count,
-                "imported_ids": outcome.imported_ids,
-                "skipped_ids": outcome.skipped_ids,
-                "credentials": outcome.imported,
-            })),
-        )
-            .into_response(),
+        Ok(outcome) => {
+            let mut synced_integrations = std::collections::BTreeSet::new();
+            for cred in &outcome.imported {
+                if synced_integrations.insert(cred.integration_id.clone()) {
+                    super::sync_active_integration_to_magpie(
+                        &state,
+                        auth.user_id,
+                        &cred.integration_id,
+                    );
+                }
+            }
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "format": format,
+                    "imported_count": outcome.imported_count,
+                    "skipped_count": outcome.skipped_count,
+                    "imported_ids": outcome.imported_ids,
+                    "skipped_ids": outcome.skipped_ids,
+                    "credentials": outcome.imported,
+                })),
+            )
+                .into_response()
+        }
         Err(e) => map_telegram_err(e),
     }
 }

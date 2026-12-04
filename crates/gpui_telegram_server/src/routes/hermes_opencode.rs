@@ -684,17 +684,13 @@ pub async fn session_mode_post(
         _ => Delivery::Steer,
     };
 
-    let Ok(mut guard) = state.opencode_runtime.session_modes.write() else {
-        return err_resp(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "lock_error",
-            "session mode state lock unavailable",
-        );
-    };
-    let entry = guard
-        .entry(session_id.clone())
-        .or_insert_with(|| SessionAgentModeState::new(session_id.clone(), AgentMode::Build));
-    let result = entry.apply_choice(next_mode, delivery);
+    let result = state
+        .fabushi_core()
+        .set_session_agent_mode(&session_id, next_mode, delivery);
+    let synced_state = state.fabushi_core().session_agent_mode_state(&session_id);
+    if let Ok(mut guard) = state.opencode_runtime.session_modes.write() {
+        guard.insert(session_id.clone(), synced_state);
+    }
     (StatusCode::OK, Json(result)).into_response()
 }
 

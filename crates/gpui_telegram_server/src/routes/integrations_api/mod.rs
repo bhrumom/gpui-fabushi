@@ -351,9 +351,11 @@ pub(crate) fn is_loopback_host(url: &Url) -> bool {
     }
 }
 
+pub use crate::routes::magpie_api::sync_active_integration_to_magpie;
+
 /// Validates a user-provided form URL (`server`, `enterpriseUrl`, `instanceUrl`, well-known origin)
-/// to block non-HTTP schemes, link-local cloud metadata endpoints (169.254.* / fe80::), and
-/// insecure plain HTTP for non-loopback hosts.
+/// to block non-HTTP schemes, embedded credentials, link-local cloud metadata endpoints
+/// (169.254.* / fe80::), and insecure plain HTTP for non-loopback hosts.
 pub(crate) fn validate_safe_upstream_url(raw: &str, allow_http_loopback: bool) -> Result<Url, String> {
     let parsed = Url::parse(raw.trim()).map_err(|e| format!("invalid URL '{raw}': {e}"))?;
     let loopback = is_loopback_host(&parsed);
@@ -366,6 +368,9 @@ pub(crate) fn validate_safe_upstream_url(raw: &str, allow_http_loopback: bool) -
         other => {
             return Err(format!("unsupported URL scheme '{other}'"));
         }
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("embedded credentials in upstream URL are forbidden".to_string());
     }
     let Some(host) = parsed.host_str() else {
         return Err("URL must include a host".to_string());

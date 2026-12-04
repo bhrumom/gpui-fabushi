@@ -282,6 +282,17 @@ pub fn builtin_integrations() -> Vec<IntegrationInfo> {
                     command: vec![],
                 },
                 ConnectMethod {
+                    id: "chatgpt-token-sharing".to_string(),
+                    kind: ConnectMethodKind::OAuth,
+                    label: "Sign in with ChatGPT".to_string(),
+                    description: Some("Dynamic PKCE S256 on ephemeral 127.0.0.1:0/auth/callback with paste fallback".to_string()),
+                    mode: Some(OAuthMode::Auto),
+                    paste: true,
+                    fields: vec![],
+                    env_vars: vec![],
+                    command: vec![],
+                },
+                ConnectMethod {
                     id: "chatgpt-headless".to_string(),
                     kind: ConnectMethodKind::OAuth,
                     label: "Codex Device Code (Headless)".to_string(),

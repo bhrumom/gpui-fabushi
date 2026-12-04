@@ -525,5 +525,6 @@ async fn persist_device_token(
         },
     )
     .map_err(|e| e.to_string())?;
+    super::sync_active_integration_to_magpie(state, user_id, &summary.integration_id);
     Ok(summary.credential_id)
 }

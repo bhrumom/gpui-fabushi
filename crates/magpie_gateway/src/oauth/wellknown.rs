@@ -62,9 +62,32 @@ pub enum WellKnownError {
 }
 
 /// Normalizes an origin URL down to `scheme://host[:port]` without trailing slash.
+///
+/// Rejects empty origins, non-`http`/`https` schemes (such as `file://`, `javascript:`,
+/// `ftp://`, `data:`), embedded userinfo credentials (`user:pass@host`), and missing hosts.
 pub fn normalize_wellknown_origin(raw: &str) -> Result<String, WellKnownError> {
     let trimmed = raw.trim();
-    let with_scheme = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+    if trimmed.is_empty() {
+        return Err(WellKnownError::InvalidOrigin(
+            raw.to_string(),
+            "empty origin".to_string(),
+        ));
+    }
+    let has_explicit_scheme = trimmed.contains("://")
+        || (!trimmed.starts_with('[')
+            && trimmed.find(':').is_some_and(|idx| {
+                let before = &trimmed[..idx];
+                let after = &trimmed[idx + 1..];
+                let scheme_like = !before.is_empty()
+                    && before.as_bytes()[0].is_ascii_alphabetic()
+                    && before
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
+                let port_part = after.split(['/', '?', '#']).next().unwrap_or("");
+                let is_port = !port_part.is_empty() && port_part.bytes().all(|b| b.is_ascii_digit());
+                scheme_like && !is_port
+            }));
+    let with_scheme = if has_explicit_scheme {
         trimmed.to_string()
     } else {
         format!("https://{trimmed}")
@@ -79,6 +102,12 @@ pub fn normalize_wellknown_origin(raw: &str) -> Result<String, WellKnownError> {
                 format!("unsupported scheme '{other}'"),
             ));
         }
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(WellKnownError::InvalidOrigin(
+            raw.to_string(),
+            "embedded credentials in origin URL are forbidden".to_string(),
+        ));
     }
     let Some(host) = parsed.host_str() else {
         return Err(WellKnownError::InvalidOrigin(
@@ -565,6 +594,40 @@ mod tests {
         assert_eq!(
             cached.resolved_config.as_ref().unwrap()["region"],
             "eu-central"
+        );
+    }
+
+    #[test]
+    fn normalize_wellknown_origin_rejects_hostile_schemes_and_credentials() {
+        for bad in [
+            "",
+            "   ",
+            "file:///etc/passwd",
+            "file:/etc/passwd",
+            "ftp://evil.example.com",
+            "javascript:alert(1)",
+            "data:text/plain,hello",
+            "https://user:pass@evil.example.invalid",
+            "http://token@127.0.0.1:8080",
+        ] {
+            let err = normalize_wellknown_origin(bad);
+            assert!(
+                matches!(err, Err(WellKnownError::InvalidOrigin(_, _))),
+                "expected InvalidOrigin for {bad:?}, got {err:?}"
+            );
+        }
+
+        assert_eq!(
+            normalize_wellknown_origin("org.example.com").unwrap(),
+            "https://org.example.com"
+        );
+        assert_eq!(
+            normalize_wellknown_origin("org.example.com:8443/extra").unwrap(),
+            "https://org.example.com:8443"
+        );
+        assert_eq!(
+            normalize_wellknown_origin("http://127.0.0.1:9999/").unwrap(),
+            "http://127.0.0.1:9999"
         );
     }
 }

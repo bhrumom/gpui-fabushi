@@ -362,9 +362,11 @@ async fn start_browser_pkce_attempt(
         .unwrap_or_else(|| format!("fabushi-{integration_id}-client"));
 
     // Resolve ChatGPT expired-client reconnect vs fresh dynamic account plan.
-    let chatgpt_plan = if integration_id == "chatgpt" {
+    let is_chatgpt_token_sharing = integration_id == "chatgpt"
+        || method.id.eq_ignore_ascii_case("chatgpt-token-sharing");
+    let chatgpt_plan = if is_chatgpt_token_sharing {
         let active_hint = derive_credential_key(state).ok().and_then(|k| {
-            list_credentials(&state.db, &k, user_id, Some("chatgpt"))
+            list_credentials(&state.db, &k, user_id, Some(integration_id))
                 .ok()?
                 .into_iter()
                 .find(|c| c.active)
@@ -431,6 +433,14 @@ async fn start_browser_pkce_attempt(
 
     let built_authorize_res: Result<String, String> = match integration_id {
         "chatgpt" => {
+            let plan = chatgpt_plan
+                .as_ref()
+                .unwrap_or(&ChatGptSignInPlan::NewDynamicAccount);
+            let host_uuid = uuid::Uuid::new_v4().to_string();
+            build_chatgpt_authorize_url(&redirect_uri, &pkce, &state_param, &host_uuid, plan)
+                .map_err(|e| e.to_string())
+        }
+        "openai" if is_chatgpt_token_sharing => {
             let plan = chatgpt_plan
                 .as_ref()
                 .unwrap_or(&ChatGptSignInPlan::NewDynamicAccount);
@@ -541,7 +551,7 @@ async fn start_browser_pkce_attempt(
     };
 
     let jwks_url = override_cfg.and_then(|o| o.jwks_url.clone()).or_else(|| {
-        if integration_id == "chatgpt" {
+        if is_chatgpt_token_sharing {
             Some(CHATGPT_JWKS_URL.to_string())
         } else {
             None

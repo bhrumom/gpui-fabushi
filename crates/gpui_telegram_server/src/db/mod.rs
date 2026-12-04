@@ -1906,8 +1906,12 @@ impl ServerDatabase {
         order_id: &str,
         provider_trade_no: Option<&str>,
     ) -> Result<UserMembershipRecord> {
+        use gpui_telegram_proto::{BillingInvoice, BillingPaymentRail, BillingPlanId};
+
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let order = self.get_order(order_id)?.ok_or_else(|| TelegramError::NotFound("Order not found".into()))?;
+        let order = self
+            .get_order(order_id)?
+            .ok_or_else(|| TelegramError::NotFound("Order not found".into()))?;
 
         if order.status == "PAID" {
             return self.get_user_membership(order.user_id);
@@ -1919,18 +1923,21 @@ impl ServerDatabase {
             _ => 30, // monthly default
         };
         let duration_ms = days * 86_400_000;
+        let order_plan = order.plan.clone();
+        let order_amount = order.amount.clone();
+        let order_user_id = order.user_id;
 
-        self.pool.with_transaction(|tx| {
+        let (membership, period_start_ms, period_end_ms) = self.pool.with_transaction(|tx| {
             let trade_no = provider_trade_no.unwrap_or(order_id);
             tx.execute(
                 "INSERT INTO payment_receipts (order_id, provider, provider_trade_no, amount, received_at_ms) VALUES (?1, 'alipay', ?2, ?3, ?4) ON CONFLICT(order_id) DO NOTHING",
-                params![order_id, trade_no, order.amount, now_ms],
+                params![order_id, trade_no, order_amount, now_ms],
             ).map_err(|e| TelegramError::Database(e.to_string()))?;
 
             let current_expiry: Option<i64> = tx
                 .query_row(
                     "SELECT expires_at_ms FROM user_memberships WHERE user_id = ?1",
-                    params![order.user_id.0 as i64],
+                    params![order_user_id.0 as i64],
                     |row| row.get(0),
                 )
                 .unwrap_or(None);
@@ -1951,12 +1958,12 @@ impl ServerDatabase {
                     expires_at_ms = excluded.expires_at_ms,
                     updated_at_ms = excluded.updated_at_ms
                 "#,
-                params![order.user_id.0 as i64, order.plan, new_expiry_ms, now_ms],
+                params![order_user_id.0 as i64, order_plan, new_expiry_ms, now_ms],
             ).map_err(|e| TelegramError::Database(e.to_string()))?;
 
             tx.execute(
                 "INSERT INTO purchase_history (user_id, order_id, plan, amount, valid_from_ms, valid_to_ms, created_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![order.user_id.0 as i64, order_id, order.plan, order.amount, start_ms, new_expiry_ms, now_ms],
+                params![order_user_id.0 as i64, order_id, order_plan, order_amount, start_ms, new_expiry_ms, now_ms],
             ).map_err(|e| TelegramError::Database(e.to_string()))?;
 
             tx.execute(
@@ -1964,14 +1971,149 @@ impl ServerDatabase {
                 params![now_ms, order_id],
             ).map_err(|e| TelegramError::Database(e.to_string()))?;
 
-            Ok(UserMembershipRecord {
-                user_id: order.user_id,
-                is_active: true,
-                membership_type: order.plan,
-                expires_at_ms: Some(new_expiry_ms),
-                updated_at_ms: now_ms,
-            })
-        })
+            Ok((
+                UserMembershipRecord {
+                    user_id: order_user_id,
+                    is_active: true,
+                    membership_type: order_plan.clone(),
+                    expires_at_ms: Some(new_expiry_ms),
+                    updated_at_ms: now_ms,
+                },
+                start_ms,
+                new_expiry_ms,
+            ))
+        })?;
+
+        // Mirror legacy Alipay fulfillment into canonical V51 `billing_store` so `/api/v1/billing/summary`
+        // and `/api/v1/billing/invoices` immediately reflect the active plan and paid invoice.
+        let display_name = self
+            .get_user(order_user_id)
+            .ok()
+            .flatten()
+            .and_then(|u| u.username)
+            .unwrap_or_else(|| format!("user_{}", order_user_id.raw()));
+        let ws = self.billing_ensure_personal_workspace(order_user_id, &display_name)?;
+        let plan_id = match order_plan.trim().to_ascii_lowercase().as_str() {
+            "go_team" | "go-team" | "team" => BillingPlanId::GoTeam,
+            "go_plus" | "go-plus" | "pro" | "yearly" => BillingPlanId::GoPlus,
+            _ => BillingPlanId::Go,
+        };
+        let seats = fabushi_subscription::catalog::plan_entry(plan_id)
+            .min_seats
+            .max(1);
+        let trade_no = provider_trade_no.unwrap_or(order_id);
+        let amount_micros = order_amount
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|v| (v * 1_000_000.0).round() as i64)
+            .unwrap_or(0);
+
+        if let Some(existing_inv) = self.billing_get_invoice_by_order_id(order_id)? {
+            if existing_inv.status != "paid" {
+                let _ = self.billing_fulfill_invoice_atomic(
+                    &existing_inv.invoice_id,
+                    Some(trade_no),
+                    BillingPaymentRail::Alipay,
+                    now_ms,
+                )?;
+            }
+        } else {
+            let invoice = BillingInvoice {
+                invoice_id: format!("inv_alipay_{order_id}"),
+                workspace_id: ws.workspace_id.clone(),
+                order_id: Some(order_id.to_string()),
+                entry_kind: format!("subscription:{}:{seats}", plan_id.as_str()),
+                rail: BillingPaymentRail::Alipay,
+                external_invoice_id: Some(trade_no.to_string()),
+                currency: "CNY".to_string(),
+                subtotal_micros: amount_micros,
+                fee_micros: 0,
+                total_micros: amount_micros,
+                status: "paid".to_string(),
+                pdf_url: None,
+                receipt_url: None,
+                due_at_ms: Some(now_ms),
+                paid_at_ms: Some(now_ms),
+                created_at_ms: now_ms,
+            };
+            self.billing_create_invoice(&invoice)?;
+        }
+
+        // Synchronize `billing_subscriptions` and `billing_workspaces.plan_tier` preserving the exact
+        // stacked `period_start_ms..period_end_ms` (30d monthly / 90d quarterly / 365d yearly).
+        let ws_id = ws.workspace_id.clone();
+        self.pool.with_transaction(|tx| {
+            let existing_sub: Option<(String, i64, i64, i64)> = tx
+                .query_row(
+                    "SELECT sub_id, current_period_start_ms, current_period_end_ms, created_at_ms
+                     FROM billing_subscriptions
+                     WHERE workspace_id = ?1 AND status = 'active'
+                     ORDER BY updated_at_ms DESC LIMIT 1",
+                    params![&ws_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()
+                .map_db()?;
+            let (sub_id, start_ms, end_ms, created_at_ms) = match existing_sub {
+                Some((sid, prev_start, prev_end, created)) => {
+                    (sid, prev_start.min(period_start_ms), prev_end.max(period_end_ms), created)
+                }
+                None => (
+                    format!("sub_{}", uuid::Uuid::new_v4().simple()),
+                    period_start_ms,
+                    period_end_ms,
+                    now_ms,
+                ),
+            };
+            tx.execute(
+                "INSERT INTO billing_subscriptions (
+                    sub_id, workspace_id, subscriber_user_id, plan_id, status, seat_count,
+                    payment_rail, external_sub_id, current_period_start_ms, current_period_end_ms,
+                    cancel_at_period_end, retry_attempt, next_retry_at_ms, created_at_ms, updated_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, 'active', ?5, 'alipay', ?6, ?7, ?8, 0, 0, NULL, ?9, ?10)
+                 ON CONFLICT(sub_id) DO UPDATE SET
+                    plan_id = excluded.plan_id,
+                    status = 'active',
+                    seat_count = excluded.seat_count,
+                    payment_rail = 'alipay',
+                    external_sub_id = COALESCE(excluded.external_sub_id, billing_subscriptions.external_sub_id),
+                    current_period_start_ms = excluded.current_period_start_ms,
+                    current_period_end_ms = excluded.current_period_end_ms,
+                    cancel_at_period_end = 0,
+                    updated_at_ms = excluded.updated_at_ms",
+                params![
+                    sub_id,
+                    &ws_id,
+                    order_user_id.0 as i64,
+                    plan_id.as_str(),
+                    i64::from(seats),
+                    trade_no,
+                    start_ms,
+                    end_ms,
+                    created_at_ms,
+                    now_ms,
+                ],
+            )
+            .map_db()?;
+            if plan_id == BillingPlanId::GoTeam {
+                tx.execute(
+                    "UPDATE billing_workspaces SET plan_tier = ?1, extra_usage_enabled = 1, updated_at_ms = ?2 WHERE workspace_id = ?3",
+                    params![plan_id.as_str(), now_ms, &ws_id],
+                )
+                .map_db()?;
+            } else {
+                tx.execute(
+                    "UPDATE billing_workspaces SET plan_tier = ?1, updated_at_ms = ?2 WHERE workspace_id = ?3",
+                    params![plan_id.as_str(), now_ms, &ws_id],
+                )
+                .map_db()?;
+            }
+            Ok(())
+        })?;
+
+        Ok(membership)
     }
 
     // ========================================================================

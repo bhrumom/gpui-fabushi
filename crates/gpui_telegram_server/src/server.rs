@@ -4112,7 +4112,7 @@ async fn auth_alipay_callback(
                 .unwrap_or(false));
 
     if wants_html {
-        let html = r#"<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>支付宝登录成功 — GPUI Telegram</title><style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0f172a;color:#f8fafc;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI", sans-serif}.card{background:#1e293b;border:1px solid #334155;border-radius:16px;padding:32px;max-width:420px;text-align:center;box-shadow:0 20px 40px rgba(0,0,0,.4)}h1{margin:0 0 12px;font-size:22px;color:#38bdf8}p{margin:0;color:#94a3b8;line-height:1.6}</style></head><body><div class="card"><h1>支付宝登录成功</h1><p>凭证已同步至 Google Cloud 服务器，正在返回 GPUI Telegram 客户端，您可以直接关闭此网页。</p></div><script>setTimeout(()=>{try{window.close()}catch(_){}},1200);</script></body></html>"#;
+        let html = r#"<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>支付宝登录成功 — Fabushi 发布士</title><style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0f172a;color:#f8fafc;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI", sans-serif}.card{background:#1e293b;border:1px solid #334155;border-radius:16px;padding:32px;max-width:420px;text-align:center;box-shadow:0 20px 40px rgba(0,0,0,.4)}h1{margin:0 0 12px;font-size:22px;color:#38bdf8}p{margin:0;color:#94a3b8;line-height:1.6}</style></head><body><div class="card"><h1>支付宝登录成功</h1><p>凭证已同步至 Google Cloud 服务器，正在返回 Fabushi 发布士 客户端，您可以直接关闭此网页。</p></div><script>setTimeout(()=>{try{window.close()}catch(_){}},1200);</script></body></html>"#;
         return (
             StatusCode::OK,
             [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
@@ -4541,7 +4541,7 @@ async fn auth_alipay_auth_string(State(state): State<Arc<AppState>>) -> Response
 }
 
 async fn auth_alipay_portal() -> Response {
-    let html = r#"<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>支付宝安全登录 — GPUI Telegram Google Cloud</title><style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0f172a;color:#f8fafc;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}.card{background:#1e293b;border:1px solid #334155;border-radius:16px;padding:32px;max-width:440px;width:90%;text-align:center;box-shadow:0 20px 40px rgba(0,0,0,.4)}h1{margin:0 0 12px;font-size:22px;color:#38bdf8}p{margin:0 0 20px;color:#94a3b8;line-height:1.6}.btn{display:inline-block;background:#0284c7;color:#fff;text-decoration:none;padding:12px 24px;border-radius:10px;font-weight:600;border:none;cursor:pointer}</style></head><body><div class="card"><h1>GPUI Telegram 支付宝登录</h1><p>已迁移至 Google Cloud 认证网关，不再跳转旧版网页。</p><button class="btn" onclick="startLogin()">立即拉起支付宝授权</button></div><script>async function startLogin(){const r=await fetch('/api/v1/auth/alipay/start',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});const d=await r.json();if(d.auth_url){window.location.href=d.auth_url;}}</script></body></html>"#;
+    let html = r#"<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>支付宝安全登录 — Fabushi 发布士</title><style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0f172a;color:#f8fafc;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}.card{background:#1e293b;border:1px solid #334155;border-radius:16px;padding:32px;max-width:440px;width:90%;text-align:center;box-shadow:0 20px 40px rgba(0,0,0,.4)}h1{margin:0 0 12px;font-size:22px;color:#38bdf8}p{margin:0 0 20px;color:#94a3b8;line-height:1.6}.btn{display:inline-block;background:#0284c7;color:#fff;text-decoration:none;padding:12px 24px;border-radius:10px;font-weight:600;border:none;cursor:pointer}</style></head><body><div class="card"><h1>Fabushi 发布士 支付宝登录</h1><p>已迁移至 Google Cloud 认证网关，不再跳转旧版网页。</p><button class="btn" onclick="startLogin()">立即拉起支付宝授权</button></div><script>async function startLogin(){const r=await fetch('/api/v1/auth/alipay/start',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});const d=await r.json();if(d.auth_url){window.location.href=d.auth_url;}}</script></body></html>"#;
     (
         StatusCode::OK,
         [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
@@ -8078,50 +8078,93 @@ async fn admin_use_redeem_code(
         .and_then(|u| u.username)
         .unwrap_or_else(|| format!("user_{}", auth.user_id.raw()));
 
-    match state.db.use_redeem_code_atomic(auth.user_id, &username, code) {
+    match state
+        .db
+        .billing_redeem_code_atomic(auth.user_id, &username, code)
+    {
         Ok(result) => {
-            let expires_at_iso = chrono::DateTime::from_timestamp_millis(result.expires_at_ms)
+            let expires_at_ms = result.expires_at_ms.unwrap_or(0);
+            let expires_at_iso = result
+                .expires_at_ms
+                .and_then(chrono::DateTime::from_timestamp_millis)
                 .map(|dt| dt.to_rfc3339())
                 .unwrap_or_default();
+            let plan_str = result
+                .granted_plan
+                .map(|p| p.as_str().to_string())
+                .unwrap_or_else(|| {
+                    if result.granted_credit_micros > 0 {
+                        "credits".to_string()
+                    } else {
+                        "go".to_string()
+                    }
+                });
+            let message = if result.granted_credit_micros > 0 {
+                format!(
+                    "兑换成功！获得 ${:.2} 额度",
+                    result.granted_credit_micros as f64 / 1_000_000.0
+                )
+            } else {
+                format!("兑换成功！获得{}天会员", result.granted_days)
+            };
+            let is_active = result.granted_plan.is_some();
             (
                 StatusCode::OK,
                 Json(json!({
+                    "ok": result.ok,
                     "success": true,
-                    "message": result.message,
-                    "plan": result.plan_type,
-                    "duration_days": result.days_added,
-                    "expires_at": result.expires_at_ms,
-                    "expires_at_ms": result.expires_at_ms,
+                    "code": result.code,
+                    "message": message,
+                    "plan": plan_str,
+                    "granted_plan": result.granted_plan,
+                    "duration_days": result.granted_days,
+                    "granted_days": result.granted_days,
+                    "granted_credit_micros": result.granted_credit_micros,
+                    "new_credit_balance_micros": result.new_credit_balance_micros,
+                    "expires_at": expires_at_ms,
+                    "expires_at_ms": expires_at_ms,
                     "expiresAt": expires_at_iso,
-                    "daysAdded": result.days_added,
-                    "days_added": result.days_added,
+                    "daysAdded": result.granted_days,
+                    "days_added": result.granted_days,
                     "membership": {
-                        "isActive": true,
-                        "is_active": true,
-                        "type": result.plan_type,
+                        "isActive": is_active,
+                        "is_active": is_active,
+                        "type": plan_str,
                         "expiresAt": expires_at_iso,
                         "expires_at": expires_at_iso,
                     }
                 })),
-            ).into_response()
+            )
+                .into_response()
         }
         Err(e) => {
             let err_msg = e.to_string();
-            if err_msg.contains("兑换码不存在或已使用") {
+            let is_not_found_or_used = matches!(e, gpui_telegram_core::error::TelegramError::NotFound(_))
+                || err_msg.contains("兑换码不存在或已使用")
+                || err_msg.contains("does not exist")
+                || err_msg.contains("already been claimed")
+                || err_msg.contains("already been used");
+            if is_not_found_or_used {
                 (
                     StatusCode::CONFLICT,
                     Json(json!({ "success": false, "error": "兑换码不存在或已使用", "message": "兑换码不存在或已使用" })),
-                ).into_response()
-            } else if err_msg.contains("兑换码格式无效") || err_msg.contains("兑换码无效") {
+                )
+                    .into_response()
+            } else if err_msg.contains("Invalid redeem code format")
+                || err_msg.contains("兑换码格式无效")
+                || err_msg.contains("兑换码无效")
+            {
                 (
                     StatusCode::BAD_REQUEST,
                     Json(json!({ "success": false, "error": "兑换码格式无效", "message": "兑换码格式无效" })),
-                ).into_response()
+                )
+                    .into_response()
             } else {
                 (
                     StatusCode::BAD_REQUEST,
                     Json(json!({ "success": false, "error": err_msg, "message": err_msg })),
-                ).into_response()
+                )
+                    .into_response()
             }
         }
     }

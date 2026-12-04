@@ -98,6 +98,139 @@ impl Default for WebauthnMacMac {
     }
 }
 
+/// Reply returned by the native macOS `AuthenticationServices` WebAuthn / Apple Passkey bridge.
+#[derive(Debug, Clone)]
+pub struct MacWebAuthnHostReply {
+    pub ok: bool,
+    pub credential_json: Option<String>,
+    pub error_name: Option<String>,
+    pub error_message: Option<String>,
+}
+
+#[cfg(target_os = "macos")]
+mod native_passkey_ffi {
+    use super::MacWebAuthnHostReply;
+    use std::ffi::{CStr, CString, c_char, c_void};
+
+    type FabushiPasskeyCallback = extern "C" fn(
+        userdata: *mut c_void,
+        ok: i32,
+        credential_json_utf8: *const c_char,
+        error_name_utf8: *const c_char,
+        error_message_utf8: *const c_char,
+    );
+
+    unsafe extern "C" {
+        fn fabushi_macos_has_web_browser_passkey_entitlement() -> i32;
+        fn fabushi_macos_perform_webauthn(
+            request_json_utf8: *const c_char,
+            callback: FabushiPasskeyCallback,
+            userdata: *mut c_void,
+        );
+    }
+
+    extern "C" fn passkey_trampoline(
+        userdata: *mut c_void,
+        ok: i32,
+        credential_json_utf8: *const c_char,
+        error_name_utf8: *const c_char,
+        error_message_utf8: *const c_char,
+    ) {
+        if userdata.is_null() {
+            return;
+        }
+        let read_opt = |ptr: *const c_char| -> Option<String> {
+            if ptr.is_null() {
+                None
+            } else {
+                unsafe { CStr::from_ptr(ptr) }
+                    .to_str()
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            }
+        };
+        let reply = MacWebAuthnHostReply {
+            ok: ok != 0,
+            credential_json: read_opt(credential_json_utf8),
+            error_name: read_opt(error_name_utf8),
+            error_message: read_opt(error_message_utf8),
+        };
+        let boxed: Box<Box<dyn FnOnce(MacWebAuthnHostReply) + Send>> =
+            unsafe { Box::from_raw(userdata.cast()) };
+        (*boxed)(reply);
+    }
+
+    pub fn has_entitlement() -> bool {
+        unsafe { fabushi_macos_has_web_browser_passkey_entitlement() != 0 }
+    }
+
+    pub fn perform_async(
+        request_json: &str,
+        on_complete: Box<dyn FnOnce(MacWebAuthnHostReply) + Send>,
+    ) {
+        let Ok(c_req) = CString::new(request_json) else {
+            on_complete(MacWebAuthnHostReply {
+                ok: false,
+                credential_json: None,
+                error_name: Some("NotAllowedError".to_string()),
+                error_message: Some("Invalid WebAuthn request encoding.".to_string()),
+            });
+            return;
+        };
+        let userdata = Box::into_raw(Box::new(on_complete)).cast::<c_void>();
+        unsafe {
+            fabushi_macos_perform_webauthn(c_req.as_ptr(), passkey_trampoline, userdata);
+        }
+    }
+}
+
+/// Returns `true` if the running macOS app holds Apple's managed
+/// `com.apple.developer.web-browser.public-key-credential` entitlement allowing native
+/// iCloud Keychain / Touch ID Passkey ceremonies for arbitrary third-party websites.
+pub fn has_macos_web_browser_passkey_entitlement() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        native_passkey_ffi::has_entitlement()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+/// Launches a native macOS `ASAuthorizationController` WebAuthn / Apple Passkey ceremony on the
+/// main thread anchored to the active `NSWindow`.
+pub fn perform_macos_webauthn_async(
+    origin: &str,
+    kind: &str,
+    options_json: &str,
+    on_complete: impl FnOnce(MacWebAuthnHostReply) + Send + 'static,
+) {
+    #[cfg(target_os = "macos")]
+    {
+        let opts: serde_json::Value =
+            serde_json::from_str(options_json).unwrap_or_else(|_| serde_json::json!({}));
+        let payload = serde_json::json!({
+            "origin": origin,
+            "kind": kind,
+            "options": opts,
+        })
+        .to_string();
+        native_passkey_ffi::perform_async(&payload, Box::new(on_complete));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (origin, kind, options_json);
+        on_complete(MacWebAuthnHostReply {
+            ok: false,
+            credential_json: None,
+            error_name: Some("NotSupportedError".to_string()),
+            error_message: Some("Apple Passkeys are only available on macOS.".to_string()),
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

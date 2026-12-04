@@ -113,6 +113,10 @@ pub enum Event {
     },
     /// Frame-level navigation signal for `chrome.webNavigation` (main frame + subframes).
     WebNav(extensions::web_nav::WebNavSignal),
+    /// A managed windowless OSR popup was created by CEF preserving `window.opener`.
+    PopupAdopted { tab_id: u64, opener_tab_id: u64 },
+    /// A CEF browser closed itself (e.g. OAuth popup `window.close()`).
+    BrowserClosed { tab_id: u64 },
     /// Linux: a tab's frames can't come the way they do.
     #[cfg(target_os = "linux")]
     FramesFailed(dmabuf_frames::Failure),
@@ -504,6 +508,14 @@ pub fn run_browser(
                     manager.on_web_navigation(sig);
                     true
                 }
+                Event::PopupAdopted { .. } => {
+                    manager.poll_adopted_popups();
+                    true
+                }
+                Event::BrowserClosed { tab_id } => {
+                    manager.on_browser_closed_by_page(tab_id);
+                    true
+                }
             }
         };
     }
@@ -551,6 +563,7 @@ pub fn run_browser(
                         stop = !dispatch!(event);
                     }
                     cef::do_message_loop_work();
+                    manager.poll_adopted_popups();
                     manager.poll_picks();
                     manager.release_passkey_held();
                     manager.poll_frames();
@@ -559,6 +572,7 @@ pub fn run_browser(
                     break 'run;
                 }
             }
+            manager.poll_adopted_popups();
             manager.poll_picks();
             manager.release_passkey_held();
         }

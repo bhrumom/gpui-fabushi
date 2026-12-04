@@ -984,6 +984,7 @@ impl EngineManager {
             | M::AnswerPermission { .. }
             | M::AnswerAuth { .. }
             | M::AnswerDownloadSave { .. }
+            | M::AnswerPasskey { .. }
             | M::StartDownload { .. }
             | M::SetInspect { enabled: false, .. }
             | M::HighlightNode { backend_node_id: None, .. }

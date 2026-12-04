@@ -743,6 +743,10 @@ wrap_life_span_handler! {
         context_ready: Arc<AtomicBool>,
         prompts: Arc<TabPrompts>,
         out_tx: Output,
+        events: std::sync::mpsc::Sender<crate::Event>,
+        adopted_opener_tab_id: Option<u64>,
+        popup_factory: Option<Arc<crate::engine::PopupFactory>>,
+        view_state: Option<Arc<Mutex<crate::handlers::ViewRectState>>>,
     }
 
     impl LifeSpanHandler {
@@ -756,11 +760,11 @@ wrap_life_span_handler! {
             target_disposition: WindowOpenDisposition,
             user_gesture: ::std::os::raw::c_int,
             _popup_features: Option<&PopupFeatures>,
-            _window_info: Option<&mut WindowInfo>,
-            _client: Option<&mut Option<Client>>,
-            _settings: Option<&mut BrowserSettings>,
+            window_info: Option<&mut WindowInfo>,
+            client: Option<&mut Option<Client>>,
+            settings: Option<&mut BrowserSettings>,
             _extra_info: Option<&mut Option<DictionaryValue>>,
-            _no_javascript_access: Option<&mut ::std::os::raw::c_int>,
+            no_javascript_access: Option<&mut ::std::os::raw::c_int>,
         ) -> ::std::os::raw::c_int {
             if !self.context_ready.load(Ordering::Acquire) {
                 return 1;
@@ -805,12 +809,31 @@ wrap_life_span_handler! {
             // A gesture opens one pop-up; a page that opens more from the same click gets the
             // "Pop-up blocked" notice for the rest.
             if user_gesture != 0 && self.prompts.popup_credit.swap(false, Ordering::AcqRel) {
-                let background = *target_disposition.as_ref()
-                    == sys::cef_window_open_disposition_t::CEF_WOD_NEW_BACKGROUND_TAB;
+                let disp = *target_disposition.as_ref();
+                let background = disp == sys::cef_window_open_disposition_t::CEF_WOD_NEW_BACKGROUND_TAB;
+                let wants_opener = no_javascript_access.as_deref().copied().unwrap_or(0) == 0
+                    || disp == sys::cef_window_open_disposition_t::CEF_WOD_NEW_POPUP;
+                if wants_opener
+                    && let (Some(factory), Some(view_state)) = (&self.popup_factory, &self.view_state)
+                    && factory.prepare_osr_popup(
+                        self.tab_id,
+                        view_state,
+                        url.clone(),
+                        background,
+                        window_info,
+                        client,
+                        settings,
+                    )
+                {
+                    // Allow CEF to create a managed windowless OSR popup tab in the same
+                    // BrowsingInstance so `window.opener.postMessage` & `window.close()` work.
+                    return 0;
+                }
                 let _ = self.out_tx.send(EngineMsg::PopupOpen {
                     tab_id: self.tab_id,
                     url,
                     background,
+                    adopted_tab_id: None,
                 });
             } else {
                 let _ = self.out_tx.send(EngineMsg::PopupBlocked {
@@ -818,8 +841,26 @@ wrap_life_span_handler! {
                     url,
                 });
             }
-            // Always cancel CEF's native popup window; the app opens a managed tab instead.
+            // Cancel CEF's native popup window; the app opens a managed tab instead.
             1
+        }
+
+        fn on_after_created(&self, browser: Option<&mut Browser>) {
+            if let (Some(opener_tab_id), Some(b)) = (self.adopted_opener_tab_id, browser) {
+                crate::engine::push_adopted_popup_browser(self.tab_id, opener_tab_id, b.clone());
+                let _ = self.events.send(crate::Event::PopupAdopted {
+                    tab_id: self.tab_id,
+                    opener_tab_id,
+                });
+            }
+        }
+
+        fn do_close(&self, _browser: Option<&mut Browser>) -> ::std::os::raw::c_int {
+            0
+        }
+
+        fn on_before_close(&self, _browser: Option<&mut Browser>) {
+            let _ = self.events.send(crate::Event::BrowserClosed { tab_id: self.tab_id });
         }
 
         fn on_before_dev_tools_popup(

@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 use bot_browser::backend::BrowserHealthState;
 use bot_browser::engine::{
     BgraFrame, CefEngineHost, CursorKind, Device, DownloadFile, DownloadState, EngineStatus,
-    PendingDownloadSave, PointerBtn, TabSurfaceFrame, UnsupportedVideoInfo, ENGINE_DOWNLOAD_MB,
+    PasskeyRefusedInfo, PendingDownloadSave, PointerBtn, TabSurfaceFrame, UnsupportedVideoInfo,
+    ENGINE_DOWNLOAD_MB,
 };
 use futures::channel::mpsc;
 use futures::StreamExt;
@@ -248,6 +249,9 @@ fn gpui_key_to_named(key: &str) -> Option<&'static str> {
 pub enum CefEngineSurfaceEvent {
     OpenBrowserSettings,
     SwitchToNativeWkWebView { url: String },
+    ReloadRequested { hard: bool },
+    ImportBrowserSignIn,
+    OpenBlockedPopup { tab_id: u64 },
 }
 
 pub(crate) fn format_download_bytes(bytes: u64) -> String {
@@ -361,9 +365,7 @@ impl CefEngineSurface {
         let initial_state_gen = host.state_generation();
         cx.on_release(|this: &mut Self, cx: &mut App| {
             if let Some(prev) = this.rendered_frame.take() {
-                if Arc::strong_count(&prev) <= 1 {
-                    cx.drop_image(prev, None);
-                }
+                crate::ui::drop_exclusive_image_app(cx, prev);
             }
             this.fallback_preview = None;
         })
@@ -402,17 +404,29 @@ impl CefEngineSurface {
 
     /// Updates whether this browser surface is currently shown and unoccluded. When hidden,
     /// pure video frame uploads are paused to save Metal/GPU texture allocation and CPU copies.
+    pub fn is_visible(&self) -> bool {
+        self.visible
+    }
+
     pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
         if self.visible == visible {
             return;
         }
         self.visible = visible;
         if visible {
+            self.last_aspect_repair_at = None;
             if self.sync_latest_frame(cx) {
                 self.last_frame_notify_at = Instant::now();
             }
             cx.notify();
         }
+    }
+
+    /// Forces the next layout pass to re-sync viewport bounds and trigger a fresh CEF repaint
+    /// (used on user Reload / Hard Reload so blank or stale frames always recover immediately).
+    pub fn request_repaint_resize(&mut self) {
+        self.last_sent_viewport = (0, 0, 0);
+        self.last_aspect_repair_at = None;
     }
 
     fn frame_sync_interval(&self) -> Duration {
@@ -525,9 +539,7 @@ impl CefEngineSurface {
         self.pressed_buttons_mask = 0;
         self.dismissed_download_banner = None;
         if let Some(prev) = self.rendered_frame.take() {
-            if Arc::strong_count(&prev) <= 1 {
-                cx.drop_image(prev, None);
-            }
+            crate::ui::drop_exclusive_image_app(cx, prev);
         }
         self.frame_pixel_size = None;
         // Proactively push our known desktop pane size to the newly selected tab BEFORE first
@@ -600,7 +612,7 @@ impl CefEngineSurface {
         *self.viewport_bounds.lock()
     }
 
-    pub fn sync_latest_frame(&mut self, cx: &mut Context<Self>) -> bool {
+    fn sync_latest_frame_inner(&mut self) -> (bool, Option<Arc<RenderImage>>) {
         let host_sf = self.host.tab_surface(self.tab_id);
         match (&self.surface_frame, &host_sf) {
             (Some(cur), Some(latest)) if Arc::ptr_eq(cur, latest) => {}
@@ -613,34 +625,38 @@ impl CefEngineSurface {
             }
             (Some(_), None) => {
                 self.surface_frame = None;
-                return false;
+                return (false, None);
             }
-            (None, None) => return false,
+            (None, None) => return (false, None),
         }
         let Some(ref sf) = self.surface_frame else {
-            return false;
+            return (false, None);
         };
         let generation = sf.generation();
         if generation == 0 || generation == self.rendered_generation {
-            return false;
+            return (false, None);
         }
         let Some(frame) = sf.latest() else {
-            return false;
+            return (false, None);
         };
         match bgra_frame_to_render_image(&frame) {
             Ok((img, dims)) => {
-                if let Some(prev) = self.rendered_frame.replace(img) {
-                    if Arc::strong_count(&prev) <= 1 {
-                        cx.drop_image(prev, None);
-                    }
-                }
+                let prev = self.rendered_frame.replace(img);
                 self.fallback_preview = None;
                 self.frame_pixel_size = Some(dims);
                 self.rendered_generation = generation;
-                true
+                (true, prev)
             }
-            Err(_) => false,
+            Err(_) => (false, None),
         }
+    }
+
+    pub fn sync_latest_frame(&mut self, cx: &mut Context<Self>) -> bool {
+        let (updated, prev) = self.sync_latest_frame_inner();
+        if let Some(prev) = prev {
+            crate::ui::drop_exclusive_image_app(cx, prev);
+        }
+        updated
     }
 
     fn frame_matches_bounds_aspect(&self, bounds: Bounds<Pixels>) -> bool {
@@ -1420,6 +1436,280 @@ impl CefEngineSurface {
             .into_any_element()
     }
 
+    fn render_passkey_refused_bar(
+        &self,
+        info: &PasskeyRefusedInfo,
+        is_zh: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let ob = self.palette.openbot_palette();
+        let tab_id = self.tab_id;
+        let host_dismiss = Arc::clone(&self.host);
+        let open_url = info
+            .opener_url
+            .as_deref()
+            .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+            .or_else(|| {
+                (info.page_url.starts_with("http://") || info.page_url.starts_with("https://"))
+                    .then_some(info.page_url.as_str())
+            })
+            .or_else(|| {
+                info.origin
+                    .as_deref()
+                    .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+            })
+            .map(ToString::to_string);
+
+        let mut actions = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+            .flex_shrink_0();
+
+        if let Some(ext_url) = open_url {
+            actions = actions.child(
+                div()
+                    .id("browser-cef-passkey-open-external")
+                    .h(px(26.0))
+                    .px(px(10.0))
+                    .rounded(px(6.0))
+                    .bg(ob.accent())
+                    .hover(|s| s.bg(ob.accent_hover()))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(0xffffff))
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        let _ = open_external_url_in_system_browser(&ext_url);
+                        cx.stop_propagation();
+                    })
+                    .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(openbot_browser_icon(
+                        OpenBotBrowserIcon::ExternalLink,
+                        11.5,
+                        rgb(0xffffff),
+                    ))
+                    .child(if is_zh {
+                        "在系统浏览器中验证"
+                    } else {
+                        "Sign in in system browser"
+                    }),
+            );
+        }
+
+        actions = actions
+            .child(
+                div()
+                    .id("browser-cef-passkey-import-cookies")
+                    .h(px(26.0))
+                    .px(px(9.0))
+                    .rounded(px(6.0))
+                    .bg(ob.bg_control())
+                    .border_1()
+                    .border_color(ob.border_hairline())
+                    .hover(|s| s.bg(ob.bg_control_hover()))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .text_size(px(11.5))
+                    .text_color(ob.text_primary())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_, _, _, cx| {
+                            cx.emit(CefEngineSurfaceEvent::ImportBrowserSignIn);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(if is_zh {
+                        "导入 Chrome 登录"
+                    } else {
+                        "Import Chrome sign-in"
+                    }),
+            )
+            .child(
+                div()
+                    .id("browser-cef-passkey-dismiss")
+                    .w(px(24.0))
+                    .h(px(24.0))
+                    .rounded(px(5.0))
+                    .hover(|s| s.bg(ob.bg_control_hover()))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        host_dismiss.dismiss_passkey_refused(tab_id);
+                        cx.stop_propagation();
+                    })
+                    .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(openbot_browser_icon(
+                        OpenBotBrowserIcon::CloseX,
+                        11.5,
+                        ob.text_muted(),
+                    )),
+            );
+
+        div()
+            .id("browser-cef-passkey-refused-bar")
+            .w_full()
+            .px(px(11.0))
+            .py(px(8.0))
+            .rounded(px(8.0))
+            .bg(ob.bg_surface())
+            .border_1()
+            .border_color(ob.accent())
+            .shadow_md()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(160.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ob.text_primary())
+                            .truncate()
+                            .child(if is_zh {
+                                "当前网站请求 Apple 通行密钥 (Passkey) 验证"
+                            } else {
+                                "This site requested Apple Passkey verification"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(ob.text_secondary())
+                            .child(if is_zh {
+                                "macOS 限制未获 Apple 浏览器特权的应用直接调用 iCloud 通行密钥。你可选择密码/验证码登录，或在系统浏览器验证后一键导入登录状态。"
+                            } else {
+                                "macOS restricts iCloud Keychain passkeys to Apple-entitled browsers. Use password/2FA here, or sign in with your system browser and import the session."
+                            }),
+                    ),
+            )
+            .child(actions)
+            .into_any_element()
+    }
+
+    fn render_blocked_popup_bar(
+        &self,
+        popup_url: &str,
+        count: u32,
+        is_zh: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let ob = self.palette.openbot_palette();
+        let tab_id = self.tab_id;
+        let host_dismiss = Arc::clone(&self.host);
+        let short = bot_browser::engine::host_display(popup_url).host;
+        let headline = if is_zh {
+            if count > 1 {
+                format!("已拦截 {count} 个弹出窗口（{short}）")
+            } else {
+                format!("已拦截弹出窗口（{short}）")
+            }
+        } else if count > 1 {
+            format!("Blocked {count} pop-ups ({short})")
+        } else {
+            format!("Pop-up blocked ({short})")
+        };
+
+        div()
+            .id("browser-cef-popup-blocked-bar")
+            .w_full()
+            .px(px(11.0))
+            .py(px(7.0))
+            .rounded(px(8.0))
+            .bg(ob.bg_surface())
+            .border_1()
+            .border_color(ob.border_strong_hairline())
+            .shadow_md()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .text_size(px(12.0))
+                    .text_color(ob.text_primary())
+                    .truncate()
+                    .child(headline),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .id("browser-cef-popup-open-btn")
+                            .h(px(26.0))
+                            .px(px(10.0))
+                            .rounded(px(6.0))
+                            .bg(ob.accent())
+                            .hover(|s| s.bg(ob.accent_hover()))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(0xffffff))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |_, _, _, cx| {
+                                    cx.emit(CefEngineSurfaceEvent::OpenBlockedPopup { tab_id });
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(if is_zh { "允许打开" } else { "Open" }),
+                    )
+                    .child(
+                        div()
+                            .id("browser-cef-popup-dismiss-btn")
+                            .w(px(24.0))
+                            .h(px(24.0))
+                            .rounded(px(5.0))
+                            .hover(|s| s.bg(ob.bg_control_hover()))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                host_dismiss.dismiss_blocked_popup(tab_id);
+                                cx.stop_propagation();
+                            })
+                            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(openbot_browser_icon(
+                                OpenBotBrowserIcon::CloseX,
+                                11.5,
+                                ob.text_muted(),
+                            )),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn render_exec_download_bar(
         &self,
         pending: &PendingDownloadSave,
@@ -1832,7 +2122,10 @@ impl Focusable for CefEngineSurface {
 
 impl Render for CefEngineSurface {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.sync_latest_frame(cx);
+        let (_, prev_frame) = self.sync_latest_frame_inner();
+        if let Some(prev) = prev_frame {
+            crate::ui::defer_drop_exclusive_images(window, [prev]);
+        }
 
         let status = self.host.status();
         match status {
@@ -2117,6 +2410,12 @@ impl Render for CefEngineSurface {
         }
         if !show_crash_overlay {
             if let Some(ref tab) = tab_snap {
+                if let Some(ref pk_info) = tab.passkey_refused {
+                    top_bars.push(self.render_passkey_refused_bar(pk_info, is_zh, cx));
+                }
+                if let Some((popup_url, count, _armed)) = tab.prompts.popup.blocked() {
+                    top_bars.push(self.render_blocked_popup_bar(popup_url, count, is_zh, cx));
+                }
                 if let Some(pending) = tab.pending_download_saves.first() {
                     top_bars.push(self.render_exec_download_bar(pending, is_zh));
                 }
@@ -2549,6 +2848,13 @@ impl Render for CefEngineSurface {
                 } else {
                     m.control
                 };
+                if (primary && !m.alt && key.eq_ignore_ascii_case("r"))
+                    || (!m.alt && !m.control && !m.platform && key.eq_ignore_ascii_case("f5"))
+                {
+                    cx.emit(CefEngineSurfaceEvent::ReloadRequested { hard: m.shift });
+                    cx.stop_propagation();
+                    return;
+                }
                 if primary && !m.alt && !m.shift {
                     if key.eq_ignore_ascii_case("c") {
                         this.host.copy_selection(this.tab_id, false);

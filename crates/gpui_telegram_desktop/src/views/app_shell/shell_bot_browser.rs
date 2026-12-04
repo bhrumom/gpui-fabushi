@@ -6668,8 +6668,8 @@ impl AppShell {
             .unwrap_or(trimmed)
             .trim_start();
         let compact = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
-        let detail: String = if compact.chars().count() > 240 {
-            let head: String = compact.chars().take(239).collect();
+        let detail: String = if compact.chars().count() > 1000 {
+            let head: String = compact.chars().take(999).collect();
             format!("{head}…")
         } else if compact.is_empty() {
             if is_zh {
@@ -9373,10 +9373,15 @@ impl AppShell {
             .bot_browser
             .cef_host
             .get_or_insert_with(|| {
-                bot_browser::engine::CefEngineHost::new_with_engine_root(
+                let h = bot_browser::engine::CefEngineHost::new_with_engine_root(
                     data_dir.join("cef_engine"),
                     shared_engine_root,
-                )
+                );
+                #[cfg(target_os = "macos")]
+                h.set_host_passkeys(
+                    crate::platform::mac::webauthn_mac::has_macos_web_browser_passkey_entitlement(),
+                );
+                h
             })
             .clone();
         host.set_locale(self.active_lang_id());

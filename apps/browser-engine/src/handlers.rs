@@ -1106,6 +1106,7 @@ wrap_request_handler! {
                             tab_id: self.tab_id,
                             url,
                             background,
+                            adopted_tab_id: None,
                         });
                         return 1;
                     }
@@ -1125,6 +1126,7 @@ wrap_request_handler! {
                         tab_id: self.tab_id,
                         url,
                         background,
+                        adopted_tab_id: None,
                     });
                     return 1;
                 }
@@ -1150,6 +1152,7 @@ wrap_request_handler! {
                         tab_id: self.tab_id,
                         url,
                         background,
+                        adopted_tab_id: None,
                     });
                     return 1;
                 }
@@ -1186,6 +1189,7 @@ wrap_request_handler! {
                         tab_id: self.tab_id,
                         url,
                         background,
+                        adopted_tab_id: None,
                     });
                 } else {
                     // Reject synthetic modifier-click bypasses (e.g. `new MouseEvent('click', { ctrlKey: true })`)

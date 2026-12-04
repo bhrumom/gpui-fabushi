@@ -796,6 +796,10 @@ fn configure_http_builder(
     use_proxy: bool,
 ) -> Result<reqwest::ClientBuilder, String> {
     builder = builder.user_agent(format!("Fabushi-Desktop/{CURRENT_APP_VERSION}"));
+    let ip_pref = magpie_gateway::default_ip_preference();
+    if ip_pref != magpie_gateway::IpPreference::System {
+        builder = builder.dns_resolver(magpie_gateway::preferred_dns_resolver(ip_pref));
+    }
     if use_proxy {
         if let Some(proxy_cfg) = opts.proxy.as_ref().filter(|p| !p.is_direct()) {
             if let Some(rp) = proxy_cfg

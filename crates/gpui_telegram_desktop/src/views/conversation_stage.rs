@@ -4157,10 +4157,10 @@ impl Default for ConversationStage {
 
 impl Render for ConversationStage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        for evicted in super::stage::cards::bot_assist_card::drain_evicted_assist_card_images() {
-            if std::sync::Arc::strong_count(&evicted) <= 1 {
-                let _ = window.drop_image(evicted);
-            }
+        let evicted_assist_images =
+            super::stage::cards::bot_assist_card::drain_evicted_assist_card_images();
+        if !evicted_assist_images.is_empty() {
+            crate::ui::defer_drop_exclusive_images(window, evicted_assist_images);
         }
         if self.focus_handle.is_none() {
             self.focus_handle = Some(cx.focus_handle());

@@ -1,5 +1,36 @@
 [
   {
+    "version": "2.2.6",
+    "date": "2026-12-04",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.2.6",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "多网络环境 HTTP 双栈自适应与传输自愈：在仅接管 IPv4 的 TUN 代理/VPN + 运营商双栈 IPv6 环境下默认优先使用 IPv4 并完整保留 IPv6 Happy Eyeballs 兜底（兼容纯 IPv6 与系统代理），且单次 AI/OAuth 请求在响应前遭遇网络重置时自动刷新代理缓存/连接池并执行协议族回退重试，覆盖全服务商推理、OAuth 刷新、Magpie Gateway、OpenBot Runtime 与应用自更新器。",
+            "完整暴露底层传输错误根因并优化错误卡片展示：统一沿 `reqwest::Error::source()` 展开底层原因（如 `Connection reset by peer`、DNS、TLS 证书错误）并对 URL query 敏感参数脱敏，消除重复 URL 拼接并将错误详情展开截断上限由 240 放宽至 1000 字符。",
+            "内置浏览器支持 OAuth/SSO 弹窗保留 `window.opener` 与 `window.close()`、新增 macOS 原生 Passkey / Touch ID 桥接，并修复窗口从后台恢复后毛绒动态头像偶发误清理问题。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "fixed",
+          "items": [
+            "Adaptive dual-stack HTTP transport and automatic network recovery: defaults to IPv4-first DNS ordering while preserving full IPv6 Happy Eyeballs fallback (preventing TLS resets on IPv4-only TUN VPNs over dual-stack ISPs without breaking IPv6-only or system-proxy setups), plus single pre-response self-healing retry that refreshes OS proxy caches/pools and falls back to the alternate IP family across all AI providers, OAuth token refresh, Magpie Gateway, OpenBot Runtime, and the desktop updater.",
+            "Actionable transport error diagnostics: unwraps deduplicated `reqwest::Error::source()` chains with query-secret redaction, removes duplicated URLs in transport errors, expands network/TLS error classification keywords, and raises the expandable error-card detail limit from 240 to 1000 characters.",
+            "Built-in browser now adopts OAuth/SSO `window.open` popups with preserved `window.opener`/`window.close()`, adds native macOS Passkey/Touch ID bridging, and fixes live avatar staleness pruning after returning from background/idle."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.2.5",
     "date": "2026-12-03",
     "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.2.5",

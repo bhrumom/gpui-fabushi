@@ -12,9 +12,185 @@
 //!    including per-protocol `http=...;https=...;socks=...` + `ProxyOverride`) with a short TTL
 //!    cache (invalidatable on demand) and unconditional loopback safety.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::{LazyLock, Mutex};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
+
+/// Address-family ordering policy for DNS resolution on dual-stack hosts.
+///
+/// Many desktop users run IPv4-only TUN proxies/VPNs (e.g. v2rayN/sing-box, Clash, Surge,
+/// corporate VPNs) on dual-stack ISPs without enabling OS HTTP/SOCKS system proxies. When
+/// OS DNS returns IPv6 (AAAA) ahead of IPv4 (A), TCP connects directly over the physical
+/// interface's IPv6 address (bypassing the IPv4 TUN) and then resets during TLS handshake,
+/// preventing Happy Eyeballs from falling back to IPv4. Preferring IPv4 while keeping all
+/// IPv6 addresses as fallback solves IPv4-only TUN escape without breaking IPv6-only hosts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IpPreference {
+    /// Order IPv4 addresses ahead of IPv6 addresses while keeping all IPv6 addresses as fallback.
+    Ipv4First,
+    /// Order IPv6 addresses ahead of IPv4 addresses while keeping all IPv4 addresses as fallback.
+    Ipv6First,
+    /// Keep the exact address order returned by the OS resolver.
+    System,
+}
+
+impl IpPreference {
+    /// Parses `FABUSHI_IP_PREFERENCE` values (`ipv4`, `ipv6`, `system`), defaulting to `Ipv4First`.
+    pub fn parse_env_value(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "ipv6" | "v6" | "ipv6_first" | "ipv6-first" => Self::Ipv6First,
+            "system" | "default" | "os" | "auto" => Self::System,
+            _ => Self::Ipv4First,
+        }
+    }
+}
+
+/// Returns the default IP address-family preference (reads `FABUSHI_IP_PREFERENCE`, defaulting
+/// to [`IpPreference::Ipv4First`]).
+pub fn default_ip_preference() -> IpPreference {
+    std::env::var("FABUSHI_IP_PREFERENCE")
+        .ok()
+        .map(|v| IpPreference::parse_env_value(&v))
+        .unwrap_or(IpPreference::Ipv4First)
+}
+
+/// Stably reorders resolved socket addresses according to `pref` without dropping any address.
+pub fn order_socket_addrs(mut addrs: Vec<SocketAddr>, pref: IpPreference) -> Vec<SocketAddr> {
+    match pref {
+        IpPreference::Ipv4First => {
+            addrs.sort_by_key(|addr| addr.is_ipv6());
+        }
+        IpPreference::Ipv6First => {
+            addrs.sort_by_key(|addr| addr.is_ipv4());
+        }
+        IpPreference::System => {}
+    }
+    addrs
+}
+
+/// Dual-stack aware `reqwest` DNS resolver that orders addresses according to [`IpPreference`]
+/// while keeping every resolved address available for Happy Eyeballs fallback.
+#[derive(Debug, Clone, Copy)]
+pub struct PreferredIpDnsResolver {
+    preference: IpPreference,
+}
+
+impl PreferredIpDnsResolver {
+    pub const fn new(preference: IpPreference) -> Self {
+        Self { preference }
+    }
+}
+
+impl reqwest::dns::Resolve for PreferredIpDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        let pref = self.preference;
+        Box::pin(async move {
+            let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0u16))
+                .await
+                .map_err(|err| -> Box<dyn std::error::Error + Send + Sync> { Box::new(err) })?
+                .collect();
+            let ordered = order_socket_addrs(resolved, pref);
+            let addrs: reqwest::dns::Addrs = Box::new(ordered.into_iter());
+            Ok(addrs)
+        })
+    }
+}
+
+/// Returns a shared [`PreferredIpDnsResolver`] for the given [`IpPreference`].
+pub fn preferred_dns_resolver(pref: IpPreference) -> Arc<PreferredIpDnsResolver> {
+    Arc::new(PreferredIpDnsResolver::new(pref))
+}
+
+/// Returns a shared IPv4-first [`PreferredIpDnsResolver`] (keeps all IPv6 addresses as fallback).
+pub fn ipv4_preferred_dns_resolver() -> Arc<PreferredIpDnsResolver> {
+    preferred_dns_resolver(IpPreference::Ipv4First)
+}
+
+/// Redacts sensitive query parameter values (`key`, `api_key`, `token`, `access_token`, `secret`,
+/// `password`) inside URL strings embedded in error messages.
+pub fn redact_url_query_secrets(text: &str) -> String {
+    if !text.contains('?') || !text.contains('=') {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(q_idx) = rest.find('?') {
+        out.push_str(&rest[..=q_idx]);
+        let after_q = &rest[q_idx + 1..];
+        let end_idx = after_q
+            .find(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | '"' | '\'' | '>'))
+            .unwrap_or(after_q.len());
+        let query = &after_q[..end_idx];
+        let mut first = true;
+        for pair in query.split('&') {
+            if !first {
+                out.push('&');
+            }
+            first = false;
+            if let Some((k, v)) = pair.split_once('=') {
+                let kl = k.to_ascii_lowercase();
+                let is_sensitive = matches!(
+                    kl.as_str(),
+                    "key"
+                        | "api_key"
+                        | "apikey"
+                        | "token"
+                        | "access_token"
+                        | "refresh_token"
+                        | "secret"
+                        | "client_secret"
+                        | "password"
+                        | "auth"
+                ) || kl.ends_with("_key")
+                    || kl.ends_with("_token")
+                    || kl.ends_with("_secret");
+                out.push_str(k);
+                out.push('=');
+                if is_sensitive && !v.is_empty() {
+                    out.push_str("[REDACTED]");
+                } else {
+                    out.push_str(v);
+                }
+            } else {
+                out.push_str(pair);
+            }
+        }
+        rest = &after_q[end_idx..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Formats a `reqwest::Error` together with its deduplicated underlying `Error::source()` chain
+/// (e.g. `connection reset by peer (os error 54)`, DNS lookup failures, TLS errors) so transport
+/// failures surface actionable root causes instead of stopping at `error sending request for url`.
+pub fn format_reqwest_error_chain(err: &reqwest::Error) -> String {
+    let mut parts = vec![redact_url_query_secrets(&err.to_string())];
+    let mut src = std::error::Error::source(err);
+    while let Some(cause) = src {
+        let msg = redact_url_query_secrets(&cause.to_string());
+        if !msg.is_empty() && !parts.iter().any(|existing| existing.contains(&msg)) {
+            parts.push(msg);
+        }
+        src = cause.source();
+    }
+    if err.is_timeout()
+        && !parts
+            .iter()
+            .any(|p| p.to_ascii_lowercase().contains("timed out"))
+    {
+        parts.push("operation timed out".to_string());
+    }
+    if err.is_connect()
+        && !parts
+            .iter()
+            .any(|p| p.to_ascii_lowercase().contains("connect"))
+    {
+        parts.push("connection failed".to_string());
+    }
+    parts.join(": ")
+}
 
 /// Short cache TTL for OS system proxy queries so toggling Clash/Surge/VPN takes effect
 /// immediately without restarting the desktop app, while avoiding redundant OS queries during
@@ -658,20 +834,35 @@ fn resolve_dynamic_proxy_for_url(target: &reqwest::Url) -> Option<String> {
 }
 
 /// Returns a [`reqwest::ClientBuilder`] pre-configured with our dynamic, loopback-safe,
-/// cross-platform (macOS HTTP/HTTPS/SOCKS5h + `ExceptionsList`, Windows Registry, Linux env vars)
-/// proxy resolver.
-pub fn build_proxy_aware_http_client_builder() -> reqwest::ClientBuilder {
-    reqwest::Client::builder()
+/// cross-platform proxy resolver and the requested IP address-family preference.
+pub fn build_proxy_aware_http_client_builder_with_ip_preference(
+    pref: IpPreference,
+) -> reqwest::ClientBuilder {
+    let builder = reqwest::Client::builder()
         .no_proxy()
-        .proxy(reqwest::Proxy::custom(resolve_dynamic_proxy_for_url))
+        .proxy(reqwest::Proxy::custom(resolve_dynamic_proxy_for_url));
+    match pref {
+        IpPreference::System => builder,
+        IpPreference::Ipv4First | IpPreference::Ipv6First => {
+            builder.dns_resolver(preferred_dns_resolver(pref))
+        }
+    }
 }
 
-/// Builds a proxy-aware [`reqwest::Client`] with optional connect and overall request timeouts.
-pub fn build_proxy_aware_http_client(
+/// Returns a [`reqwest::ClientBuilder`] pre-configured with our dynamic, loopback-safe,
+/// cross-platform (macOS HTTP/HTTPS/SOCKS5h + `ExceptionsList`, Windows Registry, Linux env vars)
+/// proxy resolver and IPv4-first dual-stack DNS ordering (with IPv6 Happy Eyeballs fallback).
+pub fn build_proxy_aware_http_client_builder() -> reqwest::ClientBuilder {
+    build_proxy_aware_http_client_builder_with_ip_preference(default_ip_preference())
+}
+
+/// Builds a proxy-aware [`reqwest::Client`] with an explicit IP preference and optional timeouts.
+pub fn build_proxy_aware_http_client_with_ip_preference(
+    pref: IpPreference,
     connect_timeout: Option<Duration>,
     timeout: Option<Duration>,
 ) -> reqwest::Client {
-    let mut builder = build_proxy_aware_http_client_builder();
+    let mut builder = build_proxy_aware_http_client_builder_with_ip_preference(pref);
     if let Some(ct) = connect_timeout {
         builder = builder.connect_timeout(ct);
     }
@@ -681,6 +872,18 @@ pub fn build_proxy_aware_http_client(
     builder
         .build()
         .unwrap_or_else(|_| reqwest::Client::new())
+}
+
+/// Builds a proxy-aware [`reqwest::Client`] with optional connect and overall request timeouts.
+pub fn build_proxy_aware_http_client(
+    connect_timeout: Option<Duration>,
+    timeout: Option<Duration>,
+) -> reqwest::Client {
+    build_proxy_aware_http_client_with_ip_preference(
+        default_ip_preference(),
+        connect_timeout,
+        timeout,
+    )
 }
 
 #[cfg(test)]
@@ -849,6 +1052,98 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
         assert_eq!(
             format_proxy_endpoint("socks5h", "::1", Some(1080)).as_deref(),
             Some("socks5h://[::1]:1080")
+        );
+    }
+
+    #[test]
+    fn order_socket_addrs_prefers_ipv4_while_preserving_ipv6_fallback() {
+        let v6_a: SocketAddr = "[2606:4700:4408::ac40:9bd1]:443".parse().unwrap();
+        let v6_b: SocketAddr = "[2a06:98c1:3101::6812:202f]:443".parse().unwrap();
+        let v4_a: SocketAddr = "172.64.155.209:443".parse().unwrap();
+        let v4_b: SocketAddr = "104.18.32.47:443".parse().unwrap();
+        let dual = vec![v6_a, v6_b, v4_a, v4_b];
+
+        assert_eq!(
+            order_socket_addrs(dual.clone(), IpPreference::Ipv4First),
+            vec![v4_a, v4_b, v6_a, v6_b]
+        );
+        assert_eq!(
+            order_socket_addrs(dual.clone(), IpPreference::Ipv6First),
+            vec![v6_a, v6_b, v4_a, v4_b]
+        );
+        assert_eq!(order_socket_addrs(dual, IpPreference::System), vec![v6_a, v6_b, v4_a, v4_b]);
+
+        // Pure IPv6 and pure IPv4 lists remain intact so IPv6-only networks still work.
+        assert_eq!(
+            order_socket_addrs(vec![v6_a], IpPreference::Ipv4First),
+            vec![v6_a]
+        );
+        assert_eq!(
+            order_socket_addrs(vec![v4_a], IpPreference::Ipv6First),
+            vec![v4_a]
+        );
+        assert!(order_socket_addrs(Vec::new(), IpPreference::Ipv4First).is_empty());
+    }
+
+    #[test]
+    fn parse_ip_preference_env_values() {
+        assert_eq!(IpPreference::parse_env_value("ipv4"), IpPreference::Ipv4First);
+        assert_eq!(IpPreference::parse_env_value(""), IpPreference::Ipv4First);
+        assert_eq!(IpPreference::parse_env_value("unknown"), IpPreference::Ipv4First);
+        assert_eq!(IpPreference::parse_env_value("ipv6"), IpPreference::Ipv6First);
+        assert_eq!(IpPreference::parse_env_value("v6"), IpPreference::Ipv6First);
+        assert_eq!(IpPreference::parse_env_value("ipv6-first"), IpPreference::Ipv6First);
+        assert_eq!(IpPreference::parse_env_value("system"), IpPreference::System);
+        assert_eq!(IpPreference::parse_env_value("os"), IpPreference::System);
+    }
+
+    #[test]
+    fn redact_url_query_secrets_masks_credentials_only() {
+        let gemini = "error sending request for url (https://generativelanguage.googleapis.com/v1beta/models/gemini:generateContent?key=AIzaSySecretValue&alt=sse)";
+        assert_eq!(
+            redact_url_query_secrets(gemini),
+            "error sending request for url (https://generativelanguage.googleapis.com/v1beta/models/gemini:generateContent?key=[REDACTED]&alt=sse)"
+        );
+
+        let token_url = "https://example.com/oauth?access_token=tok_123&scope=read&api_key=sk-999";
+        assert_eq!(
+            redact_url_query_secrets(token_url),
+            "https://example.com/oauth?access_token=[REDACTED]&scope=read&api_key=[REDACTED]"
+        );
+
+        let plain = "https://chatgpt.com/backend-api/codex/responses";
+        assert_eq!(redact_url_query_secrets(plain), plain);
+    }
+
+    #[tokio::test]
+    async fn format_reqwest_error_chain_surfaces_underlying_connect_cause() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let client = build_proxy_aware_http_client_with_ip_preference(
+            IpPreference::Ipv4First,
+            Some(Duration::from_secs(2)),
+            Some(Duration::from_secs(2)),
+        );
+        let err = client
+            .get(format!("http://127.0.0.1:{port}/health?api_key=sk-test-secret"))
+            .send()
+            .await
+            .expect_err("closed local port must fail");
+        let raw = err.to_string();
+        let formatted = format_reqwest_error_chain(&err);
+        assert!(
+            formatted.contains("error sending request for url"),
+            "missing reqwest summary: {formatted}"
+        );
+        assert!(
+            formatted.contains("api_key=[REDACTED]") && !formatted.contains("sk-test-secret"),
+            "sensitive query param was not redacted: {formatted}"
+        );
+        assert!(
+            formatted.len() > raw.len(),
+            "expected source cause chain appended beyond Display: raw={raw:?}, formatted={formatted:?}"
         );
     }
 }

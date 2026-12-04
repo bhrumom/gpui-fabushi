@@ -4650,16 +4650,21 @@ impl Render for AppShell {
         };
         let global_search_open = self.global_search_modal.is_some();
         let channel_create_open = self.channel_create_dialog.is_some();
-        let browser_occluded = !self.is_authenticated
-            || self.active_panel != ActiveWorkspacePanel::Browser
+        let modal_occluded = !self.is_authenticated
             || self.has_browser_visual_occlusion_overlay(cx)
             || rail_more_open
             || rail_help_open
             || global_search_open
             || channel_create_open;
+        let browser_occluded =
+            modal_occluded || self.active_panel != ActiveWorkspacePanel::Browser;
+        let want_side_panel_browser = self.is_authenticated
+            && self.active_panel == ActiveWorkspacePanel::Chats
+            && self.is_side_panel_browser_visible();
         if let Some(ref bw) = self.browser_workspace {
             let bw_read = bw.read(cx);
-            let want_visible = self.is_authenticated && self.active_panel == ActiveWorkspacePanel::Browser;
+            let want_visible =
+                self.is_authenticated && self.active_panel == ActiveWorkspacePanel::Browser;
             let entering_occlusion_or_leaving = (!want_visible && bw_read.is_workspace_visible())
                 || (browser_occluded && !bw_read.is_externally_occluded())
                 || (browser_occluded
@@ -4669,11 +4674,15 @@ impl Render for AppShell {
                 (None, Some(_)) => true,
                 _ => false,
             };
+            let needs_side_panel_sync = bw_read.is_side_panel_preview_active()
+                != want_side_panel_browser
+                || bw_read.is_side_panel_occluded() != modal_occluded;
             if bw_read.is_externally_occluded() != browser_occluded
                 || bw_read.is_workspace_visible() != want_visible
                 || (browser_occluded && bw_read.is_native_webview_visible())
                 || entering_occlusion_or_leaving
                 || needs_fabushi_sync
+                || needs_side_panel_sync
             {
                 if entering_occlusion_or_leaving {
                     self.ime.clear_preedit();
@@ -4695,6 +4704,8 @@ impl Render for AppShell {
                     }
                     w.set_workspace_visible(want_visible, wcx);
                     w.set_occluded(browser_occluded, wcx);
+                    w.set_side_panel_occluded(modal_occluded, wcx);
+                    w.set_side_panel_preview_active(want_side_panel_browser, wcx);
                 });
             }
         }

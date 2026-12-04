@@ -1022,7 +1022,7 @@ async fn start_upstream_request(
     let res = builder.json(&payload).send().await.map_err(|e| UpstreamExecError {
         status: None,
         retry_after_secs: None,
-        message: format!("HTTP request failed: {e}"),
+        message: format!("HTTP request failed: {}", crate::format_reqwest_error_chain(&e)),
     })?;
 
     let status = res.status();

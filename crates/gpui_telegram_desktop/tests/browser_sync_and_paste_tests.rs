@@ -1035,6 +1035,39 @@ fn body_v2110_native_browser_side_panel_live_cef_inline_address_and_control_mode
         assert!(bw.is_cdp_surface_visible());
         assert_eq!(bw.active_engine, BrowserEngineKind::CefEngine);
         assert!(bw.cef_surface().is_some());
+        assert!(
+            bw.cef_host().is_ui_visible(),
+            "CefEngineHost ui_visible must be true while Side Panel Browser is shown (prevents blank X.com / dropped frames)"
+        );
+        assert!(
+            bw.cef_surface().unwrap().read(cx).is_visible(),
+            "CefEngineSurface visible must be true while Side Panel Browser is shown (prevents frozen frames & dead reload)"
+        );
+    }
+
+    // 1b. Modal occlusion over Side Panel pauses CEF visibility, and clearing it immediately resumes
+    if let Some(bw_ent) = shell.read(cx).browser_workspace().cloned() {
+        bw_ent.update(cx, |bw, wcx| bw.set_side_panel_occluded(true, wcx));
+        {
+            let bw = bw_ent.read(cx);
+            assert!(!bw.cef_host().is_ui_visible());
+            assert!(!bw.cef_surface().unwrap().read(cx).is_visible());
+        }
+        bw_ent.update(cx, |bw, wcx| bw.set_side_panel_occluded(false, wcx));
+        {
+            let bw = bw_ent.read(cx);
+            assert!(bw.cef_host().is_ui_visible());
+            assert!(bw.cef_surface().unwrap().read(cx).is_visible());
+        }
+        // Reload in Side Panel keeps CEF visible and immediately updates active tab loading state
+        bw_ent.update(cx, |bw, wcx| bw.reload(wcx));
+        {
+            let bw = bw_ent.read(cx);
+            assert!(bw.is_loading);
+            assert!(bw.session.active_tab().is_some_and(|t| t.loading));
+            assert!(bw.cef_host().is_ui_visible());
+            assert!(bw.cef_surface().unwrap().read(cx).is_visible());
+        }
     }
 
     // 2. Inline address bar editing right inside Side Panel (focus, Escape blur, Enter navigate in-place)

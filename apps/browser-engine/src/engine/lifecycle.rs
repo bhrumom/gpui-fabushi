@@ -371,6 +371,45 @@ impl EngineManager {
         }
     }
 
+    /// Cleans up a tab whose underlying CEF browser closed itself (e.g. an OAuth popup calling
+    /// `window.close()` after `window.opener.postMessage(...)`) and notifies the host via
+    /// `EngineMsg::TabClosed`.
+    pub fn on_browser_closed_by_page(&mut self, tab_id: u64) {
+        if !self.tabs.contains_key(&tab_id) {
+            return;
+        }
+        self.on_tab_closed_lifecycle(tab_id);
+        self.permissions.on_tab_closed(tab_id);
+        let hibernated_gens = self.hibernated_downloads.remove(&tab_id);
+        if let Some(tab) = self.tabs.remove(&tab_id) {
+            if self.prompt_shared.release_trace(tab_id) {
+                self.send_internal_cdp(&tab.host, "Tracing.end", json!({}));
+            }
+            self.release_preview(tab_id, tab.preview.as_ref());
+            tab.menu.cancel_all();
+            tab.prompts.dismiss_all();
+            tab.download_alive.store(false, Ordering::Release);
+            self.downloads.close_tab(tab_id, tab.download_gen);
+            for old_gen in tab.prior_download_gens {
+                self.downloads.close_tab(tab_id, old_gen);
+            }
+            if let Some(gens) = hibernated_gens {
+                for old_gen in gens {
+                    self.downloads.close_tab(tab_id, old_gen);
+                }
+            }
+            crate::agent::remove_tab_uploads(&self.profile_dir, tab_id);
+            self.release_tab_context(tab_id);
+            if !tab.isolated
+                && !tab.is_popup
+                && let Some(ext) = &mut self.extensions
+            {
+                ext.on_tab_closed(tab_id);
+            }
+            let _ = self.out_tx.send(EngineMsg::TabClosed { tab_id });
+        }
+    }
+
     /// Cleans up a hibernated (discarded) tab closed by an extension (`chrome.tabs.remove`) and
     /// notifies the app via `EngineMsg::TabClosed`.
     pub(super) fn close_hibernated_tab_from_ext(&mut self, tab_id: u64) {
@@ -436,7 +475,6 @@ impl EngineManager {
             }
             awake = t.render_mode.is_awake();
             if changed {
-                t.host.notify_move_or_resize_started();
                 t.host.notify_screen_info_changed();
                 t.host.was_resized();
             } else if awake {

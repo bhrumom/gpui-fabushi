@@ -34,8 +34,9 @@ pub use find::{FindEvent, FindState};
 pub use frame::{BgraFrame, FrameWaker, SurfaceMap, TabSurfaceFrame};
 pub use history::{HighlightSpan, HistoryStore, HistoryVisit, highlight_matches};
 pub use host::{
-    CefEngineHost, CefHostUiEvent, CefTabState, EngineDiagnosticsSnapshot, PendingDownloadSave,
-    RESPONSIVE_NARROW_VIEWPORT_THRESHOLD_PT, UnsupportedVideoInfo, compute_responsive_narrow_zoom,
+    CefEngineHost, CefHostUiEvent, CefTabState, EngineDiagnosticsSnapshot, PasskeyRefusedInfo,
+    PendingDownloadSave, RESPONSIVE_NARROW_VIEWPORT_THRESHOLD_PT, UnsupportedVideoInfo,
+    compute_responsive_narrow_zoom,
 };
 pub use import_sources::{
     DetectedBrowserProfile, DetectedBrowserSource, ExternalBrowserEngine,

@@ -967,9 +967,12 @@ impl BrowserWorkspace {
                 }
             }
 
-            // 3. Blocked pop-up bar (`prompts/view.rs:160-217`)
-            if let Some((popup_url, count, _armed)) = tab.prompts.popup.blocked() {
-                bars.push(self.render_cef_popup_bar(tab, popup_url, count, ob, is_zh, cx));
+            // 3. Blocked pop-up bar (`prompts/view.rs:160-217`): renders inside `CefEngineSurface`
+            //    so both Full View and Side Browser Panel display it uniformly without duplication.
+            if self.cef_surface.is_none() {
+                if let Some((popup_url, count, _armed)) = tab.prompts.popup.blocked() {
+                    bars.push(self.render_cef_popup_bar(tab, popup_url, count, ob, is_zh, cx));
+                }
             }
 
             // 4. Site permission bar (`prompts/view.rs:219-335`)
@@ -5109,9 +5112,13 @@ impl BrowserWorkspace {
 
     pub fn hard_reload(&mut self, cx: &mut Context<Self>) {
         if self.active_engine == BrowserEngineKind::CefEngine {
+            self.sync_cef_visibility(cx);
             if let Some(tid) = self.active_cef_tab_id() {
                 self.is_loading = true;
                 self.last_error = None;
+                if let Some(tab) = self.session.active_tab_mut() {
+                    tab.loading = true;
+                }
                 let fallback_url = self
                     .session
                     .active_tab()
@@ -5127,10 +5134,12 @@ impl BrowserWorkspace {
                 }
                 if let Some(ref surface) = self.cef_surface {
                     surface.update(cx, |s, scx| {
+                        s.request_repaint_resize();
                         s.set_tab_id(tid, scx);
                         s.sync_latest_frame(scx);
                     });
                 }
+                cx.emit(BrowserWorkspaceEvent::TabsUpdated);
                 cx.notify();
                 return;
             }

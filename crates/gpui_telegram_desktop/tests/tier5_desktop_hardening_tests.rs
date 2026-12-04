@@ -2824,6 +2824,19 @@ fn t5_22_body(cx: &mut App) {
         assert!(kb_en.is_none());
     }
 
+    // 2b. Expanded transport error chains (>240 chars) must keep the root cause intact
+    // rather than truncating mid-URL before the underlying OS/TLS reason appears.
+    let long_transport = "PROVIDER_ERROR: All providers exhausted: codex:rickloveharry@gmail.com/gpt-6.2-sol: Provider transport error: HTTP request failed: error sending request for url (https://chatgpt.com/backend-api/codex/responses): client error (SendRequest): Connection reset by peer (os error 54)";
+    let (long_card_zh, long_kb_zh, long_toast_zh) =
+        AppShell::build_local_fabushi_error_card(long_transport, true, false);
+    assert!(long_card_zh.contains("⚠️ **AI 服务请求失败**"), "got {long_card_zh}");
+    assert!(
+        long_card_zh.contains("Connection reset by peer (os error 54)"),
+        "root cause should not be truncated at 240 chars: {long_card_zh}"
+    );
+    assert!(long_kb_zh.is_none());
+    assert!(long_toast_zh.chars().count() <= 80);
+
     // 3. End-to-end apply_local_fabushi_turn_error_to_shell with attached configured FabushiBotHost
     let client = new_isolated_client("http://127.0.0.1:1".to_string());
     let _rt = client.runtime().enter();

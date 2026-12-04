@@ -623,6 +623,7 @@ pub struct BrowserWorkspace {
     external_occluded: bool,
     workspace_visible: bool,
     side_panel_preview_active: bool,
+    side_panel_occluded: bool,
     pub close_requested: bool,
     pub focus_handle: FocusHandle,
     pub active_input: ActiveBrowserInput,
@@ -666,16 +667,22 @@ impl BrowserWorkspace {
             .cef_host
             .unwrap_or_else(|| CefEngineHost::new(config.data_dir.join("cef_engine")));
         cef_host.set_color_scheme(config.palette.openbot_palette().scheme.is_dark());
+        #[cfg(target_os = "macos")]
+        cef_host.set_host_passkeys(
+            crate::platform::mac::webauthn_mac::has_macos_web_browser_passkey_entitlement(),
+        );
 
         cx.on_release(|this: &mut Self, cx: &mut gpui::App| {
+            let mut to_drop = Vec::new();
             if let Some(prev) = this.design_mode.preview_image.take() {
-                cx.drop_image(prev, None);
+                to_drop.push(prev);
             }
             for tab in &mut this.session.tabs {
                 if let Some(img) = tab.preview.image.take() {
-                    cx.drop_image(img, None);
+                    to_drop.push(img);
                 }
             }
+            crate::ui::drop_exclusive_images_app(cx, to_drop);
             #[cfg(target_os = "macos")]
             if let Some(mut wv) = this.wkwebview.take() {
                 wv.destroy();
@@ -727,6 +734,21 @@ impl BrowserWorkspace {
             CefEngineSurfaceEvent::SwitchToNativeWkWebView { url } => {
                 this.switch_to_native_wkwebview_with_cookies(Some(url.clone()), cx);
                 cx.emit(BrowserWorkspaceEvent::SwitchToNativeWkWebView { url: url.clone() });
+            }
+            CefEngineSurfaceEvent::ReloadRequested { hard } => {
+                if *hard {
+                    this.hard_reload(cx);
+                } else {
+                    this.reload(cx);
+                }
+            }
+            CefEngineSurfaceEvent::ImportBrowserSignIn => {
+                this.import_external_browser_sign_in_cookies(cx);
+            }
+            CefEngineSurfaceEvent::OpenBlockedPopup { tab_id } => {
+                if let Some(url) = this.cef_host.take_blocked_popup_url(*tab_id) {
+                    let _ = this.open_new_tab(Some(&url), None, false, None, cx);
+                }
             }
         })
         .detach();
@@ -808,6 +830,7 @@ impl BrowserWorkspace {
             external_occluded: false,
             workspace_visible: true,
             side_panel_preview_active: false,
+            side_panel_occluded: false,
             close_requested: false,
             focus_handle: cx.focus_handle(),
             active_input: ActiveBrowserInput::None,
@@ -1034,14 +1057,43 @@ impl BrowserWorkspace {
     }
 
     pub fn is_cdp_surface_visible(&self) -> bool {
-        !self.is_workspace_occluded() || self.side_panel_preview_active
+        !self.is_workspace_occluded()
+            || (self.side_panel_preview_active && !self.side_panel_occluded)
     }
 
     pub fn is_side_panel_preview_active(&self) -> bool {
         self.side_panel_preview_active
     }
 
+    pub fn is_side_panel_occluded(&self) -> bool {
+        self.side_panel_occluded
+    }
+
+    pub fn set_side_panel_occluded(&mut self, occluded: bool, cx: &mut Context<Self>) {
+        if self.side_panel_occluded == occluded {
+            return;
+        }
+        let was_visible = self.is_cdp_surface_visible();
+        self.side_panel_occluded = occluded;
+        self.sync_cef_visibility(cx);
+        if was_visible != self.is_cdp_surface_visible() {
+            self.sync_cdp_surface_interactivity(cx);
+            if !self.is_cdp_surface_visible() {
+                if let Some(ref surface) = self.cdp_surface {
+                    surface.update(cx, |s, _| s.stop_auto_refresh());
+                }
+            }
+        }
+        cx.notify();
+    }
+
     pub fn set_side_panel_preview_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        let changed = self.side_panel_preview_active != active;
+        self.side_panel_preview_active = active;
+        // CRITICAL: Sync CEF visibility BEFORE focusing the active tab so `CefEngineHost` sets
+        // `ui_visible = true` and `CefEngineSurface` sets `visible = true` before `focus_tab`
+        // computes `SetVisibleTabs` and frames begin arriving over Mach IOSurface!
+        self.sync_cef_visibility(cx);
         if active && self.active_engine == BrowserEngineKind::CefEngine {
             if !Self::is_headless_or_offline_env()
                 && self.cef_host.is_installed()
@@ -1059,7 +1111,7 @@ impl BrowserWorkspace {
                 }
             }
         }
-        if self.side_panel_preview_active == active {
+        if !changed {
             if active {
                 if let Some(ref surface) = self.cdp_surface {
                     surface.update(cx, |s, scx| {
@@ -1069,7 +1121,6 @@ impl BrowserWorkspace {
             }
             return;
         }
-        self.side_panel_preview_active = active;
         self.sync_cdp_surface_interactivity(cx);
         if let Some(ref surface) = self.cdp_surface {
             if self.is_cdp_surface_visible() {
@@ -1098,8 +1149,8 @@ impl BrowserWorkspace {
         }
     }
 
-    fn sync_cef_visibility(&self, cx: &mut Context<Self>) {
-        let is_shown = self.workspace_visible && !self.is_workspace_occluded();
+    pub(crate) fn sync_cef_visibility(&self, cx: &mut Context<Self>) {
+        let is_shown = self.is_cdp_surface_visible();
         self.cef_host.set_ui_visible(is_shown);
         if let Some(ref surface) = self.cef_surface {
             surface.update(cx, |s, scx| s.set_visible(is_shown, scx));
@@ -2306,6 +2357,7 @@ impl BrowserWorkspace {
                 let _ = self.cef_host.respawn_tab(cef_tid, target_url.as_deref());
             }
             self.cef_host.set_tab_ui_attached(cef_tid, true);
+            self.sync_cef_visibility(cx);
             let surface_already_on_tab = self
                 .cef_surface
                 .as_ref()
@@ -2646,12 +2698,79 @@ impl BrowserWorkspace {
                     opener_tab_id,
                     url,
                     background,
+                    adopted_tab_id,
                 } => {
                     let from_background_tab = background
                         || self
                             .active_cef_tab_id()
-                            .is_some_and(|cur| cur != opener_tab_id);
-                    if from_background_tab {
+                            .is_some_and(|cur| cur != opener_tab_id && adopted_tab_id.is_none_or(|a| cur != a));
+                    if let Some(popup_tid) = adopted_tab_id {
+                        // Adopted CEF OSR popup already owns a live browser with `window.opener`
+                        // intact: bind a UI tab directly to `popup_tid` without opening a second CEF tab.
+                        let existing_key = self
+                            .tab_cef_ids
+                            .iter()
+                            .find_map(|(k, &v)| (v == popup_tid).then(|| k.clone()));
+                        if let Some(ui_key) = existing_key {
+                            if !from_background_tab {
+                                let _ = self.activate_tab(&ui_key, cx);
+                            }
+                        } else {
+                            let opener_ui_id = self
+                                .tab_cef_ids
+                                .iter()
+                                .find_map(|(k, &v)| (v == opener_tab_id).then(|| k.clone()));
+                            let prev_active = self.session.active_tab_id.clone();
+                            let owner_id = Some(self.dock.active_agent.agent_id.clone());
+                            let profile = self.active_profile_id.clone();
+                            let activate = !from_background_tab;
+                            if let Ok(ui_tab_id) = self.session.open_tab(
+                                &url,
+                                owner_id,
+                                None,
+                                &profile,
+                                TabPlacement {
+                                    after_id: opener_ui_id,
+                                    index: None,
+                                },
+                                activate,
+                            ) {
+                                self.tab_cef_ids.insert(ui_tab_id.clone(), popup_tid);
+                                self.cef_host.set_tab_ui_attached(popup_tid, true);
+                                if activate {
+                                    self.event_listener_generation =
+                                        self.event_listener_generation.wrapping_add(1);
+                                    self.automation_session = None;
+                                    self.control_mode = BrowserControlMode::Idle;
+                                    self.active_session_id = ui_tab_id.clone();
+                                    self.url_input = url.clone();
+                                    self.current_url = url.clone();
+                                    self.page_title = self
+                                        .session
+                                        .tab_by_id(&ui_tab_id)
+                                        .map(|t| t.title.clone())
+                                        .unwrap_or_default();
+                                    self.can_go_back = false;
+                                    self.can_go_forward = false;
+                                    self.is_loading = !url.eq_ignore_ascii_case("about:blank");
+                                    self.last_error = None;
+                                    self.sync_cef_visibility(cx);
+                                    self.sync_cdp_surface_interactivity(cx);
+                                    self.cef_host.focus_tab(popup_tid);
+                                    if let Some(ref surface) = self.cef_surface {
+                                        surface.update(cx, |s, scx| {
+                                            s.set_tab_id(popup_tid, scx);
+                                            s.sync_latest_frame(scx);
+                                        });
+                                    }
+                                    fields_changed = true;
+                                } else {
+                                    self.session.active_tab_id = prev_active;
+                                    bg_tabs_changed = true;
+                                }
+                            }
+                        }
+                    } else if from_background_tab {
                         let prev_active = self.session.active_tab_id.clone();
                         let owner_id = Some(self.dock.active_agent.agent_id.clone());
                         let profile = self.active_profile_id.clone();
@@ -2676,6 +2795,83 @@ impl BrowserWorkspace {
                         }
                     } else {
                         let _ = self.open_new_tab(Some(&url), None, false, None, cx);
+                    }
+                }
+                CefHostUiEvent::TabClosedByPage {
+                    tab_id: closed_cef_tid,
+                    opener_tab_id,
+                } => {
+                    let closed_ui_key = self
+                        .tab_cef_ids
+                        .iter()
+                        .find_map(|(k, &v)| (v == closed_cef_tid).then(|| k.clone()));
+                    if let Some(ui_key) = closed_ui_key {
+                        let was_active =
+                            self.session.active_tab_id.as_deref() == Some(ui_key.as_str());
+                        self.tab_cef_ids.remove(&ui_key);
+                        let mut closing_previews = Vec::new();
+                        if let Some(tab) = self.session.tab_by_id_mut(&ui_key) {
+                            if let Some(img) = tab.preview.image.take() {
+                                closing_previews.push(img);
+                            }
+                        }
+                        crate::ui::drop_exclusive_images_app(cx, closing_previews);
+                        let _ = self.session.close_tabs(&[ui_key]);
+                        if was_active {
+                            let opener_ui_key = opener_tab_id.and_then(|oid| {
+                                self.tab_cef_ids
+                                    .iter()
+                                    .find_map(|(k, &v)| (v == oid).then(|| k.clone()))
+                            });
+                            if let Some(target_key) =
+                                opener_ui_key.or_else(|| self.session.active_tab_id.clone())
+                            {
+                                let _ = self.activate_tab(&target_key, cx);
+                            }
+                        }
+                        fields_changed = true;
+                    }
+                }
+                CefHostUiEvent::PasskeyRefused { .. } => {
+                    fields_changed = true;
+                }
+                CefHostUiEvent::PasskeyRequested {
+                    tab_id: pk_tab_id,
+                    request_id,
+                    origin,
+                    kind,
+                    options_json,
+                } => {
+                    let host_reply = Arc::clone(&self.cef_host);
+                    #[cfg(target_os = "macos")]
+                    {
+                        crate::platform::mac::webauthn_mac::perform_macos_webauthn_async(
+                            &origin,
+                            &kind,
+                            &options_json,
+                            move |reply| {
+                                host_reply.answer_passkey(
+                                    pk_tab_id,
+                                    request_id,
+                                    reply.ok,
+                                    reply.credential_json,
+                                    reply.error_name,
+                                    reply.error_message,
+                                );
+                            },
+                        );
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        let _ = (origin, kind, options_json);
+                        host_reply.answer_passkey(
+                            pk_tab_id,
+                            request_id,
+                            false,
+                            None,
+                            Some("NotSupportedError".to_string()),
+                            Some("Host Passkey bridge is only available on macOS.".to_string()),
+                        );
                     }
                 }
                 CefHostUiEvent::PickedElement { element, .. } => {
@@ -3237,9 +3433,13 @@ impl BrowserWorkspace {
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         if self.active_engine == BrowserEngineKind::CefEngine {
+            self.sync_cef_visibility(cx);
             if let Some(tid) = self.active_cef_tab_id() {
                 self.is_loading = true;
                 self.last_error = None;
+                if let Some(tab) = self.session.active_tab_mut() {
+                    tab.loading = true;
+                }
                 let fallback_url = self
                     .session
                     .active_tab()
@@ -3257,11 +3457,13 @@ impl BrowserWorkspace {
                 }
                 if let Some(ref surface) = self.cef_surface {
                     surface.update(cx, |s, scx| {
+                        s.request_repaint_resize();
                         s.set_tab_id(tid, scx);
                         s.sync_latest_frame(scx);
                     });
                 }
             }
+            cx.emit(BrowserWorkspaceEvent::TabsUpdated);
             cx.notify();
             return;
         }
@@ -3727,8 +3929,8 @@ impl BrowserWorkspace {
         let now_ms = Self::now_epoch_ms();
         if let Some(tab) = self.session.active_tab_mut() {
             if let Some(prev) = tab.preview.image.replace(Arc::clone(&img)) {
-                if !Arc::ptr_eq(&prev, &img) && Arc::strong_count(&prev) <= 1 {
-                    cx.drop_image(prev, None);
+                if !Arc::ptr_eq(&prev, &img) {
+                    crate::ui::drop_exclusive_image_app(cx, prev);
                 }
             }
             tab.preview.width = width;
@@ -3795,7 +3997,7 @@ impl BrowserWorkspace {
                     match res {
                         Ok(Ok((img, (w, h)))) => {
                             if let Some(old) = tab.preview.image.replace(img) {
-                                cx.drop_image(old, None);
+                                crate::ui::drop_exclusive_image_app(cx, old);
                             }
                             tab.preview.width = w;
                             tab.preview.height = h;
@@ -4019,6 +4221,7 @@ impl BrowserWorkspace {
         self.close_all_browser_popovers();
         let prev_active = self.session.active_tab_id.clone();
         // Drop GPU images and close CEF engine tabs for closing tabs
+        let mut closing_previews = Vec::new();
         for id in tab_ids {
             if let Some(cef_tid) = self.tab_cef_ids.remove(id) {
                 self.cef_host.set_tab_ui_attached(cef_tid, false);
@@ -4026,10 +4229,11 @@ impl BrowserWorkspace {
             }
             if let Some(tab) = self.session.tab_by_id_mut(id) {
                 if let Some(img) = tab.preview.image.take() {
-                    cx.drop_image(img, None);
+                    closing_previews.push(img);
                 }
             }
         }
+        crate::ui::drop_exclusive_images_app(cx, closing_previews);
         let closed = self.session.close_tabs(tab_ids);
         if closed == 0 {
             return 0;
@@ -4813,6 +5017,100 @@ impl BrowserWorkspace {
         cx.notify();
     }
 
+    /// One-click sign-in import from local Chrome/Chromium cookies directly into the live CEF
+    /// profile (triggered from the Apple Passkey handoff bar), followed by automatic reload.
+    pub fn import_external_browser_sign_in_cookies(&mut self, cx: &mut Context<Self>) {
+        let cef_host = Arc::clone(&self.cef_host);
+        let active_tid = self.active_cef_tab_id();
+        let opener_tid = active_tid.and_then(|tid| self.cef_host.tab(tid)?.opener_tab_id);
+        let is_zh = self.language_id.starts_with("zh");
+        let handle = resolve_browser_tokio_handle(self.tokio_handle.as_ref());
+        self.status_banner = Some(if is_zh {
+            "正在从 Chrome 导入登录状态…".to_string()
+        } else {
+            "Importing sign-in cookies from Chrome…".to_string()
+        });
+        cx.notify();
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let res = run_on_tokio(&handle, async move {
+                let report = tokio::task::spawn_blocking(|| {
+                    let probe = probe_local_chrome_cookies();
+                    let db_path = probe.cookie_db_path.ok_or_else(|| {
+                        "No local Chrome/Chromium cookie database found.".to_string()
+                    })?;
+                    import_cookies_from_chrome_sqlite(
+                        &db_path,
+                        &SystemChromeKeyProvider,
+                        &ChromeImportOptions::default(),
+                    )
+                    .map_err(|e| e.to_string())
+                })
+                .await
+                .map_err(|e| e.to_string())??;
+                let wire_cookies: Vec<bot_browser::engine::WireCookie> = report
+                    .cookies
+                    .iter()
+                    .map(|c| bot_browser::engine::WireCookie {
+                        host: c.domain.clone(),
+                        name: c.name.clone(),
+                        value: c.value.clone(),
+                        path: if c.path.is_empty() {
+                            "/".to_string()
+                        } else {
+                            c.path.clone()
+                        },
+                        secure: c.secure,
+                        http_only: c.http_only,
+                        expires: c.expires.map(|s| s as f64),
+                        same_site: match c.same_site {
+                            Some(SameSitePolicy::Strict) => {
+                                bot_browser::engine::CookieSameSite::Strict
+                            }
+                            Some(SameSitePolicy::Lax) => bot_browser::engine::CookieSameSite::Lax,
+                            Some(SameSitePolicy::None) => {
+                                bot_browser::engine::CookieSameSite::NoRestriction
+                            }
+                            None => bot_browser::engine::CookieSameSite::Unspecified,
+                        },
+                    })
+                    .collect();
+                let imported = cef_host
+                    .import_profile_cookies_async(wire_cookies)
+                    .await?;
+                Ok::<u32, String>(imported)
+            })
+            .await;
+            let _ = weak.update(app, |this, cx| {
+                let is_zh = this.language_id.starts_with("zh");
+                match res {
+                    Ok(Ok(count)) => {
+                        if let Some(tid) = active_tid {
+                            this.cef_host.dismiss_passkey_refused(tid);
+                        }
+                        if let Some(oid) = opener_tid {
+                            this.cef_host.reload(oid, false);
+                        }
+                        this.status_banner = Some(if is_zh {
+                            format!("已导入 {count} 条登录 Cookie，正在刷新页面…")
+                        } else {
+                            format!("Imported {count} sign-in cookies; reloading…")
+                        });
+                        this.reload(cx);
+                    }
+                    Ok(Err(err)) | Err(err) => {
+                        this.status_banner = Some(if is_zh {
+                            format!("导入登录状态失败：{err}")
+                        } else {
+                            format!("Sign-in import failed: {err}")
+                        });
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn import_cookies_from_chrome_path(&mut self, path: String, cx: &mut Context<Self>) {
         let Some(backend) = self.active_backend.clone() else {
             self.recorder.cookie_status_message = None;
@@ -5574,7 +5872,7 @@ impl BrowserWorkspace {
 
     pub fn clear_design_selection(&mut self, cx: &mut Context<Self>) {
         if let Some(prev) = self.design_mode.clear_selection() {
-            cx.drop_image(prev, None);
+            crate::ui::drop_exclusive_image_app(cx, prev);
         }
         cx.notify();
     }
@@ -5598,7 +5896,7 @@ impl BrowserWorkspace {
                     .as_deref()
                     .and_then(|bytes| decode_png_to_render_image(bytes).ok());
                 if let Some(prev) = self.design_mode.preview_image.take() {
-                    cx.drop_image(prev, None);
+                    crate::ui::drop_exclusive_image_app(cx, prev);
                 }
                 let selector = capture.selector.clone();
                 self.design_mode.apply_capture(capture);

@@ -237,7 +237,7 @@ impl CdpViewportSurface {
     ) -> Self {
         cx.on_release(|this: &mut Self, cx: &mut gpui::App| {
             if let Some(prev) = this.rendered_frame.take() {
-                cx.drop_image(prev, None);
+                crate::ui::drop_exclusive_image_app(cx, prev);
             }
         })
         .detach();
@@ -462,7 +462,7 @@ impl CdpViewportSurface {
         match decoded {
             Ok((render_img, dims)) => {
                 if let Some(prev) = self.rendered_frame.replace(render_img) {
-                    cx.drop_image(prev, None);
+                    crate::ui::drop_exclusive_image_app(cx, prev);
                 }
                 self.frame_pixel_size = Some(dims);
                 self.frame_revision = self.frame_revision.saturating_add(1);

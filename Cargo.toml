@@ -53,12 +53,13 @@ exclude = [
     "inherited/mahayana",
     "inherited/mahayana/*",
     "inherited/host/app",
+    "vendor/gpui-0.2.2",
     "vendor/xattr-0.2.3",
     "crates/fabushi_miniapp_wasm",
 ]
 
 [workspace.package]
-version = "2.2.5"
+version = "2.2.6"
 edition = "2024"
 license = "Apache-2.0"
 authors = ["Teamwork GPUI Telegram Contributors"]
@@ -204,4 +205,5 @@ strip = "symbols"
 incremental = false
 
 [patch.crates-io]
+gpui = { path = "vendor/gpui-0.2.2" }
 xattr = { path = "vendor/xattr-0.2.3" }

@@ -119,6 +119,10 @@ pub enum HostMsg {
         download_save: bool,
         #[serde(default)]
         tab_lifecycle: bool,
+        /// True when the host desktop app can fulfill WebAuthn / Apple Passkey ceremonies natively
+        /// via macOS `AuthenticationServices` anchored to its key `NSWindow`.
+        #[serde(default)]
+        host_passkeys: bool,
     },
     OpenTab {
         tab_id: u64,
@@ -310,6 +314,18 @@ pub enum HostMsg {
         #[serde(default)]
         auto_open: bool,
     },
+    /// The host app's reply to a host-bridged WebAuthn / Apple Passkey request (`EngineMsg::PasskeyRequest`).
+    AnswerPasskey {
+        tab_id: u64,
+        request_id: u64,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        credential_json: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error_message: Option<String>,
+    },
     /// Marks a tab as agent-driven (cancels native file choosers, skips `beforeunload`, rejects HTTP auth).
     SetAgentDriven { tab_id: u64, agent_driven: bool },
     /// Typed CDP call issued strictly by Rune's native Rust `experimental.browser` executors
@@ -477,7 +493,13 @@ pub enum EngineMsg {
     AuthRequest { tab_id: u64, challenge: AuthChallenge },
     AuthReset { tab_id: u64 },
     AuthAgentRequired { tab_id: u64, origin: String },
-    PopupOpen { tab_id: u64, url: String, background: bool },
+    PopupOpen {
+        tab_id: u64,
+        url: String,
+        background: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        adopted_tab_id: Option<u64>,
+    },
     PopupBlocked { tab_id: u64, url: String },
     /// A user-activated non-agent page click on an allow-listed app scheme (`slack:`, `vscode:`,
     /// `mailto:`, etc.) was cancelled in CEF and forwarded to the desktop review bar.
@@ -491,6 +513,15 @@ pub enum EngineMsg {
         #[serde(default)]
         main_frame: bool,
         kind: String,
+    },
+    /// A human-controlled tab requested a WebAuthn / Passkey ceremony forwarded to the host app's
+    /// native macOS `AuthenticationServices` bridge.
+    PasskeyRequest {
+        tab_id: u64,
+        request_id: u64,
+        origin: String,
+        kind: String,
+        options_json: String,
     },
     FileChooserBlocked { tab_id: u64 },
     FindResult { tab_id: u64, count: u32, active_match: u32, final_update: bool },

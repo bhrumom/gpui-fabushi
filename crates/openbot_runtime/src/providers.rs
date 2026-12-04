@@ -1239,13 +1239,23 @@ impl ProviderRuntimeManager {
             .body(body_bytes)
             .send()
             .await
-            .map_err(|e| OpenBotRuntimeError::Http(format!("HTTP transport failed: {e}")))?;
+            .map_err(|e| {
+                OpenBotRuntimeError::Http(format!(
+                    "HTTP transport failed: {}",
+                    magpie_gateway::format_reqwest_error_chain(&e)
+                ))
+            })?;
 
         let status = response.status();
         let raw = response
             .bytes()
             .await
-            .map_err(|e| OpenBotRuntimeError::Http(format!("Failed reading response body: {e}")))?;
+            .map_err(|e| {
+                OpenBotRuntimeError::Http(format!(
+                    "Failed reading response body: {}",
+                    magpie_gateway::format_reqwest_error_chain(&e)
+                ))
+            })?;
 
         if !status.is_success() {
             let detail = String::from_utf8_lossy(&raw).chars().take(400).collect::<String>();

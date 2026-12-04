@@ -51,6 +51,11 @@ use super::silhouettes::{
 const MORPH_SETTLE_SEC: f64 = 0.85;
 const MAX_LIVE_AVATAR_INSTANCES: usize = 512;
 const STALE_LIVE_AVATAR_TTL_SEC: f64 = 60.0;
+/// If no live avatar has painted for longer than this gap (e.g. window was backgrounded or
+/// completely idle at 0 FPS), defer staleness pruning for `RESUME_PRUNE_GRACE_SEC` so all
+/// currently visible avatars get to refresh `last_seen_sec` on the resume frame.
+const IDLE_GAP_RESET_SEC: f64 = 5.0;
+const RESUME_PRUNE_GRACE_SEC: f64 = 5.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ThrottledViewTick {
@@ -269,6 +274,8 @@ struct LiveAvatarRegistry {
     group_hovers: HashMap<String, bool>,
     pending_drop_images: Vec<Arc<RenderImage>>,
     last_prune_sec: f64,
+    last_paint_sec: f64,
+    prune_grace_until_sec: f64,
 }
 
 impl LiveAvatarRegistry {
@@ -290,6 +297,18 @@ impl LiveAvatarRegistry {
     }
 
     fn maybe_prune(&mut self, now_sec: f64) {
+        if self.last_paint_sec > 0.0 && (now_sec - self.last_paint_sec) > IDLE_GAP_RESET_SEC {
+            // Window just resumed after being backgrounded or static-idle: grant every visible
+            // avatar a grace window to refresh `last_seen_sec` before pruning off-screen entries.
+            self.prune_grace_until_sec = now_sec + RESUME_PRUNE_GRACE_SEC;
+            self.last_prune_sec = now_sec;
+            self.last_paint_sec = now_sec;
+            return;
+        }
+        self.last_paint_sec = now_sec;
+        if now_sec < self.prune_grace_until_sec {
+            return;
+        }
         if self.instances.len() <= MAX_LIVE_AVATAR_INSTANCES
             && (now_sec - self.last_prune_sec) < 15.0
         {
@@ -767,14 +786,15 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                         }
                     });
 
-                    // Drain any GPU sprite images from pruned instances before painting.
+                    // Drain any GPU sprite images from pruned instances and defer exclusively-owned
+                    // drops to `on_next_frame` (never drop mid-paint or drop cache-shared images).
                     let pending_drops = {
                         let mut reg = registry().lock();
                         reg.maybe_prune(now_sec);
                         reg.drain_pending_drops()
                     };
-                    for stale_img in pending_drops {
-                        let _ = window.drop_image(stale_img);
+                    if !pending_drops.is_empty() {
+                        crate::ui::defer_drop_exclusive_images(window, pending_drops);
                     }
 
                     // Step controller and prepare frame state under lock.
@@ -1092,10 +1112,8 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                         }
                     };
 
-                    for stale in to_drop {
-                        if Arc::strong_count(&stale) <= 1 {
-                            let _ = window.drop_image(stale);
-                        }
+                    if !to_drop.is_empty() {
+                        crate::ui::defer_drop_exclusive_images(window, to_drop);
                     }
 
                     match plan {
@@ -1571,5 +1589,58 @@ mod tests {
         // View B's pending tick remained intact and consumes independently.
         assert!(consume_throttled_tick(&mut ticks, &win1_view_b, gen_view_b));
         assert!(ticks.is_empty());
+    }
+
+    #[test]
+    fn maybe_prune_grants_resume_grace_window_after_long_background_idle() {
+        let mut reg = LiveAvatarRegistry::default();
+        let shared_cached_img = Arc::new(RenderImage::new(vec![image::Frame::new(
+            image::RgbaImage::from_pixel(2, 2, image::Rgba([1, 2, 3, 255])),
+        )]));
+        let orphan_img = Arc::new(RenderImage::new(vec![image::Frame::new(
+            image::RgbaImage::from_pixel(2, 2, image::Rgba([4, 5, 6, 255])),
+        )]));
+
+        // Two avatars were active at t = 10.0s before the window went to the background.
+        let mut rt_visible = LiveAvatarRuntime::new("bot-visible", 10.0);
+        rt_visible.current_image = Some(Arc::clone(&shared_cached_img));
+        let mut rt_offscreen = LiveAvatarRuntime::new("bot-offscreen", 10.0);
+        rt_offscreen.current_image = Some(Arc::clone(&shared_cached_img));
+        rt_offscreen.retired_image = Some(Arc::clone(&orphan_img));
+        let orphan_id = orphan_img.id;
+        drop(orphan_img);
+
+        reg.instances.insert("visible".into(), rt_visible);
+        reg.instances.insert("offscreen".into(), rt_offscreen);
+        reg.maybe_prune(10.0);
+
+        // Window sits backgrounded for > 1 hour (NSWindow becomeKeyWindow at t = 6000.0s).
+        // The first visible avatar painting at t = 6000.0s must NOT prune sibling visible avatars.
+        reg.maybe_prune(6000.0);
+        assert!(
+            reg.instances.contains_key("visible") && reg.instances.contains_key("offscreen"),
+            "resume frame must grant grace window so visible avatars can refresh last_seen_sec"
+        );
+        assert!(reg.drain_pending_drops().is_empty());
+
+        // Visible avatar paints and refreshes last_seen_sec; offscreen avatar never paints again.
+        reg.instances.get_mut("visible").unwrap().last_seen_sec = 6000.0;
+
+        // Still inside grace window (t = 6002.0s): no pruning yet.
+        reg.maybe_prune(6002.0);
+        assert!(reg.instances.contains_key("offscreen"));
+
+        // After grace window + 15s prune interval (t = 6020.0s): keep visible, prune offscreen.
+        reg.instances.get_mut("visible").unwrap().last_seen_sec = 6020.0;
+        reg.maybe_prune(6020.0);
+        assert!(reg.instances.contains_key("visible"));
+        assert!(!reg.instances.contains_key("offscreen"));
+
+        // Pending drops contain both shared_cached_img (still held by cache + visible) and orphan_img.
+        // Filtering for exclusive drops must skip shared_cached_img and drop only orphan_img once.
+        let exclusive = crate::ui::filter_exclusive_render_images(reg.drain_pending_drops());
+        assert_eq!(exclusive.len(), 1);
+        assert_eq!(exclusive[0].id, orphan_id);
+        assert_eq!(Arc::strong_count(&shared_cached_img), 2);
     }
 }

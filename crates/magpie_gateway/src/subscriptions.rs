@@ -361,7 +361,7 @@ pub fn redact_oauth_error_body(raw: &str) -> String {
 
 #[derive(Debug, thiserror::Error)]
 pub enum TokenRefreshError {
-    #[error("HTTP error: {0}")]
+    #[error("HTTP error: {}", crate::http_proxy::format_reqwest_error_chain(.0))]
     Http(#[from] reqwest::Error),
     #[error("Parse error: {0}")]
     Parse(String),

@@ -1335,6 +1335,14 @@ pub fn classify_provider_auth_error_code(err_msg: &str) -> &'static str {
         || lower.contains("connection refused")
         || lower.contains("dns")
         || lower.contains("connection reset")
+        || lower.contains("broken pipe")
+        || lower.contains("unexpected eof")
+        || lower.contains("network is unreachable")
+        || lower.contains("no route to host")
+        || lower.contains("connection aborted")
+        || lower.contains("connection closed")
+        || lower.contains("certificate")
+        || lower.contains("tls")
     {
         "unreachable"
     } else if lower.contains("refresh_token_reused")
@@ -1393,6 +1401,14 @@ pub fn format_provider_unavailable_reason(provider_id: &str, err_msg: &str) -> S
         || lower.contains("connection refused")
         || lower.contains("dns")
         || lower.contains("connection reset")
+        || lower.contains("broken pipe")
+        || lower.contains("unexpected eof")
+        || lower.contains("network is unreachable")
+        || lower.contains("no route to host")
+        || lower.contains("connection aborted")
+        || lower.contains("connection closed")
+        || lower.contains("certificate")
+        || lower.contains("tls")
     {
         if is_vertex {
             return "无法连接 Google 认证服务器 (oauth2.googleapis.com)，请检查网络或代理后点击「刷新激活」".to_string();
@@ -1715,14 +1731,22 @@ impl ProviderRouter {
         }
     }
 
-    fn build_http_client() -> reqwest::Client {
-        magpie_gateway::build_proxy_aware_http_client_builder()
+    fn build_http_client_with_ip_preference(pref: magpie_gateway::IpPreference) -> reqwest::Client {
+        magpie_gateway::build_proxy_aware_http_client_builder_with_ip_preference(pref)
             .connect_timeout(Duration::from_secs(15))
             .user_agent("hermes-rust/1.0")
             .build()
             .unwrap_or_else(|_| {
-                magpie_gateway::build_proxy_aware_http_client(Some(Duration::from_secs(15)), None)
+                magpie_gateway::build_proxy_aware_http_client_with_ip_preference(
+                    pref,
+                    Some(Duration::from_secs(15)),
+                    None,
+                )
             })
+    }
+
+    fn build_http_client() -> reqwest::Client {
+        Self::build_http_client_with_ip_preference(magpie_gateway::default_ip_preference())
     }
 
     /// Returns a cloned handle to the current proxy-aware HTTP client.
@@ -5087,71 +5111,69 @@ impl ProviderRouter {
             };
             let base_url = base_url_override.as_deref().unwrap_or(&cfg.base_url);
             let http = self.http_client();
-            let res = match cfg.api_mode {
-                ApiMode::ChatCompletions => {
-                    execute_chat_completions(
-                        &http,
-                        cfg,
-                        base_url,
-                        &api_key,
-                        &request,
-                        stream_tx,
-                    )
-                    .await
+            let mut res = self
+                .execute_provider_once(
+                    &http,
+                    cfg,
+                    base_url,
+                    &api_key,
+                    cred_id_opt.as_deref(),
+                    &request,
+                    stream_tx,
+                    offline_rule_bot_allowed,
+                )
+                .await;
+            let should_retry_network = match &res {
+                Err(first_err) => {
+                    !is_offline_test_mode()
+                        && !magpie_gateway::is_loopback_server_url(base_url)
+                        && is_retryable_pre_response_network_error(first_err)
                 }
-                ApiMode::CodexResponses => {
-                    self.execute_codex_with_refresh(
+                Ok(_) => false,
+            };
+            if should_retry_network {
+                let first_err_summary = res
+                    .as_ref()
+                    .err()
+                    .map(ToString::to_string)
+                    .unwrap_or_default();
+                self.refresh_http_client();
+                let retry_http = if magpie_gateway::current_effective_proxy_config().is_empty() {
+                    let alt_pref = match magpie_gateway::default_ip_preference() {
+                        magpie_gateway::IpPreference::Ipv4First => {
+                            magpie_gateway::IpPreference::Ipv6First
+                        }
+                        magpie_gateway::IpPreference::Ipv6First
+                        | magpie_gateway::IpPreference::System => {
+                            magpie_gateway::IpPreference::Ipv4First
+                        }
+                    };
+                    Self::build_http_client_with_ip_preference(alt_pref)
+                } else {
+                    self.http_client()
+                };
+                tracing::warn!(
+                    provider_id = %cfg.id,
+                    base_url = %base_url,
+                    error = %first_err_summary,
+                    "Pre-response network error detected; retrying once with refreshed proxy/alternate IP family"
+                );
+                if let Ok(recovered) = self
+                    .execute_provider_once(
+                        &retry_http,
                         cfg,
                         base_url,
                         &api_key,
                         cred_id_opt.as_deref(),
                         &request,
                         stream_tx,
-                    )
-                    .await
-                }
-                ApiMode::AnthropicMessages => {
-                    execute_anthropic_messages(
-                        &http,
-                        cfg,
-                        base_url,
-                        &api_key,
-                        &request,
-                        stream_tx,
-                    )
-                    .await
-                }
-                ApiMode::GeminiGenerateContent => {
-                    execute_gemini_generate_content(
-                        &http,
-                        cfg,
-                        base_url,
-                        &api_key,
-                        &request,
-                        stream_tx,
-                    )
-                    .await
-                }
-                ApiMode::GoogleVertex => {
-                    self.execute_google_vertex(
-                        cfg,
-                        base_url,
-                        &api_key,
-                        &request,
-                        stream_tx,
-                    )
-                    .await
-                }
-                ApiMode::LocalHermes => {
-                    execute_local_hermes_with_policy(
-                        &cfg.id,
-                        &request,
-                        stream_tx,
                         offline_rule_bot_allowed,
                     )
                     .await
+                {
+                    res = Ok(recovered);
                 }
-            };
+            }
             match res {
                 Ok(resp) => {
                     if let Some(ref cred_id) = cred_id_opt {
@@ -5177,8 +5199,61 @@ impl ProviderRouter {
         }))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_provider_once(
+        &self,
+        http: &reqwest::Client,
+        cfg: &ProviderConfig,
+        base_url: &str,
+        api_key: &str,
+        cred_id_opt: Option<&str>,
+        request: &ProviderRequest,
+        stream_tx: Option<&mpsc::Sender<ProviderStreamEvent>>,
+        offline_rule_bot_allowed: bool,
+    ) -> Result<ProviderResponse, ProviderError> {
+        match cfg.api_mode {
+            ApiMode::ChatCompletions => {
+                execute_chat_completions(http, cfg, base_url, api_key, request, stream_tx).await
+            }
+            ApiMode::CodexResponses => {
+                self.execute_codex_with_refresh(
+                    http,
+                    cfg,
+                    base_url,
+                    api_key,
+                    cred_id_opt,
+                    request,
+                    stream_tx,
+                )
+                .await
+            }
+            ApiMode::AnthropicMessages => {
+                execute_anthropic_messages(http, cfg, base_url, api_key, request, stream_tx).await
+            }
+            ApiMode::GeminiGenerateContent => {
+                execute_gemini_generate_content(http, cfg, base_url, api_key, request, stream_tx)
+                    .await
+            }
+            ApiMode::GoogleVertex => {
+                self.execute_google_vertex(http, cfg, base_url, api_key, request, stream_tx)
+                    .await
+            }
+            ApiMode::LocalHermes => {
+                execute_local_hermes_with_policy(
+                    &cfg.id,
+                    request,
+                    stream_tx,
+                    offline_rule_bot_allowed,
+                )
+                .await
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn execute_codex_with_refresh(
         &self,
+        http: &reqwest::Client,
         cfg: &ProviderConfig,
         base_url: &str,
         api_key: &str,
@@ -5193,11 +5268,10 @@ impl ProviderRouter {
         let needs_preemptive_refresh = active_token.trim().is_empty()
             || extract_jwt_exp_ms(&active_token).is_some_and(|exp| exp <= now_ms + 60_000);
 
-        let http = self.http_client();
         if needs_preemptive_refresh {
             if let Some(ref mgr) = codex_mgr {
                 let refreshed = mgr
-                    .get_or_refresh_token(&http, now_ms)
+                    .get_or_refresh_token(http, now_ms)
                     .await
                     .map_err(|e| {
                         ProviderError::Authentication(format!(
@@ -5219,7 +5293,7 @@ impl ProviderRouter {
         }
 
         let first_res = execute_codex_responses(
-            &http,
+            http,
             cfg,
             base_url,
             &active_token,
@@ -5234,7 +5308,7 @@ impl ProviderRouter {
                     mgr.invalidate_cached_token();
                     let now_retry = Utc::now().timestamp_millis();
                     let refreshed = mgr
-                        .get_or_refresh_token(&http, now_retry)
+                        .get_or_refresh_token(http, now_retry)
                         .await
                         .map_err(|e| {
                             ProviderError::Authentication(format!(
@@ -5252,7 +5326,7 @@ impl ProviderRouter {
                         }
                     }
                     return execute_codex_responses(
-                        &http,
+                        http,
                         cfg,
                         base_url,
                         &refreshed,
@@ -5269,19 +5343,19 @@ impl ProviderRouter {
 
     async fn execute_google_vertex(
         &self,
+        http: &reqwest::Client,
         cfg: &ProviderConfig,
         base_url: &str,
         api_key: &str,
         request: &ProviderRequest,
         stream_tx: Option<&mpsc::Sender<ProviderStreamEvent>>,
     ) -> Result<ProviderResponse, ProviderError> {
-        let http = self.http_client();
         let now_ms = Utc::now().timestamp_millis();
         let token_mgr = self.get_or_create_vertex_manager(&cfg.id, cfg);
         let mut token = if !api_key.trim().is_empty() {
             api_key.trim().to_string()
         } else if let Some(ref mgr) = token_mgr {
-            mgr.get_or_refresh_token(&http, now_ms)
+            mgr.get_or_refresh_token(http, now_ms)
                 .await
                 .map_err(|e| {
                     ProviderError::Authentication(format!(
@@ -5369,7 +5443,7 @@ impl ProviderRouter {
         )
         .await
         .map_err(|_| ProviderError::Transport(format!("Request to {url} timed out")))?
-        .map_err(|e| ProviderError::Transport(format!("HTTP request to {url} failed: {e}")))?;
+        .map_err(|e| ProviderError::Transport(format_provider_http_error(&url, &e)))?;
 
         let mut resp = match check_http_error(resp).await {
             Ok(r) => r,
@@ -5379,7 +5453,7 @@ impl ProviderRouter {
                 if let Some(ref mgr) = token_mgr {
                     mgr.invalidate_cached_token();
                     token = mgr
-                        .get_or_refresh_token(&http, Utc::now().timestamp_millis())
+                        .get_or_refresh_token(http, Utc::now().timestamp_millis())
                         .await
                         .map_err(|e| {
                             ProviderError::Authentication(format!(
@@ -5392,7 +5466,7 @@ impl ProviderRouter {
                     )
                     .await
                     .map_err(|_| ProviderError::Transport(format!("Request to {url} timed out")))?
-                    .map_err(|e| ProviderError::Transport(format!("HTTP request to {url} failed: {e}")))?;
+                    .map_err(|e| ProviderError::Transport(format_provider_http_error(&url, &e)))?;
                     check_http_error(retry_resp).await?
                 } else {
                     return Err(ProviderError::Authentication(msg.clone()));
@@ -5413,7 +5487,12 @@ impl ProviderRouter {
             let body = resp
                 .text()
                 .await
-                .map_err(|e| ProviderError::Transport(format!("Read Vertex body failed: {e}")))?;
+                .map_err(|e| {
+                    ProviderError::Transport(format!(
+                        "Read Vertex body failed: {}",
+                        magpie_gateway::format_reqwest_error_chain(&e)
+                    ))
+                })?;
             let parsed = parse_gemini_response_json(&cfg.id, &wire_req.model, &body)
                 .map_err(|e| ProviderError::Protocol(e.to_string()))?;
             let mut out = unified_to_provider_response(parsed, ApiMode::GoogleVertex);
@@ -7598,6 +7677,42 @@ pub fn build_anthropic_messages_payload(req: &ProviderRequest) -> Value {
 // HTTP Wire Protocol Executors
 // ============================================================================
 
+fn format_provider_http_error(url: &str, err: &reqwest::Error) -> String {
+    let chain = magpie_gateway::format_reqwest_error_chain(err);
+    if chain.contains("for url (") {
+        format!("HTTP request failed: {chain}")
+    } else {
+        let safe_url = magpie_gateway::redact_url_query_secrets(url);
+        format!("HTTP request to {safe_url} failed: {chain}")
+    }
+}
+
+fn is_retryable_pre_response_network_error(err: &ProviderError) -> bool {
+    match err {
+        ProviderError::Transport(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            !lower.contains("stream client disconnected")
+                && !lower.contains("read ")
+                && !lower.contains("sse")
+                && (lower.contains("http request")
+                    || lower.contains("error sending request")
+                    || lower.contains("timed out")
+                    || lower.contains("connection reset")
+                    || lower.contains("connection refused")
+                    || lower.contains("broken pipe")
+                    || lower.contains("unexpected eof")
+                    || lower.contains("dns")
+                    || lower.contains("unreachable")
+                    || lower.contains("no route to host")
+                    || lower.contains("connection aborted"))
+        }
+        ProviderError::Authentication(msg) => {
+            classify_provider_auth_error_code(msg) == "unreachable"
+        }
+        _ => false,
+    }
+}
+
 async fn read_next_sse_chunk(
     resp: &mut reqwest::Response,
     raw_bytes: &mut Vec<u8>,
@@ -7611,13 +7726,23 @@ async fn read_next_sse_chunk(
                 return Err(ProviderError::Transport("Stream client disconnected".to_string()));
             }
             res = resp.chunk() => {
-                res.map_err(|e| ProviderError::Transport(format!("{context}: {e}")))?
+                res.map_err(|e| {
+                    ProviderError::Transport(format!(
+                        "{context}: {}",
+                        magpie_gateway::format_reqwest_error_chain(&e)
+                    ))
+                })?
             }
         }
     } else {
         resp.chunk()
             .await
-            .map_err(|e| ProviderError::Transport(format!("{context}: {e}")))?
+            .map_err(|e| {
+                ProviderError::Transport(format!(
+                    "{context}: {}",
+                    magpie_gateway::format_reqwest_error_chain(&e)
+                ))
+            })?
     };
     if let Some(chunk) = chunk_opt {
         raw_bytes.extend_from_slice(&chunk);
@@ -7867,7 +7992,7 @@ async fn execute_chat_completions(
     )
     .await
     .map_err(|_| ProviderError::Transport(format!("Request to {url} timed out")))?
-    .map_err(|e| ProviderError::Transport(format!("HTTP request to {url} failed: {e}")))?;
+    .map_err(|e| ProviderError::Transport(format_provider_http_error(&url, &e)))?;
 
     let mut resp = check_http_error(resp).await?;
 
@@ -7883,7 +8008,12 @@ async fn execute_chat_completions(
         let body = resp
             .text()
             .await
-            .map_err(|e| ProviderError::Transport(format!("Read body failed: {e}")))?;
+            .map_err(|e| {
+                ProviderError::Transport(format!(
+                    "Read body failed: {}",
+                    magpie_gateway::format_reqwest_error_chain(&e)
+                ))
+            })?;
         return parse_chat_completions_json(&cfg.id, &wire_req.model, &body);
     }
 
@@ -8524,7 +8654,7 @@ async fn execute_codex_responses(
     )
     .await
     .map_err(|_| ProviderError::Transport(format!("Request to {url} timed out")))?
-    .map_err(|e| ProviderError::Transport(format!("HTTP request to {url} failed: {e}")))?;
+    .map_err(|e| ProviderError::Transport(format_provider_http_error(&url, &e)))?;
 
     let mut resp = check_http_error(resp).await?;
 
@@ -8540,7 +8670,12 @@ async fn execute_codex_responses(
         let body = resp
             .text()
             .await
-            .map_err(|e| ProviderError::Transport(format!("Read Codex body failed: {e}")))?;
+            .map_err(|e| {
+                ProviderError::Transport(format!(
+                    "Read Codex body failed: {}",
+                    magpie_gateway::format_reqwest_error_chain(&e)
+                ))
+            })?;
         let parsed = parse_codex_responses_json(&cfg.id, &wire_req.model, &body)?;
         emit_provider_response_stream_events(&parsed, stream_tx).await;
         return Ok(parsed);
@@ -9444,7 +9579,7 @@ async fn execute_anthropic_messages(
     )
     .await
     .map_err(|_| ProviderError::Transport(format!("Request to {url} timed out")))?
-    .map_err(|e| ProviderError::Transport(format!("HTTP request to {url} failed: {e}")))?;
+    .map_err(|e| ProviderError::Transport(format_provider_http_error(&url, &e)))?;
 
     let mut resp = check_http_error(resp).await?;
 
@@ -9460,7 +9595,12 @@ async fn execute_anthropic_messages(
         let body = resp
             .text()
             .await
-            .map_err(|e| ProviderError::Transport(format!("Read Anthropic body failed: {e}")))?;
+            .map_err(|e| {
+                ProviderError::Transport(format!(
+                    "Read Anthropic body failed: {}",
+                    magpie_gateway::format_reqwest_error_chain(&e)
+                ))
+            })?;
         return parse_anthropic_messages_json(&cfg.id, &wire_req.model, &body);
     }
 
@@ -10045,7 +10185,7 @@ async fn execute_gemini_generate_content(
     )
     .await
     .map_err(|_| ProviderError::Transport(format!("Request to {url} timed out")))?
-    .map_err(|e| ProviderError::Transport(format!("HTTP request to {url} failed: {e}")))?;
+    .map_err(|e| ProviderError::Transport(format_provider_http_error(&url, &e)))?;
 
     let mut resp = check_http_error(resp).await?;
 
@@ -10061,7 +10201,12 @@ async fn execute_gemini_generate_content(
         let body = resp
             .text()
             .await
-            .map_err(|e| ProviderError::Transport(format!("Read Gemini body failed: {e}")))?;
+            .map_err(|e| {
+                ProviderError::Transport(format!(
+                    "Read Gemini body failed: {}",
+                    magpie_gateway::format_reqwest_error_chain(&e)
+                ))
+            })?;
         let parsed = parse_gemini_response_json(&cfg.id, &wire_req.model, &body)
             .map_err(|e| ProviderError::Protocol(e.to_string()))?;
         let out = unified_to_provider_response(parsed, ApiMode::GeminiGenerateContent);
@@ -14005,5 +14150,52 @@ http_headers = { "x-openai-actor-authorization" = "magpie", "X-Custom" = "yes" }
             cfg.fallback_models
         );
         assert!(cfg.fallback_models.iter().any(|m| m == "gpt-6.1-sol"));
+    }
+
+    #[test]
+    fn network_error_classification_and_retry_eligibility_cover_reset_and_tls_causes() {
+        for sample in [
+            "HTTP request failed: error sending request for url (https://chatgpt.com/backend-api/codex/responses): client error (SendRequest): Connection reset by peer (os error 54)",
+            "HTTP request failed: broken pipe",
+            "HTTP request failed: unexpected eof during tls handshake",
+            "HTTP request failed: no route to host",
+            "HTTP request failed: network is unreachable",
+            "HTTP request failed: invalid peer certificate",
+        ] {
+            assert_eq!(
+                classify_provider_auth_error_code(sample),
+                "unreachable",
+                "expected unreachable for: {sample}"
+            );
+        }
+
+        assert!(is_retryable_pre_response_network_error(
+            &ProviderError::Transport(
+                "HTTP request failed: error sending request for url (https://chatgpt.com/backend-api/codex/responses): Connection reset by peer (os error 54)".to_string()
+            )
+        ));
+        assert!(is_retryable_pre_response_network_error(
+            &ProviderError::Authentication(
+                "Codex OAuth token refresh failed: HTTP error: error sending request for url (https://auth.openai.com/oauth/token): connection reset by peer".to_string()
+            )
+        ));
+        assert!(!is_retryable_pre_response_network_error(
+            &ProviderError::Transport("Stream client disconnected".to_string())
+        ));
+        assert!(!is_retryable_pre_response_network_error(
+            &ProviderError::Transport("Read Codex body failed: unexpected eof".to_string())
+        ));
+        assert!(!is_retryable_pre_response_network_error(
+            &ProviderError::Authentication(
+                "Codex OAuth token refresh failed: OAuth error (400 Bad Request): invalid_grant"
+                    .to_string()
+            )
+        ));
+        assert!(!is_retryable_pre_response_network_error(
+            &ProviderError::UpstreamHttp {
+                status: 400,
+                message: "unsupported model".to_string(),
+            }
+        ));
     }
 }

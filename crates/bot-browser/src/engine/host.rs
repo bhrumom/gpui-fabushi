@@ -119,6 +119,16 @@ pub struct UnsupportedVideoInfo {
     pub page_url: String,
 }
 
+/// Site WebAuthn / Apple Passkey request refused by the CEF passkey gate (e.g. when the running
+/// macOS build lacks Apple's `com.apple.developer.web-browser.public-key-credential` entitlement).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PasskeyRefusedInfo {
+    pub origin: Option<String>,
+    pub kind: String,
+    pub page_url: String,
+    pub opener_url: Option<String>,
+}
+
 /// Complete OpenCode-aligned state for one CEF browser tab.
 #[derive(Clone, Debug)]
 pub struct CefTabState {
@@ -146,6 +156,10 @@ pub struct CefTabState {
     pub downloads: Vec<DownloadFile>,
     pub pending_download_saves: Vec<PendingDownloadSave>,
     pub unsupported_video: Option<UnsupportedVideoInfo>,
+    pub passkey_refused: Option<PasskeyRefusedInfo>,
+    /// Opener CEF tab ID when this tab was adopted from a `window.open` popup (preserves
+    /// `window.opener` for Google/Apple/OAuth sign-in flows and restores opener on `window.close()`).
+    pub opener_tab_id: Option<u64>,
     pub residency: TabResidency,
     pub surface: Arc<TabSurfaceFrame>,
     pub has_engine_tab: bool,
@@ -189,11 +203,29 @@ impl CefTabState {
 pub enum CefHostUiEvent {
     CopiedText { tab_id: u64, text: String },
     CopiedImage { tab_id: u64, png_bytes: Vec<u8> },
-    PopupOpened { opener_tab_id: u64, url: String, background: bool },
+    PopupOpened {
+        opener_tab_id: u64,
+        url: String,
+        background: bool,
+        adopted_tab_id: Option<u64>,
+    },
+    /// A tab (such as an OAuth popup after `window.opener.postMessage`) closed itself via `window.close()`.
+    TabClosedByPage {
+        tab_id: u64,
+        opener_tab_id: Option<u64>,
+    },
     PickedElement { tab_id: u64, element: PickedElement },
     DownloadSaveRequested { tab_id: u64, id: u64, name: String, mime: String, executable: bool },
     DownloadUpdated { tab_id: u64, file: DownloadFile },
     UnsupportedVideoDetected { tab_id: u64, info: UnsupportedVideoInfo },
+    PasskeyRefused { tab_id: u64, info: PasskeyRefusedInfo },
+    PasskeyRequested {
+        tab_id: u64,
+        request_id: u64,
+        origin: String,
+        kind: String,
+        options_json: String,
+    },
 }
 
 struct ConnectionHandle {
@@ -237,6 +269,7 @@ struct InnerState {
     ui_viewport: Option<((f32, f32), f32)>,
     last_viewport: ((f32, f32), f32),
     dark_mode: bool,
+    host_passkeys: bool,
     share_sign_ins: bool,
     pending_opens: Vec<(u64, String)>,
     pending_requests: HashMap<u64, PendingRequest>,
@@ -293,7 +326,7 @@ impl InnerState {
         if !self.ui_visible {
             return Vec::new();
         }
-        let mut ids: Vec<u64> = Vec::with_capacity(2);
+        let mut ids: Vec<u64> = Vec::with_capacity(3);
         for cand in [self.user_visible_tab, self.focused_tab].into_iter().flatten() {
             if self.tabs.iter().any(|t| t.id == cand && t.has_engine_tab) && !ids.contains(&cand) {
                 ids.push(cand);
@@ -302,6 +335,19 @@ impl InnerState {
         if ids.is_empty() {
             if let Some(last) = self.tabs.iter().rev().find(|t| t.has_engine_tab) {
                 ids.push(last.id);
+            }
+        }
+        // Keep an OAuth popup's opener tab awake while the popup is visible so
+        // `window.opener.postMessage(...)` completes immediately without hidden-tab throttling.
+        let opener_ids: Vec<u64> = ids
+            .iter()
+            .filter_map(|id| self.tabs.iter().find(|t| t.id == *id)?.opener_tab_id)
+            .collect();
+        for opener_id in opener_ids {
+            if self.tabs.iter().any(|t| t.id == opener_id && t.has_engine_tab)
+                && !ids.contains(&opener_id)
+            {
+                ids.push(opener_id);
             }
         }
         ids
@@ -396,6 +442,7 @@ impl CefEngineHost {
                 ui_viewport: None,
                 last_viewport: ((1280.0, 800.0), 2.0),
                 dark_mode: true,
+                host_passkeys: false,
                 share_sign_ins: false,
                 pending_opens: Vec::new(),
                 pending_requests: HashMap::new(),
@@ -1285,6 +1332,8 @@ impl CefEngineHost {
 
         let (outbox_tx, outbox_rx) = mpsc::channel::<HostMsg>();
 
+        let host_passkeys = self.inner.lock().map(|g| g.host_passkeys).unwrap_or(false);
+
         // Queue Hello + color scheme immediately.
         let _ = outbox_tx.send(HostMsg::Hello {
             mach_service,
@@ -1293,6 +1342,7 @@ impl CefEngineHost {
             extensions: false,
             download_save: true,
             tab_lifecycle: true,
+            host_passkeys,
         });
         let _ = outbox_tx.send(HostMsg::SetColorScheme { dark: dark_mode });
 
@@ -1766,20 +1816,50 @@ impl CefEngineHost {
                     );
                 }
                 EngineMsg::TabClosed { tab_id } => {
-                    if let Some(prev) = guard.tabs.iter().find(|t| t.id == tab_id) {
-                        let url = prev.url.clone();
-                        let agent = prev.prompts.agent_driven;
+                    let existing_meta = guard.tabs.iter().find(|t| t.id == tab_id).map(|prev| {
+                        (prev.url.clone(), prev.prompts.agent_driven, prev.opener_tab_id)
+                    });
+                    if let Some((url, agent, opener_tab_id)) = existing_meta {
                         guard.remember_tab_snapshot(tab_id, url, agent);
-                    }
-                    guard.tabs.retain(|t| t.id != tab_id);
-                    if guard.user_visible_tab == Some(tab_id) {
-                        guard.user_visible_tab = guard.tabs.last().map(|t| t.id);
-                    }
-                    if guard.focused_tab == Some(tab_id) {
-                        guard.focused_tab = guard.tabs.last().map(|t| t.id);
-                    }
-                    if let Ok(mut map) = self.surfaces.lock() {
-                        map.remove(&tab_id);
+                        guard.tabs.retain(|t| t.id != tab_id);
+                        guard.ui_attached_tabs.remove(&tab_id);
+                        guard.unthrottled_tabs.remove(&tab_id);
+                        let restored = opener_tab_id
+                            .filter(|oid| guard.tabs.iter().any(|t| t.id == *oid))
+                            .or_else(|| guard.tabs.last().map(|t| t.id));
+                        if guard.user_visible_tab == Some(tab_id) {
+                            guard.user_visible_tab = restored;
+                        }
+                        if guard.focused_tab == Some(tab_id) {
+                            guard.focused_tab = restored;
+                        }
+                        if let Ok(mut map) = self.surfaces.lock() {
+                            map.remove(&tab_id);
+                        }
+                        guard.ui_events.push(CefHostUiEvent::TabClosedByPage {
+                            tab_id,
+                            opener_tab_id,
+                        });
+                        let visible_ids = guard.compute_visible_tab_ids();
+                        if !visible_ids.is_empty() {
+                            followups.push(HostMsg::SetVisibleTabs {
+                                tab_ids: visible_ids,
+                            });
+                        }
+                        if let Some(next_id) = restored {
+                            followups.push(HostMsg::FocusTab { tab_id: next_id });
+                        }
+                    } else {
+                        guard.tabs.retain(|t| t.id != tab_id);
+                        if guard.user_visible_tab == Some(tab_id) {
+                            guard.user_visible_tab = guard.tabs.last().map(|t| t.id);
+                        }
+                        if guard.focused_tab == Some(tab_id) {
+                            guard.focused_tab = guard.tabs.last().map(|t| t.id);
+                        }
+                        if let Ok(mut map) = self.surfaces.lock() {
+                            map.remove(&tab_id);
+                        }
                     }
                 }
                 EngineMsg::CpuFrame { .. } => {
@@ -1950,11 +2030,140 @@ impl CefEngineHost {
                     tab_id,
                     url,
                     background,
+                    adopted_tab_id,
                 } => {
+                    if let Some(popup_tid) = adopted_tab_id {
+                        let surface = Arc::new(TabSurfaceFrame::new());
+                        if let Some(ref waker) = guard.waker {
+                            surface.set_waker(waker.clone());
+                        }
+                        surface.touch_user_activity();
+                        if let Ok(mut map) = self.surfaces.lock() {
+                            map.insert(popup_tid, Arc::clone(&surface));
+                        }
+                        let ((w, h), sc) = guard.ui_viewport.unwrap_or(guard.last_viewport);
+                        let initial_zoom = guard.site_zoom.get(&url);
+                        let responsive_zoom = compute_responsive_narrow_zoom(w);
+                        let initial_loading = !url.is_empty() && !url.eq_ignore_ascii_case("about:blank");
+                        let mut popup_tab = CefTabState {
+                            id: popup_tid,
+                            url: url.clone(),
+                            title: String::new(),
+                            loading: initial_loading,
+                            audible: false,
+                            can_go_back: false,
+                            can_go_forward: false,
+                            zoom: initial_zoom,
+                            cursor: CursorKind::Default,
+                            load_error: None,
+                            favicon: None,
+                            context: ContextKind::Default,
+                            inspecting: false,
+                            picked_element: None,
+                            device: None,
+                            viewport_pt: (w, h),
+                            scale: sc,
+                            find: FindState::default(),
+                            site_info: SiteInfoState::default(),
+                            prompts: TabPromptState::default(),
+                            context_menu: None,
+                            downloads: Vec::new(),
+                            pending_download_saves: Vec::new(),
+                            unsupported_video: None,
+                            passkey_refused: None,
+                            opener_tab_id: Some(tab_id),
+                            residency: TabResidency::Active,
+                            surface,
+                            has_engine_tab: true,
+                            sent_viewport_pt: Some((w, h, sc)),
+                            responsive_zoom,
+                            applied_zoom: 1.0,
+                            loading_since: initial_loading.then(Instant::now),
+                            recent_diagnostics: Vec::new(),
+                            last_recorded_history: None,
+                            last_reload_attempt: None,
+                        };
+                        let eff_zoom = popup_tab.effective_zoom();
+                        popup_tab.applied_zoom = eff_zoom;
+                        if let Some(slot) = guard.tabs.iter_mut().find(|t| t.id == popup_tid) {
+                            *slot = popup_tab;
+                        } else {
+                            guard.tabs.push(popup_tab);
+                        }
+                        guard.ui_attached_tabs.insert(popup_tid);
+                        if !background {
+                            guard.user_visible_tab = Some(popup_tid);
+                            guard.focused_tab = Some(popup_tid);
+                        }
+                        let visible_ids = guard.compute_visible_tab_ids();
+                        if !visible_ids.is_empty() {
+                            followups.push(HostMsg::SetVisibleTabs {
+                                tab_ids: visible_ids,
+                            });
+                        }
+                        followups.push(HostMsg::Resize {
+                            tab_id: popup_tid,
+                            width_pt: w,
+                            height_pt: h,
+                            scale: sc,
+                        });
+                        if (eff_zoom - 1.0).abs() > 0.005 {
+                            followups.push(HostMsg::SetZoom {
+                                tab_id: popup_tid,
+                                factor: eff_zoom,
+                            });
+                        }
+                        if !background {
+                            followups.push(HostMsg::FocusTab { tab_id: popup_tid });
+                        }
+                    }
                     guard.ui_events.push(CefHostUiEvent::PopupOpened {
                         opener_tab_id: tab_id,
                         url,
                         background,
+                        adopted_tab_id,
+                    });
+                }
+                EngineMsg::PasskeyRefused {
+                    tab_id,
+                    origin,
+                    main_frame: _,
+                    kind,
+                } => {
+                    let opener_url = guard
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == tab_id)
+                        .and_then(|t| t.opener_tab_id)
+                        .and_then(|oid| guard.tabs.iter().find(|t| t.id == oid))
+                        .map(|t| t.url.clone())
+                        .filter(|u| !u.trim().is_empty() && !u.eq_ignore_ascii_case("about:blank"));
+                    if let Some(tab) = guard.tabs.iter_mut().find(|t| t.id == tab_id) {
+                        let info = PasskeyRefusedInfo {
+                            origin,
+                            kind,
+                            page_url: tab.url.clone(),
+                            opener_url,
+                        };
+                        tab.passkey_refused = Some(info.clone());
+                        guard
+                            .ui_events
+                            .push(CefHostUiEvent::PasskeyRefused { tab_id, info });
+                    }
+                }
+                EngineMsg::PasskeyRequest {
+                    tab_id,
+                    request_id,
+                    origin,
+                    kind,
+                    options_json,
+                } => {
+                    guard.ui_events.push(CefHostUiEvent::PasskeyRequested {
+                        tab_id,
+                        request_id,
+                        origin,
+                        kind,
+                        options_json,
                     });
                 }
                 EngineMsg::ContextMenu { tab_id, menu } => {
@@ -2198,6 +2407,9 @@ impl CefEngineHost {
         let saved_zoom = guard.site_zoom.get(&snap.url);
         if let Some(tab) = guard.tabs.iter_mut().find(|t| t.id == snap.tab_id) {
             let url_changed = tab.url != snap.url;
+            let origin_changed = url_changed
+                && browser_policy::destination_origin(&tab.url)
+                    != browser_policy::destination_origin(&snap.url);
             let was_loading = tab.loading;
             let meta_changed = url_changed
                 || tab.title != snap.title
@@ -2250,6 +2462,9 @@ impl CefEngineHost {
                 tab.find.step(FindEvent::DocumentChanged);
                 tab.zoom = saved_zoom;
                 tab.unsupported_video = None;
+                if origin_changed {
+                    tab.passkey_refused = None;
+                }
             }
             let desired_zoom = tab.effective_zoom();
             if (desired_zoom - snap.zoom).abs() > 0.005 {
@@ -2349,6 +2564,8 @@ impl CefEngineHost {
                 downloads: Vec::new(),
                 pending_download_saves: Vec::new(),
                 unsupported_video: None,
+                passkey_refused: None,
+                opener_tab_id: None,
                 residency: TabResidency::Active,
                 surface,
                 has_engine_tab: connected,
@@ -2678,6 +2895,8 @@ impl CefEngineHost {
                     .unwrap_or_default(),
                 pending_download_saves: Vec::new(),
                 unsupported_video: None,
+                passkey_refused: None,
+                opener_tab_id: existing.as_ref().and_then(|t| t.opener_tab_id),
                 residency: TabResidency::Active,
                 surface: Arc::clone(&surface),
                 has_engine_tab: connected,
@@ -2944,6 +3163,7 @@ impl CefEngineHost {
                 tab.loading_since = will_load.then(Instant::now);
                 tab.load_error = None;
                 tab.last_reload_attempt = None;
+                tab.passkey_refused = None;
                 tab.prompts.refusal = None;
                 if let Some(menu) = tab.context_menu.take() {
                     cancel_menu_id = Some(menu.id);
@@ -3037,14 +3257,20 @@ impl CefEngineHost {
                     .is_some_and(|(at, prev_frames)| {
                         at.elapsed() <= Duration::from_secs(12) && frame_count == prev_frames
                     });
+                let unpainted_non_blank = !tab.loading
+                    && frame_count == 0
+                    && !tab.is_blank()
+                    && is_connected;
                 if (!tab.has_engine_tab && is_connected)
                     || crash_error
                     || stalled_loading
                     || repeated_stalled_reload
+                    || unpainted_non_blank
                 {
                     should_respawn = true;
                 } else {
                     tab.load_error = None;
+                    tab.passkey_refused = None;
                     tab.loading = true;
                     tab.loading_since = Some(Instant::now());
                     tab.last_reload_attempt = Some((Instant::now(), frame_count));
@@ -3090,6 +3316,7 @@ impl CefEngineHost {
             self.send(HostMsg::SetVisibleTabs {
                 tab_ids: visible_ids,
             });
+            self.send(HostMsg::FocusTab { tab_id });
         }
         self.send(HostMsg::Reload {
             tab_id,
@@ -3707,6 +3934,51 @@ impl CefEngineHost {
                 tab.unsupported_video = None;
             }
         }
+        self.wake();
+    }
+
+    pub fn dismiss_passkey_refused(&self, tab_id: u64) {
+        if let Ok(mut guard) = self.inner.lock() {
+            if let Some(tab) = guard.tabs.iter_mut().find(|t| t.id == tab_id) {
+                tab.passkey_refused = None;
+            }
+        }
+        self.wake();
+    }
+
+    /// Configures whether the host desktop app can fulfill macOS WebAuthn / Passkey requests
+    /// natively via `AuthenticationServices` (advertised in `HostMsg::Hello`).
+    pub fn set_host_passkeys(&self, enabled: bool) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.host_passkeys = enabled;
+        }
+    }
+
+    pub fn host_passkeys(&self) -> bool {
+        self.inner.lock().map(|g| g.host_passkeys).unwrap_or(false)
+    }
+
+    pub fn is_ui_visible(&self) -> bool {
+        self.inner.lock().map(|g| g.ui_visible).unwrap_or(false)
+    }
+
+    pub fn answer_passkey(
+        &self,
+        tab_id: u64,
+        request_id: u64,
+        ok: bool,
+        credential_json: Option<String>,
+        error_name: Option<String>,
+        error_message: Option<String>,
+    ) {
+        self.send(HostMsg::AnswerPasskey {
+            tab_id,
+            request_id,
+            ok,
+            credential_json,
+            error_name,
+            error_message,
+        });
         self.wake();
     }
 

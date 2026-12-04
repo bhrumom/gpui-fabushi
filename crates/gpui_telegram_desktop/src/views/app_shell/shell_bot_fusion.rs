@@ -10527,7 +10527,9 @@ impl AppShell {
                                             }
                                         }
                                     });
+                                    this.sync_side_browser_pane_from_workspace(cx);
                                 }
+                                cx.notify();
                             }),
                         ),
                     );

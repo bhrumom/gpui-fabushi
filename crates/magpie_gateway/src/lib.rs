@@ -20,10 +20,14 @@ pub use gateway::{
 };
 pub use http_proxy::{
     build_proxy_aware_http_client, build_proxy_aware_http_client_builder,
-    current_effective_proxy_config, format_proxy_endpoint, host_matches_no_proxy,
-    invalidate_system_proxy_cache, parse_macos_scutil_proxy_output, parse_proxy_config_from_env,
-    parse_windows_proxy_settings, parse_windows_reg_query_output, resolve_proxy_url_for_target,
-    set_app_proxy_override, SystemProxyConfig,
+    build_proxy_aware_http_client_builder_with_ip_preference,
+    build_proxy_aware_http_client_with_ip_preference, current_effective_proxy_config,
+    default_ip_preference, format_proxy_endpoint, format_reqwest_error_chain,
+    host_matches_no_proxy, invalidate_system_proxy_cache, ipv4_preferred_dns_resolver,
+    order_socket_addrs, parse_macos_scutil_proxy_output, parse_proxy_config_from_env,
+    parse_windows_proxy_settings, parse_windows_reg_query_output, preferred_dns_resolver,
+    redact_url_query_secrets, resolve_proxy_url_for_target, set_app_proxy_override, IpPreference,
+    PreferredIpDnsResolver, SystemProxyConfig,
 };
 pub use import::{parse_dotenv_providers, parse_magpie_import_link, ImportError, ImportedProviderSpec};
 pub use masking::{

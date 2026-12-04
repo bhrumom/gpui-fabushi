@@ -1276,4 +1276,368 @@ async fn test_mock_cef_downloads_and_unsupported_video_e2e() {
     let _ = server_handle.join();
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn test_oauth_adopted_popup_opener_visibility_window_close_passkey_and_reload() {
+    use bot_browser::engine::{CefHostUiEvent, EngineMsg, HostMsg, TabSnapshot};
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock_path = dir.path().join("mock-oauth-passkey.sock");
+    let listener = UnixListener::bind(&sock_path).expect("bind mock unix socket");
+
+    let recorded_hello_passkeys = Arc::new(Mutex::new(None::<bool>));
+    let recorded_open_tab_ids = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let recorded_visible_sets = Arc::new(Mutex::new(Vec::<Vec<u64>>::new()));
+    let recorded_passkey_answers = Arc::new(Mutex::new(Vec::<(u64, u64, bool)>::new()));
+    let recorded_reloads = Arc::new(Mutex::new(Vec::<(u64, bool)>::new()));
+    let hello_pk_srv = Arc::clone(&recorded_hello_passkeys);
+    let open_ids_srv = Arc::clone(&recorded_open_tab_ids);
+    let vis_srv = Arc::clone(&recorded_visible_sets);
+    let pk_ans_srv = Arc::clone(&recorded_passkey_answers);
+    let reload_srv = Arc::clone(&recorded_reloads);
+
+    let (trigger_tx, trigger_rx) = std::sync::mpsc::channel::<EngineMsg>();
+
+    let server_handle = std::thread::spawn(move || {
+        let Ok((stream, _)) = listener.accept() else {
+            return;
+        };
+        let mut writer = stream.try_clone().expect("clone stream");
+        let writer_trigger = stream.try_clone().expect("clone stream for trigger");
+        let mut reader = BufReader::new(stream);
+        let send = |w: &mut std::os::unix::net::UnixStream, msg: &EngineMsg| {
+            let mut s = serde_json::to_string(msg).unwrap();
+            s.push('
+');
+            let _ = w.write_all(s.as_bytes());
+            let _ = w.flush();
+        };
+
+        // Forward test-injected EngineMsgs on a dedicated writer thread.
+        let trigger_thread = std::thread::spawn(move || {
+            let mut w = writer_trigger;
+            while let Ok(ev) = trigger_rx.recv() {
+                let mut s = serde_json::to_string(&ev).unwrap();
+                s.push('
+');
+                if w.write_all(s.as_bytes()).is_err() {
+                    break;
+                }
+                let _ = w.flush();
+            }
+        });
+
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                line.clear();
+                continue;
+            }
+            let Ok(msg) = serde_json::from_str::<HostMsg>(trimmed) else {
+                line.clear();
+                continue;
+            };
+            line.clear();
+            match msg {
+                HostMsg::Hello { host_passkeys, .. } => {
+                    *hello_pk_srv.lock().unwrap() = Some(host_passkeys);
+                    send(
+                        &mut writer,
+                        &EngineMsg::Ready {
+                            chromium_major: 156,
+                            pid: std::process::id(),
+                            downloads: true,
+                            policy: true,
+                            prompts: true,
+                            popups: true,
+                            find: true,
+                            context_menu: true,
+                            partitions: true,
+                            remote_proxy: false,
+                            agent_tools: true,
+                            preview: false,
+                            permission_sync: true,
+                            preview_credit: false,
+                            frame_authority: true,
+                            extensions: false,
+                            cookies: true,
+                            agent_files: false,
+                            passkeys: true,
+                            trace_isolation: false,
+                            menu_extras: false,
+                            tab_lifecycle: true,
+                            tab_hibernation: true,
+                            host_clipboard: true,
+                            x11_clipboard: false,
+                        },
+                    );
+                }
+                HostMsg::OpenTab { tab_id, url, .. } => {
+                    open_ids_srv.lock().unwrap().push(tab_id);
+                    let mut snap = TabSnapshot::default();
+                    snap.tab_id = tab_id;
+                    snap.url = url;
+                    snap.title = "X。尽是新鲜事 / X".to_string();
+                    snap.loading = false;
+                    send(&mut writer, &EngineMsg::TabUpdate { tab: snap });
+                }
+                HostMsg::SetVisibleTabs { tab_ids } => {
+                    vis_srv.lock().unwrap().push(tab_ids);
+                }
+                HostMsg::AnswerPasskey {
+                    tab_id,
+                    request_id,
+                    ok,
+                    ..
+                } => {
+                    pk_ans_srv.lock().unwrap().push((tab_id, request_id, ok));
+                }
+                HostMsg::Reload {
+                    tab_id,
+                    ignore_cache,
+                } => {
+                    reload_srv.lock().unwrap().push((tab_id, ignore_cache));
+                }
+                HostMsg::Shutdown => break,
+                _ => {}
+            }
+        }
+        drop(trigger_thread);
+    });
+
+    let host = CefEngineHost::new(dir.path().join("data"));
+    host.set_host_passkeys(true);
+    host.set_ui_visible(true);
+    assert!(host.is_ui_visible());
+    assert!(host.host_passkeys());
+
+    {
+        let _guard = ENV_SOCKET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: serialized by ENV_SOCKET_LOCK across all tests in this binary.
+        unsafe {
+            std::env::set_var(bot_browser::engine::ENV_ENGINE_SOCKET, &sock_path);
+        }
+        let res = host.ensure_connected();
+        unsafe {
+            std::env::remove_var(bot_browser::engine::ENV_ENGINE_SOCKET);
+        }
+        res.expect("connect to mock socket");
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && !host.status().is_ready() {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(host.status().is_ready());
+    assert_eq!(*recorded_hello_passkeys.lock().unwrap(), Some(true));
+
+    // 1. Open X.com opener tab and push one painted frame
+    let opener_tid = host.open_tab("https://x.com/", false, false);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if host.tab(opener_tid).is_some_and(|t| !t.loading && t.url == "https://x.com/") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    host.tab_surface(opener_tid)
+        .expect("opener surface")
+        .push_bgra(1, 2, 2, vec![0xFF; 16]);
+
+    // 2. Engine adopts a windowless OSR Google Sign-In popup preserving window.opener
+    let popup_tid = 2_000_000u64;
+    let _ = trigger_tx.send(EngineMsg::PopupOpen {
+        tab_id: opener_tid,
+        url: "https://accounts.google.com/v3/signin/accountchooser?origin=https://x.com".to_string(),
+        background: false,
+        adopted_tab_id: Some(popup_tid),
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if host.tab(popup_tid).is_some()
+            && recorded_visible_sets
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|v| v.contains(&popup_tid) && v.contains(&opener_tid))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let popup_tab = host.tab(popup_tid).expect("adopted popup tab must be registered");
+    assert_eq!(popup_tab.opener_tab_id, Some(opener_tid));
+    assert!(
+        !recorded_open_tab_ids.lock().unwrap().contains(&popup_tid),
+        "adopted popup must NOT trigger a duplicate HostMsg::OpenTab"
+    );
+    assert!(
+        recorded_visible_sets
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|v| v.contains(&popup_tid) && v.contains(&opener_tid)),
+        "SetVisibleTabs must keep BOTH popup and opener awake for window.opener.postMessage"
+    );
+
+    let events = host.drain_ui_events();
+    assert!(events.iter().any(|e| matches!(
+        e,
+        CefHostUiEvent::PopupOpened {
+            opener_tab_id,
+            adopted_tab_id: Some(p),
+            ..
+        } if *opener_tab_id == opener_tid && *p == popup_tid
+    )));
+
+    // 3. PasskeyRequest -> Host AnswerPasskey round-trip
+    let _ = trigger_tx.send(EngineMsg::PasskeyRequest {
+        tab_id: popup_tid,
+        request_id: 77,
+        origin: "https://accounts.google.com".to_string(),
+        kind: "get".to_string(),
+        options_json: r#"{"rpId":"google.com","challenge":"AQID"}"#.to_string(),
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut saw_pk_req = false;
+    while Instant::now() < deadline {
+        let evs = host.drain_ui_events();
+        if evs.iter().any(|e| matches!(
+            e,
+            CefHostUiEvent::PasskeyRequested { tab_id, request_id: 77, .. } if *tab_id == popup_tid
+        )) {
+            saw_pk_req = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(saw_pk_req, "must emit CefHostUiEvent::PasskeyRequested");
+    host.answer_passkey(
+        popup_tid,
+        77,
+        true,
+        Some(r#"{"id":"abc","rawId":"abc","type":"public-key","response":{}}"#.to_string()),
+        None,
+        None,
+    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if recorded_passkey_answers
+            .lock()
+            .unwrap()
+            .contains(&(popup_tid, 77, true))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(recorded_passkey_answers
+        .lock()
+        .unwrap()
+        .contains(&(popup_tid, 77, true)));
+
+    // 4. PasskeyRefused captures opener_url (https://x.com/) and dismiss clears it cleanly
+    let _ = trigger_tx.send(EngineMsg::PasskeyRefused {
+        tab_id: popup_tid,
+        origin: Some("https://accounts.google.com".to_string()),
+        main_frame: true,
+        kind: "get".to_string(),
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if host.tab(popup_tid).and_then(|t| t.passkey_refused).is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let pk_ref = host
+        .tab(popup_tid)
+        .and_then(|t| t.passkey_refused)
+        .expect("passkey_refused must be populated");
+    assert_eq!(pk_ref.opener_url.as_deref(), Some("https://x.com/"));
+    host.dismiss_passkey_refused(popup_tid);
+    assert!(host.tab(popup_tid).unwrap().passkey_refused.is_none());
+
+    // 5. Page calls window.close() after gsi/transform postMessage -> EngineMsg::TabClosed
+    let _ = trigger_tx.send(EngineMsg::TabClosed { tab_id: popup_tid });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut saw_closed_by_page = false;
+    while Instant::now() < deadline {
+        let evs = host.drain_ui_events();
+        if evs.iter().any(|e| matches!(
+            e,
+            CefHostUiEvent::TabClosedByPage {
+                tab_id,
+                opener_tab_id: Some(oid),
+            } if *tab_id == popup_tid && *oid == opener_tid
+        )) {
+            saw_closed_by_page = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(saw_closed_by_page, "must emit TabClosedByPage with opener_tab_id");
+    assert!(host.tab(popup_tid).is_none());
+
+    // 6. Reload on painted tab sends HostMsg::Reload; reload on unpainted non-blank tab respawns
+    host.reload(opener_tid, false);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if !recorded_reloads.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(recorded_reloads.lock().unwrap().contains(&(opener_tid, false)));
+
+    let unpainted_tid = host.open_tab("https://x.com/home", false, false);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if host.tab(unpainted_tid).is_some_and(|t| !t.loading) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let before_opens = recorded_open_tab_ids
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|&&id| id == unpainted_tid)
+        .count();
+    host.reload(unpainted_tid, false);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        let after_opens = recorded_open_tab_ids
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|&&id| id == unpainted_tid)
+            .count();
+        if after_opens > before_opens {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let after_opens = recorded_open_tab_ids
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|&&id| id == unpainted_tid)
+        .count();
+    assert!(
+        after_opens > before_opens,
+        "reloading a non-blank tab with 0 painted frames must respawn cleanly"
+    );
+
+    drop(trigger_tx);
+    host.shutdown();
+    let _ = server_handle.join();
+}
+
 

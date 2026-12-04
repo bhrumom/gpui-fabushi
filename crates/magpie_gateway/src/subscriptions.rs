@@ -361,7 +361,7 @@ pub fn redact_oauth_error_body(raw: &str) -> String {
 
 #[derive(Debug, thiserror::Error)]
 pub enum TokenRefreshError {
-    #[error("HTTP error: {}", crate::http_proxy::format_reqwest_error_chain(.0))]
+    #[error("HTTP error: {}", crate::format_reqwest_error_chain(.0))]
     Http(#[from] reqwest::Error),
     #[error("Parse error: {0}")]
     Parse(String),
@@ -483,7 +483,43 @@ impl VertexTokenManager {
             return Ok(token);
         }
 
-        let resp = self.execute_refresh(client).await?;
+        let resp = match self.execute_refresh(client).await {
+            Ok(ok) => ok,
+            Err(TokenRefreshError::Http(first_err)) => {
+                crate::invalidate_system_proxy_cache();
+                let mut last_err = TokenRefreshError::Http(first_err);
+                let mut recovered = None;
+                if let Ok(parsed_url) = reqwest::Url::parse(&self.token_url) {
+                    let candidates = crate::resolve_proxy_route_candidates(&parsed_url);
+                    for cand in candidates.into_iter().take(4) {
+                        let retry_client = crate::build_http_client_for_route(
+                            &cand,
+                            Some(std::time::Duration::from_secs(10)),
+                            Some(std::time::Duration::from_secs(15)),
+                            true,
+                            true,
+                            None,
+                        );
+                        match self.execute_refresh(&retry_client).await {
+                            Ok(ok) => {
+                                crate::note_working_route_for_url(&parsed_url, &cand);
+                                recovered = Some(ok);
+                                break;
+                            }
+                            Err(TokenRefreshError::Http(e)) => {
+                                last_err = TokenRefreshError::Http(e);
+                            }
+                            Err(other) => return Err(other),
+                        }
+                    }
+                }
+                match recovered {
+                    Some(ok) => ok,
+                    None => return Err(last_err),
+                }
+            }
+            Err(other) => return Err(other),
+        };
         let cached = CachedVertexToken::new(resp.access_token.clone(), resp.expires_in, now_ms);
         self.set_cached_token(cached);
         Ok(resp.access_token)
@@ -782,6 +818,32 @@ impl CodexTokenManager {
         }
     }
 
+    /// Reloads a fresher `access_token` or rotated `refresh_token` written to `self.persist_path`
+    /// on disk (e.g. when the user is concurrently using the external `codex` CLI/app).
+    fn reload_from_persist_path(&self, now_ms: i64) -> Option<String> {
+        let path = self.persist_path.as_ref()?;
+        let raw = std::fs::read_to_string(path).ok()?;
+        let val: Value = serde_json::from_str(&raw).ok()?;
+        let tokens = val.get("tokens")?;
+        if let Some(disk_rt) = non_empty_str(tokens.get("refresh_token")) {
+            if let Ok(mut guard) = self.refresh_token.write() {
+                if *guard != disk_rt {
+                    *guard = disk_rt;
+                }
+            }
+        }
+        let disk_acc = non_empty_str(tokens.get("access_token"))?;
+        let exp_ms = extract_jwt_exp_ms(&disk_acc)?;
+        if exp_ms > now_ms.saturating_add(self.lead_time_ms) {
+            self.set_cached_token(CachedVertexToken {
+                access_token: disk_acc.clone(),
+                expires_at_ms: exp_ms,
+            });
+            return Some(disk_acc);
+        }
+        None
+    }
+
     pub async fn get_or_refresh_token(
         &self,
         client: &reqwest::Client,
@@ -790,7 +852,61 @@ impl CodexTokenManager {
         if let Some(token) = self.get_valid_cached_token(now_ms) {
             return Ok(token);
         }
-        let resp = self.execute_refresh(client).await?;
+        if let Some(fresh_disk_token) = self.reload_from_persist_path(now_ms) {
+            return Ok(fresh_disk_token);
+        }
+        let prev_rt = self.refresh_token();
+        let resp = match self.execute_refresh(client).await {
+            Ok(ok) => ok,
+            Err(TokenRefreshError::Http(first_err)) => {
+                crate::invalidate_system_proxy_cache();
+                let mut last_err = TokenRefreshError::Http(first_err);
+                let mut recovered = None;
+                if let Ok(parsed_url) = reqwest::Url::parse(&self.token_url) {
+                    let candidates = crate::resolve_proxy_route_candidates(&parsed_url);
+                    for cand in candidates.into_iter().take(4) {
+                        let retry_client = crate::build_http_client_for_route(
+                            &cand,
+                            Some(std::time::Duration::from_secs(10)),
+                            Some(std::time::Duration::from_secs(15)),
+                            true,
+                            true,
+                            None,
+                        );
+                        match self.execute_refresh(&retry_client).await {
+                            Ok(ok) => {
+                                crate::note_working_route_for_url(&parsed_url, &cand);
+                                recovered = Some(ok);
+                                break;
+                            }
+                            Err(TokenRefreshError::Http(e)) => {
+                                last_err = TokenRefreshError::Http(e);
+                            }
+                            Err(other) => return Err(other),
+                        }
+                    }
+                }
+                match recovered {
+                    Some(ok) => ok,
+                    None => return Err(last_err),
+                }
+            }
+            Err(TokenRefreshError::OAuth { status, body })
+                if matches!(status.as_u16(), 400 | 401) =>
+            {
+                // External Codex CLI/app may have rotated the single-use refresh_token on disk;
+                // reload `auth.json` and retry once if a fresh access or rotated refresh token appeared.
+                if let Some(fresh_disk_token) = self.reload_from_persist_path(now_ms) {
+                    return Ok(fresh_disk_token);
+                }
+                if self.refresh_token() != prev_rt {
+                    self.execute_refresh(client).await?
+                } else {
+                    return Err(TokenRefreshError::OAuth { status, body });
+                }
+            }
+            Err(other) => return Err(other),
+        };
         let expires_at_ms = extract_jwt_exp_ms(&resp.access_token)
             .unwrap_or_else(|| now_ms.saturating_add(resp.expires_in.max(60).saturating_mul(1_000)));
         self.set_cached_token(CachedVertexToken {
@@ -3727,4 +3843,70 @@ http_headers = { "x-openai-actor-authorization" = "magpie" }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[tokio::test]
+    async fn codex_token_manager_reloads_fresher_access_token_from_disk_auth_json() {
+        use base64::Engine as _;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "codex_disk_reload_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let auth_path = tmp.join("auth.json");
+
+        let make_jwt = |exp_secs: i64| -> String {
+            let hdr = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(r#"{"alg":"none","typ":"JWT"}"#);
+            let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(format!(r#"{{"exp":{exp_secs},"sub":"user_1"}}"#));
+            format!("{hdr}.{payload}.sig")
+        };
+
+        let expired_jwt = make_jwt(1_000);
+        let fresh_jwt = make_jwt(4_102_444_800); // year 2100
+
+        std::fs::write(
+            &auth_path,
+            serde_json::json!({
+                "tokens": {
+                    "access_token": expired_jwt,
+                    "refresh_token": "rt_old"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mgr = CodexTokenManager::from_auth_json_str(
+            &std::fs::read_to_string(&auth_path).unwrap(),
+        )
+        .expect("load manager")
+        .with_persist_path(&auth_path)
+        .with_token_url("http://127.0.0.1:1/unreachable");
+
+        // Simulate external `codex` CLI refreshing ~/.codex/auth.json on disk.
+        std::fs::write(
+            &auth_path,
+            serde_json::json!({
+                "tokens": {
+                    "access_token": fresh_jwt,
+                    "refresh_token": "rt_rotated_by_cli"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let client = reqwest::Client::new();
+        let got = mgr
+            .get_or_refresh_token(&client, 1_800_000_000_000)
+            .await
+            .expect("must reload fresh token from disk without hitting network");
+        assert_eq!(got, fresh_jwt);
+        assert_eq!(mgr.refresh_token(), "rt_rotated_by_cli");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
+

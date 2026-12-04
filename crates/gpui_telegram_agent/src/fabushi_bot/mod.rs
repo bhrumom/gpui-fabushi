@@ -887,6 +887,23 @@ impl FabushiBotHost {
         }
     }
 
+    /// Invalidates OS/PAC proxy caches, rebuilds HTTP connection pools, and clears stale route
+    /// cooldowns on the core engine, the active user's isolated `ProviderRouter`, and every
+    /// provisioned local bot instance.
+    pub fn refresh_http_clients(&self, user_id: Option<&str>) {
+        self.core_engine.providers().refresh_http_client();
+        if let Some(uid) = user_id.map(str::trim).filter(|s| !s.is_empty()) {
+            self.core_engine.providers_for_user(uid).refresh_http_client();
+        }
+        if let Ok(instances) = self.instances.read() {
+            for inst in instances.values() {
+                if !Arc::ptr_eq(&inst.hermes, &self.core_engine) {
+                    inst.hermes.providers().refresh_http_client();
+                }
+            }
+        }
+    }
+
     pub fn normalize_thinking_level(raw: Option<&str>) -> String {
         match raw.unwrap_or("").trim().to_ascii_lowercase().as_str() {
             "off" | "none" | "0" => "off".to_string(),

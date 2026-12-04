@@ -200,8 +200,16 @@ fn sync_magpie_app_proxy_override(cfg: Option<&ClientProxyConfig>) {
 }
 
 impl AppShell {
+    pub(crate) fn refresh_local_fabushi_http_clients(&self) {
+        if let Some(ref host) = self.bot_browser.local_fabushi {
+            let uid_str = self.session_sync.user_id.map(|u| u.to_string());
+            host.refresh_http_clients(uid_str.as_deref());
+        }
+    }
+
     pub(crate) fn sync_settings_advanced_to_active_proxy(&mut self, cx: &mut Context<Self>) {
         sync_magpie_app_proxy_override(self.client.http_client.proxy().as_ref());
+        self.refresh_local_fabushi_http_clients();
         let snapshot = active_client_proxy_snapshot(&self.client);
         restore_settings_advanced_proxy(self, snapshot, cx);
     }
@@ -1261,6 +1269,7 @@ impl AppShell {
                                     });
                                     if let Some(ref cfg) = proxy_cfg {
                                         sync_magpie_app_proxy_override(Some(cfg));
+                                        s.refresh_local_fabushi_http_clients();
                                         s.window_runtime.set_connection_status(
                                             BannerConnectionStatus::Connecting,
                                             Some(cfg.display_endpoint()),
@@ -1517,6 +1526,7 @@ impl AppShell {
                             SelectProxyOutcome::Ok => {
                                 if proxy_id == 0 {
                                     sync_magpie_app_proxy_override(None);
+                                    s.refresh_local_fabushi_http_clients();
                                     s.settings_router.update(cx, |sr, scx| {
                                         let sa = sr.ensure_advanced(scx);
                                         sa.update(scx, |sa, sa_cx| {
@@ -1535,6 +1545,7 @@ impl AppShell {
                                 } else {
                                     if let Some(ref cfg) = activated_cfg {
                                         sync_magpie_app_proxy_override(Some(cfg));
+                                        s.refresh_local_fabushi_http_clients();
                                         s.window_runtime.set_connection_status(
                                             BannerConnectionStatus::Connecting,
                                             Some(cfg.display_endpoint()),

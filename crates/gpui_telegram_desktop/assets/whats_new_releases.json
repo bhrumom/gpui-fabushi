@@ -9,8 +9,9 @@
         {
           "type": "fixed",
           "items": [
-            "多网络环境 HTTP 双栈自适应与传输自愈：在仅接管 IPv4 的 TUN 代理/VPN + 运营商双栈 IPv6 环境下默认优先使用 IPv4 并完整保留 IPv6 Happy Eyeballs 兜底（兼容纯 IPv6 与系统代理），且单次 AI/OAuth 请求在响应前遭遇网络重置时自动刷新代理缓存/连接池并执行协议族回退重试，覆盖全服务商推理、OAuth 刷新、Magpie Gateway、OpenBot Runtime 与应用自更新器。",
-            "完整暴露底层传输错误根因并优化错误卡片展示：统一沿 `reqwest::Error::source()` 展开底层原因（如 `Connection reset by peer`、DNS、TLS 证书错误）并对 URL query 敏感参数脱敏，消除重复 URL 拼接并将错误详情展开截断上限由 240 放宽至 1000 字符。",
+            "全面加固跨平台代理与多网络 HTTP 传输自愈：macOS 原生接入 `SystemConfiguration` + `CFNetwork` 解析全局代理、PAC 自动代理（如 V2rayU / Clash PAC）、Scoped VPN 与 `ExceptionsList`，桌面端自动承接 `~/.zshrc` 登录 Shell 代理并在回环探活后生效，自动将 `socks5://` 升级为代理端解析 DNS 的 `socks5h://`；同时默认启用系统原生根证书（`rustls-tls-native-roots`）、`http2`、自定义 CA 环境变量、TCP/HTTP2 心跳保活及双栈 IPv4 优先（保留 IPv6 Happy Eyeballs 兜底）。",
+            "AI/OAuth 请求自动故障切换与连接池实时刷新：代理指纹变化、应用内切换代理或点击「刷新激活」时立即刷新本地 Bot 连接池并清除冷却状态；响应前遭遇连接重置、死代理或 IPv6 异常时自动在新鲜 HTTP/1.1 + 双栈与多候选代理/直连路由间自愈重试，并避免单供应商网络抖动误冷却主模型；`CodexTokenManager` 同步支持自动从 `~/.codex/auth.json` 重载外部 `codex` CLI 已刷新的令牌。",
+            "完整暴露底层传输错误根因并优化错误卡片展示：统一沿 `reqwest::Error::source()` 展开底层原因（如 `Connection reset by peer`、DNS、TLS 证书与脱敏尝试路由）并对 URL query 敏感参数脱敏，消除重复 URL 拼接并将错误详情展开截断上限由 240 放宽至 1000 字符。",
             "内置浏览器支持 OAuth/SSO 弹窗保留 `window.opener` 与 `window.close()`、新增 macOS 原生 Passkey / Touch ID 桥接，并修复窗口从后台恢复后毛绒动态头像偶发误清理问题。"
           ]
         }
@@ -22,8 +23,9 @@
         {
           "type": "fixed",
           "items": [
-            "Adaptive dual-stack HTTP transport and automatic network recovery: defaults to IPv4-first DNS ordering while preserving full IPv6 Happy Eyeballs fallback (preventing TLS resets on IPv4-only TUN VPNs over dual-stack ISPs without breaking IPv6-only or system-proxy setups), plus single pre-response self-healing retry that refreshes OS proxy caches/pools and falls back to the alternate IP family across all AI providers, OAuth token refresh, Magpie Gateway, OpenBot Runtime, and the desktop updater.",
-            "Actionable transport error diagnostics: unwraps deduplicated `reqwest::Error::source()` chains with query-secret redaction, removes duplicated URLs in transport errors, expands network/TLS error classification keywords, and raises the expandable error-card detail limit from 240 to 1000 characters.",
+            "Hardened cross-platform proxy resolution and adaptive dual-stack HTTP transport: macOS now natively resolves global proxies, PAC auto-configuration (V2rayU / Clash PAC), scoped VPN proxies, and `ExceptionsList` via `SystemConfiguration` + `CFNetwork`; desktop launches inherit live login-shell proxies (`~/.zshrc`) after fast loopback reachability checks and upgrade `socks5://` to `socks5h://` for proxy-side DNS; enabled OS native roots (`rustls-tls-native-roots`), `http2`, custom CA env vars, TCP/HTTP2 keepalives, and IPv4-first dual-stack ordering with full IPv6 Happy Eyeballs fallback.",
+            "Automatic multi-route transport failover, live pool flushes, and Codex token sync: local bot HTTP pools and cooldowns now flush automatically on proxy fingerprint changes, in-app proxy switches, or 'Refresh & Activate'; pre-response drops, dead proxies, or IPv6 stalls recover automatically across fresh HTTP/1.1 dual-stack and alternate proxy/direct routes without falsely cooling down a single provider's primary model; `CodexTokenManager` automatically reloads fresher tokens written to `~/.codex/auth.json` by external `codex` CLI.",
+            "Actionable transport error diagnostics: unwraps deduplicated `reqwest::Error::source()` chains with query-secret and proxy-credential redaction, removes duplicated URLs in transport errors, expands network/TLS/proxy error classification keywords, and raises the expandable error-card detail limit from 240 to 1000 characters.",
             "Built-in browser now adopts OAuth/SSO `window.open` popups with preserved `window.opener`/`window.close()`, adds native macOS Passkey/Touch ID bridging, and fixes live avatar staleness pruning after returning from background/idle."
           ]
         }

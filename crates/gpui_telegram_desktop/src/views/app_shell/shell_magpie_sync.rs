@@ -2296,6 +2296,7 @@ impl AppShell {
                                 uid_str.as_deref(),
                             );
                             host.sync_all_providers();
+                            host.refresh_http_clients(uid_str.as_deref());
                         }
 
                         // Retain only verified usable local accounts after sign-in.
@@ -2650,6 +2651,7 @@ impl AppShell {
                         uid_str.as_deref(),
                     );
                     host.sync_all_providers();
+                    host.refresh_http_clients(uid_str.as_deref());
                 }
 
                 let lang = shell.active_lang_id().to_string();

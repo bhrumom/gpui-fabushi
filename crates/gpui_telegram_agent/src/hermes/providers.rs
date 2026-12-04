@@ -1266,6 +1266,7 @@ pub struct ProviderRouter {
     inner: Arc<Mutex<ProviderRouterState>>,
     route_metrics: Arc<Mutex<RouteRuntimeMetrics>>,
     http_client: Arc<std::sync::RwLock<reqwest::Client>>,
+    http_client_proxy_fp: Arc<std::sync::RwLock<String>>,
     vertex_managers: Arc<Mutex<HashMap<String, (Arc<VertexTokenManager>, bool)>>>,
     codex_managers: Arc<Mutex<HashMap<String, Arc<CodexTokenManager>>>>,
 }
@@ -1343,6 +1344,9 @@ pub fn classify_provider_auth_error_code(err_msg: &str) -> &'static str {
         || lower.contains("connection closed")
         || lower.contains("certificate")
         || lower.contains("tls")
+        || lower.contains("proxy")
+        || lower.contains("tcp connect")
+        || lower.contains("http error:")
     {
         "unreachable"
     } else if lower.contains("refresh_token_reused")
@@ -1409,6 +1413,9 @@ pub fn format_provider_unavailable_reason(provider_id: &str, err_msg: &str) -> S
         || lower.contains("connection closed")
         || lower.contains("certificate")
         || lower.contains("tls")
+        || lower.contains("proxy")
+        || lower.contains("tcp connect")
+        || lower.contains("http error:")
     {
         if is_vertex {
             return "无法连接 Google 认证服务器 (oauth2.googleapis.com)，请检查网络或代理后点击「刷新激活」".to_string();
@@ -1705,6 +1712,9 @@ impl ProviderRouter {
         );
 
         let http_client = Arc::new(std::sync::RwLock::new(Self::build_http_client()));
+        let http_client_proxy_fp = Arc::new(std::sync::RwLock::new(
+            magpie_gateway::current_proxy_fingerprint(),
+        ));
 
         Self {
             inner: Arc::new(Mutex::new(ProviderRouterState {
@@ -1726,6 +1736,7 @@ impl ProviderRouter {
             })),
             route_metrics: Arc::new(Mutex::new(RouteRuntimeMetrics::default())),
             http_client,
+            http_client_proxy_fp,
             vertex_managers: Arc::new(Mutex::new(HashMap::new())),
             codex_managers: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -1749,20 +1760,59 @@ impl ProviderRouter {
         Self::build_http_client_with_ip_preference(magpie_gateway::default_ip_preference())
     }
 
-    /// Returns a cloned handle to the current proxy-aware HTTP client.
+    /// Returns a cloned handle to the current proxy-aware HTTP client, automatically rebuilding
+    /// the connection pool whenever OS/app/shell proxy settings change at runtime (because
+    /// `hyper-util` pools connections by destination authority rather than proxy URL).
     pub fn http_client(&self) -> reqwest::Client {
+        let current_fp = magpie_gateway::current_proxy_fingerprint();
+        let needs_rebuild = {
+            let fp_guard = self
+                .http_client_proxy_fp
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            *fp_guard != current_fp
+        };
+        if needs_rebuild {
+            let fresh = Self::build_http_client();
+            *self.http_client.write().unwrap_or_else(|e| e.into_inner()) = fresh.clone();
+            *self
+                .http_client_proxy_fp
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = current_fp;
+            return fresh;
+        }
         self.http_client
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
 
-    /// Invalidates the OS system-proxy cache and rebuilds the HTTP client pool so proxy
-    /// toggles (Clash/Surge/VPN) take effect immediately without restarting the app.
-    pub fn refresh_http_client(&self) {
-        magpie_gateway::invalidate_system_proxy_cache();
+    /// Rebuilds the pooled `reqwest::Client` (evicting stale keep-alive sockets) without clearing
+    /// OS proxy or sticky-route caches.
+    pub fn refresh_http_client_pool_only(&self) {
         let fresh = Self::build_http_client();
         *self.http_client.write().unwrap_or_else(|e| e.into_inner()) = fresh;
+        *self
+            .http_client_proxy_fp
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = magpie_gateway::current_proxy_fingerprint();
+    }
+
+    /// Clears transient per-seat cooldowns and circuit-breaker rests so previously cooled models
+    /// (e.g. `gpt-6.2-sol` after a proxy toggle or sleep/wake) become immediately eligible again.
+    pub fn clear_route_cooldowns(&self) {
+        let mut m = self.route_metrics.lock().unwrap_or_else(|e| e.into_inner());
+        m.seats.clear();
+        m.circuit_breaker = magpie_gateway::CircuitBreaker::default();
+    }
+
+    /// Invalidates the OS system-proxy cache, rebuilds the HTTP client pool, and clears stale
+    /// route cooldowns so proxy toggles (Clash/V2Ray/Surge/VPN) and "Refresh & Activate" take
+    /// effect immediately without restarting the app.
+    pub fn refresh_http_client(&self) {
+        magpie_gateway::invalidate_system_proxy_cache();
+        self.refresh_http_client_pool_only();
+        self.clear_route_cooldowns();
     }
 
     /// Discovers API keys, `.env` files, and local Codex/Magpie gateways & subscriptions without hardcoding credentials.
@@ -4703,15 +4753,24 @@ impl ProviderRouter {
         }
 
         let targets_len = active_targets.len();
+        let distinct_external_providers = active_targets
+            .iter()
+            .filter(|(pid, _, _, _)| pid != "local_hermes")
+            .map(|(pid, _, _, _)| pid.as_str())
+            .collect::<std::collections::HashSet<_>>()
+            .len();
         let mut errors = Vec::new();
         let mut auth_failed_providers = std::collections::HashSet::<String>::new();
+        let mut transport_failed_providers = std::collections::HashSet::<String>::new();
         for (provider_id, model, strategy, reason) in active_targets {
             if stream_tx.as_ref().is_some_and(|tx| tx.is_closed()) {
                 return Err(ProviderError::Transport(
                     "Stream client disconnected".to_string(),
                 ));
             }
-            if auth_failed_providers.contains(&provider_id) {
+            if auth_failed_providers.contains(&provider_id)
+                || transport_failed_providers.contains(&provider_id)
+            {
                 continue;
             }
             let Some(cfg) = self
@@ -4959,7 +5018,13 @@ impl ProviderRouter {
                     if stream_tx.as_ref().is_some_and(|tx| tx.is_closed()) {
                         return Err(err);
                     }
-                    self.record_route_failure(&provider_id, &model, &err);
+                    let is_transport_err = matches!(err, ProviderError::Transport(_));
+                    if is_transport_err {
+                        transport_failed_providers.insert(provider_id.clone());
+                    }
+                    if !is_transport_err || distinct_external_providers > 1 {
+                        self.record_route_failure(&provider_id, &model, &err);
+                    }
                     if let ProviderError::Authentication(ref auth_msg) = err {
                         auth_failed_providers.insert(provider_id.clone());
                         if provider_id != "local_hermes" {
@@ -5127,6 +5192,7 @@ impl ProviderRouter {
                 Err(first_err) => {
                     !is_offline_test_mode()
                         && !magpie_gateway::is_loopback_server_url(base_url)
+                        && !first_err.to_string().contains(" (tried ")
                         && is_retryable_pre_response_network_error(first_err)
                 }
                 Ok(_) => false,
@@ -5213,7 +5279,16 @@ impl ProviderRouter {
     ) -> Result<ProviderResponse, ProviderError> {
         match cfg.api_mode {
             ApiMode::ChatCompletions => {
-                execute_chat_completions(http, cfg, base_url, api_key, request, stream_tx).await
+                execute_chat_completions(
+                    Some(self),
+                    http,
+                    cfg,
+                    base_url,
+                    api_key,
+                    request,
+                    stream_tx,
+                )
+                .await
             }
             ApiMode::CodexResponses => {
                 self.execute_codex_with_refresh(
@@ -5228,11 +5303,28 @@ impl ProviderRouter {
                 .await
             }
             ApiMode::AnthropicMessages => {
-                execute_anthropic_messages(http, cfg, base_url, api_key, request, stream_tx).await
+                execute_anthropic_messages(
+                    Some(self),
+                    http,
+                    cfg,
+                    base_url,
+                    api_key,
+                    request,
+                    stream_tx,
+                )
+                .await
             }
             ApiMode::GeminiGenerateContent => {
-                execute_gemini_generate_content(http, cfg, base_url, api_key, request, stream_tx)
-                    .await
+                execute_gemini_generate_content(
+                    Some(self),
+                    http,
+                    cfg,
+                    base_url,
+                    api_key,
+                    request,
+                    stream_tx,
+                )
+                .await
             }
             ApiMode::GoogleVertex => {
                 self.execute_google_vertex(http, cfg, base_url, api_key, request, stream_tx)
@@ -5293,6 +5385,7 @@ impl ProviderRouter {
         }
 
         let first_res = execute_codex_responses(
+            Some(self),
             http,
             cfg,
             base_url,
@@ -5307,8 +5400,9 @@ impl ProviderRouter {
                 if let Some(ref mgr) = codex_mgr {
                     mgr.invalidate_cached_token();
                     let now_retry = Utc::now().timestamp_millis();
+                    let http_retry = self.http_client();
                     let refreshed = mgr
-                        .get_or_refresh_token(http, now_retry)
+                        .get_or_refresh_token(&http_retry, now_retry)
                         .await
                         .map_err(|e| {
                             ProviderError::Authentication(format!(
@@ -5326,7 +5420,8 @@ impl ProviderRouter {
                         }
                     }
                     return execute_codex_responses(
-                        http,
+                        Some(self),
+                        &http_retry,
                         cfg,
                         base_url,
                         &refreshed,
@@ -5415,15 +5510,13 @@ impl ProviderRouter {
         let unified = provider_request_to_unified(&wire_req);
         let payload = build_gemini_generate_content_payload(&unified);
 
-        let send_vertex_request = |bearer: &str| {
-            let mut builder = http
-                .post(&url)
-                .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .bearer_auth(bearer)
-                .header("x-goog-user-project", &project);
-
+        let build_vertex_headers = |bearer: &str| {
+            let mut headers = reqwest::header::HeaderMap::new();
+            insert_http_header(&mut headers, "content-type", "application/json");
+            insert_http_header(&mut headers, "authorization", &format!("Bearer {bearer}"));
+            insert_http_header(&mut headers, "x-goog-user-project", &project);
             if request.stream {
-                builder = builder.header(reqwest::header::ACCEPT, "text/event-stream");
+                insert_http_header(&mut headers, "accept", "text/event-stream");
             }
             for (k, v) in &cfg.headers {
                 if !k.starts_with("x-adc-")
@@ -5431,19 +5524,23 @@ impl ProviderRouter {
                     && !k.starts_with("x-vertex-")
                     && !k.eq_ignore_ascii_case("x-goog-user-project")
                 {
-                    builder = builder.header(k.as_str(), v.as_str());
+                    insert_http_header(&mut headers, k, v);
                 }
             }
-            builder.json(&payload).send()
+            headers
         };
 
-        let resp = tokio::time::timeout(
-            Duration::from_secs(cfg.timeout_secs.max(5)),
-            send_vertex_request(&token),
+        let timeout = Duration::from_secs(cfg.timeout_secs.max(5));
+        let headers = build_vertex_headers(&token);
+        let resp = send_provider_http_json_with_recovery(
+            Some(self),
+            http,
+            &url,
+            &headers,
+            &payload,
+            timeout,
         )
-        .await
-        .map_err(|_| ProviderError::Transport(format!("Request to {url} timed out")))?
-        .map_err(|e| ProviderError::Transport(format_provider_http_error(&url, &e)))?;
+        .await?;
 
         let mut resp = match check_http_error(resp).await {
             Ok(r) => r,
@@ -5452,21 +5549,25 @@ impl ProviderRouter {
             {
                 if let Some(ref mgr) = token_mgr {
                     mgr.invalidate_cached_token();
+                    let http_retry = self.http_client();
                     token = mgr
-                        .get_or_refresh_token(http, Utc::now().timestamp_millis())
+                        .get_or_refresh_token(&http_retry, Utc::now().timestamp_millis())
                         .await
                         .map_err(|e| {
                             ProviderError::Authentication(format!(
                                 "Google Vertex AI OAuth token refresh failed after 401: {e}"
                             ))
                         })?;
-                    let retry_resp = tokio::time::timeout(
-                        Duration::from_secs(cfg.timeout_secs.max(5)),
-                        send_vertex_request(&token),
+                    let retry_headers = build_vertex_headers(&token);
+                    let retry_resp = send_provider_http_json_with_recovery(
+                        Some(self),
+                        &http_retry,
+                        &url,
+                        &retry_headers,
+                        &payload,
+                        timeout,
                     )
-                    .await
-                    .map_err(|_| ProviderError::Transport(format!("Request to {url} timed out")))?
-                    .map_err(|e| ProviderError::Transport(format_provider_http_error(&url, &e)))?;
+                    .await?;
                     check_http_error(retry_resp).await?
                 } else {
                     return Err(ProviderError::Authentication(msg.clone()));
@@ -7959,7 +8060,262 @@ fn prepare_wire_request(
     wire
 }
 
+fn insert_http_header(headers: &mut reqwest::header::HeaderMap, name: &str, value: &str) {
+    if let (Ok(hn), Ok(hv)) = (
+        reqwest::header::HeaderName::from_bytes(name.as_bytes()),
+        reqwest::header::HeaderValue::from_str(value),
+    ) {
+        headers.insert(hn, hv);
+    }
+}
+
+/// Sends a JSON POST request to an AI provider endpoint with automatic transport-error recovery:
+///
+/// 1. Attempt 1 uses `primary_client` (zero overhead on the happy path; HTTP 2xx/4xx/5xx responses
+///    are returned immediately without retrying here).
+/// 2. If Attempt 1 fails BEFORE receiving response headers (stale pooled socket after Mac
+///    sleep/wake or Cloudflare drop, proxy toggle/PAC switch, broken IPv6 AAAA upload stall,
+///    HTTP/2 proxy glitch, or dead HTTP proxy while SOCKS5h/Direct works), invalidates cached OS
+///    proxy state, flushes the router's connection pool, and automatically retries with fresh
+///    isolated HTTP/1.1 clients across the ordered route candidates (including alternate IPv4/IPv6
+///    family fallback on Direct).
+/// 3. Remembers any working failover route so subsequent turns succeed on Attempt 1 immediately,
+///    and surfaces the full underlying OS/TLS/DNS/proxy error cause chain with secrets redacted if
+///    all routes fail.
+async fn send_provider_http_json_with_recovery(
+    router: Option<&ProviderRouter>,
+    primary_client: &reqwest::Client,
+    url: &str,
+    headers: &reqwest::header::HeaderMap,
+    payload: &Value,
+    timeout: Duration,
+) -> Result<reqwest::Response, ProviderError> {
+    let body_bytes = serde_json::to_vec(payload)
+        .map_err(|e| ProviderError::Protocol(format!("Failed to serialize provider payload: {e}")))?;
+    let safe_url = magpie_gateway::redact_url_query_secrets(url);
+    let is_loopback = is_loopback_server_url(url);
+    let offline_test = is_offline_test_mode();
+    let parsed_url = reqwest::Url::parse(url).ok();
+
+    let first_attempt = tokio::time::timeout(
+        timeout,
+        primary_client
+            .post(url)
+            .headers(headers.clone())
+            .body(body_bytes.clone())
+            .send(),
+    )
+    .await;
+
+    let (first_was_timeout, first_cause) = match first_attempt {
+        Ok(Ok(resp)) => return Ok(resp),
+        Ok(Err(err)) => (false, magpie_gateway::format_reqwest_error_chain(&err)),
+        Err(_) => (true, "operation timed out".to_string()),
+    };
+
+    // For loopback / offline tests, avoid multiplying intentional timeout-test delays, while
+    // still recovering from a single stale/reset keep-alive socket.
+    if is_loopback || offline_test {
+        if first_was_timeout {
+            return Err(ProviderError::Transport(format!(
+                "Request to {safe_url} timed out"
+            )));
+        }
+        if let Some(r) = router {
+            r.refresh_http_client_pool_only();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let fresh = magpie_gateway::build_http_client_for_route(
+            &magpie_gateway::ProxyRouteCandidate::Direct,
+            Some(timeout.min(Duration::from_secs(5))),
+            None,
+            true,
+            true,
+            Some("hermes-rust/1.0"),
+        );
+        return match tokio::time::timeout(
+            timeout,
+            fresh
+                .post(url)
+                .headers(headers.clone())
+                .body(body_bytes)
+                .send(),
+        )
+        .await
+        {
+            Ok(Ok(resp)) => Ok(resp),
+            Ok(Err(err)) => Err(ProviderError::Transport(format_provider_http_error(url, &err))),
+            Err(_) => Err(ProviderError::Transport(format!(
+                "Request to {safe_url} timed out"
+            ))),
+        };
+    }
+
+    // External provider transport failure: invalidate OS/PAC proxy cache, flush stale router pool,
+    // and execute ordered multi-route recovery.
+    magpie_gateway::invalidate_system_proxy_cache();
+    if let Some(r) = router {
+        r.refresh_http_client_pool_only();
+    }
+
+    let candidates = parsed_url
+        .as_ref()
+        .map(magpie_gateway::resolve_proxy_route_candidates)
+        .unwrap_or_else(|| vec![magpie_gateway::ProxyRouteCandidate::Direct]);
+
+    send_provider_http_json_recovery_candidates(
+        router,
+        url,
+        parsed_url.as_ref(),
+        headers,
+        body_bytes,
+        timeout,
+        &candidates,
+        first_cause,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_provider_http_json_recovery_candidates(
+    router: Option<&ProviderRouter>,
+    url: &str,
+    parsed_url: Option<&reqwest::Url>,
+    headers: &reqwest::header::HeaderMap,
+    body_bytes: Vec<u8>,
+    timeout: Duration,
+    candidates: &[magpie_gateway::ProxyRouteCandidate],
+    initial_cause: String,
+) -> Result<reqwest::Response, ProviderError> {
+    let mut tried_labels: Vec<String> = Vec::new();
+    let mut last_cause = initial_cause;
+
+    let default_pref = magpie_gateway::default_ip_preference();
+    let alt_pref = match default_pref {
+        magpie_gateway::IpPreference::Ipv4First => magpie_gateway::IpPreference::Ipv6First,
+        magpie_gateway::IpPreference::Ipv6First | magpie_gateway::IpPreference::System => {
+            magpie_gateway::IpPreference::Ipv4First
+        }
+    };
+
+    // Build bounded recovery plan (max 4 fresh HTTP/1.1 attempts):
+    // - Primary freshly resolved route first (heals stale sockets, PAC switch, HTTP/2, IPv6 AAAA)
+    // - Up to 3 distinct alternative routes (HTTP <-> SOCKS5h <-> login-shell proxy <-> Direct)
+    // - If only Direct exists, retry once more with the alternate IP family (IPv4 <-> IPv6).
+    let mut plan: Vec<(
+        magpie_gateway::ProxyRouteCandidate,
+        magpie_gateway::IpPreference,
+        Duration,
+    )> = Vec::new();
+    for (idx, cand) in candidates.iter().take(4).enumerate() {
+        let backoff = if idx == 0 {
+            Duration::from_millis(120)
+        } else {
+            Duration::from_millis(80)
+        };
+        plan.push((cand.clone(), magpie_gateway::IpPreference::Ipv4First, backoff));
+    }
+    if plan.len() == 1 {
+        plan.push((plan[0].0.clone(), alt_pref, Duration::from_millis(250)));
+    }
+
+    let primary_candidate = candidates.first().cloned();
+    for (idx, (cand, ip_pref, backoff)) in plan.into_iter().enumerate() {
+        if !backoff.is_zero() {
+            tokio::time::sleep(backoff).await;
+        }
+        let label = cand.display_label();
+        if !tried_labels.contains(&label) {
+            tried_labels.push(label.clone());
+        }
+        let is_alt_route = primary_candidate.as_ref() != Some(&cand);
+        let connect_timeout = if is_alt_route {
+            timeout.min(Duration::from_secs(10))
+        } else {
+            timeout.min(Duration::from_secs(12))
+        };
+        let attempt_timeout = if is_alt_route {
+            timeout.min(Duration::from_secs(45))
+        } else {
+            timeout
+        };
+        let retry_client = magpie_gateway::build_http_client_for_route_with_ip_preference(
+            &cand,
+            ip_pref,
+            Some(connect_timeout),
+            None,
+            true,
+            Some("hermes-rust/1.0"),
+        );
+
+        match tokio::time::timeout(
+            attempt_timeout,
+            retry_client
+                .post(url)
+                .headers(headers.clone())
+                .body(body_bytes.clone())
+                .send(),
+        )
+        .await
+        {
+            Ok(Ok(resp)) => {
+                if let Some(pu) = parsed_url {
+                    magpie_gateway::note_working_route_for_url(pu, &cand);
+                }
+                if is_alt_route {
+                    if let Some(r) = router {
+                        r.refresh_http_client_pool_only();
+                    }
+                }
+                tracing::info!(
+                    url = %magpie_gateway::redact_url_query_secrets(url),
+                    route = %label,
+                    retry_index = idx + 1,
+                    "Provider HTTP transport recovered via fresh route"
+                );
+                return Ok(resp);
+            }
+            Ok(Err(err)) => {
+                last_cause = magpie_gateway::format_reqwest_error_chain(&err);
+                tracing::debug!(
+                    url = %magpie_gateway::redact_url_query_secrets(url),
+                    route = %label,
+                    retry_index = idx + 1,
+                    error = %last_cause,
+                    "Provider HTTP recovery attempt failed"
+                );
+            }
+            Err(_) => {
+                last_cause = "operation timed out".to_string();
+                tracing::debug!(
+                    url = %magpie_gateway::redact_url_query_secrets(url),
+                    route = %label,
+                    retry_index = idx + 1,
+                    "Provider HTTP recovery attempt timed out"
+                );
+            }
+        }
+    }
+
+    let route_suffix = if tried_labels.is_empty() {
+        String::new()
+    } else {
+        format!(" (tried {})", tried_labels.join(", "))
+    };
+    let safe_url = magpie_gateway::redact_url_query_secrets(url);
+    if last_cause.contains("for url (") {
+        Err(ProviderError::Transport(format!(
+            "HTTP request failed{route_suffix}: {last_cause}"
+        )))
+    } else {
+        Err(ProviderError::Transport(format!(
+            "HTTP request to {safe_url} failed{route_suffix}: {last_cause}"
+        )))
+    }
+}
+
 async fn execute_chat_completions(
+    router: Option<&ProviderRouter>,
     client: &reqwest::Client,
     cfg: &ProviderConfig,
     base_url: &str,
@@ -7971,28 +8327,29 @@ async fn execute_chat_completions(
     let wire_req = prepare_wire_request(cfg, base_url, api_key, request);
     let payload = build_chat_completions_payload(&wire_req);
 
-    let mut builder = client
-        .post(&url)
-        .header(reqwest::header::CONTENT_TYPE, "application/json");
+    let mut headers = reqwest::header::HeaderMap::new();
+    insert_http_header(&mut headers, "content-type", "application/json");
     if !api_key.trim().is_empty() {
-        builder = builder.bearer_auth(api_key.trim());
+        insert_http_header(&mut headers, "authorization", &format!("Bearer {}", api_key.trim()));
     }
     if request.stream {
-        builder = builder.header(reqwest::header::ACCEPT, "text/event-stream");
+        insert_http_header(&mut headers, "accept", "text/event-stream");
     }
     for (k, v) in &cfg.headers {
         if !k.starts_with("x-codex-") && !k.starts_with("x-adc-") {
-            builder = builder.header(k.as_str(), v.as_str());
+            insert_http_header(&mut headers, k, v);
         }
     }
 
-    let resp = tokio::time::timeout(
+    let resp = send_provider_http_json_with_recovery(
+        router,
+        client,
+        &url,
+        &headers,
+        &payload,
         Duration::from_secs(cfg.timeout_secs.max(5)),
-        builder.json(&payload).send(),
     )
-    .await
-    .map_err(|_| ProviderError::Transport(format!("Request to {url} timed out")))?
-    .map_err(|e| ProviderError::Transport(format_provider_http_error(&url, &e)))?;
+    .await?;
 
     let mut resp = check_http_error(resp).await?;
 
@@ -8584,6 +8941,7 @@ fn ensure_codex_payload_compat(base_url: &str, payload: &mut Value) {
 }
 
 async fn execute_codex_responses(
+    router: Option<&ProviderRouter>,
     client: &reqwest::Client,
     cfg: &ProviderConfig,
     base_url: &str,
@@ -8600,14 +8958,13 @@ async fn execute_codex_responses(
         .and_then(Value::as_bool)
         .unwrap_or(request.stream);
 
-    let mut builder = client
-        .post(&url)
-        .header(reqwest::header::CONTENT_TYPE, "application/json");
+    let mut headers = reqwest::header::HeaderMap::new();
+    insert_http_header(&mut headers, "content-type", "application/json");
     if !api_key.trim().is_empty() {
-        builder = builder.bearer_auth(api_key.trim());
+        insert_http_header(&mut headers, "authorization", &format!("Bearer {}", api_key.trim()));
     }
     if wants_stream {
-        builder = builder.header(reqwest::header::ACCEPT, "text/event-stream");
+        insert_http_header(&mut headers, "accept", "text/event-stream");
     }
     let has_originator = cfg
         .headers
@@ -8620,12 +8977,12 @@ async fn execute_codex_responses(
     if !has_originator
         && (cfg.id == "codex_oauth" || base_url.to_ascii_lowercase().contains("/backend-api/codex"))
     {
-        builder = builder.header("originator", "codex_cli_rs");
+        insert_http_header(&mut headers, "originator", "codex_cli_rs");
     }
     if !has_user_agent
         && (cfg.id == "codex_oauth" || base_url.to_ascii_lowercase().contains("/backend-api/codex"))
     {
-        builder = builder.header("User-Agent", "codex_cli_rs/0.1.0");
+        insert_http_header(&mut headers, "user-agent", "codex_cli_rs/0.1.0");
     }
     let has_account_id = cfg
         .headers
@@ -8639,22 +8996,24 @@ async fn execute_codex_responses(
             .or_else(|| cfg.headers.get("account_id").map(|s| s.as_str()))
             .or_else(|| request.metadata.get("chatgpt_account_id").and_then(Value::as_str))
         {
-            builder = builder.header("chatgpt-account-id", acct);
+            insert_http_header(&mut headers, "chatgpt-account-id", acct);
         }
     }
     for (k, v) in &cfg.headers {
         if !k.starts_with("x-codex-") && !k.starts_with("x-adc-") {
-            builder = builder.header(k.as_str(), v.as_str());
+            insert_http_header(&mut headers, k, v);
         }
     }
 
-    let resp = tokio::time::timeout(
+    let resp = send_provider_http_json_with_recovery(
+        router,
+        client,
+        &url,
+        &headers,
+        &payload,
         Duration::from_secs(cfg.timeout_secs.max(5)),
-        builder.json(&payload).send(),
     )
-    .await
-    .map_err(|_| ProviderError::Transport(format!("Request to {url} timed out")))?
-    .map_err(|e| ProviderError::Transport(format_provider_http_error(&url, &e)))?;
+    .await?;
 
     let mut resp = check_http_error(resp).await?;
 
@@ -9545,6 +9904,7 @@ pub fn parse_codex_responses_json(
 }
 
 async fn execute_anthropic_messages(
+    router: Option<&ProviderRouter>,
     client: &reqwest::Client,
     cfg: &ProviderConfig,
     base_url: &str,
@@ -9556,30 +9916,31 @@ async fn execute_anthropic_messages(
     let wire_req = prepare_wire_request(cfg, base_url, api_key, request);
     let payload = build_anthropic_messages_payload(&wire_req);
 
-    let mut builder = client
-        .post(&url)
-        .header("anthropic-version", "2023-06-01")
-        .header("anthropic-beta", "prompt-caching-2024-07-31")
-        .header(reqwest::header::CONTENT_TYPE, "application/json");
+    let mut headers = reqwest::header::HeaderMap::new();
+    insert_http_header(&mut headers, "anthropic-version", "2023-06-01");
+    insert_http_header(&mut headers, "anthropic-beta", "prompt-caching-2024-07-31");
+    insert_http_header(&mut headers, "content-type", "application/json");
     if !api_key.trim().is_empty() {
-        builder = builder.header("x-api-key", api_key.trim());
+        insert_http_header(&mut headers, "x-api-key", api_key.trim());
     }
     if request.stream {
-        builder = builder.header(reqwest::header::ACCEPT, "text/event-stream");
+        insert_http_header(&mut headers, "accept", "text/event-stream");
     }
     for (k, v) in &cfg.headers {
         if !k.starts_with("x-codex-") && !k.starts_with("x-adc-") {
-            builder = builder.header(k.as_str(), v.as_str());
+            insert_http_header(&mut headers, k, v);
         }
     }
 
-    let resp = tokio::time::timeout(
+    let resp = send_provider_http_json_with_recovery(
+        router,
+        client,
+        &url,
+        &headers,
+        &payload,
         Duration::from_secs(cfg.timeout_secs.max(5)),
-        builder.json(&payload).send(),
     )
-    .await
-    .map_err(|_| ProviderError::Transport(format!("Request to {url} timed out")))?
-    .map_err(|e| ProviderError::Transport(format_provider_http_error(&url, &e)))?;
+    .await?;
 
     let mut resp = check_http_error(resp).await?;
 
@@ -10123,6 +10484,7 @@ async fn process_gemini_sse_line(
 }
 
 async fn execute_gemini_generate_content(
+    router: Option<&ProviderRouter>,
     client: &reqwest::Client,
     cfg: &ProviderConfig,
     base_url: &str,
@@ -10159,33 +10521,34 @@ async fn execute_gemini_generate_content(
         inner_payload
     };
 
-    let mut builder = client
-        .post(&url)
-        .header(reqwest::header::CONTENT_TYPE, "application/json");
+    let mut headers = reqwest::header::HeaderMap::new();
+    insert_http_header(&mut headers, "content-type", "application/json");
     let trimmed_key = api_key.trim();
     if !trimmed_key.is_empty() {
         if is_cloudcode_pa || trimmed_key.starts_with("ya29.") {
-            builder = builder.bearer_auth(trimmed_key);
+            insert_http_header(&mut headers, "authorization", &format!("Bearer {trimmed_key}"));
         } else {
-            builder = builder.header("x-goog-api-key", trimmed_key);
+            insert_http_header(&mut headers, "x-goog-api-key", trimmed_key);
         }
     }
     if request.stream {
-        builder = builder.header(reqwest::header::ACCEPT, "text/event-stream");
+        insert_http_header(&mut headers, "accept", "text/event-stream");
     }
     for (k, v) in &cfg.headers {
         if !k.starts_with("x-codex-") && !k.starts_with("x-adc-") {
-            builder = builder.header(k.as_str(), v.as_str());
+            insert_http_header(&mut headers, k, v);
         }
     }
 
-    let resp = tokio::time::timeout(
+    let resp = send_provider_http_json_with_recovery(
+        router,
+        client,
+        &url,
+        &headers,
+        &payload,
         Duration::from_secs(cfg.timeout_secs.max(5)),
-        builder.json(&payload).send(),
     )
-    .await
-    .map_err(|_| ProviderError::Transport(format!("Request to {url} timed out")))?
-    .map_err(|e| ProviderError::Transport(format_provider_http_error(&url, &e)))?;
+    .await?;
 
     let mut resp = check_http_error(resp).await?;
 
@@ -14197,5 +14560,204 @@ http_headers = { "x-openai-actor-authorization" = "magpie", "X-Custom" = "yes" }
                 message: "unsupported model".to_string(),
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn test_codex_transport_recovers_from_dropped_first_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts_srv = Arc::clone(&attempts);
+
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let n = attempts_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                if n == 1 {
+                    // Simulate a stale keep-alive socket / abrupt peer reset before sending headers.
+                    drop(sock);
+                    continue;
+                }
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let sse_body = "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_rec\",\"model\":\"gpt-6.2-sol\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"recovered-codex-reply\"}]}],\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}}\n\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse_body.len(),
+                    sse_body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+                break;
+            }
+        });
+
+        let router = ProviderRouter::new();
+        router.set_allow_local_fallback(false);
+        let mut cfg = ProviderConfig::codex_responses(
+            "codex:recover@example.com",
+            "Codex Recover",
+            format!("http://{addr}/backend-api/codex"),
+            "gpt-6.2-sol",
+            "eyJhbGciOiJub25lIn0.eyJleHAiOjQxMDI0NDQ4MDB9.",
+        );
+        cfg.timeout_secs = 10;
+        router.register_provider(cfg);
+        router
+            .set_active("codex:recover@example.com", Some("gpt-6.2-sol"))
+            .expect("activate");
+
+        let resp = router
+            .complete(
+                ProviderRequest::new("gpt-6.2-sol", vec![ProviderChatMessage::user("ping")]),
+                None,
+            )
+            .await
+            .expect("Codex transport must self-heal when the first connection drops");
+
+        assert_eq!(resp.content, "recovered-codex-reply");
+        assert_eq!(
+            attempts.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "expected 1 failed attempt + 1 recovered fresh retry"
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_transport_recovery_fails_over_from_dead_proxy_to_working_proxy() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. Dead proxy port (immediately closed)
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.expect("dead bind");
+        let dead_addr = dead_listener.local_addr().expect("dead addr");
+        drop(dead_listener);
+
+        // 2. Working local HTTP forward proxy that serves proxied POST requests directly
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.expect("proxy bind");
+        let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
+        let proxy_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let proxy_hits_srv = Arc::clone(&proxy_hits);
+
+        let proxy_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = proxy_listener.accept().await {
+                proxy_hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"ok":true,"via":"backup-proxy"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let target_url = "http://codex-failover.invalid/backend-api/codex/responses";
+        let parsed = reqwest::Url::parse(target_url).unwrap();
+        let mut headers = reqwest::header::HeaderMap::new();
+        insert_http_header(&mut headers, "content-type", "application/json");
+        let candidates = vec![
+            magpie_gateway::ProxyRouteCandidate::Proxy(format!("http://{dead_addr}")),
+            magpie_gateway::ProxyRouteCandidate::Proxy(format!("http://{proxy_addr}")),
+        ];
+
+        let resp = send_provider_http_json_recovery_candidates(
+            None,
+            target_url,
+            Some(&parsed),
+            &headers,
+            b"{}".to_vec(),
+            Duration::from_secs(5),
+            &candidates,
+            "initial connection reset".to_string(),
+        )
+        .await
+        .expect("recovery must fail over from dead proxy to working proxy");
+
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let text = resp.text().await.expect("body");
+        assert!(text.contains("backup-proxy"), "unexpected body: {text}");
+        assert_eq!(proxy_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        magpie_gateway::invalidate_system_proxy_cache();
+        proxy_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_transport_failure_short_circuits_same_provider_without_cooling_primary_model() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let dead_addr = listener.local_addr().expect("addr");
+        drop(listener);
+
+        let router = ProviderRouter::new();
+        router.set_allow_local_fallback(false);
+        let mut cfg = ProviderConfig::codex_responses(
+            "codex:single@example.com",
+            "Codex Single",
+            format!("http://{dead_addr}/backend-api/codex"),
+            "gpt-6.2-sol",
+            "eyJhbGciOiJub25lIn0.eyJleHAiOjQxMDI0NDQ4MDB9.",
+        );
+        cfg.fallback_models = vec!["gpt-6.1-sol".to_string(), "codex-mini-latest".to_string()];
+        cfg.timeout_secs = 5;
+        router.register_provider(cfg);
+        router
+            .set_active("codex:single@example.com", Some("gpt-6.2-sol"))
+            .expect("activate");
+
+        let err1 = router
+            .complete(
+                ProviderRequest::new("gpt-6.2-sol", vec![ProviderChatMessage::user("first")]),
+                None,
+            )
+            .await
+            .expect_err("dead endpoint must error");
+        let err1_str = err1.to_string();
+        assert!(
+            err1_str.contains("gpt-6.2-sol") && !err1_str.contains("gpt-6.1-sol"),
+            "same-provider transport error must short-circuit redundant fallback models, got: {err1_str}"
+        );
+        assert!(
+            err1_str.to_ascii_lowercase().contains("refused")
+                || err1_str.to_ascii_lowercase().contains("connect"),
+            "transport error must surface concrete root cause instead of opaque URL wrapper, got: {err1_str}"
+        );
+
+        // Next user attempt must STILL try primary gpt-6.2-sol (not silently downgrade to gpt-6.1-sol).
+        let err2 = router
+            .complete(
+                ProviderRequest::new("gpt-6.2-sol", vec![ProviderChatMessage::user("second")]),
+                None,
+            )
+            .await
+            .expect_err("still dead");
+        let err2_str = err2.to_string();
+        assert!(
+            err2_str.contains("gpt-6.2-sol") && !err2_str.contains("gpt-6.1-sol"),
+            "primary model must not enter single-provider cooldown on transport failure, got: {err2_str}"
+        );
+    }
+
+    #[test]
+    fn test_classify_provider_auth_error_code_classifies_tls_and_proxy_as_unreachable() {
+        for msg in [
+            "Codex OAuth token refresh failed: HTTP error: tls handshake eof",
+            "Codex OAuth token refresh failed: HTTP error: invalid peer certificate: UnknownIssuer",
+            "Google Vertex AI OAuth token refresh failed: HTTP error: proxy connect error",
+            "Codex OAuth token refresh failed: HTTP error: broken pipe",
+        ] {
+            assert_eq!(
+                classify_provider_auth_error_code(msg),
+                "unreachable",
+                "expected unreachable classification for: {msg}"
+            );
+        }
     }
 }

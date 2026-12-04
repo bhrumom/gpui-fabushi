@@ -2695,3 +2695,142 @@ Implemented in **100% Python 3.10+ standard library** (`sys.dont_write_bytecode 
 | `TD-F71` | `CALL-007..008`, `BOT-025..027` | `BOT-012` (`EC-12`), `BOT-013` (`EC-11`), `BOT-014` | `PAIR-001` (`flow-a`), `PAIR-008` | `SCEN-003`, `SCEN-005` |
 | `TD-F72` | `PURE-001..004` | `PURE-001..004` | `PAIR-008`, `PAIR-012`, `PAIR-024` | `SCEN-008`, `SCEN-009` |
 | `TD-F73` | `PURE-005..008` | `PURE-005..009` | `PAIR-006` (`flow-f`), `PAIR-024` | `SCEN-010` |
+
+---
+
+## 14. OpenCode-Rune Absorption, Product Maturity, Paid Subscriptions & Link-Subscription 4-Tier Opaque-Box E2E Specification (`OC-F01`..`OC-F36`)
+
+> **Authoritative Scope**: Opaque-box 4-tier E2E test suite verifying 100% of the **36** `anomalyco/opencode-rune` Absorption, Product Maturity Elevation, Self-Hosted Paid Subscriptions (`Free`/`Go`/`Go Plus`/`Go Teams`/`Credits`), and OpenCode-Compatible Link-Subscription (`OC-F01`..`OC-F36`) features across `opencode_core`, `fabushi_subscription`, `magpie_gateway`, `gpui_telegram_proto`, `gpui_telegram_server` (`V51`), `gpui_telegram_client`, `gpui_telegram_agent`, and `gpui_telegram_desktop`, while preserving zero regression on tdesktop IM parity (`TD-F01`..`TD-F73`), Bluesky ATProto (`BSKY-F01`..`BSKY-F31`), Apple ContentHub, exported `pub const` layout contracts, Zero-Telegram purity, and 28/28 shard ledger closure.
+>
+> **Append-Only Preservation Invariant**: Bytes `0..152875` (`daa96e4165085964ccd552ca1d6213166e70d7a5bd43f4d3f37dc573711ce8ff`), `0..224319` (`543ac94ed88e4d1536f9e94a0e632463bb5de28300fb0f2c134196d7ccb370e9`), `0..254968` (`d7606dd498963f659307bd3d80b931193dec33de1573b31cdc481a72d0adc0ad`), and `0..299629` (`e6affc72a941411f6a98863a71caac2c7a4a99991d5f022c834b02f94dcb887c`) of `TEST_INFRA.md` are locked bit-for-bit.
+
+### 14.1 CLI Runner Contract (`scripts/run_opencode_rune_e2e.py`)
+
+Implemented in **100% Python 3.10+ standard library** (`sys.dont_write_bytecode = True`, zero external pip packages, zero Cargo builds during `--list`, `--self-audit`, or `--baseline`):
+
+| Flag | Semantics |
+|---|---|
+| `--tier <1\|2\|3\|4\|5\|all>` | Repeatable or comma-separated tier selector (default `all` = Tiers `1..4`; `5` dispatches `tests/e2e_opencode_rune/tier5_adversarial/test_*.py` via `unittest`). Invalid/empty values exit `2`. |
+| `--feature <OC-Fxx>` | Repeatable, CSV, or inclusive range (`OC-F01..OC-F13`), strictly validated against `OC-F01`..`OC-F36`. |
+| `--id <test_id>` | Repeatable or CSV exact `test_id` selector. |
+| `--filter <regex>` | Case-insensitive regex across `test_id`, `features`, `description`, `module`, and `qualname`. Empty/invalid regex exits `2`. |
+| `--mode <local\|live\|static\|all>` | Default `local` (runs `live_server`, `rust_contract`, and `static`). `static` selects `static` only; `live` selects `live_server` only. Whenever any `live_server` test is selected and neither `--server-url` nor `--spawn-server` is passed, `local`/`all` auto-discovers `GPUI_TELEGRAM_SERVER_BIN` or `target/{debug,release}/gpui_telegram_server` and **fails closed with exit `2`** if absent. |
+| `--server-url` / `--base-url` | External server URL (mutually exclusive with `--spawn-server`/`--server-bin`); probes `GET /health` before live tests (unreachable/non-200 -> exit `1`). |
+| `--spawn-server` / `--server-bin` | Explicit executable binary path (non-executable -> exit `2`); launches one shared RAII `ManagedServerProcess` torn down cleanly in `finally:`. |
+| `--startup-timeout <float>` | Server readiness deadline in seconds (default `25.0`); rejects `<= 0`, `NaN`, or `Inf` with exit `2`. |
+| `--no-cargo` | Disables Cargo execution inside `rust_contract` tests (default `False` in `--mode local`; calling `ctx.run_cargo_test()` fails closed when set). |
+| `--list` & `--json` | Lists matched tests with tier/mode/feature counts (`ZERO` Cargo); exits `0` (or `2` if `0` tests matched). |
+| `--self-audit` / `--self-test` | Runs Part A (`SA-1`..`SA-8`) + Part B empirical mutation suite (`ZERO` Cargo); exits `0` or `1`. |
+| `--baseline` | Runs all 6 non-regression baseline checks (`ZERO` Cargo); accepts `--strict-guardrails` and `--strict-dist`; exits `0` or `1`. |
+| `--all` | Runs `--baseline` followed by Tiers `1..4`. |
+| `--json-out` / `--json-report` | Writes structured JSON report on **every** exit code (`0`, `1`, `2`). |
+| `-v` / `--verbose` | Emits per-test PASS/FAIL timing, tracebacks, and detailed audit/baseline diagnostics. |
+
+**Strict Exit Codes**: `0` = all requested checks/tests passed; `1` = test failure, `--self-audit` failure, `--baseline` failure, or live server unreachable/unhealthy; `2` = CLI usage error, invalid flags/regex, `0` matched tests, or fail-closed missing server for selected `live_server` tests.
+
+### 14.2 Opaque-Box Harness, Oracles & Devbox Build Hygiene (`tests/e2e_opencode_rune/`)
+
+- **`config.py` & `registry.py`**: Centralizes `ALL_FEATURES` (`OC-F01`..`OC-F36`), `FEATURE_TITLES`, `FEATURE_MILESTONES`, `TIER_MODULES` (12 modules), `TEST_INFRA_PREFIXES` (all 4 locked byte prefixes), `TEST_READY_PREFIX_LEN`/`SHA256`/`TEST_READY_MARKER`, `TIER4_SCENARIO_IDS`, frozen `OcTestCase`, and `@oc_e2e_test` enforcing import-time ID regexes (`^T1-OCF(0[1-9]|[12][0-9]|3[0-6])-\d{2}$`, `^T2-OCF(0[1-9]|[12][0-9]|3[0-6])-\d{2}$`, `^T3-OCXF-\d{2}$` with `>= 2` features, `^T4-OCSC-\d{2}$` with `>= 3` features) and primary-feature alignment.
+- **`harness.py`**:
+  - `StdlibHttpClient`: fail-closed pure-stdlib HTTP/HTTPS client supporting `query`, `headers`, `json_body`, `raw_body`, `form_body`, `bearer_token`, `api_key`, and `post_sse()` SSE chunk parser.
+  - `StdlibWebSocketClient`: pure-stdlib RFC 6455 client (`connect`, `send_json`, `recv_json`, `recv_json_until`, `expect_closed`, `close`).
+  - `EphemeralHttpMockServer`: thread-safe `127.0.0.1:0` server recording requests and dispatching custom response callbacks for mock OAuth IdPs, `/.well-known/opencode`, BYOK upstream verification (`x-opencode-actor` JWT + spoofed header stripping), and webhook receivers.
+  - `ManagedServerProcess`: RAII temp dir isolating SQLite (`sqlite://...`) and `media/`, clearing ambient proxy vars, enforcing zero-Telegram guards (`GPUI_OFFLINE_TEST=1`, `GPUI_EXPOSE_DEBUG_OTP=false`, `SSRF_ALLOW_PRIVATE_NETS=false`, `HOST=127.0.0.1`, `PORT`, `PUBLIC_BASE_URL`), injecting deterministic webhook secrets (`STRIPE_WEBHOOK_SECRET`, `WECHAT_APIV3_KEY`, and ephemeral PKCS#8 RSA2 `ALIPAY_{PRIVATE,PUBLIC}_KEY`), polling `GET /health` + `GET /ready`, detecting Rust panic exit codes `{101,132,134,135,136,139}`, and tearing down process groups cleanly.
+  - `RunContext` (RAII `with RunContext(...) as ctx:`): provides `.http`, `.server_url`, `.temp_dir`, `.repo_root`, `.allow_cargo`, `.stripe_webhook_secret`, `.wechat_apiv3_key`, `.alipay_keys()`, `.register_user()`, `.login_user()`, `.ws_connect()`, `.start_mock_http()`, `.make_temp_git_repo()`, `.read_source_cleaned()` (strips `//`, nested `/* */`, and balanced `#[cfg(test)]` blocks), `.file_exists()`, `.assert_source_contains_all()`, `.assert_source_lacks_all()`, `.assert_file_mode_0600()`, `.run_python_script()`, and anti-vacuous `.run_cargo_test()`.
+  - **Devbox Build Hygiene inside `run_cargo_test()`**: Acquires `flock("/tmp/cargo_build.lock")`, enforces `CARGO_BUILD_JOBS=2`, sets `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=""` whenever `mold` is absent (leaving `.cargo/config.toml` untouched), compiles each test binary once via `cargo test --no-run --message-format=json` into a shared cache, runs with `--nocapture --test-threads=2`, enforces `passed >= min_passed >= 1`, `failed == 0`, `ignored == 0`, zero panic RCs, and invokes `scripts/clean_build_garbage.py` on teardown.
+- **`oracles.py`**: Pure-stdlib reference oracles for Stripe HMAC-SHA256 (`compute_stripe_signature`/`verify_stripe_signature`), RFC 7636 PKCE S256 (`compute_pkce_s256`), paste-redirect validation without wrong-state abort (`validate_pasted_oauth_redirect`), transparent credit fee (`compute_credit_fee_micros`), 3-window Go allowance + Extra Usage clamping (`evaluate_go_windows`), Markdown-safe streaming slice (`snap_markdown_stream_slice`), Code Mode flattening (`flatten_codemode_calls`), Turn TPS excluding TTFT/tool wait (`compute_turn_tps`), `BrowserPolicy` confinement (`classify_browser_policy_url`), composable `override`/`fallback` permission algebra (`evaluate_permission_policy`), 2k-line/50 KiB `ToolOutput` truncation (`truncate_tool_output`), Kahn `OverlayStack` toposort (`toposort_overlay_layers`), RFC 9449 DPoP proof structure (`build_dpop_proof_header`), and unverified compact JWS fixture builder (`build_mock_jwt_unverified`).
+
+### 14.3 `--self-audit` & `--baseline` Specifications
+
+- **`--self-audit` (`self_audit.py` + isolated `_selftest_fakes.py`, ZERO Cargo)**:
+  - **Part A (`SA-1`..`SA-8`)**:
+    - `SA-1`: `py_compile` all runner and suite `.py` files into an RAII temp dir + `discover_all_tests(require_all_modules=True)`.
+    - `SA-2`: Byte-exact verification of all 4 locked `TEST_INFRA.md` SHA-256 prefixes (`152875`, `224319`, `254968`, `299629`), §14 presence with all 36 `OC-F01`..`OC-F36` and all 18 `T4-OCSC-01`..`T4-OCSC-18` IDs, `TEST_READY.md[:80281]` lock (`06c71d65...`), and honesty gate blocking premature `OPENCODE_RUNE_E2E: READY` publication.
+    - `SA-3`: Unique `test_id`, strict regex & metadata compliance, every `def test_*` in tier modules registered, zero `skip`/`xfail`/`async`/class-scoped tests.
+    - `SA-4`: Quantitative coverage floors (`>= 414` total, Tier 1 `>= 180` with `>= 5` per feature for all 36 features, Tier 2 `>= 180` with `>= 5` per feature for all 36 features, Tier 3 `>= 36` with `>= 2` features each, Tier 4 `>= 18` with `>= 3` features each, `36/36` feature coverage).
+    - `SA-5`: Deep AST anti-stub & anti-tautology (`_eval_static_const` with constant propagation, no empty/`pass`/`...`/docstring-only bodies, no reflexive comparisons, no silent broad `except`, `>= 2` real assertions/verifiers per test with depth-3 local helper trace, zero duplicate identical normalized AST bodies across tests, zero hardcoded `"/tmp"` literals).
+    - `SA-6`: Zero mock-pass tokens, strict `_selftest_fakes` isolation to `self_audit.py`/`_selftest_fakes.py`, and mode-specific AST boundary reachability (`live_server` -> HTTP/WS/server; `rust_contract` -> Cargo/source/oracle; `static` -> workspace/baseline/oracle).
+    - `SA-7`: Runner CLI contract check (all required flags + explicit `return 0`, `return 1`, `return 2` exit paths).
+    - `SA-8`: Loopback-only `_selftest_fakes.py` check (zero external production host references).
+  - **Part B (Empirical Mutation Suite, `mutations_escaped == 0`)**: 3 loopback positive conformance probes (HTTP/SSE `usage.opencode`/Go 429, valid Stripe HMAC, RFC 6455 WS handshake/close) + 16 independent single-defect negative mutations (`MUT-01`..`MUT-16`: forged/expired Stripe sig, Go 20%/50%/100% cap bypass, Extra Usage negative balance/zero balance, paste-redirect wrong-state abort, `LineReveal` unclosed Markdown leak, `CodeModeFlattener` >10 bypass, `BrowserPolicy` `file://`/creds/traversal/DOS-device/`$HOME` escape, `PermissionPolicy` `required=True` auto-accept & `fallback` overriding `deny`, `OverlayStack` cycle, `ToolOutput` >50 KiB, `TEST_INFRA.md` prefix flip, WS bad `Sec-WebSocket-Accept`, unfinished `TurnTps`).
+- **`--baseline` (`baseline.py`, ZERO Cargo)**:
+  1. `TEST_INFRA.md` 4-prefix SHA-256 lock + `TEST_READY.md` prefix lock.
+  2. Exported `pub const` layout contracts (`NAV_RAIL_WIDTH = 52.0`, `DEFAULT_WIDTH = 288.0`, `ROW_HEIGHT = 62.0`, `DRAWER_WIDTH = 320.0`, `MSG_MIN_WIDTH = 160.0`, `MSG_MAX_WIDTH = 430.0`, `OPENBOT_PAGE_RAIL_WIDTH = 52.0`).
+  3. Zero-Telegram purity scan across non-test `crates/` Rust sources.
+  4. `scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo` (Gates 1–6.6 PASS; Gate 6.7 enforced under `--strict-dist`).
+  5. `scripts/check_opencode_guardrails.py` (executes if present; reports `pending_m1` before `OC-M1` pushes unless `--strict-guardrails` is passed).
+  6. Lean `Cargo.toml` profiles (`debug = 0`, `strip = "debuginfo"`, `incremental = false`), V1–V50 migration continuity, and zero `#![allow(dead_code|unused)]` in new crates (`opencode_core`, `fabushi_subscription`).
+
+### 14.4 Four-Tier Coverage Thresholds & Pass/Fail Semantics
+
+| Tier | Modules (`tests/e2e_opencode_rune/`) | ID Pattern | Floor | Requirement |
+|---|---|---|---:|---|
+| **Tier 1** | `tier1_core`, `tier1_billing`, `tier1_integrations`, `tier1_agent`, `tier1_desktop` | `T1-OCFxx-01..05` | `>= 180` | `>= 5` isolated feature contract tests for EVERY ONE of `OC-F01`..`OC-F36` (`36/36` features). |
+| **Tier 2** | `tier2_core`, `tier2_billing`, `tier2_integrations`, `tier2_agent`, `tier2_desktop` | `T2-OCFxx-01..05` | `>= 180` | `>= 5` boundary, negative, security, concurrency & error-handling tests for EVERY ONE of `OC-F01`..`OC-F36` (`36/36` features). |
+| **Tier 3** | `tier3_pairwise` | `T3-OCXF-01..36` | `>= 36` | Cross-feature pairwise integration flows (`>= 2` features per test, covering `36/36` features). |
+| **Tier 4** | `tier4_scenarios` | `T4-OCSC-01..18` | `>= 18` | Comprehensive real-world multi-step user & enterprise scenarios (`>= 3` features per test, covering `36/36` features). |
+| **TOTAL** | **12 Tier Modules** | All Tiers 1–4 | **`>= 414`** | **100% (`36/36`) feature coverage in ALL 4 tiers; `0` failures, `0` skips, `0` escaped mutations.** |
+
+### 14.5 Complete 36-Feature 4-Tier Traceability Matrix (`OC-F01`..`OC-F36`)
+
+| Feature | Milestone | Tier 1 (`T1-OCFxx-01..05`) | Tier 2 (`T2-OCFxx-01..05`) | Tier 3 (`T3-OCXF-*`) | Tier 4 (`T4-OCSC-*`) |
+|---|---|---|---|---|---|
+| `OC-F01` | `OC-M1` | `T1-OCF01-01..05` | `T2-OCF01-01..05` | `T3-OCXF-01`, `T3-OCXF-02`, `T3-OCXF-35` | `T4-OCSC-01`, `T4-OCSC-03`, `T4-OCSC-18` |
+| `OC-F02` | `OC-M1` | `T1-OCF02-01..05` | `T2-OCF02-01..05` | `T3-OCXF-03`, `T3-OCXF-04`, `T3-OCXF-35` | `T4-OCSC-17`, `T4-OCSC-18` |
+| `OC-F03` | `OC-M1` | `T1-OCF03-01..05` | `T2-OCF03-01..05` | `T3-OCXF-04`, `T3-OCXF-05`, `T3-OCXF-06`, `T3-OCXF-33` | `T4-OCSC-06`, `T4-OCSC-11`, `T4-OCSC-17` |
+| `OC-F04` | `OC-M1` | `T1-OCF04-01..05` | `T2-OCF04-01..05` | `T3-OCXF-07`, `T3-OCXF-08` | `T4-OCSC-16`, `T4-OCSC-17` |
+| `OC-F05` | `OC-M1` | `T1-OCF05-01..05` | `T2-OCF05-01..05` | `T3-OCXF-03`, `T3-OCXF-05` | `T4-OCSC-11`, `T4-OCSC-12`, `T4-OCSC-17` |
+| `OC-F06` | `OC-M1` | `T1-OCF06-01..05` | `T2-OCF06-01..05` | `T3-OCXF-06`, `T3-OCXF-09`, `T3-OCXF-32` | `T4-OCSC-11`, `T4-OCSC-13` |
+| `OC-F07` | `OC-M1` | `T1-OCF07-01..05` | `T2-OCF07-01..05` | `T3-OCXF-08`, `T3-OCXF-10` | `T4-OCSC-08`, `T4-OCSC-09`, `T4-OCSC-15` |
+| `OC-F08` | `OC-M2` | `T1-OCF08-01..05` | `T2-OCF08-01..05` | `T3-OCXF-01`, `T3-OCXF-11`, `T3-OCXF-13`, `T3-OCXF-36` | `T4-OCSC-01`, `T4-OCSC-02`, `T4-OCSC-03`, `T4-OCSC-04`, `T4-OCSC-05`, `T4-OCSC-18` |
+| `OC-F09` | `OC-M2` | `T1-OCF09-01..05` | `T2-OCF09-01..05` | `T3-OCXF-11`, `T3-OCXF-12`, `T3-OCXF-16` | `T4-OCSC-02`, `T4-OCSC-05` |
+| `OC-F10` | `OC-M2` | `T1-OCF10-01..05` | `T2-OCF10-01..05` | `T3-OCXF-01`, `T3-OCXF-02`, `T3-OCXF-12`, `T3-OCXF-13`, `T3-OCXF-17` | `T4-OCSC-01`, `T4-OCSC-02`, `T4-OCSC-03`, `T4-OCSC-05` |
+| `OC-F11` | `OC-M2` | `T1-OCF11-01..05` | `T2-OCF11-01..05` | `T3-OCXF-11`, `T3-OCXF-12`, `T3-OCXF-14`, `T3-OCXF-15`, `T3-OCXF-16`, `T3-OCXF-32` | `T4-OCSC-01`, `T4-OCSC-02`, `T4-OCSC-04`, `T4-OCSC-05` |
+| `OC-F12` | `OC-M2` | `T1-OCF12-01..05` | `T2-OCF12-01..05` | `T3-OCXF-13`, `T3-OCXF-14`, `T3-OCXF-15` | `T4-OCSC-04` |
+| `OC-F13` | `OC-M2` | `T1-OCF13-01..05` | `T2-OCF13-01..05` | `T3-OCXF-15`, `T3-OCXF-34` | `T4-OCSC-04` |
+| `OC-F14` | `OC-M3` | `T1-OCF14-01..05` | `T2-OCF14-01..05` | `T3-OCXF-10`, `T3-OCXF-18`, `T3-OCXF-19`, `T3-OCXF-20`, `T3-OCXF-22` | `T4-OCSC-06`, `T4-OCSC-07`, `T4-OCSC-08`, `T4-OCSC-09` |
+| `OC-F15` | `OC-M3` | `T1-OCF15-01..05` | `T2-OCF15-01..05` | `T3-OCXF-18`, `T3-OCXF-21`, `T3-OCXF-36` | `T4-OCSC-06` |
+| `OC-F16` | `OC-M3` | `T1-OCF16-01..05` | `T2-OCF16-01..05` | `T3-OCXF-19`, `T3-OCXF-21`, `T3-OCXF-36` | `T4-OCSC-07` |
+| `OC-F17` | `OC-M3` | `T1-OCF17-01..05` | `T2-OCF17-01..05` | `T3-OCXF-20`, `T3-OCXF-23`, `T3-OCXF-34` | `T4-OCSC-08` |
+| `OC-F18` | `OC-M3` | `T1-OCF18-01..05` | `T2-OCF18-01..05` | `T3-OCXF-10`, `T3-OCXF-19`, `T3-OCXF-20`, `T3-OCXF-23` | `T4-OCSC-07`, `T4-OCSC-08`, `T4-OCSC-09` |
+| `OC-F19` | `OC-M3` | `T1-OCF19-01..05` | `T2-OCF19-01..05` | `T3-OCXF-03`, `T3-OCXF-17`, `T3-OCXF-22` | `T4-OCSC-03`, `T4-OCSC-04`, `T4-OCSC-06`, `T4-OCSC-09` |
+| `OC-F20` | `OC-M4` | `T1-OCF20-01..05` | `T2-OCF20-01..05` | `T3-OCXF-24`, `T3-OCXF-25`, `T3-OCXF-30` | `T4-OCSC-10`, `T4-OCSC-11`, `T4-OCSC-15` |
+| `OC-F21` | `OC-M4` | `T1-OCF21-01..05` | `T2-OCF21-01..05` | `T3-OCXF-24`, `T3-OCXF-26` | `T4-OCSC-14` |
+| `OC-F22` | `OC-M4` | `T1-OCF22-01..05` | `T2-OCF22-01..05` | `T3-OCXF-27`, `T3-OCXF-28`, `T3-OCXF-30` | `T4-OCSC-10`, `T4-OCSC-12`, `T4-OCSC-14`, `T4-OCSC-15` |
+| `OC-F23` | `OC-M4` | `T1-OCF23-01..05` | `T2-OCF23-01..05` | `T3-OCXF-27`, `T3-OCXF-29`, `T3-OCXF-31` | `T4-OCSC-12`, `T4-OCSC-16` |
+| `OC-F24` | `OC-M4` | `T1-OCF24-01..05` | `T2-OCF24-01..05` | `T3-OCXF-09`, `T3-OCXF-26`, `T3-OCXF-29` | `T4-OCSC-12`, `T4-OCSC-13` |
+| `OC-F25` | `OC-M4` | `T1-OCF25-01..05` | `T2-OCF25-01..05` | `T3-OCXF-25`, `T3-OCXF-29` | `T4-OCSC-10` |
+| `OC-F26` | `OC-M4` | `T1-OCF26-01..05` | `T2-OCF26-01..05` | `T3-OCXF-28`, `T3-OCXF-30` | `T4-OCSC-14`, `T4-OCSC-15` |
+| `OC-F27` | `OC-M4` | `T1-OCF27-01..05` | `T2-OCF27-01..05` | `T3-OCXF-31`, `T3-OCXF-34` | `T4-OCSC-16` |
+| `OC-F28` | `OC-M5` | `T1-OCF28-01..05` | `T2-OCF28-01..05` | `T3-OCXF-18`, `T3-OCXF-21`, `T3-OCXF-22` | `T4-OCSC-06`, `T4-OCSC-07`, `T4-OCSC-08`, `T4-OCSC-09` |
+| `OC-F29` | `OC-M5` | `T1-OCF29-01..05` | `T2-OCF29-01..05` | `T3-OCXF-02`, `T3-OCXF-17` | `T4-OCSC-01`, `T4-OCSC-02`, `T4-OCSC-03`, `T4-OCSC-05` |
+| `OC-F30` | `OC-M5` | `T1-OCF30-01..05` | `T2-OCF30-01..05` | `T3-OCXF-14`, `T3-OCXF-16`, `T3-OCXF-23` | `T4-OCSC-01`, `T4-OCSC-02`, `T4-OCSC-04`, `T4-OCSC-07` |
+| `OC-F31` | `OC-M6` | `T1-OCF31-01..05` | `T2-OCF31-01..05` | `T3-OCXF-09`, `T3-OCXF-24`, `T3-OCXF-25` | `T4-OCSC-10`, `T4-OCSC-13`, `T4-OCSC-14` |
+| `OC-F32` | `OC-M6` | `T1-OCF32-01..05` | `T2-OCF32-01..05` | `T3-OCXF-04`, `T3-OCXF-06`, `T3-OCXF-32` | `T4-OCSC-10`, `T4-OCSC-11`, `T4-OCSC-13` |
+| `OC-F33` | `OC-M6` | `T1-OCF33-01..05` | `T2-OCF33-01..05` | `T3-OCXF-05`, `T3-OCXF-08`, `T3-OCXF-26`, `T3-OCXF-28` | `T4-OCSC-11`, `T4-OCSC-14`, `T4-OCSC-15` |
+| `OC-F34` | `OC-M6` | `T1-OCF34-01..05` | `T2-OCF34-01..05` | `T3-OCXF-07`, `T3-OCXF-27`, `T3-OCXF-31` | `T4-OCSC-12`, `T4-OCSC-16`, `T4-OCSC-17` |
+| `OC-F35` | `OC-M6` | `T1-OCF35-01..05` | `T2-OCF35-01..05` | `T3-OCXF-07`, `T3-OCXF-33` | `T4-OCSC-17`, `T4-OCSC-18` |
+| `OC-F36` | `OC-M1,OC-M7` | `T1-OCF36-01..05` | `T2-OCF36-01..05` | `T3-OCXF-33`, `T3-OCXF-35`, `T3-OCXF-36` | `T4-OCSC-18` |
+
+### 14.6 All 18 Tier 4 Real-World End-to-End Scenarios (`T4-OCSC-01`..`T4-OCSC-18`)
+
+| Scenario ID | Real-World End-to-End Journey | Covered Features |
+|---|---|---|
+| `T4-OCSC-01` | **Cold-Start Unpaid Onboarding -> Free Tier -> `provider.free-limit` -> Stripe Upgrade to Fabushi Go**: Fresh user starts on zero-config Free Picker, attempts illegal `is_premium` escalation (rejected), hits `provider.free-limit` (`SessionFreeLimitPanel`), completes verified Stripe HMAC-SHA256 webhook checkout, and unlocks metered Go inference. | `OC-F01`, `OC-F08`, `OC-F10`, `OC-F11`, `OC-F29`, `OC-F30` |
+| `T4-OCSC-02` | **Go 3-Window Exhaustion -> Extra Usage Credit Overflow -> Auto-Recharge & Receipt Audit**: Active Go subscriber drives rolling 5h (20%) cap into `429 provider.go-limit` (`SessionGoLimitTray`), tops up credits (`4.6% + $0.31` transparent fee), enables Extra Usage, verifies seamless `billing_source="balance"` overflow with zero-negative-balance clamping, auto-recharge trigger, and invoice receipt ledger. | `OC-F08`, `OC-F09`, `OC-F10`, `OC-F11`, `OC-F29`, `OC-F30` |
+| `T4-OCSC-03` | **Domestic China Payment Journey (Alipay RSA2 + WeChat Pay v3 + Redeem Codes)**: Authenticated user creates signed Alipay order (rejecting unauthenticated & forged callbacks), completes real PKCS#8 RSA2 & WeChat Pay v3 AEAD_AES_256_GCM replay-guarded webhooks, redeems plan-day and credit codes via Client SDK, and verifies GPUI Billing Center totals. | `OC-F01`, `OC-F08`, `OC-F10`, `OC-F19`, `OC-F29` |
+| `T4-OCSC-04` | **Enterprise Go Teams Workspace Governance**: Owner creates 2-seat-min Go Teams workspace, mints scoped personal & service-account `fb_sk_*` keys (`All`/`Restricted`/`ReadOnly`), configures overlapping 6-audience monthly USD budgets (`429 Policy budget exceeded`), routes workspace BYOK (`console-<slug>`) verifying ES256 `x-opencode-actor` JWT & JWKS (with spoofed `x-opencode-*` stripped), exports CSV usage, and inspects Usage Dialog. | `OC-F08`, `OC-F11`, `OC-F12`, `OC-F13`, `OC-F19`, `OC-F30` |
+| `T4-OCSC-05` | **Pay-with-Credit Renewal Grace Lifecycle**: Go subscriber opts into Pay-with-Credit renewal; insufficient balance transitions to `grace_retry` (+1d/+3d/+7d while keeping Go active), immediate top-up clears grace cleanly, and day-7 failure expires subscription cleanly without negative credit balance. | `OC-F08`, `OC-F09`, `OC-F10`, `OC-F11`, `OC-F29` |
+| `T4-OCSC-06` | **Remote/SSH Developer Link-Subscription Journey**: Developer connects via `ConnectMachine` to ChatGPT Token Sharing dynamic PKCE using Paste-Redirect Fallback (wrong `state` rejected while keeping attempt pending, valid URL completes), exercises Codex headless Device Flow fallback, and confirms monotonic `Attempt` fencing cancels orphaned attempts. | `OC-F03`, `OC-F14`, `OC-F15`, `OC-F19`, `OC-F28` |
+| `T4-OCSC-07` | **Multi-Provider Power User (Copilot Enterprise + Google AI Ultra DPoP + Claude Rotation)**: User links GitHub Copilot Enterprise via RFC 8628 Device Flow (`chat_enabled` verified), links Google AI Ultra via PKCE + RFC 9449 DPoP (`DPoP-Nonce` + `Date` clock-skew retry), configures Claude multi-`configDir` rotation, switches/renames/revokes accounts with fallback, and views live `provider_usage_poller` quota rings. | `OC-F14`, `OC-F16`, `OC-F18`, `OC-F28`, `OC-F30` |
+| `T4-OCSC-08` | **Enterprise `/.well-known/opencode` Discovery, Command Auth, Offline Cache & `models.dev` v2**: User adds org origin via `/.well-known/opencode`, executes command auth storing stdout as `Credential::Key`, restarts offline verifying cached manifest/config, rotates GitLab refresh token within 60s retention window, and parses `models.dev` v2 cost tiers/modalities under `0600` storage hygiene. | `OC-F07`, `OC-F14`, `OC-F17`, `OC-F18`, `OC-F28` |
+| `T4-OCSC-09` | **Cross-Process Flock Refresh & Zero-Knowledge E2EE `user_vault` Sync**: Concurrent refresh contenders coordinate via OS `flock` single-flight (double-checked re-read, 5m lead, 30s timeout), encrypt personal OAuth bundles into E2EE `user_vault` (`category="ai_oauth"`), sync to second device via Client SDK, and enforce `0600` on `.db`/`-wal`/`-shm`. | `OC-F07`, `OC-F14`, `OC-F18`, `OC-F19`, `OC-F28` |
+| `T4-OCSC-10` | **Full Coding Turn Lifecycle (Plan -> Build -> Shadow Snapshot -> LSP/Formatter -> Revert/Unrevert)**: Agent starts in `Plan` mode (edit outside plan dir returns actionable `BlockedError`), switches to `Build`, edits code captured by persistent Shadow Git Snapshot (leaving user `.git` untouched), injects stdio JSON-RPC LSP diagnostics + post-edit formatter, displays Review/Changes diff + Session HUD, and exercises Staged Revert & Unrevert. | `OC-F20`, `OC-F22`, `OC-F25`, `OC-F31`, `OC-F32` |
+| `T4-OCSC-11` | **High-Velocity Streaming & Queue Choreography**: Live turn streams through `LineReveal` Causal Adaptive Drip (Markdown-safe `snap_stream_slice` + 80ms drain) with `Follow`/`Anchored` scroll stability, `SessionRunState` (`Retry > Thinking`), Running-Work Activity Capsule, `QueueMachine` (`Enter` queue / `Alt+Enter` queue-first / `Mod+Enter` steer / `EditingWhileMutating`), urgent `WriteLane::Control` Stop, and Take-Back (`files: false`) preserving user disk edits. | `OC-F03`, `OC-F05`, `OC-F06`, `OC-F20`, `OC-F32`, `OC-F33` |
+| `T4-OCSC-12` | **Safety-Critical Agent Supervision & Doom-Loop Defense**: Layered `override`/`fallback` wildcard rules guard `.env` and `external_directory` (`fallback` never overrides `deny`), `⇧⌘A` Auto-Accept auto-approves routine calls while refusing `required: true` approvals and Forms, user rejects a dangerous action with inline guidance on `WriteLane::Control`, and Doom-Loop Detector pauses after 3 identical tool calls. | `OC-F05`, `OC-F22`, `OC-F23`, `OC-F24`, `OC-F34` |
+| `T4-OCSC-13` | **Massive Tool Output & Code Mode Workflow**: Malformed tool call repaired by `ToolInputRepair` (`bash`->`shell` + `<tool-repair>` feedback), >2k-line / >50 KiB output truncated cleanly with 7-day disk spill and stale tool-output pruning ahead of compaction, `CodeModeFlattener` flattens `<= 10` calls and early-exits `> 10` to `Script`, rendered with 128-line chunked syntax/diff, ```` ```ui ```` outline cards, and accurate Turn TPS. | `OC-F06`, `OC-F24`, `OC-F31`, `OC-F32` |
+| `T4-OCSC-14` | **Session Branching, Adaptive Export/Share, `/btw` & `/goal` Judge Loop**: User forks a session from an earlier message, exports a screenshot-heavy transcript via adaptive `200->50->10->1` shrinking on 32 MiB budget, creates a secret-redacted Share snapshot, asks an isolated `/btw` side question, and runs `/goal` autonomous judge loop (`MAX_ROUNDS=50`, `MAX_STALLS=3`, `processBoot` crash-pause guard). | `OC-F21`, `OC-F22`, `OC-F26`, `OC-F31`, `OC-F33` |
+| `T4-OCSC-15` | **Isolated Git Worktree Sprint & Crash-Safe Draft Recovery**: User creates a managed git worktree with branch search, configures layered `opencode.json(c)` + `.opencode/commands/*.md`, selects files via `@` fuzzy autocomplete, executes `!cmd` direct shell mode, verifies shadow snapshot isolation per worktree, and recovers unsent composer text from crash-safe `DraftJournal` after simulated hide/kill. | `OC-F07`, `OC-F20`, `OC-F22`, `OC-F26`, `OC-F33` |
+| `T4-OCSC-16` | **Reverse Desktop MCP & `BrowserPolicy` Confinement**: Agent invokes reverse desktop MCP tools (`open_file`, `open_diff`, `open_terminal`, `browser_*`) through `OverlayStack` & `ToolPermissionDock`; `BrowserPolicy` (`#![forbid(unsafe_code)]`) allows confined `oc-preview://` and clean `https://` while blocking raw `file://`, credentialed URLs, `%2f`/symlink/`..` traversal, Windows DOS device names (`CON`/`NUL`/`COM¹`..`LPT³`), and `$HOME` roots. | `OC-F04`, `OC-F23`, `OC-F27`, `OC-F34` |
+| `T4-OCSC-17` | **Network Instability, WS Lag Recovery & Desktop Polish**: Simulated `broadcast::RecvError::Lagged` triggers `sync_get_difference` without killing WS loop, failed HTTP send enters `DeliveryStatus::Failed` Retry, non-401 WS error (`402`/`429`) surfaces banner + active `WindowConnectingWidget` Reconnect CTA, captive-portal hijack produces typed `WireError::intercepted`, while unified `⌘K` palette, multi-theme registry, Settings reveal flash, `DialogSize` presets, and quiet `MemorySweep` stay responsive. | `OC-F02`, `OC-F03`, `OC-F04`, `OC-F05`, `OC-F34`, `OC-F35` |
+| `T4-OCSC-18` | **Whole-Workspace Zero-Regression & Guardrail Audit**: Full non-regression verification across P0 security/stability locks, V1–V51 SQLite continuity, Zero-Telegram purity, all 7 exported desktop `pub const` contracts, lean Cargo profiles, zero `#![allow(dead_code|unused)]` in new crates, `check_opencode_guardrails.py`, `TEST_INFRA.md` 4-prefix lock, and `verify_ledger_closure.py` 28/28 shard closure. | `OC-F01`, `OC-F02`, `OC-F08`, `OC-F35`, `OC-F36` |

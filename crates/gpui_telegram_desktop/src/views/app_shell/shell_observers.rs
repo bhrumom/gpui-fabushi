@@ -4,8 +4,9 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use gpui::{AsyncApp, ClipboardItem, Context, WeakEntity};
-use gpui_telegram_client::{ConnectionStatus, TelegramClient};
+use gpui::{AppContext, AsyncApp, ClipboardItem, Context, Entity, WeakEntity};
+use gpui_telegram_client::{BillingClient, ConnectionStatus, IntegrationsClient, TelegramClient};
+use gpui_telegram_proto::billing::{BillingPlanId, CheckoutRequest};
 use gpui_telegram_proto::contracts::auth::{
     TwoFactorSetRequest, UpdateProfileRequest as ProtoUpdateProfileRequest,
 };
@@ -31,6 +32,7 @@ use crate::views::global_tasks_workspace::StudioInputTarget;
 use crate::views::nav_rail::NavDestination;
 use crate::views::settings::{settings_type::SettingsSectionType, SettingsRouterEvent};
 use crate::views::shell::{toggled_language_code, ActiveWorkspacePanel, AppShell};
+use crate::views::usage_dialog::UsageDialogView;
 
 fn other_input_owns_ime(shell: &AppShell, cx: &gpui::App) -> bool {
     shell.has_active_non_composer_ime_owner(cx)
@@ -3086,43 +3088,57 @@ impl AppShell {
                     );
                     return;
                 }
-                let plan: &'static str = match months {
-                    1 => "monthly",
-                    3 => "quarterly",
-                    12 | _ => "yearly",
+                let (plan_id, rail, seat_count, currency) = self.settings_router.update(cx, |sr, scx| {
+                    let sprem = sr.ensure_premium(scx);
+                    let p = sprem.read(scx);
+                    let chosen_plan = match p.billing.selected_plan {
+                        BillingPlanId::Free => match months {
+                            12 => BillingPlanId::GoTeam,
+                            6 => BillingPlanId::GoPlus,
+                            _ => BillingPlanId::Go,
+                        },
+                        other => other,
+                    };
+                    (
+                        chosen_plan,
+                        p.billing.selected_rail,
+                        (chosen_plan == BillingPlanId::GoTeam)
+                            .then_some(p.billing.team_seat_count.max(2)),
+                        p.billing.currency.clone(),
+                    )
+                });
+                let checkout_req = CheckoutRequest {
+                    plan_id: Some(plan_id),
+                    amount_usd_micros: None,
+                    seat_count,
+                    rail,
+                    currency: Some(currency),
+                    success_url: None,
+                    cancel_url: None,
+                    idempotency_key: Some(format!("sub-{}", uuid::Uuid::new_v4())),
                 };
                 self.navigate_settings_to(SettingsSectionType::Premium, cx);
                 self.spawn_authed_shell_fut(
                     cx,
                     move |fence| async move {
-                        let order_res = fence
-                            .client
-                            .http_client
-                            .create_alipay_order(&fence.token, plan, "web")
-                            .await;
-                        let membership_res = if order_res.is_ok() {
-                            fence
-                                .client
-                                .http_client
-                                .check_membership(&fence.token)
-                                .await
-                                .ok()
-                        } else {
-                            None
-                        };
-                        (order_res, membership_res)
+                        let billing = BillingClient::new(fence.client.http_client.clone())
+                            .with_token(fence.token.clone());
+                        let order_res = billing.checkout_subscription(&checkout_req).await;
+                        let summary_opt = billing.get_summary().await.ok();
+                        (order_res, summary_opt)
                     },
-                    move |s, (order_res, membership_opt), cx| {
-                        if let Some(membership) = membership_opt {
+                    move |s, (order_res, summary_opt), cx| {
+                        if let Some(summary) = summary_opt {
+                            let is_paid = summary.plan_tier.is_go_plan();
                             s.settings_router.update(cx, |sr, scx| {
                                 let sprem = sr.ensure_premium(scx);
                                 sprem.update(scx, |p, pcx| {
-                                    p.is_premium_active = membership.is_premium;
+                                    p.sync_billing_summary(summary.clone());
                                     pcx.notify();
                                 });
                                 if let Some(sm) = sr.settings_main.clone() {
                                     sm.update(scx, |m, mcx| {
-                                        m.profile.is_premium = membership.is_premium;
+                                        m.profile.is_premium = is_paid;
                                         mcx.notify();
                                     });
                                 }
@@ -3131,14 +3147,14 @@ impl AppShell {
                         match order_res {
                             Ok(order) => {
                                 let mut opened_browser = false;
-                                if let Some(raw_url) = order.payment_url.as_deref() {
+                                if let Some(raw_url) = order.checkout_url.as_deref() {
                                     let trimmed = raw_url.trim();
                                     let lower = trimmed.to_ascii_lowercase();
-                                    if lower.starts_with("http://") || lower.starts_with("https://")
+                                    if (lower.starts_with("http://") || lower.starts_with("https://"))
+                                        && !cfg!(test)
+                                        && let Ok(validated) = crate::views::app_shell::provider_reauth::validate_external_browser_url(trimmed)
                                     {
-                                        if let Ok(validated) = crate::views::app_shell::provider_reauth::validate_external_browser_url(trimmed) {
-                                            opened_browser = crate::views::app_shell::provider_reauth::open_external_url_in_system_browser(&validated).is_ok();
-                                        }
+                                        opened_browser = crate::views::app_shell::provider_reauth::open_external_url_in_system_browser(&validated).is_ok();
                                     }
                                 }
                                 let is_zh = s.active_lang_id().starts_with("zh");
@@ -3146,23 +3162,23 @@ impl AppShell {
                                     if is_zh {
                                         format!(
                                             "已创建订阅订单 {}（{}），请在浏览器中完成支付",
-                                            order.order_id, order.plan
+                                            order.order_id, order.rail
                                         )
                                     } else {
                                         format!(
                                             "Subscription order {} ({}) opened in browser — complete checkout to activate",
-                                            order.order_id, order.plan
+                                            order.order_id, order.rail
                                         )
                                     }
                                 } else if is_zh {
                                     format!(
-                                        "已创建订阅订单 {}（{}），请完成支付后刷新会员状态",
-                                        order.order_id, order.plan
+                                        "已创建订阅订单 {}（{}），请完成支付后刷新订阅状态",
+                                        order.order_id, order.rail
                                     )
                                 } else {
                                     format!(
                                         "Subscription order {} ({}) created — complete checkout to activate",
-                                        order.order_id, order.plan
+                                        order.order_id, order.rail
                                     )
                                 };
                                 s.show_non_chat_toast(msg, 3800, cx);
@@ -3346,6 +3362,7 @@ impl AppShell {
                 } else if *sec == SettingsSectionType::AiProviders {
                     self.refresh_magpie_state(cx);
                     self.probe_provider_runtimes_and_sync(cx);
+                    self.refresh_live_integrations_catalog(cx);
                 } else if *sec == SettingsSectionType::Browser {
                     self.refresh_browser_settings_async(cx);
                 } else if *sec == SettingsSectionType::PrivacySecurity {
@@ -3354,6 +3371,8 @@ impl AppShell {
                     });
                     self.sync_vault_custody_to_settings(cx);
                     self.refresh_pending_device_sync_requests(cx);
+                } else if *sec == SettingsSectionType::Premium || *sec == SettingsSectionType::Credits {
+                    self.refresh_live_billing_center(cx);
                 }
                 cx.notify();
             }
@@ -3362,5 +3381,165 @@ impl AppShell {
             SettingsRouterEvent::OpenWhatsNew => self.open_whats_new_dialog(cx),
             SettingsRouterEvent::ShowToast(msg) => self.show_non_chat_toast(msg.clone(), 2400, cx),
         }
+    }
+
+    /// Constructs a session-authenticated typed [`BillingClient`] for live `/api/v1/billing/*` RPCs.
+    pub fn billing_client_for_session(&self) -> Option<BillingClient> {
+        let token = self.session_sync.session_token.as_ref()?.trim();
+        if token.is_empty() {
+            return None;
+        }
+        Some(BillingClient::new(self.client.http_client.clone()).with_token(token.to_string()))
+    }
+
+    /// Constructs a session-authenticated typed [`IntegrationsClient`] for live `/api/v1/integrations/*` RPCs.
+    pub fn integrations_client_for_session(&self) -> Option<IntegrationsClient> {
+        let token = self.session_sync.session_token.as_ref()?.trim();
+        if token.is_empty() {
+            return None;
+        }
+        Some(IntegrationsClient::new(self.client.http_client.clone()).with_token(token.to_string()))
+    }
+
+    /// Attaches [`IntegrationsClient`] to `SettingsAiProvidersSections` and hydrates live
+    /// `/api/v1/integrations` + `/api/v1/credentials` state for the unified Connect Provider Modal.
+    pub fn refresh_live_integrations_catalog(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.integrations_client_for_session() else {
+            return;
+        };
+        let attached = client.clone();
+        self.settings_router.update(cx, |sr, scx| {
+            let sap = sr.ensure_ai_providers(scx);
+            sap.update(scx, |ap, ap_cx| ap.set_integrations_client(attached, ap_cx));
+        });
+        self.spawn_authed_shell_fut(
+            cx,
+            move |fence| async move {
+                let ic = IntegrationsClient::new(fence.client.http_client.clone())
+                    .with_token(fence.token.clone());
+                let integrations = ic.list_integrations().await.ok().map(|r| r.integrations);
+                let credentials = ic.list_credentials(None).await.ok().map(|r| r.credentials);
+                (integrations, credentials)
+            },
+            |shell, (integ_opt, creds_opt), cx| {
+                if integ_opt.is_none() && creds_opt.is_none() {
+                    return;
+                }
+                let integrations = integ_opt.unwrap_or_default();
+                let credentials = creds_opt.unwrap_or_default();
+                shell.settings_router.update(cx, |sr, scx| {
+                    let sap = sr.ensure_ai_providers(scx);
+                    sap.update(scx, |ap, ap_cx| {
+                        ap.sync_connect_catalog(integrations, credentials, ap_cx);
+                    });
+                });
+                cx.notify();
+            },
+        );
+    }
+
+    /// Opens the unified GPUI Connect Provider Modal (`OC-F28`) with live `IntegrationsClient` wired.
+    pub fn open_connect_provider_modal(
+        &mut self,
+        initial_provider_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.navigate_settings_to(SettingsSectionType::AiProviders, cx);
+        self.refresh_live_integrations_catalog(cx);
+        self.settings_router.update(cx, |sr, scx| {
+            let sap = sr.ensure_ai_providers(scx);
+            sap.update(scx, |ap, ap_cx| {
+                ap.open_connect_modal(initial_provider_id, ap_cx);
+            });
+        });
+        cx.notify();
+    }
+
+    /// Attaches [`BillingClient`] to settings billing views and hydrates live summary, plans,
+    /// scoped API keys, and workspace budgets from `/api/v1/billing/*`.
+    pub fn refresh_live_billing_center(&mut self, cx: &mut Context<Self>) {
+        let Some(billing_client) = self.billing_client_for_session() else {
+            return;
+        };
+        let attached_for_prem = billing_client.clone();
+        let attached_for_cred = billing_client.clone();
+        self.settings_router.update(cx, |sr, scx| {
+            let sprem = sr.ensure_premium(scx);
+            sprem.update(scx, |p, _| p.attach_billing_client(attached_for_prem));
+            let scred = sr.ensure_credits(scx);
+            scred.update(scx, |c, _| c.attach_billing_client(attached_for_cred));
+        });
+        self.spawn_authed_shell_fut(
+            cx,
+            move |fence| async move {
+                let client = BillingClient::new(fence.client.http_client.clone())
+                    .with_token(fence.token.clone());
+                let summary = client.get_summary().await.ok();
+                let plans = client.get_plans().await.ok();
+                let keys = client.list_api_keys().await.ok().map(|r| r.api_keys);
+                let budgets = client.list_budgets().await.ok().map(|r| r.budgets);
+                (summary, plans, keys, budgets)
+            },
+            |shell, (summary_opt, plans_opt, keys_opt, budgets_opt), cx| {
+                shell.settings_router.update(cx, |sr, scx| {
+                    let sprem = sr.ensure_premium(scx);
+                    sprem.update(scx, |p, pcx| {
+                        if let Some(ref summary) = summary_opt {
+                            p.sync_billing_summary(summary.clone());
+                        }
+                        if let Some(ref plans) = plans_opt {
+                            p.sync_billing_plans(plans.clone());
+                        }
+                        if let Some(ref keys) = keys_opt {
+                            p.sync_api_keys(keys.clone());
+                        }
+                        if let Some(ref budgets) = budgets_opt {
+                            p.sync_budgets(budgets.clone());
+                        }
+                        pcx.notify();
+                    });
+                    let scred = sr.ensure_credits(scx);
+                    scred.update(scx, |c, ccx| {
+                        if let Some(ref summary) = summary_opt {
+                            c.sync_billing_summary(summary.clone());
+                        }
+                        ccx.notify();
+                    });
+                    if let Some(ref summary) = summary_opt
+                        && let Some(sm) = sr.settings_main.clone()
+                    {
+                        let is_paid = summary.plan_tier.is_go_plan();
+                        sm.update(scx, |m, mcx| {
+                            m.profile.is_premium = is_paid;
+                            mcx.notify();
+                        });
+                    }
+                });
+                cx.notify();
+            },
+        );
+    }
+
+    /// Instantiates a live [`UsageDialogView`] pre-populated with polled provider quota rings
+    /// and wired to [`BillingClient`] for live `/api/v1/billing/usage/limits` telemetry (`OC-F30`).
+    pub fn build_live_usage_dialog(&mut self, cx: &mut Context<Self>) -> Entity<UsageDialogView> {
+        let pal = self.theme_state.palette;
+        let lang = self.active_lang_id().to_string();
+        let billing = self.billing_client_for_session();
+        let live_rings = self
+            .openbot_workspace
+            .as_ref()
+            .map(|ws| ws.read(cx).usage_rings.clone())
+            .unwrap_or_default();
+        cx.new(|vcx| {
+            let mut view = UsageDialogView::new(pal, &lang);
+            view.open();
+            view.apply_provider_rings(live_rings);
+            if let Some(client) = billing {
+                view.attach_billing_client(client);
+                view.refresh_from_server(vcx);
+            }
+            view
+        })
     }
 }

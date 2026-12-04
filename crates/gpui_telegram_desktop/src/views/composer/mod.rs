@@ -78,3 +78,5 @@ pub mod composer_ui;
 pub mod composer_event_handlers;
 pub mod inline_bot_popup;
 pub mod clipboard_image;
+pub mod limit_tray;
+pub use limit_tray::*;

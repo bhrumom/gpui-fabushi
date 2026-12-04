@@ -209,6 +209,9 @@ use crate::theme::palette::TdesktopThemePalette;
 use crate::views::app_shell::provider_reauth::{
     classify_provider_recovery, UnavailableBadgeTone,
 };
+use crate::views::connect::{
+    ConnectModalEvent, ConnectModalOpenRequest, ConnectModalTab, ConnectProviderModal,
+};
 use crate::views::computer_workbench::render_ime_text_preview;
 use crate::views::settings::sections::openbot_providers_catalog::{
     builtin_provider_def, canonical_builtin_provider_id, format_protocol_label,
@@ -220,6 +223,7 @@ use crate::views::settings::settings_theme_ui::{
     settings_container, settings_empty_state, settings_subsection_title, settings_toggle_row,
 };
 use crate::views::stage::openbot_stage_chrome::{openbot_stage_icon, OpenBotStageIcon};
+use gpui_telegram_client::{CredentialSummaryDto, IntegrationViewDto, IntegrationsClient};
 use openbot_runtime::{
     LocalProviderPrefsStore, ProviderModelVisibilityStore, ProviderRuntimeProbeState,
     RuntimeInstallPhase,
@@ -452,6 +456,14 @@ pub struct SettingsAiProvidersSections {
     pub editor_session_gen: u64,
     pub ime_controller: Option<Entity<TextInputController>>,
     pub pending_event: Option<SettingsAiProvidersEvent>,
+
+    // Native OC-F28 Connect Provider Modal & Multi-Account Manager integration
+    pub connect_modal: Option<Entity<ConnectProviderModal>>,
+    pub connect_modal_open: bool,
+    pub connect_integrations: Vec<IntegrationViewDto>,
+    pub connect_credentials: Vec<CredentialSummaryDto>,
+    pub connect_integrations_client: Option<IntegrationsClient>,
+    pub pending_connect_open: Option<ConnectModalOpenRequest>,
 }
 
 impl SettingsAiProvidersSections {
@@ -516,6 +528,12 @@ impl SettingsAiProvidersSections {
             editor_session_gen: 0,
             ime_controller: None,
             pending_event: None,
+            connect_modal: None,
+            connect_modal_open: false,
+            connect_integrations: Vec::new(),
+            connect_credentials: Vec::new(),
+            connect_integrations_client: None,
+            pending_connect_open: None,
         }
     }
 
@@ -539,6 +557,145 @@ impl SettingsAiProvidersSections {
 
     pub fn take_event(&mut self) -> Option<SettingsAiProvidersEvent> {
         self.pending_event.take()
+    }
+
+    /// Takes any pending request to open the unified Connect Provider modal in a parent overlay.
+    pub fn take_connect_open_request(&mut self) -> Option<ConnectModalOpenRequest> {
+        self.pending_connect_open.take()
+    }
+
+    /// Injects the live [`IntegrationsClient`] powering the native Connect Provider Modal &
+    /// Multi-Account Manager (`OC-F28`), propagating to any active modal entity.
+    pub fn set_integrations_client(
+        &mut self,
+        client: IntegrationsClient,
+        cx: &mut Context<Self>,
+    ) {
+        self.connect_integrations_client = Some(client.clone());
+        if let Some(modal) = self.connect_modal.clone() {
+            modal.update(cx, |m, mcx| m.set_client(client, mcx));
+        }
+        cx.notify();
+    }
+
+    /// Synchronizes live backend integration & multi-account credential catalogs into both
+    /// `SettingsAiProvidersSections` and its embedded [`ConnectProviderModal`].
+    pub fn sync_connect_catalog(
+        &mut self,
+        integrations: Vec<IntegrationViewDto>,
+        credentials: Vec<CredentialSummaryDto>,
+        cx: &mut Context<Self>,
+    ) {
+        self.connect_integrations = integrations.clone();
+        self.connect_credentials = credentials.clone();
+        if let Some(modal) = self.connect_modal.clone() {
+            modal.update(cx, |m, mcx| {
+                m.hydrate_catalog(integrations, credentials);
+                mcx.notify();
+            });
+        }
+        cx.notify();
+    }
+
+    fn ensure_connect_modal(&mut self, cx: &mut Context<Self>) -> Entity<ConnectProviderModal> {
+        if let Some(existing) = self.connect_modal.clone() {
+            return existing;
+        }
+        let pal = self.palette;
+        let lang = self.language_id.clone();
+        let client_opt = self.connect_integrations_client.clone();
+        let integrations = self.connect_integrations.clone();
+        let credentials = self.connect_credentials.clone();
+        let modal = cx.new(move |_| {
+            let mut m = ConnectProviderModal::new(pal, &lang);
+            if let Some(c) = client_opt {
+                m = m.with_client(c);
+            }
+            if !integrations.is_empty() || !credentials.is_empty() {
+                m.hydrate_catalog(integrations, credentials);
+            }
+            m
+        });
+        cx.observe(&modal, |this, modal_ent, cx| {
+            let ev = modal_ent.update(cx, |m, _| m.take_event());
+            let (ints, creds) = {
+                let m = modal_ent.read(cx);
+                (m.integrations.clone(), m.accounts.credentials.clone())
+            };
+            if !ints.is_empty() {
+                this.connect_integrations = ints;
+            }
+            this.connect_credentials = creds;
+            if let Some(ev) = ev {
+                match ev {
+                    ConnectModalEvent::Closed => {
+                        this.connect_modal_open = false;
+                    }
+                    ConnectModalEvent::Connected { .. } | ConnectModalEvent::CredentialsChanged => {
+                        this.pending_event = Some(SettingsAiProvidersEvent::RefreshState);
+                    }
+                    ConnectModalEvent::OpenExternalUrl(url) => {
+                        this.pending_event = Some(SettingsAiProvidersEvent::OpenExternalUrl(url));
+                    }
+                    ConnectModalEvent::CopyText(txt) => {
+                        this.pending_event = Some(SettingsAiProvidersEvent::CopyText(txt));
+                    }
+                }
+                cx.notify();
+            }
+        })
+        .detach();
+        self.connect_modal = Some(modal.clone());
+        modal
+    }
+
+    /// Opens the native Connect Provider modal (optionally pre-selecting `initial_provider_id`).
+    pub fn open_connect_modal(
+        &mut self,
+        initial_provider_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_connect_modal_on_tab(initial_provider_id, ConnectModalTab::Providers, cx);
+    }
+
+    /// Opens the native Connect Provider modal on a specific tab (`Providers`, `Accounts`, or `Import`).
+    pub fn open_connect_modal_on_tab(
+        &mut self,
+        initial_provider_id: Option<String>,
+        tab: ConnectModalTab,
+        cx: &mut Context<Self>,
+    ) {
+        let modal = self.ensure_connect_modal(cx);
+        let pal = self.palette;
+        let lang = self.language_id.clone();
+        modal.update(cx, |m, mcx| {
+            m.set_palette(pal);
+            m.set_language(&lang);
+            m.open_for_provider(initial_provider_id, tab, mcx);
+        });
+        self.connect_modal_open = true;
+        cx.notify();
+    }
+
+    /// Queues a deferred request to open the Connect Provider modal on the next observer tick.
+    pub fn queue_connect_open_request(
+        &mut self,
+        initial_provider_id: Option<String>,
+        tab: ConnectModalTab,
+    ) {
+        self.pending_connect_open = Some(ConnectModalOpenRequest {
+            initial_provider_id,
+            tab,
+        });
+    }
+
+    /// Closes the embedded Connect Provider modal cleanly (cancelling any orphaned OAuth attempt).
+    pub fn close_connect_modal(&mut self, cx: &mut Context<Self>) {
+        if let Some(modal) = self.connect_modal.clone() {
+            modal.update(cx, |m, mcx| m.request_close(mcx));
+        }
+        self.connect_modal_open = false;
+        cx.notify();
     }
 
     /// Synchronizes live interactive re-authentication and per-row refresh progress from `AppShell`.
@@ -1394,7 +1551,7 @@ impl SettingsAiProvidersSections {
     }
 
     pub fn is_input_active(&self) -> bool {
-        self.active_field != AiProviderField::None
+        self.active_field != AiProviderField::None || self.connect_modal_open
     }
 
     pub fn active_field_text(&self) -> &str {
@@ -1444,6 +1601,11 @@ impl SettingsAiProvidersSections {
     }
 
     pub fn active_input_text_and_preedit(&self, cx: &App) -> (String, Option<String>) {
+        if self.connect_modal_open {
+            if let Some(ref modal) = self.connect_modal {
+                return modal.read(cx).active_input_text_and_preedit(cx);
+            }
+        }
         let committed = self.active_field_text().to_string();
         if let Some(ctrl) = self.ime_controller.as_ref() {
             ctrl.read(cx).text_and_preedit(committed)
@@ -1463,6 +1625,13 @@ impl SettingsAiProvidersSections {
     }
 
     pub fn push_input_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        if self.connect_modal_open {
+            if let Some(modal) = self.connect_modal.clone() {
+                modal.update(cx, |m, mcx| m.push_input_text(text, mcx));
+                cx.notify();
+                return;
+            }
+        }
         let allow_nl = matches!(
             self.active_field,
             AiProviderField::GroupTargets | AiProviderField::ImportText | AiProviderField::MaskPreviewText
@@ -1534,6 +1703,17 @@ impl SettingsAiProvidersSections {
         is_alt: bool,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.connect_modal_open {
+            if let Some(modal) = self.connect_modal.clone() {
+                let handled = modal.update(cx, |m, mcx| {
+                    m.handle_non_char_key(key, is_shift, is_alt, mcx)
+                });
+                if handled {
+                    cx.notify();
+                    return true;
+                }
+            }
+        }
         if !self.is_input_active() {
             return false;
         }
@@ -7614,12 +7794,14 @@ impl Render for SettingsAiProvidersSections {
                         .child(sub_title),
                 )
         } else {
+            let acct_count = self.connect_credentials.len();
             div()
                 .w_full()
                 .pb(px(2.0))
                 .flex()
                 .items_center()
                 .justify_between()
+                .gap(px(10.0))
                 .child(
                     div()
                         .text_size(px(24.0))
@@ -7627,10 +7809,155 @@ impl Render for SettingsAiProvidersSections {
                         .text_color(text_pri)
                         .child(tr_str(&lang, "服务商", "Providers")),
                 )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .id("settings-ai-multi-account-btn")
+                                .cursor_pointer()
+                                .h(px(30.0))
+                                .px(px(10.0))
+                                .rounded(px(8.0))
+                                .bg(ob.bg_control())
+                                .border_1()
+                                .border_color(ob.border_strong_hairline())
+                                .flex()
+                                .items_center()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(text_pri)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.open_connect_modal_on_tab(
+                                            None,
+                                            ConnectModalTab::Accounts,
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .child(if lang.starts_with("zh") {
+                                    format!("多账号 ({acct_count})")
+                                } else {
+                                    format!("Accounts ({acct_count})")
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("settings-ai-connect-provider-btn")
+                                .cursor_pointer()
+                                .h(px(30.0))
+                                .px(px(12.0))
+                                .rounded(px(8.0))
+                                .bg(rgb(pal.accent))
+                                .flex()
+                                .items_center()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(0xFFFFFF))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.open_connect_modal(None, cx);
+                                    }),
+                                )
+                                .child(tr_str(&lang, "+ 连接服务商", "+ Connect Provider")),
+                        ),
+                )
         };
 
-        settings_container(pal)
+        let multi_account_card = (!self.connect_credentials.is_empty()).then(|| {
+            let active_count = self.connect_credentials.iter().filter(|c| c.active).count();
+            let total_count = self.connect_credentials.len();
+            let preview_labels: Vec<String> = self
+                .connect_credentials
+                .iter()
+                .take(4)
+                .map(|c| {
+                    if c.active {
+                        format!("● {}", c.label)
+                    } else {
+                        c.label.clone()
+                    }
+                })
+                .collect();
+            div()
+                .id("settings-ai-connected-integrations-card")
+                .w_full()
+                .px(px(14.0))
+                .py(px(10.0))
+                .rounded(px(SETTINGS_CARD_RADIUS_PX))
+                .bg(Self::openbot_card_bg(pal))
+                .border_1()
+                .border_color(ob.frame_card_border())
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(text_pri)
+                                .child(if lang.starts_with("zh") {
+                                    format!(
+                                        "已连接的多账号凭据：{total_count} 个账号（{active_count} 个激活）"
+                                    )
+                                } else {
+                                    format!(
+                                        "Connected integration accounts: {total_count} ({active_count} active)"
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(text_muted)
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(preview_labels.join(" · ")),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("settings-ai-manage-accounts-cta")
+                        .cursor_pointer()
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .rounded(px(7.0))
+                        .bg(ob.bg_control())
+                        .border_1()
+                        .border_color(ob.border_strong_hairline())
+                        .text_size(px(12.0))
+                        .text_color(text_pri)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.open_connect_modal_on_tab(
+                                    None,
+                                    ConnectModalTab::Accounts,
+                                    cx,
+                                );
+                            }),
+                        )
+                        .child(tr_str(&lang, "管理账号", "Manage")),
+                )
+        });
+
+        let content = settings_container(pal)
             .child(header)
+            .when_some(multi_account_card, |col, card| col.child(card))
             .when(has_banners, |col| {
                 col.child(self.render_status_banners(pal, &lang, cx))
             })
@@ -7638,7 +7965,19 @@ impl Render for SettingsAiProvidersSections {
                 AiProvidersTab::Overview => self.render_overview_tab(pal, &lang, cx),
                 AiProvidersTab::Routing => self.render_routing_tab(pal, &lang, cx),
                 AiProvidersTab::PrivacyImport => self.render_privacy_import_tab(pal, &lang, cx),
-            })
+            });
+
+        let modal_overlay = if self.connect_modal_open {
+            self.connect_modal.clone()
+        } else {
+            None
+        };
+
+        div()
+            .relative()
+            .size_full()
+            .child(content)
+            .when_some(modal_overlay, |root, modal| root.child(modal))
     }
 }
 

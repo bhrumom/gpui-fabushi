@@ -875,7 +875,7 @@ impl SettingsRouter {
         .detach();
     }
 
-    /// Subscribes to Stars top-up and withdrawal requests from credits settings.
+    /// Subscribes to live Fabushi credit top-up, billing center events, and withdrawal requests.
     pub(super) fn observe_credits(
         ent: &Entity<SettingsCreditsSections>,
         cx: &mut Context<Self>,
@@ -883,10 +883,11 @@ impl SettingsRouter {
         cx.observe(
             ent,
             |_, sc: Entity<SettingsCreditsSections>, cx: &mut Context<SettingsRouter>| {
-                let (topup, withdraw) = sc.update(cx, |s, _| {
+                let (topup, withdraw, billing_events) = sc.update(cx, |s, _| {
                     (
                         s.pending_topup_stars.take(),
                         std::mem::take(&mut s.pending_withdraw),
+                        s.billing.drain_pending_events(),
                     )
                 });
                 if let Some(amount) = topup {
@@ -894,6 +895,17 @@ impl SettingsRouter {
                 }
                 if withdraw {
                     cx.emit(SettingsRouterEvent::WithdrawStars);
+                }
+                for ev in billing_events {
+                    match ev {
+                        crate::views::settings::sections::BillingCenterEvent::CopyToClipboard(txt) => {
+                            cx.emit(SettingsRouterEvent::CopyClipboard(txt));
+                        }
+                        crate::views::settings::sections::BillingCenterEvent::Toast(msg) => {
+                            cx.emit(SettingsRouterEvent::ShowToast(msg));
+                        }
+                        _ => {}
+                    }
                 }
             },
         )
@@ -1021,29 +1033,37 @@ impl SettingsRouter {
         .detach();
     }
 
-    /// Subscribes to Premium subscriptions and activates Premium badges across main and business sections.
+    /// Subscribes to subscription checkout intents and forwards live billing events to `AppShell`.
+    /// Never self-escalates `is_premium` client-side; server-verified billing state updates profile badges.
     pub(super) fn observe_premium(
         ent: &Entity<SettingsPremiumSections>,
         cx: &mut Context<Self>,
     ) {
         cx.observe(
             ent,
-            |router: &mut SettingsRouter,
+            |_router: &mut SettingsRouter,
              sp: Entity<SettingsPremiumSections>,
              cx: &mut Context<SettingsRouter>| {
-                if let Some(months) = sp.update(cx, |s, _| s.pending_subscribe_months.take()) {
-                    let main_ent = router.ensure_main(cx);
-                    main_ent.update(cx, |sm, sm_cx| {
-                        sm.profile.is_premium = true;
-                        sm_cx.notify();
-                    });
-                    let biz_ent = router.ensure_business(cx);
-                    biz_ent.update(cx, |sb, sb_cx| {
-                        sb.show_business();
-                        sb_cx.notify();
-                    });
+                let (months_opt, billing_events) = sp.update(cx, |s, _| {
+                    (
+                        s.pending_subscribe_months.take(),
+                        s.billing.drain_pending_events(),
+                    )
+                });
+                if let Some(months) = months_opt {
                     cx.emit(SettingsRouterEvent::ActivatePremium(months));
                     cx.notify();
+                }
+                for ev in billing_events {
+                    match ev {
+                        crate::views::settings::sections::BillingCenterEvent::CopyToClipboard(txt) => {
+                            cx.emit(SettingsRouterEvent::CopyClipboard(txt));
+                        }
+                        crate::views::settings::sections::BillingCenterEvent::Toast(msg) => {
+                            cx.emit(SettingsRouterEvent::ShowToast(msg));
+                        }
+                        _ => {}
+                    }
                 }
             },
         )
@@ -1091,7 +1111,14 @@ impl SettingsRouter {
             |router: &mut SettingsRouter,
              ap: Entity<SettingsAiProvidersSections>,
              cx: &mut Context<SettingsRouter>| {
-                let ev = ap.update(cx, |s, _| s.take_event());
+                let (ev, connect_req) = ap.update(cx, |s, _| {
+                    (s.take_event(), s.take_connect_open_request())
+                });
+                if let Some(req) = connect_req {
+                    ap.update(cx, |s, scx| {
+                        s.open_connect_modal_on_tab(req.initial_provider_id, req.tab, scx);
+                    });
+                }
                 router.sync_active_input_key(cx);
                 if let Some(ev) = ev {
                     cx.emit(SettingsRouterEvent::AiProviders(ev));

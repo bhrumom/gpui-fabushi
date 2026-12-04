@@ -1,27 +1,43 @@
-//! OpenBot-aligned interactive Provider Re-Login, Native Codex OAuth PKCE Loopback Server,
-//! and Managed CLI Browser Authentication Launcher.
+//! Native in-app Provider Re-Authentication via `IntegrationsClient` and direct OAuth2 PKCE /
+//! RFC 8628 Device Code / RFC 9449 DPoP flows (`OC-F28`), with zero forced external CLI shell-outs.
 //!
-//! Covers every provider category with zero dead ends:
+//! Covers every provider category natively:
 //! - **Codex / ChatGPT (`codex_chatgpt`)**: Native in-app OAuth2 PKCE S256 loopback callback server
-//!   (mirroring `inherited/codex-rs/login/src/server.rs` on `127.0.0.1:1455` with `1457` fallback),
-//!   opening the system browser directly and persisting refreshed tokens atomically to
-//!   `~/.codex/auth.json` (`0600`), with automatic fallback to `codex login` CLI when ports are busy.
-//! - **Google Vertex AI (`google_vertex`)**: Non-blocking managed `gcloud auth application-default login`
-//!   launcher (opens Google OAuth consent in browser and updates `application_default_credentials.json`).
-//! - **Claude Code (`claude_code`)**: Managed `claude auth login` launcher.
-//! - **GitHub Copilot (`github_copilot`)**: Managed `gh auth login --web` launcher.
+//!   on `127.0.0.1:1455` (fallback `1457`), opening the system browser directly and persisting
+//!   refreshed tokens atomically to `~/.codex/auth.json` (`0600`).
+//! - **Anthropic Claude (`claude_code`)**: Native in-app OAuth2 PKCE S256 loopback flow via
+//!   `magpie_gateway::oauth::build_anthropic_oauth_authorize_url` or `IntegrationsClient::start_oauth`.
+//! - **GitHub Copilot (`github_copilot`)**: Native in-app RFC 8628 Device Flow via
+//!   `magpie_gateway::oauth::{start_device_authorization, poll_device_token_once, verify_copilot_entitlement}`.
+//! - **Google AI Ultra / Vertex / Gemini**: Native in-app OAuth2 PKCE S256 + RFC 9449 ES256 DPoP
+//!   loopback flow (or `IntegrationsClient` `google-ai-plan`).
+//! - **xAI SuperGrok / Fabushi Cloud / OpenCode Go**: Native RFC 8628 Device Flow via
+//!   `IntegrationsClient` or direct device authorization endpoints.
 //! - **API Key / Local Providers**: Semantic recovery classification (`更新密钥` / `重试激活` / `刷新激活`).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::Duration;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
+use gpui_telegram_client::{
+    AttemptStateDto, IntegrationsClient, StartOAuthRequest, StartOAuthResponse,
+};
+use magpie_gateway::oauth::{
+    build_anthropic_oauth_authorize_url, build_google_ai_plan_authorize_url,
+    generate_oauth_state as generate_gateway_oauth_state, poll_device_token_once,
+    start_device_authorization, start_loopback_listener, verify_copilot_entitlement,
+    DeviceAuthRequest, DeviceCodeResponse, DeviceTokenPollOutcome, DpopKeyPair,
+    LoopbackBindOptions, PastedRedirectOutcome, PkceChallenge, ANTHROPIC_OAUTH_TOKEN_URL,
+    FABUSHI_CLI_CLIENT_ID, GITHUB_ACCESS_TOKEN_URL, GITHUB_API_BASE_URL, GITHUB_COPILOT_CLIENT_ID,
+    GITHUB_DEVICE_CODE_URL, GOOGLE_OAUTH_TOKEN_URL, OPENCODE_CLI_CLIENT_ID,
+    OPENCODE_CONSOLE_DEFAULT_URL, XAI_DEVICE_CODE_URL, XAI_DEVICE_SCOPE, XAI_TOKEN_URL,
+};
 use magpie_gateway::{
     persist_codex_auth_json, SubscriptionKind, DEFAULT_CODEX_CLIENT_ID,
 };
+use opencode_core::enforce_owner_only_0600;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -32,6 +48,9 @@ pub const DEFAULT_CODEX_ISSUER: &str = "https://auth.openai.com";
 pub const CODEX_DEFAULT_CALLBACK_PORT: u16 = 1455;
 pub const CODEX_FALLBACK_CALLBACK_PORT: u16 = 1457;
 const DEFAULT_REAUTH_TIMEOUT_SECS: u64 = 300;
+const DEFAULT_CLAUDE_OAUTH_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
+const DEFAULT_GOOGLE_OAUTH_CLIENT_ID: &str = "fabushi-opencode-desktop";
+const DEFAULT_XAI_DEVICE_CLIENT_ID: &str = "fabushi-opencode-cli";
 
 /// Visual tone for an unavailable/expired provider status badge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -178,6 +197,9 @@ pub fn classify_provider_recovery(
                 | SubscriptionKind::GitHubCopilot
                 | SubscriptionKind::GeminiCodeAssist
                 | SubscriptionKind::Antigravity
+                | SubscriptionKind::GrokSuperGrok
+                | SubscriptionKind::FabushiCloud
+                | SubscriptionKind::OpenCodeGo
         )
     );
     let cli_command_hint = sub_kind.and_then(cli_relogin_command_for_kind);
@@ -855,106 +877,662 @@ pub async fn run_codex_pkce_oauth_login(
     }
 }
 
-async fn run_managed_cli_login(
+/// Maps a [`SubscriptionKind`] to its canonical OpenCode v2 `(integration_id, method_id)` pair
+/// for [`IntegrationsClient`] OAuth / Device Flow initiation.
+pub fn native_integration_for_subscription_kind(kind: SubscriptionKind) -> (&'static str, &'static str) {
+    match kind {
+        SubscriptionKind::CodexChatGpt => ("openai", "chatgpt-browser"),
+        SubscriptionKind::ClaudeCode => ("anthropic", "claude-oauth"),
+        SubscriptionKind::GitHubCopilot => ("github-copilot", "device"),
+        SubscriptionKind::GoogleVertex
+        | SubscriptionKind::GeminiCodeAssist
+        | SubscriptionKind::Antigravity => ("google-ai-plan", "google"),
+        SubscriptionKind::GrokSuperGrok => ("xai", "device"),
+        SubscriptionKind::FabushiCloud => ("fabushi", "device"),
+        SubscriptionKind::OpenCodeGo => ("opencode-go", "device"),
+    }
+}
+
+/// Runs native in-app OAuth / Device Flow re-authentication through [`IntegrationsClient`]
+/// (`/api/v1/integrations/{id}/connect/oauth`), opening the authorize/verification URL in the
+/// system browser, polling until completion, and cancelling cleanly if `cancel_rx` fires.
+pub async fn run_integrations_client_oauth_reauth(
+    client: &IntegrationsClient,
     kind: SubscriptionKind,
-    binary: &str,
-    explicit_bin: Option<&Path>,
-    args: &[&str],
-    extra_envs: &[(&str, String)],
-    command_hint: &str,
+    method_override: Option<&str>,
+    mut cancel_rx: watch::Receiver<bool>,
+    on_oauth_started: Option<Box<dyn FnOnce(StartOAuthResponse) + Send>>,
+) -> Result<ReauthSuccess, ReauthError> {
+    if *cancel_rx.borrow() {
+        return Err(ReauthError::Cancelled);
+    }
+    let (integration_id, default_method) = native_integration_for_subscription_kind(kind);
+    let method_id = method_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_method);
+
+    let started = client
+        .start_oauth(
+            integration_id,
+            &StartOAuthRequest {
+                method_id: Some(method_id.to_string()),
+                activate: Some(true),
+                start_loopback: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .map_err(|e| ReauthError::Failed(format!("发起 {integration_id} OAuth 失败: {e}")))?;
+
+    let attempt_id = started.attempt_id.clone();
+    let launch_url = if !started.authorize_url.is_empty() {
+        started.authorize_url.clone()
+    } else if !started.url.is_empty() {
+        started.url.clone()
+    } else {
+        started.verification_uri.clone().unwrap_or_default()
+    };
+
+    if let Some(cb) = on_oauth_started {
+        cb(started.clone());
+    }
+    if !launch_url.is_empty() {
+        let _ = open_external_url_in_system_browser(&launch_url);
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(DEFAULT_REAUTH_TIMEOUT_SECS);
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            let _ = client.cancel_oauth(integration_id, &attempt_id).await;
+            return Err(ReauthError::TimedOut);
+        }
+        tokio::select! {
+            _ = cancel_rx.changed() => {
+                if *cancel_rx.borrow() {
+                    let _ = client.cancel_oauth(integration_id, &attempt_id).await;
+                    return Err(ReauthError::Cancelled);
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(1500)) => {}
+        }
+
+        let polled = client
+            .poll_oauth(integration_id, &attempt_id)
+            .await
+            .map_err(|e| ReauthError::Failed(format!("轮询 {integration_id} OAuth 状态失败: {e}")))?;
+        match polled.status {
+            AttemptStateDto::Pending => continue,
+            AttemptStateDto::Complete => {
+                return Ok(ReauthSuccess {
+                    kind,
+                    auth_file_path: None,
+                    detail_zh: format!("{} 原生 OAuth 登录成功", kind.display_name()),
+                    detail_en: format!("{} native OAuth sign-in completed", kind.display_name()),
+                });
+            }
+            AttemptStateDto::Expired => return Err(ReauthError::TimedOut),
+            AttemptStateDto::Failed => {
+                return Err(ReauthError::Failed(
+                    polled
+                        .message
+                        .unwrap_or_else(|| format!("{} OAuth 授权失败", kind.display_name())),
+                ));
+            }
+        }
+    }
+}
+
+fn persist_private_oauth_json(path: &Path, payload: &serde_json::Value) -> Result<PathBuf, ReauthError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| ReauthError::Failed(format!("创建凭据目录失败: {e}")))?;
+    }
+    let body = serde_json::to_string_pretty(payload)
+        .map_err(|e| ReauthError::Failed(format!("序列化凭据失败: {e}")))?;
+    std::fs::write(path, body)
+        .map_err(|e| ReauthError::Failed(format!("写入凭据文件失败: {e}")))?;
+    let _ = enforce_owner_only_0600(path);
+    Ok(path.to_path_buf())
+}
+
+/// Options for native in-app Claude OAuth2 PKCE loopback login (zero external `claude` CLI spawn).
+#[derive(Debug, Clone)]
+pub struct ClaudePkceLoginOptions {
+    pub config_dir: PathBuf,
+    pub client_id: String,
+    pub token_endpoint: String,
+    pub open_browser: bool,
+    pub timeout: Duration,
+}
+
+impl ClaudePkceLoginOptions {
+    pub fn default_for_dir(dir: &Path) -> Self {
+        Self {
+            config_dir: dir.to_path_buf(),
+            client_id: std::env::var("ANTHROPIC_OAUTH_CLIENT_ID")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_CLAUDE_OAUTH_CLIENT_ID.to_string()),
+            token_endpoint: ANTHROPIC_OAUTH_TOKEN_URL.to_string(),
+            open_browser: true,
+            timeout: Duration::from_secs(DEFAULT_REAUTH_TIMEOUT_SECS),
+        }
+    }
+}
+
+/// Runs native in-app Claude OAuth2 PKCE S256 loopback authentication without spawning `claude` CLI.
+pub async fn run_claude_pkce_oauth_login(
+    opts: ClaudePkceLoginOptions,
+    mut cancel_rx: watch::Receiver<bool>,
+    on_authorize_url: Option<Box<dyn FnOnce(u16, String) + Send>>,
+) -> Result<ReauthSuccess, ReauthError> {
+    if *cancel_rx.borrow() {
+        return Err(ReauthError::Cancelled);
+    }
+    let pkce = PkceChallenge::generate()
+        .map_err(|e| ReauthError::Failed(format!("生成 Claude PKCE 失败: {e}")))?;
+    let state = generate_gateway_oauth_state()
+        .map_err(|e| ReauthError::Failed(format!("生成 Claude OAuth state 失败: {e}")))?;
+
+    let mut loopback = start_loopback_listener(
+        state.clone(),
+        LoopbackBindOptions {
+            preferred_port: Some(0),
+            fallback_port: None,
+            callback_path: "/callback".to_string(),
+            cancel_existing_on_busy: false,
+            max_retries: 1,
+            retry_delay_ms: 100,
+            enable_fragment_bootstrap: false,
+        },
+    )
+    .await
+    .map_err(|e| ReauthError::Failed(format!("启动 Claude OAuth 本地回调服务失败: {e}")))?;
+
+    let auth_url = build_anthropic_oauth_authorize_url(
+        &opts.client_id,
+        &loopback.redirect_uri,
+        &pkce,
+        &state,
+    )
+    .map_err(|e| ReauthError::Failed(format!("构造 Claude OAuth 授权地址失败: {e}")))?;
+
+    if let Some(cb) = on_authorize_url {
+        cb(loopback.local_addr.port(), auth_url.clone());
+    }
+    if opts.open_browser {
+        open_external_url_in_system_browser(&auth_url).map_err(ReauthError::Failed)?;
+    }
+
+    let Some(cb_rx) = loopback.callback_rx.take() else {
+        loopback.cancel();
+        return Err(ReauthError::Failed("Claude OAuth 回调通道不可用".to_string()));
+    };
+
+    let payload = tokio::select! {
+        _ = cancel_rx.changed() => {
+            loopback.cancel();
+            return Err(ReauthError::Cancelled);
+        }
+        _ = tokio::time::sleep(opts.timeout) => {
+            loopback.cancel();
+            return Err(ReauthError::TimedOut);
+        }
+        res = cb_rx => {
+            res.map_err(|_| ReauthError::Cancelled)?
+        }
+    };
+
+    let code = match payload.outcome {
+        PastedRedirectOutcome::Code(c) => c,
+        PastedRedirectOutcome::ProviderError { error, description } => {
+            return Err(ReauthError::Failed(format!(
+                "Claude OAuth 授权失败: {}",
+                description.unwrap_or(error)
+            )));
+        }
+        PastedRedirectOutcome::ImplicitToken { .. } => {
+            return Err(ReauthError::Failed(
+                "Claude OAuth 回调未返回授权码".to_string(),
+            ));
+        }
+    };
+
+    let http = magpie_gateway::build_proxy_aware_http_client(
+        Some(Duration::from_secs(10)),
+        Some(Duration::from_secs(20)),
+    );
+    let body = serde_json::json!({
+        "grant_type": "authorization_code",
+        "code": code,
+        "state": state,
+        "client_id": opts.client_id,
+        "redirect_uri": loopback.redirect_uri,
+        "code_verifier": pkce.verifier,
+    });
+    let resp = http
+        .post(&opts.token_endpoint)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| ReauthError::Failed(format!("Claude 令牌交换网络错误: {e}")))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let raw = resp.text().await.unwrap_or_default();
+        return Err(ReauthError::Failed(format!(
+            "Claude 令牌交换失败 ({status}): {}",
+            magpie_gateway::redact_oauth_error_body(&raw)
+        )));
+    }
+    let tok: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| ReauthError::Failed(format!("解析 Claude OAuth 令牌失败: {e}")))?;
+    let access_token = tok
+        .get("access_token")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| ReauthError::Failed("Claude OAuth 响应缺少 access_token".to_string()))?;
+    let refresh_token = tok
+        .get("refresh_token")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let expires_in = tok.get("expires_in").and_then(serde_json::Value::as_i64).unwrap_or(3600);
+    let expires_at_ms = (chrono::Utc::now().timestamp() + expires_in) * 1000;
+
+    let cred_path = opts.config_dir.join(".credentials.json");
+    let saved = persist_private_oauth_json(
+        &cred_path,
+        &serde_json::json!({
+            "claudeAiOauth": {
+                "accessToken": access_token,
+                "refreshToken": refresh_token,
+                "expiresAt": expires_at_ms,
+                "scopes": ["user:inference", "user:profile"],
+            }
+        }),
+    )?;
+
+    Ok(ReauthSuccess {
+        kind: SubscriptionKind::ClaudeCode,
+        auth_file_path: Some(saved),
+        detail_zh: "Claude 原生 OAuth PKCE 登录成功".to_string(),
+        detail_en: "Claude native OAuth PKCE sign-in completed".to_string(),
+    })
+}
+
+/// Options for native in-app GitHub Copilot RFC 8628 Device Flow login (zero external `gh` CLI spawn).
+#[derive(Debug, Clone)]
+pub struct CopilotDeviceLoginOptions {
+    pub config_dir: PathBuf,
+    pub device_code_url: String,
+    pub token_url: String,
+    pub api_base_url: String,
+    pub client_id: String,
+    pub open_browser: bool,
+    pub timeout: Duration,
+}
+
+impl CopilotDeviceLoginOptions {
+    pub fn default_for_dir(dir: &Path) -> Self {
+        Self {
+            config_dir: dir.to_path_buf(),
+            device_code_url: GITHUB_DEVICE_CODE_URL.to_string(),
+            token_url: GITHUB_ACCESS_TOKEN_URL.to_string(),
+            api_base_url: GITHUB_API_BASE_URL.to_string(),
+            client_id: GITHUB_COPILOT_CLIENT_ID.to_string(),
+            open_browser: true,
+            timeout: Duration::from_secs(DEFAULT_REAUTH_TIMEOUT_SECS),
+        }
+    }
+}
+
+/// Runs native in-app GitHub Copilot RFC 8628 Device Code authorization + `/copilot_internal/user`
+/// entitlement verification without spawning `gh` or `copilot` CLI binaries.
+pub async fn run_copilot_device_oauth_login(
+    opts: CopilotDeviceLoginOptions,
+    mut cancel_rx: watch::Receiver<bool>,
+    on_device_code: Option<Box<dyn FnOnce(DeviceCodeResponse) + Send>>,
+) -> Result<ReauthSuccess, ReauthError> {
+    if *cancel_rx.borrow() {
+        return Err(ReauthError::Cancelled);
+    }
+    let http = magpie_gateway::build_proxy_aware_http_client(
+        Some(Duration::from_secs(10)),
+        Some(Duration::from_secs(20)),
+    );
+    let device_resp = start_device_authorization(
+        &http,
+        &DeviceAuthRequest {
+            device_code_url: opts.device_code_url.clone(),
+            client_id: opts.client_id.clone(),
+            scope: Some("read:user".to_string()),
+            supports_org_scope: false,
+            extra_params: BTreeMap::new(),
+        },
+    )
+    .await
+    .map_err(|e| ReauthError::Failed(format!("发起 GitHub Copilot 设备码授权失败: {e}")))?;
+
+    let verify_url = device_resp
+        .verification_uri_complete
+        .clone()
+        .unwrap_or_else(|| device_resp.verification_uri.clone());
+    if let Some(cb) = on_device_code {
+        cb(device_resp.clone());
+    }
+    if opts.open_browser && !verify_url.is_empty() {
+        let _ = open_external_url_in_system_browser(&verify_url);
+    }
+
+    let mut poll_secs = device_resp.interval.max(1);
+    let deadline = tokio::time::Instant::now()
+        + opts
+            .timeout
+            .min(Duration::from_secs(device_resp.expires_in.max(30)));
+
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(ReauthError::TimedOut);
+        }
+        tokio::select! {
+            _ = cancel_rx.changed() => {
+                if *cancel_rx.borrow() {
+                    return Err(ReauthError::Cancelled);
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_secs(poll_secs)) => {}
+        }
+
+        match poll_device_token_once(
+            &http,
+            &opts.token_url,
+            &opts.client_id,
+            &device_resp.device_code,
+        )
+        .await
+        .map_err(|e| ReauthError::Failed(format!("GitHub Copilot 设备码轮询失败: {e}")))?
+        {
+            DeviceTokenPollOutcome::Pending => continue,
+            DeviceTokenPollOutcome::SlowDown { extra_secs } => {
+                poll_secs = poll_secs.saturating_add(extra_secs.max(1));
+                continue;
+            }
+            DeviceTokenPollOutcome::AccessDenied => {
+                return Err(ReauthError::Failed("GitHub Copilot 授权被拒绝".to_string()));
+            }
+            DeviceTokenPollOutcome::ExpiredToken => return Err(ReauthError::TimedOut),
+            DeviceTokenPollOutcome::SsoRequired { sso_url } => {
+                return Err(ReauthError::Failed(format!(
+                    "GitHub Copilot 需要组织 SSO 授权: {}",
+                    sso_url.unwrap_or_default()
+                )));
+            }
+            DeviceTokenPollOutcome::SignedOut(msg) => return Err(ReauthError::Failed(msg)),
+            DeviceTokenPollOutcome::Authorized(token) => {
+                let entitlement =
+                    verify_copilot_entitlement(&http, &opts.api_base_url, &token.access_token)
+                        .await
+                        .ok();
+                let apps_path = opts.config_dir.join("apps.json");
+                let key = format!("github.com:{}", opts.client_id);
+                let saved = persist_private_oauth_json(
+                    &apps_path,
+                    &serde_json::json!({
+                        key: {
+                            "oauth_token": token.access_token,
+                            "chat_enabled": entitlement.as_ref().map(|e| e.chat_enabled).unwrap_or(true),
+                            "sku": entitlement.and_then(|e| e.sku),
+                        }
+                    }),
+                )?;
+                return Ok(ReauthSuccess {
+                    kind: SubscriptionKind::GitHubCopilot,
+                    auth_file_path: Some(saved),
+                    detail_zh: "GitHub Copilot 原生设备码登录成功".to_string(),
+                    detail_en: "GitHub Copilot native Device Flow sign-in completed".to_string(),
+                });
+            }
+        }
+    }
+}
+
+async fn run_google_ai_plan_dpop_oauth_login(
+    kind: SubscriptionKind,
+    target_dir: &Path,
     mut cancel_rx: watch::Receiver<bool>,
     timeout: Duration,
 ) -> Result<ReauthSuccess, ReauthError> {
     if *cancel_rx.borrow() {
         return Err(ReauthError::Cancelled);
     }
-    let bin_path = explicit_bin
-        .filter(|p| p.is_file())
-        .map(Path::to_path_buf)
-        .or_else(|| resolve_cli_binary(binary));
-    let Some(bin_path) = bin_path else {
-        return Err(ReauthError::CliNotInstalled {
-            binary: binary.to_string(),
-            command_hint: command_hint.to_string(),
-        });
+    let pkce = PkceChallenge::generate()
+        .map_err(|e| ReauthError::Failed(format!("生成 Google PKCE 失败: {e}")))?;
+    let state = generate_gateway_oauth_state()
+        .map_err(|e| ReauthError::Failed(format!("生成 Google OAuth state 失败: {e}")))?;
+    let dpop_key = DpopKeyPair::generate()
+        .map_err(|e| ReauthError::Failed(format!("生成 RFC 9449 DPoP 密钥失败: {e}")))?;
+    let client_id = std::env::var("GOOGLE_AI_PLAN_CLIENT_ID")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_GOOGLE_OAUTH_CLIENT_ID.to_string());
+
+    let mut loopback = start_loopback_listener(
+        state.clone(),
+        LoopbackBindOptions {
+            preferred_port: Some(0),
+            fallback_port: None,
+            callback_path: "/oauth2callback".to_string(),
+            cancel_existing_on_busy: false,
+            max_retries: 1,
+            retry_delay_ms: 100,
+            enable_fragment_bootstrap: false,
+        },
+    )
+    .await
+    .map_err(|e| ReauthError::Failed(format!("启动 Google OAuth 本地回调失败: {e}")))?;
+
+    let auth_url = build_google_ai_plan_authorize_url(
+        &client_id,
+        &loopback.redirect_uri,
+        &pkce,
+        &state,
+        false,
+    )
+    .map_err(|e| ReauthError::Failed(format!("构造 Google OAuth 授权地址失败: {e}")))?;
+    open_external_url_in_system_browser(&auth_url).map_err(ReauthError::Failed)?;
+
+    let Some(cb_rx) = loopback.callback_rx.take() else {
+        loopback.cancel();
+        return Err(ReauthError::Failed("Google OAuth 回调通道不可用".to_string()));
     };
 
-    let mut cmd = tokio::process::Command::new(&bin_path);
-    cmd.args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    for (k, v) in gpui_telegram_core::shell_env::launch_env_pairs(Some(&bin_path), &[]) {
-        cmd.env(k, v);
-    }
-    for (k, v) in extra_envs {
-        cmd.env(k, v);
-    }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| ReauthError::Failed(format!("无法启动 `{command_hint}`: {e}")))?;
-
-    let status_res = tokio::select! {
+    let payload = tokio::select! {
         _ = cancel_rx.changed() => {
-            if *cancel_rx.borrow() {
-                let _ = child.kill().await;
-                return Err(ReauthError::Cancelled);
-            }
-            child.wait().await
+            loopback.cancel();
+            return Err(ReauthError::Cancelled);
         }
         _ = tokio::time::sleep(timeout) => {
-            let _ = child.kill().await;
+            loopback.cancel();
             return Err(ReauthError::TimedOut);
         }
-        res = child.wait() => res,
+        res = cb_rx => res.map_err(|_| ReauthError::Cancelled)?,
     };
 
-    let status = status_res
-        .map_err(|e| ReauthError::Failed(format!("等待 `{command_hint}` 退出失败: {e}")))?;
-    if status.success() {
-        return Ok(ReauthSuccess {
-            kind,
-            auth_file_path: None,
-            detail_zh: format!("{} 登录成功", kind.display_name()),
-            detail_en: format!("{} sign-in completed", kind.display_name()),
-        });
+    let code = match payload.outcome {
+        PastedRedirectOutcome::Code(c) => c,
+        PastedRedirectOutcome::ProviderError { error, description } => {
+            return Err(ReauthError::Failed(format!(
+                "Google OAuth 授权失败: {}",
+                description.unwrap_or(error)
+            )));
+        }
+        PastedRedirectOutcome::ImplicitToken { .. } => {
+            return Err(ReauthError::Failed("Google OAuth 缺少授权码".to_string()));
+        }
+    };
+
+    let dpop_proof = dpop_key
+        .create_proof("POST", GOOGLE_OAUTH_TOKEN_URL, None, None, None)
+        .map_err(|e| ReauthError::Failed(format!("生成 DPoP Proof 失败: {e}")))?;
+    let http = magpie_gateway::build_proxy_aware_http_client(
+        Some(Duration::from_secs(10)),
+        Some(Duration::from_secs(20)),
+    );
+    let resp = http
+        .post(GOOGLE_OAUTH_TOKEN_URL)
+        .header("DPoP", dpop_proof)
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("code", code.as_str()),
+            ("redirect_uri", loopback.redirect_uri.as_str()),
+            ("client_id", client_id.as_str()),
+            ("code_verifier", pkce.verifier.as_str()),
+        ])
+        .send()
+        .await
+        .map_err(|e| ReauthError::Failed(format!("Google OAuth 令牌交换失败: {e}")))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let raw = resp.text().await.unwrap_or_default();
+        return Err(ReauthError::Failed(format!(
+            "Google OAuth 令牌交换失败 ({status}): {}",
+            magpie_gateway::redact_oauth_error_body(&raw)
+        )));
+    }
+    let tok: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| ReauthError::Failed(format!("解析 Google OAuth 令牌失败: {e}")))?;
+    let dpop_b64 = dpop_key
+        .to_pkcs8_b64()
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    let cred_path = target_dir.join("google_ai_plan_oauth.json");
+    let saved = persist_private_oauth_json(
+        &cred_path,
+        &serde_json::json!({
+            "access_token": tok.get("access_token"),
+            "refresh_token": tok.get("refresh_token"),
+            "expires_in": tok.get("expires_in"),
+            "dpop_key_pkcs8_b64": dpop_b64,
+            "dpop_thumbprint": dpop_key.jwk_thumbprint().unwrap_or_default(),
+        }),
+    )?;
+
+    Ok(ReauthSuccess {
+        kind,
+        auth_file_path: Some(saved),
+        detail_zh: format!("{} 原生 OAuth + DPoP 登录成功", kind.display_name()),
+        detail_en: format!("{} native OAuth + DPoP sign-in completed", kind.display_name()),
+    })
+}
+
+async fn run_generic_device_flow_login(
+    kind: SubscriptionKind,
+    device_code_url: &str,
+    token_url: &str,
+    client_id: &str,
+    scope: Option<&str>,
+    supports_org_scope: bool,
+    save_path: &Path,
+    mut cancel_rx: watch::Receiver<bool>,
+    timeout: Duration,
+) -> Result<ReauthSuccess, ReauthError> {
+    if *cancel_rx.borrow() {
+        return Err(ReauthError::Cancelled);
+    }
+    let http = magpie_gateway::build_proxy_aware_http_client(
+        Some(Duration::from_secs(10)),
+        Some(Duration::from_secs(20)),
+    );
+    let device_resp = start_device_authorization(
+        &http,
+        &DeviceAuthRequest {
+            device_code_url: device_code_url.to_string(),
+            client_id: client_id.to_string(),
+            scope: scope.map(ToOwned::to_owned),
+            supports_org_scope,
+            extra_params: BTreeMap::new(),
+        },
+    )
+    .await
+    .map_err(|e| ReauthError::Failed(format!("发起 {} 设备码授权失败: {e}", kind.display_name())))?;
+
+    let verify_url = device_resp
+        .verification_uri_complete
+        .clone()
+        .unwrap_or_else(|| device_resp.verification_uri.clone());
+    if !verify_url.is_empty() {
+        let _ = open_external_url_in_system_browser(&verify_url);
     }
 
-    let mut stderr_buf = String::new();
-    if let Some(mut err_pipe) = child.stderr.take() {
-        let _ = tokio::io::AsyncReadExt::read_to_string(&mut err_pipe, &mut stderr_buf).await;
-    }
-    let tail = stderr_buf
-        .lines()
-        .rev()
-        .find(|l| !l.trim().is_empty())
-        .map(str::trim)
-        .unwrap_or("");
-    let code_str = status
-        .code()
-        .map(|c| format!("exit {c}"))
-        .unwrap_or_else(|| "terminated".to_string());
-    if tail.is_empty() {
-        Err(ReauthError::Failed(format!(
-            "`{command_hint}` 未完成 ({code_str})，请在浏览器完成授权后重试"
-        )))
-    } else {
-        let truncated: String = tail.chars().take(160).collect();
-        Err(ReauthError::Failed(format!(
-            "`{command_hint}` 失败 ({code_str}): {truncated}"
-        )))
+    let mut poll_secs = device_resp.interval.max(1);
+    let deadline = tokio::time::Instant::now()
+        + timeout.min(Duration::from_secs(device_resp.expires_in.max(30)));
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(ReauthError::TimedOut);
+        }
+        tokio::select! {
+            _ = cancel_rx.changed() => {
+                if *cancel_rx.borrow() {
+                    return Err(ReauthError::Cancelled);
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_secs(poll_secs)) => {}
+        }
+        match poll_device_token_once(&http, token_url, client_id, &device_resp.device_code)
+            .await
+            .map_err(|e| ReauthError::Failed(format!("{} 设备码轮询失败: {e}", kind.display_name())))?
+        {
+            DeviceTokenPollOutcome::Pending => continue,
+            DeviceTokenPollOutcome::SlowDown { extra_secs } => {
+                poll_secs = poll_secs.saturating_add(extra_secs.max(1));
+                continue;
+            }
+            DeviceTokenPollOutcome::AccessDenied => {
+                return Err(ReauthError::Failed(format!("{} 授权被拒绝", kind.display_name())));
+            }
+            DeviceTokenPollOutcome::ExpiredToken => return Err(ReauthError::TimedOut),
+            DeviceTokenPollOutcome::SsoRequired { sso_url } => {
+                return Err(ReauthError::Failed(format!(
+                    "{} 需要完成 SSO 认证: {}",
+                    kind.display_name(),
+                    sso_url.unwrap_or_default()
+                )));
+            }
+            DeviceTokenPollOutcome::SignedOut(msg) => return Err(ReauthError::Failed(msg)),
+            DeviceTokenPollOutcome::Authorized(tok) => {
+                let saved = persist_private_oauth_json(
+                    save_path,
+                    &serde_json::json!({
+                        "access_token": tok.access_token,
+                        "refresh_token": tok.refresh_token,
+                        "expires_in": tok.expires_in,
+                        "org_id": tok.org_id,
+                    }),
+                )?;
+                return Ok(ReauthSuccess {
+                    kind,
+                    auth_file_path: Some(saved),
+                    detail_zh: format!("{} 原生设备码登录成功", kind.display_name()),
+                    detail_en: format!("{} native Device Flow sign-in completed", kind.display_name()),
+                });
+            }
+        }
     }
 }
 
-/// Runs the appropriate interactive browser/CLI re-authentication flow for `kind`, optionally
-/// writing credentials into an isolated multi-account directory (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`,
-/// `GROK_HOME`, `GEMINI_HOME`) matching OpenBot's `ProviderAccounts` design.
+/// Runs the native in-app OAuth2 PKCE / RFC 8628 Device Flow / RFC 9449 DPoP re-authentication
+/// flow for `kind` with zero external CLI shell-outs, optionally persisting into an isolated
+/// multi-account directory.
 pub async fn run_interactive_subscription_reauth_in_dir(
     kind: SubscriptionKind,
     home: &Path,
     isolated_dir: Option<&Path>,
-    data_dir: Option<&Path>,
+    _data_dir: Option<&Path>,
     cancel_rx: watch::Receiver<bool>,
 ) -> Result<ReauthSuccess, ReauthError> {
     let timeout = Duration::from_secs(DEFAULT_REAUTH_TIMEOUT_SECS);
@@ -964,143 +1542,87 @@ pub async fn run_interactive_subscription_reauth_in_dir(
             if let Some(dir) = isolated_dir {
                 opts.codex_home = dir.to_path_buf();
             }
-            match run_codex_pkce_oauth_login(opts, cancel_rx.clone(), None).await {
-                Ok(ok) => Ok(ok),
-                Err(ReauthError::Cancelled) => Err(ReauthError::Cancelled),
-                Err(ReauthError::TimedOut) => Err(ReauthError::TimedOut),
-                Err(first_err) => {
-                    // Fallback: if local loopback port bind failed and `codex` CLI is installed, invoke `codex login`.
-                    let codex_bin = data_dir
-                        .and_then(|d| openbot_runtime::find_provider_cli_executable(d, "codex"))
-                        .or_else(|| resolve_cli_binary("codex"));
-                    if codex_bin.is_some()
-                        && matches!(&first_err, ReauthError::Failed(m) if m.contains("端口"))
-                    {
-                        let mut envs = Vec::new();
-                        if let Some(dir) = isolated_dir {
-                            envs.push(("CODEX_HOME", dir.to_string_lossy().to_string()));
-                        }
-                        run_managed_cli_login(
-                            SubscriptionKind::CodexChatGpt,
-                            "codex",
-                            codex_bin.as_deref(),
-                            &["login"],
-                            &envs,
-                            "codex login",
-                            cancel_rx,
-                            timeout,
-                        )
-                        .await
-                    } else {
-                        Err(first_err)
-                    }
-                }
-            }
+            run_codex_pkce_oauth_login(opts, cancel_rx, None).await
         }
         SubscriptionKind::GoogleVertex
         | SubscriptionKind::GeminiCodeAssist
         | SubscriptionKind::Antigravity => {
-            let mut envs = Vec::new();
-            if let Some(dir) = isolated_dir {
-                envs.push(("GEMINI_HOME", dir.to_string_lossy().to_string()));
-            }
-            run_managed_cli_login(
-                kind,
-                "gcloud",
-                None,
-                &["auth", "application-default", "login"],
-                &envs,
-                "gcloud auth application-default login",
-                cancel_rx,
-                timeout,
-            )
-            .await
+            let target_dir = isolated_dir
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| home.join(".config").join("fabushi").join("google"));
+            run_google_ai_plan_dpop_oauth_login(kind, &target_dir, cancel_rx, timeout).await
         }
         SubscriptionKind::ClaudeCode => {
-            let claude_bin = data_dir
-                .and_then(|d| openbot_runtime::find_provider_cli_executable(d, "claude"))
-                .or_else(|| resolve_cli_binary("claude"));
-            let mut envs = Vec::new();
-            if let Some(dir) = isolated_dir {
-                envs.push(("CLAUDE_CONFIG_DIR", dir.to_string_lossy().to_string()));
-            }
-            run_managed_cli_login(
-                SubscriptionKind::ClaudeCode,
-                "claude",
-                claude_bin.as_deref(),
-                &["auth", "login"],
-                &envs,
-                "claude auth login",
+            let config_dir = isolated_dir
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| home.join(".claude"));
+            let opts = ClaudePkceLoginOptions::default_for_dir(&config_dir);
+            run_claude_pkce_oauth_login(opts, cancel_rx, None).await
+        }
+        SubscriptionKind::GitHubCopilot => {
+            let config_dir = isolated_dir
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| home.join(".config").join("github-copilot"));
+            let opts = CopilotDeviceLoginOptions::default_for_dir(&config_dir);
+            run_copilot_device_oauth_login(opts, cancel_rx, None).await
+        }
+        SubscriptionKind::GrokSuperGrok => {
+            let save_path = isolated_dir
+                .map(|d| d.join("grok_oauth.json"))
+                .unwrap_or_else(|| home.join(".config").join("fabushi").join("grok_oauth.json"));
+            run_generic_device_flow_login(
+                SubscriptionKind::GrokSuperGrok,
+                XAI_DEVICE_CODE_URL,
+                XAI_TOKEN_URL,
+                DEFAULT_XAI_DEVICE_CLIENT_ID,
+                Some(XAI_DEVICE_SCOPE),
+                false,
+                &save_path,
                 cancel_rx,
                 timeout,
             )
             .await
         }
-        SubscriptionKind::GitHubCopilot => {
-            let copilot_bin = data_dir
-                .and_then(|d| openbot_runtime::find_provider_cli_executable(d, "copilot"));
-            if let Some(ref bin) = copilot_bin {
-                run_managed_cli_login(
-                    SubscriptionKind::GitHubCopilot,
-                    "copilot",
-                    Some(bin.as_path()),
-                    &["login"],
-                    &[("COPILOT_AUTO_UPDATE", "false".to_string())],
-                    "copilot login",
-                    cancel_rx,
-                    timeout,
-                )
-                .await
-            } else {
-                run_managed_cli_login(
-                    SubscriptionKind::GitHubCopilot,
-                    "gh",
-                    None,
-                    &["auth", "login", "--web"],
-                    &[],
-                    "gh auth login --web",
-                    cancel_rx,
-                    timeout,
-                )
-                .await
-            }
+        SubscriptionKind::FabushiCloud => {
+            let base = gpui_telegram_client::config::DEFAULT_SERVER_URL.trim_end_matches('/');
+            let save_path = isolated_dir
+                .map(|d| d.join("fabushi_oauth.json"))
+                .unwrap_or_else(|| home.join(".config").join("fabushi").join("fabushi_oauth.json"));
+            run_generic_device_flow_login(
+                SubscriptionKind::FabushiCloud,
+                &format!("{base}/oauth/device/code"),
+                &format!("{base}/oauth/token"),
+                FABUSHI_CLI_CLIENT_ID,
+                Some("openid profile email"),
+                true,
+                &save_path,
+                cancel_rx,
+                timeout,
+            )
+            .await
         }
-        SubscriptionKind::GrokSuperGrok => {
-            let grok_bin = data_dir
-                .and_then(|d| openbot_runtime::find_provider_cli_executable(d, "grok"))
-                .or_else(|| resolve_cli_binary("grok"));
-            if let Some(ref bin) = grok_bin {
-                let mut envs = vec![("GROK_OAUTH2_REFERRER", "openbot".to_string())];
-                if let Some(dir) = isolated_dir {
-                    envs.push(("GROK_HOME", dir.to_string_lossy().to_string()));
-                }
-                run_managed_cli_login(
-                    SubscriptionKind::GrokSuperGrok,
-                    "grok",
-                    Some(bin.as_path()),
-                    &["--no-auto-update", "login"],
-                    &envs,
-                    "grok login",
-                    cancel_rx,
-                    timeout,
-                )
-                .await
-            } else {
-                Err(ReauthError::Failed(
-                    "Grok 请先下载 Grok CLI 运行时或在服务商配置页更新 API 密钥".to_string(),
-                ))
-            }
+        SubscriptionKind::OpenCodeGo => {
+            let base = OPENCODE_CONSOLE_DEFAULT_URL.trim_end_matches('/');
+            let save_path = isolated_dir
+                .map(|d| d.join("opencode_go_oauth.json"))
+                .unwrap_or_else(|| home.join(".config").join("fabushi").join("opencode_go_oauth.json"));
+            run_generic_device_flow_login(
+                SubscriptionKind::OpenCodeGo,
+                &format!("{base}/oauth/device/code"),
+                &format!("{base}/oauth/token"),
+                OPENCODE_CLI_CLIENT_ID,
+                Some("openid profile email"),
+                true,
+                &save_path,
+                cancel_rx,
+                timeout,
+            )
+            .await
         }
-        SubscriptionKind::FabushiCloud => Err(ReauthError::Failed(
-            "Fabushi Cloud supports in-app Connect sign-in (Device Code or fb_sk_* API key) — use Connect Provider without external CLI login".to_string(),
-        )),
-        SubscriptionKind::OpenCodeGo => Err(ReauthError::Failed(
-            "OpenCode Go supports in-app Connect sign-in (Device Code or API key) — use Connect Provider without external CLI login".to_string(),
-        )),
     }
 }
 
-/// Runs the appropriate interactive browser/CLI re-authentication flow for `kind` in the default home directory.
+/// Runs the native in-app OAuth/Device Flow re-authentication for `kind` in the default home directory.
 pub async fn run_interactive_subscription_reauth(
     kind: SubscriptionKind,
     home: &Path,
@@ -1271,6 +1793,83 @@ mod tests {
             assert!(acc.active);
             assert_eq!(acc.email.as_deref(), Some("fresh-codex@example.com"));
             assert_eq!(acc.account_id.as_deref(), Some("acct_relogin_77"));
+        });
+    }
+
+    #[test]
+    fn native_integration_mapping_and_claude_pkce_login_work_without_cli() {
+        assert_eq!(
+            native_integration_for_subscription_kind(SubscriptionKind::ClaudeCode),
+            ("anthropic", "claude-oauth")
+        );
+        assert_eq!(
+            native_integration_for_subscription_kind(SubscriptionKind::GitHubCopilot),
+            ("github-copilot", "device")
+        );
+        assert_eq!(
+            native_integration_for_subscription_kind(SubscriptionKind::FabushiCloud),
+            ("fabushi", "device")
+        );
+
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        rt.block_on(async {
+            let tmp = tempfile::TempDir::new().expect("tempdir");
+            let claude_dir = tmp.path().join(".claude");
+            let tok_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let tok_addr = tok_listener.local_addr().expect("addr");
+            tokio::spawn(async move {
+                if let Ok((mut sock, _)) = tok_listener.accept().await {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let body = serde_json::json!({
+                        "access_token": "sk-ant-oat01-native-test",
+                        "refresh_token": "sk-ant-ort01-native-test",
+                        "expires_in": 3600
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            });
+
+            let (url_tx, url_rx) = tokio::sync::oneshot::channel::<(u16, String)>();
+            let (_cancel_tx, cancel_rx) = watch::channel(false);
+            let opts = ClaudePkceLoginOptions {
+                config_dir: claude_dir.clone(),
+                client_id: DEFAULT_CLAUDE_OAUTH_CLIENT_ID.to_string(),
+                token_endpoint: format!("http://{tok_addr}/v1/oauth/token"),
+                open_browser: false,
+                timeout: Duration::from_secs(10),
+            };
+            let task = tokio::spawn(run_claude_pkce_oauth_login(
+                opts,
+                cancel_rx,
+                Some(Box::new(move |port, url| {
+                    let _ = url_tx.send((port, url));
+                })),
+            ));
+
+            let (port, auth_url) = url_rx.await.expect("claude authorize url");
+            assert!(auth_url.contains("code_challenge_method=S256"));
+            let state = auth_url
+                .split("state=")
+                .nth(1)
+                .and_then(|s| s.split('&').next())
+                .expect("state");
+            let cb_resp = reqwest::get(format!(
+                "http://127.0.0.1:{port}/callback?code=claude_code_42&state={state}"
+            ))
+            .await
+            .expect("callback");
+            assert_eq!(cb_resp.status(), 200);
+
+            let ok = task.await.expect("join").expect("claude pkce ok");
+            assert_eq!(ok.kind, SubscriptionKind::ClaudeCode);
+            assert!(claude_dir.join(".credentials.json").is_file());
         });
     }
 }

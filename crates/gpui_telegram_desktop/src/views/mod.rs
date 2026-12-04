@@ -11,6 +11,7 @@ pub mod chat_sidebar;
 pub mod community;
 pub mod composer;
 pub mod computer_workbench;
+pub mod connect;
 pub mod content_hub;
 pub mod context_inspector;
 pub mod conversation_stage;
@@ -29,6 +30,7 @@ pub mod shell;
 pub mod sidebar;
 pub mod stage;
 pub mod tdesktop_theme;
+pub mod usage_dialog;
 
 pub use app_shell::ModalContainer;
 pub use apple_sidebar::{AppleAppSidebar, AppleSidebarEvent, AppleSidebarSection};
@@ -43,6 +45,9 @@ pub use community::{
     CommunityWorkspaceAction, FeedDensity,
 };
 pub use computer_workbench::{ComputerWorkbench, HostDeviceSpec};
+pub use connect::{
+    ConnectModalEvent, ConnectModalOpenRequest, ConnectModalTab, ConnectProviderModal,
+};
 pub use content_hub::{ContentHubEvent, ContentHubSection, ContentHubWorkspace};
 pub use context_inspector::ContextInspector;
 pub use conversation_stage::ConversationStage;
@@ -63,9 +68,11 @@ pub use drawer::downloads_manager::{
     ManagedTransferStatus, TransferDirection,
 };
 pub use tdesktop_theme::{TdesktopThemeMode, TdesktopThemePalette, tr_str};
+pub use usage_dialog::{ModelRecommendation, UsageDialogEvent, UsageDialogView};
 pub use composer::{
     AttachmentsDrawer, FormattingBar, ImeSafetyMachine, ImeState, KeyAction,
-    TextStyleKind, VoiceGestureMachine, VoiceGestureState,
+    SessionFreeLimitPanel, SessionGoLimitTray, TextStyleKind, UnpaidFreeModelPicker,
+    UpgradeModalThrottle, VoiceGestureMachine, VoiceGestureState,
 };
 pub use drawer::inspector_tabs::{
     InspectorTab, MemberItem, MembersTabModel, ProfileTabModel, SettingsTabModel,

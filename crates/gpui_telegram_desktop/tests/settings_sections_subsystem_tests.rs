@@ -33,8 +33,11 @@ fn test_settings_information_section_bio_validation() {
 #[test]
 fn test_settings_credits_section_economy() {
     let mut credits = SettingsCreditsSections::new();
-    assert_eq!(credits.balance_stars, 1500);
+    assert_eq!(credits.balance_stars, 0);
+    assert!(!credits.can_withdraw());
 
+    credits.sync_wallet(1500, 0.0, Vec::new());
+    assert_eq!(credits.balance_stars, 1500);
     credits.add_stars(500);
     assert_eq!(credits.balance_stars, 2000);
     assert!(credits.can_withdraw());

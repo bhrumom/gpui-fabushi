@@ -1626,7 +1626,15 @@ impl OpenBotWorkspaceShell {
                 self.usage_credits.is_loading = true;
                 self.usage_credits.sync_error = None;
             }
-            UsageAndCreditsUiAction::BuyCredits | UsageAndCreditsUiAction::MoveCredits => {}
+            UsageAndCreditsUiAction::BuyCredits => {
+                self.usage_credits.open_popover = UsageOpenPopover::None;
+                self.usage_credits.machine_popover_open = false;
+                self.usage_credits.sync_error = None;
+            }
+            UsageAndCreditsUiAction::MoveCredits => {
+                self.usage_credits.open_popover = UsageOpenPopover::None;
+                self.usage_credits.machine_popover_open = false;
+            }
         }
         cx.emit(OpenBotWorkspaceEvent::UsageAction(action));
         cx.notify();

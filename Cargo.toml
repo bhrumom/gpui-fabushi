@@ -25,6 +25,7 @@ members = [
     "crates/fabushi_remote_engine",
     "crates/fabushi_remote_daemon",
     "crates/fabushi_miniapp",
+    "crates/fabushi_subscription",
     "crates/magpie_gateway",
     "crates/bot-browser",
     "crates/browser-policy",
@@ -89,6 +90,7 @@ gpui_telegram_test_harness = { path = "crates/gpui_telegram_test_harness" }
 fabushi_remote_engine = { path = "crates/fabushi_remote_engine" }
 fabushi_remote_daemon = { path = "crates/fabushi_remote_daemon" }
 fabushi_miniapp = { path = "crates/fabushi_miniapp" }
+fabushi_subscription = { path = "crates/fabushi_subscription" }
 magpie_gateway = { path = "crates/magpie_gateway" }
 bot-browser = { path = "crates/bot-browser" }
 browser-policy = { path = "crates/browser-policy" }

@@ -1,35 +1,53 @@
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
+use axum::routing::{get, post};
+use axum::{Json, Router};
 use chrono::Utc;
+use fabushi_subscription::actor_jwt::{
+    is_spoofed_opencode_header, ActorJwtInput, ACTOR_JWT_HEADER_NAME,
+};
+use fabushi_subscription::catalog::{lookup_model, model_catalog, ModelCostOverride};
 use futures::{stream, StreamExt};
 use gpui_telegram_agent::hermes::providers::{
     classify_provider_auth_error_code, format_provider_unavailable_reason, ApiMode,
     ClientSubscriptionSyncItem, CredentialEntry, CredentialPool, MagpiePresetApplyInput,
     ModelProfile, ProviderChatMessage, ProviderConfig, ProviderError, ProviderMessageRole,
     ProviderRequest, ProviderResponse, ProviderRouter, ProviderRouterState, ProviderStreamEvent,
-    ProviderToolCall, ProviderToolSpec, SubscriptionAccount, SubscriptionKind,
+    ProviderToolCall, ProviderToolSpec, SubscriptionAccount, SubscriptionKind, TokenUsage,
 };
 use gpui_telegram_core::types::{ChatId, UserId};
+use gpui_telegram_proto::{
+    ApiKeyResourceScope, BillingSource, OpenCodeTokenBreakdown, UsageCostEnvelope,
+};
 use magpie_gateway::{
-    all_presets, inbound_anthropic_to_unified, inbound_chat_completions_to_unified,
-    inbound_responses_to_unified, parse_dotenv_providers, parse_magpie_import_link,
-    unified_to_anthropic_json, unified_to_chat_completions_json, unified_to_responses_json,
-    ImportedProviderSpec, MaskingConfig, MaskingEngine, RoutingGroup, RoutingStrategy,
-    UnifiedRequest, UnifiedResponse, UnifiedRole, UnifiedToolCall, UnifiedToolSpec, UnifiedUsage,
+    all_presets, build_gemini_generate_content_payload, inbound_anthropic_to_unified,
+    inbound_chat_completions_to_unified, inbound_responses_to_unified,
+    parse_anthropic_response_json, parse_anthropic_sse_event, parse_chat_completions_response_json,
+    parse_dotenv_providers, parse_gemini_response_json, parse_gemini_sse_data,
+    parse_magpie_import_link, parse_openai_sse_chunk, parse_responses_response_json,
+    resolve_anthropic_messages_url, resolve_gemini_endpoint_url, unified_to_anthropic_json,
+    unified_to_anthropic_request_json, unified_to_chat_completions_json,
+    unified_to_chat_completions_request_json, unified_to_responses_json,
+    unified_to_responses_request_json, ImportedProviderSpec, MaskingConfig, MaskingEngine,
+    RoutingGroup, RoutingStrategy, UnifiedImageAttachment, UnifiedMessage, UnifiedRequest,
+    UnifiedResponse, UnifiedRole, UnifiedToolCall, UnifiedToolSpec, UnifiedUsage,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
+use crate::db::billing_store::{
+    BillingByokProviderRecord, BillingRejection, CaptureUsageRequest, ReserveQuotaRequest,
+};
+use crate::routes::billing::{resolve_billing_caller, BillingCaller};
 use crate::routes::{check_active_membership, err_resp};
 use crate::server::{AppState, AuthBearer};
 
@@ -1454,14 +1472,830 @@ pub async fn magpie_import(
 }
 
 // ============================================================================
-// Built-in Magpie Gateway Endpoints (/api/v1/magpie/v1/*)
+// Built-in Magpie & OpenCode-Compatible Metered Inference Gateway
 // ============================================================================
 
-#[derive(Clone, Copy)]
+const PUBLIC_FREE_WORKSPACE_ID: &str = "ws_public_free";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum GatewayResponseFormat {
     ChatCompletions,
     Responses,
     AnthropicMessages,
+    GeminiGenerateContent,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GatewayRouteScope {
+    MagpieLegacy,
+    InferenceHosted,
+    InferenceGo,
+}
+
+#[derive(Debug, Clone)]
+enum GatewayCaller {
+    Authenticated(BillingCaller),
+    PublicFree {
+        workspace_id: String,
+        user_id: UserId,
+    },
+}
+
+impl GatewayCaller {
+    fn workspace_id(&self) -> &str {
+        match self {
+            Self::Authenticated(c) => &c.workspace_id,
+            Self::PublicFree { workspace_id, .. } => workspace_id,
+        }
+    }
+
+    fn user_id(&self) -> UserId {
+        match self {
+            Self::Authenticated(c) => c.user_id,
+            Self::PublicFree { user_id, .. } => *user_id,
+        }
+    }
+
+    fn api_key_id(&self) -> Option<String> {
+        match self {
+            Self::Authenticated(c) => c.api_key_id.clone(),
+            Self::PublicFree { .. } => None,
+        }
+    }
+
+    fn is_service_account(&self) -> bool {
+        match self {
+            Self::Authenticated(c) => c.is_service_account,
+            Self::PublicFree { .. } => false,
+        }
+    }
+
+    fn authenticated(&self) -> Option<&BillingCaller> {
+        match self {
+            Self::Authenticated(c) => Some(c),
+            Self::PublicFree { .. } => None,
+        }
+    }
+}
+
+/// RAII guard guaranteeing zero quota reservation leaks on upstream errors, panics, timeouts,
+/// or client-aborted SSE streams.
+struct ReservationGuard {
+    db: Arc<crate::db::ServerDatabase>,
+    reservation_id: Option<String>,
+}
+
+impl ReservationGuard {
+    fn new(db: Arc<crate::db::ServerDatabase>, reservation_id: String) -> Self {
+        Self {
+            db,
+            reservation_id: Some(reservation_id),
+        }
+    }
+
+    fn reservation_id(&self) -> Option<&str> {
+        self.reservation_id.as_deref()
+    }
+
+    fn mark_captured(&mut self) {
+        self.reservation_id = None;
+    }
+
+    fn release_now(&mut self) {
+        if let Some(res_id) = self.reservation_id.take() {
+            let _ = self.db.billing_release_reservation(&res_id);
+        }
+    }
+}
+
+impl Drop for ReservationGuard {
+    fn drop(&mut self) {
+        self.release_now();
+    }
+}
+
+struct MeteringContext {
+    guard: ReservationGuard,
+    provider_id: String,
+    model_id: String,
+    api_key_id: Option<String>,
+    session_id: Option<String>,
+    custom_cost_override: Option<ModelCostOverride>,
+    started_at: Instant,
+}
+
+struct SettledGatewayResponse {
+    unified: UnifiedResponse,
+    tokens: OpenCodeTokenBreakdown,
+    upstream_id: Option<String>,
+    provider_resp_for_legacy: Option<ProviderResponse>,
+}
+
+struct HostedUpstreamConfig {
+    base_url: String,
+    api_key: String,
+    provider_kind: String,
+}
+
+fn env_trimmed(var: &str) -> Option<String> {
+    std::env::var(var)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn hosted_upstream_config() -> Option<HostedUpstreamConfig> {
+    let base_url = env_trimmed("FABUSHI_HOSTED_UPSTREAM_BASE_URL")?;
+    let api_key = env_trimmed("FABUSHI_HOSTED_UPSTREAM_API_KEY").unwrap_or_default();
+    let provider_kind =
+        env_trimmed("FABUSHI_HOSTED_UPSTREAM_KIND").unwrap_or_else(|| "openai".to_string());
+    Some(HostedUpstreamConfig {
+        base_url,
+        api_key,
+        provider_kind,
+    })
+}
+
+fn zero_cost_override() -> ModelCostOverride {
+    ModelCostOverride {
+        input_per_million_micros: 0,
+        output_per_million_micros: 0,
+        reasoning_per_million_micros: Some(0),
+        cache_read_per_million_micros: 0,
+        cache_write_5m_per_million_micros: 0,
+        cache_write_1h_per_million_micros: 0,
+        long_context: None,
+    }
+}
+
+fn is_curated_free_model(model: &str) -> bool {
+    lookup_model(model).is_some_and(|m| m.is_free)
+}
+
+fn extract_gateway_raw_token(headers: &HeaderMap) -> Option<(String, bool)> {
+    if let Some(auth_hdr) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        if let Some(tok) = auth_hdr
+            .strip_prefix("Bearer ")
+            .or_else(|| auth_hdr.strip_prefix("bearer "))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some((tok.to_string(), false));
+        }
+    }
+    if let Some(key_hdr) = headers
+        .get("x-api-key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some((key_hdr.to_string(), false));
+    }
+    if let Some(goog_hdr) = headers
+        .get("x-goog-api-key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some((goog_hdr.to_string(), true));
+    }
+    None
+}
+
+fn extract_client_attestation(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("x-opencode-client")
+        .or_else(|| headers.get("x-fabushi-client"))
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn extract_gateway_session_id(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("x-opencode-session")
+        .or_else(|| headers.get("x-session-id"))
+        .or_else(|| headers.get("session-id"))
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn extract_gateway_request_id(headers: &HeaderMap) -> String {
+    headers
+        .get("x-request-id")
+        .or_else(|| headers.get("idempotency-key"))
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("gw_{}", Uuid::new_v4().simple()))
+}
+
+fn public_free_user_id(headers: &HeaderMap) -> UserId {
+    use sha2::{Digest, Sha256};
+
+    let client_ip = headers
+        .get("cf-connecting-ip")
+        .or_else(|| headers.get("x-forwarded-for"))
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    match client_ip {
+        Some(ip) => {
+            let digest = Sha256::digest(ip.as_bytes());
+            let mut bytes = [0u8; 8];
+            bytes.copy_from_slice(&digest[..8]);
+            let hashed = (u64::from_be_bytes(bytes) & 0x3FFF_FFFF_FFFF_FFFF) | 1;
+            UserId(hashed)
+        }
+        None => UserId(0),
+    }
+}
+
+fn ensure_public_free_workspace(db: &crate::db::ServerDatabase) -> Result<(), Response> {
+    let now_ms = Utc::now().timestamp_millis();
+    db.pool()
+        .with_transaction(|tx| {
+            tx.execute(
+                "INSERT OR IGNORE INTO billing_workspaces (
+                    workspace_id, owner_user_id, name, plan_tier, currency,
+                    credit_balance_micros, credit_limit_micros, invoiced_billing,
+                    extra_usage_enabled, pay_sub_with_credit, allow_training_models,
+                    created_at_ms, updated_at_ms
+                 ) VALUES (?1, 0, 'Public Free Tier', 'free', 'USD', 0, 0, 0, 0, 0, 0, ?2, ?2)",
+                rusqlite::params![PUBLIC_FREE_WORKSPACE_ID, now_ms],
+            )
+            .map_err(|e| gpui_telegram_core::error::TelegramError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "billing_db_error", &e.to_string()))
+}
+
+fn client_attestation_required_response() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({
+            "error": {
+                "code": "client_attestation_required",
+                "type": "forbidden_error",
+                "message": "Free-tier models require an attested OpenCode or Fabushi client"
+            }
+        })),
+    )
+        .into_response()
+}
+
+fn resolve_gateway_caller(
+    headers: &HeaderMap,
+    state: &AppState,
+    required_scope: ApiKeyResourceScope,
+    scope: GatewayRouteScope,
+    requested_model: Option<&str>,
+) -> Result<GatewayCaller, Response> {
+    let raw_tok = extract_gateway_raw_token(headers);
+    let attestation = extract_client_attestation(headers);
+
+    if let Some((tok, from_goog_hdr)) = raw_tok {
+        if tok.eq_ignore_ascii_case("public") {
+            if attestation.is_none() {
+                return Err(client_attestation_required_response());
+            }
+            if scope == GatewayRouteScope::InferenceGo {
+                return Err(err_resp(
+                    StatusCode::UNAUTHORIZED,
+                    "auth_required",
+                    "Authenticated Fabushi Go account is required for Go inference routes",
+                ));
+            }
+            if let Some(model) = requested_model {
+                if !is_curated_free_model(model) {
+                    return Err(err_resp(
+                        StatusCode::UNAUTHORIZED,
+                        "auth_required",
+                        "Authentication is required for paid models",
+                    ));
+                }
+            }
+            ensure_public_free_workspace(&state.db)?;
+            return Ok(GatewayCaller::PublicFree {
+                workspace_id: PUBLIC_FREE_WORKSPACE_ID.to_string(),
+                user_id: public_free_user_id(headers),
+            });
+        }
+
+        if from_goog_hdr {
+            let mut normalized = headers.clone();
+            if let Ok(val) = HeaderValue::from_str(&tok) {
+                normalized.insert("x-api-key", val);
+            }
+            let caller = resolve_billing_caller(&normalized, state, required_scope)?;
+            return Ok(GatewayCaller::Authenticated(caller));
+        }
+
+        let caller = resolve_billing_caller(headers, state, required_scope)?;
+        return Ok(GatewayCaller::Authenticated(caller));
+    }
+
+    // No Authorization / x-api-key / x-goog-api-key token supplied
+    match requested_model {
+        Some(model) if scope != GatewayRouteScope::InferenceGo && is_curated_free_model(model) => {
+            if attestation.is_none() {
+                return Err(client_attestation_required_response());
+            }
+            ensure_public_free_workspace(&state.db)?;
+            Ok(GatewayCaller::PublicFree {
+                workspace_id: PUBLIC_FREE_WORKSPACE_ID.to_string(),
+                user_id: public_free_user_id(headers),
+            })
+        }
+        None if scope == GatewayRouteScope::InferenceHosted => {
+            if attestation.is_some() {
+                ensure_public_free_workspace(&state.db)?;
+                Ok(GatewayCaller::PublicFree {
+                    workspace_id: PUBLIC_FREE_WORKSPACE_ID.to_string(),
+                    user_id: public_free_user_id(headers),
+                })
+            } else {
+                Err(client_attestation_required_response())
+            }
+        }
+        _ => Err(err_resp(
+            StatusCode::UNAUTHORIZED,
+            "missing_token",
+            "Authenticated Bearer token or x-api-key is required for AI gateway endpoints",
+        )),
+    }
+}
+
+fn map_billing_rejection(rej: BillingRejection) -> Response {
+    match rej {
+        BillingRejection::PolicyBudgetExceeded {
+            policy_id,
+            resets_at,
+            resets_at_ms,
+            retry_after_secs,
+        } => {
+            tracing::info!(%policy_id, %resets_at, "gateway request rejected by workspace budget policy");
+            let mut resp = (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({
+                    "error": {
+                        "code": "policy_budget_exceeded",
+                        "type": "rate_limit_error",
+                        "message": "Policy budget exceeded",
+                        "metadata": {
+                            "resetsAt": resets_at,
+                            "resetsAtMs": resets_at_ms,
+                        }
+                    }
+                })),
+            )
+                .into_response();
+            if let Ok(val) = HeaderValue::from_str(&retry_after_secs.to_string()) {
+                resp.headers_mut().insert(header::RETRY_AFTER, val);
+            }
+            resp
+        }
+        BillingRejection::FreeLimitExceeded {
+            workspace_id,
+            resets_at,
+            resets_at_ms,
+            retry_after_secs,
+        } => {
+            let mut resp = (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({
+                    "error": {
+                        "code": "provider.free-limit",
+                        "type": "rate_limit_error",
+                        "message": "Free tier daily usage limit exceeded",
+                        "metadata": {
+                            "workspaceId": workspace_id,
+                            "resetsAt": resets_at,
+                            "resetsAtMs": resets_at_ms,
+                        }
+                    }
+                })),
+            )
+                .into_response();
+            if let Ok(val) = HeaderValue::from_str(&retry_after_secs.to_string()) {
+                resp.headers_mut().insert(header::RETRY_AFTER, val);
+            }
+            resp
+        }
+        BillingRejection::GoLimitExceeded {
+            workspace_id,
+            workspace_name,
+            limit_name,
+            resets_at,
+            resets_at_ms,
+            retry_after_secs,
+        } => {
+            let mut resp = (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({
+                    "error": {
+                        "code": "provider.go-limit",
+                        "type": "rate_limit_error",
+                        "message": format!("Fabushi Go {limit_name} allowance limit exceeded"),
+                        "metadata": {
+                            "workspace": workspace_name,
+                            "workspaceId": workspace_id,
+                            "limitName": limit_name,
+                            "resetsAt": resets_at,
+                            "resetsAtMs": resets_at_ms,
+                        }
+                    }
+                })),
+            )
+                .into_response();
+            if let Ok(val) = HeaderValue::from_str(&retry_after_secs.to_string()) {
+                resp.headers_mut().insert(header::RETRY_AFTER, val);
+            }
+            resp
+        }
+        BillingRejection::InsufficientFunds {
+            workspace_id,
+            available_micros,
+            required_micros,
+        } => (
+            StatusCode::PAYMENT_REQUIRED,
+            Json(json!({
+                "error": {
+                    "code": "insufficient_funds",
+                    "type": "billing_error",
+                    "message": "Insufficient account funds",
+                    "metadata": {
+                        "workspaceId": workspace_id,
+                        "availableMicros": available_micros,
+                        "requiredMicros": required_micros,
+                    }
+                }
+            })),
+        )
+            .into_response(),
+        BillingRejection::EntitlementRequired { reason } => (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": {
+                    "code": "EntitlementError",
+                    "type": "entitlement_error",
+                    "message": reason,
+                }
+            })),
+        )
+            .into_response(),
+        BillingRejection::Database(msg) => {
+            err_resp(StatusCode::INTERNAL_SERVER_ERROR, "billing_db_error", &msg)
+        }
+    }
+}
+
+/// Detects Workspace BYOK routing (`console-<slug>/<model>` or `x-opencode-provider: console-<slug>`).
+/// Returns `(slug, stripped_upstream_model)`.
+fn detect_console_byok(headers: &HeaderMap, model: &str) -> Option<(String, String)> {
+    let trimmed = model.trim();
+    if let Some((prefix, rest)) = trimmed.split_once('/') {
+        let lower_prefix = prefix.trim().to_ascii_lowercase();
+        if let Some(slug) = lower_prefix.strip_prefix("console-") {
+            let clean_slug = slug.trim();
+            let clean_model = rest.trim();
+            if !clean_slug.is_empty() && !clean_model.is_empty() {
+                return Some((clean_slug.to_string(), clean_model.to_string()));
+            }
+        }
+    }
+    if let Some(hdr_prov) = headers
+        .get("x-opencode-provider")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let lower = hdr_prov.to_ascii_lowercase();
+        if let Some(slug) = lower.strip_prefix("console-") {
+            let clean_slug = slug.trim();
+            if !clean_slug.is_empty() {
+                let expected_prefix = format!("console-{clean_slug}/");
+                let clean_model = if trimmed.to_ascii_lowercase().starts_with(&expected_prefix) {
+                    trimmed[expected_prefix.len()..].trim().to_string()
+                } else {
+                    trimmed.to_string()
+                };
+                return Some((clean_slug.to_string(), clean_model));
+            }
+        }
+    }
+    None
+}
+
+fn estimate_request_tokens(req: &UnifiedRequest) -> OpenCodeTokenBreakdown {
+    let mut char_count = req.system_prompt.len();
+    for m in &req.messages {
+        char_count = char_count.saturating_add(m.content.len());
+    }
+    let est_input = ((char_count / 4) as u64).max(16);
+    let est_output = u64::from(req.max_tokens.unwrap_or(256).clamp(16, 1024));
+    OpenCodeTokenBreakdown {
+        input: est_input,
+        output: est_output,
+        ..Default::default()
+    }
+}
+
+fn inject_usage_cost_envelope(target: &mut Value, envelope: &UsageCostEnvelope) {
+    let opencode_val = serde_json::to_value(&envelope.opencode).unwrap_or_else(|_| json!({}));
+    if let Some(usage_obj) = target.get_mut("usage").and_then(Value::as_object_mut) {
+        usage_obj.insert("cost".to_string(), json!(envelope.cost));
+        usage_obj.insert("opencode".to_string(), opencode_val);
+    } else if let Some(root_obj) = target.as_object_mut() {
+        root_obj.insert(
+            "usage".to_string(),
+            json!({
+                "cost": envelope.cost,
+                "opencode": opencode_val,
+            }),
+        );
+    }
+}
+
+fn parse_gemini_model_action(model_action: &str) -> Result<(String, bool), String> {
+    let cleaned = model_action.trim().trim_start_matches('/');
+    let Some((model_raw, action_raw)) = cleaned.rsplit_once(':') else {
+        return Err(
+            "Invalid Gemini model path; expected `<model>:generateContent` or `<model>:streamGenerateContent`"
+                .to_string(),
+        );
+    };
+    let model = model_raw.trim().strip_prefix("models/").unwrap_or(model_raw.trim());
+    if model.is_empty() {
+        return Err("Missing model name in Gemini path".to_string());
+    }
+    match action_raw.trim() {
+        "generateContent" => Ok((model.to_string(), false)),
+        "streamGenerateContent" => Ok((model.to_string(), true)),
+        other => Err(format!(
+            "Unsupported Gemini action `{other}`; expected `generateContent` or `streamGenerateContent`"
+        )),
+    }
+}
+
+fn inbound_gemini_to_unified(
+    model: &str,
+    stream: bool,
+    body: &Value,
+) -> Result<UnifiedRequest, String> {
+    let mut system_parts = Vec::new();
+    if let Some(sys) = body
+        .get("systemInstruction")
+        .or_else(|| body.get("system_instruction"))
+    {
+        if let Some(parts) = sys.get("parts").and_then(Value::as_array) {
+            for p in parts {
+                if let Some(t) = p.get("text").and_then(Value::as_str) {
+                    if !t.is_empty() {
+                        system_parts.push(t.to_string());
+                    }
+                }
+            }
+        } else if let Some(t) = sys.as_str() {
+            if !t.is_empty() {
+                system_parts.push(t.to_string());
+            }
+        }
+    }
+
+    let mut messages = Vec::new();
+    if let Some(contents) = body.get("contents").and_then(Value::as_array) {
+        for turn in contents {
+            let role_raw = turn.get("role").and_then(Value::as_str).unwrap_or("user");
+            let mut text_parts = Vec::new();
+            let mut reasoning_parts = Vec::new();
+            let mut tool_calls = Vec::new();
+            let mut images = Vec::new();
+
+            if let Some(parts) = turn.get("parts").and_then(Value::as_array) {
+                for (idx, part) in parts.iter().enumerate() {
+                    let is_thought = part.get("thought").and_then(Value::as_bool).unwrap_or(false);
+                    if let Some(t) = part.get("text").and_then(Value::as_str) {
+                        if is_thought {
+                            reasoning_parts.push(t.to_string());
+                        } else {
+                            text_parts.push(t.to_string());
+                        }
+                    }
+                    if let Some(inline) = part
+                        .get("inlineData")
+                        .or_else(|| part.get("inline_data"))
+                    {
+                        if let (Some(mime), Some(data)) = (
+                            inline
+                                .get("mimeType")
+                                .or_else(|| inline.get("mime_type"))
+                                .and_then(Value::as_str),
+                            inline.get("data").and_then(Value::as_str),
+                        ) {
+                            images.push(UnifiedImageAttachment {
+                                mime_type: mime.to_string(),
+                                data_base64: data.to_string(),
+                                filename: None,
+                            });
+                        }
+                    }
+                    if let Some(fc) = part
+                        .get("functionCall")
+                        .or_else(|| part.get("function_call"))
+                    {
+                        let name = fc
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        let args = fc
+                            .get("args")
+                            .map(|v| v.to_string())
+                            .unwrap_or_else(|| "{}".to_string());
+                        let id = fc
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                            .unwrap_or_else(|| format!("call_gem_{idx}"));
+                        tool_calls.push(UnifiedToolCall {
+                            id,
+                            name,
+                            arguments: args,
+                            thought_signature: None,
+                        });
+                    }
+                    if let Some(fr) = part
+                        .get("functionResponse")
+                        .or_else(|| part.get("function_response"))
+                    {
+                        let name = fr
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        let content = fr
+                            .get("response")
+                            .map(|v| {
+                                v.as_str()
+                                    .map(str::to_string)
+                                    .unwrap_or_else(|| v.to_string())
+                            })
+                            .unwrap_or_default();
+                        messages.push(UnifiedMessage {
+                            role: UnifiedRole::Tool,
+                            content,
+                            name,
+                            tool_call_id: fr
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .map(str::to_string),
+                            tool_calls: Vec::new(),
+                            reasoning: None,
+                            images: Vec::new(),
+                        });
+                    }
+                }
+            }
+
+            if !text_parts.is_empty()
+                || !reasoning_parts.is_empty()
+                || !tool_calls.is_empty()
+                || !images.is_empty()
+            {
+                let role = if role_raw.eq_ignore_ascii_case("model")
+                    || role_raw.eq_ignore_ascii_case("assistant")
+                {
+                    UnifiedRole::Assistant
+                } else {
+                    UnifiedRole::User
+                };
+                messages.push(UnifiedMessage {
+                    role,
+                    content: text_parts.join("\n"),
+                    name: None,
+                    tool_call_id: None,
+                    tool_calls,
+                    reasoning: (!reasoning_parts.is_empty()).then(|| reasoning_parts.join("\n")),
+                    images,
+                });
+            }
+        }
+    }
+
+    let mut tools = Vec::new();
+    if let Some(tool_arr) = body.get("tools").and_then(Value::as_array) {
+        for t in tool_arr {
+            if let Some(decls) = t
+                .get("functionDeclarations")
+                .or_else(|| t.get("function_declarations"))
+                .and_then(Value::as_array)
+            {
+                for d in decls {
+                    if let Some(name) = d.get("name").and_then(Value::as_str) {
+                        tools.push(UnifiedToolSpec {
+                            name: name.to_string(),
+                            description: d
+                                .get("description")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string(),
+                            parameters: d
+                                .get("parameters")
+                                .cloned()
+                                .unwrap_or_else(|| json!({})),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let gen_cfg = body
+        .get("generationConfig")
+        .or_else(|| body.get("generation_config"));
+    let temperature = gen_cfg
+        .and_then(|c| c.get("temperature"))
+        .and_then(Value::as_f64)
+        .map(|f| f as f32);
+    let max_tokens = gen_cfg
+        .and_then(|c| c.get("maxOutputTokens").or_else(|| c.get("max_output_tokens")))
+        .and_then(Value::as_u64)
+        .map(|n| n as u32);
+    let thinking_budget_tokens = gen_cfg
+        .and_then(|c| c.get("thinkingConfig").or_else(|| c.get("thinking_config")))
+        .and_then(|tc| tc.get("thinkingBudget").or_else(|| tc.get("thinking_budget")))
+        .and_then(Value::as_u64)
+        .map(|n| n as usize);
+
+    Ok(UnifiedRequest {
+        model: model.to_string(),
+        system_prompt: system_parts.join("\n\n"),
+        messages,
+        tools,
+        temperature,
+        max_tokens,
+        thinking_budget_tokens,
+        stream,
+    })
+}
+
+fn unified_to_gemini_json(resp: &UnifiedResponse) -> Value {
+    let mut parts = Vec::new();
+    if let Some(ref reason) = resp.reasoning {
+        if !reason.is_empty() {
+            parts.push(json!({ "thought": true, "text": reason }));
+        }
+    }
+    if !resp.content.is_empty() || resp.tool_calls.is_empty() {
+        parts.push(json!({ "text": resp.content }));
+    }
+    for tc in &resp.tool_calls {
+        let args: Value = serde_json::from_str(&tc.arguments).unwrap_or_else(|_| json!({}));
+        parts.push(json!({
+            "functionCall": {
+                "id": tc.id,
+                "name": tc.name,
+                "args": args,
+            }
+        }));
+    }
+    let finish_reason = match resp.finish_reason.as_str() {
+        "stop" | "" => "STOP",
+        "length" => "MAX_TOKENS",
+        "content_filter" => "SAFETY",
+        other => other,
+    };
+    let total_tokens = if resp.usage.total_tokens > 0 {
+        resp.usage.total_tokens
+    } else {
+        resp.usage.input_tokens.saturating_add(resp.usage.output_tokens)
+    };
+    json!({
+        "candidates": [{
+            "index": 0,
+            "content": {
+                "role": "model",
+                "parts": parts,
+            },
+            "finishReason": finish_reason,
+        }],
+        "usageMetadata": {
+            "promptTokenCount": resp.usage.input_tokens,
+            "candidatesTokenCount": resp.usage.output_tokens,
+            "cachedContentTokenCount": resp.usage.cache_read_tokens,
+            "totalTokenCount": total_tokens,
+        },
+        "modelVersion": resp.model,
+    })
 }
 
 fn unified_to_provider_request(req: UnifiedRequest) -> ProviderRequest {
@@ -1563,29 +2397,176 @@ fn unified_to_provider_request(req: UnifiedRequest) -> ProviderRequest {
     }
 }
 
-fn provider_response_to_unified(resp: ProviderResponse) -> UnifiedResponse {
+fn provider_response_to_unified(resp: &ProviderResponse) -> UnifiedResponse {
     UnifiedResponse {
-        provider_id: resp.provider_id,
-        model: resp.model,
-        content: resp.content,
-        reasoning: resp.reasoning,
+        provider_id: resp.provider_id.clone(),
+        model: resp.model.clone(),
+        content: resp.content.clone(),
+        reasoning: resp.reasoning.clone(),
         tool_calls: resp
             .tool_calls
-            .into_iter()
+            .iter()
             .map(|tc| UnifiedToolCall {
-                id: tc.id,
-                name: tc.name,
-                arguments: tc.arguments,
-                thought_signature: tc.thought_signature,
+                id: tc.id.clone(),
+                name: tc.name.clone(),
+                arguments: tc.arguments.clone(),
+                thought_signature: tc.thought_signature.clone(),
             })
             .collect(),
-        finish_reason: resp.finish_reason,
+        finish_reason: resp.finish_reason.clone(),
         usage: UnifiedUsage {
             input_tokens: resp.usage.input_tokens,
             output_tokens: resp.usage.output_tokens,
             cache_read_tokens: resp.usage.cache_read_tokens,
             total_tokens: resp.usage.total_tokens,
         },
+    }
+}
+
+fn provider_response_tokens(resp: &ProviderResponse) -> OpenCodeTokenBreakdown {
+    OpenCodeTokenBreakdown {
+        input: resp.usage.input_tokens,
+        output: resp.usage.output_tokens,
+        reasoning: 0,
+        cache_read: resp.usage.cache_read_tokens,
+        cache_write_5m: resp.usage.cache_creation_tokens,
+        cache_write_1h: 0,
+    }
+}
+
+fn extract_six_bucket_tokens_from_json(
+    val: &Value,
+    wire: GatewayResponseFormat,
+    fallback: &UnifiedUsage,
+) -> OpenCodeTokenBreakdown {
+    match wire {
+        GatewayResponseFormat::ChatCompletions => {
+            let u = val.get("usage");
+            let input = u
+                .and_then(|u| u.get("prompt_tokens").or_else(|| u.get("input_tokens")))
+                .and_then(Value::as_u64)
+                .unwrap_or(fallback.input_tokens);
+            let output = u
+                .and_then(|u| u.get("completion_tokens").or_else(|| u.get("output_tokens")))
+                .and_then(Value::as_u64)
+                .unwrap_or(fallback.output_tokens);
+            let reasoning = u
+                .and_then(|u| u.pointer("/completion_tokens_details/reasoning_tokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let cache_read = u
+                .and_then(|u| u.pointer("/prompt_tokens_details/cached_tokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or(fallback.cache_read_tokens);
+            OpenCodeTokenBreakdown {
+                input,
+                output,
+                reasoning,
+                cache_read,
+                cache_write_5m: 0,
+                cache_write_1h: 0,
+            }
+        }
+        GatewayResponseFormat::Responses => {
+            let u = val.get("usage");
+            let input = u
+                .and_then(|u| u.get("input_tokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or(fallback.input_tokens);
+            let output = u
+                .and_then(|u| u.get("output_tokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or(fallback.output_tokens);
+            let reasoning = u
+                .and_then(|u| u.pointer("/output_tokens_details/reasoning_tokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let cache_read = u
+                .and_then(|u| u.pointer("/input_tokens_details/cached_tokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or(fallback.cache_read_tokens);
+            OpenCodeTokenBreakdown {
+                input,
+                output,
+                reasoning,
+                cache_read,
+                cache_write_5m: 0,
+                cache_write_1h: 0,
+            }
+        }
+        GatewayResponseFormat::AnthropicMessages => {
+            let u = val.get("usage");
+            let input = u
+                .and_then(|u| u.get("input_tokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or(fallback.input_tokens);
+            let output = u
+                .and_then(|u| u.get("output_tokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or(fallback.output_tokens);
+            let cache_read = u
+                .and_then(|u| u.get("cache_read_input_tokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or(fallback.cache_read_tokens);
+            let cache_write_5m = u
+                .and_then(|u| {
+                    u.pointer("/cache_creation/ephemeral_5m_input_tokens")
+                        .or_else(|| u.get("cache_creation_input_tokens"))
+                })
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let cache_write_1h = u
+                .and_then(|u| u.pointer("/cache_creation/ephemeral_1h_input_tokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            OpenCodeTokenBreakdown {
+                input,
+                output,
+                reasoning: 0,
+                cache_read,
+                cache_write_5m,
+                cache_write_1h,
+            }
+        }
+        GatewayResponseFormat::GeminiGenerateContent => {
+            let u = val
+                .get("usageMetadata")
+                .or_else(|| val.get("usage_metadata"))
+                .or_else(|| val.pointer("/response/usageMetadata"));
+            let input = u
+                .and_then(|u| u.get("promptTokenCount").or_else(|| u.get("prompt_token_count")))
+                .and_then(Value::as_u64)
+                .unwrap_or(fallback.input_tokens);
+            let output = u
+                .and_then(|u| {
+                    u.get("candidatesTokenCount")
+                        .or_else(|| u.get("candidates_token_count"))
+                })
+                .and_then(Value::as_u64)
+                .unwrap_or(fallback.output_tokens);
+            let reasoning = u
+                .and_then(|u| {
+                    u.get("thoughtsTokenCount")
+                        .or_else(|| u.get("thoughts_token_count"))
+                })
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let cache_read = u
+                .and_then(|u| {
+                    u.get("cachedContentTokenCount")
+                        .or_else(|| u.get("cached_content_token_count"))
+                })
+                .and_then(Value::as_u64)
+                .unwrap_or(fallback.cache_read_tokens);
+            OpenCodeTokenBreakdown {
+                input,
+                output,
+                reasoning,
+                cache_read,
+                cache_write_5m: 0,
+                cache_write_1h: 0,
+            }
+        }
     }
 }
 
@@ -1629,6 +2610,7 @@ struct StreamSseState {
     emitted_thinking: bool,
     emitted_tools: bool,
     tool_index: usize,
+    ttft_ms: Option<i64>,
 }
 
 impl StreamSseState {
@@ -1639,6 +2621,7 @@ impl StreamSseState {
             emitted_thinking: false,
             emitted_tools: false,
             tool_index: 0,
+            ttft_ms: None,
         }
     }
 }
@@ -1690,6 +2673,15 @@ fn format_sse_delta(
                 "delta": { "type": "text_delta", "text": delta }
             });
             format!("event: content_block_delta\ndata: {chunk}\n\n")
+        }
+        GatewayResponseFormat::GeminiGenerateContent => {
+            let chunk = json!({
+                "candidates": [{
+                    "index": 0,
+                    "content": { "role": "model", "parts": [{ "text": delta }] }
+                }]
+            });
+            format!("data: {chunk}\n\n")
         }
     }
 }
@@ -1776,6 +2768,15 @@ fn format_sse_event(
                     });
                     Some(format!("event: content_block_delta\ndata: {chunk}\n\n"))
                 }
+                GatewayResponseFormat::GeminiGenerateContent => {
+                    let chunk = json!({
+                        "candidates": [{
+                            "index": 0,
+                            "content": { "role": "model", "parts": [{ "thought": true, "text": thinking }] }
+                        }]
+                    });
+                    Some(format!("data: {chunk}\n\n"))
+                }
             }
         }
         ProviderStreamEvent::ToolCallReady(tc) => {
@@ -1848,6 +2849,20 @@ fn format_sse_event(
                         "event: content_block_start\ndata: {start}\n\nevent: content_block_delta\ndata: {delta}\n\n"
                     ))
                 }
+                GatewayResponseFormat::GeminiGenerateContent => {
+                    let args: Value =
+                        serde_json::from_str(&tc.arguments).unwrap_or_else(|_| json!({}));
+                    let chunk = json!({
+                        "candidates": [{
+                            "index": 0,
+                            "content": {
+                                "role": "model",
+                                "parts": [{ "functionCall": { "id": tc.id, "name": tc.name, "args": args } }]
+                            }
+                        }]
+                    });
+                    Some(format!("data: {chunk}\n\n"))
+                }
             }
         }
         ProviderStreamEvent::Usage(u) => match format {
@@ -1886,6 +2901,7 @@ fn format_sse_done(
     resp: &UnifiedResponse,
     st: &StreamSseState,
     created: i64,
+    envelope: Option<&UsageCostEnvelope>,
 ) -> String {
     let actual_finish = if resp.finish_reason.trim().is_empty() {
         "stop"
@@ -1932,7 +2948,7 @@ fn format_sse_done(
                     .collect();
                 fallback_delta.insert("tool_calls".to_string(), Value::Array(tcs));
             }
-            let final_chunk = json!({
+            let mut final_chunk = json!({
                 "id": id,
                 "object": "chat.completion.chunk",
                 "created": created,
@@ -1951,12 +2967,19 @@ fn format_sse_done(
                     }
                 }
             });
+            if let Some(env) = envelope {
+                inject_usage_cost_envelope(&mut final_chunk, env);
+            }
             format!("data: {final_chunk}\n\ndata: [DONE]\n\n")
         }
         GatewayResponseFormat::Responses => {
+            let mut inner = unified_to_responses_json(resp);
+            if let Some(env) = envelope {
+                inject_usage_cost_envelope(&mut inner, env);
+            }
             let completed = json!({
                 "type": "response.completed",
-                "response": unified_to_responses_json(resp)
+                "response": inner
             });
             format!("event: response.completed\ndata: {completed}\n\ndata: [DONE]\n\n")
         }
@@ -1977,7 +3000,7 @@ fn format_sse_done(
                 "length" => "max_tokens",
                 other => other,
             };
-            let msg_delta = json!({
+            let mut msg_delta = json!({
                 "type": "message_delta",
                 "delta": { "stop_reason": stop_reason, "stop_sequence": Value::Null },
                 "usage": {
@@ -1985,10 +3008,25 @@ fn format_sse_done(
                     "output_tokens": resp.usage.output_tokens
                 }
             });
+            if let Some(env) = envelope {
+                inject_usage_cost_envelope(&mut msg_delta, env);
+            }
             out.push_str(&format!("event: message_delta\ndata: {msg_delta}\n\n"));
             let stop = json!({ "type": "message_stop" });
             out.push_str(&format!("event: message_stop\ndata: {stop}\n\n"));
             out
+        }
+        GatewayResponseFormat::GeminiGenerateContent => {
+            let mut final_chunk = unified_to_gemini_json(resp);
+            if st.emitted_text {
+                if let Some(parts) = final_chunk.pointer_mut("/candidates/0/content/parts") {
+                    *parts = json!([]);
+                }
+            }
+            if let Some(env) = envelope {
+                inject_usage_cost_envelope(&mut final_chunk, env);
+            }
+            format!("data: {final_chunk}\n\n")
         }
     }
 }
@@ -2028,6 +3066,15 @@ fn format_sse_error(format: GatewayResponseFormat, err_type: &str, message: &str
             });
             format!("event: error\ndata: {err_json}\n\n")
         }
+        GatewayResponseFormat::GeminiGenerateContent => {
+            let err_json = json!({
+                "error": {
+                    "status": err_type,
+                    "message": message,
+                }
+            });
+            format!("data: {err_json}\n\n")
+        }
     }
 }
 
@@ -2046,7 +3093,7 @@ fn record_gateway_usage_event(state: &AppState, uid: UserId, resp: &ProviderResp
     {
         return;
     }
-    let total_input = if resp.api_mode == gpui_telegram_agent::hermes::providers::ApiMode::AnthropicMessages {
+    let total_input = if resp.api_mode == ApiMode::AnthropicMessages {
         resp.usage
             .input_tokens
             .saturating_add(resp.usage.cache_read_tokens)
@@ -2072,23 +3119,70 @@ fn record_gateway_usage_event(state: &AppState, uid: UserId, resp: &ProviderResp
     );
 }
 
+fn capture_metered_usage(
+    state: &AppState,
+    metering: &mut Option<MeteringContext>,
+    settled: &SettledGatewayResponse,
+    ttft_ms: Option<i64>,
+) -> Option<UsageCostEnvelope> {
+    let ctx = metering.as_mut()?;
+    let res_id = ctx.guard.reservation_id()?.to_string();
+    let duration_ms = i64::try_from(ctx.started_at.elapsed().as_millis()).ok();
+    let suffix = settled
+        .upstream_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| Uuid::new_v4().simple().to_string());
+    let provider_response_id = format!("{res_id}:{suffix}");
+
+    let req = CaptureUsageRequest {
+        reservation_id: res_id,
+        provider_response_id,
+        api_key_id: ctx.api_key_id.clone(),
+        session_id: ctx.session_id.clone(),
+        provider_id: if ctx.provider_id.is_empty() {
+            settled.unified.provider_id.clone()
+        } else {
+            ctx.provider_id.clone()
+        },
+        model_id: if ctx.model_id.is_empty() {
+            settled.unified.model.clone()
+        } else {
+            ctx.model_id.clone()
+        },
+        tokens: settled.tokens,
+        custom_cost_override: ctx.custom_cost_override.clone(),
+        ttft_ms,
+        duration_ms,
+        now_ms: Utc::now().timestamp_millis(),
+    };
+    match state.db.billing_capture_inference_usage(&req) {
+        Ok(outcome) => {
+            ctx.guard.mark_captured();
+            Some(outcome.envelope)
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "billing_capture_inference_usage failed; releasing reservation");
+            ctx.guard.release_now();
+            None
+        }
+    }
+}
+
 fn stream_gateway_sse(
     state: Arc<AppState>,
-    uid: UserId,
-    router: ProviderRouter,
-    prov_req: ProviderRequest,
+    uid: Option<UserId>,
+    model_hint: String,
     format: GatewayResponseFormat,
+    rx: mpsc::Receiver<ProviderStreamEvent>,
+    task: tokio::task::JoinHandle<Result<SettledGatewayResponse, ProviderError>>,
+    metering: Option<MeteringContext>,
 ) -> Response {
-    let model_hint = if prov_req.model.trim().is_empty() {
-        router.active_info().1
-    } else {
-        prov_req.model.clone()
-    };
     let req_id = format!("magpie_{}", Uuid::new_v4().simple());
     let created = Utc::now().timestamp();
-
-    let (tx, rx) = mpsc::channel::<ProviderStreamEvent>(64);
-    let task = tokio::spawn(async move { router.complete(prov_req, Some(tx)).await });
+    let stream_started = Instant::now();
 
     let sse_stream = stream::unfold(
         (
@@ -2100,28 +3194,48 @@ fn stream_gateway_sse(
             model_hint,
             state,
             uid,
+            metering,
         ),
-        move |(mut rx, mut task_guard, finished, mut sse_st, id, mdl, state, uid)| async move {
+        move |(mut rx, mut task_guard, finished, mut sse_st, id, mdl, state, uid, mut metering)| async move {
             if finished {
                 return None;
             }
             while let Some(ev) = rx.recv().await {
+                if sse_st.ttft_ms.is_none() {
+                    sse_st.ttft_ms = i64::try_from(stream_started.elapsed().as_millis()).ok();
+                }
                 if let Some(payload) = format_sse_event(format, &id, &mdl, ev, created, &mut sse_st) {
                     return Some((
                         Ok::<axum::body::Bytes, Infallible>(axum::body::Bytes::from(payload)),
-                        (rx, task_guard, false, sse_st, id, mdl, state, uid),
+                        (rx, task_guard, false, sse_st, id, mdl, state, uid, metering),
                     ));
                 }
             }
 
             let out = if let Some(handle) = task_guard.0.take() {
                 match handle.await {
-                    Ok(Ok(resp)) => {
-                        record_gateway_usage_event(&state, uid, &resp);
-                        let u = provider_response_to_unified(resp);
-                        format_sse_done(format, &id, &u.model, &u, &sse_st, created)
+                    Ok(Ok(settled)) => {
+                        if let (Some(u_id), Some(prov_resp)) =
+                            (uid, &settled.provider_resp_for_legacy)
+                        {
+                            record_gateway_usage_event(&state, u_id, prov_resp);
+                        }
+                        let envelope =
+                            capture_metered_usage(&state, &mut metering, &settled, sse_st.ttft_ms);
+                        format_sse_done(
+                            format,
+                            &id,
+                            &settled.unified.model,
+                            &settled.unified,
+                            &sse_st,
+                            created,
+                            envelope.as_ref(),
+                        )
                     }
                     Ok(Err(err)) => {
+                        if let Some(ref mut ctx) = metering {
+                            ctx.guard.release_now();
+                        }
                         let err_type = match &err {
                             ProviderError::Authentication(_) => "authentication_error",
                             ProviderError::RateLimited { .. } => "rate_limit_error",
@@ -2131,6 +3245,9 @@ fn stream_gateway_sse(
                         format_sse_error(format, err_type, &err.to_string())
                     }
                     Err(join_err) => {
+                        if let Some(ref mut ctx) = metering {
+                            ctx.guard.release_now();
+                        }
                         format_sse_error(format, "upstream_error", &join_err.to_string())
                     }
                 }
@@ -2140,7 +3257,7 @@ fn stream_gateway_sse(
 
             Some((
                 Ok::<axum::body::Bytes, Infallible>(axum::body::Bytes::from(out)),
-                (rx, task_guard, true, sse_st, id, mdl, state, uid),
+                (rx, task_guard, true, sse_st, id, mdl, state, uid, metering),
             ))
         },
     )
@@ -2154,123 +3271,1008 @@ fn stream_gateway_sse(
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-async fn handle_gateway_completion(
-    headers: HeaderMap,
-    state: Arc<AppState>,
-    payload: Value,
-    format: GatewayResponseFormat,
-) -> Response {
-    let Some(uid) = crate::routes::hermes::resolve_optional_bearer_user(&headers, &state) else {
-        return err_resp(
-            StatusCode::UNAUTHORIZED,
-            "missing_token",
-            "Authenticated Bearer token or x-api-key is required for AI gateway endpoints",
-        );
-    };
-    if let Some(cid) = payload.get("chat_id").and_then(|v| v.as_i64()) {
-        if let Err(resp) = check_active_membership(&state, ChatId(cid), uid) {
-            return resp;
+fn wire_format_for_provider_kind(
+    provider_kind: &str,
+    fallback: GatewayResponseFormat,
+) -> GatewayResponseFormat {
+    match provider_kind.trim().to_ascii_lowercase().as_str() {
+        "anthropic" | "anthropic_messages" | "claude" => GatewayResponseFormat::AnthropicMessages,
+        "google" | "gemini" | "gemini_generate_content" => {
+            GatewayResponseFormat::GeminiGenerateContent
+        }
+        "responses" | "openai_responses" | "codex" => GatewayResponseFormat::Responses,
+        "openai" | "chat_completions" => {
+            if fallback == GatewayResponseFormat::Responses {
+                GatewayResponseFormat::Responses
+            } else {
+                GatewayResponseFormat::ChatCompletions
+            }
+        }
+        _ => fallback,
+    }
+}
+
+fn resolve_upstream_http_url(
+    base_url: &str,
+    wire: GatewayResponseFormat,
+    model: &str,
+    stream: bool,
+) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    match wire {
+        GatewayResponseFormat::ChatCompletions => {
+            if trimmed.ends_with("/chat/completions") {
+                trimmed.to_string()
+            } else if trimmed.ends_with("/v1") {
+                format!("{trimmed}/chat/completions")
+            } else {
+                format!("{trimmed}/v1/chat/completions")
+            }
+        }
+        GatewayResponseFormat::Responses => {
+            if trimmed.ends_with("/responses") {
+                trimmed.to_string()
+            } else if trimmed.ends_with("/v1") {
+                format!("{trimmed}/responses")
+            } else {
+                format!("{trimmed}/v1/responses")
+            }
+        }
+        GatewayResponseFormat::AnthropicMessages => resolve_anthropic_messages_url(trimmed),
+        GatewayResponseFormat::GeminiGenerateContent => {
+            resolve_gemini_endpoint_url(trimmed, model, stream)
+        }
+    }
+}
+
+fn build_upstream_request_body(req: &UnifiedRequest, wire: GatewayResponseFormat) -> Value {
+    match wire {
+        GatewayResponseFormat::ChatCompletions => unified_to_chat_completions_request_json(req),
+        GatewayResponseFormat::Responses => unified_to_responses_request_json(req),
+        GatewayResponseFormat::AnthropicMessages => unified_to_anthropic_request_json(req),
+        GatewayResponseFormat::GeminiGenerateContent => build_gemini_generate_content_payload(req),
+    }
+}
+
+fn parse_upstream_non_stream_body(
+    provider_id: &str,
+    model: &str,
+    wire: GatewayResponseFormat,
+    body_text: &str,
+) -> Result<SettledGatewayResponse, ProviderError> {
+    let unified = match wire {
+        GatewayResponseFormat::ChatCompletions => {
+            parse_chat_completions_response_json(provider_id, model, body_text)
+        }
+        GatewayResponseFormat::Responses => {
+            parse_responses_response_json(provider_id, model, body_text)
+        }
+        GatewayResponseFormat::AnthropicMessages => {
+            parse_anthropic_response_json(provider_id, model, body_text)
+        }
+        GatewayResponseFormat::GeminiGenerateContent => {
+            parse_gemini_response_json(provider_id, model, body_text)
+        }
+    }
+    .map_err(|e| ProviderError::Protocol(e.to_string()))?;
+
+    let raw_val: Value = serde_json::from_str(body_text).unwrap_or(Value::Null);
+    let tokens = extract_six_bucket_tokens_from_json(&raw_val, wire, &unified.usage);
+    let upstream_id = raw_val
+        .get("id")
+        .or_else(|| raw_val.get("responseId"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    Ok(SettledGatewayResponse {
+        unified,
+        tokens,
+        upstream_id,
+        provider_resp_for_legacy: None,
+    })
+}
+
+fn is_hop_by_hop_or_auth_header(name_lower: &str) -> bool {
+    matches!(
+        name_lower,
+        "host"
+            | "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailers"
+            | "transfer-encoding"
+            | "upgrade"
+            | "content-length"
+            | "content-type"
+            | "accept-encoding"
+            | "authorization"
+            | "x-api-key"
+            | "x-goog-api-key"
+            | "x-org-id"
+            | "x-workspace-id"
+            | "x-fabushi-client"
+            | "x-fabushi-billing-mode"
+    )
+}
+
+fn build_sanitized_upstream_headers(
+    incoming: &HeaderMap,
+    wire: GatewayResponseFormat,
+    api_key_secret: &str,
+    actor_jwt: Option<&str>,
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for (name, value) in incoming {
+        let name_str = name.as_str();
+        if is_spoofed_opencode_header(name_str) {
+            continue;
+        }
+        let lower = name_str.to_ascii_lowercase();
+        if is_hop_by_hop_or_auth_header(&lower) {
+            continue;
+        }
+        if let Ok(val_str) = value.to_str() {
+            out.push((name_str.to_string(), val_str.to_string()));
         }
     }
 
-    let unified_res = match format {
-        GatewayResponseFormat::ChatCompletions => inbound_chat_completions_to_unified(&payload),
-        GatewayResponseFormat::Responses => inbound_responses_to_unified(&payload),
-        GatewayResponseFormat::AnthropicMessages => inbound_anthropic_to_unified(&payload),
+    let secret = api_key_secret.trim();
+    if !secret.is_empty() {
+        match wire {
+            GatewayResponseFormat::AnthropicMessages => {
+                out.push(("x-api-key".to_string(), secret.to_string()));
+                out.push(("anthropic-version".to_string(), "2023-06-01".to_string()));
+            }
+            GatewayResponseFormat::GeminiGenerateContent => {
+                out.push(("x-goog-api-key".to_string(), secret.to_string()));
+            }
+            GatewayResponseFormat::ChatCompletions | GatewayResponseFormat::Responses => {
+                out.push(("authorization".to_string(), format!("Bearer {secret}")));
+            }
+        }
+    }
+
+    if let Some(jwt) = actor_jwt {
+        out.push((ACTOR_JWT_HEADER_NAME.to_string(), jwt.to_string()));
+    }
+    out
+}
+
+fn mint_byok_actor_jwt(
+    state: &AppState,
+    caller: &BillingCaller,
+    byok: &BillingByokProviderRecord,
+) -> Result<String, Response> {
+    let role = if caller.is_service_account {
+        "service_account".to_string()
+    } else {
+        state
+            .db
+            .pool()
+            .with_reader(|conn| {
+                conn.query_row(
+                    "SELECT role FROM billing_workspace_members WHERE workspace_id = ?1 AND user_id = ?2",
+                    rusqlite::params![caller.workspace_id, caller.user_id.0 as i64],
+                    |r| r.get::<_, String>(0),
+                )
+                .map_err(|e| gpui_telegram_core::error::TelegramError::Database(e.to_string()))
+            })
+            .unwrap_or_else(|_| "member".to_string())
     };
-    let unified = match unified_res {
-        Ok(u) => u,
-        Err(err) => {
-            return err_resp(StatusCode::BAD_REQUEST, "invalid_request", &err.to_string());
+    let email = state
+        .db
+        .get_user(caller.user_id)
+        .ok()
+        .flatten()
+        .and_then(|u| u.username);
+
+    let input = ActorJwtInput {
+        sub: format!("user_{}", caller.user_id.0),
+        workspace_id: caller.workspace_id.clone(),
+        role,
+        email,
+        api_key_id: caller.api_key_id.clone(),
+        provider_slug: Some(format!("console-{}", byok.slug)),
+    };
+    state
+        .billing_actor_signer
+        .sign_actor_jwt(&input, Utc::now().timestamp())
+        .map_err(|e| {
+            err_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "actor_jwt_signing_error",
+                &e.to_string(),
+            )
+        })
+}
+
+async fn run_upstream_http_stream(
+    url: String,
+    headers: Vec<(String, String)>,
+    body: Value,
+    provider_id: String,
+    model: String,
+    wire: GatewayResponseFormat,
+    tx: mpsc::Sender<ProviderStreamEvent>,
+) -> Result<SettledGatewayResponse, ProviderError> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(120))
+        .build()
+        .map_err(|e| ProviderError::Transport(e.to_string()))?;
+
+    let mut req_builder = client.post(&url).json(&body);
+    for (k, v) in headers {
+        req_builder = req_builder.header(k, v);
+    }
+    let resp = req_builder
+        .send()
+        .await
+        .map_err(|e| ProviderError::Transport(e.to_string()))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let err_body = resp.text().await.unwrap_or_default();
+        return Err(match status.as_u16() {
+            401 | 403 => ProviderError::Authentication(format!("HTTP {}: {err_body}", status.as_u16())),
+            429 => ProviderError::RateLimited {
+                status: 429,
+                retry_after_secs: None,
+                message: err_body,
+            },
+            code => ProviderError::UpstreamHttp {
+                status: code,
+                message: err_body,
+            },
+        });
+    }
+
+    let mut content = String::new();
+    let mut reasoning = String::new();
+    let mut tool_calls: Vec<UnifiedToolCall> = Vec::new();
+    let mut finish_reason = "stop".to_string();
+    let mut tokens = OpenCodeTokenBreakdown::default();
+    let mut upstream_id: Option<String> = None;
+    let mut buf = String::new();
+    let mut byte_stream = resp.bytes_stream();
+
+    while let Some(chunk_res) = byte_stream.next().await {
+        let chunk = chunk_res.map_err(|e| ProviderError::Transport(e.to_string()))?;
+        buf.push_str(&String::from_utf8_lossy(&chunk));
+        while let Some(pos) = buf.find('\n') {
+            let line = buf[..pos].trim_end_matches('\r').to_string();
+            buf.drain(..=pos);
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with(':') || trimmed.starts_with("event:") {
+                continue;
+            }
+            let data = trimmed.strip_prefix("data:").map(str::trim).unwrap_or(trimmed);
+            if data.is_empty() || data == "[DONE]" {
+                continue;
+            }
+            if let Ok(raw_val) = serde_json::from_str::<Value>(data) {
+                if upstream_id.is_none() {
+                    upstream_id = raw_val
+                        .get("id")
+                        .or_else(|| raw_val.get("responseId"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                }
+                let parsed_tokens =
+                    extract_six_bucket_tokens_from_json(&raw_val, wire, &UnifiedUsage::default());
+                if parsed_tokens.input > 0 {
+                    tokens.input = parsed_tokens.input;
+                }
+                if parsed_tokens.output > 0 {
+                    tokens.output = parsed_tokens.output;
+                }
+                if parsed_tokens.reasoning > 0 {
+                    tokens.reasoning = parsed_tokens.reasoning;
+                }
+                if parsed_tokens.cache_read > 0 {
+                    tokens.cache_read = parsed_tokens.cache_read;
+                }
+                if parsed_tokens.cache_write_5m > 0 {
+                    tokens.cache_write_5m = parsed_tokens.cache_write_5m;
+                }
+                if parsed_tokens.cache_write_1h > 0 {
+                    tokens.cache_write_1h = parsed_tokens.cache_write_1h;
+                }
+            }
+
+            match wire {
+                GatewayResponseFormat::ChatCompletions | GatewayResponseFormat::Responses => {
+                    if let Ok(Some(ev)) = parse_openai_sse_chunk(trimmed) {
+                        if !ev.text_delta.is_empty() {
+                            content.push_str(&ev.text_delta);
+                            let _ = tx.send(ProviderStreamEvent::TextDelta(ev.text_delta)).await;
+                        }
+                        if let Some(r) = ev.reasoning_delta {
+                            if !r.is_empty() {
+                                reasoning.push_str(&r);
+                                let _ = tx.send(ProviderStreamEvent::ThinkingDelta(r)).await;
+                            }
+                        }
+                        for tc in ev.tool_calls {
+                            tool_calls.push(tc.clone());
+                            let _ = tx
+                                .send(ProviderStreamEvent::ToolCallReady(ProviderToolCall {
+                                    id: tc.id,
+                                    name: tc.name,
+                                    arguments: tc.arguments,
+                                    thought_signature: tc.thought_signature,
+                                }))
+                                .await;
+                        }
+                        if let Some(fr) = ev.finish_reason {
+                            finish_reason = fr;
+                        }
+                        if let Some(u) = ev.usage {
+                            let _ = tx
+                                .send(ProviderStreamEvent::Usage(TokenUsage {
+                                    input_tokens: u.input_tokens,
+                                    output_tokens: u.output_tokens,
+                                    cache_read_tokens: u.cache_read_tokens,
+                                    cache_creation_tokens: 0,
+                                    total_tokens: u.total_tokens,
+                                    estimated_cost_usd: 0.0,
+                                }))
+                                .await;
+                        }
+                    }
+                }
+                GatewayResponseFormat::AnthropicMessages => {
+                    if let Ok(Some(ev)) = parse_anthropic_sse_event("", data) {
+                        if !ev.text_delta.is_empty() {
+                            content.push_str(&ev.text_delta);
+                            let _ = tx.send(ProviderStreamEvent::TextDelta(ev.text_delta)).await;
+                        }
+                        if let Some(r) = ev.reasoning_delta {
+                            if !r.is_empty() {
+                                reasoning.push_str(&r);
+                                let _ = tx.send(ProviderStreamEvent::ThinkingDelta(r)).await;
+                            }
+                        }
+                        if let Some(fr) = ev.finish_reason {
+                            finish_reason = fr;
+                        }
+                    }
+                }
+                GatewayResponseFormat::GeminiGenerateContent => {
+                    if let Ok(Some(ev)) = parse_gemini_sse_data(trimmed, tool_calls.len()) {
+                        if !ev.text_delta.is_empty() {
+                            content.push_str(&ev.text_delta);
+                            let _ = tx.send(ProviderStreamEvent::TextDelta(ev.text_delta)).await;
+                        }
+                        if !ev.thinking_delta.is_empty() {
+                            reasoning.push_str(&ev.thinking_delta);
+                            let _ = tx
+                                .send(ProviderStreamEvent::ThinkingDelta(ev.thinking_delta))
+                                .await;
+                        }
+                        for tc in ev.tool_calls {
+                            tool_calls.push(tc.clone());
+                            let _ = tx
+                                .send(ProviderStreamEvent::ToolCallReady(ProviderToolCall {
+                                    id: tc.id,
+                                    name: tc.name,
+                                    arguments: tc.arguments,
+                                    thought_signature: tc.thought_signature,
+                                }))
+                                .await;
+                        }
+                        if let Some(fr) = ev.finish_reason {
+                            finish_reason = fr;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let total_tokens = tokens.input.saturating_add(tokens.output);
+    Ok(SettledGatewayResponse {
+        unified: UnifiedResponse {
+            provider_id,
+            model,
+            content,
+            reasoning: (!reasoning.is_empty()).then_some(reasoning),
+            tool_calls,
+            finish_reason,
+            usage: UnifiedUsage {
+                input_tokens: tokens.input,
+                output_tokens: tokens.output,
+                cache_read_tokens: tokens.cache_read,
+                total_tokens,
+            },
+        },
+        tokens,
+        upstream_id,
+        provider_resp_for_legacy: None,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_http_upstream_completion(
+    state: Arc<AppState>,
+    caller: &GatewayCaller,
+    incoming_headers: &HeaderMap,
+    unified: UnifiedRequest,
+    client_format: GatewayResponseFormat,
+    base_url: &str,
+    api_key_secret: &str,
+    provider_kind: &str,
+    provider_id: String,
+    actor_jwt: Option<String>,
+    mut metering: Option<MeteringContext>,
+) -> Response {
+    let wire = wire_format_for_provider_kind(provider_kind, client_format);
+    let url = resolve_upstream_http_url(base_url, wire, &unified.model, unified.stream);
+    let upstream_headers = build_sanitized_upstream_headers(
+        incoming_headers,
+        wire,
+        api_key_secret,
+        actor_jwt.as_deref(),
+    );
+    let body = build_upstream_request_body(&unified, wire);
+    let model = unified.model.clone();
+    let uid_opt = caller.authenticated().map(|c| c.user_id);
+
+    if unified.stream {
+        let (tx, rx) = mpsc::channel::<ProviderStreamEvent>(64);
+        let task = tokio::spawn(run_upstream_http_stream(
+            url,
+            upstream_headers,
+            body,
+            provider_id,
+            model.clone(),
+            wire,
+            tx,
+        ));
+        return stream_gateway_sse(state, uid_opt, model, client_format, rx, task, metering);
+    }
+
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(120))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return err_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "http_client_error",
+                &e.to_string(),
+            );
         }
     };
 
-    let router = user_router(&state, uid);
+    let mut req_builder = client.post(&url).json(&body);
+    for (k, v) in upstream_headers {
+        req_builder = req_builder.header(k, v);
+    }
+    let resp = match req_builder.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            return err_resp(StatusCode::BAD_GATEWAY, "upstream_error", &e.to_string());
+        }
+    };
+    let status = resp.status();
+    let body_text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return match status.as_u16() {
+            401 | 403 => err_resp(StatusCode::UNAUTHORIZED, "authentication_error", &body_text),
+            429 => err_resp(StatusCode::TOO_MANY_REQUESTS, "rate_limit_exceeded", &body_text),
+            _ => err_resp(StatusCode::BAD_GATEWAY, "upstream_error", &body_text),
+        };
+    }
+
+    let settled = match parse_upstream_non_stream_body(&provider_id, &model, wire, &body_text) {
+        Ok(s) => s,
+        Err(err) => {
+            return err_resp(StatusCode::BAD_GATEWAY, "upstream_protocol_error", &err.to_string());
+        }
+    };
+
+    let ttft_ms = metering
+        .as_ref()
+        .and_then(|ctx| i64::try_from(ctx.started_at.elapsed().as_millis()).ok());
+    let envelope = capture_metered_usage(&state, &mut metering, &settled, ttft_ms);
+    let mut out = serialize_gateway_response(client_format, &settled.unified);
+    if let Some(ref env) = envelope {
+        inject_usage_cost_envelope(&mut out, env);
+    }
+    (StatusCode::OK, Json(out)).into_response()
+}
+
+fn serialize_gateway_response(format: GatewayResponseFormat, u: &UnifiedResponse) -> Value {
+    match format {
+        GatewayResponseFormat::ChatCompletions => unified_to_chat_completions_json(u),
+        GatewayResponseFormat::Responses => unified_to_responses_json(u),
+        GatewayResponseFormat::AnthropicMessages => unified_to_anthropic_json(u),
+        GatewayResponseFormat::GeminiGenerateContent => unified_to_gemini_json(u),
+    }
+}
+
+async fn execute_provider_router_completion(
+    state: Arc<AppState>,
+    uid: Option<UserId>,
+    router: ProviderRouter,
+    unified: UnifiedRequest,
+    format: GatewayResponseFormat,
+    mut metering: Option<MeteringContext>,
+) -> Response {
     let stream_flag = unified.stream;
     let prov_req = unified_to_provider_request(unified);
+    let model_hint = if prov_req.model.trim().is_empty() {
+        router.active_info().1
+    } else {
+        prov_req.model.clone()
+    };
 
     if stream_flag {
-        return stream_gateway_sse(state, uid, router, prov_req, format);
+        let (tx, rx) = mpsc::channel::<ProviderStreamEvent>(64);
+        let task = tokio::spawn(async move {
+            router.complete(prov_req, Some(tx)).await.map(|resp| {
+                let u = provider_response_to_unified(&resp);
+                let tokens = provider_response_tokens(&resp);
+                SettledGatewayResponse {
+                    unified: u,
+                    tokens,
+                    upstream_id: None,
+                    provider_resp_for_legacy: Some(resp),
+                }
+            })
+        });
+        return stream_gateway_sse(state, uid, model_hint, format, rx, task, metering);
     }
 
     match router.complete(prov_req, None).await {
         Ok(resp) => {
-            record_gateway_usage_event(&state, uid, &resp);
-            let u = provider_response_to_unified(resp);
-            let out = match format {
-                GatewayResponseFormat::ChatCompletions => unified_to_chat_completions_json(&u),
-                GatewayResponseFormat::Responses => unified_to_responses_json(&u),
-                GatewayResponseFormat::AnthropicMessages => unified_to_anthropic_json(&u),
+            if let Some(u_id) = uid {
+                record_gateway_usage_event(&state, u_id, &resp);
+            }
+            let settled = SettledGatewayResponse {
+                unified: provider_response_to_unified(&resp),
+                tokens: provider_response_tokens(&resp),
+                upstream_id: None,
+                provider_resp_for_legacy: Some(resp),
             };
+            let ttft_ms = metering
+                .as_ref()
+                .and_then(|ctx| i64::try_from(ctx.started_at.elapsed().as_millis()).ok());
+            let envelope = capture_metered_usage(&state, &mut metering, &settled, ttft_ms);
+            let mut out = serialize_gateway_response(format, &settled.unified);
+            if let Some(ref env) = envelope {
+                inject_usage_cost_envelope(&mut out, env);
+            }
             (StatusCode::OK, Json(out)).into_response()
         }
-        Err(err) => map_gateway_provider_error(err, &router),
+        Err(err) => {
+            if let Some(ref mut ctx) = metering {
+                ctx.guard.release_now();
+            }
+            map_gateway_provider_error(err, &router)
+        }
     }
 }
 
-/// GET /api/v1/magpie/v1/models
-pub async fn magpie_gateway_models(
+fn reserve_for_gateway(
+    state: &AppState,
+    caller: &GatewayCaller,
+    headers: &HeaderMap,
+    model_id: &str,
+    provider_id: &str,
+    preferred_source: Option<BillingSource>,
+    estimated_tokens: OpenCodeTokenBreakdown,
+    custom_cost_override: Option<ModelCostOverride>,
+) -> Result<MeteringContext, Response> {
+    let request_id = extract_gateway_request_id(headers);
+    let session_id = extract_gateway_session_id(headers);
+    let now_ms = Utc::now().timestamp_millis();
+    let res = state
+        .db
+        .billing_reserve_inference_quota(&ReserveQuotaRequest {
+            workspace_id: caller.workspace_id().to_string(),
+            user_id: caller.user_id(),
+            api_key_id: caller.api_key_id(),
+            is_service_account: caller.is_service_account(),
+            request_id,
+            model_id: model_id.to_string(),
+            provider_id: provider_id.to_string(),
+            preferred_source,
+            estimated_tokens,
+            custom_cost_override: custom_cost_override.clone(),
+            reservation_ttl_ms: 120_000,
+            now_ms,
+        })
+        .map_err(map_billing_rejection)?;
+
+    Ok(MeteringContext {
+        guard: ReservationGuard::new(Arc::clone(&state.db), res.reservation_id),
+        provider_id: provider_id.to_string(),
+        model_id: model_id.to_string(),
+        api_key_id: caller.api_key_id(),
+        session_id,
+        custom_cost_override,
+        started_at: Instant::now(),
+    })
+}
+
+async fn handle_gateway_completion_with_scope(
     headers: HeaderMap,
-    State(state): State<Arc<AppState>>,
+    state: Arc<AppState>,
+    payload: Value,
+    format: GatewayResponseFormat,
+    scope: GatewayRouteScope,
+    gemini_target: Option<(String, bool)>,
 ) -> Response {
-    let Some(uid) = crate::routes::hermes::resolve_optional_bearer_user(&headers, &state) else {
-        return err_resp(
-            StatusCode::UNAUTHORIZED,
-            "missing_token",
-            "Authenticated Bearer token or x-api-key is required to list user models",
-        );
+    let unified = match (format, gemini_target) {
+        (GatewayResponseFormat::GeminiGenerateContent, Some((model, stream))) => {
+            match inbound_gemini_to_unified(&model, stream, &payload) {
+                Ok(u) => u,
+                Err(msg) => return err_resp(StatusCode::BAD_REQUEST, "invalid_request", &msg),
+            }
+        }
+        (GatewayResponseFormat::ChatCompletions, _) => {
+            match inbound_chat_completions_to_unified(&payload) {
+                Ok(u) => u,
+                Err(e) => return err_resp(StatusCode::BAD_REQUEST, "invalid_request", &e.to_string()),
+            }
+        }
+        (GatewayResponseFormat::Responses, _) => match inbound_responses_to_unified(&payload) {
+            Ok(u) => u,
+            Err(e) => return err_resp(StatusCode::BAD_REQUEST, "invalid_request", &e.to_string()),
+        },
+        (GatewayResponseFormat::AnthropicMessages, _) => {
+            match inbound_anthropic_to_unified(&payload) {
+                Ok(u) => u,
+                Err(e) => return err_resp(StatusCode::BAD_REQUEST, "invalid_request", &e.to_string()),
+            }
+        }
+        (GatewayResponseFormat::GeminiGenerateContent, None) => {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "Missing Gemini model and action path",
+            );
+        }
     };
-    let router = user_router(&state, uid);
-    if router.verify_all_providers_availability(false).await {
-        persist_user_router(&state, uid);
+
+    let caller = match resolve_gateway_caller(
+        &headers,
+        &state,
+        ApiKeyResourceScope::ModelsRequest,
+        scope,
+        Some(&unified.model),
+    ) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+
+    if let (Some(auth_caller), Some(cid)) = (
+        caller.authenticated(),
+        payload.get("chat_id").and_then(|v| v.as_i64()),
+    ) {
+        if let Err(resp) = check_active_membership(&state, ChatId(cid), auth_caller.user_id) {
+            return resp;
+        }
     }
-    let snap = router.snapshot();
+
+    let est_tokens = estimate_request_tokens(&unified);
+
+    // 1. Workspace BYOK routing (`console-<slug>/<model>` or `x-opencode-provider: console-<slug>`)
+    if scope != GatewayRouteScope::InferenceGo {
+        if let Some((slug, upstream_model)) = detect_console_byok(&headers, &unified.model) {
+            let Some(auth_caller) = caller.authenticated() else {
+                return err_resp(
+                    StatusCode::UNAUTHORIZED,
+                    "auth_required",
+                    "Authentication is required for workspace BYOK providers",
+                );
+            };
+            let byok = match state
+                .db
+                .billing_get_byok_provider_with_secret(&auth_caller.workspace_id, &slug)
+            {
+                Ok(Some(rec)) if rec.enabled => rec,
+                Ok(_) => {
+                    return err_resp(
+                        StatusCode::NOT_FOUND,
+                        "byok_provider_not_found",
+                        &format!("Workspace BYOK provider `console-{slug}` not found or disabled"),
+                    );
+                }
+                Err(e) => {
+                    return err_resp(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "billing_db_error",
+                        &e.to_string(),
+                    );
+                }
+            };
+            let provider_id = format!("console-{}", byok.slug);
+            let cost_override = byok
+                .custom_cost
+                .clone()
+                .or_else(|| Some(zero_cost_override()));
+            let metering = match reserve_for_gateway(
+                &state,
+                &caller,
+                &headers,
+                &upstream_model,
+                &provider_id,
+                Some(BillingSource::Byok),
+                est_tokens,
+                cost_override,
+            ) {
+                Ok(m) => m,
+                Err(resp) => return resp,
+            };
+            let actor_jwt = if byok.send_identity {
+                match mint_byok_actor_jwt(&state, auth_caller, &byok) {
+                    Ok(tok) => Some(tok),
+                    Err(resp) => return resp,
+                }
+            } else {
+                None
+            };
+            let mut forwarded = unified;
+            forwarded.model = upstream_model;
+            return execute_http_upstream_completion(
+                state,
+                &caller,
+                &headers,
+                forwarded,
+                format,
+                &byok.base_url,
+                &byok.api_key_secret,
+                &byok.provider_kind,
+                provider_id,
+                actor_jwt,
+                Some(metering),
+            )
+            .await;
+        }
+    }
+
+    // 2. Legacy `/api/v1/magpie/v1/*` personal ProviderRouter path (unless explicitly hosted or public free)
+    let explicit_hosted = headers
+        .get("x-fabushi-billing-mode")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("hosted"));
+
+    if scope == GatewayRouteScope::MagpieLegacy && !explicit_hosted {
+        if let Some(auth_caller) = caller.authenticated() {
+            let router = user_router(&state, auth_caller.user_id);
+            if !router.needs_provider_selection() {
+                let provider_id = router.active_info().0;
+                let metering = match reserve_for_gateway(
+                    &state,
+                    &caller,
+                    &headers,
+                    &unified.model,
+                    &provider_id,
+                    Some(BillingSource::Byok),
+                    est_tokens,
+                    Some(zero_cost_override()),
+                ) {
+                    Ok(m) => m,
+                    Err(resp) => return resp,
+                };
+                return execute_provider_router_completion(
+                    state,
+                    Some(auth_caller.user_id),
+                    router,
+                    unified,
+                    format,
+                    Some(metering),
+                )
+                .await;
+            }
+            if !is_curated_free_model(&unified.model) && hosted_upstream_config().is_none() {
+                return execute_provider_router_completion(
+                    state,
+                    Some(auth_caller.user_id),
+                    router,
+                    unified,
+                    format,
+                    None,
+                )
+                .await;
+            }
+        }
+    }
+
+    // 3. Hosted Inference (`/api/v1/inference/*`), Go (`/api/v1/inference/go/v1/*`), or Public Free
+    let preferred_source = match scope {
+        GatewayRouteScope::InferenceGo => Some(BillingSource::Go),
+        _ => match &caller {
+            GatewayCaller::PublicFree { .. } => Some(BillingSource::Free),
+            GatewayCaller::Authenticated(_) => None,
+        },
+    };
+    let provider_label = lookup_model(&unified.model)
+        .map(|m| m.vendor)
+        .unwrap_or_else(|| "fabushi-hosted".to_string());
+
+    let metering = match reserve_for_gateway(
+        &state,
+        &caller,
+        &headers,
+        &unified.model,
+        &provider_label,
+        preferred_source,
+        est_tokens,
+        None,
+    ) {
+        Ok(m) => m,
+        Err(resp) => return resp,
+    };
+
+    if let Some(hosted) = hosted_upstream_config() {
+        return execute_http_upstream_completion(
+            state,
+            &caller,
+            &headers,
+            unified,
+            format,
+            &hosted.base_url,
+            &hosted.api_key,
+            &hosted.provider_kind,
+            provider_label,
+            None,
+            Some(metering),
+        )
+        .await;
+    }
+
+    if let Some(auth_caller) = caller.authenticated() {
+        let router = user_router(&state, auth_caller.user_id);
+        if !router.needs_provider_selection() {
+            return execute_provider_router_completion(
+                state,
+                Some(auth_caller.user_id),
+                router,
+                unified,
+                format,
+                Some(metering),
+            )
+            .await;
+        }
+    }
+
+    let global_router = state.fabushi_core().providers().clone();
+    if !global_router.needs_provider_selection() {
+        return execute_provider_router_completion(
+            state,
+            caller.authenticated().map(|c| c.user_id),
+            global_router,
+            unified,
+            format,
+            Some(metering),
+        )
+        .await;
+    }
+
+    // Drop releases metering reservation atomically via RAII ReservationGuard
+    drop(metering);
+    err_resp(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "provider_not_configured",
+        "No hosted upstream inference backend or personal AI provider is configured",
+    )
+}
+
+async fn list_gateway_models(
+    headers: HeaderMap,
+    state: Arc<AppState>,
+    scope: GatewayRouteScope,
+) -> Response {
+    let caller = match resolve_gateway_caller(
+        &headers,
+        &state,
+        ApiKeyResourceScope::ModelsRead,
+        scope,
+        None,
+    ) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+
     let mut seen = HashSet::new();
     let mut data = Vec::new();
     let now = Utc::now().timestamp();
 
-    for group_id in snap.routing_groups.keys() {
-        let model_id = format!("group/{group_id}");
-        if seen.insert(model_id.clone()) {
-            data.push(json!({
-                "id": model_id,
-                "object": "model",
-                "created": now,
-                "owned_by": "magpie-group",
-            }));
+    if scope == GatewayRouteScope::InferenceHosted {
+        let include_paid = caller.authenticated().is_some();
+        for m in model_catalog() {
+            if !include_paid && !m.is_free {
+                continue;
+            }
+            if seen.insert(m.model_id.clone()) {
+                data.push(json!({
+                    "id": m.model_id,
+                    "object": "model",
+                    "created": now,
+                    "owned_by": m.vendor,
+                    "display_name": m.display_name,
+                    "is_free": m.is_free,
+                    "included_in_go": m.included_in_go,
+                }));
+            }
         }
     }
-    for prof in snap.model_profiles.values() {
-        let owner_usable = if prof.provider_id == "local_hermes" {
-            snap.allow_local_fallback
-        } else {
-            snap.providers.contains_key(&prof.provider_id)
-                && ProviderRouter::provider_availability_in_state(&snap, &prof.provider_id).usable
-        };
-        if !owner_usable {
-            continue;
+
+    if let Some(auth_caller) = caller.authenticated() {
+        if let Ok(byok_list) = state
+            .db
+            .billing_list_byok_providers(&auth_caller.workspace_id)
+        {
+            for byok in byok_list.into_iter().filter(|b| b.enabled) {
+                let prefix = format!("console-{}", byok.slug);
+                for model_name in byok.models {
+                    let full_id = format!("{prefix}/{model_name}");
+                    if seen.insert(full_id.clone()) {
+                        data.push(json!({
+                            "id": full_id,
+                            "object": "model",
+                            "created": now,
+                            "owned_by": prefix,
+                        }));
+                    }
+                }
+            }
         }
-        if seen.insert(prof.model.clone()) {
-            data.push(json!({
-                "id": prof.model,
-                "object": "model",
-                "created": now,
-                "owned_by": prof.provider_id,
-            }));
+
+        let router = user_router(&state, auth_caller.user_id);
+        if router.verify_all_providers_availability(false).await {
+            persist_user_router(&state, auth_caller.user_id);
         }
-    }
-    for p in snap.providers.values() {
-        let usable = ProviderRouter::provider_availability_in_state(&snap, &p.id).usable;
-        if !usable {
-            continue;
+        let snap = router.snapshot();
+
+        for group_id in snap.routing_groups.keys() {
+            let model_id = format!("group/{group_id}");
+            if seen.insert(model_id.clone()) {
+                data.push(json!({
+                    "id": model_id,
+                    "object": "model",
+                    "created": now,
+                    "owned_by": "magpie-group",
+                }));
+            }
         }
-        if !p.default_model.trim().is_empty() && seen.insert(p.default_model.clone()) {
-            data.push(json!({
-                "id": p.default_model,
-                "object": "model",
-                "created": now,
-                "owned_by": p.id,
-            }));
+        for prof in snap.model_profiles.values() {
+            let owner_usable = if prof.provider_id == "local_hermes" {
+                snap.allow_local_fallback
+            } else {
+                snap.providers.contains_key(&prof.provider_id)
+                    && ProviderRouter::provider_availability_in_state(&snap, &prof.provider_id)
+                        .usable
+            };
+            if !owner_usable {
+                continue;
+            }
+            if seen.insert(prof.model.clone()) {
+                data.push(json!({
+                    "id": prof.model,
+                    "object": "model",
+                    "created": now,
+                    "owned_by": prof.provider_id,
+                }));
+            }
+        }
+        for p in snap.providers.values() {
+            let usable = ProviderRouter::provider_availability_in_state(&snap, &p.id).usable;
+            if !usable {
+                continue;
+            }
+            if !p.default_model.trim().is_empty() && seen.insert(p.default_model.clone()) {
+                data.push(json!({
+                    "id": p.default_model,
+                    "object": "model",
+                    "created": now,
+                    "owned_by": p.id,
+                }));
+            }
         }
     }
 
@@ -2284,14 +4286,190 @@ pub async fn magpie_gateway_models(
         .into_response()
 }
 
+/// Builds the OpenCode-compatible `/api/v1/inference/*` metered gateway router.
+///
+/// Note: `GET /api/v1/inference/go/v1/usage` and `GET /api/v1/inference/.well-known/jwks.json`
+/// are mounted in `crate::routes::billing::router()` and are intentionally not duplicated here.
+pub fn inference_router() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/api/v1/inference/models", get(inference_gateway_models))
+        .route(
+            "/api/v1/inference/openai/v1/chat/completions",
+            post(inference_openai_chat_completions),
+        )
+        .route(
+            "/api/v1/inference/openai/v1/responses",
+            post(inference_openai_responses),
+        )
+        .route(
+            "/api/v1/inference/anthropic/v1/messages",
+            post(inference_anthropic_messages),
+        )
+        .route(
+            "/api/v1/inference/google/v1beta/models/{*model_action}",
+            post(inference_google_generate_content),
+        )
+        .route(
+            "/api/v1/inference/go/v1/chat/completions",
+            post(inference_go_chat_completions),
+        )
+        .route(
+            "/api/v1/inference/go/v1/messages",
+            post(inference_go_messages),
+        )
+        .route(
+            "/api/v1/inference/go/v1/responses",
+            post(inference_go_responses),
+        )
+}
+
+async fn inference_gateway_models(
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    list_gateway_models(headers, state, GatewayRouteScope::InferenceHosted).await
+}
+
+async fn inference_openai_chat_completions(
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<Value>,
+) -> Response {
+    handle_gateway_completion_with_scope(
+        headers,
+        state,
+        payload,
+        GatewayResponseFormat::ChatCompletions,
+        GatewayRouteScope::InferenceHosted,
+        None,
+    )
+    .await
+}
+
+async fn inference_openai_responses(
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<Value>,
+) -> Response {
+    handle_gateway_completion_with_scope(
+        headers,
+        state,
+        payload,
+        GatewayResponseFormat::Responses,
+        GatewayRouteScope::InferenceHosted,
+        None,
+    )
+    .await
+}
+
+async fn inference_anthropic_messages(
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<Value>,
+) -> Response {
+    handle_gateway_completion_with_scope(
+        headers,
+        state,
+        payload,
+        GatewayResponseFormat::AnthropicMessages,
+        GatewayRouteScope::InferenceHosted,
+        None,
+    )
+    .await
+}
+
+async fn inference_google_generate_content(
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+    Path(model_action): Path<String>,
+    Json(payload): Json<Value>,
+) -> Response {
+    let (model, stream) = match parse_gemini_model_action(&model_action) {
+        Ok(parsed) => parsed,
+        Err(msg) => return err_resp(StatusCode::BAD_REQUEST, "invalid_request", &msg),
+    };
+    handle_gateway_completion_with_scope(
+        headers,
+        state,
+        payload,
+        GatewayResponseFormat::GeminiGenerateContent,
+        GatewayRouteScope::InferenceHosted,
+        Some((model, stream)),
+    )
+    .await
+}
+
+async fn inference_go_chat_completions(
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<Value>,
+) -> Response {
+    handle_gateway_completion_with_scope(
+        headers,
+        state,
+        payload,
+        GatewayResponseFormat::ChatCompletions,
+        GatewayRouteScope::InferenceGo,
+        None,
+    )
+    .await
+}
+
+async fn inference_go_messages(
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<Value>,
+) -> Response {
+    handle_gateway_completion_with_scope(
+        headers,
+        state,
+        payload,
+        GatewayResponseFormat::AnthropicMessages,
+        GatewayRouteScope::InferenceGo,
+        None,
+    )
+    .await
+}
+
+async fn inference_go_responses(
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<Value>,
+) -> Response {
+    handle_gateway_completion_with_scope(
+        headers,
+        state,
+        payload,
+        GatewayResponseFormat::Responses,
+        GatewayRouteScope::InferenceGo,
+        None,
+    )
+    .await
+}
+
+/// GET /api/v1/magpie/v1/models
+pub async fn magpie_gateway_models(
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    list_gateway_models(headers, state, GatewayRouteScope::MagpieLegacy).await
+}
+
 /// POST /api/v1/magpie/v1/chat/completions
 pub async fn magpie_gateway_chat_completions(
     headers: HeaderMap,
     State(state): State<Arc<AppState>>,
     Json(payload): Json<Value>,
 ) -> Response {
-    handle_gateway_completion(headers, state, payload, GatewayResponseFormat::ChatCompletions)
-        .await
+    handle_gateway_completion_with_scope(
+        headers,
+        state,
+        payload,
+        GatewayResponseFormat::ChatCompletions,
+        GatewayRouteScope::MagpieLegacy,
+        None,
+    )
+    .await
 }
 
 /// POST /api/v1/magpie/v1/responses
@@ -2300,7 +4478,15 @@ pub async fn magpie_gateway_responses(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<Value>,
 ) -> Response {
-    handle_gateway_completion(headers, state, payload, GatewayResponseFormat::Responses).await
+    handle_gateway_completion_with_scope(
+        headers,
+        state,
+        payload,
+        GatewayResponseFormat::Responses,
+        GatewayRouteScope::MagpieLegacy,
+        None,
+    )
+    .await
 }
 
 /// POST /api/v1/magpie/v1/messages
@@ -2309,11 +4495,13 @@ pub async fn magpie_gateway_messages(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<Value>,
 ) -> Response {
-    handle_gateway_completion(
+    handle_gateway_completion_with_scope(
         headers,
         state,
         payload,
         GatewayResponseFormat::AnthropicMessages,
+        GatewayRouteScope::MagpieLegacy,
+        None,
     )
     .await
 }

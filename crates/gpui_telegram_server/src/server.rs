@@ -314,6 +314,7 @@ pub struct AppState {
     pub orca_telegram_links: Arc<RwLock<HashMap<String, i64>>>,
     pub marketplace_oauth_broker: Arc<crate::routes::marketplace::MarketplaceOAuthBroker>,
     pub atproto: Arc<crate::atproto_bridge::AtprotoStack>,
+    pub billing_actor_signer: Arc<fabushi_subscription::actor_jwt::ActorJwtSigner>,
     _orca_temp_dir: Option<Arc<tempfile::TempDir>>,
 }
 
@@ -1180,6 +1181,13 @@ impl AppState {
             config.rate_limit_rps,
             config.rate_limit_burst,
         ));
+        let billing_actor_key_env = std::env::var("BILLING_ACTOR_JWT_PRIVATE_KEY").ok();
+        let billing_actor_signer = Arc::new(
+            fabushi_subscription::actor_jwt::ActorJwtSigner::from_pkcs8_or_generate(
+                billing_actor_key_env.as_deref(),
+            )
+            .map_err(|e| format!("invalid BILLING_ACTOR_JWT_PRIVATE_KEY: {e}"))?,
+        );
         let started_at = std::time::Instant::now();
         Ok(Self {
             _shutdown_guard,
@@ -1247,6 +1255,7 @@ impl AppState {
             orca_telegram_links,
             marketplace_oauth_broker: Arc::new(crate::routes::marketplace::MarketplaceOAuthBroker::new()),
             atproto,
+            billing_actor_signer,
             _orca_temp_dir,
         })
     }
@@ -1548,6 +1557,8 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
         .merge(routes::orca_router())
         .merge(routes::im_parity::router())
         .merge(routes::link_preview::router())
+        .merge(routes::billing::router())
+        .merge(routes::magpie_api::inference_router())
         // --- Public Routes ---
         .route("/health", get(health_check))
         .route("/ready", get(readiness_check))
@@ -2423,6 +2434,7 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
                 axum::http::HeaderName::from_static("ratelimit-limit"),
                 axum::http::HeaderName::from_static("ratelimit-remaining"),
                 axum::http::HeaderName::from_static("ratelimit-reset"),
+                axum::http::header::RETRY_AFTER,
                 axum::http::header::CONTENT_DISPOSITION,
             ]),
         )

@@ -3215,16 +3215,28 @@ mod native_viewport_tests {
             "reload on crashed tab must escalate to respawn_tab"
         );
 
-        // 6. Repeated stalled reload with zero new frames also escalates to `respawn_tab`.
+        // 6a. Unpainted non-blank tab (`frame_count == 0` after load finishes) immediately
+        //     escalates reload to `respawn_tab` so white-screen tabs self-heal on first click.
         assert!(host.respawn_tab(tab_a, Some("https://example.com/healthy")));
         tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        let surface_a_unpainted = host.tab_surface(tab_a).expect("unpainted surface");
+        host.reload(tab_a, false);
+        assert!(
+            !Arc::ptr_eq(&surface_a_unpainted, &host.tab_surface(tab_a).unwrap()),
+            "reload on an unpainted non-blank tab must escalate to respawn_tab"
+        );
+
+        // 6b. Healthy painted tab sends native Reload on 1st reload, then escalates to
+        //     `respawn_tab` on 2nd reload if zero new frames arrive.
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
         let surface_a_pre_reload = host.tab_surface(tab_a).expect("pre-reload surface");
-        host.reload(tab_a, false); // 1st reload records (Instant::now(), frame_count=0)
+        surface_a_pre_reload.push_bgra(1, 2, 2, vec![0u8; 16]);
+        host.reload(tab_a, false); // 1st reload records (Instant::now(), frame_count=1)
         assert!(
             Arc::ptr_eq(&surface_a_pre_reload, &host.tab_surface(tab_a).unwrap()),
             "first normal reload on healthy tab sends native Reload without respawn"
         );
-        host.reload(tab_a, false); // 2nd reload with zero frames delivered -> escalates to respawn!
+        host.reload(tab_a, false); // 2nd reload with zero new frames delivered -> escalates to respawn!
         assert!(
             !Arc::ptr_eq(&surface_a_pre_reload, &host.tab_surface(tab_a).unwrap()),
             "repeated reload with zero frames must auto-escalate to respawn_tab"

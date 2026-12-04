@@ -19,6 +19,7 @@ pub mod devices;
 pub mod e2ee;
 pub mod hermes;
 pub mod im_parity;
+pub mod integrations_api;
 pub mod link_preview;
 pub mod magpie_api;
 pub mod marketplace;

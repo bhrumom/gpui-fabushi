@@ -3528,6 +3528,8 @@ fn friendly_provider_label_for_error(pid: Option<&str>, kind: Option<&str>) -> S
             magpie_gateway::SubscriptionKind::GeminiCodeAssist => "Gemini".to_string(),
             magpie_gateway::SubscriptionKind::Antigravity => "Antigravity".to_string(),
             magpie_gateway::SubscriptionKind::GrokSuperGrok => "SuperGrok".to_string(),
+            magpie_gateway::SubscriptionKind::FabushiCloud => "Fabushi Cloud".to_string(),
+            magpie_gateway::SubscriptionKind::OpenCodeGo => "OpenCode Go".to_string(),
         };
     }
     pid.map(str::trim)

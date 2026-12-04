@@ -7,6 +7,7 @@ pub mod http_proxy;
 pub mod import;
 pub mod masking;
 pub mod models_catalog;
+pub mod oauth;
 pub mod presets;
 pub mod protocol;
 pub mod routing;
@@ -39,10 +40,41 @@ pub use masking::{
     StreamingUnmasker,
 };
 pub use models_catalog::{
-    fetch_live_upstream_models, fetch_models_dev_catalog, merge_discovered_models,
-    models_dev_provider_id_for_subscription, parse_models_dev_json,
+    bundled_offline_models_v2_catalog, default_openai_chatgpt_allowlist,
+    default_openai_codex_allowlist, fetch_live_upstream_models, fetch_models_dev_catalog,
+    fetch_models_dev_v2_catalog, fetch_models_dev_v2_catalog_from_urls, merge_discovered_models,
+    models_dev_provider_id_for_subscription, parse_models_dev_json, parse_models_dev_v2_json,
     parse_openai_or_codex_models_response, parse_vertex_or_gemini_models_response,
-    CompactModelsCatalog, MODELS_DEV_API_URL, MODELS_DEV_CACHE_TTL_MS,
+    CompactModelsCatalog, ModelApiRouteV2, ModelCacheCostV2, ModelCapabilitiesV2,
+    ModelCostOverrideV2, ModelCostV2, ModelLimitV2, ModelModalitiesV2, ModelReasoningCapabilityV2,
+    ModelsDevModelV2, ModelsDevProviderV2, ModelsDevV2Catalog, MODELS_DEV_API_URL,
+    MODELS_DEV_CACHE_TTL_MS, MODELS_DEV_V2_API_URL, OPENAI_CHATGPT_ALLOWLIST_KEY,
+    OPENAI_CODEX_ALLOWLIST_KEY,
+};
+pub use oauth::{
+    builtin_integrations, compute_ath, discover_local_runtimes, driver_for_integration,
+    execute_dpop_request_with_retry, generate_oauth_state, get_builtin_integration, normalize_htu,
+    open_ai_oauth_vault_envelope, parse_http_date_secs, parse_legacy_opencode_auth_json,
+    revoke_provider_credential, seal_ai_oauth_vault_envelope, start_loopback_listener,
+    substitute_env_placeholders, validate_form_answers, verify_copilot_entitlement, verify_proof,
+    verify_rs256_jwt_with_jwks, AiOauthVaultEnvelope, AttemptError, AttemptState, AttemptStatus,
+    AttemptTime, ChatGptExpiredClientTracker, ChatGptSignInPlan, ClaudeConfigDirRotator,
+    CommandAttempt, CompleteAttemptResult, ConnectMethod, ConnectMethodKind, ConnectionKind,
+    CopilotEntitlement, CredentialRefreshCoordinator, CredentialValue, CredentialsExportPayload,
+    DeviceAuthRequest, DeviceCodeResponse, DeviceTokenPollOutcome, DeviceTokenResponse,
+    DiscoveredLocalRuntime, DpopError, DpopHttpResponse, DpopKeyPair, DpopPublicJwk,
+    DpopRetryResult, DriverError, ExportedCredentialRecord, FormField, FormFieldType, FormOption,
+    FormPredicate, FormValidationError, GoogleAiPlanReconsentStore, IntegrationConnection,
+    IntegrationInfo, JwkRsaKey, JwksDocument, LegacyImportedCredential, LocalRuntimeOverrides,
+    LoopbackBindOptions, LoopbackCallbackPayload, LoopbackServerHandle, OAuthAttempt,
+    OAuthAttemptContextSnapshot, OAuthAttemptManager, OAuthAttemptRegistration, OAuthFlowError,
+    OAuthMode, OAuthRedirect, PasteValidationError, PastedRedirectOutcome, PkceChallenge,
+    ProviderDriverDescriptor, RefreshError, RefreshOutcome, RefreshableCredential, RefreshedTokens,
+    RevokeReport, RevokeRequest, RotatingRefreshCache, VaultCryptoError, VerifiedDpopProof,
+    VerifiedIdTokenClaims, WellKnownAuth, WellKnownEntry, WellKnownError, WellKnownManifest,
+    WellKnownRegistry, WellKnownRemoteConfig, DEFAULT_ATTEMPT_TTL_MS, REFRESH_EXPIRY_LEAD_MS,
+    REFRESH_LOCK_TIMEOUT_MS, ROTATING_RETENTION_MS, SCRUB_INTERVAL_MS, TERMINAL_RETENTION_MS,
+    USER_VAULT_CATEGORY_AI_OAUTH, WELLKNOWN_FETCH_TIMEOUT_SECS,
 };
 pub use presets::{
     all_presets, canonical_preset_alias, find_preset, resolve_preset_endpoints, MagpiePreset,

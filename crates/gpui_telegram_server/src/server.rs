@@ -315,6 +315,9 @@ pub struct AppState {
     pub marketplace_oauth_broker: Arc<crate::routes::marketplace::MarketplaceOAuthBroker>,
     pub atproto: Arc<crate::atproto_bridge::AtprotoStack>,
     pub billing_actor_signer: Arc<fabushi_subscription::actor_jwt::ActorJwtSigner>,
+    pub oauth_attempts: Arc<magpie_gateway::OAuthAttemptManager>,
+    pub wellknown_registry: Arc<magpie_gateway::WellKnownRegistry>,
+    pub integrations_runtime: Arc<crate::routes::integrations_api::IntegrationsRuntime>,
     _orca_temp_dir: Option<Arc<tempfile::TempDir>>,
 }
 
@@ -1188,6 +1191,39 @@ impl AppState {
             )
             .map_err(|e| format!("invalid BILLING_ACTOR_JWT_PRIVATE_KEY: {e}"))?,
         );
+        let oauth_attempts = Arc::new(magpie_gateway::OAuthAttemptManager::new());
+        let integrations_runtime =
+            Arc::new(crate::routes::integrations_api::IntegrationsRuntime::new());
+        if let Ok(rt_handle) = tokio::runtime::Handle::try_current() {
+            let attempts_for_scrub = Arc::clone(&oauth_attempts);
+            let runtime_for_scrub = Arc::clone(&integrations_runtime);
+            let mut shutdown_rx = gateway_hub.subscribe_shutdown();
+            rt_handle.spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_millis(
+                    magpie_gateway::SCRUB_INTERVAL_MS,
+                ));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                interval.tick().await;
+                loop {
+                    tokio::select! {
+                        res = shutdown_rx.changed() => {
+                            if res.is_err() || *shutdown_rx.borrow() {
+                                break;
+                            }
+                        }
+                        _ = interval.tick() => {
+                            attempts_for_scrub.scrub_at(chrono::Utc::now().timestamp_millis());
+                            runtime_for_scrub.prune_evicted(&attempts_for_scrub);
+                        }
+                    }
+                }
+            });
+        }
+        let wellknown_cache_dir =
+            std::path::PathBuf::from(&config.media_storage_path).join("wellknown_cache");
+        let wellknown_registry = Arc::new(magpie_gateway::WellKnownRegistry::new(Some(
+            wellknown_cache_dir,
+        )));
         let started_at = std::time::Instant::now();
         Ok(Self {
             _shutdown_guard,
@@ -1256,6 +1292,9 @@ impl AppState {
             marketplace_oauth_broker: Arc::new(crate::routes::marketplace::MarketplaceOAuthBroker::new()),
             atproto,
             billing_actor_signer,
+            oauth_attempts,
+            wellknown_registry,
+            integrations_runtime,
             _orca_temp_dir,
         })
     }
@@ -1558,6 +1597,7 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
         .merge(routes::im_parity::router())
         .merge(routes::link_preview::router())
         .merge(routes::billing::router())
+        .merge(routes::integrations_api::router())
         .merge(routes::magpie_api::inference_router())
         // --- Public Routes ---
         .route("/health", get(health_check))

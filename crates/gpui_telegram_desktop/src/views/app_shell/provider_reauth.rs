@@ -121,7 +121,9 @@ pub fn cli_relogin_command_for_kind(kind: SubscriptionKind) -> Option<&'static s
         SubscriptionKind::GeminiCodeAssist | SubscriptionKind::Antigravity => {
             Some("gcloud auth application-default login")
         }
-        SubscriptionKind::GrokSuperGrok => None,
+        SubscriptionKind::GrokSuperGrok
+        | SubscriptionKind::FabushiCloud
+        | SubscriptionKind::OpenCodeGo => None,
     }
 }
 
@@ -1089,6 +1091,12 @@ pub async fn run_interactive_subscription_reauth_in_dir(
                 ))
             }
         }
+        SubscriptionKind::FabushiCloud => Err(ReauthError::Failed(
+            "Fabushi Cloud supports in-app Connect sign-in (Device Code or fb_sk_* API key) — use Connect Provider without external CLI login".to_string(),
+        )),
+        SubscriptionKind::OpenCodeGo => Err(ReauthError::Failed(
+            "OpenCode Go supports in-app Connect sign-in (Device Code or API key) — use Connect Provider without external CLI login".to_string(),
+        )),
     }
 }
 

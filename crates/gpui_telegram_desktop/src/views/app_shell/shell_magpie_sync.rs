@@ -2095,6 +2095,8 @@ impl AppShell {
             SubscriptionKind::GeminiCodeAssist => "Gemini Code Assist",
             SubscriptionKind::Antigravity => "Antigravity",
             SubscriptionKind::GrokSuperGrok => "SuperGrok",
+            SubscriptionKind::FabushiCloud => "Fabushi Cloud",
+            SubscriptionKind::OpenCodeGo => "OpenCode Go",
         }
         .to_string();
 

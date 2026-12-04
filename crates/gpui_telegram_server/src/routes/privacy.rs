@@ -67,12 +67,34 @@ impl PrivacyCategory {
 }
 
 pub fn get_extended_privacy(db: &ServerDatabase, user_id: UserId) -> ExtendedPrivacySettings {
-    let Ok(Some(raw)) = db.get_user_privacy_raw_json(user_id) else {
-        return ExtendedPrivacySettings::default();
-    };
-    let mut parsed: ExtendedPrivacySettings = serde_json::from_str(&raw).unwrap_or_default();
+    let mut parsed: ExtendedPrivacySettings = db
+        .get_user_privacy_raw_json(user_id)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
     if parsed.p2p_calls_privacy.is_none() {
         parsed.p2p_calls_privacy = Some(parsed.p2p_mode.clone());
+    }
+    match db.get_user_membership(user_id) {
+        Ok(membership) if membership.is_active => {
+            parsed.is_premium = true;
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let remaining_months = match membership.expires_at_ms {
+                Some(exp_ms) if exp_ms > now_ms => {
+                    const MONTH_MS: i64 = 30 * 86_400_000;
+                    let remaining_ms = exp_ms.saturating_sub(now_ms);
+                    let whole = (remaining_ms + MONTH_MS - 1) / MONTH_MS;
+                    whole.clamp(1, u32::MAX as i64) as u32
+                }
+                _ => parsed.premium_months.max(1),
+            };
+            parsed.premium_months = remaining_months;
+        }
+        _ => {
+            parsed.is_premium = false;
+            parsed.premium_months = 0;
+        }
     }
     parsed
 }
@@ -155,6 +177,9 @@ pub fn validate_privacy_patch(patch: &Value) -> std::result::Result<(), String> 
 }
 
 pub fn merge_privacy_patch(current: &mut ExtendedPrivacySettings, patch: &Value) {
+    let preserved_is_premium = current.is_premium;
+    let preserved_premium_months = current.premium_months;
+
     let mut base_val = serde_json::to_value(&*current).unwrap_or_else(|_| Value::Object(Default::default()));
     if let (Some(dst), Some(src)) = (base_val.as_object_mut(), patch.as_object()) {
         for (k, v) in src {
@@ -178,6 +203,9 @@ pub fn merge_privacy_patch(current: &mut ExtendedPrivacySettings, patch: &Value)
                     "notify_sound" => "notifications_sound",
                     other => other,
                 };
+                if matches!(canonical_key, "is_premium" | "premium_months") {
+                    continue;
+                }
                 dst.insert(canonical_key.to_string(), v.clone());
                 if canonical_key == "p2p_calls_privacy" {
                     dst.insert("p2p_mode".to_string(), v.clone());
@@ -187,7 +215,9 @@ pub fn merge_privacy_patch(current: &mut ExtendedPrivacySettings, patch: &Value)
             }
         }
     }
-    if let Ok(updated) = serde_json::from_value::<ExtendedPrivacySettings>(base_val) {
+    if let Ok(mut updated) = serde_json::from_value::<ExtendedPrivacySettings>(base_val) {
+        updated.is_premium = preserved_is_premium;
+        updated.premium_months = preserved_premium_months;
         *current = updated;
     }
 }
@@ -328,5 +358,107 @@ pub fn redact_user_profile_for_viewer(
         is_premium: ext.is_premium,
         status,
         last_seen_ms,
+    }
+}
+
+#[cfg(test)]
+mod privacy_premium_lockdown_tests {
+    use super::*;
+    use crate::db::schema::OrderRecord;
+    use serde_json::json;
+
+    #[test]
+    fn test_merge_privacy_patch_strips_is_premium_and_premium_months_preserving_other_fields() {
+        let mut settings = ExtendedPrivacySettings::default();
+        assert!(!settings.is_premium);
+        assert_eq!(settings.premium_months, 0);
+
+        let patch = json!({
+            "is_premium": true,
+            "premium_months": 12,
+            "phone_privacy": "Nobody",
+            "ttl_months": 6,
+            "notify_sound": false,
+            "p2p_calls_privacy": "Contacts"
+        });
+        merge_privacy_patch(&mut settings, &patch);
+
+        assert!(!settings.is_premium, "is_premium must never be user-writable");
+        assert_eq!(settings.premium_months, 0, "premium_months must never be user-writable");
+        assert_eq!(settings.phone_privacy, "Nobody");
+        assert_eq!(settings.ttl_months, 6);
+        assert!(!settings.notifications_sound);
+        assert_eq!(settings.p2p_mode, "Contacts");
+
+        // Also ensure pre-existing authoritative server premium values cannot be overwritten by patch
+        settings.is_premium = true;
+        settings.premium_months = 3;
+        merge_privacy_patch(
+            &mut settings,
+            &json!({ "is_premium": false, "premium_months": 99, "bio_privacy": "Contacts" }),
+        );
+        assert!(settings.is_premium);
+        assert_eq!(settings.premium_months, 3);
+        assert_eq!(settings.bio_privacy, "Contacts");
+    }
+
+    #[test]
+    fn test_get_extended_privacy_reconciles_premium_from_authoritative_membership() {
+        let db = ServerDatabase::open_in_memory().expect("open in-memory db");
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let uid = UserId(7001);
+        db.create_user(&UserRecord {
+            user_id: uid,
+            username: Some("priv_user".into()),
+            phone: None,
+            first_name: "Priv".into(),
+            last_name: None,
+            bio: None,
+            profile_photo_file_id: None,
+            password_hash: Some("hash".into()),
+            is_bot: false,
+            is_verified: false,
+            is_support: false,
+            is_scam: false,
+            is_fake: false,
+            account_generation: 1,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        })
+        .expect("create user");
+
+        // Even if raw stored settings JSON has forged is_premium=true, get_extended_privacy forces false/0
+        db.save_user_privacy_raw_json(
+            uid,
+            &json!({ "is_premium": true, "premium_months": 12, "phone_privacy": "Nobody" })
+                .to_string(),
+        )
+        .expect("save raw json");
+        let reconciled = get_extended_privacy(&db, uid);
+        assert!(!reconciled.is_premium);
+        assert_eq!(reconciled.premium_months, 0);
+        assert_eq!(reconciled.phone_privacy, "Nobody");
+
+        // After legitimate paid membership fulfillment, get_extended_privacy reflects authoritative status
+        let order = OrderRecord {
+            order_id: "PRIV_ORD_1".into(),
+            user_id: uid,
+            username: "priv_user".into(),
+            plan: "quarterly".into(),
+            amount: "63.00".into(),
+            original_amount: Some("63.00".into()),
+            is_admin_order: false,
+            status: "PENDING".into(),
+            platform: "app".into(),
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        };
+        db.create_order(&order).expect("create order");
+        db.fulfill_order_membership("PRIV_ORD_1", Some("TRADE_PRIV_1"))
+            .expect("fulfill membership");
+
+        let active = get_extended_privacy(&db, uid);
+        assert!(active.is_premium);
+        assert!(active.premium_months >= 3, "quarterly plan should report >= 3 months");
     }
 }

@@ -50,7 +50,10 @@ fn now_epoch_ms() -> i64 {
 // ---------------------------------------------------------------------------
 
 pub async fn list_bots(auth: AuthBearer, State(state): State<Arc<AppState>>) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     let bots = orca_ctx.bots.controller().list_bots().await;
     let home = orca_ctx.bots.home_store();
     let out: Vec<Value> = bots
@@ -65,7 +68,10 @@ pub async fn create_bot(
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     let req: OrcaCreateBotRequest = match parse_optional_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -156,7 +162,10 @@ pub async fn get_bot(
     State(state): State<Arc<AppState>>,
     Path(bot_id): Path<String>,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     match orca_ctx.bots.controller().get_bot(&bot_id).await {
         Ok(bot) => Json(bot_record_to_wire_json(&bot, orca_ctx.bots.home_store())).into_response(),
         Err(err) => map_bots_err(err),
@@ -169,7 +178,10 @@ pub async fn update_bot(
     Path(bot_id): Path<String>,
     body: Bytes,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     let req: OrcaUpdateBotRequest = match parse_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -345,7 +357,10 @@ pub async fn delete_bot(
     State(state): State<Arc<AppState>>,
     Path(bot_id): Path<String>,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     match orca_ctx.bots.delete_bot(&bot_id).await {
         Ok(release) => Json(OrcaDeleteBotResponse {
             deleted: true,
@@ -397,7 +412,10 @@ pub async fn from_template(
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     let req: OrcaFromTemplateRequest = match parse_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -442,7 +460,10 @@ pub async fn memory_get(
     State(state): State<Arc<AppState>>,
     Path(bot_id): Path<String>,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     let bot = match orca_ctx.bots.controller().get_bot(&bot_id).await {
         Ok(b) => b,
         Err(err) => return map_bots_err(err),
@@ -480,7 +501,10 @@ pub async fn memory_write(
     Path(bot_id): Path<String>,
     body: Bytes,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     let req: OrcaMemoryWriteRequest = match parse_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -569,7 +593,10 @@ pub async fn memory_forget(
     Path(bot_id): Path<String>,
     body: Bytes,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     let req: OrcaMemoryForgetRequest = match parse_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -601,7 +628,10 @@ pub async fn memory_undo(
     Path(bot_id): Path<String>,
     body: Bytes,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     let req: OrcaMemoryUndoRequest = match parse_optional_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -720,7 +750,10 @@ pub async fn tidy_up_run(
     Path(bot_id): Path<String>,
     body: Bytes,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     let req: OrcaTidyUpRequest = match parse_optional_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -863,7 +896,10 @@ pub async fn tidy_up_undo(
     Path(bot_id): Path<String>,
     body: Bytes,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     let req: OrcaTidyUpUndoRequest = match parse_optional_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,

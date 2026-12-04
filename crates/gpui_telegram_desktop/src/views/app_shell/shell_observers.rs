@@ -485,6 +485,29 @@ impl AppShell {
                             ConnectionStatus::Offline { .. } => BannerConnectionStatus::WaitingForNetwork,
                         };
                         shell.window_runtime.set_connection_status(banner, None);
+                        match &status {
+                            ConnectionStatus::Connected => {}
+                            ConnectionStatus::Connecting => {
+                                shell
+                                    .window_runtime
+                                    .connecting_widget
+                                    .set_retry_state(0, None);
+                            }
+                            ConnectionStatus::Reconnecting {
+                                attempt,
+                                next_retry_in_secs,
+                            } => {
+                                shell
+                                    .window_runtime
+                                    .connecting_widget
+                                    .set_retry_state(*attempt, Some(*next_retry_in_secs));
+                            }
+                            ConnectionStatus::Offline { reason } => {
+                                let err = (!reason.trim().is_empty()).then(|| reason.clone());
+                                shell.window_runtime.connecting_widget.set_last_error(err);
+                            }
+                        }
+                        shell.sync_connecting_widget_outbox_count();
                         if matches!(
                             banner,
                             BannerConnectionStatus::Connecting
@@ -497,6 +520,9 @@ impl AppShell {
                             shell.coding_host.registered_for_auth_gen = None;
                         }
                         if is_connected && !was_connected {
+                            if shell.is_authenticated && !shell.session_sync.ws_stream_started {
+                                shell.start_ws_inbound_stream(cx);
+                            }
                             let is_reconnect = shell.session_sync.has_connected_ws_once;
                             shell.session_sync.has_connected_ws_once = true;
                             let chat_list_fresh_in_flight = shell
@@ -546,6 +572,30 @@ impl AppShell {
             }
         })
         .detach();
+    }
+
+    /// Triggers an immediate WebSocket reconnect, wakes the offline outbox worker,
+    /// and resets backoff/error display state on `WindowConnectingWidget`.
+    pub fn trigger_manual_reconnect(&mut self, cx: &mut Context<Self>) {
+        self.window_runtime
+            .connecting_widget
+            .set_retry_state(0, None);
+        self.window_runtime.connecting_widget.set_last_error(None);
+        let _ = self
+            .window_runtime
+            .connecting_widget
+            .take_reconnect_requested();
+        self.client.ws_transport.stop();
+        self.client.ws_transport.start();
+        self.client.outbox_worker().wake();
+        self.window_runtime
+            .set_connection_status(BannerConnectionStatus::Connecting, None);
+        self.sync_connecting_widget_outbox_count();
+        self.schedule_connecting_banner_grace_refresh(cx);
+        if self.is_authenticated && !self.session_sync.ws_stream_started {
+            self.start_ws_inbound_stream(cx);
+        }
+        cx.notify();
     }
 
     fn observe_drawer_and_modal_entities(&self, cx: &mut Context<Self>) {
@@ -3029,68 +3079,104 @@ impl AppShell {
                 let months = *months;
                 if !self.is_authenticated || self.session_sync.session_token.is_none() {
                     self.enqueue_localized_non_chat_toast(
-                        "请先登录后再激活高级会员",
-                        "Sign in before activating Premium",
+                        "请先登录后再订阅会员",
+                        "Sign in before starting subscription checkout",
                         2400,
                         cx,
                     );
                     return;
                 }
-                let mut dto = self.build_user_settings_dto(cx);
-                dto.is_premium = true;
-                dto.premium_months = months;
+                let plan: &'static str = match months {
+                    1 => "monthly",
+                    3 => "quarterly",
+                    12 | _ => "yearly",
+                };
+                self.navigate_settings_to(SettingsSectionType::Premium, cx);
                 self.spawn_authed_shell_fut(
                     cx,
                     move |fence| async move {
-                        fence
+                        let order_res = fence
                             .client
-                            .save_my_settings_with_token(&fence.token, fence.client_epoch, &dto)
-                            .await
+                            .http_client
+                            .create_alipay_order(&fence.token, plan, "web")
+                            .await;
+                        let membership_res = if order_res.is_ok() {
+                            fence
+                                .client
+                                .http_client
+                                .check_membership(&fence.token)
+                                .await
+                                .ok()
+                        } else {
+                            None
+                        };
+                        (order_res, membership_res)
                     },
-                    move |s, res, cx| match res {
-                        Ok(saved) if saved.is_premium => {
-                            let confirmed_months = if saved.premium_months > 0 {
-                                saved.premium_months
-                            } else {
-                                months
-                            };
+                    move |s, (order_res, membership_opt), cx| {
+                        if let Some(membership) = membership_opt {
                             s.settings_router.update(cx, |sr, scx| {
                                 let sprem = sr.ensure_premium(scx);
                                 sprem.update(scx, |p, pcx| {
-                                    p.is_premium_active = true;
-                                    p.selected_months = confirmed_months;
+                                    p.is_premium_active = membership.is_premium;
                                     pcx.notify();
                                 });
                                 if let Some(sm) = sr.settings_main.clone() {
                                     sm.update(scx, |m, mcx| {
-                                        m.profile.is_premium = true;
+                                        m.profile.is_premium = membership.is_premium;
                                         mcx.notify();
                                     });
                                 }
                             });
-                            let msg = if s.active_lang_id().starts_with("zh") {
-                                format!("高级会员（{confirmed_months} 个月）已生效")
-                            } else {
-                                format!("Premium ({confirmed_months} mo) activated")
-                            };
-                            s.show_non_chat_toast(msg, 2200, cx);
-                            cx.notify();
                         }
-                        Ok(_) => {
-                            s.enqueue_localized_non_chat_toast(
-                                "服务端未确认高级会员状态",
-                                "Server did not confirm Premium activation",
-                                2600,
-                                cx,
-                            );
-                        }
-                        Err(e) => {
-                            let pfx = tr_str(
-                                s.active_lang_id(),
-                                "激活高级会员失败",
-                                "Premium activation failed",
-                            );
-                            s.show_non_chat_toast(format!("{pfx}: {e}"), 2800, cx);
+                        match order_res {
+                            Ok(order) => {
+                                let mut opened_browser = false;
+                                if let Some(raw_url) = order.payment_url.as_deref() {
+                                    let trimmed = raw_url.trim();
+                                    let lower = trimmed.to_ascii_lowercase();
+                                    if lower.starts_with("http://") || lower.starts_with("https://")
+                                    {
+                                        if let Ok(validated) = crate::views::app_shell::provider_reauth::validate_external_browser_url(trimmed) {
+                                            opened_browser = crate::views::app_shell::provider_reauth::open_external_url_in_system_browser(&validated).is_ok();
+                                        }
+                                    }
+                                }
+                                let is_zh = s.active_lang_id().starts_with("zh");
+                                let msg = if opened_browser {
+                                    if is_zh {
+                                        format!(
+                                            "已创建订阅订单 {}（{}），请在浏览器中完成支付",
+                                            order.order_id, order.plan
+                                        )
+                                    } else {
+                                        format!(
+                                            "Subscription order {} ({}) opened in browser — complete checkout to activate",
+                                            order.order_id, order.plan
+                                        )
+                                    }
+                                } else if is_zh {
+                                    format!(
+                                        "已创建订阅订单 {}（{}），请完成支付后刷新会员状态",
+                                        order.order_id, order.plan
+                                    )
+                                } else {
+                                    format!(
+                                        "Subscription order {} ({}) created — complete checkout to activate",
+                                        order.order_id, order.plan
+                                    )
+                                };
+                                s.show_non_chat_toast(msg, 3800, cx);
+                                cx.notify();
+                            }
+                            Err(err) => {
+                                let pfx = tr_str(
+                                    s.active_lang_id(),
+                                    "订阅结算暂不可用",
+                                    "Subscription checkout unavailable",
+                                );
+                                s.show_non_chat_toast(format!("{pfx}: {err}"), 3400, cx);
+                                cx.notify();
+                            }
                         }
                     },
                 );

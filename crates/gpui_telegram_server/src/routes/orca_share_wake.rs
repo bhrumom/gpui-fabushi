@@ -182,7 +182,10 @@ pub async fn orca_wake_ws(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     let host_id = query
         .host_id
         .filter(|s| !s.trim().is_empty())
@@ -313,7 +316,10 @@ pub async fn package_export(
     Path(bot_id): Path<String>,
     body: Bytes,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     let req: OrcaPackageExportRequest = match parse_optional_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -357,7 +363,10 @@ pub async fn package_import(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     if body.is_empty() {
         return orca_err(
             StatusCode::BAD_REQUEST,
@@ -424,7 +433,10 @@ pub async fn share_identity(
     auth: AuthBearer,
     State(state): State<Arc<AppState>>,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     Json(orca_ctx.bots.team_share().public_identity()).into_response()
 }
 
@@ -434,7 +446,10 @@ pub async fn share_seal(
     Path(bot_id): Path<String>,
     body: Bytes,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     let req: OrcaShareSealRequest = match parse_optional_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -582,7 +597,10 @@ pub async fn share_open(
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     let req: OrcaShareOpenRequest = match parse_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -748,7 +766,10 @@ pub async fn import_discover_get(
     State(state): State<Arc<AppState>>,
     Query(query): Query<ImportDiscoverQuery>,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     let now_ms = query.now_ms.unwrap_or_else(now_epoch_ms);
     match orca_ctx.bots.discover_imports(now_ms) {
         Ok(candidates) => Json(json!({
@@ -765,7 +786,10 @@ pub async fn import_discover_post(
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     let req: OrcaImportDiscoverRequest = match parse_optional_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -864,7 +888,10 @@ pub async fn relay_start(
     auth: AuthBearer,
     State(state): State<Arc<AppState>>,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     match orca_ctx.bots.start_tool_relay().await {
         Ok(relay) => Json(OrcaRelayStartResponse {
             running: true,
@@ -880,7 +907,10 @@ pub async fn relay_status(
     auth: AuthBearer,
     State(state): State<Arc<AppState>>,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     match orca_ctx.bots.tool_relay().await {
         Some(relay) => Json(OrcaRelayStatusResponse {
             running: true,
@@ -904,7 +934,10 @@ pub async fn relay_register_tool(
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     let req: OrcaRelayRegisterToolRequest = match parse_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -990,7 +1023,10 @@ pub async fn relay_register_grant(
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     let req: OrcaRelayRegisterGrantRequest = match parse_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -1045,7 +1081,10 @@ pub async fn relay_revoke(
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     let req: OrcaRelayRevokeRequest = match parse_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,

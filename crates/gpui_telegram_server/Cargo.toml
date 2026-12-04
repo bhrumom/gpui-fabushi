@@ -52,6 +52,8 @@ argon2 = { workspace = true }
 ed25519-dalek = { workspace = true }
 x25519-dalek = { workspace = true }
 p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
+ring = "0.17"
+spki = "0.7"
 subtle = "2.6"
 futures = { workspace = true }
 tokio-util = { version = "0.7", features = ["io"] }

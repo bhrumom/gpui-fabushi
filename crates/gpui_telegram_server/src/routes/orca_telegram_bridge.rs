@@ -138,7 +138,10 @@ pub async fn get_telegram_link(
     State(state): State<Arc<AppState>>,
     Path(bot_id): Path<String>,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     if let Err(err) = orca_ctx.bots.controller().get_bot(&bot_id).await {
         return map_bots_err(err);
     }
@@ -160,7 +163,10 @@ pub async fn link_telegram_chat(
     Path(bot_id): Path<String>,
     body: Bytes,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     let bot = match orca_ctx.bots.controller().get_bot(&bot_id).await {
         Ok(b) => b,
         Err(err) => return map_bots_err(err),
@@ -229,7 +235,9 @@ pub async fn bind_bot_to_telegram_chat(
     bot_id: &str,
     explicit_chat_id: Option<i64>,
 ) -> Result<(i64, u64, String), (String, String)> {
-    let orca_ctx = state.orca_for_user(owner_user_id);
+    let orca_ctx = state
+        .try_orca_for_user(owner_user_id)
+        .map_err(|_| ("internal".to_string(), "Failed to initialize user Orca workspace".to_string()))?;
     let bot = orca_ctx.bots
         .controller()
         .get_bot(bot_id)
@@ -303,7 +311,7 @@ pub async fn post_ask_decision_card_to_chat(
     item: &orca_core::bot_items::BotItem,
     chat_id_raw: i64,
 ) -> Option<i64> {
-    let orca_ctx = state.orca_for_user(caller_user_id);
+    let orca_ctx = state.try_orca_for_user(caller_user_id).ok()?;
     let ask = item.ask.as_ref()?;
     let bot = orca_ctx.bots.controller().get_bot(&item.owner_bot_id).await.ok()?;
     let chat_id = ChatId(chat_id_raw);
@@ -353,7 +361,10 @@ pub async fn post_telegram_card(
     Path(bot_id): Path<String>,
     body: Bytes,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     let bot = match orca_ctx.bots.controller().get_bot(&bot_id).await {
         Ok(b) => b,
         Err(err) => return map_bots_err(err),
@@ -617,7 +628,10 @@ pub async fn handle_orca_chat_callback(
     req: &ChatCallbackRequest,
     rest: &str,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(user_id);
+    let orca_ctx = match state.try_orca_for_user(user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     let now_ms = now_epoch_ms();
     let actor_name = state
         .db

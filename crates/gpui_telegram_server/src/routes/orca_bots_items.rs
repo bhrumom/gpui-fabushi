@@ -42,7 +42,7 @@ fn now_epoch_ms() -> i64 {
 }
 
 fn resolve_item(state: &AppState, user_id: gpui_telegram_core::types::UserId, item_num_or_uid: &str) -> Result<BotItem, Response> {
-    let orca_ctx = state.orca_for_user(user_id);
+    let orca_ctx = state.try_orca_for_user(user_id)?;
     let store = orca_ctx.bots.items_store();
     if let Ok(num) = item_num_or_uid.trim().parse::<u64>() {
         match store.get_item_by_number(num) {
@@ -79,7 +79,10 @@ pub async fn list_bot_items(
     Path(bot_id): Path<String>,
     Query(query): Query<ListItemsQuery>,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     let bot = match orca_ctx.bots.controller().get_bot(&bot_id).await {
         Ok(b) => b,
         Err(err) => return map_bots_err(err),
@@ -129,7 +132,10 @@ pub async fn create_bot_item(
     Path(bot_id): Path<String>,
     body: Bytes,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     let req: OrcaCreateItemRequest = match parse_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -199,7 +205,10 @@ pub async fn get_item(
     State(state): State<Arc<AppState>>,
     Path(item_num): Path<String>,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     let item = match resolve_item(&state, auth.user_id, &item_num) {
         Ok(it) => it,
         Err(resp) => return resp,
@@ -242,7 +251,10 @@ pub async fn patch_item(
     Path(item_num): Path<String>,
     body: Bytes,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     let req: OrcaUpdateItemRequest = match parse_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -444,7 +456,10 @@ pub async fn comment_item(
     Path(item_num): Path<String>,
     body: Bytes,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     let req: OrcaItemCommentRequest = match parse_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -539,7 +554,10 @@ pub async fn snooze_item(
     Path(item_num): Path<String>,
     body: Bytes,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     let req: OrcaItemSnoozeRequest = match parse_optional_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -608,7 +626,10 @@ pub async fn needs_you(
     State(state): State<Arc<AppState>>,
     Query(query): Query<NeedsYouQuery>,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     let now_ms = query.now_ms.unwrap_or_else(now_epoch_ms);
     let decorate = |it: &BotItem| -> Value {
         let mut v = serde_json::to_value(it).unwrap_or_else(|_| json!({}));
@@ -692,7 +713,10 @@ pub async fn look_around_get(
     Path(bot_id): Path<String>,
     Query(query): Query<LookAroundQuery>,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     let bot = match orca_ctx.bots.controller().get_bot(&bot_id).await {
         Ok(b) => b,
         Err(err) => return map_bots_err(err),
@@ -732,7 +756,10 @@ pub async fn look_around_post(
     Path(bot_id): Path<String>,
     body: Bytes,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     let req: OrcaLookAroundRequest = match parse_optional_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -880,7 +907,10 @@ pub async fn up_next_get(
     State(state): State<Arc<AppState>>,
     Path(bot_id): Path<String>,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     if let Err(err) = orca_ctx.bots.controller().get_bot(&bot_id).await {
         return map_bots_err(err);
     }
@@ -896,7 +926,10 @@ pub async fn up_next_post(
     Path(bot_id): Path<String>,
     body: Bytes,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     let bot = match orca_ctx.bots.controller().get_bot(&bot_id).await {
         Ok(b) => b,
         Err(err) => return map_bots_err(err),

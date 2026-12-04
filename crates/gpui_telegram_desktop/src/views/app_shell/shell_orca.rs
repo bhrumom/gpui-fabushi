@@ -32,9 +32,9 @@ impl AppShell {
     }
 
     /// Lazily initializes and caches the shared `OrcaDesktopRuntime` on `self.client.runtime()`.
-    pub fn ensure_orca_runtime(&mut self) -> Arc<OrcaDesktopRuntime> {
+    pub fn try_ensure_orca_runtime(&mut self) -> Result<Arc<OrcaDesktopRuntime>, String> {
         if let Some(ref rt) = self.orca_runtime {
-            return Arc::clone(rt);
+            return Ok(Arc::clone(rt));
         }
         let orca_dir = self.preferences_dir.join("orca");
         let scope_tag = self
@@ -47,19 +47,41 @@ impl AppShell {
             .as_deref()
             .filter(|t| !t.is_empty())
             .map(|_| self.build_orca_client());
-        let runtime = OrcaDesktopRuntime::open_default(&orca_dir, remote, tokio_handle.clone())
-            .or_else(|_| {
-                let fallback = std::env::temp_dir().join(format!(
-                    "fabushi-orca-runtime-{}-{}",
-                    scope_tag,
-                    std::process::id()
-                ));
-                OrcaDesktopRuntime::open_isolated(&fallback, tokio_handle)
-            })
-            .expect("open OrcaDesktopRuntime");
+        let runtime =
+            match OrcaDesktopRuntime::open_default(&orca_dir, remote, tokio_handle.clone()) {
+                Ok(rt) => rt,
+                Err(primary_err) => {
+                    eprintln!(
+                        "[shell_orca] WARN: primary OrcaDesktopRuntime open failed ({primary_err}); trying isolated fallback"
+                    );
+                    let fallback = std::env::temp_dir().join(format!(
+                        "fabushi-orca-runtime-{}-{}",
+                        scope_tag,
+                        std::process::id()
+                    ));
+                    OrcaDesktopRuntime::open_isolated(&fallback, tokio_handle).map_err(
+                        |fallback_err| {
+                            let msg = format!(
+                                "Orca runtime unavailable (primary: {primary_err}; fallback: {fallback_err})"
+                            );
+                            eprintln!("[shell_orca] ERROR: {msg}");
+                            msg
+                        },
+                    )?
+                }
+            };
         let arc_rt = Arc::new(runtime);
         self.orca_runtime = Some(Arc::clone(&arc_rt));
-        arc_rt
+        Ok(arc_rt)
+    }
+
+    fn show_orca_runtime_error_toast(&mut self, err: &str, cx: &mut Context<Self>) {
+        let pfx = crate::i18n::tr_str(
+            self.active_lang_id(),
+            "无法启动 Orca 工作区",
+            "Failed to open Orca workspace",
+        );
+        self.show_non_chat_toast(format!("{pfx}: {err}"), 3800, cx);
     }
 
     /// Returns `true` when either the top-level `SecuritySurfaceModal` or an active workspace's
@@ -141,7 +163,21 @@ impl AppShell {
     }
 
     /// Opens or focuses the native GPUI `OrcaBotsWorkspace` main-pane panel.
-    pub fn open_orca_bots_workspace(&mut self, cx: &mut Context<Self>) -> Entity<OrcaBotsWorkspace> {
+    pub fn open_orca_bots_workspace(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<OrcaBotsWorkspace>> {
+        let rt_if_needed = if self.orca_bots_workspace.is_none() {
+            match self.try_ensure_orca_runtime() {
+                Ok(rt) => Some(rt),
+                Err(err) => {
+                    self.show_orca_runtime_error_toast(&err, cx);
+                    return None;
+                }
+            }
+        } else {
+            None
+        };
         self.prepare_orca_panel_transition(
             NavDestination::OrcaBots,
             ActiveWorkspacePanel::OrcaBots,
@@ -156,7 +192,9 @@ impl AppShell {
             });
             existing
         } else {
-            let rt = self.ensure_orca_runtime();
+            let Some(rt) = rt_if_needed else {
+                return None;
+            };
             let created = cx.new(|wcx| OrcaBotsWorkspace::new(rt, pal, lang, wcx));
             cx.observe(&created, |shell: &mut AppShell, ent, cx| {
                 let actions = ent.update(cx, |w, _| w.take_pending_actions());
@@ -174,7 +212,7 @@ impl AppShell {
         };
         self.reconcile_chat_scoped_toasts(cx);
         cx.notify();
-        ob
+        Some(ob)
     }
 
     fn handle_orca_bots_action(&mut self, action: OrcaBotsAction, cx: &mut Context<Self>) {
@@ -200,7 +238,21 @@ impl AppShell {
 
 impl AppShell {
     /// Opens or focuses the native GPUI `OrcaIdeWorkspace` main-pane panel.
-    pub fn open_orca_ide_workspace(&mut self, cx: &mut Context<Self>) -> Entity<OrcaIdeWorkspace> {
+    pub fn open_orca_ide_workspace(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<OrcaIdeWorkspace>> {
+        let rt_if_needed = if self.orca_ide_workspace.is_none() {
+            match self.try_ensure_orca_runtime() {
+                Ok(rt) => Some(rt),
+                Err(err) => {
+                    self.show_orca_runtime_error_toast(&err, cx);
+                    return None;
+                }
+            }
+        } else {
+            None
+        };
         self.prepare_orca_panel_transition(
             NavDestination::OrcaIde,
             ActiveWorkspacePanel::OrcaIde,
@@ -215,7 +267,9 @@ impl AppShell {
             });
             existing
         } else {
-            let rt = self.ensure_orca_runtime();
+            let Some(rt) = rt_if_needed else {
+                return None;
+            };
             let created = cx.new(|wcx| OrcaIdeWorkspace::new(rt, pal, lang, wcx));
             cx.observe(&created, |shell: &mut AppShell, ent, cx| {
                 let actions = ent.update(cx, |w, _| w.take_pending_actions());
@@ -233,7 +287,7 @@ impl AppShell {
         };
         self.reconcile_chat_scoped_toasts(cx);
         cx.notify();
-        oi
+        Some(oi)
     }
 
     fn handle_orca_ide_action(&mut self, action: OrcaIdeAction, cx: &mut Context<Self>) {
@@ -255,7 +309,13 @@ impl AppShell {
                 let _ = self.open_scoped_jump_palette(cx);
             }
             OrcaIdeAction::OpenPopoutKanban => {
-                let rt = self.ensure_orca_runtime();
+                let rt = match self.try_ensure_orca_runtime() {
+                    Ok(rt) => rt,
+                    Err(err) => {
+                        self.show_orca_runtime_error_toast(&err, cx);
+                        return;
+                    }
+                };
                 let pal = self.theme_state.palette;
                 let lang = self.active_lang_id().to_string();
                 if let Err(err) = open_popout_kanban_window(rt, pal, lang, cx) {
@@ -276,11 +336,20 @@ impl AppShell {
     }
 
     /// Opens the top-level `ScopedJumpPalette` (`Cmd+J`) overlay hydrated with live runtime items.
-    pub fn open_scoped_jump_palette(&mut self, cx: &mut Context<Self>) -> Entity<ScopedJumpPalette> {
+    pub fn open_scoped_jump_palette(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<ScopedJumpPalette>> {
+        let rt = match self.try_ensure_orca_runtime() {
+            Ok(rt) => rt,
+            Err(err) => {
+                self.show_orca_runtime_error_toast(&err, cx);
+                return None;
+            }
+        };
         self.clear_ime_and_blur_content_hub_for_transition(true, cx);
         self.occlude_browser_for_overlay(cx);
         self.blur_composer_and_cancel_ime(cx);
-        let rt = self.ensure_orca_runtime();
         let pal = self.theme_state.palette;
         let lang = self.active_lang_id().to_string();
         let (host_id, repo_id, active_layout) = self
@@ -314,7 +383,7 @@ impl AppShell {
         .detach();
         self.orca_jump_palette = Some(created.clone());
         cx.notify();
-        created
+        Some(created)
     }
 
     /// Toggles the top-level `ScopedJumpPalette` overlay open or closed.
@@ -346,7 +415,13 @@ impl AppShell {
         let now_ms = chrono::Utc::now().timestamp_millis();
         match selection {
             JumpPaletteSelection::CreateWorktree { suggested_name } => {
-                let rt = self.ensure_orca_runtime();
+                let rt = match self.try_ensure_orca_runtime() {
+                    Ok(rt) => rt,
+                    Err(err) => {
+                        self.show_orca_runtime_error_toast(&err, cx);
+                        return;
+                    }
+                };
                 let wt_root = rt.data_dir().join("worktrees").join(&suggested_name);
                 let repo_root = rt.data_dir().join("repo");
                 match rt.ide().worktrees().create_worktree(CreateWorktreeRequest {
@@ -362,12 +437,13 @@ impl AppShell {
                     seed_hint: Some(suggested_name),
                 }) {
                     Ok(wt) => {
-                        let ide = self.open_orca_ide_workspace(cx);
-                        ide.update(cx, |w, wcx| {
-                            let rt_clone = w.runtime.clone();
-                            let _ = w.state.refresh_kanban_and_orchestration(&rt_clone);
-                            wcx.notify();
-                        });
+                        if let Some(ide) = self.open_orca_ide_workspace(cx) {
+                            ide.update(cx, |w, wcx| {
+                                let rt_clone = w.runtime.clone();
+                                let _ = w.state.refresh_kanban_and_orchestration(&rt_clone);
+                                wcx.notify();
+                            });
+                        }
                         self.show_non_chat_toast(
                             format!("Created worktree '{}' ({})", wt.title, wt.branch_name),
                             3000,
@@ -379,58 +455,65 @@ impl AppShell {
             }
             JumpPaletteSelection::Item(item) => match item.kind {
                 QuickSwitcherItemKind::Bot => {
-                    let ob = self.open_orca_bots_workspace(cx);
-                    if let Some(bot_id) = item.id.strip_prefix("bot:") {
-                        ob.update(cx, |w, wcx| w.select_bot_by_id(bot_id, wcx));
+                    if let Some(ob) = self.open_orca_bots_workspace(cx) {
+                        if let Some(bot_id) = item.id.strip_prefix("bot:") {
+                            ob.update(cx, |w, wcx| w.select_bot_by_id(bot_id, wcx));
+                        }
                     }
                 }
                 QuickSwitcherItemKind::OpenTab => {
-                    let ide = self.open_orca_ide_workspace(cx);
-                    if let Some(tab_id) = item.id.strip_prefix("tab:") {
-                        ide.update(cx, |w, wcx| {
-                            let _ = w.state.layout.focus_tab(tab_id, now_ms);
-                            let rt_clone = w.runtime.clone();
-                            w.state.persist_layout_to_runtime(&rt_clone);
-                            wcx.notify();
-                        });
+                    if let Some(ide) = self.open_orca_ide_workspace(cx) {
+                        if let Some(tab_id) = item.id.strip_prefix("tab:") {
+                            ide.update(cx, |w, wcx| {
+                                let _ = w.state.layout.focus_tab(tab_id, now_ms);
+                                let rt_clone = w.runtime.clone();
+                                w.state.persist_layout_to_runtime(&rt_clone);
+                                wcx.notify();
+                            });
+                        }
                     }
                 }
                 QuickSwitcherItemKind::Command => match item.id.as_str() {
                     "cmd:kanban" => {
-                        let ide = self.open_orca_ide_workspace(cx);
-                        ide.update(cx, |w, wcx| {
-                            w.state.active_drawer = OrcaIdeDrawer::Kanban;
-                            wcx.notify();
-                        });
+                        if let Some(ide) = self.open_orca_ide_workspace(cx) {
+                            ide.update(cx, |w, wcx| {
+                                w.state.active_drawer = OrcaIdeDrawer::Kanban;
+                                wcx.notify();
+                            });
+                        }
                     }
                     "cmd:flip" => self.flip_chat_terminal_session(cx),
                     "cmd:diff" => {
-                        let ide = self.open_orca_ide_workspace(cx);
-                        ide.update(cx, |w, wcx| {
-                            w.state.active_drawer = OrcaIdeDrawer::DiffTasks;
-                            wcx.notify();
-                        });
+                        if let Some(ide) = self.open_orca_ide_workspace(cx) {
+                            ide.update(cx, |w, wcx| {
+                                w.state.active_drawer = OrcaIdeDrawer::DiffTasks;
+                                wcx.notify();
+                            });
+                        }
                     }
                     "cmd:usage" => {
-                        let ide = self.open_orca_ide_workspace(cx);
-                        ide.update(cx, |w, wcx| {
-                            w.state.active_drawer = OrcaIdeDrawer::UsagePopover;
-                            wcx.notify();
-                        });
+                        if let Some(ide) = self.open_orca_ide_workspace(cx) {
+                            ide.update(cx, |w, wcx| {
+                                w.state.active_drawer = OrcaIdeDrawer::UsagePopover;
+                                wcx.notify();
+                            });
+                        }
                     }
                     "cmd:vault" => {
-                        let ide = self.open_orca_ide_workspace(cx);
-                        ide.update(cx, |w, wcx| {
-                            w.state.active_drawer = OrcaIdeDrawer::AiVault;
-                            wcx.notify();
-                        });
+                        if let Some(ide) = self.open_orca_ide_workspace(cx) {
+                            ide.update(cx, |w, wcx| {
+                                w.state.active_drawer = OrcaIdeDrawer::AiVault;
+                                wcx.notify();
+                            });
+                        }
                     }
                     "cmd:plugins" => {
-                        let ide = self.open_orca_ide_workspace(cx);
-                        ide.update(cx, |w, wcx| {
-                            w.state.active_drawer = OrcaIdeDrawer::Plugins;
-                            wcx.notify();
-                        });
+                        if let Some(ide) = self.open_orca_ide_workspace(cx) {
+                            ide.update(cx, |w, wcx| {
+                                w.state.active_drawer = OrcaIdeDrawer::Plugins;
+                                wcx.notify();
+                            });
+                        }
                     }
                     "cmd:design" => {
                         let bw = self.open_browser_workspace(cx);
@@ -439,16 +522,18 @@ impl AppShell {
                     _ => {}
                 },
                 QuickSwitcherItemKind::PullRequest | QuickSwitcherItemKind::MergeRequest => {
-                    let ide = self.open_orca_ide_workspace(cx);
-                    ide.update(cx, |w, wcx| {
-                        w.state.active_drawer = OrcaIdeDrawer::DiffTasks;
-                        w.state.diff_tab = DiffTasksSubTab::TasksHub;
-                        wcx.notify();
-                    });
+                    if let Some(ide) = self.open_orca_ide_workspace(cx) {
+                        ide.update(cx, |w, wcx| {
+                            w.state.active_drawer = OrcaIdeDrawer::DiffTasks;
+                            w.state.diff_tab = DiffTasksSubTab::TasksHub;
+                            wcx.notify();
+                        });
+                    }
                 }
                 _ => {
-                    let _ = self.open_orca_ide_workspace(cx);
-                    self.show_non_chat_toast(format!("Jumped to {}", item.title), 2400, cx);
+                    if self.open_orca_ide_workspace(cx).is_some() {
+                        self.show_non_chat_toast(format!("Jumped to {}", item.title), 2400, cx);
+                    }
                 }
             },
         }
@@ -458,10 +543,11 @@ impl AppShell {
 impl AppShell {
     /// Flips the active IDE dual-view session between Native Chat and Terminal PTY (`Cmd+Shift+J`).
     pub fn flip_chat_terminal_session(&mut self, cx: &mut Context<Self>) {
-        let ide = self.open_orca_ide_workspace(cx);
-        ide.update(cx, |w, wcx| {
-            w.flip_active_chat_terminal(wcx);
-        });
+        if let Some(ide) = self.open_orca_ide_workspace(cx) {
+            ide.update(cx, |w, wcx| {
+                w.flip_active_chat_terminal(wcx);
+            });
+        }
     }
 
     /// Mounts a top-Z, non-themable host-controlled [`SecuritySurfaceModal`] immediately below
@@ -567,13 +653,14 @@ impl AppShell {
                     );
                 }
                 DesignHandoffTarget::OrcaBot { bot_id } => {
-                    let ob = self.open_orca_bots_workspace(cx);
-                    ob.update(cx, |w, wcx| {
-                        if let Some(bid) = bot_id {
-                            w.select_bot_by_id(bid, wcx);
-                        }
-                        w.inject_design_mode_handoff(handoff.clone(), wcx);
-                    });
+                    if let Some(ob) = self.open_orca_bots_workspace(cx) {
+                        ob.update(cx, |w, wcx| {
+                            if let Some(bid) = bot_id {
+                                w.select_bot_by_id(bid, wcx);
+                            }
+                            w.inject_design_mode_handoff(handoff.clone(), wcx);
+                        });
+                    }
                 }
                 DesignHandoffTarget::ActiveChat => {
                     let png = handoff

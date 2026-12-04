@@ -25,6 +25,15 @@ use crate::views::stage::cards::{
 };
 
 impl AppShell {
+    /// Synchronizes the pending offline outbox badge count on `WindowConnectingWidget`.
+    pub(crate) fn sync_connecting_widget_outbox_count(&mut self) {
+        let pending = self.client.outbox_worker().store().pending_count()
+            + self.session_sync.pending_outgoing_nonces.len();
+        self.window_runtime
+            .connecting_widget
+            .set_pending_outbox_count(pending);
+    }
+
     /// Appends an optimistic outgoing text message to the stage/sidebar and dispatches `send_message_rich`,
     /// clearing any active composer draft for the chat.
     pub fn append_outgoing_text(&mut self, text: String, cx: &mut Context<Self>) {
@@ -71,6 +80,7 @@ impl AppShell {
         self.session_sync
             .pending_outgoing_nonces
             .insert(msg_id, active_chat_id);
+        self.sync_connecting_widget_outbox_count();
 
         let peer_name = self.stage.read(cx).chat_title.clone();
         let my_name = self
@@ -345,6 +355,31 @@ impl AppShell {
                         }
                         Err(err) => {
                             shell.session_sync.pending_nonce_reactions.remove(&sent_msg_id);
+                            shell.stage.update(cx, |st, st_cx| {
+                                let mut updated_visible = false;
+                                if let Some(m) = st.messages.iter_mut().find(|m| m.id == sent_msg_id)
+                                {
+                                    m.delivery_status = DeliveryStatus::Failed;
+                                    updated_visible = true;
+                                }
+                                if let Some(hist) = st.chat_histories.get_mut(&active_chat_id) {
+                                    if let Some(m) = hist.iter_mut().find(|m| m.id == sent_msg_id) {
+                                        m.delivery_status = DeliveryStatus::Failed;
+                                    }
+                                }
+                                if updated_visible {
+                                    st.row_height_cache.rebuild_prefix_sums(&st.messages);
+                                }
+                                st_cx.notify();
+                            });
+                            shell.sidebar.update(cx, |sb, sb_cx| {
+                                if let Some(d) =
+                                    sb.dialogs.iter_mut().find(|d| d.id == active_chat_id)
+                                {
+                                    d.delivery_status = DialogDeliveryStatus::Failed;
+                                }
+                                sb_cx.notify();
+                            });
                             let err_s = err.to_string();
                             if let Some(wait_s) =
                                 crate::views::boxes::modal_render_admin::parse_slowmode_retry_after_secs(&err_s)
@@ -362,6 +397,7 @@ impl AppShell {
                             }
                         }
                     }
+                    shell.sync_connecting_widget_outbox_count();
                     cx.notify();
                 });
             })
@@ -454,23 +490,86 @@ impl AppShell {
         let mut frame_rx = stream_client.ws_channel.subscribe();
 
         cx.spawn(async move |weak_shell: WeakEntity<Self>, app: &mut AsyncApp| {
-            while let Ok(frame) = frame_rx.recv().await {
-                let keep_running = weak_shell
-                    .update(app, |shell, cx| {
-                        if !shell.is_authenticated
-                            || shell.session_sync.auth_generation != stream_auth_gen
-                            || !Arc::ptr_eq(&shell.client, &stream_client)
-                        {
-                            return false;
+            loop {
+                match frame_rx.recv().await {
+                    Ok(frame) => {
+                        let keep_running = weak_shell
+                            .update(app, |shell, cx| {
+                                if !shell.is_authenticated
+                                    || shell.session_sync.auth_generation != stream_auth_gen
+                                    || !Arc::ptr_eq(&shell.client, &stream_client)
+                                {
+                                    if shell.session_sync.auth_generation == stream_auth_gen
+                                        && Arc::ptr_eq(&shell.client, &stream_client)
+                                    {
+                                        shell.session_sync.ws_stream_started = false;
+                                    }
+                                    return false;
+                                }
+                                shell.handle_ws_server_frame(frame, cx);
+                                true
+                            })
+                            .unwrap_or(false);
+                        if !keep_running {
+                            break;
                         }
-                        shell.handle_ws_server_frame(frame, cx);
-                        true
-                    })
-                    .unwrap_or(false);
-                if !keep_running {
-                    break;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        let keep_running = weak_shell
+                            .update(app, |shell, cx| {
+                                if !shell.is_authenticated
+                                    || shell.session_sync.auth_generation != stream_auth_gen
+                                    || !Arc::ptr_eq(&shell.client, &stream_client)
+                                {
+                                    if shell.session_sync.auth_generation == stream_auth_gen
+                                        && Arc::ptr_eq(&shell.client, &stream_client)
+                                    {
+                                        shell.session_sync.ws_stream_started = false;
+                                    }
+                                    return false;
+                                }
+                                eprintln!(
+                                    "[ws-sync] WARN: WebSocket broadcast lagged by {skipped} frames; triggering PTS catch-up"
+                                );
+                                shell.window_runtime.connecting_widget.set_last_error(Some(
+                                    format!("Catching up {skipped} missed events..."),
+                                ));
+                                if let Some(cid) = shell.stage.read(cx).active_chat_id {
+                                    let chat_id = ChatId(cid as i64);
+                                    let last_pts = shell.client.sync_coordinator.last_pts(chat_id);
+                                    let req = SyncGetDifferenceRequest::new(chat_id, last_pts, 100);
+                                    shell.client.ws_channel.send(WsClientFrame::Sync(req));
+                                    shell.load_historical_messages(cid, cx);
+                                }
+                                shell.refresh_chats(cx);
+                                cx.notify();
+                                true
+                            })
+                            .unwrap_or(false);
+                        if !keep_running {
+                            break;
+                        }
+                        continue;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        let _ = weak_shell.update(app, |shell, _| {
+                            if shell.session_sync.auth_generation == stream_auth_gen
+                                && Arc::ptr_eq(&shell.client, &stream_client)
+                            {
+                                shell.session_sync.ws_stream_started = false;
+                            }
+                        });
+                        break;
+                    }
                 }
             }
+            let _ = weak_shell.update(app, |shell, _| {
+                if shell.session_sync.auth_generation == stream_auth_gen
+                    && Arc::ptr_eq(&shell.client, &stream_client)
+                {
+                    shell.session_sync.ws_stream_started = false;
+                }
+            });
         })
         .detach();
     }
@@ -500,7 +599,11 @@ impl AppShell {
                 }
             }
             WsServerFrame::Pong { .. } => {}
-            WsServerFrame::Error { code, .. } => {
+            WsServerFrame::Error {
+                code,
+                message,
+                details,
+            } => {
                 if code == 401 {
                     self.logout(cx);
                     self.auth_wizard.update(cx, |w, wcx| {
@@ -509,7 +612,80 @@ impl AppShell {
                         ));
                         wcx.notify();
                     });
+                    return;
                 }
+                let lang = self.active_lang_id();
+                let trimmed_msg = message.trim();
+                let extra_detail = details
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|d| !d.is_empty() && !trimmed_msg.contains(*d));
+                let detail_body = match (trimmed_msg.is_empty(), extra_detail) {
+                    (false, Some(d)) => format!("{trimmed_msg} ({d})"),
+                    (false, None) => trimmed_msg.to_string(),
+                    (true, Some(d)) => d.to_string(),
+                    (true, None) => String::new(),
+                };
+                match code {
+                    402 => {
+                        let title = tr_str(
+                            lang,
+                            "额度不足或需要有效订阅，请前往订阅中心升级",
+                            "Subscription or credits required — upgrade in Billing",
+                        );
+                        let toast = if detail_body.is_empty() {
+                            title.to_string()
+                        } else {
+                            format!("{title}: {detail_body}")
+                        };
+                        self.show_non_chat_toast(toast, 4500, cx);
+                    }
+                    403 => {
+                        let title = tr_str(lang, "权限不足", "Permission denied");
+                        let toast = if detail_body.is_empty() {
+                            title.to_string()
+                        } else {
+                            format!("{title}: {detail_body}")
+                        };
+                        self.show_non_chat_toast(toast, 3800, cx);
+                    }
+                    429 => {
+                        let title = tr_str(
+                            lang,
+                            "请求过于频繁或已达速率上限，请稍后再试",
+                            "Rate or quota limit exceeded — please wait before retrying",
+                        );
+                        let toast = if detail_body.is_empty() {
+                            title.to_string()
+                        } else {
+                            format!("{title}: {detail_body}")
+                        };
+                        self.show_non_chat_toast(toast, 4200, cx);
+                    }
+                    500..=599 => {
+                        let title = tr_str(lang, "服务端错误", "Server error");
+                        let summary = if detail_body.is_empty() {
+                            format!("{title} ({code})")
+                        } else {
+                            format!("{title} ({code}): {detail_body}")
+                        };
+                        self.window_runtime
+                            .connecting_widget
+                            .set_last_error(Some(summary.clone()));
+                        self.show_non_chat_toast(summary, 4200, cx);
+                    }
+                    c if c >= 400 => {
+                        let title = tr_str(lang, "实时通道错误", "Realtime error");
+                        let toast = if detail_body.is_empty() {
+                            format!("{title} ({c})")
+                        } else {
+                            format!("{title} ({c}): {detail_body}")
+                        };
+                        self.show_non_chat_toast(toast, 3600, cx);
+                    }
+                    _ => {}
+                }
+                cx.notify();
             }
         }
     }
@@ -554,10 +730,11 @@ impl AppShell {
             .remap_local_message_anchor(chat_id, local_id, server_id);
         self.sidebar.update(cx, |sb, sb_cx| {
             if let Some(d) = sb.dialogs.iter_mut().find(|d| d.id == chat_id) {
-                d.delivery_status = if matches!(min_status, DeliveryStatus::Read) {
-                    DialogDeliveryStatus::Read
-                } else {
-                    DialogDeliveryStatus::Sent
+                d.delivery_status = match min_status {
+                    DeliveryStatus::Read => DialogDeliveryStatus::Read,
+                    DeliveryStatus::Failed => DialogDeliveryStatus::Failed,
+                    DeliveryStatus::Sending => DialogDeliveryStatus::Sending,
+                    DeliveryStatus::Sent => DialogDeliveryStatus::Sent,
                 };
             }
             sb_cx.notify();
@@ -628,6 +805,7 @@ impl AppShell {
             .session_sync
             .pending_outgoing_nonces
             .remove(&client_nonce);
+        self.sync_connecting_widget_outbox_count();
         let server_id = u64::try_from(message_id).unwrap_or(0);
         if server_id > 0 {
             self.session_sync

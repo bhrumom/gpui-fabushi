@@ -114,7 +114,10 @@ pub async fn create_run(
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     let req: CreateRunRequest = match parse_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -131,7 +134,10 @@ pub async fn list_runs(
     State(state): State<Arc<AppState>>,
     Query(query): Query<ListRunsQuery>,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     let status = match query
         .status
         .as_deref()
@@ -159,7 +165,10 @@ pub async fn get_run(
     State(state): State<Arc<AppState>>,
     Path(run_id): Path<String>,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     let eng = orca_ctx.ide.orchestration();
     let run = match eng.get_run(&run_id) {
         Ok(r) => r,
@@ -182,7 +191,10 @@ pub async fn create_task(
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     let req: CreateTaskRequest = match parse_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -215,7 +227,10 @@ pub async fn transition_task(
     Path(task_id): Path<String>,
     body: Bytes,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     let req: TransitionTaskBody = match parse_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -315,7 +330,10 @@ pub async fn start_worker(
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     let raw_val: Value = match parse_json_body(&body) {
         Ok(v) => v,
         Err(resp) => return resp,
@@ -377,7 +395,10 @@ pub async fn complete_worker(
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     let req: CompleteWorkerRequest = match parse_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -394,7 +415,10 @@ pub async fn read_worker_archive(
     State(state): State<Arc<AppState>>,
     Path(dispatch_id): Path<String>,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     let eng = orca_ctx.ide.orchestration();
     let archives = match eng.read_worker_archive(&dispatch_id) {
         Ok(a) => a,
@@ -434,7 +458,10 @@ pub async fn release_worker(
     Path(dispatch_id): Path<String>,
     body: Bytes,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     let req: ReleaseWorkerBody = match parse_optional_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -502,7 +529,10 @@ pub async fn send_message(
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     let req: SendOrchMessageBody = match parse_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -585,7 +615,10 @@ pub async fn check_mailbox(
     State(state): State<Arc<AppState>>,
     Query(query): Query<CheckMailboxQuery>,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     let eng = orca_ctx.ide.orchestration();
     let explicit_recipient = query
         .recipient_id
@@ -685,7 +718,10 @@ pub async fn ask_question(
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     let req: AskQuestionBody = match parse_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -743,7 +779,10 @@ pub async fn create_gate(
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     let val: Value = match parse_json_body(&body) {
         Ok(v) => v,
         Err(resp) => return resp,
@@ -889,7 +928,10 @@ pub async fn resolve_gate(
     Path(id): Path<String>,
     body: Bytes,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     let val: Value = match parse_json_body(&body) {
         Ok(v) => v,
         Err(resp) => return resp,
@@ -929,7 +971,10 @@ pub async fn list_hosts(
     auth: AuthBearer,
     State(state): State<Arc<AppState>>,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     match orca_ctx.ide.orchestration().list_hosts() {
         Ok(hosts) => Json(hosts).into_response(),
         Err(err) => map_ide_err(err),
@@ -942,7 +987,10 @@ pub async fn register_host(
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     let val: Value = match parse_json_body(&body) {
         Ok(v) => v,
         Err(resp) => return resp,
@@ -978,7 +1026,10 @@ pub async fn select_host(
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     let val: Value = match parse_json_body(&body) {
         Ok(v) => v,
         Err(resp) => return resp,

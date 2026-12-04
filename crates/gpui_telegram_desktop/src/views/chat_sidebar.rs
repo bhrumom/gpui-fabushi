@@ -51,6 +51,7 @@ pub enum DialogDeliveryStatus {
     Sending,
     Sent,
     Read,
+    Failed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

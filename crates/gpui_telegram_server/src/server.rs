@@ -386,17 +386,30 @@ impl AppState {
     }
 
     /// Returns a strictly account-isolated Orca runtime bundle (`OrcaBotsFacade` + `OrcaIdeFacade`
-    /// + lineage + webhook logs + Telegram links) keyed by `user_id`.
-    pub fn orca_for_user(&self, user_id: UserId) -> Arc<UserOrcaContext> {
+    /// + lineage + webhook logs + Telegram links) keyed by `user_id`, propagating an HTTP 500
+    /// `Response` on initialization failure instead of panicking or falling back to shared state.
+    pub fn try_orca_for_user(&self, user_id: UserId) -> Result<Arc<UserOrcaContext>, Response> {
         if let Some(existing) = self.user_orca_contexts.read().get(&user_id.0) {
-            return Arc::clone(existing);
+            return Ok(Arc::clone(existing));
         }
         let mut guard = self.user_orca_contexts.write();
         if let Some(existing) = guard.get(&user_id.0) {
-            return Arc::clone(existing);
+            return Ok(Arc::clone(existing));
         }
         let user_root = self.orca_root.join("users").join(format!("u_{}", user_id.0));
-        let _ = std::fs::create_dir_all(&user_root);
+        if let Err(e) = std::fs::create_dir_all(&user_root) {
+            tracing::error!(
+                user_id = user_id.0,
+                path = %user_root.display(),
+                error = %e,
+                "Failed to create user-isolated Orca workspace directory"
+            );
+            return Err(crate::routes::err_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "orca_init_failed",
+                &format!("Failed to initialize user Orca workspace: {e}"),
+            ));
+        }
         let oauth_policy = if self.orca_allow_loopback_oauth {
             orca_bots::OAuthSecurityPolicy::allow_loopback_for_tests()
         } else {
@@ -408,24 +421,46 @@ impl AppState {
         );
         bots_cfg.host_id = self.orca_host_id.clone();
         bots_cfg.oauth_policy = oauth_policy;
-        bots_cfg.webhook_base_url = format!("http://{}:{}", self.config.host, self.config.port);
+        bots_cfg.webhook_base_url = self.config.normalized_public_base_url().to_string();
         // Never implicitly harvest host $HOME credentials/imports across accounts.
         bots_cfg.import_roots = Some(orca_bots::BotImportDiscoveryRoots::default_for_home(
             &user_root.join("isolated_home"),
         ));
-        let bots = Arc::new(
-            orca_bots::OrcaBotsFacade::open(bots_cfg)
-                .expect("Failed to initialize user-isolated OrcaBotsFacade"),
-        );
+        let bots = match orca_bots::OrcaBotsFacade::open(bots_cfg) {
+            Ok(facade) => Arc::new(facade),
+            Err(e) => {
+                tracing::error!(
+                    user_id = user_id.0,
+                    error = %e,
+                    "Failed to initialize user-isolated OrcaBotsFacade"
+                );
+                return Err(crate::routes::err_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "orca_init_failed",
+                    &format!("Failed to initialize user Orca workspace: {e}"),
+                ));
+            }
+        };
         let mut ide_cfg = orca_ide::OrcaIdeConfig::new(
             user_root.join("ide_data"),
             user_root.join("workspaces"),
         );
         ide_cfg.host_id = self.orca_host_id.clone();
-        let ide = Arc::new(
-            orca_ide::OrcaIdeFacade::open_with_bots(ide_cfg, bots.clone())
-                .expect("Failed to initialize user-isolated OrcaIdeFacade"),
-        );
+        let ide = match orca_ide::OrcaIdeFacade::open_with_bots(ide_cfg, bots.clone()) {
+            Ok(facade) => Arc::new(facade),
+            Err(e) => {
+                tracing::error!(
+                    user_id = user_id.0,
+                    error = %e,
+                    "Failed to initialize user-isolated OrcaIdeFacade"
+                );
+                return Err(crate::routes::err_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "orca_init_failed",
+                    &format!("Failed to initialize user Orca workspace: {e}"),
+                ));
+            }
+        };
         let ctx = Arc::new(UserOrcaContext {
             user_id,
             bots,
@@ -435,7 +470,7 @@ impl AppState {
             telegram_links: Arc::new(RwLock::new(HashMap::new())),
         });
         guard.insert(user_id.0, Arc::clone(&ctx));
-        ctx
+        Ok(ctx)
     }
 
     pub fn register_orca_webhook_owner(&self, hook_id: impl Into<String>, user_id: UserId) {
@@ -448,10 +483,10 @@ impl AppState {
         opt_user_id: Option<UserId>,
     ) -> Option<Arc<UserOrcaContext>> {
         if let Some(owner) = self.orca_webhook_owners.read().get(hook_id).copied() {
-            return Some(self.orca_for_user(owner));
+            return self.try_orca_for_user(owner).ok();
         }
         if let Some(uid) = opt_user_id {
-            return Some(self.orca_for_user(uid));
+            return self.try_orca_for_user(uid).ok();
         }
         let contexts: Vec<Arc<UserOrcaContext>> =
             self.user_orca_contexts.read().values().cloned().collect();
@@ -7414,47 +7449,186 @@ async fn chats_topics_delete(
     }
 }
 
-async fn alipay_create_order(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Json(payload): Json<Value>,
-) -> Response {
-    let token = headers.get("authorization")
-        .and_then(|h| h.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))
-        .map(|s| s.to_string());
+fn alipay_env_non_empty(var: &str) -> Option<String> {
+    std::env::var(var)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
 
-    let (user_id, username) = if let Some(tok) = token {
-        match state.session_store.verify_token_with_status(&tok) {
-            Ok(crate::auth::session_store::TokenVerifyOutcome::Valid(rec)) => {
-                let uid = UserId(rec.user_id);
-                let un = state.db.get_user(uid).ok().flatten().and_then(|u| u.username).unwrap_or_else(|| format!("user_{}", uid.raw()));
-                (uid, un)
-            }
-            Ok(crate::auth::session_store::TokenVerifyOutcome::NotFound) => {
-                if let Some(session) = state.session_manager.verify_token(&tok) {
-                    let un = state.db.get_user(session.user_id).ok().flatten().and_then(|u| u.username).unwrap_or_else(|| format!("user_{}", session.user_id.raw()));
-                    (session.user_id, un)
-                } else {
-                    let uid = payload.get("user_id").and_then(|v| v.as_u64()).map(UserId).unwrap_or(UserId(10001));
-                    let un = format!("user_{}", uid.raw());
-                    (uid, un)
-                }
-            }
-            _ => {
-                let uid = payload.get("user_id").and_then(|v| v.as_u64()).map(UserId).unwrap_or(UserId(10001));
-                let un = format!("user_{}", uid.raw());
-                (uid, un)
+/// Builds the canonical Alipay RSA2 signing string: excludes `sign`, `sign_type`, and empty values,
+/// orders keys ASCII-lexicographically (`BTreeMap`), and joins `k=v` pairs with `&`.
+pub(crate) fn alipay_canonical_sign_content(
+    params: &std::collections::BTreeMap<String, String>,
+) -> String {
+    params
+        .iter()
+        .filter(|(k, v)| k.as_str() != "sign" && k.as_str() != "sign_type" && !v.is_empty())
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// Strips optional PEM `-----BEGIN ...-----` / `-----END ...-----` armor lines and all whitespace,
+/// then Base64-decodes the underlying DER bytes.
+pub(crate) fn decode_pem_or_base64_der(raw: &str) -> Result<Vec<u8>, String> {
+    use base64::Engine as _;
+    let normalized = raw.replace("\\n", "\n").replace("\\r", "");
+    let mut b64 = String::with_capacity(normalized.len());
+    for line in normalized.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || (trimmed.starts_with("-----BEGIN ") && trimmed.ends_with("-----"))
+            || (trimmed.starts_with("-----END ") && trimmed.ends_with("-----"))
+        {
+            continue;
+        }
+        for ch in trimmed.chars() {
+            if !ch.is_ascii_whitespace() {
+                b64.push(ch);
             }
         }
-    } else {
-        let uid = payload.get("user_id").and_then(|v| v.as_u64()).map(UserId).unwrap_or(UserId(10001));
-        let un = format!("user_{}", uid.raw());
-        (uid, un)
+    }
+    if b64.is_empty() {
+        return Err("empty key material".to_string());
+    }
+    base64::engine::general_purpose::STANDARD
+        .decode(b64.as_bytes())
+        .map_err(|e| format!("invalid base64 key material: {e}"))
+}
+
+/// Extracts PKCS#1 `RSAPublicKey` DER bytes from an X.509 SPKI PEM/base64 public key
+/// (or raw PKCS#1 DER fallback), rejecting malformed or non-RSA keys.
+pub(crate) fn parse_alipay_public_key_pkcs1(
+    public_key_pem_or_b64: &str,
+) -> Result<Vec<u8>, String> {
+    let der = decode_pem_or_base64_der(public_key_pem_or_b64)?;
+    let pkcs1 = match spki::SubjectPublicKeyInfoRef::try_from(der.as_slice()) {
+        Ok(spki_ref) => {
+            if spki_ref.algorithm.oid.to_string() != "1.2.840.113549.1.1.1" {
+                return Err(format!(
+                    "expected RSA public key OID (1.2.840.113549.1.1.1), got {}",
+                    spki_ref.algorithm.oid
+                ));
+            }
+            spki_ref.subject_public_key.raw_bytes().to_vec()
+        }
+        Err(_) => der,
+    };
+    if pkcs1.len() < 128 || pkcs1.first() != Some(&0x30) {
+        return Err("malformed RSA public key DER structure".to_string());
+    }
+    Ok(pkcs1)
+}
+
+/// Signs a canonical Alipay payload with PKCS#8 RSA-SHA256 (`RSA2`) and returns Base64 signature.
+pub(crate) fn alipay_sign_rsa2(
+    canonical: &str,
+    private_key_pem_or_b64: &str,
+) -> Result<String, String> {
+    use base64::Engine as _;
+    let der = decode_pem_or_base64_der(private_key_pem_or_b64)?;
+    let key_pair = ring::signature::RsaKeyPair::from_pkcs8(&der)
+        .map_err(|e| format!("invalid PKCS#8 RSA private key: {e}"))?;
+    let mut sig = vec![0u8; key_pair.public().modulus_len()];
+    let rng = ring::rand::SystemRandom::new();
+    key_pair
+        .sign(
+            &ring::signature::RSA_PKCS1_SHA256,
+            &rng,
+            canonical.as_bytes(),
+            &mut sig,
+        )
+        .map_err(|e| format!("RSA2 signing failed: {e}"))?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(&sig))
+}
+
+/// Verifies a Base64 Alipay `RSA2` (`SHA256withRSA`) signature over `canonical` against an
+/// X.509 SPKI (or PKCS#1 fallback) RSA public key.
+pub(crate) fn alipay_verify_rsa2(
+    canonical: &str,
+    signature_b64: &str,
+    public_key_pem_or_b64: &str,
+) -> Result<(), String> {
+    use base64::Engine as _;
+    let sig_clean: String = signature_b64
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    if sig_clean.is_empty() {
+        return Err("empty signature".to_string());
+    }
+    let pkcs1_der = parse_alipay_public_key_pkcs1(public_key_pem_or_b64)?;
+    let sig_bytes = base64::engine::general_purpose::STANDARD
+        .decode(sig_clean.as_bytes())
+        .map_err(|e| format!("invalid base64 signature: {e}"))?;
+    ring::signature::UnparsedPublicKey::new(
+        &ring::signature::RSA_PKCS1_2048_8192_SHA256,
+        &pkcs1_der,
+    )
+    .verify(canonical.as_bytes(), &sig_bytes)
+    .map_err(|_| "RSA2 signature verification failed".to_string())
+}
+
+fn parse_alipay_amount_cents(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if s.is_empty() || s.starts_with('-') || s.starts_with('+') {
+        return None;
+    }
+    let (whole_str, frac_str) = match s.split_once('.') {
+        Some((w, f)) => (w, f),
+        None => (s, ""),
+    };
+    if whole_str.is_empty()
+        || !whole_str.bytes().all(|b| b.is_ascii_digit())
+        || !frac_str.bytes().all(|b| b.is_ascii_digit())
+        || frac_str.len() > 2
+    {
+        return None;
+    }
+    let whole: i64 = whole_str.parse().ok()?;
+    let frac: i64 = match frac_str.len() {
+        0 => 0,
+        1 => frac_str.parse::<i64>().ok()? * 10,
+        2 => frac_str.parse::<i64>().ok()?,
+        _ => return None,
+    };
+    whole.checked_mul(100)?.checked_add(frac)
+}
+
+async fn alipay_create_order(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<Value>,
+) -> Response {
+    let private_key = match alipay_env_non_empty("ALIPAY_PRIVATE_KEY") {
+        Some(k) => k,
+        None => {
+            return crate::routes::err_resp(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "alipay_not_configured",
+                "Alipay payment signing key (ALIPAY_PRIVATE_KEY) is not configured",
+            );
+        }
     };
 
-    let plan = payload.get("plan").and_then(|v| v.as_str()).unwrap_or("monthly");
-    let platform = payload.get("platform").and_then(|v| v.as_str()).unwrap_or("app");
+    let user_id = auth.user_id;
+    let username = state
+        .db
+        .get_user(user_id)
+        .ok()
+        .flatten()
+        .and_then(|u| u.username)
+        .unwrap_or_else(|| format!("user_{}", user_id.raw()));
+
+    let plan = payload
+        .get("plan")
+        .and_then(|v| v.as_str())
+        .unwrap_or("monthly");
+    let platform = payload
+        .get("platform")
+        .and_then(|v| v.as_str())
+        .unwrap_or("app");
 
     let amount = match plan {
         "yearly" => "252.00",
@@ -7466,6 +7640,54 @@ async fn alipay_create_order(
     let prefix = if platform == "web" { "WEB" } else { "MEMBER" };
     let uuid_frag = &Uuid::new_v4().simple().to_string()[..8];
     let order_id = format!("{}_{}_{}_{}", prefix, user_id.raw(), now_ms, uuid_frag);
+
+    let app_id = alipay_env_non_empty("ALIPAY_APP_ID")
+        .unwrap_or_else(|| "fabushi_membership".to_string());
+    let method = if platform == "web" {
+        "alipay.trade.page.pay"
+    } else {
+        "alipay.trade.app.pay"
+    };
+    let product_code = if platform == "web" {
+        "FAST_INSTANT_TRADE_PAY"
+    } else {
+        "QUICK_MSECURITY_PAY"
+    };
+    let biz_content = json!({
+        "out_trade_no": order_id,
+        "total_amount": amount,
+        "subject": format!("Membership ({plan})"),
+        "product_code": product_code,
+    })
+    .to_string();
+    let notify_url = format!("{}/api/alipay/notify", state.config.normalized_public_base_url());
+    let timestamp = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
+
+    let mut sign_params = std::collections::BTreeMap::new();
+    sign_params.insert("app_id".to_string(), app_id);
+    sign_params.insert("biz_content".to_string(), biz_content);
+    sign_params.insert("charset".to_string(), "utf-8".to_string());
+    sign_params.insert("format".to_string(), "JSON".to_string());
+    sign_params.insert("method".to_string(), method.to_string());
+    sign_params.insert("notify_url".to_string(), notify_url);
+    sign_params.insert("out_trade_no".to_string(), order_id.clone());
+    sign_params.insert("plan".to_string(), plan.to_string());
+    sign_params.insert("timestamp".to_string(), timestamp);
+    sign_params.insert("total_amount".to_string(), amount.to_string());
+    sign_params.insert("version".to_string(), "1.0".to_string());
+
+    let canonical = alipay_canonical_sign_content(&sign_params);
+    let signature = match alipay_sign_rsa2(&canonical, &private_key) {
+        Ok(sig) => sig,
+        Err(err) => {
+            tracing::error!(error = %err, "Failed to sign Alipay order with ALIPAY_PRIVATE_KEY");
+            return crate::routes::err_resp(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "alipay_not_configured",
+                "Alipay payment signing key (ALIPAY_PRIVATE_KEY) is malformed",
+            );
+        }
+    };
 
     let order = crate::db::schema::OrderRecord {
         order_id: order_id.clone(),
@@ -7485,17 +7707,20 @@ async fn alipay_create_order(
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": "database_error", "message": e.to_string() })),
-        ).into_response();
+        )
+            .into_response();
     }
 
-    let sign_base = format!("out_trade_no={}&total_amount={}&sign_type=RSA2", order_id, amount);
-    let sign_mock: String = Sha256::digest(sign_base.as_bytes()).iter().map(|b| format!("{:02x}", b)).collect();
+    let mut encoded = url::form_urlencoded::Serializer::new(String::new());
+    for (k, v) in &sign_params {
+        encoded.append_pair(k, v);
+    }
+    encoded.append_pair("sign_type", "RSA2");
+    encoded.append_pair("sign", &signature);
+    let order_string = encoded.finish();
 
     if platform == "web" {
-        let payment_url = format!(
-            "https://openapi.alipay.com/gateway.do?out_trade_no={}&total_amount={}&sign_type=RSA2&sign={}&plan={}",
-            order_id, amount, sign_mock, plan
-        );
+        let payment_url = format!("https://openapi.alipay.com/gateway.do?{order_string}");
         (
             StatusCode::OK,
             Json(json!({
@@ -7507,14 +7732,11 @@ async fn alipay_create_order(
                 "productType": "membership",
                 "paymentUrl": payment_url,
                 "payment_url": payment_url,
-                "sign": sign_mock,
+                "sign": signature,
             })),
-        ).into_response()
+        )
+            .into_response()
     } else {
-        let order_string = format!(
-            "out_trade_no={}&total_amount={}&sign_type=RSA2&sign={}&plan={}",
-            order_id, amount, sign_mock, plan
-        );
         (
             StatusCode::OK,
             Json(json!({
@@ -7526,13 +7748,15 @@ async fn alipay_create_order(
                 "productType": "membership",
                 "orderString": order_string,
                 "order_string": order_string,
-                "sign": sign_mock,
+                "sign": signature,
             })),
-        ).into_response()
+        )
+            .into_response()
     }
 }
 
 async fn alipay_query_order(
+    auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
@@ -7542,32 +7766,47 @@ async fn alipay_query_order(
             return (
                 StatusCode::BAD_REQUEST,
                 Json(json!({ "error": "invalid_request", "message": "orderId required" })),
-            ).into_response();
+            )
+                .into_response();
         }
     };
 
     match state.db.get_order(order_id) {
-        Ok(Some(order)) => (
-            StatusCode::OK,
-            Json(json!({
-                "success": true,
-                "orderId": order.order_id,
-                "order_id": order.order_id,
-                "plan": order.plan,
-                "amount": order.amount,
-                "status": order.status,
-                "createdAt": order.created_at_ms.to_string(),
-                "created_at": order.created_at_ms.to_string(),
-            })),
-        ).into_response(),
+        Ok(Some(order)) => {
+            if order.user_id != auth.user_id
+                && !crate::routes::hermes::caller_is_admin(&state, auth.user_id)
+            {
+                return crate::routes::err_resp(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    "Cannot query another user's order",
+                );
+            }
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "success": true,
+                    "orderId": order.order_id,
+                    "order_id": order.order_id,
+                    "plan": order.plan,
+                    "amount": order.amount,
+                    "status": order.status,
+                    "createdAt": order.created_at_ms.to_string(),
+                    "created_at": order.created_at_ms.to_string(),
+                })),
+            )
+                .into_response()
+        }
         Ok(None) => (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "not_found", "message": "Order not found" })),
-        ).into_response(),
+        )
+            .into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": "database_error", "message": e.to_string() })),
-        ).into_response(),
+        )
+            .into_response(),
     }
 }
 
@@ -7576,44 +7815,175 @@ async fn alipay_notify(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let mut params: HashMap<String, String> = HashMap::new();
+    let public_key = match alipay_env_non_empty("ALIPAY_PUBLIC_KEY") {
+        Some(k) => k,
+        None => {
+            return crate::routes::err_resp(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "alipay_not_configured",
+                "Alipay verification key (ALIPAY_PUBLIC_KEY) is not configured",
+            );
+        }
+    };
+    if let Err(err) = parse_alipay_public_key_pkcs1(&public_key) {
+        tracing::error!(error = %err, "ALIPAY_PUBLIC_KEY is malformed");
+        return crate::routes::err_resp(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "alipay_not_configured",
+            "Alipay verification key (ALIPAY_PUBLIC_KEY) is malformed",
+        );
+    }
+
+    let mut params: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
     let body_str = String::from_utf8_lossy(&body);
-    if headers.get("content-type").and_then(|v| v.to_str().ok()).map(|s| s.contains("json")).unwrap_or(false) || body_str.trim().starts_with('{') {
-        if let Ok(m) = serde_json::from_slice::<HashMap<String, Value>>(&body) {
-            for (k, v) in m {
-                let s = v.as_str().map(|s| s.to_string()).unwrap_or_else(|| v.to_string());
-                params.insert(k, s);
+    let is_json = headers
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_ascii_lowercase().contains("json"))
+        .unwrap_or(false)
+        || body_str.trim_start().starts_with('{');
+
+    if is_json {
+        let map = match serde_json::from_slice::<std::collections::BTreeMap<String, Value>>(&body) {
+            Ok(m) => m,
+            Err(_) => {
+                return crate::routes::err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_payload",
+                    "Invalid JSON notification payload",
+                );
             }
+        };
+        for (k, v) in map {
+            if v.is_null() {
+                continue;
+            }
+            let s = v
+                .as_str()
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| v.to_string());
+            params.insert(k, s);
         }
     } else {
-        for part in body_str.split('&') {
-            if let Some((k, v)) = part.split_once('=') {
-                let key = k.trim().to_string();
-                let val = v.trim().replace('+', " ");
-                params.insert(key, val);
-            }
+        for (k, v) in url::form_urlencoded::parse(&body) {
+            params.insert(k.into_owned(), v.into_owned());
         }
     }
 
-    let order_id = match params.get("out_trade_no").or_else(|| params.get("orderId")).or_else(|| params.get("order_id")) {
+    if let Some(sign_type) = params
+        .get("sign_type")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        if !sign_type.eq_ignore_ascii_case("RSA2") {
+            return crate::routes::err_resp(
+                StatusCode::BAD_REQUEST,
+                "unsupported_sign_type",
+                "Only RSA2 sign_type is supported",
+            );
+        }
+    }
+
+    let sign = match params
+        .get("sign")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        Some(s) => s.to_string(),
+        None => {
+            return crate::routes::err_resp(
+                StatusCode::UNAUTHORIZED,
+                "missing_signature",
+                "Missing Alipay RSA2 signature",
+            );
+        }
+    };
+
+    let canonical = alipay_canonical_sign_content(&params);
+    if canonical.is_empty() || alipay_verify_rsa2(&canonical, &sign, &public_key).is_err() {
+        return crate::routes::err_resp(
+            StatusCode::UNAUTHORIZED,
+            "invalid_signature",
+            "invalid signature",
+        );
+    }
+
+    let order_id = match params
+        .get("out_trade_no")
+        .or_else(|| params.get("orderId"))
+        .or_else(|| params.get("order_id"))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
         Some(id) => id,
-        None => return (StatusCode::BAD_REQUEST, "missing out_trade_no").into_response(),
+        None => {
+            return crate::routes::err_resp(
+                StatusCode::BAD_REQUEST,
+                "missing_out_trade_no",
+                "missing out_trade_no",
+            );
+        }
     };
 
     let order = match state.db.get_order(order_id) {
         Ok(Some(o)) => o,
-        _ => return (StatusCode::NOT_FOUND, "order not found").into_response(),
+        Ok(None) => {
+            return crate::routes::err_resp(
+                StatusCode::NOT_FOUND,
+                "order_not_found",
+                "order not found",
+            );
+        }
+        Err(e) => {
+            return crate::routes::err_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "database_error",
+                &e.to_string(),
+            );
+        }
     };
 
-    if let Some(total_amount) = params.get("total_amount") {
-        if total_amount != &order.amount {
-            return (StatusCode::BAD_REQUEST, "amount mismatch").into_response();
+    let total_amount = match params
+        .get("total_amount")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        Some(a) => a,
+        None => {
+            return crate::routes::err_resp(
+                StatusCode::BAD_REQUEST,
+                "missing_amount",
+                "total_amount required",
+            );
         }
+    };
+    let expected_cents = parse_alipay_amount_cents(&order.amount);
+    let actual_cents = parse_alipay_amount_cents(total_amount);
+    if expected_cents.is_none() || actual_cents != expected_cents {
+        return crate::routes::err_resp(
+            StatusCode::BAD_REQUEST,
+            "amount_mismatch",
+            "amount mismatch",
+        );
     }
 
-    if let Some(sign) = params.get("sign") {
-        if sign == "invalid" || sign == "tampered" {
-            return (StatusCode::BAD_REQUEST, "invalid signature").into_response();
+    if let Some(trade_status) = params
+        .get("trade_status")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        match trade_status {
+            "TRADE_SUCCESS" | "TRADE_FINISHED" => {}
+            "WAIT_BUYER_PAY" | "TRADE_CLOSED" => {
+                return (StatusCode::OK, "success").into_response();
+            }
+            _ => {
+                return crate::routes::err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_trade_status",
+                    "Unsupported trade_status",
+                );
+            }
         }
     }
 
@@ -8949,5 +9319,471 @@ mod ws_shutdown_tests {
             Ok(None) | Ok(Some(Ok(WsMessage::Close(_)))) | Ok(Some(Err(_))) => {}
             other => panic!("expected WS client to observe server close/EOF, got {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod alipay_rsa2_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use std::collections::BTreeMap;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    use std::sync::{Mutex, MutexGuard};
+    use tower::ServiceExt;
+
+    static ALIPAY_ENV_MUTEX: Mutex<()> = Mutex::new(());
+
+    struct AlipayEnvGuard {
+        _lock: MutexGuard<'static, ()>,
+        saved: Vec<(&'static str, Option<String>)>,
+    }
+
+    impl AlipayEnvGuard {
+        fn new(vars: &[(&'static str, Option<&str>)]) -> Self {
+            let lock = ALIPAY_ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+            let mut saved = Vec::with_capacity(vars.len());
+            for &(k, v) in vars {
+                saved.push((k, std::env::var(k).ok()));
+                // SAFETY: guarded by `ALIPAY_ENV_MUTEX` within test-only scope.
+                unsafe {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+            Self { _lock: lock, saved }
+        }
+    }
+
+    impl Drop for AlipayEnvGuard {
+        fn drop(&mut self) {
+            for (k, prev) in &self.saved {
+                // SAFETY: guarded by `ALIPAY_ENV_MUTEX` held until guard drop completes.
+                unsafe {
+                    match prev {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Generates an ephemeral 2048-bit RSA keypair (PKCS#8 PEM private, SPKI PEM public, PKCS#1 PEM public)
+    /// at test runtime so zero key material is ever committed to source control.
+    fn generate_ephemeral_rsa2048_keypair() -> (String, String, String) {
+        let priv_out = Command::new("openssl")
+            .args(["genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"])
+            .output()
+            .expect("openssl genpkey must succeed");
+        assert!(priv_out.status.success(), "openssl genpkey failed");
+        let priv_pem = String::from_utf8(priv_out.stdout).expect("utf8 private pem");
+
+        let mut pub_child = Command::new("openssl")
+            .args(["pkey", "-pubout"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn openssl pkey -pubout");
+        pub_child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(priv_pem.as_bytes())
+            .unwrap();
+        let pub_out = pub_child.wait_with_output().expect("openssl pkey -pubout");
+        assert!(pub_out.status.success(), "openssl pkey -pubout failed");
+        let spki_pem = String::from_utf8(pub_out.stdout).expect("utf8 spki pem");
+
+        let mut pkcs1_child = Command::new("openssl")
+            .args(["rsa", "-pubin", "-RSAPublicKey_out"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn openssl rsa -RSAPublicKey_out");
+        pkcs1_child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(spki_pem.as_bytes())
+            .unwrap();
+        let pkcs1_out = pkcs1_child
+            .wait_with_output()
+            .expect("openssl rsa -RSAPublicKey_out");
+        assert!(pkcs1_out.status.success(), "openssl RSAPublicKey_out failed");
+        let pkcs1_pem = String::from_utf8(pkcs1_out.stdout).expect("utf8 pkcs1 pem");
+
+        (priv_pem, spki_pem, pkcs1_pem)
+    }
+
+    fn strip_pem_armor(pem: &str) -> String {
+        pem.lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with("-----"))
+            .collect::<Vec<_>>()
+            .join("")
+    }
+
+    #[test]
+    fn test_alipay_canonical_excludes_sign_sign_type_and_empty_and_sorts_ascii() {
+        let mut params = BTreeMap::new();
+        params.insert("total_amount".into(), "21.00".into());
+        params.insert("out_trade_no".into(), "ORDER_1".into());
+        params.insert("sign".into(), "SHOULD_EXCLUDE".into());
+        params.insert("sign_type".into(), "RSA2".into());
+        params.insert("empty_field".into(), "".into());
+        params.insert("app_id".into(), "app_999".into());
+
+        let canonical = alipay_canonical_sign_content(&params);
+        assert_eq!(
+            canonical,
+            "app_id=app_999&out_trade_no=ORDER_1&total_amount=21.00"
+        );
+    }
+
+    #[test]
+    fn test_alipay_rsa2_sign_verify_roundtrip_tamper_and_fail_closed() {
+        let (priv_pem, spki_pem, pkcs1_pem) = generate_ephemeral_rsa2048_keypair();
+        let priv_b64 = strip_pem_armor(&priv_pem);
+        let spki_b64 = strip_pem_armor(&spki_pem);
+
+        let mut params = BTreeMap::new();
+        params.insert("out_trade_no".into(), "MEMBER_42_1700000000_abcd1234".into());
+        params.insert("total_amount".into(), "21.00".into());
+        params.insert("trade_status".into(), "TRADE_SUCCESS".into());
+        let canonical = alipay_canonical_sign_content(&params);
+
+        // PEM sign + SPKI PEM verify
+        let sig_pem = alipay_sign_rsa2(&canonical, &priv_pem).expect("sign with PEM");
+        alipay_verify_rsa2(&canonical, &sig_pem, &spki_pem).expect("verify with SPKI PEM");
+
+        // Raw base64 DER (Alipay native console format) sign + verify
+        let sig_b64 = alipay_sign_rsa2(&canonical, &priv_b64).expect("sign with raw b64");
+        alipay_verify_rsa2(&canonical, &sig_b64, &spki_b64).expect("verify with raw SPKI b64");
+
+        // PKCS#1 public key fallback verify
+        alipay_verify_rsa2(&canonical, &sig_pem, &pkcs1_pem).expect("verify with PKCS#1 PEM");
+
+        // Tampered payload MUST fail
+        let tampered = canonical.replace("21.00", "0.01");
+        assert!(alipay_verify_rsa2(&tampered, &sig_pem, &spki_pem).is_err());
+
+        // Missing / empty / garbage signature MUST fail
+        assert!(alipay_verify_rsa2(&canonical, "", &spki_pem).is_err());
+        assert!(alipay_verify_rsa2(&canonical, "   ", &spki_pem).is_err());
+        assert!(alipay_verify_rsa2(&canonical, "not-valid-base64!!!", &spki_pem).is_err());
+        assert!(alipay_verify_rsa2(&canonical, "AAAA", &spki_pem).is_err());
+
+        // Missing / malformed public key MUST fail closed
+        assert!(alipay_verify_rsa2(&canonical, &sig_pem, "").is_err());
+        assert!(alipay_verify_rsa2(&canonical, &sig_pem, "garbage-key").is_err());
+    }
+
+    #[tokio::test]
+    async fn test_alipay_routes_auth_ownership_fail_closed_and_rsa2_notify() {
+        let (priv_pem, spki_pem, _) = generate_ephemeral_rsa2048_keypair();
+        let dir = tempfile::Builder::new()
+            .prefix("gpui_alipay_sec_")
+            .tempdir()
+            .expect("tempdir");
+        let mut cfg = ServerConfig::default();
+        cfg.database_url = format!("sqlite://{}", dir.path().join("alipay.db").display());
+        cfg.media_storage_path = dir.path().join("media").to_string_lossy().into_owned();
+        cfg.public_base_url = "https://billing.example.com".to_string();
+        std::fs::create_dir_all(&cfg.media_storage_path).unwrap();
+
+        let state = Arc::new(AppState::try_new(cfg).expect("AppState::try_new"));
+        let (user_a, _sess_a, tok_a) = state
+            .session_manager
+            .register("alipay_alice", "StrongPass#2026", "Alice", None, "dev-a")
+            .expect("register alice");
+        let (_user_b, _sess_b, tok_b) = state
+            .session_manager
+            .register("alipay_bob", "StrongPass#2026", "Bob", None, "dev-b")
+            .expect("register bob");
+        let app = build_router_with_state(state.clone());
+
+        // 1. Unauthenticated create-order MUST return 401 (no UserId(10001) fallback)
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/alipay/create-order")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"plan":"monthly","user_id":10001}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Missing ALIPAY_PRIVATE_KEY MUST fail closed with 503
+        {
+            let _guard = AlipayEnvGuard::new(&[
+                ("ALIPAY_PRIVATE_KEY", None),
+                ("ALIPAY_PUBLIC_KEY", None),
+            ]);
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/alipay/create-order")
+                        .header("authorization", format!("Bearer {tok_a}"))
+                        .header("content-type", "application/json")
+                        .body(Body::from(r#"{"plan":"monthly"}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+            // Missing ALIPAY_PUBLIC_KEY on notify MUST also fail closed with 503
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/alipay/notify")
+                        .header("content-type", "application/x-www-form-urlencoded")
+                        .body(Body::from("out_trade_no=X&total_amount=21.00&sign=abc"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+
+        // 3. Configured keys: create order binds strictly to auth.user_id & produces verifiable RSA2 orderString
+        let _guard = AlipayEnvGuard::new(&[
+            ("ALIPAY_PRIVATE_KEY", Some(&priv_pem)),
+            ("ALIPAY_PUBLIC_KEY", Some(&spki_pem)),
+            ("ALIPAY_APP_ID", Some("test_app_2026")),
+        ]);
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/alipay/create-order")
+                    .header("authorization", format!("Bearer {tok_a}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"plan":"monthly","platform":"app","user_id":999999}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body_bytes = axum::body::to_bytes(resp.into_body(), 1024 * 64).await.unwrap();
+        let created: Value = serde_json::from_slice(&body_bytes).unwrap();
+        let order_id = created["orderId"].as_str().unwrap().to_string();
+        let order_string = created["orderString"].as_str().unwrap();
+
+        let stored = state.db.get_order(&order_id).unwrap().unwrap();
+        assert_eq!(stored.user_id, user_a.user_id, "order must bind to auth.user_id");
+
+        let parsed_order_params: BTreeMap<String, String> =
+            url::form_urlencoded::parse(order_string.as_bytes())
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+        assert_eq!(parsed_order_params.get("sign_type").map(String::as_str), Some("RSA2"));
+        let order_sig = parsed_order_params.get("sign").unwrap();
+        let order_canonical = alipay_canonical_sign_content(&parsed_order_params);
+        alipay_verify_rsa2(&order_canonical, order_sig, &spki_pem)
+            .expect("orderString RSA2 signature must verify");
+
+        // 4. query-order requires AuthBearer and enforces owner check
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/alipay/query-order?orderId={order_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/alipay/query-order?orderId={order_id}"))
+                    .header("authorization", format!("Bearer {tok_b}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/alipay/query-order?orderId={order_id}"))
+                    .header("authorization", format!("Bearer {tok_a}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // 5. notify rejects missing sign, garbage sign, non-RSA2 sign_type, and tampered payload
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/alipay/notify")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(format!("out_trade_no={order_id}&total_amount=21.00")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/alipay/notify")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "out_trade_no={order_id}&total_amount=21.00&sign_type=MD5&sign=abc"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/alipay/notify")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "out_trade_no={order_id}&total_amount=21.00&sign_type=RSA2&sign=forged_sig"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert!(!state.db.get_user_membership(user_a.user_id).unwrap().is_active);
+
+        // 6. Valid RSA2 WAIT_BUYER_PAY returns 200 "success" WITHOUT fulfilling membership
+        let mut wait_params = BTreeMap::new();
+        wait_params.insert("out_trade_no".into(), order_id.clone());
+        wait_params.insert("total_amount".into(), "21.00".into());
+        wait_params.insert("trade_no".into(), "20261204000001".into());
+        wait_params.insert("trade_status".into(), "WAIT_BUYER_PAY".into());
+        let wait_sig = alipay_sign_rsa2(&alipay_canonical_sign_content(&wait_params), &priv_pem)
+            .expect("sign wait_buyer_pay");
+        let mut form = url::form_urlencoded::Serializer::new(String::new());
+        for (k, v) in &wait_params {
+            form.append_pair(k, v);
+        }
+        form.append_pair("sign_type", "RSA2");
+        form.append_pair("sign", &wait_sig);
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/alipay/notify")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(form.finish()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            !state.db.get_user_membership(user_a.user_id).unwrap().is_active,
+            "WAIT_BUYER_PAY must not fulfill membership"
+        );
+
+        // 7. Valid RSA2 TRADE_SUCCESS URL-encoded form fulfills membership
+        let mut paid_params = BTreeMap::new();
+        paid_params.insert("out_trade_no".into(), order_id.clone());
+        paid_params.insert("total_amount".into(), "21.00".into());
+        paid_params.insert("trade_no".into(), "20261204000002".into());
+        paid_params.insert("trade_status".into(), "TRADE_SUCCESS".into());
+        let paid_sig = alipay_sign_rsa2(&alipay_canonical_sign_content(&paid_params), &priv_pem)
+            .expect("sign trade_success");
+        let mut form = url::form_urlencoded::Serializer::new(String::new());
+        for (k, v) in &paid_params {
+            form.append_pair(k, v);
+        }
+        form.append_pair("sign_type", "RSA2");
+        form.append_pair("sign", &paid_sig);
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/alipay/notify")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(form.finish()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            state.db.get_user_membership(user_a.user_id).unwrap().is_active,
+            "Verified RSA2 TRADE_SUCCESS must fulfill membership"
+        );
+    }
+
+    #[test]
+    fn test_try_orca_for_user_returns_http_500_without_panicking_on_init_error() {
+        let dir = tempfile::Builder::new()
+            .prefix("gpui_orca_err_")
+            .tempdir()
+            .expect("tempdir");
+        let mut cfg = ServerConfig::default();
+        cfg.database_url = format!("sqlite://{}", dir.path().join("orca.db").display());
+        cfg.media_storage_path = dir.path().join("media").to_string_lossy().into_owned();
+        cfg.host = "0.0.0.0".to_string();
+        cfg.port = 8080;
+        cfg.public_base_url = "https://connect.example.com///".to_string();
+        std::fs::create_dir_all(&cfg.media_storage_path).unwrap();
+
+        let mut state = AppState::try_new(cfg).expect("AppState::try_new");
+        // Verify normal user creation uses normalized_public_base_url, never 0.0.0.0
+        let ok_ctx = state.try_orca_for_user(UserId(5001)).expect("valid user orca ctx");
+        assert_eq!(
+            ok_ctx.bots.config().webhook_base_url,
+            "https://connect.example.com"
+        );
+
+        // Point orca_root at a regular file so directory/facade initialization fails cleanly
+        let blocking_file = dir.path().join("not_a_dir");
+        std::fs::write(&blocking_file, b"blocker").unwrap();
+        state.orca_root = blocking_file;
+
+        let err_resp = state
+            .try_orca_for_user(UserId(5002))
+            .err()
+            .expect("must return Err(Response) instead of panicking");
+        assert_eq!(err_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 }

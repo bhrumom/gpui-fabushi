@@ -3868,11 +3868,13 @@ dependencies = [
  "p256",
  "parking_lot",
  "reqwest",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",
  "sha1 0.10.7",
  "sha2 0.10.9",
+ "spki",
  "subtle",
  "tantivy",
  "tempfile",
@@ -6097,6 +6099,15 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "uuid",
+]
+
+[[package]]
+name = "opencode_core"
+version = "2.2.5"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

@@ -1,0 +1,13 @@
+[package]
+name = "opencode_core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+description = "Pure-Rust OpenCode-Rune core primitives: explicit state machines with Attempt fencing, shell kernel registries, priority write lanes, WireError taxonomy, adaptive streaming reveal, code-mode flattener, turn TPS, and crash-safe 0600 draft journal"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }

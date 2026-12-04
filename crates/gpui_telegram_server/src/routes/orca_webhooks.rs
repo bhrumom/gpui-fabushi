@@ -197,7 +197,10 @@ pub async fn list_webhooks(
     State(state): State<Arc<AppState>>,
     Query(query): Query<ListWebhooksQuery>,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     let bot_id = query
         .bot_id
         .as_deref()
@@ -247,7 +250,10 @@ pub async fn create_webhook(
         require_signature: req.require_signature.unwrap_or(false),
         now_ms: req.now_ms.unwrap_or_else(now_epoch_ms),
     };
-    let orca = state.orca_for_user(auth.user_id);
+    let orca = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     match orca
         .bots
         .webhook_engine()
@@ -278,8 +284,11 @@ pub async fn show_webhook(
     State(state): State<Arc<AppState>>,
     Path(hook_id): Path<String>,
 ) -> Response {
-    match state
-        .orca_for_user(auth.user_id)
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
+    match orca_ctx
         .bots
         .webhook_engine()
         .show_cli_view(&hook_id)
@@ -300,7 +309,10 @@ pub async fn patch_webhook(
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    let orca = state.orca_for_user(auth.user_id);
+    let orca = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     let engine = orca.bots.webhook_engine();
     let mut latest = None;
     if let Some(ref fval) = req.filters {
@@ -335,8 +347,11 @@ pub async fn rotate_webhook_secret(
     State(state): State<Arc<AppState>>,
     Path(hook_id): Path<String>,
 ) -> Response {
-    match state
-        .orca_for_user(auth.user_id)
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
+    match orca_ctx
         .bots
         .webhook_engine()
         .rotate_hook_secret(&hook_id)
@@ -489,7 +504,10 @@ pub async fn list_webhook_calls(
     Path(hook_id): Path<String>,
     Query(query): Query<WebhookCallsQuery>,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     let engine = orca_ctx.bots.webhook_engine();
     if let Err(err) = engine.show_cli_view(&hook_id) {
         return map_bots_err(err);
@@ -743,7 +761,10 @@ pub async fn list_automations(
     State(state): State<Arc<AppState>>,
     Query(query): Query<ListAutomationsQuery>,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     let bot_id = query
         .bot_id
         .as_deref()
@@ -778,7 +799,10 @@ pub async fn create_automation(
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     let req: OrcaAutomationCreateRequest = match parse_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -931,7 +955,10 @@ pub async fn patch_automation(
     Path(id): Path<String>,
     body: Bytes,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     let req: OrcaAutomationPatchRequest = match parse_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -1035,7 +1062,10 @@ pub async fn delete_automation(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     match orca_ctx.bots.automation_engine().remove_automation(&id) {
         Ok(true) => Json(json!({ "removed": true, "automation_id": id })).into_response(),
         Ok(false) => orca_err(
@@ -1053,7 +1083,10 @@ pub async fn start_watch_pr(
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     let req: OrcaWatchPrRequest = match parse_json_body(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -1196,7 +1229,10 @@ pub async fn get_watch_pr(
     State(state): State<Arc<AppState>>,
     Path(watch_id): Path<String>,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     let coordinator = orca_ctx.bots.automation_engine().watch_pr();
     match coordinator.get_watch(&watch_id) {
         Ok(watch) => {
@@ -1219,7 +1255,10 @@ pub async fn wake_watch_pr(
     Path(watch_id): Path<String>,
     body: Bytes,
 ) -> Response {
-    let orca_ctx = state.orca_for_user(auth.user_id);
+    let orca_ctx = match state.try_orca_for_user(auth.user_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
     let val: Value = match parse_json_body(&body) {
         Ok(v) => v,
         Err(resp) => return resp,

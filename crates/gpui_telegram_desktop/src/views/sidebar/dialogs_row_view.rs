@@ -291,18 +291,53 @@ fn delivery_svg(
     palette: &TdesktopThemePalette,
     is_selected: bool,
 ) -> AnyElement {
-    let icon = match status {
-        DialogDeliveryStatus::Sending => IconName::ClockSending,
-        DialogDeliveryStatus::Sent => IconName::CheckSingle,
-        DialogDeliveryStatus::Read => IconName::CheckDouble,
-    };
     let use_inverted_sel = is_selected && !palette.mode.is_fabushi_style();
-    let color = if use_inverted_sel {
-        palette.active_button_fg
-    } else if status == DialogDeliveryStatus::Read {
-        palette.check_read_fg
-    } else {
-        palette.check_sent_fg
+    let (icon, color) = match status {
+        DialogDeliveryStatus::Failed => {
+            let fg = if use_inverted_sel {
+                palette.active_button_fg
+            } else {
+                0xFF453A
+            };
+            return div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(14.0))
+                .h(px(14.0))
+                .rounded(px(999.0))
+                .border_1()
+                .border_color(rgb(fg))
+                .text_size(px(10.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(fg))
+                .child("!")
+                .into_any_element();
+        }
+        DialogDeliveryStatus::Sending => (
+            IconName::ClockSending,
+            if use_inverted_sel {
+                palette.active_button_fg
+            } else {
+                palette.check_sent_fg
+            },
+        ),
+        DialogDeliveryStatus::Sent => (
+            IconName::CheckSingle,
+            if use_inverted_sel {
+                palette.active_button_fg
+            } else {
+                palette.check_sent_fg
+            },
+        ),
+        DialogDeliveryStatus::Read => (
+            IconName::CheckDouble,
+            if use_inverted_sel {
+                palette.active_button_fg
+            } else {
+                palette.check_read_fg
+            },
+        ),
     };
     tg_icon(icon, 13.0, color).into_any_element()
 }

@@ -618,12 +618,173 @@ pub async fn wallet_transactions(auth: AuthBearer, State(state): State<Arc<AppSt
     }
 }
 
+enum ReceiptTopupOutcome {
+    Credited(
+        gpui_telegram_proto::contracts::WalletBalanceDto,
+        gpui_telegram_proto::contracts::WalletTransactionDto,
+    ),
+    AlreadyClaimed,
+    Forbidden(String),
+}
+
+fn claim_verified_receipt_wallet_topup(
+    db: &crate::db::ServerDatabase,
+    user_id: UserId,
+    receipt_ref: &str,
+    amount: i64,
+    description: &str,
+) -> gpui_telegram_core::error::Result<ReceiptTopupOutcome> {
+    use gpui_telegram_core::error::TelegramError;
+    use gpui_telegram_proto::contracts::{WalletBalanceDto, WalletTransactionDto};
+    use rusqlite::{params, OptionalExtension};
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    db.pool().with_transaction(|tx| {
+        let canonical_order_id: Option<String> = tx
+            .query_row(
+                "SELECT order_id FROM payment_receipts WHERE order_id = ?1 OR provider_trade_no = ?1 LIMIT 1",
+                params![receipt_ref],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| TelegramError::Database(e.to_string()))?;
+
+        let Some(canonical_order_id) = canonical_order_id else {
+            return Ok(ReceiptTopupOutcome::Forbidden(
+                "Verified payment receipt not found".into(),
+            ));
+        };
+
+        let order_row: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT user_id, status FROM orders WHERE order_id = ?1",
+                params![&canonical_order_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| TelegramError::Database(e.to_string()))?;
+
+        let Some((order_user_id, order_status)) = order_row else {
+            return Ok(ReceiptTopupOutcome::Forbidden(
+                "Order associated with payment receipt not found".into(),
+            ));
+        };
+        if order_user_id != user_id.0 as i64 {
+            return Ok(ReceiptTopupOutcome::Forbidden(
+                "Payment receipt does not belong to this user".into(),
+            ));
+        }
+        if !order_status.eq_ignore_ascii_case("PAID") {
+            return Ok(ReceiptTopupOutcome::Forbidden(
+                "Payment order is not in PAID status".into(),
+            ));
+        }
+
+        let receipt_tx_id = format!("receipt:{canonical_order_id}");
+        let already_claimed: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM wallet_transactions WHERE tx_id = ?1)",
+                params![&receipt_tx_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| TelegramError::Database(e.to_string()))?;
+        if already_claimed {
+            return Ok(ReceiptTopupOutcome::AlreadyClaimed);
+        }
+
+        let recorded_desc = format!("{description} [receipt:{canonical_order_id}]");
+        tx.execute(
+            "INSERT OR IGNORE INTO wallet_balances (user_id, stars_balance, ton_nano, updated_at_ms) VALUES (?1, 0, 0, ?2)",
+            params![user_id.0 as i64, now_ms],
+        )
+        .map_err(|e| TelegramError::Database(e.to_string()))?;
+        tx.execute(
+            "UPDATE wallet_balances SET stars_balance = stars_balance + ?1, updated_at_ms = ?2 WHERE user_id = ?3",
+            params![amount, now_ms, user_id.0 as i64],
+        )
+        .map_err(|e| TelegramError::Database(e.to_string()))?;
+        tx.execute(
+            "INSERT INTO wallet_transactions (tx_id, user_id, peer_user_id, kind, amount_stars, description, created_at_ms) VALUES (?1, ?2, NULL, 'topup', ?3, ?4, ?5)",
+            params![&receipt_tx_id, user_id.0 as i64, amount, &recorded_desc, now_ms],
+        )
+        .map_err(|e| TelegramError::Database(e.to_string()))?;
+
+        let bal = tx
+            .query_row(
+                "SELECT user_id, stars_balance, ton_nano, updated_at_ms FROM wallet_balances WHERE user_id = ?1",
+                params![user_id.0 as i64],
+                |r| {
+                    Ok(WalletBalanceDto {
+                        user_id: r.get::<_, i64>(0)? as u64,
+                        stars_balance: r.get(1)?,
+                        ton_nano: r.get(2)?,
+                        updated_at_ms: r.get(3)?,
+                    })
+                },
+            )
+            .map_err(|e| TelegramError::Database(e.to_string()))?;
+        let entry = WalletTransactionDto {
+            tx_id: receipt_tx_id,
+            peer_user_id: None,
+            kind: "topup".into(),
+            amount_stars: amount,
+            description: recorded_desc,
+            created_at_ms: now_ms,
+        };
+        Ok(ReceiptTopupOutcome::Credited(bal, entry))
+    })
+}
+
 pub async fn wallet_topup(auth: AuthBearer, State(state): State<Arc<AppState>>, body: Bytes) -> Response {
     let payload = match parse_json_object(&body) { Ok(v) => v, Err(r) => return r };
     let amount = payload.get("amount_stars").or_else(|| payload.get("amount")).and_then(|v| v.as_i64()).unwrap_or(0);
+    if amount <= 0 {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid_amount",
+            "Top-up amount must be positive",
+        );
+    }
     let desc = payload.get("description").and_then(|v| v.as_str()).unwrap_or("Stars Top-up");
-    match state.db.topup_wallet_stars(auth.user_id, amount, desc) {
-        Ok((balance, tx)) => (
+
+    if crate::routes::hermes::caller_is_admin(&state, auth.user_id) {
+        return match state.db.topup_wallet_stars(auth.user_id, amount, desc) {
+            Ok((balance, tx)) => (
+                StatusCode::OK,
+                Json(json!({
+                    "user_id": balance.user_id,
+                    "stars_balance": balance.stars_balance,
+                    "balance_stars": balance.stars_balance,
+                    "ton_nano": balance.ton_nano,
+                    "updated_at_ms": balance.updated_at_ms,
+                    "balance": balance,
+                    "transaction": tx
+                })),
+            )
+                .into_response(),
+            Err(e) => map_telegram_err(e),
+        };
+    }
+
+    let receipt_ref = payload
+        .get("order_id")
+        .or_else(|| payload.get("orderId"))
+        .or_else(|| payload.get("receipt_id"))
+        .or_else(|| payload.get("receiptId"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let Some(receipt_ref) = receipt_ref else {
+        return err_resp(
+            StatusCode::FORBIDDEN,
+            "payment_verification_required",
+            "Wallet top-up requires a verified payment receipt or admin privilege",
+        );
+    };
+
+    match claim_verified_receipt_wallet_topup(&state.db, auth.user_id, receipt_ref, amount, desc) {
+        Ok(ReceiptTopupOutcome::Credited(balance, tx)) => (
             StatusCode::OK,
             Json(json!({
                 "user_id": balance.user_id,
@@ -636,6 +797,16 @@ pub async fn wallet_topup(auth: AuthBearer, State(state): State<Arc<AppState>>, 
             })),
         )
             .into_response(),
+        Ok(ReceiptTopupOutcome::AlreadyClaimed) => err_resp(
+            StatusCode::CONFLICT,
+            "receipt_already_claimed",
+            "Payment receipt has already been credited to wallet",
+        ),
+        Ok(ReceiptTopupOutcome::Forbidden(reason)) => err_resp(
+            StatusCode::FORBIDDEN,
+            "payment_verification_required",
+            &reason,
+        ),
         Err(e) => map_telegram_err(e),
     }
 }
@@ -708,5 +879,223 @@ pub async fn wallet_withdraw(
         )
             .into_response(),
         Err(e) => map_telegram_err(e),
+    }
+}
+
+#[cfg(test)]
+mod wallet_topup_security_tests {
+    use super::*;
+    use crate::config::ServerConfig;
+    use crate::db::schema::OrderRecord;
+    use crate::server::build_router_with_state;
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn test_wallet_topup_requires_verified_receipt_or_admin_and_is_idempotent() {
+        let dir = tempfile::Builder::new()
+            .prefix("gpui_wallet_sec_")
+            .tempdir()
+            .expect("tempdir");
+        let mut cfg = ServerConfig::default();
+        cfg.database_url = format!("sqlite://{}", dir.path().join("wallet.db").display());
+        cfg.media_storage_path = dir.path().join("media").to_string_lossy().into_owned();
+        std::fs::create_dir_all(&cfg.media_storage_path).unwrap();
+
+        let state = Arc::new(AppState::try_new(cfg).expect("AppState::try_new"));
+        let (alice, _sa, tok_alice) = state
+            .session_manager
+            .register("wallet_alice", "StrongPass#2026", "Alice", None, "dev-a")
+            .expect("register alice");
+        let (_bob, _sb, tok_bob) = state
+            .session_manager
+            .register("wallet_bob", "StrongPass#2026", "Bob", None, "dev-b")
+            .expect("register bob");
+        let (admin, _sadm, tok_admin) = state
+            .session_manager
+            .register("wallet_admin", "StrongPass#2026", "Admin", None, "dev-adm")
+            .expect("register admin");
+
+        // Persist admin user in SQLite users table with is_support = true (session_manager.register is in-memory)
+        let setup_now_ms = chrono::Utc::now().timestamp_millis();
+        state
+            .db
+            .create_user(&crate::db::schema::UserRecord {
+                user_id: admin.user_id,
+                username: Some("wallet_admin".into()),
+                phone: None,
+                first_name: "Admin".into(),
+                last_name: None,
+                bio: None,
+                password_hash: None,
+                is_bot: false,
+                is_verified: false,
+                is_support: true,
+                is_scam: false,
+                is_fake: false,
+                profile_photo_file_id: None,
+                account_generation: 1,
+                created_at_ms: setup_now_ms,
+                updated_at_ms: setup_now_ms,
+            })
+            .expect("create admin user in sqlite");
+
+        let app = build_router_with_state(state.clone());
+
+        // 1. Non-positive amount MUST return 400
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/wallet/topup")
+                    .header("authorization", format!("Bearer {tok_alice}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"amount_stars": 0}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // 2. Unverified non-admin caller without receipt MUST return 403
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/wallet/topup")
+                    .header("authorization", format!("Bearer {tok_alice}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"amount_stars": 500}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(state.db.get_wallet_balance(alice.user_id).unwrap().stars_balance, 0);
+
+        // 3. PENDING (unpaid) order MUST return 403
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        state
+            .db
+            .create_order(&OrderRecord {
+                order_id: "WALLET_ORD_PENDING".into(),
+                user_id: alice.user_id,
+                username: "wallet_alice".into(),
+                plan: "monthly".into(),
+                amount: "21.00".into(),
+                original_amount: Some("21.00".into()),
+                is_admin_order: false,
+                status: "PENDING".into(),
+                platform: "app".into(),
+                created_at_ms: now_ms,
+                updated_at_ms: now_ms,
+            })
+            .unwrap();
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/wallet/topup")
+                    .header("authorization", format!("Bearer {tok_alice}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"amount_stars": 500, "order_id": "WALLET_ORD_PENDING"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // 4. Verified PAID order with payment_receipts row:
+        state
+            .db
+            .create_order(&OrderRecord {
+                order_id: "WALLET_ORD_PAID".into(),
+                user_id: alice.user_id,
+                username: "wallet_alice".into(),
+                plan: "monthly".into(),
+                amount: "21.00".into(),
+                original_amount: Some("21.00".into()),
+                is_admin_order: false,
+                status: "PENDING".into(),
+                platform: "app".into(),
+                created_at_ms: now_ms,
+                updated_at_ms: now_ms,
+            })
+            .unwrap();
+        state
+            .db
+            .fulfill_order_membership("WALLET_ORD_PAID", Some("TRADE_WALLET_1"))
+            .unwrap();
+
+        // Bob cannot claim Alice's paid receipt -> 403
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/wallet/topup")
+                    .header("authorization", format!("Bearer {tok_bob}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"amount_stars": 500, "order_id": "WALLET_ORD_PAID"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // Alice claims her verified paid receipt -> 200 OK
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/wallet/topup")
+                    .header("authorization", format!("Bearer {tok_alice}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"amount_stars": 500, "order_id": "WALLET_ORD_PAID"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(state.db.get_wallet_balance(alice.user_id).unwrap().stars_balance, 500);
+
+        // Second claim with same order_id OR its provider_trade_no MUST fail with 409 Conflict (no double-spend)
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/wallet/topup")
+                    .header("authorization", format!("Bearer {tok_alice}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"amount_stars": 500, "receipt_id": "TRADE_WALLET_1"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        assert_eq!(state.db.get_wallet_balance(alice.user_id).unwrap().stars_balance, 500);
+
+        // 5. Admin caller is permitted to top up directly -> 200 OK
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/wallet/topup")
+                    .header("authorization", format!("Bearer {tok_admin}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"amount_stars": 250, "description": "Admin grant"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(state.db.get_wallet_balance(admin.user_id).unwrap().stars_balance, 250);
     }
 }

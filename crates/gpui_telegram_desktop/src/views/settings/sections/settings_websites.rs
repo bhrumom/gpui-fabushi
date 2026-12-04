@@ -65,7 +65,7 @@ impl SettingsWebsitesSections {
             .map(|(idx, domain)| ConnectedWebsite {
                 id: 501 + idx as u64,
                 domain: domain.clone(),
-                bot_name: "Telegram Login".into(),
+                bot_name: "Fabushi Login".into(),
                 browser: client_os.clone(),
                 ip: "-".into(),
                 location: "-".into(),
@@ -127,7 +127,7 @@ impl SettingsWebsitesSections {
         self.websites.push(ConnectedWebsite {
             id: next_id,
             domain: trimmed.to_string(),
-            bot_name: "Telegram Login".into(),
+            bot_name: "Fabushi Login".into(),
             browser: format!("GPUI Desktop / {}", std::env::consts::OS),
             ip: "-".into(),
             location: "-".into(),
@@ -223,8 +223,8 @@ impl Render for SettingsWebsitesSections {
                 tr_str(lang, "网站授权管理", "Authorization"),
                 Some(tr_str(
                     lang,
-                    "管理通过 Telegram 登录小组件授权的第三方网站",
-                    "Manage websites logged in via Telegram Login Widget",
+                    "管理通过发布士登录小组件授权的第三方网站",
+                    "Manage websites logged in via Fabushi Login Widget",
                 )),
                 pal,
                 settings_group_card(pal, action_rows),

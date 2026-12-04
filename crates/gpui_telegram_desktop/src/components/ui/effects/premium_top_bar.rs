@@ -52,7 +52,7 @@ impl PremiumTopBarEffects {
 
 impl Default for PremiumTopBarEffects {
     fn default() -> Self {
-        Self::new("Telegram Premium", "Unlock exclusive features and limits")
+        Self::new("Fabushi Go", "Unlock exclusive features and limits")
     }
 }
 

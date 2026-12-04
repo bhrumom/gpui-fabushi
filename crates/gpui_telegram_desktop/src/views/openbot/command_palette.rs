@@ -10,12 +10,16 @@
 use crate::i18n::tr_str;
 use crate::theme::assets::{IconName, tg_icon_rgba};
 use crate::theme::palette::{TdesktopThemeMode, TdesktopThemePalette};
+use crate::views::openbot::agent_studio::{
+    GlobalSearchResultItem, GlobalSearchSectionKind, GlobalSearchState, GlobalSearchTab,
+};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use opencode_core::{
     CommandEntry, CommandMatch, CommandRegistry, CompiledOverlayStack, DialogSize, EscapeBand,
     HostOs, KeyBand, KeyBind, Keymap, OverlaySpec, OverlayStack, VisualLayer, fuzzy_score,
 };
+use std::collections::BTreeMap;
 
 /// Delay in milliseconds before holding `Mod` (`Cmd` / `Ctrl`) reveals `1..=9` tab hints.
 pub const MOD_HOLD_TAB_HINT_DELAY_MS: u64 = 400;
@@ -68,6 +72,28 @@ impl PaletteScope {
             Self::QuickOpen => tr_str(lang, "快速打开", "Quick Open"),
             Self::Providers => tr_str(lang, "服务商", "Providers"),
             Self::Billing => tr_str(lang, "账单与用量", "Billing"),
+        }
+    }
+
+    /// Maps a legacy [`GlobalSearchTab`] onto the single unified [`PaletteScope`].
+    pub const fn from_global_search_tab(tab: GlobalSearchTab) -> Self {
+        match tab {
+            GlobalSearchTab::All => Self::All,
+            GlobalSearchTab::Agents | GlobalSearchTab::Channels | GlobalSearchTab::Messages => {
+                Self::Sessions
+            }
+            GlobalSearchTab::Files => Self::QuickOpen,
+            GlobalSearchTab::Routines => Self::Commands,
+        }
+    }
+
+    /// Projects this unified [`PaletteScope`] back to the closest [`GlobalSearchTab`].
+    pub const fn to_global_search_tab(self) -> GlobalSearchTab {
+        match self {
+            Self::All => GlobalSearchTab::All,
+            Self::Sessions | Self::Archived => GlobalSearchTab::Agents,
+            Self::QuickOpen => GlobalSearchTab::Files,
+            Self::Commands | Self::Providers | Self::Billing => GlobalSearchTab::All,
         }
     }
 
@@ -303,6 +329,7 @@ pub struct CommandPaletteState {
     pub selected_index: usize,
     pub registry: CommandRegistry,
     pub results: Vec<CommandMatch>,
+    pub global_items_by_id: BTreeMap<String, GlobalSearchResultItem>,
     pub tab_hint_state: ModHoldTabHintState,
     pub host_os: HostOs,
 }
@@ -448,6 +475,7 @@ impl CommandPaletteState {
             selected_index: 0,
             registry,
             results: Vec::new(),
+            global_items_by_id: BTreeMap::new(),
             tab_hint_state: ModHoldTabHintState::new(),
             host_os,
         };
@@ -510,6 +538,122 @@ impl CommandPaletteState {
             });
         }
         self.rebuild_results();
+    }
+
+    /// Feeds live chats, agents, channels, messages, files, routines, and settings from
+    /// [`GlobalSearchResultItem`] into the single unified [`CommandRegistry`] (`All`/`Sessions`/
+    /// `QuickOpen`/`Commands`), removing any stale previously synced items while retaining built-ins.
+    pub fn sync_global_search_items(&mut self, items: &[GlobalSearchResultItem]) {
+        let stale_keys: Vec<String> = self.global_items_by_id.keys().cloned().collect();
+        for key in stale_keys {
+            self.registry.unregister(&key);
+        }
+        self.global_items_by_id.clear();
+
+        for (idx, item) in items.iter().enumerate() {
+            let category = match item.section {
+                GlobalSearchSectionKind::Agents
+                | GlobalSearchSectionKind::Channels
+                | GlobalSearchSectionKind::Messages => "sessions",
+                GlobalSearchSectionKind::Files => "quick_open",
+                GlobalSearchSectionKind::Routines
+                | GlobalSearchSectionKind::Actions
+                | GlobalSearchSectionKind::Settings => "commands",
+            };
+            let entry_id = format!("gs:{}", item.id);
+            let mut keywords = vec![
+                item.section.singular_kind().to_string(),
+                item.id.to_lowercase(),
+                item.title.to_lowercase(),
+            ];
+            if !item.subtitle.trim().is_empty() {
+                keywords.push(item.subtitle.to_lowercase());
+            }
+            if let Some(ref badge) = item.badge {
+                if !badge.trim().is_empty() {
+                    keywords.push(badge.to_lowercase());
+                }
+            }
+            self.registry.register(CommandEntry {
+                id: entry_id.clone(),
+                title: item.title.clone(),
+                slash_alias: None,
+                category: category.to_string(),
+                order: 3500 + (idx as i32) * 10,
+                shortcut_hint: item.shortcut_hint.clone(),
+                keywords,
+            });
+            self.global_items_by_id.insert(entry_id, item.clone());
+        }
+        self.rebuild_results();
+    }
+
+    /// Synchronizes scope, query, and live items from a [`GlobalSearchState`] snapshot into this
+    /// canonical unified palette so chats/messages appear seamlessly in `All` & `Sessions`.
+    pub fn sync_from_global_search_state(&mut self, gs: &GlobalSearchState) {
+        self.scope = PaletteScope::from_global_search_tab(gs.active_tab);
+        self.query = gs.query.clone();
+        self.selected_index = 0;
+        self.sync_global_search_items(&gs.results);
+    }
+
+    /// Opens the palette on the specified scope only if no blocking modal is active.
+    pub fn try_open_for_scope(&mut self, scope: PaletteScope, modal_blocked: bool) -> bool {
+        if modal_blocked {
+            self.close();
+            return false;
+        }
+        self.open(scope);
+        true
+    }
+
+    /// Resolves any unified palette entry back into a [`GlobalSearchResultItem`] for root
+    /// `AppShell` navigation (preserving original synced chat/message/file payloads losslessly).
+    pub fn resolve_global_search_item_for_entry(&self, entry: &CommandEntry) -> GlobalSearchResultItem {
+        if let Some(orig) = self.global_items_by_id.get(&entry.id) {
+            return orig.clone();
+        }
+        if let Some(sid) = entry.id.strip_prefix("session:") {
+            if sid != "archive_current" {
+                return GlobalSearchResultItem {
+                    id: format!("chat:{sid}:0"),
+                    section: GlobalSearchSectionKind::Agents,
+                    title: entry.title.clone(),
+                    subtitle: "Session".to_string(),
+                    badge: None,
+                    avatar_seed: Some(sid.to_string()),
+                    shortcut_hint: entry.shortcut_hint.clone(),
+                };
+            }
+        }
+        let (mapped_id, section) = match entry.id.as_str() {
+            "cmd:new_session" => ("action:new_agent".to_string(), GlobalSearchSectionKind::Actions),
+            "cmd:settings" => ("setting:main".to_string(), GlobalSearchSectionKind::Settings),
+            "provider:connect" | "provider:fabushi_cloud" => {
+                ("setting:ai_providers".to_string(), GlobalSearchSectionKind::Settings)
+            }
+            id if id.starts_with("billing:") => {
+                ("setting:main".to_string(), GlobalSearchSectionKind::Settings)
+            }
+            other => (other.to_string(), GlobalSearchSectionKind::Actions),
+        };
+        GlobalSearchResultItem {
+            id: mapped_id,
+            section,
+            title: entry.title.clone(),
+            subtitle: entry.slash_alias.clone().unwrap_or_else(|| entry.category.clone()),
+            badge: None,
+            avatar_seed: None,
+            shortcut_hint: entry.shortcut_hint.clone(),
+        }
+    }
+
+    /// Returns the 1-indexed match for `Cmd/Ctrl+1..9` direct jump inside the unified palette.
+    pub fn result_at_shortcut_digit(&self, digit_1_to_9: usize) -> Option<&CommandMatch> {
+        if !(1..=9).contains(&digit_1_to_9) {
+            return None;
+        }
+        self.results.get(digit_1_to_9 - 1)
     }
 
     /// Opens the palette on the specified scope and refreshes results.
@@ -617,6 +761,39 @@ impl CommandPaletteState {
 
     /// Maps a [`CommandEntry`] to its typed [`CommandPaletteAction`].
     pub fn action_for_entry(entry: &CommandEntry) -> CommandPaletteAction {
+        if let Some(raw_gs) = entry.id.strip_prefix("gs:") {
+            if let Some(rest) = raw_gs.strip_prefix("chat:") {
+                let sid = rest.split(':').next().unwrap_or(rest);
+                return CommandPaletteAction::OpenSession {
+                    session_id: sid.to_string(),
+                    archived: false,
+                };
+            }
+            if let Some(rest) = raw_gs.strip_prefix("msg:") {
+                let sid = rest.split(':').next().unwrap_or(rest);
+                return CommandPaletteAction::OpenSession {
+                    session_id: sid.to_string(),
+                    archived: false,
+                };
+            }
+            if let Some(path) = raw_gs.strip_prefix("file:") {
+                return CommandPaletteAction::QuickOpenFile {
+                    path: path.to_string(),
+                };
+            }
+            if raw_gs == "setting:ai_providers" {
+                return CommandPaletteAction::OpenProviderConnect { provider_id: None };
+            }
+            if let Some(sec) = raw_gs.strip_prefix("setting:") {
+                return CommandPaletteAction::OpenSettings {
+                    query: Some(sec.to_string()),
+                };
+            }
+            return CommandPaletteAction::ExecuteCommand {
+                id: raw_gs.to_string(),
+                slash_alias: entry.slash_alias.clone(),
+            };
+        }
         if let Some(sid) = entry.id.strip_prefix("session:") {
             if sid != "archive_current" {
                 return CommandPaletteAction::OpenSession {
@@ -1155,5 +1332,70 @@ mod tests {
         assert_eq!(stack.active_top_escape_target(), Some("command_palette"));
         assert!(stack.deactivate("command_palette"));
         assert_eq!(stack.active_top_escape_target(), Some("permission_dock"));
+    }
+
+    #[std::prelude::v1::test]
+    fn global_search_items_converge_into_unified_palette_scopes() {
+        let mut st = CommandPaletteState::new(HostOs::MacOs);
+        assert!(!st.try_open_for_scope(PaletteScope::All, true));
+        assert!(!st.is_open);
+        assert!(st.try_open_for_scope(PaletteScope::All, false));
+        assert!(st.is_open);
+
+        let items = vec![
+            GlobalSearchResultItem {
+                id: "chat:42:1".into(),
+                section: GlobalSearchSectionKind::Agents,
+                title: "Fabushi Release Assistant".into(),
+                subtitle: "Active agent chat".into(),
+                badge: None,
+                avatar_seed: Some("42".into()),
+                shortcut_hint: None,
+            },
+            GlobalSearchResultItem {
+                id: "msg:42:99".into(),
+                section: GlobalSearchSectionKind::Messages,
+                title: "Deploy Checklist".into(),
+                subtitle: "Ship Wave 2.5 cleanly".into(),
+                badge: None,
+                avatar_seed: None,
+                shortcut_hint: None,
+            },
+            GlobalSearchResultItem {
+                id: "file:crates/gpui_telegram_desktop/src/lib.rs".into(),
+                section: GlobalSearchSectionKind::Files,
+                title: "lib.rs".into(),
+                subtitle: "Desktop crate root".into(),
+                badge: None,
+                avatar_seed: None,
+                shortcut_hint: None,
+            },
+        ];
+        st.sync_global_search_items(&items);
+
+        // Chats & messages appear under Sessions and All.
+        st.set_scope(PaletteScope::Sessions);
+        st.set_query("Deploy Checklist");
+        assert_eq!(st.results.len(), 1);
+        let hit = st.resolve_global_search_item_for_entry(&st.results[0].entry);
+        assert_eq!(hit.id, "msg:42:99");
+        assert_eq!(
+            CommandPaletteState::action_for_entry(&st.results[0].entry),
+            CommandPaletteAction::OpenSession {
+                session_id: "42".into(),
+                archived: false,
+            }
+        );
+
+        // Files appear under QuickOpen.
+        st.set_scope(PaletteScope::QuickOpen);
+        st.set_query("lib.rs");
+        assert_eq!(st.results.len(), 1);
+        assert_eq!(
+            CommandPaletteState::action_for_entry(&st.results[0].entry),
+            CommandPaletteAction::QuickOpenFile {
+                path: "crates/gpui_telegram_desktop/src/lib.rs".into(),
+            }
+        );
     }
 }

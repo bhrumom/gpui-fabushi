@@ -39,30 +39,30 @@ pub struct ProviderCatalogHints {
 pub const PROVIDER_CATALOG_HINTS: &[ProviderCatalogHints] = &[
     ProviderCatalogHints {
         id: "fabushi",
-        icon_key: "opencode",
-        badge_zh: "官方托管",
-        badge_en: "Hosted",
-        aliases: "fabushi cloud go credits fb_sk free subscription",
+        icon_key: "fabushi",
+        badge_zh: "官方订阅",
+        badge_en: "First-Party",
+        aliases: "fabushi 发布士 cloud go credits fb_sk free subscription first-party official",
         popular_default: true,
         sort_rank: 10,
     },
     ProviderCatalogHints {
-        id: "opencode-go",
-        icon_key: "opencode",
-        badge_zh: "Go 订阅",
-        badge_en: "Go Plan",
-        aliases: "opencode go fabushi flat-rate coding",
-        popular_default: true,
-        sort_rank: 15,
-    },
-    ProviderCatalogHints {
         id: "opencode",
         icon_key: "opencode",
-        badge_zh: "OpenCode",
-        badge_en: "Console",
-        aliases: "opencode console go oc_sk free",
+        badge_zh: "外部订阅",
+        badge_en: "External",
+        aliases: "opencode console oc_sk free external",
         popular_default: true,
         sort_rank: 20,
+    },
+    ProviderCatalogHints {
+        id: "opencode-go",
+        icon_key: "opencode",
+        badge_zh: "外部订阅",
+        badge_en: "External",
+        aliases: "opencode go flat-rate coding external",
+        popular_default: true,
+        sort_rank: 25,
     },
     ProviderCatalogHints {
         id: "chatgpt",
@@ -228,6 +228,103 @@ pub const PROVIDER_CATALOG_HINTS: &[ProviderCatalogHints] = &[
     },
 ];
 
+/// Returns `true` when `integration_id` represents first-party Fabushi Cloud / Go.
+pub fn is_first_party_integration(integration_id: &str) -> bool {
+    let lower = integration_id.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "fabushi" | "fabushi_cloud" | "fabushi-cloud" | "fabushi_go" | "fabushi-go"
+    )
+}
+
+/// Maps a server `/api/v1/integrations` ID (or alias) to its canonical desktop built-in provider ID:
+/// - `fabushi` <-> `fabushi`
+/// - `openai` / `chatgpt` <-> `codex`
+/// - `anthropic` / `claude-agent` <-> `claude`
+/// - `xai` <-> `grok`
+/// - `google-ai-plan` / `google-vertex` <-> `antigravity`
+/// - `github-copilot` <-> `copilot`
+/// - `opencode` / `opencode-go` <-> `opencode`
+pub fn integration_id_to_builtin_id(integration_id: &str) -> Option<&'static str> {
+    let lower = integration_id.trim().to_ascii_lowercase();
+    let head = lower.split(':').next().unwrap_or(lower.as_str());
+    match head {
+        "fabushi" | "fabushi_cloud" | "fabushi-cloud" | "fabushi_go" | "fabushi-go" => {
+            Some("fabushi")
+        }
+        "openai" | "chatgpt" | "codex" | "codex_chatgpt" | "codex_acct" | "magpie_codex" => {
+            Some("codex")
+        }
+        "anthropic" | "claude" | "claude-agent" | "claude_code" | "claude_acct" => Some("claude"),
+        "xai" | "grok" | "supergrok" | "grok_supergrok" | "grok_acct" => Some("grok"),
+        "google-ai-plan" | "google_ai_plan" | "google-vertex" | "google_vertex" | "gemini"
+        | "gemini_code_assist" | "gemini_acct" | "antigravity" | "antigravity_acct"
+        | "magpie_gemini" => Some("antigravity"),
+        "github-copilot" | "github_copilot" | "copilot" => Some("copilot"),
+        "opencode" | "opencode-go" | "opencode_go" => Some("opencode"),
+        "openrouter" => Some("openrouter"),
+        "deepseek" => Some("deepseek"),
+        "kimi" | "moonshot" => Some("kimi"),
+        "mistral" => Some("mistral"),
+        "cursor" | "cursor_cli" => Some("cursor"),
+        "cline" => Some("cline"),
+        "pi" => Some("pi"),
+        "muse" => Some("muse"),
+        "inception" => Some("inception"),
+        "devin" => Some("devin"),
+        "hermes" | "local_hermes" => Some("hermes"),
+        _ => None,
+    }
+}
+
+/// Returns all canonical `/api/v1/integrations` IDs corresponding to a desktop built-in provider ID
+/// (ordered with the primary integration ID first).
+pub fn builtin_id_to_integration_ids(builtin_id: &str) -> &'static [&'static str] {
+    let canonical = integration_id_to_builtin_id(builtin_id).unwrap_or(builtin_id.trim());
+    match canonical {
+        "fabushi" => &["fabushi"],
+        "codex" => &["openai", "chatgpt"],
+        "claude" => &["anthropic", "claude-agent"],
+        "grok" => &["xai"],
+        "antigravity" => &["google-ai-plan", "google-vertex"],
+        "copilot" => &["github-copilot"],
+        "opencode" => &["opencode", "opencode-go"],
+        "openrouter" => &["openrouter"],
+        "deepseek" => &["deepseek"],
+        "kimi" => &["kimi"],
+        "mistral" => &["mistral"],
+        "ollama" => &["ollama"],
+        "lmstudio" => &["lmstudio"],
+        _ => &[],
+    }
+}
+
+/// Returns the primary `/api/v1/integrations` ID for a desktop built-in provider ID.
+pub fn builtin_id_to_primary_integration_id(builtin_id: &str) -> Option<&'static str> {
+    builtin_id_to_integration_ids(builtin_id).first().copied()
+}
+
+/// Returns `true` when `integration_id` and `builtin_or_integration_id` refer to the same canonical
+/// provider family (e.g. `openai` <-> `codex`, `claude-agent` <-> `claude`, `xai` <-> `grok`,
+/// `google-ai-plan` <-> `antigravity`).
+pub fn integration_matches_builtin(integration_id: &str, builtin_or_integration_id: &str) -> bool {
+    let a = integration_id.trim();
+    let b = builtin_or_integration_id.trim();
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a.eq_ignore_ascii_case(b) {
+        return true;
+    }
+    match (
+        integration_id_to_builtin_id(a),
+        integration_id_to_builtin_id(b),
+    ) {
+        (Some(ca), Some(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
 /// Looks up static UI hints for a canonical integration ID.
 pub fn catalog_hints_for(integration_id: &str) -> Option<&'static ProviderCatalogHints> {
     let lower = integration_id.trim().to_ascii_lowercase();
@@ -236,13 +333,15 @@ pub fn catalog_hints_for(integration_id: &str) -> Option<&'static ProviderCatalo
         .find(|h| h.id == lower.as_str())
 }
 
-/// Returns the OpenBot icon key to render for `integration_id`.
+/// Returns the vector brand icon key to render for `integration_id`.
 pub fn provider_icon_key(integration_id: &str) -> &'static str {
     if let Some(h) = catalog_hints_for(integration_id) {
         return h.icon_key;
     }
     let lower = integration_id.trim().to_ascii_lowercase();
-    if lower.contains("claude") || lower.contains("anthropic") {
+    if lower.contains("fabushi") {
+        "fabushi"
+    } else if lower.contains("claude") || lower.contains("anthropic") {
         "claude"
     } else if lower.contains("openai") || lower.contains("codex") || lower.contains("chatgpt") {
         "codex"
@@ -258,7 +357,7 @@ pub fn provider_icon_key(integration_id: &str) -> &'static str {
         "ollama"
     } else if lower.contains("lmstudio") {
         "lmstudio"
-    } else if lower.contains("opencode") || lower.contains("fabushi") {
+    } else if lower.contains("opencode") {
         "opencode"
     } else {
         "generic"

@@ -54,6 +54,9 @@ use crate::views::chat_sidebar::{
     BotGrokAvatarVisual, DialogDeliveryStatus, DialogItemModel, PendingCreateGroupRequest,
 };
 use crate::views::composer::field_autocomplete::MentionRow;
+use crate::views::composer::limit_tray::{
+    LimitTrayEvent, SessionFreeLimitPanel, SessionGoLimitTray,
+};
 use crate::views::composer::BotKeyboard;
 use crate::views::nav_rail::NavDestination;
 use crate::views::openbot::{
@@ -69,7 +72,9 @@ use crate::views::openbot::channel_editor::{
     ChannelCreateDialogModal, ChannelCreateMemberCandidate, ChannelCreateSubmission,
 };
 use crate::views::settings::{
-    sections::SettingsLocalPasscodeSections, settings_type::SettingsSectionType, SettingsRouter,
+    sections::{BillingCenterTab, SettingsLocalPasscodeSections},
+    settings_type::SettingsSectionType,
+    SettingsRouter,
 };
 use crate::views::sidebar::global_search_modal::GlobalSearchModal;
 use crate::views::sidebar::openbot_sidebar_chrome::render_openbot_sidebar_topbar;
@@ -91,7 +96,7 @@ use crate::views::{
     AppleAppSidebar, BrowserWorkspace, CallOverlay, CanonicalComposer, ChatSidebar,
     CommunityWorkspace, ContentHubSection, ContentHubWorkspace, ContextInspector,
     ConversationStage, DownloadsManagerView, GlobalAudioPlayerBar, GlobalTasksWorkspace,
-    MainMenuDrawer, MediaViewer, NavRail,
+    MainMenuDrawer, MediaViewer, NavRail, UsageDialogView,
 };
 use crate::window::WindowSubsystemRuntime;
 use opencode_core::{
@@ -235,6 +240,12 @@ pub struct AppShell {
     pub channel_create_dialog: Option<Entity<ChannelCreateDialogModal>>,
     /// Unified Fabushi `⌘K` / `⌘P` Command Palette entity (`OC-F34`).
     pub command_palette: Option<Entity<UnifiedCommandPalette>>,
+    /// Mounted live Fabushi Usage & Quotas Dialog overlay (`OC-F30`).
+    pub usage_dialog: Option<Entity<UsageDialogView>>,
+    /// Mounted non-blocking inline composer tray for `429 provider.go-limit` (`OC-F30`).
+    pub session_go_limit_tray: Entity<SessionGoLimitTray>,
+    /// Mounted composer gate for `429 provider.free-limit` backed by `FreeLimitMachine` (`OC-F30`).
+    pub session_free_limit_panel: Entity<SessionFreeLimitPanel>,
     /// Deterministic overlay stacking & Escape-priority kernel (`OC-F04`/`OC-F34`).
     pub overlay_stack: CompiledOverlayStack,
     /// Per-OS single-table keymap (`OC-F04`/`OC-F34`).
@@ -406,6 +417,9 @@ impl AppShell {
             );
 
         let draft_journal_path = init_prefs_dir.join("composer_drafts.ndjson");
+        let session_go_limit_tray = cx.new(|_| SessionGoLimitTray::new(init_palette, init_lang));
+        let session_free_limit_panel =
+            cx.new(|_| SessionFreeLimitPanel::new(init_palette, init_lang));
         let mut shell_instance = Self {
             nav_rail,
             apple_sidebar,
@@ -470,6 +484,9 @@ impl AppShell {
             global_search_modal: None,
             channel_create_dialog: None,
             command_palette: None,
+            usage_dialog: None,
+            session_go_limit_tray,
+            session_free_limit_panel,
             overlay_stack: build_default_overlay_stack(),
             keymap: Keymap::for_os(HostOs::current()),
             memory_sweep: MemorySweepMachine::new(),
@@ -490,6 +507,20 @@ impl AppShell {
 
         shell_instance.overlays.is_passcode_locked = shell_instance.has_local_passcode_configured();
         shell_instance.wire_workspace_observers(cx);
+        cx.subscribe(
+            &shell_instance.session_go_limit_tray,
+            |shell, _, ev: &LimitTrayEvent, cx| {
+                shell.handle_limit_tray_event(ev.clone(), cx);
+            },
+        )
+        .detach();
+        cx.subscribe(
+            &shell_instance.session_free_limit_panel,
+            |shell, _, ev: &LimitTrayEvent, cx| {
+                shell.handle_limit_tray_event(ev.clone(), cx);
+            },
+        )
+        .detach();
         cx.observe(&shell_instance.tasks_workspace, |shell, _, cx| {
             shell.sync_discovered_subscriptions_to_local_fabushi_and_vault(cx);
         })
@@ -1480,7 +1511,17 @@ impl AppShell {
         self.bot_fusion.reset_for_account_boundary();
         self.global_search_modal = None;
         self.command_palette = None;
+        self.usage_dialog = None;
         self.overlay_stack.deactivate("command_palette");
+        self.overlay_stack.deactivate("modal");
+        self.session_go_limit_tray.update(cx, |t, tcx| {
+            t.dismiss();
+            tcx.notify();
+        });
+        self.session_free_limit_panel.update(cx, |p, pcx| {
+            let _ = p.clear();
+            pcx.notify();
+        });
         self.tab_hint_state.cancel_tab_hints();
         self.flush_draft_journal_on_lifecycle(FlushReason::SessionEnd, cx);
         self.channel_create_dialog = None;
@@ -2067,21 +2108,43 @@ impl AppShell {
         let cached_wallet = self
             .settings_router
             .read(cx)
-            .settings_credits
+            .settings_billing
             .as_ref()
-            .map(|sc_ent| {
-                let sc = sc_ent.read(cx);
-                let ledger: Vec<CreditLedgerEntry> = sc
-                    .transactions
-                    .iter()
-                    .map(|t| CreditLedgerEntry {
-                        id: t.id.clone(),
-                        label: t.title.clone(),
-                        delta_credits: t.amount,
-                        created_at: t.date.clone(),
+            .and_then(|sb_ent| {
+                let sb = sb_ent.read(cx);
+                sb.summary.as_ref().map(|_| {
+                    let ledger: Vec<CreditLedgerEntry> = sb
+                        .invoices
+                        .iter()
+                        .map(|inv| CreditLedgerEntry {
+                            id: inv.invoice_id.clone(),
+                            label: format!("{} ({})", inv.entry_kind, inv.rail),
+                            delta_credits: inv.total_micros / 10_000,
+                            created_at: inv.status.clone(),
+                        })
+                        .collect();
+                    (sb.credit_balance_micros.max(0) / 10_000, 0.0, ledger)
+                })
+            })
+            .or_else(|| {
+                self.settings_router
+                    .read(cx)
+                    .settings_credits
+                    .as_ref()
+                    .map(|sc_ent| {
+                        let sc = sc_ent.read(cx);
+                        let ledger: Vec<CreditLedgerEntry> = sc
+                            .transactions
+                            .iter()
+                            .map(|t| CreditLedgerEntry {
+                                id: t.id.clone(),
+                                label: t.title.clone(),
+                                delta_credits: t.amount,
+                                created_at: t.date.clone(),
+                            })
+                            .collect();
+                        (sc.balance_stars as i64, sc.ton_balance, ledger)
                     })
-                    .collect();
-                (sc.balance_stars as i64, sc.ton_balance, ledger)
             });
         let shared_runtime = self.ensure_native_openbot_runtime();
         let created = cx.new(|_| {
@@ -2121,8 +2184,22 @@ impl AppShell {
                 OpenBotWorkspaceEvent::UsageAction(
                     UsageAndCreditsUiAction::BuyCredits | UsageAndCreditsUiAction::MoveCredits,
                 ) => {
-                    this.navigate_settings_to(SettingsSectionType::Credits, cx);
+                    this.open_billing_center(BillingCenterTab::CreditsAndInvoices, cx);
                     this.refresh_wallet(cx);
+                }
+                OpenBotWorkspaceEvent::OpenProvidersSettings => {
+                    this.navigate_settings_to(SettingsSectionType::AiProviders, cx);
+                }
+                OpenBotWorkspaceEvent::OpenConnectProviderModal {
+                    initial_provider_id,
+                } => {
+                    this.open_connect_provider_modal(initial_provider_id.clone(), cx);
+                }
+                OpenBotWorkspaceEvent::OpenBillingSettings => {
+                    this.open_billing_center(BillingCenterTab::Plans, cx);
+                }
+                OpenBotWorkspaceEvent::OpenSettingsRouter => {
+                    this.navigate_settings_to(SettingsSectionType::Main, cx);
                 }
                 _ => {}
             },
@@ -3559,7 +3636,9 @@ impl AppShell {
         self.overlays.passcode_unlock_error = None;
         self.global_search_modal = None;
         self.command_palette = None;
+        self.usage_dialog = None;
         self.overlay_stack.deactivate("command_palette");
+        self.overlay_stack.deactivate("modal");
         self.tab_hint_state.cancel_tab_hints();
         self.flush_draft_journal_on_lifecycle(FlushReason::Hide, cx);
         self.channel_create_dialog = None;
@@ -4343,6 +4422,7 @@ impl AppShell {
             || self.active_panel != ActiveWorkspacePanel::Chats
             || self.overlays.is_passcode_locked
             || self.overlays.whats_new.open
+            || self.usage_dialog.is_some()
             || self.rtc_talk.talk_mode_overlay.is_some()
             || self.overlays.media_viewer_overlay.is_some()
             || self.overlays.iv_viewer_overlay.is_some()
@@ -4646,6 +4726,7 @@ impl AppShell {
         if !self.is_authenticated
             || self.overlays.is_passcode_locked
             || self.overlays.whats_new.open
+            || self.usage_dialog.is_some()
             || self.global_search_modal.is_some()
             || self.channel_create_dialog.is_some()
         {
@@ -5123,6 +5204,7 @@ impl Render for AppShell {
             || self.active_panel != ActiveWorkspacePanel::Chats
             || self.overlays.is_passcode_locked
             || self.overlays.whats_new.open
+            || self.usage_dialog.is_some()
             || self.rtc_talk.talk_mode_overlay.is_some()
             || self.overlays.media_viewer_overlay.is_some()
             || self.overlays.iv_viewer_overlay.is_some()
@@ -5555,7 +5637,33 @@ impl Render for AppShell {
                                         }),
                                 )
                                 .when_some(bot_fusion_strip, |el, strip| el.child(strip))
-                                .when(!hide_composer, |el| el.child(self.composer.clone()))
+                                .when(!hide_composer, |el| {
+                                    let show_go_tray = self.session_go_limit_tray.read(cx).visible;
+                                    let show_free_panel =
+                                        self.session_free_limit_panel.read(cx).is_limited();
+                                    el.when(show_go_tray || show_free_panel, |col| {
+                                        col.child(
+                                            div()
+                                                .id("composer-limit-tray-host")
+                                                .w_full()
+                                                .px(px(14.0))
+                                                .pb(px(6.0))
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(6.0))
+                                                .when(show_go_tray, |tray_box| {
+                                                    tray_box
+                                                        .child(self.session_go_limit_tray.clone())
+                                                })
+                                                .when(show_free_panel, |tray_box| {
+                                                    tray_box.child(
+                                                        self.session_free_limit_panel.clone(),
+                                                    )
+                                                }),
+                                        )
+                                    })
+                                    .child(self.composer.clone())
+                                })
                                 .when(show_floating_profile_card, |el| {
                                     let edge = profile_motion_frame.edge_inset_px;
                                     let card_w = profile_motion_frame.card_width_px;
@@ -5778,6 +5886,11 @@ impl Render for AppShell {
                         || this.command_palette.is_some()
                     {
                         this.close_command_palette(cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if this.usage_dialog.is_some() {
+                        this.close_usage_dialog(cx);
                         cx.stop_propagation();
                         return;
                     }
@@ -6373,6 +6486,9 @@ impl Render for AppShell {
             .when_some(self.orca_jump_palette.clone(), |el, ov| el.child(ov))
             .when_some(self.orca_security_modal.clone(), |el, ov| el.child(ov))
             .when_some(self.global_search_modal.clone(), |el, ov| el.child(ov))
+            .when_some(self.usage_dialog.clone(), |el, ov| {
+                el.child(self.render_usage_dialog_overlay(ov, cx))
+            })
             .when_some(self.command_palette.clone(), |el, ov| el.child(ov))
             .when_some(self.channel_create_dialog.clone(), |el, ov| el.child(ov))
             .when_some(
@@ -7091,6 +7207,7 @@ impl AppShell {
         // 7: Settings shortcuts
         let settings_entries = [
             ("setting:main", tr_str(lang, "通用设置", "General Settings"), tr_str(lang, "应用偏好与账号设置", "Preferences & account")),
+            ("setting:billing", tr_str(lang, "订阅与账单", "Subscription & Billing"), tr_str(lang, "Fabushi Go 方案、预充额度、发票与预算", "Fabushi Go plans, credits, invoices & budgets")),
             ("setting:chat", tr_str(lang, "外观与主题", "Appearance & Chat"), tr_str(lang, "主题、缩放与消息样式", "Theme, scale, and chat layout")),
             ("setting:folders", tr_str(lang, "聊天分组", "Chat Folders"), tr_str(lang, "管理侧边栏标签页", "Manage sidebar folder tabs")),
             ("setting:ai_providers", tr_str(lang, "AI 模型提供商", "AI Providers"), tr_str(lang, "配置模型密钥与默认模型", "Configure model providers & keys")),
@@ -7120,6 +7237,7 @@ impl AppShell {
     ) {
         let modal_blocked = self.modal_container.read(cx).is_modal_active()
             || self.overlays.whats_new.open
+            || self.usage_dialog.is_some()
             || self.channel_create_dialog.is_some()
             || self.is_publish_review_modal_active(cx)
             || self.miniapps.pending_miniapp_confirm.is_some();
@@ -7433,11 +7551,18 @@ impl AppShell {
             CommandPaletteAction::OpenProviderConnect { .. } => {
                 self.navigate_settings_to(SettingsSectionType::AiProviders, cx);
             }
-            CommandPaletteAction::OpenBilling { .. } => {
-                self.navigate_settings_to(SettingsSectionType::Premium, cx);
+            CommandPaletteAction::OpenBilling { target } => {
+                let tab = match target.as_str() {
+                    "credits" | "topup" | "invoices" | "redeem" => {
+                        BillingCenterTab::CreditsAndInvoices
+                    }
+                    "keys" | "api_keys" | "budgets" => BillingCenterTab::KeysAndBudgets,
+                    _ => BillingCenterTab::Plans,
+                };
+                self.open_billing_center(tab, cx);
             }
             CommandPaletteAction::OpenUsageDialog => {
-                self.navigate_settings_to(SettingsSectionType::Credits, cx);
+                self.open_live_usage_dialog(cx);
             }
             CommandPaletteAction::OpenSession { session_id, .. } => {
                 if let Ok(cid) = session_id.parse::<u64>() {

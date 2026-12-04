@@ -54,7 +54,7 @@ impl Render for InfoProfilePhoneMenuProfile {
             .child(div().p(px(6.0)).text_sm().child("Copy Phone Number"));
 
         if self.can_call {
-            el = el.child(div().p(px(6.0)).text_sm().child("Telegram Call"));
+            el = el.child(div().p(px(6.0)).text_sm().child("Fabushi Call"));
         }
         if !self.is_contact {
             el = el.child(div().p(px(6.0)).text_sm().child("Add to Contacts"));

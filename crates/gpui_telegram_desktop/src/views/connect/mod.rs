@@ -21,7 +21,9 @@ pub use accounts::{
     normalize_wellknown_url_input, parse_import_input, ImportPayloadPreview, MultiAccountState,
 };
 pub use catalog::{
-    catalog_hints_for, filter_integrations, is_popular_integration, is_remote_environment,
+    builtin_id_to_integration_ids, builtin_id_to_primary_integration_id, catalog_hints_for,
+    filter_integrations, integration_id_to_builtin_id, integration_matches_builtin,
+    is_first_party_integration, is_popular_integration, is_remote_environment,
     is_remote_server_url, method_kind_badge, normalize_integration_view_list, provider_icon_key,
     provider_search_aliases, ConnectCatalogTab, ConnectModalTab, ProviderCatalogHints,
     PROVIDER_CATALOG_HINTS,

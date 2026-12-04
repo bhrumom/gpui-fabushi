@@ -16,7 +16,7 @@ pub struct UnsupportedNoticeChat {
 impl UnsupportedNoticeChat {
     pub fn new() -> Self {
         Self {
-            text: "This message contains content not supported by this version of Telegram.".to_string(),
+            text: "This message contains content not supported by this version of Fabushi.".to_string(),
             update_link_text: "Please update the app to view it.".to_string(),
         }
     }

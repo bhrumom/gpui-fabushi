@@ -88,7 +88,7 @@ impl Render for InfoChannelEarnWidgetChannelStatisticsEarn {
                             .text_color(if is_ton { rgb(0x0088cc) } else { rgb(0x8e8e93) })
                             .border_b_2()
                             .border_color(if is_ton { rgb(0x0088cc) } else { rgb(0x00000000) })
-                            .child("TON Revenue"),
+                            .child("Creator Revenue"),
                     )
                     .child(
                         div()
@@ -99,7 +99,7 @@ impl Render for InfoChannelEarnWidgetChannelStatisticsEarn {
                             .text_color(if !is_ton { rgb(0xffa800) } else { rgb(0x8e8e93) })
                             .border_b_2()
                             .border_color(if !is_ton { rgb(0xffa800) } else { rgb(0x00000000) })
-                            .child("Telegram Stars"),
+                            .child("Fabushi Credits"),
                     ),
             )
             .child(

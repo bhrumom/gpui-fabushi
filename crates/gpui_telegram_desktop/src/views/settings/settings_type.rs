@@ -22,6 +22,7 @@ pub enum SettingsSectionType {
     Folders,
     Advanced,
     Calls,
+    Billing,
     Credits,
     Premium,
     Shortcuts,
@@ -54,6 +55,7 @@ impl SettingsSectionType {
             Self::Folders => "folders",
             Self::Advanced => "advanced",
             Self::Calls => "calls",
+            Self::Billing => "billing",
             Self::Credits => "credits",
             Self::Premium => "premium",
             Self::Shortcuts => "shortcuts",
@@ -91,8 +93,9 @@ impl SettingsSectionType {
                 Self::Folders => "对话分组",
                 Self::Advanced => "高级与更新",
                 Self::Calls => "语音与通话",
-                Self::Credits => "星币钱包",
-                Self::Premium => "高级会员",
+                Self::Billing => "订阅与账单",
+                Self::Credits => "额度与账单",
+                Self::Premium => "订阅方案",
                 Self::Shortcuts => "键盘",
                 Self::Websites => "已登录网站",
                 Self::Passkeys => "通行密钥",
@@ -121,6 +124,7 @@ impl SettingsSectionType {
                 Self::Folders => "Chat Folders",
                 Self::Advanced => "Advanced & Updates",
                 Self::Calls => "Voice & Calls",
+                Self::Billing => "Subscription & Billing",
                 Self::Credits => "Stars",
                 Self::Premium => "Premium",
                 Self::Shortcuts => "Keyboard",
@@ -145,6 +149,12 @@ impl SettingsSectionType {
         match (self, is_chinese) {
             (Self::Main, true) => "通用",
             (Self::Main, false) => "General",
+            (Self::Billing, true) => "订阅与账单",
+            (Self::Billing, false) => "Subscription & Billing",
+            (Self::Premium, true) => "订阅方案",
+            (Self::Premium, false) => "Subscription Plans",
+            (Self::Credits, true) => "额度与账单",
+            (Self::Credits, false) => "Credits & Invoices",
             (Self::Websites, true) => "已授权网站",
             (Self::Websites, false) => "Connected Websites",
             _ => self.display_title_localized(is_chinese),
@@ -162,7 +172,8 @@ impl SettingsSectionType {
                 Self::NotificationsReactions => "控制消息与动态表情回应的通知范围和提示音。",
                 Self::Calls => "配置麦克风、扬声器、摄像头与点对点通话策略。",
                 Self::Shortcuts => "查看与管理此设备上的全局和工作区键盘快捷键。",
-                Self::Information => "管理你的个人资料、已登录账号与会员扩展。",
+                Self::Information => "管理你的个人资料、已登录账号与订阅入口。",
+                Self::Billing => "管理 Fabushi Go 订阅方案、预充额度、发票收据、API 密钥与工作区预算。",
                 Self::PrivacySecurity => "管理登录设备、密码锁、零知识保险库与隐私可见范围。",
                 Self::BlockedPeers => "管理已屏蔽的联系人、机器人与黑名单用户。",
                 Self::ActiveSessions => "查看当前登录的所有设备并远程下线其他会话。",
@@ -178,8 +189,8 @@ impl SettingsSectionType {
                 Self::PowerSaving => "在低电量时自动减少动画与媒体自动播放以节省能耗。",
                 Self::Folders => "创建自定义对话分组，按工作与个人场景快速切换。",
                 Self::Language => "选择界面显示语言，修改后立即生效并持久保存。",
-                Self::Premium => "解锁更大文件上传、加速下载与专属会员权益。",
-                Self::Credits => "查看星币余额、创作者收益与交易记录。",
+                Self::Premium => "管理 Fabushi Go 订阅方案与多通道结算。",
+                Self::Credits => "查看 Fabushi 工作区预充额度余额、充值与账单流水。",
                 Self::Business => "配置营业时间、快捷回复与自动问候等商业工具。",
                 Self::Search => "快速检索并跳转到任意设置项。",
             }
@@ -192,7 +203,8 @@ impl SettingsSectionType {
                 Self::NotificationsReactions => "Control alerts and tones for message and story reactions.",
                 Self::Calls => "Configure microphone, speaker, camera, and peer-to-peer call preferences.",
                 Self::Shortcuts => "View and toggle workspace keyboard shortcuts on this device.",
-                Self::Information => "Manage how you appear, connected accounts, and membership extras.",
+                Self::Information => "Manage how you appear, connected accounts, and subscription access.",
+                Self::Billing => "Manage Fabushi Go plans, prepaid credits, invoices, API keys, and workspace budgets.",
                 Self::PrivacySecurity => "Manage active devices, locks, zero-knowledge vault, and visibility rules.",
                 Self::BlockedPeers => "Review and unblock restricted contacts and bots.",
                 Self::ActiveSessions => "Inspect signed-in devices and terminate remote sessions.",
@@ -208,15 +220,15 @@ impl SettingsSectionType {
                 Self::PowerSaving => "Reduce animations and media autoplay to conserve battery life.",
                 Self::Folders => "Organize chats into custom folders and quickly switch between them.",
                 Self::Language => "Choose the display language for menus, buttons, and messages.",
-                Self::Premium => "Unlock higher upload limits, faster downloads, and exclusive perks.",
-                Self::Credits => "Check Stars balance, creator rewards, and transaction history.",
+                Self::Premium => "Manage Fabushi Go subscription plans and multi-rail checkout.",
+                Self::Credits => "Check Fabushi workspace credit balance, top-ups, and invoice history.",
                 Self::Business => "Configure opening hours, quick replies, and automated messages.",
                 Self::Search => "Search and jump directly to any settings destination.",
             }
         }
     }
 
-    /// Returns `true` if this section is one of the 11 top-level destinations shown in the left rail.
+    /// Returns `true` if this section is one of the 12 top-level destinations shown in the left rail.
     pub fn is_top_level_nav_tab(&self) -> bool {
         matches!(
             self,
@@ -226,6 +238,7 @@ impl SettingsSectionType {
                 | Self::Calls
                 | Self::Shortcuts
                 | Self::Information
+                | Self::Billing
                 | Self::PrivacySecurity
                 | Self::AiProviders
                 | Self::Computers
@@ -239,7 +252,8 @@ impl SettingsSectionType {
         match self {
             Self::Language | Self::Folders | Self::Search => Self::Main,
             Self::NotificationsType | Self::NotificationsReactions => Self::Notifications,
-            Self::Premium | Self::Credits | Self::Business => Self::Information,
+            Self::Business => Self::Information,
+            Self::Premium | Self::Credits => Self::Billing,
             Self::BlockedPeers
             | Self::ActiveSessions
             | Self::LocalPasscode
@@ -266,6 +280,7 @@ impl SettingsSectionType {
             Self::LocalStorage => "💾",
             Self::PowerSaving => "🔋",
             Self::Calls => "📞",
+            Self::Billing => "💳",
             Self::Credits => "⭐",
             Self::Premium => "👑",
             Self::Shortcuts => "⌨️",
@@ -295,7 +310,7 @@ impl SettingsSectionType {
             Self::LocalStorage => IconName::FileDoc,
             Self::PowerSaving => IconName::SunDay,
             Self::Calls => IconName::Mic,
-            Self::Credits => IconName::WalletStars,
+            Self::Billing | Self::Credits => IconName::WalletStars,
             Self::Premium => IconName::PremiumStar,
             Self::Shortcuts => IconName::TerminalMcp,
             Self::Websites => IconName::CommunityGlobe,
@@ -322,6 +337,7 @@ impl SettingsSectionType {
             | Self::GlobalTtl
             | Self::Websites => Some(Self::PrivacySecurity),
             Self::NotificationsType | Self::NotificationsReactions => Some(Self::Notifications),
+            Self::Premium | Self::Credits => Some(Self::Billing),
             Self::LocalStorage | Self::PowerSaving => Some(Self::Advanced),
             _ => Some(Self::Main),
         }

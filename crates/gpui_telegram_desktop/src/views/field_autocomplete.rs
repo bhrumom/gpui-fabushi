@@ -40,3 +40,33 @@ pub fn choose_workspace_mention_token(
         .get(index)
         .map(|m| (m.item.kind, m.item.insert_token.clone()))
 }
+
+/// Queries the unified [`FieldAutocomplete`] engine for dynamic `/` command matches
+/// (built-in Fabushi commands, `.fabushi`/`.opencode` Markdown commands, and MCP prompts)
+/// without duplicating registry state.
+pub fn query_dynamic_slash_commands<'a>(
+    autocomplete: &'a mut FieldAutocomplete,
+    raw_query: &str,
+) -> &'a [DynamicSlashCommand] {
+    autocomplete.filter = raw_query.trim().trim_start_matches('/').to_lowercase();
+    autocomplete.apply_dynamic_slash_filter();
+    &autocomplete.dynamic_slash_rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::any::TypeId;
+
+    #[std::prelude::v1::test]
+    fn views_field_autocomplete_is_single_canonical_composer_engine() {
+        assert_eq!(
+            TypeId::of::<FieldAutocomplete>(),
+            TypeId::of::<crate::views::composer::field_autocomplete::FieldAutocomplete>()
+        );
+        let mut ac = FieldAutocomplete::new();
+        ac.set_dynamic_slash_enabled(true);
+        let matches = query_dynamic_slash_commands(&mut ac, "/bill");
+        assert!(matches.iter().any(|c| c.slash_name == "/billing"));
+    }
+}

@@ -52,9 +52,9 @@ impl Render for WindowNoPaidToken {
             .p(px(20.0))
             .bg(rgb(0x17212B))
             .rounded(px(8.0))
-            .child(div().font_weight(FontWeight::BOLD).text_color(rgb(0xFFD700)).child("Insufficient Stars Balance"))
+            .child(div().font_weight(FontWeight::BOLD).text_color(rgb(0xFFD700)).child("Insufficient Credits Balance"))
             .child(format!(
-                "Need {} more Telegram Stars to message @{}",
+                "Need {} more Fabushi Credits to message @{}",
                 self.stars_needed(),
                 self.bot_username
             ))

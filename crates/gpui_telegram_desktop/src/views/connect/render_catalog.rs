@@ -36,6 +36,7 @@ impl ConnectProviderModal {
             .is_some_and(|sel| sel.eq_ignore_ascii_case(&item.id));
         let pid_click = item.id.clone();
         let icon_key = provider_icon_key(&item.id);
+        let is_first_party = super::catalog::is_first_party_integration(&item.id);
         let badge = catalog_hints_for(&item.id).map(|h| {
             if lang.starts_with("zh") {
                 h.badge_zh
@@ -55,6 +56,8 @@ impl ConnectProviderModal {
             .border_1()
             .border_color(if expanded {
                 ob.accent()
+            } else if is_first_party {
+                TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.36)
             } else {
                 ob.border_hairline()
             })
@@ -111,9 +114,24 @@ impl ConnectProviderModal {
                                                         .px(px(6.0))
                                                         .py(px(1.0))
                                                         .rounded(px(5.0))
-                                                        .bg(ob.bg_control_active())
+                                                        .bg(if is_first_party {
+                                                            TdesktopThemePalette::rgba_with_alpha(
+                                                                pal.accent, 0.16,
+                                                            )
+                                                        } else {
+                                                            ob.bg_control_active()
+                                                        })
                                                         .text_size(px(10.5))
-                                                        .text_color(ob.text_secondary())
+                                                        .font_weight(if is_first_party {
+                                                            FontWeight::SEMIBOLD
+                                                        } else {
+                                                            FontWeight::NORMAL
+                                                        })
+                                                        .text_color(if is_first_party {
+                                                            rgb(pal.accent)
+                                                        } else {
+                                                            ob.text_secondary()
+                                                        })
                                                         .child(b),
                                                 )
                                             }),

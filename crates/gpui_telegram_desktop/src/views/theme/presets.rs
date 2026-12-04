@@ -153,13 +153,26 @@ impl ThemePreset {
         font_size_px: u32,
         bubble_radius_px: u32,
     ) -> TdesktopThemePalette {
+        self.to_tdesktop_palette_with_accent(None, font_size_px, bubble_radius_px)
+    }
+
+    /// Resolves this preset into [`TdesktopThemePalette`] with an optional user-selected accent hex.
+    pub fn to_tdesktop_palette_with_accent(
+        &self,
+        accent_override: Option<u32>,
+        font_size_px: u32,
+        bubble_radius_px: u32,
+    ) -> TdesktopThemePalette {
         let mode = self
             .mode_name
             .as_deref()
             .map(TdesktopThemeMode::from_name)
             .unwrap_or_else(|| self.variant.base_mode());
+        let effective_accent = accent_override
+            .filter(|&hex| hex <= 0x00FF_FFFF && hex != 0)
+            .unwrap_or(self.accent_hex);
         let mut pal =
-            TdesktopThemePalette::build(mode, self.accent_hex, font_size_px, bubble_radius_px);
+            TdesktopThemePalette::build(mode, effective_accent, font_size_px, bubble_radius_px);
 
         if let Some(ov) = self.overrides {
             pal.window_bg = ov.window_bg;

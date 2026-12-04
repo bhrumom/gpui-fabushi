@@ -5,7 +5,7 @@
 //! guaranteeing fault-tolerant fallback to default light/dark themes on any
 //! missing or corrupt custom theme JSON.
 
-use crate::theme::palette::TdesktopThemePalette;
+use crate::theme::palette::{TdesktopThemeMode, TdesktopThemePalette};
 use crate::views::theme::presets::{
     BUILTIN_THEME_SOURCES, BuiltinThemeSource, ThemeParseError, ThemePreset, ThemePresetMeta,
     ThemeVariant, default_dark, default_light, load_theme_or_default, parse_theme_json,
@@ -60,6 +60,16 @@ impl ThemeRegistry {
         Self {
             builtin_slots,
             custom_presets: BTreeMap::new(),
+        }
+    }
+
+    /// Maps a base [`TdesktopThemeMode`] to its canonical registry preset ID.
+    pub const fn preset_id_for_mode(mode: TdesktopThemeMode) -> &'static str {
+        match mode {
+            TdesktopThemeMode::Night => "dark",
+            TdesktopThemeMode::Tinted => "tinted",
+            TdesktopThemeMode::Day => "light",
+            TdesktopThemeMode::Classic => "classic",
         }
     }
 
@@ -124,6 +134,19 @@ impl ThemeRegistry {
     ) -> TdesktopThemePalette {
         self.get_or_default(id, prefer_dark)
             .to_tdesktop_palette(font_size_px, bubble_radius_px)
+    }
+
+    /// Resolves a theme preset ID directly into [`TdesktopThemePalette`] with an optional custom accent.
+    pub fn resolve_palette_with_accent(
+        &self,
+        id: &str,
+        accent_override: Option<u32>,
+        prefer_dark: bool,
+        font_size_px: u32,
+        bubble_radius_px: u32,
+    ) -> TdesktopThemePalette {
+        self.get_or_default(id, prefer_dark)
+            .to_tdesktop_palette_with_accent(accent_override, font_size_px, bubble_radius_px)
     }
 
     /// Validates and registers a custom theme preset from JSON; rejects corrupt JSON without panicking.

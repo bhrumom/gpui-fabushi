@@ -10,6 +10,7 @@ use crate::theme::{TdesktopThemeMode, TdesktopThemePalette};
 use crate::views::boxes::modal_types::ModalDialogKind;
 use crate::views::settings::sections::{
     settings_ai_providers::{AiProviderField, SettingsAiProvidersEvent},
+    settings_billing::BillingInputField,
     settings_computers::{
         AssistInputField, CloudFormField, SettingsComputersEvent, SettingsComputersPage,
         SettingsComputersTab,
@@ -20,7 +21,8 @@ use crate::views::settings::sections::{
     settings_notifications::BadgeCountType,
     settings_notifications_reactions::ReactionsNotifySource,
     settings_privacy_security::SettingsVaultAction,
-    SettingsActiveSessionsSections, SettingsAdvancedSections, SettingsAiProvidersSections,
+    BillingCenterTab, BrowserSettingsSnapshot, SettingsActiveSessionsSections,
+    SettingsAdvancedSections, SettingsAiProvidersSections, SettingsBillingSections,
     SettingsBlockedPeersSections, SettingsBrowserEvent, SettingsBrowserSections,
     SettingsBusinessSections, SettingsCallsSections, SettingsChatSections,
     SettingsComputersSections, SettingsCreditsSections, SettingsFoldersSections,
@@ -28,7 +30,7 @@ use crate::views::settings::sections::{
     SettingsLocalStorageSections, SettingsMainSections, SettingsNotificationsReactionsSections,
     SettingsNotificationsSections, SettingsNotificationsTypeSections, SettingsPasskeysSections,
     SettingsPremiumSections, SettingsPrivacySecuritySections, SettingsShortcutsSections,
-    SettingsWebsitesSections, BrowserSettingsSnapshot,
+    SettingsWebsitesSections,
 };
 use crate::views::settings::settings_power_saving::SettingsPowerSaving;
 use crate::views::settings::settings_search::SettingsSearch;
@@ -161,6 +163,12 @@ pub enum SettingsRouterEvent {
     TopupStars(u32),
     WithdrawStars,
     ActivatePremium(u32),
+    OpenUsageDialog,
+    BillingSummaryUpdated {
+        is_paid: bool,
+        credit_balance_micros: i64,
+        extra_usage_enabled: bool,
+    },
     RegisterPasskey(String),
     DeletePasskey(String),
     UpdatePasskeysPrefs(Vec<String>),
@@ -193,6 +201,7 @@ pub enum PrivacyEditField {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsActiveInputKey {
     Information(ProfileEditField),
+    Billing(BillingInputField),
     Privacy(PrivacyEditField),
     ActiveSessionsQrToken,
     FoldersTitle,
@@ -420,20 +429,19 @@ const SETTINGS_NAV_SEARCH_CATALOG: &[SettingsNavSearchRow] = &[
         keywords: &["power", "battery", "animation", "autoplay", "reduced motion", "省电", "电池", "动画"],
     },
     SettingsNavSearchRow {
-        section: SettingsSectionType::Premium,
-        title_en: "Premium",
-        title_zh: "高级会员",
-        desc_en: "Higher upload limits, faster downloads and exclusive perks",
-        desc_zh: "更大文件上传、加速下载与专属会员权益",
-        keywords: &["premium", "subscription", "perks", "4gb", "会员", "订阅", "特权"],
-    },
-    SettingsNavSearchRow {
-        section: SettingsSectionType::Credits,
-        title_en: "Stars & Credits",
-        title_zh: "星币与额度",
-        desc_en: "Check Stars balance, top-ups, usage history and gifts",
-        desc_zh: "查看星币余额、充值记录与消费明细",
-        keywords: &["stars", "credits", "balance", "wallet", "topup", "星币", "额度", "余额", "充值", "钱包"],
+        section: SettingsSectionType::Billing,
+        title_en: "Subscription & Billing",
+        title_zh: "订阅与账单",
+        desc_en: "Fabushi Go plans, prepaid credits, top-ups, invoices, API keys, budgets & redeem codes",
+        desc_zh: "Fabushi Go 订阅方案、预充额度、发票收据、API 密钥、月度预算与兑换码",
+        keywords: &[
+            "billing", "premium", "subscription", "plans", "go", "go plus", "go teams",
+            "credits", "balance", "wallet", "topup", "top-up", "invoice", "receipt",
+            "api key", "fb_sk", "budget", "redeem", "auto-recharge", "extra usage",
+            "stars", "stripe", "alipay", "wechat",
+            "订阅", "账单", "会员", "高级会员", "额度", "余额", "充值", "钱包",
+            "发票", "收据", "密钥", "预算", "兑换码", "星币",
+        ],
     },
     SettingsNavSearchRow {
         section: SettingsSectionType::Browser,
@@ -482,6 +490,7 @@ pub struct SettingsRouter {
     pub settings_local_storage: Option<Entity<SettingsLocalStorageSections>>,
     pub settings_power_saving: Option<Entity<SettingsPowerSaving>>,
     pub settings_calls: Option<Entity<SettingsCallsSections>>,
+    pub settings_billing: Option<Entity<SettingsBillingSections>>,
     pub settings_credits: Option<Entity<SettingsCreditsSections>>,
     pub settings_premium: Option<Entity<SettingsPremiumSections>>,
     pub settings_shortcuts: Option<Entity<SettingsShortcutsSections>>,
@@ -590,6 +599,7 @@ impl SettingsRouter {
             settings_local_storage: None,
             settings_power_saving: None,
             settings_calls: None,
+            settings_billing: None,
             settings_credits: None,
             settings_premium: None,
             settings_shortcuts: None,
@@ -660,6 +670,7 @@ impl SettingsRouter {
             self.settings_local_storage,
             self.settings_power_saving,
             self.settings_calls,
+            self.settings_billing,
             self.settings_credits,
             self.settings_premium,
             self.settings_shortcuts,
@@ -987,6 +998,51 @@ impl SettingsRouter {
         )
     }
 
+    /// Lazily materializes the unified `SettingsBillingSections` center, applies theme/locale, and attaches its observer.
+    pub fn ensure_billing(&mut self, cx: &mut Context<Self>) -> Entity<SettingsBillingSections> {
+        lazy_section!(
+            self,
+            cx,
+            settings_billing,
+            |pal, lang| SettingsBillingSections::new_live(pal, lang),
+            Self::observe_billing
+        )
+    }
+
+    /// Focuses the requested [`BillingCenterTab`] on the unified Billing Center and opens `SettingsSectionType::Billing`.
+    pub fn open_billing_tab(&mut self, tab: BillingCenterTab, cx: &mut Context<Self>) {
+        let billing = self.ensure_billing(cx);
+        billing.update(cx, |b, bcx| {
+            b.set_tab(tab);
+            bcx.notify();
+        });
+        self.select_nav_tab(SettingsSectionType::Billing, cx);
+    }
+
+    fn sync_billing_tab_for_section(
+        &mut self,
+        target: SettingsSectionType,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            SettingsSectionType::Premium => {
+                let billing = self.ensure_billing(cx);
+                billing.update(cx, |b, bcx| {
+                    b.set_tab(BillingCenterTab::Plans);
+                    bcx.notify();
+                });
+            }
+            SettingsSectionType::Credits => {
+                let billing = self.ensure_billing(cx);
+                billing.update(cx, |b, bcx| {
+                    b.set_tab(BillingCenterTab::CreditsAndInvoices);
+                    bcx.notify();
+                });
+            }
+            _ => {}
+        }
+    }
+
     /// Lazily materializes `SettingsCreditsSections`, applies theme/locale, and attaches its observer.
     pub fn ensure_credits(&mut self, cx: &mut Context<Self>) -> Entity<SettingsCreditsSections> {
         lazy_section!(self, cx, settings_credits, |pal, lang| SettingsCreditsSections::new_live(pal, lang), Self::observe_credits)
@@ -995,9 +1051,13 @@ impl SettingsRouter {
     /// Lazily materializes `SettingsPremiumSections`, applies theme/locale, and attaches its observer.
     pub fn ensure_premium(&mut self, cx: &mut Context<Self>) -> Entity<SettingsPremiumSections> {
         let is_premium = self
-            .settings_main
+            .settings_billing
             .as_ref()
-            .is_some_and(|sm| sm.read(cx).profile.is_premium);
+            .is_some_and(|sb| sb.read(cx).current_plan.is_go_plan())
+            || self
+                .settings_main
+                .as_ref()
+                .is_some_and(|sm| sm.read(cx).profile.is_premium);
         lazy_section!(self, cx, settings_premium, move |pal, lang| SettingsPremiumSections::new_live(is_premium, pal, lang), Self::observe_premium)
     }
 
@@ -1009,9 +1069,13 @@ impl SettingsRouter {
     /// Lazily materializes `SettingsBusinessSections`, applies theme/locale, and attaches its observer.
     pub fn ensure_business(&mut self, cx: &mut Context<Self>) -> Entity<SettingsBusinessSections> {
         let is_business = self
-            .settings_premium
+            .settings_billing
             .as_ref()
-            .is_some_and(|sp| sp.read(cx).is_premium_active)
+            .is_some_and(|sb| sb.read(cx).current_plan.is_go_plan())
+            || self
+                .settings_premium
+                .as_ref()
+                .is_some_and(|sp| sp.read(cx).is_premium_active)
             || self
                 .settings_main
                 .as_ref()
@@ -1125,6 +1189,7 @@ impl SettingsRouter {
             "setting:main" => Some(SettingsSectionType::Main),
             "setting:chat" => Some(SettingsSectionType::Chat),
             "setting:folders" => Some(SettingsSectionType::Folders),
+            "setting:billing" => Some(SettingsSectionType::Billing),
             "setting:ai_providers" => Some(SettingsSectionType::AiProviders),
             "setting:privacy" => Some(SettingsSectionType::PrivacySecurity),
             "setting:shortcuts" => Some(SettingsSectionType::Shortcuts),
@@ -1165,6 +1230,7 @@ impl SettingsRouter {
         if target != SettingsSectionType::Computers {
             self.standalone_computers_mode = false;
         }
+        self.sync_billing_tab_for_section(target, cx);
         if entering_settings_modal {
             self.clear_all_preedits(cx);
             self.settings_stack.clear();
@@ -1198,6 +1264,7 @@ impl SettingsRouter {
         if target != SettingsSectionType::Computers {
             self.standalone_computers_mode = false;
         }
+        self.sync_billing_tab_for_section(target, cx);
         self.clear_all_preedits(cx);
         self.settings_stack.clear();
         let changed = self.settings_section != target;
@@ -1226,6 +1293,7 @@ impl SettingsRouter {
         if target != SettingsSectionType::Computers {
             self.standalone_computers_mode = false;
         }
+        self.sync_billing_tab_for_section(target, cx);
         self.clear_all_preedits(cx);
         let parent = target.nav_parent();
         self.settings_stack.clear();
@@ -1426,6 +1494,15 @@ impl SettingsRouter {
                 sec.pending_created_folder = None;
             });
         }
+        if let Some(sb) = self.settings_billing.take() {
+            sb.update(cx, |sec, _| {
+                sec.clear_created_secret();
+                sec.redeem_code_input.zeroize();
+                sec.custom_topup_input.clear();
+                sec.active_field = BillingInputField::None;
+                sec.ime_preedit = None;
+            });
+        }
         self.settings_main = None;
         self.settings_notifications = None;
         self.settings_notif_reactions = None;
@@ -1488,6 +1565,14 @@ impl SettingsRouter {
                 .map(|si| si.read(cx).active_field)
                 .filter(|&f| f != ProfileEditField::None)
                 .map(SettingsActiveInputKey::Information),
+            SettingsSectionType::Billing
+            | SettingsSectionType::Premium
+            | SettingsSectionType::Credits => self
+                .settings_billing
+                .as_ref()
+                .map(|sb| sb.read(cx).active_field)
+                .filter(|&f| f != BillingInputField::None)
+                .map(SettingsActiveInputKey::Billing),
             SettingsSectionType::PrivacySecurity => self.settings_privacy.as_ref().and_then(|sp| {
                 let r = sp.read(cx);
                 if r.recovery_key_editing {
@@ -1582,6 +1667,13 @@ impl SettingsRouter {
                 .as_ref()
                 .and_then(|si| si.read(cx).active_field_text())
                 .unwrap_or_default(),
+            SettingsSectionType::Billing
+            | SettingsSectionType::Premium
+            | SettingsSectionType::Credits => self
+                .settings_billing
+                .as_ref()
+                .and_then(|sb| sb.read(cx).active_field_text())
+                .unwrap_or_default(),
             SettingsSectionType::PrivacySecurity => self
                 .settings_privacy
                 .as_ref()
@@ -1659,6 +1751,17 @@ impl SettingsRouter {
                 cx.notify();
                 true
             }
+            SettingsSectionType::Billing
+            | SettingsSectionType::Premium
+            | SettingsSectionType::Credits => {
+                let sb = self.ensure_billing(cx);
+                sb.update(cx, |sb, sb_cx| {
+                    sb.ime_preedit = normalized;
+                    sb_cx.notify();
+                });
+                cx.notify();
+                true
+            }
             SettingsSectionType::ActiveSessions => {
                 let sas = self.ensure_active_sessions(cx);
                 sas.update(cx, |sas, sas_cx| {
@@ -1726,6 +1829,15 @@ impl SettingsRouter {
                 si.update(cx, |si, si_cx| {
                     si.ime_preedit = None;
                     si_cx.notify();
+                });
+                changed = true;
+            }
+        }
+        if let Some(sb) = self.settings_billing.clone() {
+            if sb.read(cx).ime_preedit.is_some() {
+                sb.update(cx, |sb, sb_cx| {
+                    sb.ime_preedit = None;
+                    sb_cx.notify();
                 });
                 changed = true;
             }
@@ -1813,6 +1925,15 @@ impl SettingsRouter {
                     si_cx.notify();
                 });
             }
+            SettingsSectionType::Billing
+            | SettingsSectionType::Premium
+            | SettingsSectionType::Credits => {
+                let sb = self.ensure_billing(cx);
+                sb.update(cx, |sb, sb_cx| {
+                    sb.clear_field_text();
+                    sb_cx.notify();
+                });
+            }
             SettingsSectionType::PrivacySecurity => {
                 let sp = self.ensure_privacy(cx);
                 sp.update(cx, |sp, sp_cx| {
@@ -1885,6 +2006,15 @@ impl SettingsRouter {
                 si.update(cx, |si, si_cx| {
                     si.push_field_text(text);
                     si_cx.notify();
+                });
+            }
+            SettingsSectionType::Billing
+            | SettingsSectionType::Premium
+            | SettingsSectionType::Credits => {
+                let sb = self.ensure_billing(cx);
+                sb.update(cx, |sb, sb_cx| {
+                    sb.push_field_text(text);
+                    sb_cx.notify();
                 });
             }
             SettingsSectionType::PrivacySecurity => {
@@ -2174,6 +2304,15 @@ impl SettingsRouter {
                 });
                 handled
             }
+            SettingsSectionType::Billing
+            | SettingsSectionType::Premium
+            | SettingsSectionType::Credits => {
+                if !matches!(key, "backspace" | "enter" | "escape") {
+                    return Some(false);
+                }
+                let sb = self.ensure_billing(cx);
+                sb.update(cx, |sb, sb_cx| sb.handle_non_char_key(key, sb_cx))
+            }
             SettingsSectionType::Search => {
                 if !matches!(key, "backspace" | "up" | "down" | "enter") {
                     return Some(false);
@@ -2235,8 +2374,20 @@ mod tests {
     #[std::prelude::v1::test]
     fn openbot_left_nav_has_exactly_10_unique_tabs_and_no_subpage_clutter() {
         let nav_tabs = super::super::settings_router_render::top_level_settings_nav_sections();
-        assert_eq!(nav_tabs.len(), 11, "OpenBot left rail must stay concise at 11 top-level tabs including Browser");
+        assert_eq!(
+            nav_tabs.len(),
+            12,
+            "OpenBot left rail must stay concise at 12 top-level tabs including Billing and Browser"
+        );
+        assert!(nav_tabs.contains(&SettingsSectionType::Billing));
         assert!(nav_tabs.contains(&SettingsSectionType::Browser));
+
+        let billing_hits_en = SettingsRouter::rank_nav_search_entries("billing");
+        assert_eq!(billing_hits_en[0].section, SettingsSectionType::Billing);
+        let billing_hits_zh = SettingsRouter::rank_nav_search_entries("订阅");
+        assert_eq!(billing_hits_zh[0].section, SettingsSectionType::Billing);
+        let redeem_hits = SettingsRouter::rank_nav_search_entries("redeem");
+        assert_eq!(redeem_hits[0].section, SettingsSectionType::Billing);
 
         let browser_hits_en = SettingsRouter::rank_nav_search_entries("browser");
         assert_eq!(browser_hits_en[0].section, SettingsSectionType::Browser);
@@ -2286,9 +2437,11 @@ mod tests {
             let parent = sub.nav_parent();
             assert!(
                 nav_tabs.contains(&parent),
-                "Subpage {sub:?} nav_parent {parent:?} must be one of the 10 top-level nav tabs"
+                "Subpage {sub:?} nav_parent {parent:?} must be one of the 12 top-level nav tabs"
             );
         }
+        assert_eq!(SettingsSectionType::Premium.nav_parent(), SettingsSectionType::Billing);
+        assert_eq!(SettingsSectionType::Credits.nav_parent(), SettingsSectionType::Billing);
     }
 
     #[std::prelude::v1::test]
@@ -2302,7 +2455,7 @@ mod tests {
 
         let mut profile = SettingsInformationSections::new_live();
         assert_eq!(profile.pending_nav_section, None);
-        profile.pending_nav_section = Some(SettingsSectionType::Premium);
-        assert_eq!(profile.pending_nav_section, Some(SettingsSectionType::Premium));
+        profile.pending_nav_section = Some(SettingsSectionType::Billing);
+        assert_eq!(profile.pending_nav_section, Some(SettingsSectionType::Billing));
     }
 }

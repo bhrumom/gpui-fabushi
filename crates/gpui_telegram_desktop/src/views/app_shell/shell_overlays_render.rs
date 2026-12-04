@@ -1962,7 +1962,7 @@ impl AppShell {
                             .text_size(px(pal.scaled_px(18.0)))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(pal.text_primary))
-                            .child(tr_str(lang, "Telegram 已锁定", "Telegram Locked")),
+                            .child(tr_str(lang, "Fabushi 已锁定", "Fabushi Locked")),
                     )
                     .child(
                         div()
@@ -5263,6 +5263,33 @@ impl AppShell {
                     .overflow_hidden()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(self.downloads_manager.clone()),
+            )
+            .into_any_element()
+    }
+
+    /// Renders the centered live [`UsageDialogView`] overlay (`OC-F30`) with click-outside dismiss.
+    pub fn render_usage_dialog_overlay(
+        &self,
+        dialog: Entity<crate::views::UsageDialogView>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let pal = self.theme_state.palette;
+        modal_backdrop_shell("fabushi-usage-dialog-backdrop", macos_modal_backdrop_rgba(pal))
+            .p(px(18.0))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.close_usage_dialog(cx);
+                }),
+            )
+            .child(
+                div()
+                    .id("fabushi-usage-dialog-host")
+                    .max_w_full()
+                    .max_h_full()
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(dialog),
             )
             .into_any_element()
     }

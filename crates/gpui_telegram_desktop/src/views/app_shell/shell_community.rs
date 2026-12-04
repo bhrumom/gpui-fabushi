@@ -559,8 +559,8 @@ impl AppShell {
                     self.show_non_chat_toast(
                         tr_str(
                             lang,
-                            "该社区角色未关联 Telegram 账号",
-                            "Actor has no linked Telegram account",
+                            "该社区角色未关联发布士账号",
+                            "Actor has no linked Fabushi account",
                         ),
                         2400,
                         cx,

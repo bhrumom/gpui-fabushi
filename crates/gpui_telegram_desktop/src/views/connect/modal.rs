@@ -180,6 +180,31 @@ impl ConnectProviderModal {
         self.machine.authorizing()
     }
 
+    /// Resolves a requested provider/built-in ID (e.g. `codex`, `claude`, `grok`, `antigravity`,
+    /// `copilot`, or exact integration ID) against the loaded `/api/v1/integrations` catalog.
+    fn resolve_target_integration_id(&self, raw_id: &str) -> String {
+        let trimmed = raw_id.trim();
+        if self
+            .integrations
+            .iter()
+            .any(|i| i.id.eq_ignore_ascii_case(trimmed))
+        {
+            return trimmed.to_string();
+        }
+        for candidate in super::catalog::builtin_id_to_integration_ids(trimmed) {
+            if let Some(found) = self
+                .integrations
+                .iter()
+                .find(|i| i.id.eq_ignore_ascii_case(candidate))
+            {
+                return found.id.clone();
+            }
+        }
+        super::catalog::builtin_id_to_primary_integration_id(trimmed)
+            .unwrap_or(trimmed)
+            .to_string()
+    }
+
     /// Opens or focuses the modal on a specific provider/tab and refreshes live backend data.
     pub fn open_for_provider(
         &mut self,
@@ -193,13 +218,16 @@ impl ConnectProviderModal {
         if let Some(pid) = provider_id {
             let trimmed = pid.trim();
             if !trimmed.is_empty() {
-                self.selected_provider_id = Some(trimmed.to_string());
+                let resolved = self.resolve_target_integration_id(trimmed);
+                self.selected_provider_id = Some(resolved.clone());
                 self.accounts.filter_integration_id = if tab == ConnectModalTab::Accounts {
-                    Some(trimmed.to_string())
+                    Some(resolved)
                 } else {
                     None
                 };
             }
+        } else if tab == ConnectModalTab::Accounts {
+            self.accounts.filter_integration_id = None;
         }
         if self.client.is_some() {
             self.refresh_catalog(cx);
@@ -217,6 +245,10 @@ impl ConnectProviderModal {
     ) {
         self.integrations = normalize_integration_view_list(integrations);
         self.accounts.sync_credentials(credentials);
+        if let Some(sel) = self.selected_provider_id.clone() {
+            let resolved = self.resolve_target_integration_id(&sel);
+            self.selected_provider_id = Some(resolved);
+        }
         let _ = self.machine.step(ConnectEvent::CatalogLoaded);
     }
 
@@ -234,6 +266,10 @@ impl ConnectProviderModal {
                 match integ_res {
                     Ok(resp) => {
                         this.integrations = normalize_integration_view_list(resp.integrations);
+                        if let Some(sel) = this.selected_provider_id.clone() {
+                            this.selected_provider_id =
+                                Some(this.resolve_target_integration_id(&sel));
+                        }
                         this.error_banner = None;
                     }
                     Err(err) => {
@@ -258,6 +294,11 @@ impl ConnectProviderModal {
         self.integrations
             .iter()
             .find(|i| i.id.eq_ignore_ascii_case(provider_id))
+            .or_else(|| {
+                self.integrations.iter().find(|i| {
+                    super::catalog::integration_matches_builtin(&i.id, provider_id)
+                })
+            })
     }
 
     pub fn current_method(

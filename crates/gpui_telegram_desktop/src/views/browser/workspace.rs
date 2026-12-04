@@ -3051,8 +3051,8 @@ impl BrowserWorkspace {
             self.status_banner = Some(
                 tr_str(
                     &self.language_id,
-                    "当前环境不支持原生 WKWebView，已保持 OpenCode CEF 156 引擎模式。",
-                    "Native WKWebView unavailable in headless/non-macOS env; staying on OpenCode CEF 156.",
+                    "当前环境不支持原生 WKWebView，已保持 Fabushi Browser (CEF 156) 引擎模式。",
+                    "Native WKWebView unavailable in headless/non-macOS env; staying on Fabushi Browser (CEF 156).",
                 )
                 .to_string(),
             );
@@ -5187,7 +5187,7 @@ impl BrowserWorkspace {
         cx: &mut Context<Self>,
     ) {
         let Some(client) = self.client.clone() else {
-            self.store.publish_error = Some("TelegramClient is not attached".to_string());
+            self.store.publish_error = Some("Fabushi client is not attached".to_string());
             cx.notify();
             return;
         };
@@ -5329,7 +5329,7 @@ impl BrowserWorkspace {
 
     pub fn install_store_app(&mut self, app_id: &str, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
-            self.store.store_error = Some("TelegramClient is not attached".to_string());
+            self.store.store_error = Some("Fabushi client is not attached".to_string());
             cx.notify();
             return;
         };

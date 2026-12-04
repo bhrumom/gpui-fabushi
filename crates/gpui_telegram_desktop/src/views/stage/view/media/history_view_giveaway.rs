@@ -52,13 +52,13 @@ impl Render for HistoryViewGiveawayViewMedia {
                     .text_size(px(14.0))
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgb(0xFFFFFF))
-                    .child(format!("🎉 Giveaway of {} Premium Subscriptions", self.quantity)),
+                    .child(format!("🎉 Giveaway of {} Fabushi Go Subscriptions", self.quantity)),
             )
             .child(
                 div()
                     .text_size(px(12.0))
                     .text_color(rgb(0x8A9AA8))
-                    .child(format!("Each winner receives {} months of Telegram Premium", self.months)),
+                    .child(format!("Each winner receives {} months of Fabushi Go", self.months)),
             )
     }
 }

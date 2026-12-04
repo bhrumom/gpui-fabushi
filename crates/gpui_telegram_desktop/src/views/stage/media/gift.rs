@@ -66,7 +66,7 @@ impl RichStarGiftCard {
     pub fn new_premium_subscription(months: u32) -> Self {
         Self {
             gift_type: GiftType::PremiumSubscription,
-            title: format!("Telegram Premium for {} months", months),
+            title: format!("Fabushi Go for {} months", months),
             num_stars: 0,
             months,
             collectible_number: None,
@@ -85,8 +85,8 @@ impl RichStarGiftCard {
                     "Unique Collectible".to_string()
                 }
             }
-            GiftType::PremiumSubscription => format!("{} Months Premium", self.months),
-            GiftType::StarGift => format!("⭐ {} Stars", self.num_stars),
+            GiftType::PremiumSubscription => format!("{} Months Fabushi Go", self.months),
+            GiftType::StarGift => format!("⭐ {} Credits", self.num_stars),
             GiftType::Giveaway => "Giveaway Prize".to_string(),
         };
         let gift_type = self.gift_type;

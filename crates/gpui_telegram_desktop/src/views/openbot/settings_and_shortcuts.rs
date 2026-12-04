@@ -252,7 +252,7 @@ impl Default for AppSettingsState {
             dictation_model: "parakeet-tdt-0.6b-v3".to_string(),
             tts_speed: 1.0,
             profile_email: String::new(),
-            billing_plan: "Standard".to_string(),
+            billing_plan: "Fabushi Go".to_string(),
             referral_code: String::new(),
             mobile_paired_devices: 0,
             launch_at_login: true,
@@ -491,7 +491,7 @@ impl Default for ServerSettingsState {
         Self {
             active_section: ServerSettingsSection::General,
             server_name: "Local Fabushi Server".to_string(),
-            host_key_fingerprint: "ed25519:openbot-local".to_string(),
+            host_key_fingerprint: "ed25519:fabushi-local".to_string(),
             discover_ollama: true,
             discover_lm_studio: true,
             personality_note: "Concise, reliable engineering assistant.".to_string(),
@@ -948,7 +948,11 @@ fn render_setting_row(
 // 4. GPUI 0.2.2 Renderers (`AppSettingsModal`, `ServerSettingsModal`, `ShortcutsOverlay`)
 // ============================================================================
 
-/// Renders the 14-tab App Settings Modal (`12` tabs when `state.chat_window == true`).
+/// Legacy 14-tab App Settings Modal compatibility renderer (`12` tabs when `state.chat_window == true`).
+///
+/// Deprecated for live settings navigation — canonical settings live in Fabushi
+/// [`crate::views::settings::SettingsRouter`] (`⌘,`, unified Subscription & Billing, AI Providers,
+/// and Lazy Multi-Theme Registry). Retained only for compatibility snapshots and layout probes.
 pub fn render_app_settings_modal(state: &AppSettingsState, palette: &OpenBotPalette) -> Div {
     let bg_sheet = pal_rgba(palette, "--openbot-bg-sheet", 0x141414);
     let bg_sidebar = pal_rgba(palette, "--openbot-bg-sidebar", 0x1a1a1a);
@@ -1036,8 +1040,23 @@ pub fn render_app_settings_modal(state: &AppSettingsState, palette: &OpenBotPale
                         .bg(bg_control)
                         .text_size(px(10.0))
                         .text_color(text_muted)
-                        .child(format!("{} visible tabs", state.visible_tabs().len())),
+                        .child(format!(
+                            "Fabushi Settings (⌘,) · {} tabs",
+                            state.visible_tabs().len()
+                        )),
                 ),
+        )
+        .child(
+            div()
+                .px(px(10.0))
+                .py(px(7.0))
+                .rounded(px(10.0))
+                .bg(bg_control)
+                .border_1()
+                .border_color(border)
+                .text_size(px(11.0))
+                .text_color(text_muted)
+                .child("Legacy settings preview — manage live Fabushi Billing, AI Providers, and Themes in Fabushi Settings (⌘,)."),
         );
 
     content = match state.active_tab {
@@ -1046,9 +1065,9 @@ pub fn render_app_settings_modal(state: &AppSettingsState, palette: &OpenBotPale
             .child(render_setting_row("Show Agent Steps", "Display collapsible reasoning & tool progress", if state.show_agent_steps { "On".into() } else { "Off".into() }, palette))
             .child(render_setting_row("Compact Actions", "Compact 1-hour timeline gap actions", if state.compact_actions { "On".into() } else { "Off".into() }, palette)),
         AppSettingsTab::Appearance => content
-            .child(render_setting_row("Theme Palette", "1200ms spectral sweep theme switch", state.theme_mode.clone(), palette))
+            .child(render_setting_row("Theme Palette", "Fabushi lazy multi-theme & WCAG AAA High-Contrast registry", state.theme_mode.clone(), palette))
             .child(render_setting_row("Chat Backdrop", "Procedural pixel-art scene or custom image", state.backdrop_scene.clone(), palette))
-            .child(render_setting_row("Moving Faces", "Ambient Bloub/Plush breathing & gaze tracking", if state.moving_faces && !state.reduced_motion { "Active".into() } else { "Reduced".into() }, palette)),
+            .child(render_setting_row("Moving Faces", "Ambient Fabushi avatar breathing & gaze tracking", if state.moving_faces && !state.reduced_motion { "Active".into() } else { "Reduced".into() }, palette)),
         AppSettingsTab::Notifications => content
             .child(render_setting_row("Desktop Notifications", "Show OS banners for agent replies & approvals", if state.desktop_notifications { "Enabled".into() } else { "Muted".into() }, palette))
             .child(render_setting_row("Task Completion Sound", "Audible cue on background task completion", if state.task_sound { "On".into() } else { "Off".into() }, palette)),
@@ -1059,11 +1078,11 @@ pub fn render_app_settings_modal(state: &AppSettingsState, palette: &OpenBotPale
             .child(render_setting_row("Configurable Commands", "11 rebindable commands with collision guard", "11 commands".into(), palette))
             .child(render_setting_row("Fixed Built-In Shortcuts", "openSettings, stopAllAgents, switchServer, zoom", "4 immutable".into(), palette)),
         AppSettingsTab::Profile => content
-            .child(render_setting_row("Operator Account", "Signed-in profile identity & sessions", if state.profile_email.trim().is_empty() { "—".into() } else { state.profile_email.clone() }, palette)),
+            .child(render_setting_row("Operator Account", "Signed-in Fabushi identity & active sessions", if state.profile_email.trim().is_empty() { "—".into() } else { state.profile_email.clone() }, palette)),
         AppSettingsTab::Billing => content
-            .child(render_setting_row("Active Plan", "Subscription, credits & hosted servers (legacy alias)", state.billing_plan.clone(), palette)),
+            .child(render_setting_row("Fabushi Subscription & Billing", "Plans, Workspace Credits, Invoices, API Keys & Budgets (Settings > Billing)", state.billing_plan.clone(), palette)),
         AppSettingsTab::Referral => content
-            .child(render_setting_row("Referral Code", "Share invite code to earn compute credits", if state.referral_code.trim().is_empty() { "—".into() } else { state.referral_code.clone() }, palette)),
+            .child(render_setting_row("Referral Code", "Share Fabushi invite code to earn workspace credits", if state.referral_code.trim().is_empty() { "—".into() } else { state.referral_code.clone() }, palette)),
         AppSettingsTab::MobileConnect => content
             .child(render_setting_row("Paired Mobile Devices", "QR code pairing & encrypted remote relay", format!("{} device(s)", state.mobile_paired_devices), palette)),
         AppSettingsTab::AppBehavior => content
@@ -1160,7 +1179,7 @@ pub fn render_server_settings_modal(state: &ServerSettingsState, palette: &OpenB
             .child(render_setting_row("Server Name", "Display label shown in ServerRail & invites", state.server_name.clone(), palette))
             .child(render_setting_row("Host Key", "Pinned cryptographic server identity", state.host_key_fingerprint.clone(), palette)),
         ServerSettingsSection::Providers => content
-            .child(render_setting_row("Built-In Providers", "Codex, Claude, Grok, OpenCode, Antigravity & 13 more", format!("{} providers", AGENT_PROVIDER_DESCRIPTORS.len()), palette))
+            .child(render_setting_row("AI Providers", "Fabushi Cloud / Go + linked Claude, ChatGPT, Grok, OpenCode & more", format!("{} providers", AGENT_PROVIDER_DESCRIPTORS.len()), palette))
             .child(render_setting_row("Local Discovery", "Ollama (:11434) & LM Studio (:1234) detection", format!("Ollama:{} · LM:{}", state.discover_ollama, state.discover_lm_studio), palette)),
         ServerSettingsSection::Personality => content
             .child(render_setting_row("Workspace Personality", "Shared system tone for workspace agents", state.personality_note.clone(), palette)),
@@ -1190,11 +1209,11 @@ pub fn render_server_settings_modal(state: &ServerSettingsState, palette: &OpenB
         ServerSettingsSection::Desktop => content
             .child(render_setting_row("Remote Desktop", "Interactive desktop bridge & screen stream", if state.remote_desktop_enabled { "Enabled".into() } else { "Disabled".into() }, palette)),
         ServerSettingsSection::Import => content
-            .child(render_setting_row("Archive Import", "Supports .openbot bundles, Grok .zip, and Hermes", "Ready".into(), palette)),
+            .child(render_setting_row("Archive Import", "Supports Fabushi bundles, OpenCode JSON, and Hermes archives", "Ready".into(), palette)),
         ServerSettingsSection::Transfer => content
             .child(render_setting_row("Instance Transfer", "Migrate SQLite database & agent workspaces cleanly", "Available".into(), palette)),
         ServerSettingsSection::Experimental => content
-            .child(render_setting_row("Built-In CRM Module", "13 SQLite tables + Stripe sync + crm_propose queue", if state.crm_experimental_enabled { "Enabled".into() } else { "Disabled".into() }, palette)),
+            .child(render_setting_row("Built-In CRM Module", "13 SQLite tables + billing sync + crm_propose queue", if state.crm_experimental_enabled { "Enabled".into() } else { "Disabled".into() }, palette)),
     };
 
     div()

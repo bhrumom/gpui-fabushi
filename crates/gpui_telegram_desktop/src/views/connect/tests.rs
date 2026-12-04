@@ -276,8 +276,85 @@ fn wellknown_and_import_parsers_validate_inputs() {
     let legacy_json = r#"{"openai": {"type": "api", "key": "sk-legacy-99"}}"#;
     match parse_import_input(legacy_json).unwrap() {
         ImportPayloadPreview::OpenCodeCredentialsJson {
-            credential_count, ..
-        } => assert_eq!(credential_count, 1),
+            format_label,
+            credential_count,
+            ..
+        } => {
+            assert_eq!(credential_count, 1);
+            assert!(format_label.contains("Fabushi"));
+            assert!(format_label.contains("OpenCode"));
+        }
         other => panic!("expected OpenCodeCredentialsJson, got {other:?}"),
     }
+}
+
+#[test]
+fn first_party_fabushi_and_canonical_id_mapping_separate_external_opencode() {
+    use super::catalog::{
+        builtin_id_to_integration_ids, builtin_id_to_primary_integration_id, catalog_hints_for,
+        integration_id_to_builtin_id, integration_matches_builtin, is_first_party_integration,
+        provider_icon_key,
+    };
+
+    // First-party Fabushi metadata & icon
+    let fab = catalog_hints_for("fabushi").expect("fabushi hints");
+    assert_eq!(fab.icon_key, "fabushi");
+    assert_eq!(fab.badge_zh, "官方订阅");
+    assert_eq!(fab.badge_en, "First-Party");
+    assert!(is_first_party_integration("fabushi"));
+    assert_eq!(provider_icon_key("fabushi"), "fabushi");
+
+    // External OpenCode / OpenCode Go must NOT claim fabushi alias or first-party status
+    for ext_id in ["opencode", "opencode-go"] {
+        let hints = catalog_hints_for(ext_id).expect("external opencode hints");
+        assert_eq!(hints.icon_key, "opencode");
+        assert_eq!(hints.badge_zh, "外部订阅");
+        assert_eq!(hints.badge_en, "External");
+        assert!(!hints.aliases.contains("fabushi"));
+        assert!(!is_first_party_integration(ext_id));
+    }
+
+    // Searching "fabushi" must surface fabushi, NOT opencode-go
+    let items = normalize_integration_view_list(vec![
+        sample_integration("fabushi", "Fabushi Cloud / Go", true),
+        sample_integration("opencode-go", "OpenCode Go", true),
+        sample_integration("opencode", "OpenCode", true),
+    ]);
+    let hits = filter_integrations(&items, ConnectCatalogTab::All, "fabushi");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].id, "fabushi");
+
+    // Canonical bidirectional ID mapping
+    assert_eq!(integration_id_to_builtin_id("openai"), Some("codex"));
+    assert_eq!(integration_id_to_builtin_id("chatgpt"), Some("codex"));
+    assert_eq!(integration_id_to_builtin_id("anthropic"), Some("claude"));
+    assert_eq!(integration_id_to_builtin_id("claude-agent"), Some("claude"));
+    assert_eq!(integration_id_to_builtin_id("xai"), Some("grok"));
+    assert_eq!(integration_id_to_builtin_id("google-ai-plan"), Some("antigravity"));
+    assert_eq!(integration_id_to_builtin_id("google-vertex"), Some("antigravity"));
+    assert_eq!(integration_id_to_builtin_id("github-copilot"), Some("copilot"));
+    assert_eq!(integration_id_to_builtin_id("fabushi"), Some("fabushi"));
+
+    assert_eq!(builtin_id_to_integration_ids("codex"), &["openai", "chatgpt"]);
+    assert_eq!(builtin_id_to_integration_ids("claude"), &["anthropic", "claude-agent"]);
+    assert_eq!(builtin_id_to_integration_ids("grok"), &["xai"]);
+    assert_eq!(
+        builtin_id_to_integration_ids("antigravity"),
+        &["google-ai-plan", "google-vertex"]
+    );
+    assert_eq!(builtin_id_to_primary_integration_id("fabushi"), Some("fabushi"));
+    assert!(integration_matches_builtin("openai", "codex"));
+    assert!(integration_matches_builtin("chatgpt", "codex"));
+    assert!(integration_matches_builtin("claude-agent", "claude"));
+    assert!(integration_matches_builtin("google-ai-plan", "antigravity"));
+
+    // MultiAccountState filters across canonical family aliases
+    let mut mgr = MultiAccountState::default();
+    mgr.sync_credentials(vec![
+        sample_cred("c1", "openai", "Work OpenAI", true, 100),
+        sample_cred("c2", "chatgpt", "Personal ChatGPT", false, 200),
+        sample_cred("c3", "anthropic", "Claude Max", true, 300),
+    ]);
+    let codex_accts = mgr.accounts_for_integration(Some("codex"));
+    assert_eq!(codex_accts.len(), 2);
 }

@@ -45,7 +45,9 @@ pub fn openbot_effort_label(effort: &str, lang: &str) -> &'static str {
 /// Normalizes any provider/subscription/preset identifier into a canonical vector icon key.
 pub fn canonical_provider_icon_key(raw: &str) -> &'static str {
     let lower = raw.trim().to_ascii_lowercase();
-    if lower.contains("codex") || lower.contains("chatgpt") || lower.contains("openai") {
+    if lower.contains("fabushi") {
+        "fabushi"
+    } else if lower.contains("codex") || lower.contains("chatgpt") || lower.contains("openai") {
         "codex"
     } else if lower.contains("claude") || lower.contains("anthropic") {
         "claude"
@@ -93,7 +95,9 @@ pub fn canonical_provider_icon_key(raw: &str) -> &'static str {
 /// Infers a canonical provider icon key from a model ID when no explicit provider is known.
 pub fn infer_provider_icon_key_from_model(model_id: &str) -> &'static str {
     let lower = model_id.trim().to_ascii_lowercase();
-    if lower.is_empty()
+    if lower.contains("fabushi") {
+        "fabushi"
+    } else if lower.is_empty()
         || lower.starts_with("gpt-")
         || lower.starts_with("o1")
         || lower.starts_with("o3")
@@ -122,20 +126,40 @@ pub fn infer_provider_icon_key_from_model(model_id: &str) -> &'static str {
     }
 }
 
-/// Maps raw subscription/provider identifiers to clean OpenBot display names (`ChatGPT`, `Claude`, etc.).
+/// Strips legacy internal gateway/CLI suffixes from user-facing provider names.
+pub fn sanitize_provider_display_label(raw: &str) -> String {
+    let mut s = raw.trim();
+    if let Some(rest) = s.strip_prefix("Magpie ") {
+        s = rest.trim();
+    }
+    for suffix in [" (Magpie)", " (OpenCode CLI)", "(OpenCode CLI)"] {
+        if let Some(rest) = s.strip_suffix(suffix) {
+            s = rest.trim();
+        }
+    }
+    s.to_string()
+}
+
+/// Maps raw subscription/provider identifiers to clean display names (`Fabushi Cloud / Go`, `ChatGPT`, `Claude`, etc.).
 pub fn friendly_provider_name(kind_or_id: &str, raw_label: &str) -> String {
     let lower = kind_or_id.trim().to_ascii_lowercase();
     match lower.as_str() {
-        "codex" | "codex_chatgpt" | "chatgpt" => return "ChatGPT".to_string(),
-        "claude" | "claude_code" | "anthropic" => return "Claude".to_string(),
+        "fabushi" | "fabushi_cloud" | "fabushi-cloud" | "fabushi_go" | "fabushi-go" => {
+            return "Fabushi Cloud / Go".to_string()
+        }
+        "codex" | "codex_chatgpt" | "chatgpt" | "openai" => return "ChatGPT".to_string(),
+        "claude" | "claude_code" | "claude-agent" | "anthropic" => return "Claude".to_string(),
+        "opencode-go" | "opencode_go" => return "OpenCode Go".to_string(),
         "opencode" => return "OpenCode".to_string(),
-        "grok" | "xai" => return "Grok".to_string(),
+        "grok" | "grok_supergrok" | "xai" => return "Grok".to_string(),
         "google_vertex" | "google-vertex" => return "Google Vertex AI".to_string(),
-        "gemini" | "gemini_code_assist" | "antigravity" => return "Gemini".to_string(),
+        "gemini" | "gemini_code_assist" | "antigravity" | "google-ai-plan" => {
+            return "Gemini".to_string()
+        }
         "cursor" | "cursor_cli" => return "Cursor".to_string(),
         "cline" => return "Cline".to_string(),
         "pi" => return "Pi".to_string(),
-        "github_copilot" | "copilot" => return "GitHub Copilot".to_string(),
+        "github_copilot" | "github-copilot" | "copilot" => return "GitHub Copilot".to_string(),
         "deepseek" => return "DeepSeek".to_string(),
         "kimi" | "moonshot" => return "Kimi".to_string(),
         "openrouter" => return "OpenRouter".to_string(),
@@ -143,12 +167,7 @@ pub fn friendly_provider_name(kind_or_id: &str, raw_label: &str) -> String {
         "ollama" => return "Ollama".to_string(),
         _ => {}
     }
-    let cleaned = raw_label
-        .trim()
-        .strip_prefix("Magpie ")
-        .unwrap_or(raw_label.trim())
-        .trim_end_matches(" (Magpie)")
-        .trim();
+    let cleaned = sanitize_provider_display_label(raw_label);
     if let Some((head, _)) = cleaned.split_once(" (") {
         let h = head.trim();
         if !h.is_empty() {
@@ -159,7 +178,7 @@ pub fn friendly_provider_name(kind_or_id: &str, raw_label: &str) -> String {
         }
     }
     if !cleaned.is_empty() {
-        cleaned.to_string()
+        cleaned
     } else {
         kind_or_id.to_string()
     }
@@ -279,6 +298,7 @@ pub fn render_provider_icon(
     let key = canonical_provider_icon_key(provider_key);
     let paint_color = if use_brand_accent {
         match key {
+            "fabushi" => rgba(0x007C_F7FF),
             "claude" => rgba(0xD977_57FF),
             "gemini" => rgba(0x8E75_B2FF),
             "deepseek" => rgba(0x4F7B_FFFF),
@@ -297,6 +317,48 @@ pub fn render_provider_icon(
             let w = (1.65 * s).clamp(1.0, 2.2);
             let o = bounds.origin;
             match key {
+                "fabushi" => {
+                    // Fabushi / 发布士 first-party ascending prism emblem with inner F spark
+                    stroke_poly(
+                        window,
+                        o,
+                        s,
+                        w * 1.15,
+                        &[
+                            (12.0, 3.0),
+                            (20.0, 7.6),
+                            (20.0, 16.4),
+                            (12.0, 21.0),
+                            (4.0, 16.4),
+                            (4.0, 7.6),
+                            (12.0, 3.0),
+                        ],
+                        paint_color,
+                    );
+                    stroke_poly(
+                        window,
+                        o,
+                        s,
+                        w * 1.25,
+                        &[(9.0, 16.5), (9.0, 8.2), (15.8, 8.2)],
+                        paint_color,
+                    );
+                    stroke_poly(
+                        window,
+                        o,
+                        s,
+                        w * 1.15,
+                        &[(9.0, 12.2), (14.4, 12.2)],
+                        paint_color,
+                    );
+                    fill_poly(
+                        window,
+                        o,
+                        s,
+                        &[(15.5, 13.8), (17.2, 15.5), (15.5, 17.2), (13.8, 15.5)],
+                        paint_color,
+                    );
+                }
                 "codex" => {
                     // OpenAI / ChatGPT 6-petal hexagonal blossom mark
                     let cx = 12.0_f32;
@@ -955,19 +1017,25 @@ impl OpenBotModelPickerState {
             }
 
             let cli_subtitle = match icon_key.as_str() {
+                "fabushi" => sub
+                    .display_email()
+                    .map(str::to_string)
+                    .or_else(|| sub.plan.clone())
+                    .unwrap_or_else(|| "Fabushi Cloud".to_string()),
                 "codex" => detected_cli_version(detected_coding, CodingProviderKind::Codex)
                     .map(|v| format!("{v} (Codex CLI)"))
                     .or_else(|| sub.display_email().map(str::to_string))
                     .or_else(|| sub.account_id.clone())
-                    .unwrap_or_else(|| "Codex CLI".to_string()),
+                    .unwrap_or_else(|| "ChatGPT".to_string()),
                 "claude" => detected_cli_version(detected_coding, CodingProviderKind::ClaudeCode)
                     .map(|v| format!("{v} (Claude Code)"))
                     .or_else(|| sub.display_email().map(str::to_string))
                     .or_else(|| sub.account_id.clone())
-                    .unwrap_or_else(|| "Claude Code".to_string()),
+                    .unwrap_or_else(|| "Claude".to_string()),
                 "opencode" => detected_cli_version(detected_coding, CodingProviderKind::OpenCode)
-                    .map(|v| format!("{v} (OpenCode CLI)"))
-                    .unwrap_or_else(|| "OpenCode CLI".to_string()),
+                    .or_else(|| sub.display_email().map(str::to_string))
+                    .or_else(|| sub.plan.clone())
+                    .unwrap_or_else(|| "OpenCode".to_string()),
                 "gemini" if sub.kind.contains("vertex") => match (&sub.plan, &sub.account_id) {
                     (_, Some(acc)) if !acc.trim().is_empty() => format!("Vertex ADC · {acc}"),
                     _ => "Vertex ADC".to_string(),
@@ -1050,7 +1118,7 @@ impl OpenBotModelPickerState {
             let display_name = if prov.name.trim().is_empty() {
                 friendly_provider_name(&prov.provider_id, &prov.provider_id)
             } else {
-                prov.name.trim().to_string()
+                sanitize_provider_display_label(&prov.name)
             };
             let subtitle = if prov.no_key_required {
                 format!("{} · local", prov.api_mode)
@@ -2535,16 +2603,24 @@ mod tests {
 
     #[std::prelude::v1::test]
     fn provider_icon_and_friendly_name_mapping_covers_openbot_providers() {
+        assert_eq!(canonical_provider_icon_key("fabushi"), "fabushi");
+        assert_eq!(canonical_provider_icon_key("fabushi_cloud"), "fabushi");
+        assert_eq!(infer_provider_icon_key_from_model("fabushi-go-auto"), "fabushi");
         assert_eq!(canonical_provider_icon_key("codex_chatgpt"), "codex");
         assert_eq!(canonical_provider_icon_key("claude_code"), "claude");
         assert_eq!(canonical_provider_icon_key("google_vertex"), "gemini");
         assert_eq!(canonical_provider_icon_key("opencode"), "opencode");
+        assert_eq!(canonical_provider_icon_key("opencode-go"), "opencode");
         assert_eq!(canonical_provider_icon_key("grok"), "grok");
         assert_eq!(canonical_provider_icon_key("cursor"), "cursor");
         assert_eq!(canonical_provider_icon_key("cline"), "cline");
         assert_eq!(canonical_provider_icon_key("pi"), "pi");
+        assert_eq!(friendly_provider_name("fabushi", "Fabushi"), "Fabushi Cloud / Go");
+        assert_eq!(friendly_provider_name("opencode-go", "OpenCode Go"), "OpenCode Go");
         assert_eq!(friendly_provider_name("codex_chatgpt", "Codex (user@test.com)"), "ChatGPT");
         assert_eq!(friendly_provider_name("claude_code", "Claude Code"), "Claude");
+        assert_eq!(sanitize_provider_display_label("DeepSeek (Magpie)"), "DeepSeek");
+        assert_eq!(sanitize_provider_display_label("OpenCode (OpenCode CLI)"), "OpenCode");
         assert_eq!(openbot_effort_label("medium", "zh-CN"), "中");
         assert_eq!(openbot_effort_label("high", "en"), "High");
     }

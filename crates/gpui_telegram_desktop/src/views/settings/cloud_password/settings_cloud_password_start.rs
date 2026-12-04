@@ -17,7 +17,7 @@ impl SettingsCloudPasswordStartCloudPassword {
     pub fn new() -> Self {
         Self {
             headline: "Two-Step Verification".into(),
-            description: "You can set a password that will be required when you log in on a new device in addition to the code you get in the SMS or Telegram message.".into(),
+            description: "You can set a password that will be required when you log in on a new device in addition to the code you get in the SMS or Fabushi message.".into(),
             has_existing_password: false,
             is_starting: false,
         }

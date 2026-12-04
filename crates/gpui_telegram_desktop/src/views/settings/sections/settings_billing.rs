@@ -47,6 +47,18 @@ pub enum BillingCenterTab {
     KeysAndBudgets,
 }
 
+/// Interactive text input field currently focused inside [`SettingsBillingSections`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BillingInputField {
+    #[default]
+    None,
+    CustomTopUp,
+    RedeemCode,
+    NewKeyName,
+    NewBudgetName,
+    NewBudgetLimit,
+}
+
 /// Outbound UI events emitted by [`SettingsBillingSections`] for parent views / shell toasts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BillingCenterEvent {
@@ -204,6 +216,10 @@ pub struct SettingsBillingSections {
     // Usage CSV export snapshot
     pub last_exported_csv_rows: Option<usize>,
 
+    // Active inline text input & IME preedit state for Custom Top-Up / Redeem / Keys / Budgets
+    pub active_field: BillingInputField,
+    pub ime_preedit: Option<String>,
+
     // Typed live API client + pending event queue for embedded parent observers
     billing_client: Option<BillingClient>,
     pending_events: Vec<BillingCenterEvent>,
@@ -280,6 +296,8 @@ impl SettingsBillingSections {
             new_budget_coverage: BudgetCoverage::All,
             new_budget_limit_input: "50".to_string(),
             last_exported_csv_rows: None,
+            active_field: BillingInputField::None,
+            ime_preedit: None,
             billing_client: None,
             pending_events: Vec::new(),
         }
@@ -301,6 +319,132 @@ impl SettingsBillingSections {
         std::mem::take(&mut self.pending_events)
     }
 
+    /// Requests the host shell to open the live [`crate::views::UsageDialogView`].
+    pub fn request_open_usage_dialog(&mut self, cx: &mut Context<Self>) {
+        self.pending_events.push(BillingCenterEvent::OpenUsageDialog);
+        cx.emit(BillingCenterEvent::OpenUsageDialog);
+        cx.notify();
+    }
+
+    /// Returns committed text for the currently focused billing inline input field, if any.
+    pub fn active_field_text(&self) -> Option<String> {
+        match self.active_field {
+            BillingInputField::None => None,
+            BillingInputField::CustomTopUp => Some(self.custom_topup_input.clone()),
+            BillingInputField::RedeemCode => Some(self.redeem_code_input.clone()),
+            BillingInputField::NewKeyName => Some(self.new_key_name.clone()),
+            BillingInputField::NewBudgetName => Some(self.new_budget_name.clone()),
+            BillingInputField::NewBudgetLimit => Some(self.new_budget_limit_input.clone()),
+        }
+    }
+
+    /// Appends committed characters to the active billing inline input field.
+    pub fn push_field_text(&mut self, text: &str) {
+        match self.active_field {
+            BillingInputField::None => {}
+            BillingInputField::CustomTopUp => {
+                self.custom_topup_mode = true;
+                for ch in text.chars() {
+                    if ch.is_ascii_digit() || ch == '.' {
+                        self.custom_topup_input.push(ch);
+                    }
+                }
+                self.validation_error = None;
+            }
+            BillingInputField::RedeemCode => {
+                for ch in text.chars() {
+                    if !ch.is_control() {
+                        self.redeem_code_input.push(ch);
+                    }
+                }
+                self.validation_error = None;
+            }
+            BillingInputField::NewKeyName => {
+                self.new_key_name.push_str(text);
+                self.validation_error = None;
+            }
+            BillingInputField::NewBudgetName => {
+                self.new_budget_name.push_str(text);
+                self.validation_error = None;
+            }
+            BillingInputField::NewBudgetLimit => {
+                for ch in text.chars() {
+                    if ch.is_ascii_digit() || ch == '.' {
+                        self.new_budget_limit_input.push(ch);
+                    }
+                }
+                self.validation_error = None;
+            }
+        }
+    }
+
+    /// Deletes the trailing character from the active billing inline input field.
+    pub fn backspace_field_text(&mut self) {
+        match self.active_field {
+            BillingInputField::None => {}
+            BillingInputField::CustomTopUp => {
+                self.custom_topup_input.pop();
+            }
+            BillingInputField::RedeemCode => {
+                self.redeem_code_input.pop();
+            }
+            BillingInputField::NewKeyName => {
+                self.new_key_name.pop();
+            }
+            BillingInputField::NewBudgetName => {
+                self.new_budget_name.pop();
+            }
+            BillingInputField::NewBudgetLimit => {
+                self.new_budget_limit_input.pop();
+            }
+        }
+    }
+
+    /// Clears the active billing inline input field text.
+    pub fn clear_field_text(&mut self) {
+        match self.active_field {
+            BillingInputField::None => {}
+            BillingInputField::CustomTopUp => self.custom_topup_input.clear(),
+            BillingInputField::RedeemCode => self.redeem_code_input.clear(),
+            BillingInputField::NewKeyName => self.new_key_name.clear(),
+            BillingInputField::NewBudgetName => self.new_budget_name.clear(),
+            BillingInputField::NewBudgetLimit => self.new_budget_limit_input.clear(),
+        }
+    }
+
+    /// Handles non-character key navigation (`backspace`, `enter`, `escape`) for focused billing fields.
+    pub fn handle_non_char_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+        if self.active_field == BillingInputField::None {
+            return false;
+        }
+        match key {
+            "backspace" => {
+                self.backspace_field_text();
+                cx.notify();
+                true
+            }
+            "escape" => {
+                self.active_field = BillingInputField::None;
+                self.ime_preedit = None;
+                cx.notify();
+                true
+            }
+            "enter" => {
+                match self.active_field {
+                    BillingInputField::CustomTopUp => self.launch_credits_checkout(cx),
+                    BillingInputField::RedeemCode => self.submit_redeem_code(cx),
+                    BillingInputField::NewKeyName => self.submit_create_api_key(cx),
+                    BillingInputField::NewBudgetName | BillingInputField::NewBudgetLimit => {
+                        self.submit_create_budget(cx)
+                    }
+                    BillingInputField::None => {}
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub fn set_palette(&mut self, palette: TdesktopThemePalette) {
         self.palette = palette;
     }
@@ -311,6 +455,8 @@ impl SettingsBillingSections {
 
     pub fn set_tab(&mut self, tab: BillingCenterTab) {
         self.active_tab = tab;
+        self.active_field = BillingInputField::None;
+        self.ime_preedit = None;
         self.validation_error = None;
     }
 
@@ -1120,7 +1266,12 @@ impl SettingsBillingSections {
         }
     }
 
-    fn render_plan_cards(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// Reusable Fabushi plan cards renderer shared by `SettingsBillingSections` and `SettingsPremiumSections`.
+    pub fn render_plan_cards_with<V: 'static>(
+        &self,
+        cx: &mut Context<V>,
+        on_select_plan: impl Fn(&mut V, BillingPlanId, &mut Context<V>) + Clone + 'static,
+    ) -> AnyElement {
         let pal = self.palette;
         let ob = pal.openbot_palette();
         let is_zh = self.language_id.starts_with("zh");
@@ -1153,6 +1304,7 @@ impl SettingsBillingSections {
                 let is_current = plan_id == self.current_plan;
                 let is_selected = plan_id == self.selected_plan;
                 let title = Self::plan_display_name(plan_id);
+                let on_select = on_select_plan.clone();
                 let price_label = if entry.monthly_usd_micros == 0 {
                     if is_zh { "免费".to_string() } else { "$0/mo".to_string() }
                 } else if use_cny {
@@ -1182,8 +1334,7 @@ impl SettingsBillingSections {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
-                            this.select_plan(plan_id);
-                            cx.notify();
+                            on_select(this, plan_id, cx);
                         }),
                     )
                     .child(
@@ -1236,7 +1387,19 @@ impl SettingsBillingSections {
             .into_any_element()
     }
 
-    fn render_rail_selector(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_plan_cards(&self, cx: &mut Context<Self>) -> AnyElement {
+        self.render_plan_cards_with(cx, |this, plan_id, cx| {
+            this.select_plan(plan_id);
+            cx.notify();
+        })
+    }
+
+    /// Reusable payment rail selector (Stripe / Alipay / WeChat Pay).
+    pub fn render_rail_selector_with<V: 'static>(
+        &self,
+        cx: &mut Context<V>,
+        on_select_rail: impl Fn(&mut V, BillingPaymentRail, &mut Context<V>) + Clone + 'static,
+    ) -> AnyElement {
         let pal = self.palette;
         let ob = pal.openbot_palette();
         let is_zh = self.language_id.starts_with("zh");
@@ -1251,6 +1414,7 @@ impl SettingsBillingSections {
             .gap(px(8.0))
             .children(rails.into_iter().map(|rail| {
                 let active = self.selected_rail == rail;
+                let on_rail = on_select_rail.clone();
                 div()
                     .px(px(12.0))
                     .py(px(7.0))
@@ -1265,8 +1429,7 @@ impl SettingsBillingSections {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
-                            this.select_payment_rail(rail);
-                            cx.notify();
+                            on_rail(this, rail, cx);
                         }),
                     )
                     .child(Self::rail_label(rail, is_zh))
@@ -1274,19 +1437,31 @@ impl SettingsBillingSections {
             .into_any_element()
     }
 
-    fn render_credits_and_topup(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_rail_selector(&self, cx: &mut Context<Self>) -> AnyElement {
+        self.render_rail_selector_with(cx, |this, rail, cx| {
+            this.select_payment_rail(rail);
+            cx.notify();
+        })
+    }
+
+    /// Reusable top-up preset buttons (`$10` / `$50` / `$100` + optional Custom button).
+    pub fn render_topup_presets_with<V: 'static>(
+        &self,
+        cx: &mut Context<V>,
+        include_custom: bool,
+        on_select_preset: impl Fn(&mut V, i64, &mut Context<V>) + Clone + 'static,
+        on_select_custom: Option<impl Fn(&mut V, &mut Context<V>) + Clone + 'static>,
+    ) -> AnyElement {
         let pal = self.palette;
         let ob = pal.openbot_palette();
         let lang = &self.language_id;
-        let balance_text = format_usd_micros(self.credit_balance_micros);
-        let fee_preview = self.topup_fee_preview();
-
-        let preset_buttons = div()
+        let mut row = div()
             .flex()
             .flex_row()
             .gap(px(8.0))
             .children(TOPUP_PRESETS_MICROS.into_iter().map(|amt| {
                 let selected = !self.custom_topup_mode && self.selected_topup_micros == amt;
+                let cb = on_select_preset.clone();
                 div()
                     .px(px(12.0))
                     .py(px(7.0))
@@ -1299,42 +1474,175 @@ impl SettingsBillingSections {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
-                            let _ = this.select_topup_preset(amt);
-                            cx.notify();
+                            cb(this, amt, cx);
                         }),
                     )
                     .child(format_usd_micros(amt))
-            }))
-            .child(
+            }));
+        if include_custom {
+            let custom_selected = self.custom_topup_mode;
+            let mut custom_btn = div()
+                .px(px(12.0))
+                .py(px(7.0))
+                .rounded(px(8.0))
+                .bg(if custom_selected {
+                    ob.surface_light()
+                } else {
+                    ob.bg_control()
+                })
+                .text_size(px(pal.scaled_px(12.5)))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if custom_selected {
+                    ob.text_on_light()
+                } else {
+                    ob.text_primary()
+                })
+                .cursor_pointer();
+            if let Some(cb) = on_select_custom {
+                custom_btn = custom_btn.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cb(this, cx);
+                    }),
+                );
+            }
+            row = row.child(custom_btn.child(tr_str(lang, "自定义", "Custom")));
+        }
+        row.into_any_element()
+    }
+
+    /// Reusable live billing status rows shared by `SettingsPremiumSections` and `SettingsBillingSections`.
+    pub fn render_overview_status_rows(&self, rail_control: AnyElement) -> Vec<AnyElement> {
+        let pal = self.palette;
+        let ob = pal.openbot_palette();
+        let lang = &self.language_id;
+        let balance_display = format_usd_micros(self.credit_balance_micros);
+        vec![
+            settings_static_row(
+                tr_str(lang, "工作区额度余额", "Workspace Credit Balance"),
+                Some(tr_str(
+                    lang,
+                    "来自 /api/v1/billing/summary 的实时工作区余额",
+                    "Live workspace balance synced from /api/v1/billing/summary",
+                )),
                 div()
-                    .px(px(12.0))
-                    .py(px(7.0))
-                    .rounded(px(8.0))
-                    .bg(if self.custom_topup_mode {
-                        ob.surface_light()
-                    } else {
-                        ob.bg_control()
-                    })
-                    .text_size(px(pal.scaled_px(12.5)))
+                    .text_size(px(pal.scaled_px(14.0)))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(if self.custom_topup_mode {
-                        ob.text_on_light()
+                    .text_color(ob.text_primary())
+                    .child(balance_display),
+                pal,
+            ),
+            settings_static_row(
+                tr_str(lang, "超额用量 (Extra Usage)", "Extra Usage Overflow"),
+                Some(tr_str(
+                    lang,
+                    "Go 窗口满载时自动使用预充额度续跑",
+                    "Overflow seamlessly to prepaid credits when Go windows reach 100%",
+                )),
+                div()
+                    .text_size(px(pal.scaled_px(12.0)))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(if self.extra_usage_enabled {
+                        ob.success()
                     } else {
-                        ob.text_primary()
+                        ob.text_muted()
                     })
-                    .cursor_pointer()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.custom_topup_mode = true;
-                            if this.custom_topup_input.is_empty() {
-                                this.custom_topup_input = "25".to_string();
-                            }
-                            cx.notify();
-                        }),
-                    )
-                    .child(tr_str(lang, "自定义", "Custom")),
-            );
+                    .child(if self.extra_usage_enabled {
+                        tr_str(lang, "已开启", "Enabled")
+                    } else {
+                        tr_str(lang, "已关闭", "Disabled")
+                    }),
+                pal,
+            ),
+            settings_static_row(
+                tr_str(lang, "支付方式", "Payment Rail"),
+                None,
+                rail_control,
+                pal,
+            ),
+        ]
+    }
+
+    fn render_inline_input(
+        &self,
+        field: BillingInputField,
+        value: &str,
+        placeholder: &str,
+        width_px: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let pal = self.palette;
+        let ob = pal.openbot_palette();
+        let is_focused = self.active_field == field;
+        let preedit = if is_focused {
+            self.ime_preedit.as_deref()
+        } else {
+            None
+        };
+        div()
+            .w(px(width_px))
+            .h(px(30.0))
+            .px(px(10.0))
+            .rounded(px(7.0))
+            .bg(ob.bg_control())
+            .border_1()
+            .border_color(if is_focused {
+                ob.text_primary()
+            } else {
+                ob.border_hairline()
+            })
+            .cursor_text()
+            .flex()
+            .items_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    this.active_field = field;
+                    if field == BillingInputField::CustomTopUp {
+                        this.custom_topup_mode = true;
+                    }
+                    crate::components::ui::notify_caret_activity();
+                    cx.notify();
+                }),
+            )
+            .child(crate::components::ui::render_unified_single_line_input(
+                value,
+                preedit,
+                placeholder,
+                is_focused,
+                false,
+                false,
+                12.0,
+                crate::components::ui::ImeAnchorKey::SettingsField,
+                &pal,
+            ))
+            .into_any_element()
+    }
+
+    fn render_credits_and_topup(&self, cx: &mut Context<Self>) -> AnyElement {
+        let pal = self.palette;
+        let ob = pal.openbot_palette();
+        let lang = &self.language_id;
+        let balance_text = format_usd_micros(self.credit_balance_micros);
+        let fee_preview = self.topup_fee_preview();
+
+        let preset_buttons = self.render_topup_presets_with(
+            cx,
+            true,
+            |this, amt, cx| {
+                let _ = this.select_topup_preset(amt);
+                this.active_field = BillingInputField::None;
+                cx.notify();
+            },
+            Some(|this: &mut Self, cx: &mut Context<Self>| {
+                this.custom_topup_mode = true;
+                if this.custom_topup_input.is_empty() {
+                    this.custom_topup_input = "25".to_string();
+                }
+                this.active_field = BillingInputField::CustomTopUp;
+                cx.notify();
+            }),
+        );
 
         let fee_caption = match fee_preview {
             Ok((sub, fee, total)) => format!(
@@ -1347,50 +1655,70 @@ impl SettingsBillingSections {
             Err(err) => err,
         };
 
-        settings_group_card(
-            pal,
-            vec![
-                settings_static_row(
-                    tr_str(lang, "工作区额度余额", "Workspace Credit Balance"),
-                    Some(&fee_caption),
-                    div()
-                        .text_size(px(pal.scaled_px(18.0)))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(ob.text_primary())
-                        .child(balance_text),
-                    pal,
-                ),
+        let mut rows = vec![
+            settings_static_row(
+                tr_str(lang, "工作区额度余额", "Workspace Credit Balance"),
+                Some(&fee_caption),
                 div()
-                    .w_full()
-                    .px(px(pal.scaled_px(16.0)))
-                    .py(px(pal.scaled_px(12.0)))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.0))
-                    .child(preset_buttons)
-                    .child(
-                        div()
-                            .px(px(14.0))
-                            .py(px(8.0))
-                            .rounded(px(8.0))
-                            .bg(ob.surface_light())
-                            .text_size(px(pal.scaled_px(12.5)))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(ob.text_on_light())
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.launch_credits_checkout(cx);
-                                }),
-                            )
-                            .child(tr_str(lang, "充值额度", "Top Up Credits")),
-                    )
-                    .into_any_element(),
-            ],
-        )
+                    .text_size(px(pal.scaled_px(18.0)))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(ob.text_primary())
+                    .child(balance_text),
+                pal,
+            ),
+            div()
+                .w_full()
+                .px(px(pal.scaled_px(16.0)))
+                .py(px(pal.scaled_px(12.0)))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(preset_buttons)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .when(self.custom_topup_mode, |el| {
+                            el.child(self.render_inline_input(
+                                BillingInputField::CustomTopUp,
+                                &self.custom_topup_input,
+                                "USD (e.g. 25)",
+                                110.0,
+                                cx,
+                            ))
+                        })
+                        .child(
+                            div()
+                                .px(px(14.0))
+                                .py(px(8.0))
+                                .rounded(px(8.0))
+                                .bg(ob.surface_light())
+                                .text_size(px(pal.scaled_px(12.5)))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ob.text_on_light())
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.launch_credits_checkout(cx);
+                                    }),
+                                )
+                                .child(tr_str(lang, "充值额度", "Top Up Credits")),
+                        ),
+                )
+                .into_any_element(),
+        ];
+        rows.push(settings_static_row(
+            tr_str(lang, "支付通道", "Payment Rail"),
+            None,
+            self.render_rail_selector(cx),
+            pal,
+        ));
+        settings_group_card(pal, rows)
     }
 
     fn render_toggles_and_redeem(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1420,6 +1748,37 @@ impl SettingsBillingSections {
                     tr_str(lang, "已关闭", "Disabled")
                 })
         };
+
+        let redeem_controls = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .child(self.render_inline_input(
+                BillingInputField::RedeemCode,
+                &self.redeem_code_input,
+                tr_str(lang, "输入兑换码", "Enter redeem code"),
+                156.0,
+                cx,
+            ))
+            .child(
+                div()
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .rounded(px(8.0))
+                    .bg(ob.bg_control())
+                    .text_size(px(pal.scaled_px(12.0)))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(ob.text_primary())
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.submit_redeem_code(cx);
+                        }),
+                    )
+                    .child(tr_str(lang, "提交兑换", "Redeem")),
+            );
 
         settings_group_card(
             pal,
@@ -1472,22 +1831,7 @@ impl SettingsBillingSections {
                             .as_deref()
                             .unwrap_or(tr_str(lang, "兑换方案天数或预充额度", "Apply promo or gift code for plan days or credits")),
                     ),
-                    div()
-                        .px(px(12.0))
-                        .py(px(6.0))
-                        .rounded(px(8.0))
-                        .bg(ob.bg_control())
-                        .text_size(px(pal.scaled_px(12.0)))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(ob.text_primary())
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.submit_redeem_code(cx);
-                            }),
-                        )
-                        .child(tr_str(lang, "提交兑换", "Redeem")),
+                    redeem_controls,
                     pal,
                 ),
             ],
@@ -1642,6 +1986,61 @@ impl SettingsBillingSections {
             );
         }
 
+        let key_create_controls = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(self.render_inline_input(
+                BillingInputField::NewKeyName,
+                &self.new_key_name,
+                tr_str(lang, "密钥名称", "Key name"),
+                130.0,
+                cx,
+            ))
+            .child(
+                div()
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .rounded(px(7.0))
+                    .bg(ob.bg_control())
+                    .text_size(px(pal.scaled_px(11.5)))
+                    .text_color(ob.text_primary())
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.new_key_account_kind = match this.new_key_account_kind {
+                                ApiKeyAccountKind::Personal => ApiKeyAccountKind::ServiceAccount,
+                                ApiKeyAccountKind::ServiceAccount => ApiKeyAccountKind::Personal,
+                            };
+                            cx.notify();
+                        }),
+                    )
+                    .child(match self.new_key_account_kind {
+                        ApiKeyAccountKind::Personal => tr_str(lang, "个人", "Personal"),
+                        ApiKeyAccountKind::ServiceAccount => tr_str(lang, "服务账号", "Service"),
+                    }),
+            )
+            .child(
+                div()
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .rounded(px(8.0))
+                    .bg(ob.surface_light())
+                    .text_size(px(pal.scaled_px(12.0)))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(ob.text_on_light())
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.submit_create_api_key(cx);
+                        }),
+                    )
+                    .child(tr_str(lang, "+ 创建密钥", "+ Create Key")),
+            );
+
         rows.push(settings_static_row(
             tr_str(lang, "创建工作区 API Key (fb_sk_*)", "Create Scoped API Key (fb_sk_*)"),
             Some(match (self.new_key_account_kind, self.new_key_permission) {
@@ -1664,22 +2063,7 @@ impl SettingsBillingSections {
                     "Service Account · ReadOnly"
                 }
             }),
-            div()
-                .px(px(12.0))
-                .py(px(6.0))
-                .rounded(px(8.0))
-                .bg(ob.surface_light())
-                .text_size(px(pal.scaled_px(12.0)))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(ob.text_on_light())
-                .cursor_pointer()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.submit_create_api_key(cx);
-                    }),
-                )
-                .child(tr_str(lang, "+ 创建密钥", "+ Create Key")),
+            key_create_controls,
             pal,
         ));
 
@@ -1742,6 +2126,37 @@ impl SettingsBillingSections {
         let lang = &self.language_id;
         let mut rows: Vec<AnyElement> = Vec::new();
 
+        let budget_create_controls = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(self.render_inline_input(
+                BillingInputField::NewBudgetLimit,
+                &self.new_budget_limit_input,
+                "USD (50)",
+                84.0,
+                cx,
+            ))
+            .child(
+                div()
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .rounded(px(8.0))
+                    .bg(ob.surface_light())
+                    .text_size(px(pal.scaled_px(12.0)))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(ob.text_on_light())
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.submit_create_budget(cx);
+                        }),
+                    )
+                    .child(tr_str(lang, "+ 添加预算", "+ Add Budget")),
+            );
+
         rows.push(settings_static_row(
             tr_str(lang, "工作区月度预算策略", "Workspace Monthly Budgets"),
             Some(tr_str(
@@ -1749,22 +2164,7 @@ impl SettingsBillingSections {
                 "按成员/服务账号/模型集合配置月度 USD 限额（最严格规则生效）",
                 "Enforce monthly USD caps across workspace, members, or service accounts (strictest wins)",
             )),
-            div()
-                .px(px(12.0))
-                .py(px(6.0))
-                .rounded(px(8.0))
-                .bg(ob.surface_light())
-                .text_size(px(pal.scaled_px(12.0)))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(ob.text_on_light())
-                .cursor_pointer()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.submit_create_budget(cx);
-                    }),
-                )
-                .child(tr_str(lang, "+ 添加预算", "+ Add Budget")),
+            budget_create_controls,
             pal,
         ));
 
@@ -1828,6 +2228,102 @@ impl SettingsBillingSections {
 
         settings_group_card(pal, rows)
     }
+
+    fn render_tab_switcher_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let pal = self.palette;
+        let ob = pal.openbot_palette();
+        let lang = &self.language_id;
+        let hover_ctrl = ob.bg_control_hover();
+        let tabs = [
+            (BillingCenterTab::Plans, tr_str(lang, "订阅方案", "Plans")),
+            (
+                BillingCenterTab::CreditsAndInvoices,
+                tr_str(lang, "额度与账单", "Credits & Invoices"),
+            ),
+            (
+                BillingCenterTab::KeysAndBudgets,
+                tr_str(lang, "API 密钥与预算", "API Keys & Budgets"),
+            ),
+        ];
+
+        div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .p(px(3.0))
+                    .rounded(px(10.0))
+                    .bg(ob.bg_control())
+                    .border_1()
+                    .border_color(ob.border_hairline())
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(3.0))
+                    .children(tabs.into_iter().map(|(tab, label)| {
+                        let active = self.active_tab == tab;
+                        div()
+                            .id(SharedString::from(format!("billing-center-tab-{tab:?}")))
+                            .cursor_pointer()
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .rounded(px(7.0))
+                            .when(active, |el| el.bg(ob.surface_light()))
+                            .when(!active, |el| el.hover(move |s| s.bg(hover_ctrl)))
+                            .text_size(px(pal.scaled_px(12.5)))
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if active {
+                                ob.text_on_light()
+                            } else {
+                                ob.text_secondary()
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.set_tab(tab);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(label)
+                    })),
+            )
+            .child(
+                div()
+                    .id("billing-center-open-usage-btn")
+                    .cursor_pointer()
+                    .px(px(12.0))
+                    .py(px(6.5))
+                    .rounded(px(8.0))
+                    .bg(ob.bg_control())
+                    .border_1()
+                    .border_color(ob.border_strong_hairline())
+                    .hover(move |s| s.bg(hover_ctrl))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .text_size(px(pal.scaled_px(12.0)))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(ob.text_primary())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.request_open_usage_dialog(cx);
+                        }),
+                    )
+                    .child(tg_icon_rgba(IconName::Poll, 13.0, ob.text_muted()))
+                    .child(tr_str(lang, "实时用量与配额", "Usage & Quotas")),
+            )
+            .into_any_element()
+    }
 }
 
 impl Render for SettingsBillingSections {
@@ -1850,7 +2346,60 @@ impl Render for SettingsBillingSections {
                 div()
                     .flex()
                     .flex_row()
+                    .items_center()
                     .gap(px(8.0))
+                    .when(self.selected_plan == BillingPlanId::GoTeam, |el| {
+                        let seats = self.team_seat_count;
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.0))
+                                .px(px(8.0))
+                                .py(px(5.0))
+                                .rounded(px(8.0))
+                                .bg(ob.bg_control())
+                                .child(
+                                    div()
+                                        .cursor_pointer()
+                                        .px(px(5.0))
+                                        .text_size(px(pal.scaled_px(12.0)))
+                                        .text_color(ob.text_primary())
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                let next = this.team_seat_count.saturating_sub(1);
+                                                this.set_team_seat_count(next);
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child("-"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(pal.scaled_px(11.5)))
+                                        .text_color(ob.text_secondary())
+                                        .child(format!("{seats} {}", tr_str(&lang, "席位", "seats"))),
+                                )
+                                .child(
+                                    div()
+                                        .cursor_pointer()
+                                        .px(px(5.0))
+                                        .text_size(px(pal.scaled_px(12.0)))
+                                        .text_color(ob.text_primary())
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                let next = this.team_seat_count.saturating_add(1);
+                                                this.set_team_seat_count(next);
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child("+"),
+                                ),
+                        )
+                    })
                     .child(
                         div()
                             .px(px(12.0))
@@ -1885,6 +2434,25 @@ impl Render for SettingsBillingSections {
                             )
                             .child(tr_str(&lang, "导出 CSV", "Export CSV")),
                     )
+                    .when(self.current_plan.is_go_plan(), |el| {
+                        el.child(
+                            div()
+                                .px(px(10.0))
+                                .py(px(7.0))
+                                .rounded(px(8.0))
+                                .bg(ob.bg_control())
+                                .text_size(px(pal.scaled_px(12.0)))
+                                .text_color(ob.danger())
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.cancel_subscription_at_period_end(cx);
+                                    }),
+                                )
+                                .child(tr_str(&lang, "到期取消", "Cancel")),
+                        )
+                    })
                     .child(
                         div()
                             .px(px(14.0))
@@ -1905,7 +2473,7 @@ impl Render for SettingsBillingSections {
                     ),
             );
 
-        let mut root = settings_container(pal);
+        let mut root = settings_container(pal).child(self.render_tab_switcher_bar(cx));
 
         if let Some(ref err) = self.validation_error {
             root = root.child(
@@ -1935,56 +2503,66 @@ impl Render for SettingsBillingSections {
             );
         }
 
-        root = root
-            .child(settings_section_block(
-                tr_str(&lang, "Fabushi AI 订阅方案", "Fabushi Subscription Plans"),
-                Some(tr_str(
-                    &lang,
-                    "Free / Go / Go Plus / Go Teams，支持 Stripe、支付宝与微信支付",
-                    "Free / Go / Go Plus / Go Teams via Stripe, Alipay, or WeChat Pay",
+        root = match self.active_tab {
+            BillingCenterTab::Plans => root
+                .child(settings_section_block(
+                    tr_str(&lang, "Fabushi AI 订阅方案", "Fabushi Subscription Plans"),
+                    Some(tr_str(
+                        &lang,
+                        "Free / Go / Go Plus / Go Teams，支持 Stripe、支付宝与微信支付",
+                        "Free / Go / Go Plus / Go Teams via Stripe, Alipay, or WeChat Pay",
+                    )),
+                    pal,
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .child(self.render_plan_cards(cx))
+                        .child(header_actions),
+                ))
+                .child(settings_section_block(
+                    tr_str(&lang, "自动化与兑换设置", "Billing Controls & Redeem"),
+                    None,
+                    pal,
+                    self.render_toggles_and_redeem(cx),
                 )),
-                pal,
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .child(self.render_plan_cards(cx))
-                    .child(header_actions),
-            ))
-            .child(settings_section_block(
-                tr_str(&lang, "预充额度与充值", "Credit Balance & Top-Up"),
-                Some(tr_str(
-                    &lang,
-                    "支持 $10 / $50 / $100 或自定义金额充值，零负余额保护",
-                    "Top up $10 / $50 / $100 or a custom amount with zero-negative-balance protection",
+            BillingCenterTab::CreditsAndInvoices => root
+                .child(settings_section_block(
+                    tr_str(&lang, "预充额度与充值", "Credit Balance & Top-Up"),
+                    Some(tr_str(
+                        &lang,
+                        "支持 $10 / $50 / $100 或自定义金额充值，零负余额保护",
+                        "Top up $10 / $50 / $100 or a custom amount with zero-negative-balance protection",
+                    )),
+                    pal,
+                    self.render_credits_and_topup(cx),
+                ))
+                .child(settings_section_block(
+                    tr_str(&lang, "自动化与兑换设置", "Billing Controls & Redeem"),
+                    None,
+                    pal,
+                    self.render_toggles_and_redeem(cx),
+                ))
+                .child(settings_section_block(
+                    tr_str(&lang, "账单与收据", "Invoices & Receipts"),
+                    None,
+                    pal,
+                    self.render_invoices(cx),
                 )),
-                pal,
-                self.render_credits_and_topup(cx),
-            ))
-            .child(settings_section_block(
-                tr_str(&lang, "自动化与兑换设置", "Billing Controls & Redeem"),
-                None,
-                pal,
-                self.render_toggles_and_redeem(cx),
-            ))
-            .child(settings_section_block(
-                tr_str(&lang, "账单与收据", "Invoices & Receipts"),
-                None,
-                pal,
-                self.render_invoices(cx),
-            ))
-            .child(settings_section_block(
-                tr_str(&lang, "API 密钥管理 (fb_sk_*)", "Scoped API Keys (fb_sk_*)"),
-                None,
-                pal,
-                self.render_api_keys_section(cx),
-            ))
-            .child(settings_section_block(
-                tr_str(&lang, "工作区月度预算", "Workspace Budgets"),
-                None,
-                pal,
-                self.render_budgets_section(cx),
-            ));
+            BillingCenterTab::KeysAndBudgets => root
+                .child(settings_section_block(
+                    tr_str(&lang, "API 密钥管理 (fb_sk_*)", "Scoped API Keys (fb_sk_*)"),
+                    None,
+                    pal,
+                    self.render_api_keys_section(cx),
+                ))
+                .child(settings_section_block(
+                    tr_str(&lang, "工作区月度预算", "Workspace Budgets"),
+                    None,
+                    pal,
+                    self.render_budgets_section(cx),
+                )),
+        };
 
         root.into_any_element()
     }
@@ -2059,5 +2637,28 @@ mod tests {
         s.set_team_seat_count(3);
         let req = s.build_subscription_checkout_request().unwrap();
         assert_eq!(req.seat_count, Some(3));
+    }
+
+    #[std::prelude::v1::test]
+    fn billing_tabs_and_inline_field_inputs_work_cleanly() {
+        let mut s = SettingsBillingSections::new();
+        assert_eq!(s.active_tab, BillingCenterTab::Plans);
+        s.set_tab(BillingCenterTab::CreditsAndInvoices);
+        assert_eq!(s.active_tab, BillingCenterTab::CreditsAndInvoices);
+
+        s.active_field = BillingInputField::CustomTopUp;
+        s.push_field_text("35.50");
+        assert!(s.custom_topup_mode);
+        assert_eq!(s.active_field_text().as_deref(), Some("35.50"));
+        assert_eq!(s.resolved_topup_micros().unwrap(), 35_500_000);
+
+        s.active_field = BillingInputField::RedeemCode;
+        s.push_field_text("FABUSHI-GO-30");
+        assert_eq!(s.redeem_code_input, "FABUSHI-GO-30");
+        s.backspace_field_text();
+        assert_eq!(s.redeem_code_input, "FABUSHI-GO-3");
+
+        s.set_tab(BillingCenterTab::KeysAndBudgets);
+        assert_eq!(s.active_field, BillingInputField::None);
     }
 }

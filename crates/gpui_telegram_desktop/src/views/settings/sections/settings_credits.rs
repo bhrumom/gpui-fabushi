@@ -9,7 +9,7 @@ use crate::i18n::tr_str;
 use crate::theme::assets::{tg_icon_rgba, IconName};
 use crate::theme::palette::{TdesktopThemeMode, TdesktopThemePalette};
 use crate::views::settings::sections::settings_billing::{
-    format_usd_micros, SettingsBillingSections, TOPUP_PRESETS_MICROS,
+    format_usd_micros, SettingsBillingSections,
 };
 use crate::views::settings::settings_theme_ui::{
     settings_action_row_desc, settings_card, settings_container, settings_empty_state,
@@ -137,7 +137,7 @@ impl SettingsCreditsSections {
             0,
             StarsTransaction {
                 id: format!("tx_{}", self.transactions.len() + 1),
-                title: tr_str(lang, "星币充值", "Credits Top-Up").into(),
+                title: tr_str(lang, "额度充值", "Credits Top-Up").into(),
                 date: tr_str(lang, "刚刚", "Just now").into(),
                 amount: amount as i64,
                 is_outgoing: false,
@@ -218,28 +218,17 @@ impl Render for SettingsCreditsSections {
             settings_group_card(pal, rows)
         };
 
-        let preset_row = div().flex().flex_row().gap(px(8.0)).children(
-            TOPUP_PRESETS_MICROS.into_iter().map(|amt_micros| {
+        // Delegate top-up preset buttons directly to canonical `SettingsBillingSections` helpers.
+        let preset_row = self.billing.render_topup_presets_with(
+            cx,
+            false,
+            |this, amt_micros, cx| {
                 let cents = (amt_micros / 10_000) as u64;
-                div()
-                    .px(px(12.0))
-                    .py(px(7.0))
-                    .rounded(px(8.0))
-                    .bg(ob.bg_control())
-                    .text_size(px(pal.scaled_px(12.5)))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(ob.text_primary())
-                    .cursor_pointer()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            let _ = this.billing.select_topup_preset(amt_micros);
-                            this.topup(cents);
-                            cx.notify();
-                        }),
-                    )
-                    .child(format!("+ {}", format_usd_micros(amt_micros)))
-            }),
+                let _ = this.billing.select_topup_preset(amt_micros);
+                this.topup(cents);
+                cx.notify();
+            },
+            Option::<fn(&mut Self, &mut Context<Self>)>::None,
         );
 
         settings_container(pal)

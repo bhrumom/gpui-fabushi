@@ -163,7 +163,11 @@ impl ConnectProviderModal {
                                     .text_size(px(16.0))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(ob.text_primary())
-                                    .child(tr_str(lang, "连接 AI 服务商", "Connect Provider")),
+                                    .child(tr_str(
+                                        lang,
+                                        "连接 Fabushi 与 AI 服务商",
+                                        "Connect Fabushi & AI Providers",
+                                    )),
                             ),
                     )
                     .child(

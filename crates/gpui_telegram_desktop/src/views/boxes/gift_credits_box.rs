@@ -120,7 +120,7 @@ impl Render for GiftCreditsBox {
                         .text_size(px(18.0))
                         .font_weight(FontWeight::BOLD)
                         .text_color(rgb(0x1F2937))
-                        .child("Gift Telegram Stars"),
+                        .child("Gift Fabushi Credits"),
                 ),
         );
 

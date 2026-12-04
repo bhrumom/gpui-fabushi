@@ -289,7 +289,7 @@ impl ConversationStage {
                 title: "Cloud Agent Workspace Subscription".to_string(),
                 description: "Pro tier compute access with 60fps WebRTC screen streaming".to_string(),
                 amount_stars: 250,
-                currency: "Telegram Stars".to_string(),
+                currency: "Fabushi Credits".to_string(),
                 status: InvoiceStatus::Paid,
                 receipt_id: Some("TG-STARS-948123".to_string()),
             },
@@ -441,7 +441,7 @@ impl ConversationStage {
             MessageItemModel {
                 id: 501,
                 sender_id: 5,
-                sender_name: "Telegram Announcements".to_string(),
+                sender_name: "Fabushi Announcements".to_string(),
                 avatar_initials: "📢".to_string(),
                 avatar_color: 0xE67E22,
                 direction: MessageDirection::Incoming,
@@ -450,7 +450,7 @@ impl ConversationStage {
                 reply_to: None,
                 reactions: vec![ReactionItem { emoji: "❤️".to_string(), count: 128, user_reacted: true }],
                 content: MessageContent::Text {
-                    text: "Welcome to GPUI Telegram Desktop 1.0! Featuring 120fps Metal rendering, Full-Duplex Talk Mode, and Remote Computer Workbench.".to_string(),
+                    text: "Welcome to Fabushi Desktop 1.0! Featuring 120fps Metal rendering, Full-Duplex Talk Mode, and Remote Computer Workbench.".to_string(),
                     is_edited: false,
                 },
                 bot_keyboard: None,

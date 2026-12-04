@@ -831,13 +831,24 @@ impl InspectorAiModelCatalog {
             String::new()
         } else if let Some(sub) = active_sub {
             sub.label
+                .trim()
                 .strip_prefix("Magpie ")
-                .unwrap_or(&sub.label)
+                .unwrap_or(sub.label.trim())
                 .trim_end_matches(" (Magpie)")
+                .trim_end_matches(" (OpenCode CLI)")
+                .trim_end_matches("(OpenCode CLI)")
                 .trim()
                 .to_string()
         } else if let Some(prov) = active_prov.filter(|p| !p.name.trim().is_empty()) {
-            prov.name.trim().to_string()
+            let trimmed = prov.name.trim();
+            trimmed
+                .strip_prefix("Magpie ")
+                .unwrap_or(trimmed)
+                .trim_end_matches(" (Magpie)")
+                .trim_end_matches(" (OpenCode CLI)")
+                .trim_end_matches("(OpenCode CLI)")
+                .trim()
+                .to_string()
         } else if !active_provider_id.is_empty() && active_provider_id != "local_hermes" {
             active_provider_id.clone()
         } else {

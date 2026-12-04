@@ -26,7 +26,7 @@ impl InfoProfileBadgeProfile {
     pub fn new(kind: PeerBadgeKind) -> Self {
         let tooltip = match kind {
             PeerBadgeKind::Verified => "Verified account",
-            PeerBadgeKind::Premium => "Telegram Premium subscriber",
+            PeerBadgeKind::Premium => "Fabushi Go subscriber",
             PeerBadgeKind::BotVerification => "Verified bot",
             PeerBadgeKind::Scam => "Warning: Scam account",
             PeerBadgeKind::Fake => "Warning: Impersonator / Fake",

@@ -495,8 +495,8 @@ impl ConnectProviderModal {
                             .text_color(ob.text_primary())
                             .child(tr_str(
                                 lang,
-                                "导入 magpie://import 链接或 OpenCode auth.json",
-                                "Import magpie://import link or OpenCode auth.json",
+                                "导入 Fabushi 凭据 JSON (兼容 OpenCode 格式) 或 magpie://import 链接",
+                                "Import Fabushi Credentials JSON (OpenCode compat) or magpie://import link",
                             )),
                     )
                     .child(self.render_text_box(
@@ -567,7 +567,11 @@ impl ConnectProviderModal {
                                             this.export_credentials_to_clipboard(cx);
                                         }),
                                     )
-                                    .child(tr_str(lang, "导出 JSON", "Export JSON")),
+                                    .child(tr_str(
+                                        lang,
+                                        "导出 Fabushi 凭据 JSON (兼容 OpenCode 格式)",
+                                        "Export Fabushi JSON (OpenCode compat)",
+                                    )),
                             ),
                     ),
             )

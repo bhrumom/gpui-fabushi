@@ -17,7 +17,7 @@ impl MenuSponsored {
     pub fn menu_actions(&self) -> Vec<&'static str> {
         let mut actions = vec!["What are sponsored messages?", "Report this ad"];
         if !self.is_premium {
-            actions.push("Hide ads with Telegram Premium");
+            actions.push("Hide ads with Fabushi Go");
         }
         actions
     }

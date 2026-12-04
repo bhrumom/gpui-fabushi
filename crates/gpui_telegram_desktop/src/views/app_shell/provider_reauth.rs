@@ -79,7 +79,7 @@ pub struct ProviderRecoveryPresentation {
     pub subscription_kind: Option<SubscriptionKind>,
 }
 
-/// Infers `SubscriptionKind` from a provider/subscription ID or kind/icon hint.
+/// Infers `SubscriptionKind` from a provider/subscription/integration ID or kind/icon hint.
 pub fn infer_subscription_kind(
     provider_id: &str,
     kind_or_icon: Option<&str>,
@@ -89,17 +89,35 @@ pub fn infer_subscription_kind(
         if lower.is_empty() {
             continue;
         }
+        if lower == "fabushi"
+            || lower.starts_with("fabushi:")
+            || lower.contains("fabushi_cloud")
+            || lower.contains("fabushi-cloud")
+            || lower.contains("fabushi_go")
+            || lower.contains("fabushi-go")
+        {
+            return Some(SubscriptionKind::FabushiCloud);
+        }
+        if lower == "opencode-go"
+            || lower == "opencode_go"
+            || lower.starts_with("opencode-go:")
+            || lower.starts_with("opencode_go:")
+        {
+            return Some(SubscriptionKind::OpenCodeGo);
+        }
         if lower.contains("google_vertex")
             || lower.contains("google-vertex")
             || lower.contains("vertex")
         {
             return Some(SubscriptionKind::GoogleVertex);
         }
-        if lower.contains("codex") || lower == "chatgpt" {
+        if lower.contains("codex") || lower == "chatgpt" || lower == "openai" {
             return Some(SubscriptionKind::CodexChatGpt);
         }
         if lower.contains("claude_code")
             || lower == "claude"
+            || lower == "claude-agent"
+            || lower == "anthropic"
             || lower.starts_with("claude:")
             || lower.starts_with("claude_acct:")
         {
@@ -115,12 +133,16 @@ pub fn infer_subscription_kind(
         {
             return Some(SubscriptionKind::GeminiCodeAssist);
         }
-        if lower.contains("antigravity") {
+        if lower.contains("antigravity")
+            || lower == "google-ai-plan"
+            || lower == "google_ai_plan"
+        {
             return Some(SubscriptionKind::Antigravity);
         }
         if lower.contains("grok_supergrok")
             || lower.contains("supergrok")
             || lower == "grok"
+            || lower == "xai"
             || lower.starts_with("grok:")
             || lower.starts_with("grok_acct:")
         {
@@ -1810,6 +1832,12 @@ mod tests {
             native_integration_for_subscription_kind(SubscriptionKind::FabushiCloud),
             ("fabushi", "device")
         );
+        assert_eq!(infer_subscription_kind("fabushi", None), Some(SubscriptionKind::FabushiCloud));
+        assert_eq!(infer_subscription_kind("opencode-go", None), Some(SubscriptionKind::OpenCodeGo));
+        assert_eq!(infer_subscription_kind("openai", None), Some(SubscriptionKind::CodexChatGpt));
+        assert_eq!(infer_subscription_kind("anthropic", None), Some(SubscriptionKind::ClaudeCode));
+        assert_eq!(infer_subscription_kind("google-ai-plan", None), Some(SubscriptionKind::Antigravity));
+        assert_eq!(infer_subscription_kind("xai", None), Some(SubscriptionKind::GrokSuperGrok));
 
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
         rt.block_on(async {

@@ -469,7 +469,10 @@ impl AppShell {
                 self.apply_theme_selection(next, None, None, cx);
             }
             MainMenuCommand::WalletAndStars => {
-                self.navigate_settings_to(SettingsSectionType::Credits, cx);
+                self.open_billing_center(
+                    crate::views::settings::sections::BillingCenterTab::CreditsAndInvoices,
+                    cx,
+                );
             }
             MainMenuCommand::ExportData => {
                 let active_chat = resolve_active_target_chat_id(

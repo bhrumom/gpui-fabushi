@@ -291,11 +291,11 @@ impl SettingsSearch {
     }
 
     pub fn init_search_index(&mut self) {
-        let rows: [(&str, &str, SettingsSectionType, &str, &[&str]); 24] = [
+        let rows: [(&str, &str, SettingsSectionType, &str, &[&str]); 23] = [
             ("ai_providers_magpie", "Providers", SettingsSectionType::AiProviders, "Settings > Providers", &["ai", "magpie", "provider", "providers", "subscription", "model", "api", "key", "deepseek", "kimi", "moonshot", "zhipu", "glm", "qwen", "openai", "chatgpt", "anthropic", "claude", "gemini", "grok", "opencode", "cursor", "cline", "ollama", "codex", "masking", "routing", "服务商", "供应商", "模型", "订阅", "密钥", "脱敏", "路由"]),
             ("browser_settings", "Browser", SettingsSectionType::Browser, "Settings > Browser", &["browser", "chromium", "cef", "engine", "cookies", "import", "history", "permissions", "search", "links", "浏览器", "引擎", "导入", "历史", "权限", "搜索引擎", "链接"]),
             ("account_name", "Edit Name", SettingsSectionType::Information, "Account > Edit Profile", &["first", "last", "name", "profile", "编辑资料", "姓名", "昵称", "个人资料", "手机号", "phone"]),
-            ("account_username", "Username", SettingsSectionType::Information, "Account > Edit Profile", &["username", "handle", "t.me", "用户名", "账号"]),
+            ("account_username", "Username", SettingsSectionType::Information, "Account > Edit Profile", &["username", "handle", "用户名", "账号"]),
             ("account_bio", "Bio", SettingsSectionType::Information, "Account > Edit Profile", &["bio", "about", "status", "简介", "签名", "个人简介"]),
             ("notif_sounds", "Notifications & Sounds", SettingsSectionType::Notifications, "Settings > Notifications", &["sound", "alert", "ringtone", "quiet", "badge", "通知", "声音", "消息提醒", "免打扰", "角标"]),
             ("privacy_2fa", "Two-Step Verification", SettingsSectionType::PrivacySecurity, "Settings > Privacy", &["password", "2fa", "security", "cloud", "privacy", "隐私", "安全", "两步验证", "云密码"]),
@@ -311,8 +311,7 @@ impl SettingsSearch {
             ("storage_cache", "Local Storage & Cache", SettingsSectionType::LocalStorage, "Settings > Advanced > Storage", &["cache", "storage", "disk", "clear", "本地存储", "缓存", "清理", "磁盘空间"]),
             ("power_saving", "Power Saving & Battery", SettingsSectionType::PowerSaving, "Settings > Advanced > Power Saving", &["power", "battery", "autoplay", "animation", "省电", "电池", "自动播放", "动画"]),
             ("shortcuts_keys", "Keyboard Shortcuts", SettingsSectionType::Shortcuts, "Settings > Shortcuts", &["shortcut", "hotkey", "keyboard", "快捷键", "热键", "键盘"]),
-            ("stars_balance", "Stars Balance", SettingsSectionType::Credits, "Settings > Stars", &["stars", "credits", "balance", "topup", "wallet", "星币", "余额", "充值", "钱包"]),
-            ("premium_features", "Premium", SettingsSectionType::Premium, "Settings > Premium", &["premium", "4gb", "speed", "subscription", "会员", "高级会员", "订阅", "特权"]),
+            ("fabushi_billing", "Subscription & Billing", SettingsSectionType::Billing, "Account > Subscription & Billing", &["billing", "premium", "subscription", "plans", "go", "go plus", "go teams", "credits", "balance", "topup", "wallet", "invoice", "receipt", "api key", "fb_sk", "budget", "redeem", "auto-recharge", "extra usage", "stars", "订阅", "账单", "会员", "高级会员", "额度", "余额", "充值", "钱包", "发票", "密钥", "预算", "兑换码", "星币"]),
             ("calls_device", "Call Audio & Video Settings", SettingsSectionType::Calls, "Settings > Calls", &["microphone", "mic", "speakers", "camera", "volume", "p2p", "通话", "音视频", "麦克风", "扬声器", "摄像头"]),
             ("business_tools", "Business Tools", SettingsSectionType::Business, "Settings > Business", &["business", "hours", "greeting", "quick reply", "商业", "企业", "快捷回复", "营业时间"]),
             ("lang_picker", "Language", SettingsSectionType::Language, "Settings > Language", &["language", "english", "chinese", "locale", "语言", "中文", "英文", "多语言"]),
@@ -350,8 +349,7 @@ impl SettingsSearch {
             "storage_cache" => ("本地存储与缓存清理", "设置 > 高级设置 > 本地存储"),
             "power_saving" => ("省电模式与动画控制", "设置 > 高级设置 > 省电模式"),
             "shortcuts_keys" => ("键盘快捷键", "设置 > 快捷键"),
-            "stars_balance" => ("星币余额与充值", "设置 > 星币"),
-            "premium_features" => ("高级会员 (Premium)", "设置 > 高级会员"),
+            "fabushi_billing" => ("订阅与账单", "账号 > 订阅与账单"),
             "calls_device" => ("音视频通话与设备设置", "设置 > 通话设置"),
             "business_tools" => ("商业版工具", "设置 > 商业版"),
             "lang_picker" => ("界面语言 (Language)", "设置 > 语言"),
@@ -538,7 +536,7 @@ impl Render for SettingsSearch {
                             ("privacy", tr_str(&lang, "隐私", "privacy")),
                             ("theme", tr_str(&lang, "主题", "theme")),
                             ("storage", tr_str(&lang, "存储", "storage")),
-                            ("stars", tr_str(&lang, "账单", "billing")),
+                            ("billing", tr_str(&lang, "订阅与账单", "billing")),
                             ("mic", tr_str(&lang, "通话", "mic")),
                             ("language", tr_str(&lang, "语言", "language")),
                         ]

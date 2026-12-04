@@ -42,14 +42,15 @@ impl MultiAccountState {
         }
     }
 
-    /// Returns credentials filtered by optional `integration_id`, sorted with active first then newest.
+    /// Returns credentials filtered by optional `integration_id` (matching canonical provider
+    /// family aliases like `codex` <-> `openai`/`chatgpt`), sorted with active first then newest.
     pub fn accounts_for_integration(&self, integration_id: Option<&str>) -> Vec<&CredentialSummaryDto> {
         let mut items: Vec<&CredentialSummaryDto> = self
             .credentials
             .iter()
             .filter(|c| match integration_id {
                 Some(target) if !target.trim().is_empty() => {
-                    c.integration_id.eq_ignore_ascii_case(target.trim())
+                    super::catalog::integration_matches_builtin(&c.integration_id, target)
                 }
                 _ => true,
             })
@@ -269,12 +270,15 @@ pub fn normalize_wellknown_url_input(raw: &str) -> Result<String, String> {
     Ok(normalized)
 }
 
-/// Parses a `magpie://import?...` deep-link, OpenCode `auth export` JSON, or legacy `auth.json`
-/// into a validated [`ImportPayloadPreview`] ready for live backend submission.
+/// Parses a `magpie://import?...` deep-link, Fabushi credentials export JSON (OpenCode compat),
+/// or legacy `auth.json` into a validated [`ImportPayloadPreview`] ready for live backend submission.
 pub fn parse_import_input(raw: &str) -> Result<ImportPayloadPreview, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err("Paste a magpie://import link or OpenCode auth.json payload".to_string());
+        return Err(
+            "Paste a magpie://import link or Fabushi credentials JSON (OpenCode auth.json compat)"
+                .to_string(),
+        );
     }
 
     if trimmed.starts_with("magpie://import")
@@ -293,7 +297,7 @@ pub fn parse_import_input(raw: &str) -> Result<ImportPayloadPreview, String> {
 
     if let Some(arr) = parsed.get("credentials").and_then(Value::as_array) {
         return Ok(ImportPayloadPreview::OpenCodeCredentialsJson {
-            format_label: "OpenCode Export JSON",
+            format_label: "Fabushi Credentials JSON (OpenCode compat)",
             credential_count: arr.len(),
             payload: parsed,
         });
@@ -301,10 +305,10 @@ pub fn parse_import_input(raw: &str) -> Result<ImportPayloadPreview, String> {
 
     let legacy = parse_legacy_opencode_auth_json(trimmed).map_err(|e| e.to_string())?;
     if legacy.is_empty() {
-        return Err("No valid credentials found in auth.json payload".to_string());
+        return Err("No valid credentials found in Fabushi / OpenCode JSON payload".to_string());
     }
     Ok(ImportPayloadPreview::OpenCodeCredentialsJson {
-        format_label: "Legacy auth.json",
+        format_label: "Fabushi 凭据 JSON (兼容 OpenCode 格式)",
         credential_count: legacy.len(),
         payload: parsed,
     })

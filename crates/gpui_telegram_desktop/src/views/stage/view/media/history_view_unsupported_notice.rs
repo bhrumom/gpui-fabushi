@@ -19,11 +19,11 @@ pub const K_UNSUPPORTED_TITLE: &str = "Unsupported Message";
 /// Default notice explanatory body text.
 /// Upstream: `history_view_unsupported_notice.cpp:L35` (`tr::lng_unsupported_message_text`)
 pub const K_UNSUPPORTED_TEXT: &str =
-    "This message is not supported on your version of Telegram Desktop. Please update the app to view it.";
+    "This message is not supported on your version of Fabushi Desktop. Please update the app to view it.";
 
 /// Default update button label.
 /// Upstream: `history_view_unsupported_notice.cpp:L36` (`tr::lng_unsupported_message_update`)
-pub const K_UNSUPPORTED_BUTTON_TEXT: &str = "Update Telegram";
+pub const K_UNSUPPORTED_BUTTON_TEXT: &str = "Update Fabushi";
 
 /// Authentic GPUI View for unsupported message notice in chat history.
 /// Upstream: `history_view_unsupported_notice.h:L15-L46`, `history_view_unsupported_notice.cpp:L30-L124`

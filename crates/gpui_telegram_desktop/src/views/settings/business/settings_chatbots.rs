@@ -68,11 +68,11 @@ impl SettingsChatbotsBusiness {
         self.permissions ^= flag;
         if self.has_permission(flag) {
             if (flag & (PERM_TRANSFER_GIFTS | PERM_SELL_GIFTS)) != 0 && self.has_permission(PERM_TRANSFER_STARS) {
-                self.warning_alert = Some("This bot can transfer gifts and spend Telegram Stars on your behalf.".into());
+                self.warning_alert = Some("This bot can transfer gifts and spend Fabushi Credits on your behalf.".into());
             } else if (flag & (PERM_TRANSFER_GIFTS | PERM_SELL_GIFTS)) != 0 {
                 self.warning_alert = Some("This bot will be allowed to transfer or sell your collectible gifts.".into());
             } else if flag == PERM_TRANSFER_STARS {
-                self.warning_alert = Some("This bot will be allowed to transfer Telegram Stars from your balance.".into());
+                self.warning_alert = Some("This bot will be allowed to transfer Fabushi Credits from your balance.".into());
             } else if flag == PERM_EDIT_USERNAME {
                 self.warning_alert = Some("This bot will be allowed to modify your account username.".into());
             } else {
@@ -232,7 +232,7 @@ impl Render for SettingsChatbotsBusiness {
                         .child(make_perm_row("Reply to Messages", (perms & PERM_REPLY_MESSAGES) != 0, PERM_REPLY_MESSAGES, cx))
                         .child(make_perm_row("Transfer Gifts", (perms & PERM_TRANSFER_GIFTS) != 0, PERM_TRANSFER_GIFTS, cx))
                         .child(make_perm_row("Sell Gifts", (perms & PERM_SELL_GIFTS) != 0, PERM_SELL_GIFTS, cx))
-                        .child(make_perm_row("Transfer Telegram Stars", (perms & PERM_TRANSFER_STARS) != 0, PERM_TRANSFER_STARS, cx))
+                        .child(make_perm_row("Transfer Fabushi Credits", (perms & PERM_TRANSFER_STARS) != 0, PERM_TRANSFER_STARS, cx))
                         .child(make_perm_row("Edit Username", (perms & PERM_EDIT_USERNAME) != 0, PERM_EDIT_USERNAME, cx)),
                 )
             })

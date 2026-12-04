@@ -36,7 +36,7 @@ impl PhoneBannedBox {
     pub fn build_support_mailto(&self) -> String {
         let subject = format!("Banned phone number: {}", self.phone_number);
         let body = format!(
-            "I'm trying to use my mobile phone number: {}\nBut Telegram says it's banned. Please help.\n\nApp version: {}\nOS version: {}\nLocale: {}",
+            "I'm trying to use my mobile phone number: {}\nBut Fabushi says it's banned. Please help.\n\nApp version: {}\nOS version: {}\nLocale: {}",
             self.phone_number, self.app_version, self.os_version, self.locale
         );
         let encode = |s: &str| -> String {
@@ -89,7 +89,7 @@ impl Render for PhoneBannedBox {
                     .text_size(px(13.0))
                     .text_color(rgb(0x333333))
                     .child(format!(
-                        "This phone number ({}) is banned. If you believe this is a mistake, you can contact Telegram support.",
+                        "This phone number ({}) is banned. If you believe this is a mistake, you can contact Fabushi support.",
                         self.phone_number
                     )),
             )
@@ -100,7 +100,7 @@ impl Render for PhoneBannedBox {
                     .mt(px(12.0))
                     .text_size(px(12.0))
                     .text_color(rgb(0x1976D2))
-                    .child("Help / Contact Support via Email (login@stel.com)"),
+                    .child("Help / Contact Fabushi Support via Email"),
             )
     }
 }

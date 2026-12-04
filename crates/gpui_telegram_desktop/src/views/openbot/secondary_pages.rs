@@ -6597,17 +6597,15 @@ pub fn render_credits_wallet_interactive<V: 'static>(
 
     let wallet_subline = if state.pending_hold_credits > 0 {
         if lang_id.starts_with("zh") {
-            format!("待结算冻结: {} 积分", state.pending_hold_credits)
+            format!("待结算冻结: {} 额度", state.pending_hold_credits)
         } else {
             format!("Pending hold: {} credits", state.pending_hold_credits)
         }
-    } else if state.wallet_ton_balance > 0.0 {
-        format!("{:.2} TON", state.wallet_ton_balance)
     } else {
         tr_str(
             lang_id,
-            "余额与交易实时同步自账户钱包",
-            "Live balance synced from account wallet",
+            "余额与账单流水实时同步自 Fabushi 计费中心 (/api/v1/billing/summary)",
+            "Live balance synced from Fabushi Billing Center (/api/v1/billing/summary)",
         )
         .to_string()
     };
@@ -6624,7 +6622,7 @@ pub fn render_credits_wallet_interactive<V: 'static>(
                 .text_size(px(20.0))
                 .font_weight(FontWeight::BOLD)
                 .text_color(text_pri)
-                .child(tr_str(lang_id, "积分与钱包", "Credits")),
+                .child(tr_str(lang_id, "Fabushi 额度与账单", "Fabushi Workspace Credits")),
         )
         .child(
             div()
@@ -6645,7 +6643,7 @@ pub fn render_credits_wallet_interactive<V: 'static>(
                             div()
                                 .text_size(px(12.0))
                                 .text_color(text_muted)
-                                .child(tr_str(lang_id, "当前余额", "Balance")),
+                                .child(tr_str(lang_id, "工作区可用额度", "Available Credits")),
                         )
                         .child(
                             div()
@@ -6653,7 +6651,7 @@ pub fn render_credits_wallet_interactive<V: 'static>(
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(text_pri)
                                 .child(if lang_id.starts_with("zh") {
-                                    format!("{} 积分", state.wallet_balance_credits)
+                                    format!("{} 额度", state.wallet_balance_credits)
                                 } else {
                                     format!("{} credits", state.wallet_balance_credits)
                                 }),
@@ -6682,7 +6680,7 @@ pub fn render_credits_wallet_interactive<V: 'static>(
                                         on_action(this, UsageAndCreditsUiAction::BuyCredits, cx);
                                     }),
                                 )
-                                .child(tr_str(lang_id, "购买积分", "Buy Credits")),
+                                .child(tr_str(lang_id, "充值额度", "Top Up Credits")),
                         )
                         .child(
                             div()
@@ -6702,7 +6700,7 @@ pub fn render_credits_wallet_interactive<V: 'static>(
                                         on_action(this, UsageAndCreditsUiAction::MoveCredits, cx);
                                     }),
                                 )
-                                .child(tr_str(lang_id, "管理钱包", "Manage Wallet")),
+                                .child(tr_str(lang_id, "打开账单中心", "Open Billing Center")),
                         ),
                 ),
         );

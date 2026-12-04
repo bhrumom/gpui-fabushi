@@ -276,7 +276,7 @@ fn test_materialize_all_22_settings_sections() {
 
     // 2. SettingsInformationSections
     let info = SettingsInformationSections::new();
-    assert_eq!(info.first_name, "Pavel");
+    assert_eq!(info.first_name, "Fabushi");
     assert!(info.bio_limit() >= 70);
 
     // 3. SettingsNotificationsSections

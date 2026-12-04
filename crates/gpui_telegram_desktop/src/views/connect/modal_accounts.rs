@@ -324,8 +324,8 @@ impl ConnectProviderModal {
                             "{} ({})",
                             tr_str(
                                 &this.language_id,
-                                "已复制 OpenCode 凭据 JSON 到剪贴板",
-                                "Copied OpenCode credentials JSON to clipboard"
+                                "已复制 Fabushi 凭据 JSON (兼容 OpenCode 格式) 到剪贴板",
+                                "Copied Fabushi Credentials JSON (OpenCode compat) to clipboard"
                             ),
                             exported.credentials.len()
                         ));

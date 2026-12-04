@@ -53,7 +53,7 @@ impl SupportPreload {
         self.add_snippet(
             "/welcome",
             "Welcome greeting",
-            "Hello! Thank you for contacting Telegram Support. How may we assist you today?",
+            "Hello! Thank you for contacting Fabushi Support. How may we assist you today?",
             &["greeting", "general"],
         );
         self.add_snippet(
@@ -65,7 +65,7 @@ impl SupportPreload {
         self.add_snippet(
             "/passcode",
             "Local passcode reset",
-            "For security reasons, Telegram cannot recover a forgotten local application passcode. You must log out or reinstall the app to reset it.",
+            "For security reasons, Fabushi cannot recover a forgotten local application passcode. You must log out or reinstall the app to reset it.",
             &["security", "passcode"],
         );
         self.add_snippet(

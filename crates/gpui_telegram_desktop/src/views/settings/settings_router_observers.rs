@@ -9,14 +9,14 @@ use crate::views::settings::sections::{
     settings_notifications::BadgeCountType,
     settings_notifications_reactions::ReactionsNotifySource,
     SettingsActiveSessionsSections, SettingsAdvancedSections, SettingsAiProvidersSections,
-    SettingsBlockedPeersSections, SettingsBrowserEvent, SettingsBrowserSections,
-    SettingsBusinessSections, SettingsCallsSections, SettingsChatSections,
+    SettingsBillingSections, SettingsBlockedPeersSections, SettingsBrowserEvent,
+    SettingsBrowserSections, SettingsBusinessSections, SettingsCallsSections, SettingsChatSections,
     SettingsComputersSections, SettingsCreditsSections, SettingsFoldersSections,
     SettingsGlobalTtlSections, SettingsInformationSections, SettingsLocalPasscodeSections,
     SettingsLocalStorageSections, SettingsMainSections, SettingsNotificationsReactionsSections,
     SettingsNotificationsSections, SettingsNotificationsTypeSections, SettingsPasskeysSections,
     SettingsPremiumSections, SettingsPrivacySecuritySections, SettingsShortcutsSections,
-    SettingsWebsitesSections,
+    SettingsWebsitesSections, BillingCenterEvent,
 };
 use crate::views::settings::settings_power_saving::SettingsPowerSaving;
 use crate::views::settings::settings_search::SettingsSearch;
@@ -875,6 +875,80 @@ impl SettingsRouter {
         .detach();
     }
 
+    /// Subscribes to the unified Fabushi Subscription & Billing Center (`SettingsBillingSections`)
+    /// and forwards clipboard, toast, live Usage Dialog, and server-verified summary updates.
+    pub(super) fn observe_billing(
+        ent: &Entity<SettingsBillingSections>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.observe(
+            ent,
+            |router: &mut SettingsRouter,
+             sb: Entity<SettingsBillingSections>,
+             cx: &mut Context<SettingsRouter>| {
+                let events = sb.update(cx, |s, _| s.drain_pending_events());
+                router.sync_active_input_key(cx);
+                for ev in events {
+                    match ev {
+                        BillingCenterEvent::SummaryUpdated {
+                            plan_tier,
+                            credit_balance_micros,
+                            extra_usage_enabled,
+                        } => {
+                            let is_paid = plan_tier.is_go_plan();
+                            if let Some(sm) = router.settings_main.clone() {
+                                sm.update(cx, |m, mcx| {
+                                    m.profile.is_premium = is_paid;
+                                    mcx.notify();
+                                });
+                            }
+                            if let Some(si) = router.settings_information.clone() {
+                                si.update(cx, |info, icx| {
+                                    info.is_premium = is_paid;
+                                    icx.notify();
+                                });
+                            }
+                            cx.emit(SettingsRouterEvent::BillingSummaryUpdated {
+                                is_paid,
+                                credit_balance_micros,
+                                extra_usage_enabled,
+                            });
+                        }
+                        BillingCenterEvent::CheckoutCreated {
+                            order_id, rail, ..
+                        } => {
+                            let msg = if router.is_chinese_locale {
+                                format!("已创建订单 {order_id}（{rail}），请在浏览器中完成支付")
+                            } else {
+                                format!("Checkout order {order_id} ({rail}) created")
+                            };
+                            cx.emit(SettingsRouterEvent::ShowToast(msg));
+                        }
+                        BillingCenterEvent::PortalOpened(_) => {
+                            let msg = tr_str(
+                                router.lang_id,
+                                "已在浏览器中打开账单门户",
+                                "Opened self-service Billing Portal",
+                            )
+                            .to_string();
+                            cx.emit(SettingsRouterEvent::ShowToast(msg));
+                        }
+                        BillingCenterEvent::CopyToClipboard(txt) => {
+                            cx.emit(SettingsRouterEvent::CopyClipboard(txt));
+                        }
+                        BillingCenterEvent::Toast(msg) => {
+                            cx.emit(SettingsRouterEvent::ShowToast(msg));
+                        }
+                        BillingCenterEvent::OpenUsageDialog => {
+                            cx.emit(SettingsRouterEvent::OpenUsageDialog);
+                        }
+                    }
+                }
+            },
+        )
+        .detach();
+    }
+
     /// Subscribes to live Fabushi credit top-up, billing center events, and withdrawal requests.
     pub(super) fn observe_credits(
         ent: &Entity<SettingsCreditsSections>,
@@ -898,11 +972,14 @@ impl SettingsRouter {
                 }
                 for ev in billing_events {
                     match ev {
-                        crate::views::settings::sections::BillingCenterEvent::CopyToClipboard(txt) => {
+                        BillingCenterEvent::CopyToClipboard(txt) => {
                             cx.emit(SettingsRouterEvent::CopyClipboard(txt));
                         }
-                        crate::views::settings::sections::BillingCenterEvent::Toast(msg) => {
+                        BillingCenterEvent::Toast(msg) => {
                             cx.emit(SettingsRouterEvent::ShowToast(msg));
+                        }
+                        BillingCenterEvent::OpenUsageDialog => {
+                            cx.emit(SettingsRouterEvent::OpenUsageDialog);
                         }
                         _ => {}
                     }

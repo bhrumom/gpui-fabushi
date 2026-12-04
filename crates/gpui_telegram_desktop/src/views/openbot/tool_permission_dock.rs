@@ -100,6 +100,20 @@ impl UpgradedToolPermissionRequest {
         }
     }
 
+    /// Upgrades a [`PendingToolApproval`] by inferring `can_save` and `required` safety flags
+    /// from its `policy_tier` and `risk_level` so stage & studio callers share one policy floor.
+    pub fn from_pending_inferred(base: PendingToolApproval, session_id: impl Into<String>) -> Self {
+        let risk = base.risk_level.trim();
+        let is_blocked = matches!(base.policy_tier, ToolApprovalPolicyTier::Blocked);
+        let can_save = !is_blocked
+            && !risk.eq_ignore_ascii_case("ephemeral")
+            && !risk.eq_ignore_ascii_case("no_save");
+        let required = is_blocked
+            || risk.eq_ignore_ascii_case("critical")
+            || risk.eq_ignore_ascii_case("required");
+        Self::from_pending(base, session_id, can_save, required)
+    }
+
     /// Evaluates whether `⇧⌘A` Auto-Accept may approve this request without user interaction.
     ///
     /// Strictly enforces the non-bypassable `required == true` floor and `Blocked` policy tier.
@@ -485,6 +499,59 @@ impl OpenBotToolPermissionDock {
         !self.pending_permissions.is_empty() || !self.pending_forms.is_empty()
     }
 
+    /// Steps backward through pending permission requests (wrapping around).
+    pub fn step_prev(&mut self) {
+        let len = self.pending_permissions.len();
+        if len <= 1 {
+            self.current_permission_index = 0;
+            return;
+        }
+        self.current_permission_index = if self.current_permission_index == 0 {
+            len - 1
+        } else {
+            self.current_permission_index - 1
+        };
+    }
+
+    /// Steps forward through pending permission requests (wrapping around).
+    pub fn step_next(&mut self) {
+        let len = self.pending_permissions.len();
+        if len <= 1 {
+            self.current_permission_index = 0;
+            return;
+        }
+        self.current_permission_index = (self.current_permission_index + 1) % len;
+    }
+
+    /// Replaces the pending permission queue from canonical [`PendingToolApproval`] entries
+    /// (zero duplicate approval vectors across stage & studio).
+    pub fn sync_pending_approvals(
+        &mut self,
+        requests: Vec<PendingToolApproval>,
+    ) -> Vec<RoutedWrite<ControlLanePayload>> {
+        self.pending_permissions.clear();
+        let mut auto_writes = Vec::new();
+        for base in requests {
+            let upgraded =
+                UpgradedToolPermissionRequest::from_pending_inferred(base, self.project_id.clone());
+            if let Some(w) = self.push_permission(upgraded) {
+                auto_writes.push(w);
+            }
+        }
+        self.clamp_permission_index();
+        auto_writes
+    }
+
+    /// Enqueues a [`PendingToolApproval`] through the unified upgraded permission pipeline.
+    pub fn push_pending_approval(
+        &mut self,
+        req: PendingToolApproval,
+    ) -> Option<RoutedWrite<ControlLanePayload>> {
+        let upgraded =
+            UpgradedToolPermissionRequest::from_pending_inferred(req, self.project_id.clone());
+        self.push_permission(upgraded)
+    }
+
     fn clamp_permission_index(&mut self) {
         if self.pending_permissions.is_empty() {
             self.current_permission_index = 0;
@@ -590,73 +657,131 @@ impl OpenBotToolPermissionDock {
     }
 }
 
-impl Render for OpenBotToolPermissionDock {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let pal = self.palette;
-        let ob = pal.openbot_palette();
-        let lang = self.language_id.clone();
-        let is_dark = pal.mode.is_dark();
-        let auto_accept_on = self.auto_accept;
-        let (_, _, warn_fg) = TdesktopThemePalette::bot_hue_colors("yellow", is_dark);
-        let (once_bg, _, _) = TdesktopThemePalette::bot_hue_colors("blue", is_dark);
-        let (_, always_bg, always_fg) = TdesktopThemePalette::bot_hue_colors("green", is_dark);
-        let (_, deny_bg, deny_fg) = TdesktopThemePalette::bot_hue_colors("red", is_dark);
+/// Callbacks wired into [`render_upgraded_permission_dock_inline`] so both
+/// `conversation_stage.rs` (`ToolPermissionDock`) and standalone `OpenBotToolPermissionDock`
+/// share ONE unified renderer with zero duplicated UI.
+pub struct UpgradedDockCallbacks<V: 'static> {
+    pub on_prev: std::rc::Rc<dyn Fn(&mut V, &mut Context<V>)>,
+    pub on_next: std::rc::Rc<dyn Fn(&mut V, &mut Context<V>)>,
+    pub on_decide: std::rc::Rc<dyn Fn(&mut V, String, PermissionReplyKind, &mut Context<V>)>,
+    pub on_toggle_auto_accept: Option<std::rc::Rc<dyn Fn(&mut V, &mut Context<V>)>>,
+    pub on_toggle_guidance: Option<std::rc::Rc<dyn Fn(&mut V, &mut Context<V>)>>,
+    pub on_reject_guidance: Option<std::rc::Rc<dyn Fn(&mut V, String, &mut Context<V>)>>,
+    pub on_submit_form: Option<std::rc::Rc<dyn Fn(&mut V, &mut Context<V>)>>,
+    pub on_cancel_form: Option<std::rc::Rc<dyn Fn(&mut V, &mut Context<V>)>>,
+}
 
-        let auto_accept_pill = div()
-            .id("fabushi-auto-accept-toggle")
-            .cursor_pointer()
-            .px(px(8.0))
-            .py(px(3.0))
-            .rounded_full()
-            .bg(if auto_accept_on {
-                rgb(always_bg)
-            } else {
-                ob.bg_control()
-            })
-            .border_1()
-            .border_color(if auto_accept_on {
-                TdesktopThemePalette::rgba_with_alpha(always_fg, 0.35)
-            } else {
-                ob.border_hairline()
-            })
-            .text_size(px(11.0))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(if auto_accept_on {
-                rgb(always_fg)
-            } else {
-                ob.text_secondary()
-            })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    let writes = this.toggle_auto_accept();
-                    for w in writes {
-                        cx.emit(ToolPermissionDockEvent::Dispatched(w));
-                    }
-                    cx.emit(ToolPermissionDockEvent::AutoAcceptToggled {
-                        project_id: this.project_id.clone(),
-                        enabled: this.auto_accept,
-                    });
-                    cx.notify();
-                }),
-            )
-            .child(if auto_accept_on {
-                tr_str(&lang, "自动批准 已开启 (⇧⌘A)", "Auto-Accept ON (⇧⌘A)")
-            } else {
-                tr_str(&lang, "自动批准 (⇧⌘A)", "Auto-Accept (⇧⌘A)")
-            });
+fn render_auto_accept_pill<V: 'static>(
+    auto_accept_on: bool,
+    pal: &TdesktopThemePalette,
+    lang: &str,
+    on_toggle: Option<std::rc::Rc<dyn Fn(&mut V, &mut Context<V>)>>,
+    cx: &mut Context<V>,
+) -> AnyElement {
+    let ob = pal.openbot_palette();
+    let is_dark = pal.mode.is_dark();
+    let (_, always_bg, always_fg) = TdesktopThemePalette::bot_hue_colors("green", is_dark);
 
-        if let Some(req) = self.active_permission().cloned() {
-            let can_save = req.can_save;
-            let is_required = req.required;
-            let req_id_once = req.base.id.clone();
-            let req_id_always = req.base.id.clone();
-            let req_id_deny = req.base.id.clone();
-            let req_id_guide = req.base.id.clone();
-            let guidance_open = self.reject_guidance_open;
-            let guidance_preview = self.guidance_draft.clone();
+    let mut pill = div()
+        .id("fabushi-auto-accept-toggle")
+        .px(px(8.0))
+        .py(px(3.0))
+        .rounded_full()
+        .bg(if auto_accept_on {
+            rgb(always_bg)
+        } else {
+            ob.bg_control()
+        })
+        .border_1()
+        .border_color(if auto_accept_on {
+            TdesktopThemePalette::rgba_with_alpha(always_fg, 0.35)
+        } else {
+            ob.border_hairline()
+        })
+        .text_size(px(11.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(if auto_accept_on {
+            rgb(always_fg)
+        } else {
+            ob.text_secondary()
+        });
 
-            return div()
+    if let Some(cb) = on_toggle {
+        pill = pill.cursor_pointer().on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                cb(this, cx);
+            }),
+        );
+    }
+
+    pill.child(if auto_accept_on {
+        tr_str(lang, "自动批准 已开启 (⇧⌘A)", "Auto-Accept ON (⇧⌘A)")
+    } else {
+        tr_str(lang, "自动批准 (⇧⌘A)", "Auto-Accept (⇧⌘A)")
+    })
+    .into_any_element()
+}
+
+/// Single canonical upgraded Fabushi Permission & Multi-Field Form/Question dock renderer
+/// shared by `conversation_stage.rs` (`components::tool_permission_dock`) and
+/// `views::openbot::tool_permission_dock::OpenBotToolPermissionDock`.
+pub fn render_upgraded_permission_dock_inline<V: 'static>(
+    dock: &OpenBotToolPermissionDock,
+    pal: &TdesktopThemePalette,
+    lang: &str,
+    cx: &mut Context<V>,
+    callbacks: UpgradedDockCallbacks<V>,
+) -> Option<AnyElement> {
+    let ob = pal.openbot_palette();
+    let is_dark = pal.mode.is_dark();
+    let (_, _, warn_fg) = TdesktopThemePalette::bot_hue_colors("yellow", is_dark);
+    let (once_bg, _, _) = TdesktopThemePalette::bot_hue_colors("blue", is_dark);
+    let (_, always_bg, always_fg) = TdesktopThemePalette::bot_hue_colors("green", is_dark);
+    let (_, deny_bg, deny_fg) = TdesktopThemePalette::bot_hue_colors("red", is_dark);
+    let row_hover = pal.row_hover_rgba();
+
+    let auto_accept_pill = render_auto_accept_pill(
+        dock.auto_accept,
+        pal,
+        lang,
+        callbacks.on_toggle_auto_accept.clone(),
+        cx,
+    );
+
+    if let Some(req) = dock.active_permission().cloned() {
+        let total = dock.pending_permissions.len();
+        let idx = dock.current_permission_index.min(total.saturating_sub(1));
+        let (_, tier_pill_bg, tier_pill_fg) =
+            TdesktopThemePalette::bot_hue_colors(req.base.policy_tier.hue_name(), is_dark);
+        let tier_label = req.base.policy_tier.label(lang);
+        let can_save = req.can_save;
+        let is_required = req.required;
+        let target_text = req.base.effective_target().to_string();
+        let cwd_text = req.base.cwd.trim().to_string();
+        let summary_text = req.base.summary.trim().to_string();
+        let risk_text = req.base.risk_level.trim().to_string();
+        let req_id_once = req.base.id.clone();
+        let req_id_always = req.base.id.clone();
+        let req_id_deny = req.base.id.clone();
+        let req_id_guide = req.base.id.clone();
+        let req_id_guide_fallback = req.base.id.clone();
+        let guidance_open = dock.reject_guidance_open;
+        let guidance_preview = dock.guidance_draft.clone();
+
+        let cb_prev = callbacks.on_prev.clone();
+        let cb_next = callbacks.on_next.clone();
+        let cb_once = callbacks.on_decide.clone();
+        let cb_always = callbacks.on_decide.clone();
+        let cb_deny = callbacks.on_decide.clone();
+        let cb_guide_fallback = callbacks.on_decide.clone();
+        let cb_toggle_guidance = callbacks.on_toggle_guidance.clone();
+        let cb_reject_guidance = callbacks.on_reject_guidance.clone();
+        let cb_reject_guidance_send = callbacks.on_reject_guidance.clone();
+
+        return Some(
+            div()
                 .id("fabushi-permission-dock-card")
                 .w_full()
                 .max_w(px(740.0))
@@ -665,6 +790,10 @@ impl Render for OpenBotToolPermissionDock {
                 .bg(rgb(pal.card_bg))
                 .border_1()
                 .border_color(pal.hairline_border_rgba())
+                .when(is_dark, |el| {
+                    el.border_t_1()
+                        .border_color(pal.specular_top_highlight_rgba())
+                })
                 .shadow(pal.popover_shadows())
                 .flex()
                 .flex_col()
@@ -681,13 +810,25 @@ impl Render for OpenBotToolPermissionDock {
                                 .flex()
                                 .items_center()
                                 .gap(px(6.0))
+                                .min_w(px(0.0))
                                 .child(tg_icon(IconName::TerminalMcp, 15.0, warn_fg))
                                 .child(
                                     div()
                                         .text_size(px(13.0))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(pal.text_primary))
-                                        .child(tr_str(&lang, "需要批准", "Needs Approval")),
+                                        .child(tr_str(lang, "需要批准", "Needs Approval")),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(7.0))
+                                        .py(px(1.5))
+                                        .rounded_full()
+                                        .bg(rgb(tier_pill_bg))
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(tier_pill_fg))
+                                        .child(tier_label),
                                 )
                                 .when(is_required, |el| {
                                     el.child(
@@ -699,11 +840,74 @@ impl Render for OpenBotToolPermissionDock {
                                             .text_size(px(10.5))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(deny_fg))
-                                            .child(tr_str(&lang, "强制确认", "Required")),
+                                            .child(tr_str(lang, "强制确认", "Required")),
                                     )
                                 }),
                         )
-                        .child(auto_accept_pill),
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .flex_shrink_0()
+                                .when(total > 1, |row| {
+                                    row.child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .id("tool-perm-prev-btn")
+                                                    .cursor_pointer()
+                                                    .px(px(7.0))
+                                                    .py(px(2.5))
+                                                    .rounded(px(7.0))
+                                                    .hover(move |s| s.bg(row_hover))
+                                                    .text_size(px(11.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(pal.text_secondary))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            cb_prev(this, cx);
+                                                        }),
+                                                    )
+                                                    .child(tr_str(lang, "上一个审批", "Prev")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px(px(4.0))
+                                                    .text_size(px(11.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(pal.text_secondary))
+                                                    .child(format!("{} / {}", idx + 1, total)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("tool-perm-next-btn")
+                                                    .cursor_pointer()
+                                                    .px(px(7.0))
+                                                    .py(px(2.5))
+                                                    .rounded(px(7.0))
+                                                    .hover(move |s| s.bg(row_hover))
+                                                    .text_size(px(11.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(pal.text_secondary))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            cb_next(this, cx);
+                                                        }),
+                                                    )
+                                                    .child(tr_str(lang, "下一个审批", "Next")),
+                                            ),
+                                    )
+                                })
+                                .child(auto_accept_pill),
+                        ),
                 )
                 .child(
                     div()
@@ -719,11 +923,54 @@ impl Render for OpenBotToolPermissionDock {
                         .gap(px(4.0))
                         .child(
                             div()
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(pal.text_primary))
-                                .child(req.base.tool_name.clone()),
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(pal.text_primary))
+                                        .truncate()
+                                        .child(req.base.tool_name.clone()),
+                                )
+                                .when(!risk_text.is_empty(), |r| {
+                                    r.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_size(px(11.0))
+                                            .text_color(rgb(pal.text_secondary))
+                                            .child(if req.base.created_at.trim().is_empty() {
+                                                risk_text
+                                            } else {
+                                                format!("{} · {}", risk_text, req.base.created_at)
+                                            }),
+                                    )
+                                }),
                         )
+                        .when(!summary_text.is_empty(), |col| {
+                            col.child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(pal.text_secondary))
+                                    .child(summary_text),
+                            )
+                        })
+                        .when(!target_text.is_empty(), |col| {
+                            col.child(
+                                div()
+                                    .px(px(7.0))
+                                    .py(px(4.0))
+                                    .rounded(px(6.0))
+                                    .bg(rgb(pal.code_bg))
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(pal.code_fg))
+                                    .truncate()
+                                    .child(target_text),
+                            )
+                        })
                         .child(
                             div()
                                 .px(px(7.0))
@@ -732,12 +979,22 @@ impl Render for OpenBotToolPermissionDock {
                                 .bg(rgb(pal.code_bg))
                                 .text_size(px(11.0))
                                 .text_color(rgb(pal.code_fg))
+                                .truncate()
                                 .child(format!(
                                     "{}: {}",
-                                    tr_str(&lang, "规则预览", "Glob rule"),
+                                    tr_str(lang, "规则预览", "Glob rule"),
                                     req.pattern_preview.rule_pattern
                                 )),
-                        ),
+                        )
+                        .when(!cwd_text.is_empty(), |col| {
+                            col.child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(pal.msg_in_date_fg))
+                                    .truncate()
+                                    .child(format!("cwd: {cwd_text}")),
+                            )
+                        }),
                 )
                 .when(guidance_open, |el| {
                     el.child(
@@ -764,7 +1021,7 @@ impl Render for OpenBotToolPermissionDock {
                                     })
                                     .child(if guidance_preview.is_empty() {
                                         tr_str(
-                                            &lang,
+                                            lang,
                                             "输入拒绝原因或替代指引...",
                                             "Add inline guidance for rejection...",
                                         )
@@ -787,16 +1044,13 @@ impl Render for OpenBotToolPermissionDock {
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, _, _, cx| {
-                                            let draft = this.guidance_draft.clone();
-                                            if let Some(w) =
-                                                this.reject_with_guidance(&req_id_guide, draft)
-                                            {
-                                                cx.emit(ToolPermissionDockEvent::Dispatched(w));
+                                            cx.stop_propagation();
+                                            if let Some(ref cb) = cb_reject_guidance_send {
+                                                cb(this, req_id_guide.clone(), cx);
                                             }
-                                            cx.notify();
                                         }),
                                     )
-                                    .child(tr_str(&lang, "发送指引并拒绝", "Reject with Guidance")),
+                                    .child(tr_str(lang, "发送指引并拒绝", "Reject with Guidance")),
                             ),
                     )
                 })
@@ -819,12 +1073,23 @@ impl Render for OpenBotToolPermissionDock {
                                 .text_color(ob.text_secondary())
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.reject_guidance_open = !this.reject_guidance_open;
-                                        cx.notify();
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if let Some(ref toggle) = cb_toggle_guidance {
+                                            toggle(this, cx);
+                                        } else if let Some(ref rej) = cb_reject_guidance {
+                                            rej(this, req_id_guide_fallback.clone(), cx);
+                                        } else {
+                                            cb_guide_fallback(
+                                                this,
+                                                req_id_guide_fallback.clone(),
+                                                PermissionReplyKind::Deny,
+                                                cx,
+                                            );
+                                        }
                                     }),
                                 )
-                                .child(tr_str(&lang, "拒绝并指导", "Reject + Guidance")),
+                                .child(tr_str(lang, "拒绝并指导", "Reject + Guidance")),
                         )
                         .child(
                             div()
@@ -834,22 +1099,24 @@ impl Render for OpenBotToolPermissionDock {
                                 .py(px(6.0))
                                 .rounded(px(8.0))
                                 .bg(rgb(deny_bg))
+                                .border_1()
+                                .border_color(TdesktopThemePalette::rgba_with_alpha(deny_fg, 0.28))
                                 .text_size(px(12.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(deny_fg))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, _, _, cx| {
-                                        if let Some(w) = this.decide_permission(
-                                            &req_id_deny,
+                                        cx.stop_propagation();
+                                        cb_deny(
+                                            this,
+                                            req_id_deny.clone(),
                                             PermissionReplyKind::Deny,
-                                        ) {
-                                            cx.emit(ToolPermissionDockEvent::Dispatched(w));
-                                        }
-                                        cx.notify();
+                                            cx,
+                                        );
                                     }),
                                 )
-                                .child(tr_str(&lang, "拒绝", "Reject")),
+                                .child(tr_str(lang, "拒绝", "Reject")),
                         )
                         .when(can_save, |row| {
                             row.child(
@@ -860,22 +1127,26 @@ impl Render for OpenBotToolPermissionDock {
                                     .py(px(6.0))
                                     .rounded(px(8.0))
                                     .bg(rgb(always_bg))
+                                    .border_1()
+                                    .border_color(TdesktopThemePalette::rgba_with_alpha(
+                                        always_fg, 0.28,
+                                    ))
                                     .text_size(px(12.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(always_fg))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, _, _, cx| {
-                                            if let Some(w) = this.decide_permission(
-                                                &req_id_always,
+                                            cx.stop_propagation();
+                                            cb_always(
+                                                this,
+                                                req_id_always.clone(),
                                                 PermissionReplyKind::AllowAlways,
-                                            ) {
-                                                cx.emit(ToolPermissionDockEvent::Dispatched(w));
-                                            }
-                                            cx.notify();
+                                                cx,
+                                            );
                                         }),
                                     )
-                                    .child(tr_str(&lang, "始终允许", "Always")),
+                                    .child(tr_str(lang, "始终允许", "Always")),
                             )
                         })
                         .child(
@@ -892,25 +1163,30 @@ impl Render for OpenBotToolPermissionDock {
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, _, _, cx| {
-                                        if let Some(w) = this.decide_permission(
-                                            &req_id_once,
+                                        cx.stop_propagation();
+                                        cb_once(
+                                            this,
+                                            req_id_once.clone(),
                                             PermissionReplyKind::AllowOnce,
-                                        ) {
-                                            cx.emit(ToolPermissionDockEvent::Dispatched(w));
-                                        }
-                                        cx.notify();
+                                            cx,
+                                        );
                                     }),
                                 )
-                                .child(tr_str(&lang, "允许一次", "Once")),
+                                .child(tr_str(lang, "允许一次", "Once")),
                         ),
                 )
-                .into_any_element();
-        }
+                .into_any_element(),
+        );
+    }
 
-        if let Some(form) = self.active_form().cloned() {
-            let can_submit = form.can_submit();
-            let err_msg = self.validation_error.clone();
-            return div()
+    if let Some(form) = dock.active_form().cloned() {
+        let can_submit = form.can_submit();
+        let err_msg = dock.validation_error.clone();
+        let cb_cancel = callbacks.on_cancel_form.clone();
+        let cb_submit = callbacks.on_submit_form.clone();
+
+        return Some(
+            div()
                 .id("fabushi-question-form-dock")
                 .w_full()
                 .max_w(px(740.0))
@@ -944,9 +1220,9 @@ impl Render for OpenBotToolPermissionDock {
                         FormFieldValue::Number(s) => s.clone(),
                         FormFieldValue::Boolean(b) => {
                             if *b {
-                                tr_str(&lang, "是", "Yes").to_string()
+                                tr_str(lang, "是", "Yes").to_string()
                             } else {
-                                tr_str(&lang, "否", "No").to_string()
+                                tr_str(lang, "否", "No").to_string()
                             }
                         }
                         FormFieldValue::Multi(items) => items.join(", "),
@@ -1005,14 +1281,14 @@ impl Render for OpenBotToolPermissionDock {
                                 .text_color(ob.text_secondary())
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        if let Some(w) = this.cancel_active_form() {
-                                            cx.emit(ToolPermissionDockEvent::Dispatched(w));
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if let Some(ref cb) = cb_cancel {
+                                            cb(this, cx);
                                         }
-                                        cx.notify();
                                     }),
                                 )
-                                .child(tr_str(&lang, "取消", "Cancel")),
+                                .child(tr_str(lang, "取消", "Cancel")),
                         )
                         .child(
                             div()
@@ -1035,18 +1311,101 @@ impl Render for OpenBotToolPermissionDock {
                                 })
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        if let Ok(w) = this.submit_active_form() {
-                                            cx.emit(ToolPermissionDockEvent::Dispatched(w));
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if let Some(ref cb) = cb_submit {
+                                            cb(this, cx);
                                         }
-                                        cx.notify();
                                     }),
                                 )
-                                .child(tr_str(&lang, "提交", "Submit")),
+                                .child(tr_str(lang, "提交", "Submit")),
                         ),
                 )
-                .into_any_element();
+                .into_any_element(),
+        );
+    }
+
+    None
+}
+
+impl Render for OpenBotToolPermissionDock {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let pal = self.palette;
+        let ob = pal.openbot_palette();
+        let lang = self.language_id.clone();
+
+        let callbacks = UpgradedDockCallbacks {
+            on_prev: std::rc::Rc::new(|this: &mut Self, cx: &mut Context<Self>| {
+                this.step_prev();
+                cx.notify();
+            }),
+            on_next: std::rc::Rc::new(|this: &mut Self, cx: &mut Context<Self>| {
+                this.step_next();
+                cx.notify();
+            }),
+            on_decide: std::rc::Rc::new(|this: &mut Self, req_id, kind, cx: &mut Context<Self>| {
+                if let Some(w) = this.decide_permission(&req_id, kind) {
+                    cx.emit(ToolPermissionDockEvent::Dispatched(w));
+                }
+                cx.notify();
+            }),
+            on_toggle_auto_accept: Some(std::rc::Rc::new(|this: &mut Self, cx: &mut Context<Self>| {
+                let writes = this.toggle_auto_accept();
+                for w in writes {
+                    cx.emit(ToolPermissionDockEvent::Dispatched(w));
+                }
+                cx.emit(ToolPermissionDockEvent::AutoAcceptToggled {
+                    project_id: this.project_id.clone(),
+                    enabled: this.auto_accept,
+                });
+                cx.notify();
+            })),
+            on_toggle_guidance: Some(std::rc::Rc::new(|this: &mut Self, cx: &mut Context<Self>| {
+                this.reject_guidance_open = !this.reject_guidance_open;
+                cx.notify();
+            })),
+            on_reject_guidance: Some(std::rc::Rc::new(|this: &mut Self, req_id, cx: &mut Context<Self>| {
+                let draft = this.guidance_draft.clone();
+                if let Some(w) = this.reject_with_guidance(&req_id, draft) {
+                    cx.emit(ToolPermissionDockEvent::Dispatched(w));
+                }
+                cx.notify();
+            })),
+            on_submit_form: Some(std::rc::Rc::new(|this: &mut Self, cx: &mut Context<Self>| {
+                if let Ok(w) = this.submit_active_form() {
+                    cx.emit(ToolPermissionDockEvent::Dispatched(w));
+                }
+                cx.notify();
+            })),
+            on_cancel_form: Some(std::rc::Rc::new(|this: &mut Self, cx: &mut Context<Self>| {
+                if let Some(w) = this.cancel_active_form() {
+                    cx.emit(ToolPermissionDockEvent::Dispatched(w));
+                }
+                cx.notify();
+            })),
+        };
+
+        if let Some(card) = render_upgraded_permission_dock_inline(self, &pal, &lang, cx, callbacks) {
+            return card;
         }
+
+        let auto_accept_pill = render_auto_accept_pill(
+            self.auto_accept,
+            &pal,
+            &lang,
+            Some(std::rc::Rc::new(|this: &mut Self, cx: &mut Context<Self>| {
+                let writes = this.toggle_auto_accept();
+                for w in writes {
+                    cx.emit(ToolPermissionDockEvent::Dispatched(w));
+                }
+                cx.emit(ToolPermissionDockEvent::AutoAcceptToggled {
+                    project_id: this.project_id.clone(),
+                    enabled: this.auto_accept,
+                });
+                cx.notify();
+            })),
+            cx,
+        );
 
         div()
             .id("fabushi-permission-dock-idle")

@@ -1,4 +1,8 @@
-//! Complete 1:1 Telegram Desktop (`tdesktop`) Multi-Section Settings Workspace.
+//! Legacy Compatibility Multi-Section Settings Workspace (Unmounted).
+//!
+//! Superseded in live runtime by the canonical Fabushi [`crate::views::settings::SettingsRouter`]
+//! (unified Subscription & Billing, AI Providers, and Lazy Multi-Theme Registry). Retained only
+//! for backwards-compatible integration tests with all user-facing copy unified under Fabushi.
 
 use crate::i18n::tr_str;
 use crate::theme::assets::{IconName, tg_icon};
@@ -154,9 +158,9 @@ impl Render for SettingsWorkspaceView {
             (SettingsPageId::AdvancedStorage, IconName::SettingsGear, "高级与存储", "Advanced & Storage"),
             (SettingsPageId::CallDevices, IconName::PhoneCall, "通话与音视频", "Calls"),
             (SettingsPageId::LanguageTranslate, IconName::Translate, "语言与翻译", "Language"),
-            (SettingsPageId::PremiumStars, IconName::PremiumStar, "Premium 与星币", "Premium & Stars"),
-            (SettingsPageId::TonWallet, IconName::WalletStars, "TON 钱包", "TON Wallet"),
-            (SettingsPageId::BusinessPassport, IconName::BotRobot, "商业版与 Passport", "Business & Passport"),
+            (SettingsPageId::PremiumStars, IconName::PremiumStar, "订阅与账单", "Fabushi Billing"),
+            (SettingsPageId::TonWallet, IconName::WalletStars, "额度与钱包", "Fabushi Credits"),
+            (SettingsPageId::BusinessPassport, IconName::BotRobot, "工作区与身份认证", "Workspace & Identity"),
         ];
 
         let detail = match cur_page {
@@ -177,7 +181,7 @@ impl Render for SettingsWorkspaceView {
             .child(div().w(px(264.0)).flex_shrink_0().h_full().bg(rgb(pal.dialogs_bg)).border_r_1().border_color(rgb(pal.border_fg)).flex().flex_col()
                 .child(div().h(px(52.0)).px(px(14.0)).border_b_1().border_color(rgb(pal.border_fg)).flex().items_center().justify_between()
                     .child(div().flex().items_center().gap(px(8.0)).child(tg_icon(IconName::SettingsGear, 17.0, pal.accent))
-                        .child(div().text_size(px(15.0)).font_weight(FontWeight::BOLD).text_color(rgb(pal.text_primary)).child(tr_str(&lang, "设置", "Settings").to_string())))
+                        .child(div().text_size(px(15.0)).font_weight(FontWeight::BOLD).text_color(rgb(pal.text_primary)).child(tr_str(&lang, "发布士设置", "Fabushi Settings").to_string())))
                     .child(div().cursor_pointer().px(px(8.0)).py(px(4.0)).rounded(px(6.0)).bg(rgb(pal.accent)).flex().items_center().gap(px(4.0))
                         .text_size(px(11.5)).font_weight(FontWeight::BOLD).text_color(rgb(pal.active_button_fg))
                         .on_mouse_down(MouseButton::Left, cx.listener(|this, _e, _w, cx| { this.pending_mutation = Some(SettingsMutation::CloseSettings); cx.notify(); }))
@@ -207,7 +211,11 @@ impl Render for SettingsWorkspaceView {
                             .child(div().text_size(px(13.0)).font_weight(if sel { FontWeight::BOLD } else { FontWeight::NORMAL })
                                 .text_color(rgb(if sel { pal.active_button_fg } else { pal.text_primary })).child(tr_str(&lang, z, e).to_string()))
                     }))))
-            .child(div().id("settings-right-detail-scroll").flex_1().min_w(px(0.0)).h_full().overflow_y_scroll().p(px(24.0)).child(detail))
+            .child(div().id("settings-right-detail-scroll").flex_1().min_w(px(0.0)).h_full().overflow_y_scroll().p(px(24.0)).flex().flex_col().gap(px(12.0))
+                .child(div().px(px(12.0)).py(px(8.0)).rounded(px(8.0)).bg(rgb(pal.card_bg)).border_1().border_color(rgb(pal.border_fg))
+                    .text_size(px(11.5)).text_color(rgb(pal.text_secondary))
+                    .child(tr_str(&lang, "旧版兼容视图 · 请使用发布士统一设置中心（⌘,）管理账单、AI 服务商与主题。", "Legacy compatibility view — use canonical Fabushi Settings (⌘,) for Billing, AI Providers, and Themes.")))
+                .child(detail))
             .into_any_element()
     }
 }

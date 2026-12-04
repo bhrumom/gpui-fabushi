@@ -210,7 +210,9 @@ use crate::views::app_shell::provider_reauth::{
     classify_provider_recovery, UnavailableBadgeTone,
 };
 use crate::views::connect::{
-    ConnectModalEvent, ConnectModalOpenRequest, ConnectModalTab, ConnectProviderModal,
+    builtin_id_to_primary_integration_id, integration_id_to_builtin_id, is_first_party_integration,
+    provider_icon_key, ConnectModalEvent, ConnectModalOpenRequest, ConnectModalTab,
+    ConnectProviderModal,
 };
 use crate::views::computer_workbench::render_ime_text_preview;
 use crate::views::settings::sections::openbot_providers_catalog::{
@@ -365,6 +367,8 @@ pub enum SettingsAiProvidersEvent {
         api_key: String,
         api_mode: String,
     },
+    /// Navigates directly to the unified Fabushi Subscription & Billing Center.
+    OpenBillingCenter,
 }
 
 #[derive(Debug, Clone)]
@@ -3056,7 +3060,7 @@ impl SettingsAiProvidersSections {
             )
     }
 
-    /// Returns all verified usable subscription accounts mapped to a canonical OpenBot built-in provider ID.
+    /// Returns all verified usable subscription accounts mapped to a canonical built-in provider ID.
     pub fn builtin_accounts_for(&self, builtin_id: &str) -> Vec<SubscriptionAccountDto> {
         let mut out = Vec::new();
         let mut seen = std::collections::HashSet::new();
@@ -3073,6 +3077,30 @@ impl SettingsAiProvidersSections {
         out
     }
 
+    /// Returns all `/api/v1/credentials` linked accounts mapped to a canonical built-in provider ID
+    /// (e.g. `openai`/`chatgpt` -> `codex`, `anthropic`/`claude-agent` -> `claude`, `xai` -> `grok`,
+    /// `google-ai-plan`/`google-vertex` -> `antigravity`, `fabushi` -> `fabushi`).
+    pub fn connect_credentials_for_builtin(&self, builtin_id: &str) -> Vec<&CredentialSummaryDto> {
+        self.connect_credentials
+            .iter()
+            .filter(|c| integration_id_to_builtin_id(&c.integration_id) == Some(builtin_id))
+            .collect()
+    }
+
+    /// Returns linked `/api/v1/credentials` accounts for extended or custom Well-Known integrations
+    /// that do not map to one of the built-in provider rows (e.g. GitLab Duo, AWS Bedrock, Azure,
+    /// Snowflake Cortex, Poe, or custom Well-Known orgs).
+    pub fn linked_external_only_credentials(&self) -> Vec<&CredentialSummaryDto> {
+        self.connect_credentials
+            .iter()
+            .filter(|c| {
+                integration_id_to_builtin_id(&c.integration_id)
+                    .and_then(|bid| OPENBOT_BUILTIN_PROVIDERS.iter().find(|d| d.id == bid))
+                    .is_none()
+            })
+            .collect()
+    }
+
     /// Returns all user-configured API-key / local custom endpoint providers shown under `自定义服务商`.
     pub(crate) fn custom_endpoint_providers(&self) -> Vec<MagpieProviderDto> {
         let Some(ref st) = self.state else {
@@ -3085,7 +3113,7 @@ impl SettingsAiProvidersSections {
             .collect()
     }
 
-    /// Returns the merged deduplicated model catalog for a built-in OpenBot provider.
+    /// Returns the merged deduplicated model catalog for a built-in provider.
     pub(crate) fn builtin_models_for(&self, def: &OpenBotBuiltInProviderDef) -> Vec<String> {
         let mut models = Vec::new();
         let mut seen = std::collections::HashSet::new();
@@ -3122,19 +3150,30 @@ impl SettingsAiProvidersSections {
         models
     }
 
-    /// Returns `true` if a built-in provider currently has an active local connection or API key.
+    /// Returns `true` if a built-in provider currently has an active linked integration credential,
+    /// local subscription account, server-bridged provider, or API key.
     pub fn is_builtin_connected(&self, def: &OpenBotBuiltInProviderDef) -> bool {
         if !self.provider_prefs.is_enabled(def.id) {
             return false;
         }
+        if !self.connect_credentials_for_builtin(def.id).is_empty() {
+            return true;
+        }
         if !self.builtin_accounts_for(def.id).is_empty() {
             return true;
+        }
+        if let Some(ref st) = self.state {
+            if st.providers.iter().any(|p| {
+                p.is_selectable()
+                    && p.provider_id != "local_hermes"
+                    && canonical_builtin_provider_id(&p.provider_id) == Some(def.id)
+            }) {
+                return true;
+            }
         }
         if self.provider_prefs.has_api_key(def.id) {
             return true;
         }
-        // 1:1 OpenBot: OpenCode includes free models (`opencode/big-pickle`, etc.) and is
-        // immediately connected ("在这台电脑上可用") once its runtime CLI is installed.
         if def.id == "opencode" && self.builtin_runtime_probe(def).is_ready() {
             return true;
         }
@@ -3193,18 +3232,62 @@ impl SettingsAiProvidersSections {
             _ => {}
         }
         let accounts = self.builtin_accounts_for(def.id);
-        if accounts.len() > 1 {
+        let linked_creds = self.connect_credentials_for_builtin(def.id);
+        // Deduplicate connected identities across local subscriptions and server-linked credentials
+        let mut seen_identities: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let mut first_display: Option<String> = None;
+        for a in &accounts {
+            let key = a
+                .display_email()
+                .map(|e| e.to_ascii_lowercase())
+                .unwrap_or_else(|| a.id.to_ascii_lowercase());
+            if seen_identities.insert(key) && first_display.is_none() {
+                first_display = a.display_email().map(str::to_string);
+            }
+        }
+        for c in &linked_creds {
+            let key = c
+                .email
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|e| e.to_ascii_lowercase())
+                .unwrap_or_else(|| c.credential_id.to_ascii_lowercase());
+            if seen_identities.insert(key) && first_display.is_none() {
+                first_display = c
+                    .email
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        let lbl = c.label.trim();
+                        (!lbl.is_empty()).then(|| lbl.to_string())
+                    });
+            }
+        }
+        let total_accounts = seen_identities.len();
+        if total_accounts > 1 {
             return if is_zh {
-                format!("{} 个账号", accounts.len())
+                format!("{total_accounts} 个账号")
             } else {
-                format!("{} accounts", accounts.len())
+                format!("{total_accounts} accounts")
             };
         }
-        if let Some(first) = accounts.first() {
-            if let Some(email) = first.display_email() {
-                return email.to_string();
+        if total_accounts == 1 {
+            if let Some(label) = first_display {
+                return label;
             }
             return tr_str(lang, "在这台电脑上可用", "Available on this computer").to_string();
+        }
+        if def.id == "fabushi" {
+            return tr_str(
+                lang,
+                "官方订阅 · 免配置即开即用",
+                "First-Party · Zero setup",
+            )
+            .to_string();
         }
         if def.id == "opencode" && probe.is_ready() {
             return tr_str(lang, "在这台电脑上可用", "Available on this computer").to_string();
@@ -3213,6 +3296,11 @@ impl SettingsAiProvidersSections {
             return tr_str(lang, "API 密钥", "API key").to_string();
         }
         if def.requires_download && !probe.is_ready() {
+            if builtin_id_to_primary_integration_id(def.id).is_some() && def.supports_oauth_accounts
+            {
+                return tr_str(lang, "未连接（支持内置 OAuth）", "Not connected (native OAuth)")
+                    .to_string();
+            }
             return tr_str(lang, "未下载", "Not downloaded").to_string();
         }
         if def.id == "hermes" && self.draft_allow_local_fallback {
@@ -3306,17 +3394,208 @@ impl SettingsAiProvidersSections {
         let blue_border = TdesktopThemePalette::rgba_with_alpha(0x007CF7, 0.36);
 
         let q = self.preset_search.trim().to_ascii_lowercase();
+        let is_zh = lang.starts_with("zh");
         let custom_endpoints = self.custom_endpoint_providers();
         let has_any_runtime_update = OPENBOT_BUILTIN_PROVIDERS.iter().any(|def| {
             self.provider_prefs.is_enabled(def.id)
                 && self.runtime_probes.get(def.id).is_some_and(|p| p.has_update)
         });
 
+        let fabushi_creds = self.connect_credentials_for_builtin("fabushi");
+        let fabushi_connected = builtin_provider_def("fabushi")
+            .is_some_and(|d| self.is_builtin_connected(d));
+        let fabushi_status_line = if fabushi_creds.len() > 1 {
+            if is_zh {
+                format!(
+                    "已连接 {} 个发布士账号 · 统一计费、多模型路由与云端额度",
+                    fabushi_creds.len()
+                )
+            } else {
+                format!(
+                    "{} linked Fabushi accounts · unified billing, routing & cloud credits",
+                    fabushi_creds.len()
+                )
+            }
+        } else if let Some(first) = fabushi_creds.first() {
+            let ident = first
+                .email
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(first.label.trim());
+            if is_zh {
+                format!("官方订阅已连接 ({ident}) · 无需外部 CLI 或额外密钥")
+            } else {
+                format!("First-Party connected ({ident}) · no external CLI or extra keys needed")
+            }
+        } else if fabushi_connected {
+            tr_str(
+                lang,
+                "官方订阅已就绪 · 直接使用 Fabushi Go 方案与云端额度",
+                "First-Party ready · use your Fabushi Go plan & cloud credits",
+            )
+            .to_string()
+        } else {
+            tr_str(
+                lang,
+                "发布士官方订阅与云端额度，免配置即开即用，支持 GPT / Claude / Gemini / DeepSeek",
+                "First-party Fabushi Cloud & Go subscription — zero setup across GPT, Claude, Gemini & DeepSeek",
+            )
+            .to_string()
+        };
+
+        let fabushi_hero_card = div()
+            .id("settings-ai-fabushi-hero-card")
+            .w_full()
+            .p(px(16.0))
+            .rounded(px(SETTINGS_CARD_RADIUS_PX))
+            .bg(card_bg)
+            .border_1()
+            .border_color(TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.42))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(14.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .w(px(40.0))
+                            .h(px(40.0))
+                            .rounded(px(10.0))
+                            .bg(TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.14))
+                            .border_1()
+                            .border_color(TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.34))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(render_provider_icon("fabushi", 22.0, text_pri, true)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(15.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(text_pri)
+                                            .child("Fabushi Cloud / Go"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(7.0))
+                                            .py(px(1.5))
+                                            .rounded(px(5.0))
+                                            .bg(TdesktopThemePalette::rgba_with_alpha(
+                                                pal.accent, 0.16,
+                                            ))
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(pal.accent))
+                                            .child(tr_str(lang, "官方订阅", "First-Party")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(text_muted)
+                                    .child(fabushi_status_line),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .id("settings-ai-fabushi-connect-btn")
+                            .cursor_pointer()
+                            .h(px(32.0))
+                            .px(px(11.0))
+                            .rounded(px(8.0))
+                            .bg(bg_control)
+                            .border_1()
+                            .border_color(border_strong)
+                            .hover(move |s| s.bg(bg_control_hover))
+                            .flex()
+                            .items_center()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(text_pri)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    let tab = if this.connect_credentials_for_builtin("fabushi").is_empty() {
+                                        ConnectModalTab::Providers
+                                    } else {
+                                        ConnectModalTab::Accounts
+                                    };
+                                    this.open_connect_modal_on_tab(
+                                        Some("fabushi".to_string()),
+                                        tab,
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .child(if fabushi_creds.is_empty() {
+                                tr_str(lang, "连接账号", "Connect")
+                            } else {
+                                tr_str(lang, "管理账号", "Manage")
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("settings-ai-fabushi-billing-btn")
+                            .cursor_pointer()
+                            .h(px(32.0))
+                            .px(px(12.0))
+                            .rounded(px(8.0))
+                            .bg(rgb(pal.accent))
+                            .flex()
+                            .items_center()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xFFFFFF))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.pending_event =
+                                        Some(SettingsAiProvidersEvent::OpenBillingCenter);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(tr_str(lang, "订阅与账单", "Plans & Billing")),
+                    ),
+            );
+
         let mut connected_builtins: Vec<&OpenBotBuiltInProviderDef> = Vec::new();
         let mut other_builtins: Vec<&OpenBotBuiltInProviderDef> = Vec::new();
         for def in OPENBOT_BUILTIN_PROVIDERS {
+            // First-party Fabushi Cloud / Go is elevated in the hero card above to prevent duplicate rows.
+            if def.id == "fabushi" {
+                continue;
+            }
             let summary = self.builtin_row_summary(def, lang);
             let accounts = self.builtin_accounts_for(def.id);
+            let linked_creds = self.connect_credentials_for_builtin(def.id);
             let matches_q = q.is_empty()
                 || def.id.contains(&q)
                 || def.display_name.to_ascii_lowercase().contains(&q)
@@ -3329,6 +3608,13 @@ impl SettingsAiProvidersSections {
                         || a.account_id
                             .as_deref()
                             .is_some_and(|e| e.to_ascii_lowercase().contains(&q))
+                })
+                || linked_creds.iter().any(|c| {
+                    c.integration_id.to_ascii_lowercase().contains(&q)
+                        || c.label.to_ascii_lowercase().contains(&q)
+                        || c.email
+                            .as_deref()
+                            .is_some_and(|e| e.to_ascii_lowercase().contains(&q))
                 });
             if !matches_q {
                 continue;
@@ -3339,6 +3625,19 @@ impl SettingsAiProvidersSections {
                 other_builtins.push(def);
             }
         }
+
+        let linked_external_only: Vec<&CredentialSummaryDto> = self
+            .linked_external_only_credentials()
+            .into_iter()
+            .filter(|c| {
+                q.is_empty()
+                    || c.integration_id.to_ascii_lowercase().contains(&q)
+                    || c.label.to_ascii_lowercase().contains(&q)
+                    || c.email
+                        .as_deref()
+                        .is_some_and(|e| e.to_ascii_lowercase().contains(&q))
+            })
+            .collect();
 
         let custom_label = tr_str(lang, "自定义服务商", "Custom provider");
         let custom_matches_q = q.is_empty()
@@ -3628,7 +3927,11 @@ impl SettingsAiProvidersSections {
                     .text_size(px(13.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(text_sec)
-                    .child(tr_str(lang, "已连接", "Connected")),
+                    .child(tr_str(
+                        lang,
+                        "已连接外部账号与服务商",
+                        "Linked External Accounts & Providers",
+                    )),
             )
             .child(
                 div()
@@ -3887,13 +4190,31 @@ impl SettingsAiProvidersSections {
                                 .gap(px(2.0))
                                 .child(
                                     div()
-                                        .text_size(px(14.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(if is_off { text_muted } else { text_pri })
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_ellipsis()
-                                        .child(def.display_name),
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(14.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(if is_off { text_muted } else { text_pri })
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .child(def.display_name),
+                                        )
+                                        .when(def.id == "opencode", |row| {
+                                            row.child(
+                                                div()
+                                                    .px(px(6.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(5.0))
+                                                    .bg(bg_active)
+                                                    .text_size(px(10.0))
+                                                    .text_color(text_sec)
+                                                    .child(tr_str(lang, "外部订阅", "External")),
+                                            )
+                                        }),
                                 )
                                 .child(
                                     div()
@@ -3913,6 +4234,48 @@ impl SettingsAiProvidersSections {
                         .items_center()
                         .gap(px(8.0))
                         .when_some(status_badge, |row, b| row.child(b))
+                        .when(
+                            !is_off
+                                && !self.is_builtin_connected(def)
+                                && builtin_id_to_primary_integration_id(def.id).is_some()
+                                && def.supports_oauth_accounts,
+                            |row| {
+                                let connect_int_id = builtin_id_to_primary_integration_id(def.id)
+                                    .unwrap_or(def.id)
+                                    .to_string();
+                                row.child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "openbot-builtin-quick-connect-{}",
+                                            def.id
+                                        )))
+                                        .cursor_pointer()
+                                        .h(px(26.0))
+                                        .px(px(9.0))
+                                        .rounded(px(6.0))
+                                        .bg(bg_control)
+                                        .border_1()
+                                        .border_color(border_strong)
+                                        .hover(move |s| s.bg(bg_control_hover))
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(text_pri)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.open_connect_modal(
+                                                    Some(connect_int_id.clone()),
+                                                    cx,
+                                                );
+                                            }),
+                                        )
+                                        .child(tr_str(lang, "连接", "Connect")),
+                                )
+                            },
+                        )
                         .child(openbot_stage_icon(
                             OpenBotStageIcon::ChevronRight,
                             14.0,
@@ -4026,6 +4389,139 @@ impl SettingsAiProvidersSections {
             connected_card = connected_card.child(build_builtin_row(def, conn_idx, cx));
             conn_idx += 1;
         }
+        for (ext_idx, cred) in linked_external_only.iter().enumerate() {
+            let int_id_click = cred.integration_id.clone();
+            let icon_key = provider_icon_key(&cred.integration_id);
+            let is_fp = is_first_party_integration(&cred.integration_id);
+            let sub_text = format!(
+                "{} · {}{}",
+                cred.integration_id,
+                cred.value_kind,
+                cred.email
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|e| format!(" · {e}"))
+                    .unwrap_or_default()
+            );
+            connected_card = connected_card.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "openbot-linked-ext-cred-{ext_idx}"
+                    )))
+                    .cursor_pointer()
+                    .w_full()
+                    .min_h(px(56.0))
+                    .px(px(16.0))
+                    .py(px(10.0))
+                    .when(conn_idx > 0, |el| el.border_t_1().border_color(border_hairline))
+                    .hover(move |s| s.bg(hover_bg))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.open_connect_modal_on_tab(
+                                Some(int_id_click.clone()),
+                                ConnectModalTab::Accounts,
+                                cx,
+                            );
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .w(px(28.0))
+                                    .h(px(28.0))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(render_provider_icon(icon_key, 19.0, text_pri, true)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(14.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(text_pri)
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .text_ellipsis()
+                                                    .child(cred.label.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px(px(6.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(5.0))
+                                                    .bg(bg_active)
+                                                    .text_size(px(10.0))
+                                                    .text_color(text_sec)
+                                                    .child(if is_fp {
+                                                        tr_str(lang, "官方订阅", "First-Party")
+                                                    } else {
+                                                        tr_str(lang, "外部账号", "External")
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .text_color(text_muted)
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .child(sub_text),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .when(cred.active, |row| {
+                                row.child(
+                                    div()
+                                        .px(px(7.0))
+                                        .py(px(2.0))
+                                        .rounded(px(999.0))
+                                        .bg(TdesktopThemePalette::rgba_with_alpha(0x10B981, 0.16))
+                                        .text_size(px(10.5))
+                                        .text_color(rgb(0x10B981))
+                                        .child(tr_str(lang, "已激活", "Active")),
+                                )
+                            })
+                            .child(openbot_stage_icon(
+                                OpenBotStageIcon::ChevronRight,
+                                14.0,
+                                text_muted,
+                            )),
+                    ),
+            );
+            conn_idx += 1;
+        }
         if custom_in_connected {
             connected_card = connected_card.child(build_custom_nav_row(conn_idx, cx));
             conn_idx += 1;
@@ -4040,8 +4536,8 @@ impl SettingsAiProvidersSections {
                     .child(if q.is_empty() {
                         tr_str(
                             lang,
-                            "暂无已连接的服务商，请从下方选择服务商下载或连接。",
-                            "No connected providers yet. Choose one below to download or connect.",
+                            "暂无已连接的外部账号或服务商，点击上方「+ 连接服务商」或从下方选择连接。",
+                            "No linked external accounts or providers yet. Click '+ Connect Provider' above or pick one below.",
                         )
                     } else {
                         tr_str(lang, "已连接中无匹配的服务商", "No matching connected providers")
@@ -4049,7 +4545,7 @@ impl SettingsAiProvidersSections {
             );
         }
 
-        // 3. Other Providers Section (`其他服务商`)
+        // 3. Other External Providers Section (`其他外部服务商`)
         let mut others_card = div()
             .w_full()
             .rounded(px(SETTINGS_CARD_RADIUS_PX))
@@ -4074,6 +4570,7 @@ impl SettingsAiProvidersSections {
             .flex()
             .flex_col()
             .gap(px(12.0))
+            .child(fabushi_hero_card)
             .child(default_provider_card)
             .when_some(active_reauth_banner, |col, b| col.child(b))
             .child(connected_toolbar)
@@ -4086,7 +4583,7 @@ impl SettingsAiProvidersSections {
                         .text_size(px(13.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(text_sec)
-                        .child(tr_str(lang, "其他服务商", "Other providers")),
+                        .child(tr_str(lang, "其他外部服务商", "Other External Providers")),
                 )
                 .child(others_card)
             })
@@ -4123,10 +4620,15 @@ impl SettingsAiProvidersSections {
 
         let probe = self.builtin_runtime_probe(def);
         let accounts = self.builtin_accounts_for(def.id);
+        let linked_creds = self.connect_credentials_for_builtin(def.id);
+        let primary_integration_id = builtin_id_to_primary_integration_id(def.id);
+        let supports_native_connect =
+            primary_integration_id.is_some() && def.supports_oauth_accounts;
         let is_enabled = self.provider_prefs.is_enabled(def.id);
         let has_api_key = self.provider_prefs.has_api_key(def.id);
         let is_connected = self.is_builtin_connected(def);
-        let runtime_missing = def.requires_download && !probe.is_ready() && !is_connected;
+        let runtime_missing =
+            def.requires_download && !probe.is_ready() && !is_connected && !supports_native_connect;
         let is_default = self.effective_default_choice_id().as_deref() == Some(def.id);
         let is_reauthing = self
             .reauth_provider_id
@@ -4419,10 +4921,11 @@ impl SettingsAiProvidersSections {
                             .child(tr_str(lang, "登录", "Sign in")),
                     )
                     .child(sign_in_card);
-            } else if !accounts.is_empty() {
-                // Connected Accounts Card (`账号` — N / 20 + `+ 添加账号`)
-                let count = accounts.len();
+            } else if !accounts.is_empty() || !linked_creds.is_empty() {
+                // Connected Accounts Card (`账号` — local + server-linked accounts + `+ 添加账号`)
+                let count = accounts.len() + linked_creds.len();
                 let pid_add = def.id.to_string();
+                let int_id_for_connect = primary_integration_id.map(str::to_string);
                 let mut accts_card = div()
                     .w_full()
                     .rounded(px(SETTINGS_CARD_RADIUS_PX))
@@ -4613,12 +5116,24 @@ impl SettingsAiProvidersSections {
                                             .text_color(text_sec)
                                             .on_mouse_down(
                                                 MouseButton::Left,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.trigger_reauthenticate_provider(
-                                                        &acct_id_reauth,
-                                                        Some(&acct_kind),
-                                                    );
-                                                    cx.notify();
+                                                cx.listener({
+                                                    let int_opt = int_id_for_connect.clone();
+                                                    move |this, _, _, cx| {
+                                                        if this.connect_integrations_client.is_some() {
+                                                            if let Some(ref int_id) = int_opt {
+                                                                this.open_connect_modal(
+                                                                    Some(int_id.clone()),
+                                                                    cx,
+                                                                );
+                                                                return;
+                                                            }
+                                                        }
+                                                        this.trigger_reauthenticate_provider(
+                                                            &acct_id_reauth,
+                                                            Some(&acct_kind),
+                                                        );
+                                                        cx.notify();
+                                                    }
                                                 }),
                                             )
                                             .child(tr_str(lang, "重新登录", "Re-login")),
@@ -4655,6 +5170,108 @@ impl SettingsAiProvidersSections {
                                                 .child(tr_str(lang, "移除", "Remove")),
                                         )
                                     }),
+                            ),
+                    );
+                }
+
+                // Server-linked credentials from `/api/v1/credentials` (ConnectProviderModal)
+                for (c_idx, cred) in linked_creds.iter().enumerate() {
+                    let row_idx = accounts.len() + c_idx;
+                    let int_id_manage = cred.integration_id.clone();
+                    let cred_title = cred
+                        .email
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| cred.label.clone());
+                    let cred_sub = format!("{} · {}", cred.integration_id, cred.value_kind);
+                    let is_act = cred.active;
+                    accts_card = accts_card.child(
+                        div()
+                            .id(SharedString::from(format!("openbot-linked-cred-row-{c_idx}")))
+                            .w_full()
+                            .min_h(px(54.0))
+                            .px(px(16.0))
+                            .py(px(10.0))
+                            .when(row_idx > 0, |el| el.border_t_1().border_color(border_hairline))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(text_pri)
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .text_ellipsis()
+                                                    .child(cred_title),
+                                            )
+                                            .when(is_act, |r| {
+                                                r.child(
+                                                    div()
+                                                        .px(px(6.0))
+                                                        .py(px(1.5))
+                                                        .rounded(px(5.0))
+                                                        .bg(TdesktopThemePalette::rgba_with_alpha(
+                                                            pal.success, 0.14,
+                                                        ))
+                                                        .text_size(px(10.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(ob.success())
+                                                        .child(tr_str(lang, "当前", "Active")),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(text_muted)
+                                            .child(cred_sub),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "openbot-linked-cred-manage-{c_idx}"
+                                    )))
+                                    .cursor_pointer()
+                                    .h(px(28.0))
+                                    .px(px(10.0))
+                                    .rounded(px(7.0))
+                                    .bg(bg_control)
+                                    .border_1()
+                                    .border_color(border_strong)
+                                    .hover(move |s| s.bg(bg_control_hover))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(11.5))
+                                    .text_color(text_pri)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.open_connect_modal_on_tab(
+                                                Some(int_id_manage.clone()),
+                                                ConnectModalTab::Accounts,
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .child(tr_str(lang, "管理账号", "Manage")),
                             ),
                     );
                 }
@@ -4772,6 +5389,7 @@ impl SettingsAiProvidersSections {
                                 )
                             })
                             .when(!is_reauthing && def.supports_oauth_accounts && count < 20, |row| {
+                                let int_opt = int_id_for_connect.clone();
                                 row.child(
                                     div()
                                         .id("openbot-add-provider-account-btn")
@@ -4791,6 +5409,15 @@ impl SettingsAiProvidersSections {
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(move |this, _, _, cx| {
+                                                if this.connect_integrations_client.is_some() {
+                                                    if let Some(ref int_id) = int_opt {
+                                                        this.open_connect_modal(
+                                                            Some(int_id.clone()),
+                                                            cx,
+                                                        );
+                                                        return;
+                                                    }
+                                                }
                                                 this.pending_event = Some(
                                                     SettingsAiProvidersEvent::AddProviderAccount {
                                                         provider_id: pid_add.clone(),
@@ -4805,8 +5432,9 @@ impl SettingsAiProvidersSections {
                     )
                     .child(accts_card);
             } else if def.supports_oauth_accounts {
-                // Runtime ready & not connected yet -> `登录` card with blue `连接` button
+                // Not connected yet -> `登录` card with blue `连接` button routing through ConnectProviderModal
                 let pid_conn = def.id.to_string();
+                let int_opt = primary_integration_id.map(str::to_string);
                 let kind_hint = def.subscription_kind_hint.map(str::to_string);
                 col = col
                     .child(
@@ -4899,6 +5527,15 @@ impl SettingsAiProvidersSections {
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, _, _, cx| {
+                                            if let Some(ref int_id) = int_opt {
+                                                if this.connect_integrations_client.is_some() {
+                                                    this.open_connect_modal(
+                                                        Some(int_id.clone()),
+                                                        cx,
+                                                    );
+                                                    return;
+                                                }
+                                            }
                                             this.trigger_reauthenticate_provider(
                                                 &pid_conn,
                                                 kind_hint.as_deref(),
@@ -7869,95 +8506,8 @@ impl Render for SettingsAiProvidersSections {
                 )
         };
 
-        let multi_account_card = (!self.connect_credentials.is_empty()).then(|| {
-            let active_count = self.connect_credentials.iter().filter(|c| c.active).count();
-            let total_count = self.connect_credentials.len();
-            let preview_labels: Vec<String> = self
-                .connect_credentials
-                .iter()
-                .take(4)
-                .map(|c| {
-                    if c.active {
-                        format!("● {}", c.label)
-                    } else {
-                        c.label.clone()
-                    }
-                })
-                .collect();
-            div()
-                .id("settings-ai-connected-integrations-card")
-                .w_full()
-                .px(px(14.0))
-                .py(px(10.0))
-                .rounded(px(SETTINGS_CARD_RADIUS_PX))
-                .bg(Self::openbot_card_bg(pal))
-                .border_1()
-                .border_color(ob.frame_card_border())
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(10.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(
-                            div()
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(text_pri)
-                                .child(if lang.starts_with("zh") {
-                                    format!(
-                                        "已连接的多账号凭据：{total_count} 个账号（{active_count} 个激活）"
-                                    )
-                                } else {
-                                    format!(
-                                        "Connected integration accounts: {total_count} ({active_count} active)"
-                                    )
-                                }),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(text_muted)
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .child(preview_labels.join(" · ")),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("settings-ai-manage-accounts-cta")
-                        .cursor_pointer()
-                        .px(px(10.0))
-                        .py(px(5.0))
-                        .rounded(px(7.0))
-                        .bg(ob.bg_control())
-                        .border_1()
-                        .border_color(ob.border_strong_hairline())
-                        .text_size(px(12.0))
-                        .text_color(text_pri)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.open_connect_modal_on_tab(
-                                    None,
-                                    ConnectModalTab::Accounts,
-                                    cx,
-                                );
-                            }),
-                        )
-                        .child(tr_str(&lang, "管理账号", "Manage")),
-                )
-        });
-
         let content = settings_container(pal)
             .child(header)
-            .when_some(multi_account_card, |col, card| col.child(card))
             .when(has_banners, |col| {
                 col.child(self.render_status_banners(pal, &lang, cx))
             })
@@ -8627,18 +9177,30 @@ mod tests {
             canonical_builtin_provider_id, CUSTOM_API_KEY_PRESETS, OPENBOT_BUILTIN_PROVIDERS,
         };
 
-        assert_eq!(OPENBOT_BUILTIN_PROVIDERS.len(), 17);
-        assert_eq!(OPENBOT_BUILTIN_PROVIDERS[0].id, "codex");
-        assert_eq!(OPENBOT_BUILTIN_PROVIDERS[0].display_name, "ChatGPT");
-        assert_eq!(OPENBOT_BUILTIN_PROVIDERS[1].id, "claude");
-        assert_eq!(OPENBOT_BUILTIN_PROVIDERS[2].id, "grok");
-        assert_eq!(OPENBOT_BUILTIN_PROVIDERS[3].id, "opencode");
-        assert_eq!(OPENBOT_BUILTIN_PROVIDERS[4].id, "antigravity");
+        assert_eq!(OPENBOT_BUILTIN_PROVIDERS.len(), 18);
+        assert_eq!(OPENBOT_BUILTIN_PROVIDERS[0].id, "fabushi");
+        assert_eq!(OPENBOT_BUILTIN_PROVIDERS[0].display_name, "Fabushi Cloud / Go");
+        assert_eq!(OPENBOT_BUILTIN_PROVIDERS[0].icon_key, "fabushi");
+        assert!(!OPENBOT_BUILTIN_PROVIDERS[0].requires_download);
+        assert_eq!(OPENBOT_BUILTIN_PROVIDERS[1].id, "codex");
+        assert_eq!(OPENBOT_BUILTIN_PROVIDERS[1].display_name, "ChatGPT");
+        assert_eq!(OPENBOT_BUILTIN_PROVIDERS[2].id, "claude");
+        assert_eq!(OPENBOT_BUILTIN_PROVIDERS[3].id, "grok");
+        assert_eq!(OPENBOT_BUILTIN_PROVIDERS[4].id, "opencode");
+        assert_eq!(OPENBOT_BUILTIN_PROVIDERS[5].id, "antigravity");
 
+        assert_eq!(canonical_builtin_provider_id("fabushi"), Some("fabushi"));
+        assert_eq!(canonical_builtin_provider_id("openai"), Some("codex"));
         assert_eq!(canonical_builtin_provider_id("codex_chatgpt"), Some("codex"));
         assert_eq!(canonical_builtin_provider_id("codex:alice@example.com"), Some("codex"));
+        assert_eq!(canonical_builtin_provider_id("anthropic"), Some("claude"));
+        assert_eq!(canonical_builtin_provider_id("claude-agent"), Some("claude"));
         assert_eq!(canonical_builtin_provider_id("claude_code"), Some("claude"));
+        assert_eq!(canonical_builtin_provider_id("xai"), Some("grok"));
+        assert_eq!(canonical_builtin_provider_id("google-ai-plan"), Some("antigravity"));
         assert_eq!(canonical_builtin_provider_id("gemini_code_assist"), Some("antigravity"));
+        assert_eq!(canonical_builtin_provider_id("github-copilot"), Some("copilot"));
+        assert_eq!(canonical_builtin_provider_id("opencode-go"), Some("opencode"));
         assert_eq!(canonical_builtin_provider_id("custom-endpoint"), None);
 
         // Custom API-key presets include OpenAI, Anthropic, Gemini, DeepSeek, OpenRouter, Ollama, LM Studio
@@ -8846,5 +9408,76 @@ mod tests {
         assert_eq!(view.builtin_accounts_for("codex").len(), 2);
         assert_eq!(view.builtin_row_summary(codex_def, "zh-CN"), "2 个账号");
         assert_eq!(view.builtin_row_summary(codex_def, "en"), "2 accounts");
+    }
+
+    #[std::prelude::v1::test]
+    fn unified_connect_credentials_merge_into_builtin_and_external_lists() {
+        let pal = TdesktopThemePalette::build(TdesktopThemeMode::Night, 0x5288C1, 14, 12);
+        let mut view = SettingsAiProvidersSections::new_live(pal, "zh-CN");
+        view.connect_credentials = vec![
+            CredentialSummaryDto {
+                id: "cred_fab".to_string(),
+                credential_id: "cred_fab".to_string(),
+                integration_id: "fabushi".to_string(),
+                label: "Fabushi Go".to_string(),
+                value_kind: "oauth".to_string(),
+                method_id: "device".to_string(),
+                active: true,
+                metadata: BTreeMap::new(),
+                email: Some("owner@fabushi.ai".to_string()),
+                account_id: None,
+                expires_at_ms: None,
+                has_refresh_token: true,
+                has_dpop_key: false,
+                created_at_ms: 100,
+                updated_at_ms: 100,
+            },
+            CredentialSummaryDto {
+                id: "cred_oai".to_string(),
+                credential_id: "cred_oai".to_string(),
+                integration_id: "openai".to_string(),
+                label: "Work OpenAI".to_string(),
+                value_kind: "oauth".to_string(),
+                method_id: "chatgpt-browser".to_string(),
+                active: true,
+                metadata: BTreeMap::new(),
+                email: Some("work@openai.test".to_string()),
+                account_id: None,
+                expires_at_ms: None,
+                has_refresh_token: true,
+                has_dpop_key: false,
+                created_at_ms: 200,
+                updated_at_ms: 200,
+            },
+            CredentialSummaryDto {
+                id: "cred_gl".to_string(),
+                credential_id: "cred_gl".to_string(),
+                integration_id: "gitlab".to_string(),
+                label: "GitLab Duo Corp".to_string(),
+                value_kind: "oauth".to_string(),
+                method_id: "oauth".to_string(),
+                active: true,
+                metadata: BTreeMap::new(),
+                email: None,
+                account_id: None,
+                expires_at_ms: None,
+                has_refresh_token: true,
+                has_dpop_key: false,
+                created_at_ms: 300,
+                updated_at_ms: 300,
+            },
+        ];
+
+        let fab_def = builtin_provider_def("fabushi").expect("fabushi def");
+        let codex_def = builtin_provider_def("codex").expect("codex def");
+        assert!(view.is_builtin_connected(fab_def));
+        assert!(view.is_builtin_connected(codex_def));
+        assert_eq!(view.connect_credentials_for_builtin("fabushi").len(), 1);
+        assert_eq!(view.connect_credentials_for_builtin("codex").len(), 1);
+        assert_eq!(view.builtin_row_summary(codex_def, "zh-CN"), "work@openai.test");
+
+        let ext_only = view.linked_external_only_credentials();
+        assert_eq!(ext_only.len(), 1);
+        assert_eq!(ext_only[0].integration_id, "gitlab");
     }
 }

@@ -1,10 +1,13 @@
 use crate::i18n::tr_str;
-use crate::theme::{
-    assets::{tg_icon, IconName},
-    TdesktopThemePalette,
+use crate::theme::TdesktopThemePalette;
+use crate::views::openbot::tool_permission_dock::{
+    ControlLanePayload, FormValidationError, OpenBotToolPermissionDock, PendingForm,
+    PermissionReplyKind, UpgradedDockCallbacks, UpgradedToolPermissionRequest,
+    render_upgraded_permission_dock_inline,
 };
-use gpui::prelude::FluentBuilder;
 use gpui::*;
+use opencode_core::RoutedWrite;
+use std::rc::Rc;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14,7 +17,25 @@ pub enum ToolApprovalDecision {
     Deny,
 }
 
-/// Grok Bot 4-tier tool approval policy badge (`自动审核` / `需要批准` / `已阻止` / `始终允许`).
+impl ToolApprovalDecision {
+    pub const fn to_reply_kind(self) -> PermissionReplyKind {
+        match self {
+            Self::AllowOnce => PermissionReplyKind::AllowOnce,
+            Self::AllowAlways => PermissionReplyKind::AllowAlways,
+            Self::Deny => PermissionReplyKind::Deny,
+        }
+    }
+
+    pub fn from_reply_kind(kind: &PermissionReplyKind) -> Self {
+        match kind {
+            PermissionReplyKind::AllowOnce => Self::AllowOnce,
+            PermissionReplyKind::AllowAlways => Self::AllowAlways,
+            PermissionReplyKind::Deny | PermissionReplyKind::RejectWithGuidance(_) => Self::Deny,
+        }
+    }
+}
+
+/// Fabushi 4-tier tool approval policy badge (`自动审核` / `需要批准` / `已阻止` / `始终允许`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ToolApprovalPolicyTier {
     AutoReview,
@@ -116,10 +137,11 @@ impl PendingToolApproval {
     }
 }
 
+/// Unified Fabushi stage Permission & Form/Question Dock facade backed directly by
+/// [`OpenBotToolPermissionDock`] with zero duplicated approval state.
 pub struct ToolPermissionDock {
     pub pending_count: usize,
-    pub pending_requests: Vec<PendingToolApproval>,
-    pub current_index: usize,
+    pub engine: OpenBotToolPermissionDock,
     pub palette: TdesktopThemePalette,
     pub language_id: String,
     pub last_decision: Option<(String, ToolApprovalDecision)>,
@@ -128,12 +150,14 @@ pub struct ToolPermissionDock {
 
 impl ToolPermissionDock {
     pub fn new(pending_count: usize) -> Self {
+        let palette = TdesktopThemePalette::default();
+        let language_id = "en".to_string();
+        let engine = OpenBotToolPermissionDock::new("stage", palette, language_id.clone());
         Self {
             pending_count,
-            pending_requests: Vec::new(),
-            current_index: 0,
-            palette: TdesktopThemePalette::default(),
-            language_id: "en".to_string(),
+            engine,
+            palette,
+            language_id,
             last_decision: None,
             on_decision: None,
         }
@@ -144,74 +168,112 @@ impl ToolPermissionDock {
         palette: TdesktopThemePalette,
         language_id: impl Into<String>,
     ) -> Self {
+        let lang = language_id.into();
         self.palette = palette;
-        self.language_id = language_id.into();
+        self.language_id = lang.clone();
+        self.engine.set_palette(palette);
+        self.engine.set_language(lang);
         self
     }
 
+    fn sync_pending_count(&mut self) {
+        self.pending_count = self.engine.pending_permissions.len();
+    }
+
     pub fn has_pending(&self) -> bool {
-        !self.pending_requests.is_empty()
+        self.engine.has_pending()
     }
 
     pub fn active_request(&self) -> Option<&PendingToolApproval> {
-        if self.pending_requests.is_empty() {
-            return None;
-        }
-        let idx = self.current_index.min(self.pending_requests.len() - 1);
-        self.pending_requests.get(idx)
+        self.engine.active_permission().map(|u| &u.base)
+    }
+
+    pub fn active_upgraded_request(&self) -> Option<&UpgradedToolPermissionRequest> {
+        self.engine.active_permission()
     }
 
     pub fn step_prev(&mut self) {
-        let len = self.pending_requests.len();
-        if len <= 1 {
-            self.current_index = 0;
-            return;
-        }
-        self.current_index = if self.current_index == 0 {
-            len - 1
-        } else {
-            self.current_index - 1
-        };
+        self.engine.step_prev();
     }
 
     pub fn step_next(&mut self) {
-        let len = self.pending_requests.len();
-        if len <= 1 {
-            self.current_index = 0;
-            return;
-        }
-        self.current_index = (self.current_index + 1) % len;
+        self.engine.step_next();
     }
 
     pub fn sync_requests(&mut self, requests: Vec<PendingToolApproval>) {
-        self.pending_requests = requests;
-        self.pending_count = self.pending_requests.len();
-        if self.pending_requests.is_empty() {
-            self.current_index = 0;
-        } else if self.current_index >= self.pending_requests.len() {
-            self.current_index = self.pending_requests.len() - 1;
-        }
+        self.engine.set_palette(self.palette);
+        self.engine.set_language(self.language_id.clone());
+        let _ = self.engine.sync_pending_approvals(requests);
+        self.sync_pending_count();
     }
 
     pub fn push_request(&mut self, req: PendingToolApproval) {
-        if !self.pending_requests.iter().any(|r| r.id == req.id) {
-            self.pending_requests.push(req);
-            self.pending_count = self.pending_requests.len();
-        }
+        self.engine.set_palette(self.palette);
+        self.engine.set_language(self.language_id.clone());
+        let _ = self.engine.push_pending_approval(req);
+        self.sync_pending_count();
+    }
+
+    pub fn push_upgraded_request(
+        &mut self,
+        req: UpgradedToolPermissionRequest,
+    ) -> Option<RoutedWrite<ControlLanePayload>> {
+        let auto = self.engine.push_permission(req);
+        self.sync_pending_count();
+        auto
+    }
+
+    pub fn toggle_auto_accept(&mut self) -> Vec<RoutedWrite<ControlLanePayload>> {
+        let writes = self.engine.toggle_auto_accept();
+        self.sync_pending_count();
+        writes
+    }
+
+    pub fn set_auto_accept(&mut self, enabled: bool) -> Vec<RoutedWrite<ControlLanePayload>> {
+        let writes = self.engine.set_auto_accept(enabled);
+        self.sync_pending_count();
+        writes
     }
 
     pub fn decide(&mut self, id: &str, decision: ToolApprovalDecision) {
-        self.pending_requests.retain(|r| r.id != id);
-        self.pending_count = self.pending_requests.len();
-        if self.pending_requests.is_empty() {
-            self.current_index = 0;
-        } else if self.current_index >= self.pending_requests.len() {
-            self.current_index = self.pending_requests.len() - 1;
+        let resolved = self.engine.decide_permission(id, decision.to_reply_kind());
+        self.sync_pending_count();
+        if resolved.is_some() {
+            self.last_decision = Some((id.to_string(), decision));
+            if let Some(ref cb) = self.on_decision {
+                cb(id.to_string(), decision);
+            }
         }
-        self.last_decision = Some((id.to_string(), decision));
-        if let Some(ref cb) = self.on_decision {
-            cb(id.to_string(), decision);
+    }
+
+    pub fn reject_with_guidance(
+        &mut self,
+        id: &str,
+        guidance: impl Into<String>,
+    ) -> Option<RoutedWrite<ControlLanePayload>> {
+        let write = self.engine.reject_with_guidance(id, guidance);
+        self.sync_pending_count();
+        if write.is_some() {
+            self.last_decision = Some((id.to_string(), ToolApprovalDecision::Deny));
+            if let Some(ref cb) = self.on_decision {
+                cb(id.to_string(), ToolApprovalDecision::Deny);
+            }
         }
+        write
+    }
+
+    pub fn push_form(&mut self, form: PendingForm) {
+        self.engine.push_form(form);
+    }
+
+    pub fn submit_active_form(
+        &mut self,
+    ) -> Result<RoutedWrite<ControlLanePayload>, Vec<FormValidationError>> {
+        self.engine.submit_active_form()
+    }
+
+    pub fn cancel_active_form(&mut self) -> Option<RoutedWrite<ControlLanePayload>> {
+        self.engine.cancel_active_form()
     }
 
     pub fn take_last_decision(&mut self) -> Option<(String, ToolApprovalDecision)> {
@@ -219,9 +281,9 @@ impl ToolPermissionDock {
     }
 }
 
-/// Renders Grok Bot's `"需要批准"` inline approval card docked directly above the composer
-/// whenever pending tool approvals exist. Supports 4-tier policy badges, action/target/cwd
-/// summary, prev/next approval stepping (`上一个审批` / `下一个审批`), and Allow Once / Always Allow / Deny.
+/// Renders Fabushi's single unified upgraded permission & multi-field form/question dock
+/// directly above the stage composer (`conversation_stage.rs`), delegating 100% of rendering
+/// to [`render_upgraded_permission_dock_inline`].
 #[allow(clippy::too_many_arguments)]
 pub fn render_tool_permission_dock_inline<V: 'static>(
     dock: &ToolPermissionDock,
@@ -232,294 +294,25 @@ pub fn render_tool_permission_dock_inline<V: 'static>(
     on_next: impl Fn(&mut V, &mut Context<V>) + 'static,
     on_decide: impl Fn(&mut V, String, ToolApprovalDecision, &mut Context<V>) + Clone + 'static,
 ) -> Option<AnyElement> {
-    let req = dock.active_request()?;
-    let total = dock.pending_requests.len();
-    let idx = dock.current_index.min(total.saturating_sub(1));
-    let is_dark = pal.mode.is_dark();
-
-    let (_, tier_pill_bg, tier_pill_fg) =
-        TdesktopThemePalette::bot_hue_colors(req.policy_tier.hue_name(), is_dark);
-    let (_, _, warn_fg) = TdesktopThemePalette::bot_hue_colors("yellow", is_dark);
-    let (allow_once_bg, _, _) = TdesktopThemePalette::bot_hue_colors("blue", is_dark);
-    let (_, always_bg, always_fg) = TdesktopThemePalette::bot_hue_colors("green", is_dark);
-    let (_, deny_bg, deny_fg) = TdesktopThemePalette::bot_hue_colors("red", is_dark);
-
-    let id_once = req.id.clone();
-    let id_always = req.id.clone();
-    let id_deny = req.id.clone();
-    let cb_once = on_decide.clone();
-    let cb_always = on_decide.clone();
-    let cb_deny = on_decide;
-
-    let target_text = req.effective_target().to_string();
-    let cwd_text = req.cwd.trim().to_string();
-    let summary_text = req.summary.trim().to_string();
-    let risk_text = req.risk_level.trim().to_string();
-    let tier_label = req.policy_tier.label(lang);
-    let row_hover = pal.row_hover_rgba();
-
-    let card = div()
-        .id("tool-permission-dock-card")
-        .w_full()
-        .max_w(px(740.0))
-        .p(px(12.0))
-        .rounded(px(14.0))
-        .bg(rgb(pal.card_bg))
-        .border_1()
-        .border_color(pal.hairline_border_rgba())
-        .when(is_dark, |el| {
-            el.border_t_1()
-                .border_color(pal.specular_top_highlight_rgba())
-        })
-        .shadow(pal.popover_shadows())
-        .flex()
-        .flex_col()
-        .gap(px(8.0))
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(7.0))
-                        .min_w(px(0.0))
-                        .child(tg_icon(IconName::TerminalMcp, 15.0, warn_fg))
-                        .child(
-                            div()
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(pal.text_primary))
-                                .child(tr_str(lang, "需要批准", "Needs Approval")),
-                        )
-                        .child(
-                            div()
-                                .px(px(7.0))
-                                .py(px(1.5))
-                                .rounded_full()
-                                .bg(rgb(tier_pill_bg))
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(tier_pill_fg))
-                                .child(tier_label),
-                        ),
-                )
-                .when(total > 1, |row| {
-                    row.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .flex_shrink_0()
-                            .child(
-                                div()
-                                    .id("tool-perm-prev-btn")
-                                    .cursor_pointer()
-                                    .px(px(7.0))
-                                    .py(px(2.5))
-                                    .rounded(px(7.0))
-                                    .hover(move |s| s.bg(row_hover))
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(pal.text_secondary))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            on_prev(this, cx);
-                                        }),
-                                    )
-                                    .child(tr_str(lang, "上一个审批", "Prev")),
-                            )
-                            .child(
-                                div()
-                                    .px(px(4.0))
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(pal.text_secondary))
-                                    .child(format!("{} / {}", idx + 1, total)),
-                            )
-                            .child(
-                                div()
-                                    .id("tool-perm-next-btn")
-                                    .cursor_pointer()
-                                    .px(px(7.0))
-                                    .py(px(2.5))
-                                    .rounded(px(7.0))
-                                    .hover(move |s| s.bg(row_hover))
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(pal.text_secondary))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            on_next(this, cx);
-                                        }),
-                                    )
-                                    .child(tr_str(lang, "下一个审批", "Next")),
-                            ),
-                    )
-                }),
-        )
-        .child(
-            div()
-                .w_full()
-                .px(px(10.0))
-                .py(px(8.0))
-                .rounded(px(10.0))
-                .bg(rgb(pal.window_bg))
-                .border_1()
-                .border_color(pal.separator_rgba())
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(pal.text_primary))
-                                .truncate()
-                                .child(req.tool_name.clone()),
-                        )
-                        .when(!risk_text.is_empty(), |r| {
-                            r.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_size(px(11.0))
-                                    .text_color(rgb(pal.text_secondary))
-                                    .child(if req.created_at.trim().is_empty() {
-                                        risk_text
-                                    } else {
-                                        format!("{} · {}", risk_text, req.created_at)
-                                    }),
-                            )
-                        }),
-                )
-                .when(!summary_text.is_empty(), |col| {
-                    col.child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(rgb(pal.text_secondary))
-                            .child(summary_text),
-                    )
-                })
-                .when(!target_text.is_empty(), |col| {
-                    col.child(
-                        div()
-                            .px(px(7.0))
-                            .py(px(4.0))
-                            .rounded(px(6.0))
-                            .bg(rgb(pal.code_bg))
-                            .text_size(px(11.5))
-                            .text_color(rgb(pal.code_fg))
-                            .truncate()
-                            .child(target_text),
-                    )
-                })
-                .when(!cwd_text.is_empty(), |col| {
-                    col.child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(rgb(pal.msg_in_date_fg))
-                            .truncate()
-                            .child(format!("cwd: {cwd_text}")),
-                    )
-                }),
-        )
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .justify_end()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .id("tool-perm-deny-btn")
-                        .cursor_pointer()
-                        .px(px(12.0))
-                        .py(px(6.0))
-                        .rounded(px(8.0))
-                        .bg(rgb(deny_bg))
-                        .border_1()
-                        .border_color(TdesktopThemePalette::rgba_with_alpha(deny_fg, 0.28))
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(deny_fg))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                cb_deny(this, id_deny.clone(), ToolApprovalDecision::Deny, cx);
-                            }),
-                        )
-                        .child(tr_str(lang, "拒绝", "Deny")),
-                )
-                .child(
-                    div()
-                        .id("tool-perm-always-btn")
-                        .cursor_pointer()
-                        .px(px(12.0))
-                        .py(px(6.0))
-                        .rounded(px(8.0))
-                        .bg(rgb(always_bg))
-                        .border_1()
-                        .border_color(TdesktopThemePalette::rgba_with_alpha(always_fg, 0.28))
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(always_fg))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                cb_always(
-                                    this,
-                                    id_always.clone(),
-                                    ToolApprovalDecision::AllowAlways,
-                                    cx,
-                                );
-                            }),
-                        )
-                        .child(tr_str(lang, "始终允许", "Always Allow")),
-                )
-                .child(
-                    div()
-                        .id("tool-perm-once-btn")
-                        .cursor_pointer()
-                        .px(px(13.0))
-                        .py(px(6.0))
-                        .rounded(px(8.0))
-                        .bg(rgb(allow_once_bg))
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(0xFFFFFF))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                cb_once(
-                                    this,
-                                    id_once.clone(),
-                                    ToolApprovalDecision::AllowOnce,
-                                    cx,
-                                );
-                            }),
-                        )
-                        .child(tr_str(lang, "允许一次", "Allow Once")),
-                ),
-        );
+    let on_decide_rc = Rc::new(move |this: &mut V, id: String, kind: PermissionReplyKind, cx: &mut Context<V>| {
+        on_decide(this, id, ToolApprovalDecision::from_reply_kind(&kind), cx);
+    });
+    let card = render_upgraded_permission_dock_inline(
+        &dock.engine,
+        pal,
+        lang,
+        cx,
+        UpgradedDockCallbacks {
+            on_prev: Rc::new(on_prev),
+            on_next: Rc::new(on_next),
+            on_decide: on_decide_rc,
+            on_toggle_auto_accept: None,
+            on_toggle_guidance: None,
+            on_reject_guidance: None,
+            on_submit_form: None,
+            on_cancel_form: None,
+        },
+    )?;
 
     Some(
         div()
@@ -541,25 +334,66 @@ impl Render for ToolPermissionDock {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let pal = self.palette;
         let lang = self.language_id.clone();
-        if let Some(el) = render_tool_permission_dock_inline(
-            self,
+        if let Some(card) = render_upgraded_permission_dock_inline(
+            &self.engine,
             &pal,
             &lang,
             cx,
-            |this, cx| {
-                this.step_prev();
-                cx.notify();
-            },
-            |this, cx| {
-                this.step_next();
-                cx.notify();
-            },
-            |this, id, decision, cx| {
-                this.decide(&id, decision);
-                cx.notify();
+            UpgradedDockCallbacks {
+                on_prev: Rc::new(|this: &mut Self, cx: &mut Context<Self>| {
+                    this.step_prev();
+                    cx.notify();
+                }),
+                on_next: Rc::new(|this: &mut Self, cx: &mut Context<Self>| {
+                    this.step_next();
+                    cx.notify();
+                }),
+                on_decide: Rc::new(|this: &mut Self, id, kind, cx: &mut Context<Self>| {
+                    match kind {
+                        PermissionReplyKind::RejectWithGuidance(guide) => {
+                            let _ = this.reject_with_guidance(&id, guide);
+                        }
+                        other => {
+                            this.decide(&id, ToolApprovalDecision::from_reply_kind(&other));
+                        }
+                    }
+                    cx.notify();
+                }),
+                on_toggle_auto_accept: Some(Rc::new(|this: &mut Self, cx: &mut Context<Self>| {
+                    let _ = this.toggle_auto_accept();
+                    cx.notify();
+                })),
+                on_toggle_guidance: Some(Rc::new(|this: &mut Self, cx: &mut Context<Self>| {
+                    this.engine.reject_guidance_open = !this.engine.reject_guidance_open;
+                    cx.notify();
+                })),
+                on_reject_guidance: Some(Rc::new(|this: &mut Self, id, cx: &mut Context<Self>| {
+                    let draft = this.engine.guidance_draft.clone();
+                    let _ = this.reject_with_guidance(&id, draft);
+                    cx.notify();
+                })),
+                on_submit_form: Some(Rc::new(|this: &mut Self, cx: &mut Context<Self>| {
+                    let _ = this.submit_active_form();
+                    cx.notify();
+                })),
+                on_cancel_form: Some(Rc::new(|this: &mut Self, cx: &mut Context<Self>| {
+                    let _ = this.cancel_active_form();
+                    cx.notify();
+                })),
             },
         ) {
-            return el;
+            return div()
+                .id("stage-tool-permission-dock-wrap")
+                .w_full()
+                .flex_shrink_0()
+                .px(px(20.0))
+                .pt(px(4.0))
+                .pb(px(6.0))
+                .bg(rgb(pal.stage_bg))
+                .flex()
+                .justify_center()
+                .child(card)
+                .into_any_element();
         }
 
         div()
@@ -579,3 +413,71 @@ impl Render for ToolPermissionDock {
             .into_any_element()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::views::openbot::tool_permission_dock::{FormField, FormFieldKind, FormFieldValue};
+
+    #[std::prelude::v1::test]
+    fn stage_permission_dock_delegates_single_engine_with_glob_safety_and_forms() {
+        let mut dock = ToolPermissionDock::new(0);
+        dock.push_request(
+            PendingToolApproval::new("p1", "edit", "Patch src/app.rs")
+                .with_target("src/app.rs")
+                .with_risk_level("ephemeral"),
+        );
+        assert_eq!(dock.pending_count, 1);
+        let upgraded = dock.active_upgraded_request().expect("upgraded active");
+        assert_eq!(upgraded.pattern_preview.glob, "src/*");
+        assert!(!upgraded.can_save, "ephemeral request must disallow AllowAlways");
+
+        // AllowAlways is rejected when can_save == false.
+        dock.decide("p1", ToolApprovalDecision::AllowAlways);
+        assert_eq!(dock.pending_count, 1);
+        assert!(dock.take_last_decision().is_none());
+
+        // Reject with inline guidance routes over Control lane.
+        let guide_write = dock
+            .reject_with_guidance("p1", "Use read-only diff first")
+            .expect("reject with guidance");
+        assert!(guide_write.lane.is_control());
+        assert_eq!(dock.pending_count, 0);
+        assert_eq!(
+            dock.take_last_decision(),
+            Some(("p1".to_string(), ToolApprovalDecision::Deny))
+        );
+
+        // Shift+Cmd+A auto-accept never bypasses required == true or PendingForm.
+        let _ = dock.set_auto_accept(true);
+        dock.push_request(
+            PendingToolApproval::new("p-crit", "shell", "Critical action")
+                .with_risk_level("critical")
+                .with_policy_tier(ToolApprovalPolicyTier::Blocked),
+        );
+        assert_eq!(dock.pending_count, 1);
+
+        dock.push_form(PendingForm {
+            id: "f1".into(),
+            session_id: "stage".into(),
+            title: "Confirm Target".into(),
+            description: String::new(),
+            fields: vec![FormField {
+                id: "env".into(),
+                label: "Env".into(),
+                description: String::new(),
+                required: true,
+                kind: FormFieldKind::Text {
+                    placeholder: "prod".into(),
+                    min_len: Some(2),
+                    max_len: Some(16),
+                },
+                value: FormFieldValue::Text("staging".into()),
+            }],
+        });
+        assert!(dock.engine.active_form().is_some());
+        let submitted = dock.submit_active_form().expect("valid form submits");
+        assert!(submitted.lane.is_control());
+    }
+}
+

@@ -222,7 +222,7 @@ fn test_canonical_invoice_stars_payment_card() {
     {
         assert_eq!(title, "Cloud Agent Workspace Subscription");
         assert_eq!(amount_stars, 250);
-        assert_eq!(currency, "Telegram Stars");
+        assert_eq!(currency, "Fabushi Credits");
         assert_eq!(status, InvoiceStatus::Paid);
         assert_eq!(receipt_id.as_deref(), Some("TG-STARS-948123"));
     } else {

@@ -5034,10 +5034,17 @@ impl BrowserWorkspace {
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
             let res = run_on_tokio(&handle, async move {
                 let report = tokio::task::spawn_blocking(|| {
-                    let probe = probe_local_chrome_cookies();
-                    let db_path = probe.cookie_db_path.ok_or_else(|| {
-                        "No local Chrome/Chromium cookie database found.".to_string()
-                    })?;
+                    let db_path = match probe_local_chrome_cookies() {
+                        ChromeImportProbe::Available { path, .. } => path,
+                        ChromeImportProbe::PermissionDeniedTcc { guidance, .. } => {
+                            return Err(guidance);
+                        }
+                        ChromeImportProbe::NotFound => {
+                            return Err(
+                                "No local Chrome/Chromium cookie database found.".to_string(),
+                            );
+                        }
+                    };
                     import_cookies_from_chrome_sqlite(
                         &db_path,
                         &SystemChromeKeyProvider,
@@ -5063,11 +5070,13 @@ impl BrowserWorkspace {
                         http_only: c.http_only,
                         expires: c.expires.map(|s| s as f64),
                         same_site: match c.same_site {
-                            Some(SameSitePolicy::Strict) => {
+                            Some(bot_browser::SameSitePolicy::Strict) => {
                                 bot_browser::engine::CookieSameSite::Strict
                             }
-                            Some(SameSitePolicy::Lax) => bot_browser::engine::CookieSameSite::Lax,
-                            Some(SameSitePolicy::None) => {
+                            Some(bot_browser::SameSitePolicy::Lax) => {
+                                bot_browser::engine::CookieSameSite::Lax
+                            }
+                            Some(bot_browser::SameSitePolicy::None) => {
                                 bot_browser::engine::CookieSameSite::NoRestriction
                             }
                             None => bot_browser::engine::CookieSameSite::Unspecified,

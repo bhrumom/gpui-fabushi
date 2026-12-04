@@ -1616,7 +1616,9 @@ impl CefEngineSurface {
         let ob = self.palette.openbot_palette();
         let tab_id = self.tab_id;
         let host_dismiss = Arc::clone(&self.host);
-        let short = bot_browser::engine::host_display(popup_url).host;
+        let short = bot_browser::engine::host_display(popup_url)
+            .map(|h| h.host)
+            .unwrap_or_else(|| popup_url.to_string());
         let headline = if is_zh {
             if count > 1 {
                 format!("已拦截 {count} 个弹出窗口（{short}）")

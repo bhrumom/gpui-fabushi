@@ -74,6 +74,17 @@ use crate::views::stage::wallpaper::{
     render_openbot_stage_backdrop, render_syncing_workspace_placeholder, render_themed_wallpaper,
     resolve_openbot_stage_backdrop_hex,
 };
+use opencode_core::{
+    FollowEffect, FollowEvent, FollowMachine, FollowState, JUMP_TO_LATEST_THRESHOLD_SCREENS,
+    LineReveal, LineRevealConfig, LiveActivity, RunEvent, RunSignals, SessionRunState,
+    snap_stream_slice,
+};
+use crate::views::stage::activity_capsule::{
+    ActivityCapsuleAction, ActivityCapsuleState, ActivityClockEntity, render_activity_capsule,
+};
+use crate::views::stage::session_hud::{
+    AgentMode, SessionHudAction, SessionHudState, render_session_hud,
+};
 pub use crate::views::stage::cards::*;
 
 pub use crate::views::stage::cards::text_card::{
@@ -81,6 +92,17 @@ pub use crate::views::stage::cards::text_card::{
     K_ATTACH_MESSAGE_TO_PREVIOUS_SECONDS_DELTA, MSG_MAX_WIDTH, MSG_MIN_WIDTH,
     RichSpanKind, RichTextSpan, parse_markdown_spans,
 };
+
+/// Narrow viewport breakpoint (`768px`) across which reading anchors are preserved verbatim.
+pub const NARROW_VIEWPORT_BREAKPOINT_PX: f32 = 768.0;
+
+/// Exact reading anchor preserved across narrow `<768px` resizes and disclosure toggles.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReadingAnchor {
+    pub session_id: String,
+    pub anchor_key: String,
+    pub scroll_y: f32,
+}
 
 pub fn parse_timestamp_seconds(ts: &str) -> Option<i64> {
     let ts = ts.trim();
@@ -994,6 +1016,17 @@ pub struct ConversationStage {
     pub search_remote_seq: u64,
     pub pending_in_chat_search: Option<InChatSearchRequest>,
     pub search_remote_hits: Vec<(u64, String)>,
+    // OC-F32: Silky Streaming (LineReveal), Follow/Anchored Scroll, RunState, Activity Capsule & Session HUD
+    pub line_reveal: LineReveal,
+    pub follow_machine: FollowMachine,
+    pub session_run_state: SessionRunState,
+    pub activity_capsule: ActivityCapsuleState,
+    pub activity_clock_entity: Option<Entity<ActivityClockEntity>>,
+    pub session_hud: SessionHudState,
+    pub reading_anchor: Option<ReadingAnchor>,
+    pub last_viewport_width_px: f32,
+    pub pending_hud_action: Option<SessionHudAction>,
+    pub pending_capsule_action: Option<ActivityCapsuleAction>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1247,9 +1280,244 @@ impl ConversationStage {
             search_remote_seq: 0,
             pending_in_chat_search: None,
             search_remote_hits: Vec::new(),
+            line_reveal: LineReveal::new(LineRevealConfig::default()),
+            follow_machine: FollowMachine::new(),
+            session_run_state: SessionRunState::Idle,
+            activity_capsule: ActivityCapsuleState::new(),
+            activity_clock_entity: None,
+            session_hud: SessionHudState::new(),
+            reading_anchor: None,
+            last_viewport_width_px: 0.0,
+            pending_hud_action: None,
+            pending_capsule_action: None,
         };
         stage.row_height_cache.rebuild_prefix_sums(&stage.messages);
         stage
+    }
+
+    // -----------------------------------------------------------------------
+    // OC-F32: LineReveal Causal Drip, Follow/Anchored Scroll, RunState & HUD
+    // -----------------------------------------------------------------------
+
+    /// Updates `reduced_motion` and reconfigures [`LineReveal`] so reduced-motion mode
+    /// flushes buffered text immediately without stalling stream completion.
+    pub fn set_reduced_motion(&mut self, reduced: bool) {
+        self.reduced_motion = reduced;
+        let cfg = *self.line_reveal.config();
+        self.line_reveal
+            .set_config(LineRevealConfig::new(cfg.refresh_hz, cfg.end_drain_ms, reduced));
+    }
+
+    /// Feeds an incremental streaming delta through [`LineReveal`] and returns the
+    /// Markdown/UTF-8 snapped visible text slice.
+    pub fn push_streaming_delta(
+        &mut self,
+        message_id: &str,
+        delta: &str,
+        observed_dt_ms: Option<f32>,
+    ) -> &str {
+        if self.line_reveal.full_text().is_empty() && !self.line_reveal.has_seen(message_id) {
+            self.line_reveal.start_message(message_id, "", false);
+        }
+        self.line_reveal.push_delta(delta, observed_dt_ms);
+        self.line_reveal.visible_text()
+    }
+
+    /// Advances the causal adaptive drip cursor by `dt_ms` milliseconds.
+    pub fn advance_line_reveal(&mut self, dt_ms: f32) -> &str {
+        self.line_reveal.tick(dt_ms)
+    }
+
+    /// Signals terminal stream completion, arming the 80ms linear drain (or immediate flush
+    /// under `reduced_motion`) and marking the message ID seen to prevent replay.
+    pub fn finish_streaming_reveal(&mut self) {
+        self.line_reveal.finish();
+    }
+
+    /// Returns `true` when [`LineReveal`] has fully drained all buffered streaming bytes.
+    pub fn is_streaming_reveal_complete(&self) -> bool {
+        !self.line_reveal.needs_animation_frame()
+    }
+
+    /// Returns a UTF-8 and Markdown-safe preview slice using [`snap_stream_slice`].
+    pub fn snap_markdown_preview(text: &str, target_bytes: usize) -> &str {
+        let end = snap_stream_slice(text, target_bytes);
+        &text[..end]
+    }
+
+    /// Current scroll distance from the live transcript bottom measured in viewport heights.
+    pub fn current_screens_from_bottom(&self) -> f32 {
+        let vp_h = self.effective_viewport_height().max(1.0);
+        f32::from(self.distance_from_bottom()) / vp_h
+    }
+
+    fn current_session_key(&self) -> String {
+        match (self.active_chat_id, self.active_thread_id.as_deref()) {
+            (Some(cid), Some(tid)) => format!("chat:{cid}:thread:{tid}"),
+            (Some(cid), None) => format!("chat:{cid}"),
+            (None, _) => "session:none".to_string(),
+        }
+    }
+
+    fn capture_reading_anchor(&self, explicit_key: Option<String>) -> ReadingAnchor {
+        let scroll_y = f32::from(-self.scroll_handle.offset().y).max(0.0);
+        let anchor_key = explicit_key.unwrap_or_else(|| {
+            let (start_idx, _) = self.row_height_cache.visible_range(
+                scroll_y,
+                self.effective_viewport_height(),
+                0.0,
+                self.messages.len(),
+            );
+            self.messages
+                .get(start_idx)
+                .map(|m| format!("msg:{}", m.id))
+                .unwrap_or_else(|| "top".to_string())
+        });
+        ReadingAnchor {
+            session_id: self.current_session_key(),
+            anchor_key,
+            scroll_y,
+        }
+    }
+
+    /// Synchronizes [`FollowMachine`] with the user's current scroll position and records
+    /// `(session_id, anchor_key, scroll_y)` when detached.
+    pub fn sync_follow_on_scroll(&mut self) -> FollowEffect {
+        let at_bottom = self.is_at_bottom();
+        let screens_from_bottom = self.current_screens_from_bottom();
+        let effect = self.follow_machine.step(FollowEvent::UserScrolled {
+            at_bottom,
+            screens_from_bottom,
+        });
+        self.is_anchored_to_bottom = self.follow_machine.is_following();
+        if at_bottom {
+            self.reading_anchor = None;
+        } else {
+            self.reading_anchor = Some(self.capture_reading_anchor(None));
+        }
+        effect
+    }
+
+    /// Handles a collapsible reasoning/tool/code disclosure toggle without scroll jumping,
+    /// anchoring the toggled card via [`FollowState::Anchored`] / [`FollowEffect::KeepAnchorOnScreen`].
+    pub fn notify_disclosure_toggled(&mut self, key: impl Into<String>) -> FollowEffect {
+        let key_str = key.into();
+        let at_bottom = self.is_at_bottom();
+        let screens_from_bottom = self.current_screens_from_bottom();
+        let effect = self.follow_machine.step(FollowEvent::DisclosureToggled {
+            key: key_str.clone(),
+            at_bottom,
+            screens_from_bottom,
+        });
+        self.is_anchored_to_bottom = self.follow_machine.is_following();
+        match &effect {
+            FollowEffect::ScrollToBottom => {
+                self.reading_anchor = None;
+                self.scroll_to_bottom();
+            }
+            FollowEffect::KeepAnchorOnScreen(anchor_key) => {
+                self.reading_anchor = Some(self.capture_reading_anchor(Some(anchor_key.clone())));
+            }
+            FollowEffect::None => {}
+        }
+        effect
+    }
+
+    /// Preserves the exact `(session_id, anchor_key, scroll_y)` reading anchor across viewport
+    /// resizes (including crossing the narrow `<768px` breakpoint).
+    pub fn handle_viewport_resize(&mut self, new_width_px: f32) -> FollowEffect {
+        let prev_width = self.last_viewport_width_px;
+        let crossed_narrow = prev_width > 0.0
+            && ((prev_width >= NARROW_VIEWPORT_BREAKPOINT_PX
+                && new_width_px < NARROW_VIEWPORT_BREAKPOINT_PX)
+                || (prev_width < NARROW_VIEWPORT_BREAKPOINT_PX
+                    && new_width_px >= NARROW_VIEWPORT_BREAKPOINT_PX));
+        self.last_viewport_width_px = new_width_px;
+
+        let preserved = if matches!(self.follow_machine.state(), FollowState::Following) {
+            None
+        } else {
+            let anchor = self
+                .reading_anchor
+                .clone()
+                .unwrap_or_else(|| self.capture_reading_anchor(None));
+            if crossed_narrow || self.reading_anchor.is_none() {
+                self.reading_anchor = Some(anchor.clone());
+            }
+            Some(anchor.anchor_key)
+        };
+
+        let effect = self.follow_machine.step(FollowEvent::ViewportResized {
+            preserve_key: preserved,
+        });
+        match &effect {
+            FollowEffect::ScrollToBottom => self.scroll_to_bottom(),
+            FollowEffect::KeepAnchorOnScreen(_) => {
+                if let Some(anchor) = &self.reading_anchor {
+                    if anchor.session_id == self.current_session_key() {
+                        self.scroll_handle
+                            .set_offset(Point::new(px(0.0), px(-anchor.scroll_y)));
+                    }
+                }
+            }
+            FollowEffect::None => {}
+        }
+        effect
+    }
+
+    /// Re-attaches [`FollowMachine`] to the live bottom edge and scrolls to the latest message.
+    pub fn jump_to_latest(&mut self) {
+        let _ = self.follow_machine.step(FollowEvent::JumpToLatest);
+        self.reading_anchor = None;
+        self.scroll_to_bottom();
+    }
+
+    /// Returns `true` strictly when detached/anchored more than `JUMP_TO_LATEST_THRESHOLD_SCREENS`
+    /// (`> 1.0` viewport) above the live bottom edge.
+    pub fn show_jump_to_latest_pill(&self) -> bool {
+        let _ = JUMP_TO_LATEST_THRESHOLD_SCREENS;
+        self.follow_machine.show_jump_to_latest()
+    }
+
+    /// Applies an authoritative [`RunEvent`] across [`SessionRunState`], [`ActivityCapsuleState`],
+    /// and [`SessionHudState`], enforcing the `SessionRunState::Stopping` freeze.
+    pub fn apply_session_run_event(&mut self, event: RunEvent, now_ms: u64) -> bool {
+        let changed = self.activity_capsule.apply_run_event(event, now_ms);
+        self.session_run_state = self.activity_capsule.run_state.clone();
+        self.session_hud.sync_run_state(self.session_run_state.clone());
+        changed
+    }
+
+    /// Requests stop on the active turn, freezing [`SessionRunState::Stopping`].
+    pub fn request_stop_active_turn(&mut self, now_ms: u64) -> bool {
+        self.apply_session_run_event(RunEvent::StopRequested { now_ms }, now_ms)
+    }
+
+    /// Safe `Ctrl+B` background detach handler: strict no-op unless `can_background()` is `true`.
+    pub fn try_background_detach(&mut self) -> bool {
+        if !self.session_run_state.can_background() {
+            return false;
+        }
+        let detached = self.activity_capsule.try_background_detach();
+        self.session_run_state = self.activity_capsule.run_state.clone();
+        self.session_hud.sync_run_state(self.session_run_state.clone());
+        detached
+    }
+
+    pub fn set_hud_agent_mode(&mut self, mode: AgentMode) {
+        self.session_hud.set_agent_mode(mode);
+    }
+
+    pub fn cycle_hud_agent_mode(&mut self, reverse: bool) -> AgentMode {
+        self.session_hud.cycle_agent_mode(reverse)
+    }
+
+    pub fn take_pending_hud_action(&mut self) -> Option<SessionHudAction> {
+        self.pending_hud_action.take()
+    }
+
+    pub fn take_pending_capsule_action(&mut self) -> Option<ActivityCapsuleAction> {
+        self.pending_capsule_action.take()
     }
 
     pub fn active_saved_tag_message_ids(&self) -> Option<HashSet<u64>> {
@@ -2214,6 +2482,26 @@ impl ConversationStage {
         timestamp: &str,
         text: String,
     ) {
+        let display_text = if self.active_chat_id == Some(chat_id) && !self.reduced_motion {
+            let msg_key = format!("chat:{chat_id}:msg:{msg_id}");
+            if let Some(delta) = text.strip_prefix(self.line_reveal.full_text()) {
+                if !delta.is_empty() {
+                    self.line_reveal.push_delta(delta, None);
+                }
+            } else {
+                self.line_reveal.start_message(msg_key, &text, false);
+            }
+            let _ = self.line_reveal.tick(16.0);
+            let snapped_end = snap_stream_slice(&text, text.len());
+            if self.line_reveal.visible_text().is_empty() {
+                text[..snapped_end].to_string()
+            } else {
+                self.line_reveal.visible_text().to_string()
+            }
+        } else {
+            text.clone()
+        };
+
         let make_model = |t: String| MessageItemModel {
             id: msg_id,
             sender_id,
@@ -2235,7 +2523,7 @@ impl ConversationStage {
         if self.active_chat_id == Some(chat_id) {
             if let Some(pos) = self.messages.iter().rposition(|m| m.id == msg_id) {
                 self.messages[pos].content = MessageContent::Text {
-                    text: text.clone(),
+                    text: display_text,
                     is_edited: false,
                 };
                 if let Some(hist) = self.chat_histories.get_mut(&chat_id) {
@@ -2252,11 +2540,15 @@ impl ConversationStage {
                     self.row_height_cache.mark_dirty();
                     self.row_height_cache.rebuild_prefix_sums(&self.messages);
                 }
-                if self.is_anchored_to_bottom {
+                let screens_from_bottom = self.current_screens_from_bottom();
+                let effect = self
+                    .follow_machine
+                    .step(FollowEvent::ContentAppended { screens_from_bottom });
+                if matches!(effect, FollowEffect::ScrollToBottom) && self.is_anchored_to_bottom {
                     self.scroll_to_bottom();
                 }
             } else {
-                self.add_message(make_model(text));
+                self.add_message(make_model(display_text));
             }
         } else {
             let hist = self.chat_histories.entry(chat_id).or_default();
@@ -3176,14 +3468,41 @@ impl ConversationStage {
         } else {
             trimmed.to_string()
         };
+        let now_ms = stage_now_ms();
         let was_idle = self.bot_activity_state.eq_ignore_ascii_case("idle");
         let is_now_idle = next_state.eq_ignore_ascii_case("idle");
         if is_now_idle {
             self.bot_activity_started_at_ms = None;
             self.bot_activity_steps_expanded = false;
             self.bot_activity_tick_gen = self.bot_activity_tick_gen.wrapping_add(1);
-        } else if was_idle || self.bot_activity_started_at_ms.is_none() {
-            self.bot_activity_started_at_ms = Some(stage_now_ms());
+            self.finish_streaming_reveal();
+            self.apply_session_run_event(
+                RunEvent::TurnFinished {
+                    interrupted: false,
+                    now_ms,
+                },
+                now_ms,
+            );
+        } else {
+            if was_idle || self.bot_activity_started_at_ms.is_none() {
+                self.bot_activity_started_at_ms = Some(now_ms);
+            }
+            let lower = next_state.to_ascii_lowercase();
+            let signals = RunSignals {
+                preparing: lower.contains("prepar"),
+                waiting_user: lower.contains("wait_user") || lower.contains("approval"),
+                thinking: lower.contains("think") || lower.contains("reason"),
+                active_shells: usize::from(lower.contains("shell") || lower.contains("bash")),
+                active_scripts: usize::from(lower.contains("script")),
+                active_subagents: usize::from(lower.contains("subagent")),
+                ..RunSignals::default()
+            };
+            let ev = if self.session_run_state.is_active() {
+                RunEvent::ActivityUpdated { signals }
+            } else {
+                RunEvent::TurnStarted { signals }
+            };
+            self.apply_session_run_event(ev, now_ms);
         }
         self.bot_activity_state = next_state;
         self.bot_activity_detail = detail.filter(|d| !d.trim().is_empty());
@@ -4204,6 +4523,44 @@ impl Render for ConversationStage {
         let can_block_peer = !is_group_chat && !self.is_saved_messages;
         let is_apple = self.palette.is_apple_style();
         let stage_w = self.effective_stage_width();
+
+        // OC-F32: Synchronize FollowMachine, narrow <768px reading anchor, Session HUD, and isolated 1s clock.
+        let _ = self.sync_follow_on_scroll();
+        if (stage_w - self.last_viewport_width_px).abs() >= 1.0 {
+            let _ = self.handle_viewport_resize(stage_w);
+        }
+        if !self.active_model_label.is_empty() && self.session_hud.model_label != self.active_model_label {
+            self.session_hud
+                .set_model(self.active_provider_name.clone(), self.active_model_label.clone());
+        }
+        if let Some(ctx_usage) = &self.context_usage {
+            self.session_hud
+                .update_context(ctx_usage.used_tokens, ctx_usage.window_tokens);
+        }
+        let capsule_active = self.activity_capsule.is_active();
+        if capsule_active {
+            let now_ms = stage_now_ms();
+            let is_dark = self.palette.mode.is_dark();
+            let muted_hex = self.palette.text_secondary;
+            let clock_entity = self
+                .activity_clock_entity
+                .get_or_insert_with(|| cx.new(|_| ActivityClockEntity::new(is_dark, muted_hex)));
+            clock_entity.update(cx, |ent, ent_cx| {
+                ent.is_dark = is_dark;
+                ent.text_color_hex = muted_hex;
+                if !ent.is_active {
+                    ent.sync_activity(true, now_ms, ent_cx);
+                }
+            });
+        } else if let Some(clock_entity) = &self.activity_clock_entity {
+            let now_ms = stage_now_ms();
+            clock_entity.update(cx, |ent, ent_cx| {
+                if ent.is_active {
+                    ent.sync_activity(false, now_ms, ent_cx);
+                }
+            });
+        }
+
         self.measured_text_runs.borrow_mut().clear();
         let message_rows = if is_apple {
             self.build_visible_message_rows_apple(
@@ -4245,7 +4602,12 @@ impl Render for ConversationStage {
         };
         let toast_pill = self.toast_banner.clone().map(|toast| self.render_toast_banner_pill(toast, cx));
         let drag_overlay = self.drag_area.is_active().then(|| self.render_drag_area_overlay());
-        let show_scroll_fab = has_active_chat && total_msgs > 0 && (!self.is_at_bottom() || self.unread_incoming_count > 0);
+        let show_jump_to_latest_pill =
+            has_active_chat && total_msgs > 0 && self.show_jump_to_latest_pill();
+        let show_scroll_fab = has_active_chat
+            && total_msgs > 0
+            && !show_jump_to_latest_pill
+            && (!self.is_at_bottom() || self.unread_incoming_count > 0);
         let accent_hex = self.palette.accent;
 
         let bounds_probe_cell = self.stage_bounds_probe.clone();
@@ -5181,6 +5543,44 @@ impl Render for ConversationStage {
                             )
                         },
                     )
+                    .when(self.activity_capsule.is_active(), |el| {
+                        let now_ms = stage_now_ms();
+                        el.child(
+                            div()
+                                .w_full()
+                                .max_w(px(760.0))
+                                .mx_auto()
+                                .px(px(16.0))
+                                .py(px(6.0))
+                                .flex_shrink_0()
+                                .child(render_activity_capsule(
+                                    &self.activity_capsule,
+                                    self.activity_clock_entity.as_ref(),
+                                    now_ms,
+                                    &self.palette,
+                                    &self.lang_id,
+                                    cx,
+                                    |this, action, cx| {
+                                        let now = stage_now_ms();
+                                        match action {
+                                            ActivityCapsuleAction::HoverChanged(h) => {
+                                                this.activity_capsule.hovered = h;
+                                            }
+                                            ActivityCapsuleAction::RequestStop => {
+                                                this.request_stop_active_turn(now);
+                                                this.pending_capsule_action = Some(action);
+                                            }
+                                            ActivityCapsuleAction::BackgroundDetach => {
+                                                if this.try_background_detach() {
+                                                    this.pending_capsule_action = Some(action);
+                                                }
+                                            }
+                                        }
+                                        cx.notify();
+                                    },
+                                )),
+                        )
+                    })
                     .when(bottom_spacer_height > 0.0, |el| {
                         el.child(div().id("stage-bottom-spacer").w_full().h(px(bottom_spacer_height)).flex_shrink_0())
                     }),
@@ -5274,9 +5674,44 @@ impl Render for ConversationStage {
             })
             .when_some(sticky_date_pill, |el, pill| el.child(pill))
             .when_some(toast_pill, |el, pill| el.child(pill))
+            .when(show_jump_to_latest_pill, |el| {
+                let is_zh = self.lang_id.starts_with("zh");
+                let pill_label = if self.unread_incoming_count > 0 {
+                    if is_zh {
+                        format!("跳到最新 ({})", self.unread_incoming_count)
+                    } else {
+                        format!("Jump to latest ({})", self.unread_incoming_count)
+                    }
+                } else if is_zh {
+                    "跳到最新".to_string()
+                } else {
+                    "Jump to latest".to_string()
+                };
+                el.child(
+                    div()
+                        .id("stage-jump-to-latest-pill")
+                        .absolute()
+                        .bottom(px(16.0))
+                        .right(px(18.0))
+                        .px(px(12.0))
+                        .py(px(6.0))
+                        .rounded_full()
+                        .bg(rgb(self.palette.accent))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xFFFFFF))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.jump_to_latest();
+                            cx.notify();
+                        }))
+                        .child(pill_label),
+                )
+            })
             .when(show_scroll_fab, |el| {
                 let unread = self.unread_incoming_count as u32;
                 el.child(render_scroll_to_bottom_fab(unread, &self.palette, cx, |this, cx| {
+                    this.jump_to_latest();
                     this.handle_topbar_action(TopBarUiAction::ScrollToBottom, cx);
                 }))
             })
@@ -5831,6 +6266,38 @@ impl Render for ConversationStage {
                     .children(comment_items),
             );
         } else {
+            if has_active_chat
+                && (self.is_bot_chat
+                    || self.active_fabushi_bot.is_some()
+                    || !self.session_hud.model_label.is_empty())
+            {
+                root = root.child(render_session_hud(
+                    &self.session_hud,
+                    &self.palette,
+                    &self.lang_id,
+                    cx,
+                    |this, action, cx| {
+                        match action {
+                            SessionHudAction::CycleAgentMode => {
+                                this.cycle_hud_agent_mode(false);
+                                this.pending_hud_action = Some(action);
+                            }
+                            SessionHudAction::OpenModelPicker => {
+                                this.model_picker_open = !this.model_picker_open;
+                                this.pending_hud_action = Some(action);
+                            }
+                            SessionHudAction::OpenContextPopover => {
+                                this.context_popover_open = !this.context_popover_open;
+                                this.pending_hud_action = Some(action);
+                            }
+                            _ => {
+                                this.pending_hud_action = Some(action);
+                            }
+                        }
+                        cx.notify();
+                    },
+                ));
+            }
             root = root.child(transcript);
         }
 
@@ -6387,5 +6854,92 @@ mod tests {
         assert_eq!(fast.prefix_sums, reference.prefix_sums);
         assert_eq!(fast.total_height, reference.total_height);
     }
+
+    #[std::prelude::v1::test]
+    fn stage_line_reveal_reduced_motion_and_markdown_safe_slicing() {
+        let mut stage = ConversationStage::new();
+        let preview = ConversationStage::snap_markdown_preview("Testing **bold** prose", 12);
+        assert!(!preview.contains("**"));
+
+        stage.set_reduced_motion(true);
+        let vis = stage.push_streaming_delta("msg-rm-1", "Final **answer** ready.", Some(16.0));
+        assert_eq!(vis, "Final **answer** ready.");
+        stage.finish_streaming_reveal();
+        assert!(stage.is_streaming_reveal_complete());
+    }
+
+    #[std::prelude::v1::test]
+    fn stage_follow_machine_threshold_and_narrow_768px_anchor_preservation() {
+        let mut stage = ConversationStage::new();
+        stage.set_chat(95, "Fabushi", "bot", "FB", 0x007CF7);
+        for i in 1..=20 {
+            stage.add_incoming_message(i, &format!("Turn message {i}"));
+        }
+        stage.simulated_viewport_height = Some(600.0);
+
+        // Within 1 viewport (400px from bottom => 0.67 screens): pill MUST stay hidden.
+        stage.set_simulated_scroll_offset(
+            Point::new(px(0.0), px(-1600.0)),
+            Size::new(px(0.0), px(2000.0)),
+        );
+        let _ = stage.sync_follow_on_scroll();
+        assert!(!stage.show_jump_to_latest_pill());
+
+        // Beyond 1 viewport (900px from bottom => 1.5 screens): pill MUST appear.
+        stage.set_simulated_scroll_offset(
+            Point::new(px(0.0), px(-1100.0)),
+            Size::new(px(0.0), px(2000.0)),
+        );
+        let _ = stage.sync_follow_on_scroll();
+        assert!(stage.show_jump_to_latest_pill());
+
+        // Narrow <768px resize preserves exact (session_id, anchor_key, scroll_y) anchor.
+        stage.last_viewport_width_px = 1024.0;
+        let eff = stage.handle_viewport_resize(640.0);
+        assert!(matches!(eff, FollowEffect::KeepAnchorOnScreen(_)));
+        let anchor = stage.reading_anchor.as_ref().expect("reading anchor preserved");
+        assert_eq!(anchor.session_id, "chat:95");
+        assert!((anchor.scroll_y - 1100.0).abs() < 0.5);
+
+        // Jump to latest re-attaches Following and hides the pill.
+        stage.jump_to_latest();
+        assert!(!stage.show_jump_to_latest_pill());
+        assert!(stage.follow_machine.is_following());
+    }
+
+    #[std::prelude::v1::test]
+    fn stage_run_state_stopping_freeze_and_safe_ctrl_b_noop() {
+        let mut stage = ConversationStage::new();
+        assert!(!stage.try_background_detach());
+
+        stage.apply_session_run_event(
+            RunEvent::TurnStarted {
+                signals: RunSignals {
+                    active_shells: 1,
+                    ..RunSignals::default()
+                },
+            },
+            1_000,
+        );
+        assert!(stage.session_run_state.can_background());
+
+        assert!(stage.request_stop_active_turn(2_000));
+        assert!(stage.session_run_state.is_stopping());
+        assert!(!stage.try_background_detach());
+
+        // Late packet cannot resurrect Running while frozen in Stopping.
+        stage.apply_session_run_event(
+            RunEvent::ActivityUpdated {
+                signals: RunSignals {
+                    active_shells: 2,
+                    ..RunSignals::default()
+                },
+            },
+            2_500,
+        );
+        assert!(stage.session_run_state.is_stopping());
+        assert!(!stage.session_run_state.can_background());
+    }
 }
+
 

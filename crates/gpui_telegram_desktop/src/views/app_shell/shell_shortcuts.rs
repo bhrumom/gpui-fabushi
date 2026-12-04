@@ -1,12 +1,14 @@
 //! Keyboard shortcuts, window key dispatch, inspector toggle, language toggle, and nav switching.
 
 use gpui::{ClipboardItem, Context, KeyDownEvent, Window};
+use opencode_core::{HostOs, KeyBind, KeyChord, KeyCode, Keymap, Modifiers, OverlayStack};
 
 use crate::views::app_shell::shell_input_ime::ShellInputTarget;
 use crate::views::boxes::modal_types::ModalDialogKind;
 use crate::views::content_hub::{ContentHubInputTarget, ContentHubSection};
 use crate::views::global_tasks_workspace::TasksWorkspaceTab;
 use crate::views::nav_rail::NavDestination;
+use crate::views::openbot::command_palette::{MOD_HOLD_TAB_HINT_DELAY_MS, PaletteScope};
 use crate::views::openbot::{ServerPlatform, ShortcutChord};
 use crate::views::settings::settings_type::SettingsSectionType;
 use crate::views::shell::{
@@ -14,6 +16,52 @@ use crate::views::shell::{
     ActiveWorkspacePanel, AppShell,
 };
 use crate::views::tdesktop_theme::tr_str;
+
+/// Translates a desktop keystroke into an [`opencode_core::KeyChord`] normalized for `os`.
+pub fn shell_key_to_opencode_chord(
+    key: &str,
+    shift: bool,
+    ctrl: bool,
+    alt: bool,
+    platform: bool,
+    os: HostOs,
+) -> Option<KeyChord> {
+    let key_code = match key.to_ascii_lowercase().as_str() {
+        "tab" | "backtab" => KeyCode::Tab,
+        "enter" | "return" => KeyCode::Enter,
+        "escape" | "esc" => KeyCode::Escape,
+        "backspace" => KeyCode::Backspace,
+        "delete" => KeyCode::Delete,
+        "up" => KeyCode::Up,
+        "down" => KeyCode::Down,
+        "left" => KeyCode::Left,
+        "right" => KeyCode::Right,
+        other => {
+            let mut chars = other.chars();
+            match (chars.next(), chars.next()) {
+                (Some(ch), None) => KeyCode::Char(ch),
+                _ => return None,
+            }
+        }
+    };
+    let mods = Modifiers {
+        primary: platform || (ctrl && os != HostOs::MacOs),
+        ctrl,
+        alt,
+        shift,
+    };
+    Some(KeyChord::new(mods, key_code).normalize_for_os(os))
+}
+
+/// Builds the default per-OS [`Keymap`] for shell shortcut lookup and formatting.
+pub fn default_shell_keymap() -> Keymap {
+    Keymap::for_os(HostOs::current())
+}
+
+/// Validates an [`OverlayStack`] configuration for shortcut priority checks.
+pub fn shell_keymap_overlay_stack_probe() -> OverlayStack {
+    OverlayStack::new()
+}
 
 fn map_shell_key_to_openbot_code(key_lower: &str) -> Option<&'static str> {
     match key_lower {
@@ -414,6 +462,14 @@ impl AppShell {
                 cx.notify();
                 return true;
             }
+            "a" if is_shift
+                && self.is_authenticated
+                && !publish_modal_ime_active
+                && !content_hub_ime_active =>
+            {
+                self.toggle_auto_accept_shortcut(cx);
+                return true;
+            }
             "backspace" | "a" | "u" => {
                 self.clear_active_field(cx);
                 return true;
@@ -693,6 +749,10 @@ impl AppShell {
                 cx.notify();
                 true
             }
+            "p" if is_shift => {
+                self.trigger_cmd_k_command_palette(PaletteScope::Providers, cx);
+                true
+            }
             "p" => {
                 self.open_modal_dialog(
                     tr_str(lang, "创建投票", "Create Poll"),
@@ -803,7 +863,10 @@ impl AppShell {
             }
             return;
         }
-        if self.channel_create_dialog.is_some() || self.global_search_modal.is_some() {
+        if self.channel_create_dialog.is_some()
+            || self.global_search_modal.is_some()
+            || self.command_palette.is_some()
+        {
             // Self-contained modal entities own their own FocusHandle, EntityInputHandler,
             // and key-down listener; never intercept or stop propagation here so macOS/Linux
             // CJK IME receives printable keys and composition control keys unobstructed.
@@ -868,4 +931,163 @@ impl AppShell {
             self.insert_committed_text(ch, cx);
         }
     }
+
+    /// Resolves a desktop keystroke against `self.keymap` while honoring terminal pane scoping.
+    pub fn resolve_opencode_keybind(
+        &self,
+        key: &str,
+        shift: bool,
+        ctrl: bool,
+        alt: bool,
+        platform: bool,
+        in_terminal: bool,
+    ) -> Option<KeyBind> {
+        let chord = shell_key_to_opencode_chord(key, shift, ctrl, alt, platform, self.keymap.os())?;
+        self.keymap
+            .lookup(&chord)
+            .into_iter()
+            .find(|&bind| self.keymap.takes_from_pane(bind, in_terminal))
+    }
+
+    /// Opens or toggles the unified Fabushi `⌘K` / `⌘P` Command Palette (`cmd_k` / `cmd_p`).
+    pub fn trigger_cmd_k_command_palette(&mut self, scope: PaletteScope, cx: &mut Context<Self>) {
+        self.toggle_command_palette(scope, cx);
+    }
+
+    /// Toggles per-project `⇧⌘A` Auto-Accept routine permissions (never bypassing `required: true` or Forms).
+    pub fn toggle_auto_accept_shortcut(&mut self, cx: &mut Context<Self>) -> bool {
+        self.auto_accept_enabled = !self.auto_accept_enabled;
+        if self.auto_accept_enabled {
+            self.enqueue_localized_toast(
+                "已开启自动批准 (⇧⌘A · 强制确认项与表单除外)",
+                "Auto-Accept enabled (⇧⌘A · required approvals & forms excluded)",
+                2000,
+                cx,
+            );
+        } else {
+            self.enqueue_localized_toast(
+                "已关闭自动批准 (⇧⌘A)",
+                "Auto-Accept disabled (⇧⌘A)",
+                1800,
+                cx,
+            );
+        }
+        cx.notify();
+        self.auto_accept_enabled
+    }
+
+    /// Cycles the primary agent mode (`Build` -> `Plan` -> `Explore`) on `Tab` / `Shift+Tab` (`backtab`).
+    pub fn cycle_agent_mode_shortcut(&mut self, reverse: bool, cx: &mut Context<Self>) -> &'static str {
+        let mode = self
+            .composer
+            .update(cx, |composer, ccx| {
+                let next = composer.cycle_agent_mode(reverse);
+                ccx.notify();
+                next
+            });
+        self.stage.update(cx, |st, scx| {
+            st.set_hud_agent_mode(mode);
+            scx.notify();
+        });
+        let next = match mode {
+            gpui_telegram_agent::opencode::AgentMode::Build => "Build",
+            gpui_telegram_agent::opencode::AgentMode::Plan => "Plan",
+            gpui_telegram_agent::opencode::AgentMode::Explore => "Explore",
+        };
+        self.active_agent_mode = next;
+        cx.notify();
+        next
+    }
+
+    /// Handles `Ctrl+B` background detach with a strict safe no-op guard when idle (`!can_background`).
+    pub fn handle_ctrl_b_background_task(
+        &mut self,
+        can_background: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !can_background {
+            return false;
+        }
+        let stage_detached = self.stage.update(cx, |st, scx| {
+            let ok = st.try_background_detach();
+            if ok {
+                scx.notify();
+            }
+            ok
+        });
+        stage_detached || self.try_background_active_work(can_background, cx)
+    }
+
+    /// Handles `Mod`-key release (cancels the 400ms `1..=9` tab hints cleanly if released early).
+    pub fn reset_mod_hold_tab_hints(&mut self, cx: &mut Context<Self>) -> bool {
+        let _delay_ms = MOD_HOLD_TAB_HINT_DELAY_MS;
+        self.cancel_tab_hints(cx)
+    }
+
+    /// Dispatches `KeyBind` actions resolved via `opencode_core::Keymap`.
+    pub fn dispatch_opencode_keybind(
+        &mut self,
+        bind: KeyBind,
+        can_background: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match bind {
+            KeyBind::CommandPalette => {
+                self.trigger_cmd_k_command_palette(PaletteScope::All, cx);
+                true
+            }
+            KeyBind::QuickOpen => {
+                self.trigger_cmd_k_command_palette(PaletteScope::QuickOpen, cx);
+                true
+            }
+            KeyBind::ConnectProvider => {
+                self.trigger_cmd_k_command_palette(PaletteScope::Providers, cx);
+                true
+            }
+            KeyBind::AutoAcceptToggle => {
+                self.toggle_auto_accept_shortcut(cx);
+                true
+            }
+            KeyBind::AgentCycle => {
+                let _ = self.cycle_agent_mode_shortcut(false, cx);
+                true
+            }
+            KeyBind::AgentCycleBack => {
+                let _ = self.cycle_agent_mode_shortcut(true, cx);
+                true
+            }
+            KeyBind::BackgroundTask => self.handle_ctrl_b_background_task(can_background, cx),
+            KeyBind::Settings => {
+                self.navigate_settings_to(SettingsSectionType::Main, cx);
+                true
+            }
+            _ => false,
+        }
+    }
 }
+
+#[cfg(test)]
+mod opencode_keymap_tests {
+    use super::*;
+
+    #[std::prelude::v1::test]
+    fn keymap_chords_translate_and_scope_terminal_safely() {
+        let km = Keymap::for_os(HostOs::MacOs);
+        let cmd_k = shell_key_to_opencode_chord("k", false, false, false, true, HostOs::MacOs)
+            .expect("Cmd+K");
+        assert!(km.lookup(&cmd_k).contains(&KeyBind::CommandPalette));
+        assert!(km.takes_from_pane(KeyBind::CommandPalette, true));
+
+        let shift_cmd_a =
+            shell_key_to_opencode_chord("a", true, false, false, true, HostOs::MacOs)
+                .expect("Shift+Cmd+A");
+        assert!(km.lookup(&shift_cmd_a).contains(&KeyBind::AutoAcceptToggle));
+
+        let ctrl_b = shell_key_to_opencode_chord("b", false, true, false, false, HostOs::MacOs)
+            .expect("Ctrl+B");
+        assert!(km.lookup(&ctrl_b).contains(&KeyBind::BackgroundTask));
+        assert!(!km.takes_from_pane(KeyBind::BackgroundTask, true));
+        assert!(km.takes_from_pane(KeyBind::BackgroundTask, false));
+    }
+}
+

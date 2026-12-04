@@ -80,3 +80,7 @@ pub mod inline_bot_popup;
 pub mod clipboard_image;
 pub mod limit_tray;
 pub use limit_tray::*;
+pub mod prompt_queue_bar;
+pub use prompt_queue_bar::*;
+pub mod workspace_mention;
+pub use workspace_mention::*;

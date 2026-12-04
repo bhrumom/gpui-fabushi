@@ -16,6 +16,7 @@ pub mod content_hub;
 pub mod context_inspector;
 pub mod conversation_stage;
 pub mod drawer;
+pub mod field_autocomplete;
 pub mod global_tasks_workspace;
 pub mod hermes_studio_panels;
 pub mod main_menu_drawer;
@@ -30,6 +31,7 @@ pub mod shell;
 pub mod sidebar;
 pub mod stage;
 pub mod tdesktop_theme;
+pub mod theme;
 pub mod usage_dialog;
 
 pub use app_shell::ModalContainer;

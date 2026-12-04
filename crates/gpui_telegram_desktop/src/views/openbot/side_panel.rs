@@ -93,7 +93,7 @@ pub const LAUNCHER_PRIMARY_PANES: [SidePanelPaneKind; 4] = [
     SidePanelPaneKind::Settings,
 ];
 
-/// All dockable OpenBot right side-panel panes (`SidePanel.tsx` + Background `Tasks` output pane).
+/// All dockable OpenBot right side-panel panes (`SidePanel.tsx` + Background `Tasks` + `Review / Changes`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SidePanelPaneKind {
@@ -104,10 +104,11 @@ pub enum SidePanelPaneKind {
     Question,
     Subagent,
     Tasks,
+    Review,
 }
 
 impl SidePanelPaneKind {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Browser,
         Self::Files,
         Self::Threads,
@@ -115,6 +116,7 @@ impl SidePanelPaneKind {
         Self::Question,
         Self::Subagent,
         Self::Tasks,
+        Self::Review,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -126,6 +128,7 @@ impl SidePanelPaneKind {
             Self::Question => "question",
             Self::Subagent => "subagent",
             Self::Tasks => "tasks",
+            Self::Review => "review",
         }
     }
 
@@ -138,6 +141,7 @@ impl SidePanelPaneKind {
             Self::Question => "Question",
             Self::Subagent => "Subagent",
             Self::Tasks => "Tasks",
+            Self::Review => "Review / Changes",
         }
     }
 
@@ -150,6 +154,7 @@ impl SidePanelPaneKind {
             "question" => Some(Self::Question),
             "subagent" => Some(Self::Subagent),
             "tasks" => Some(Self::Tasks),
+            "review" | "changes" | "diff" => Some(Self::Review),
             _ => None,
         }
     }
@@ -163,6 +168,7 @@ impl SidePanelPaneKind {
             Self::Question => IconName::Search,
             Self::Subagent => IconName::BotRobot,
             Self::Tasks => IconName::TerminalMcp,
+            Self::Review => IconName::Edit,
         }
     }
 
@@ -181,6 +187,8 @@ impl SidePanelPaneKind {
             (Self::Subagent, false) => "Open Subagent",
             (Self::Tasks, true) => "打开 后台任务",
             (Self::Tasks, false) => "Open Tasks",
+            (Self::Review, true) => "打开 变更审阅",
+            (Self::Review, false) => "Open Review / Changes",
         }
     }
 
@@ -203,6 +211,8 @@ impl SidePanelPaneKind {
             (Self::Subagent, false) => "Subagent",
             (Self::Tasks, true) => "后台任务",
             (Self::Tasks, false) => "Tasks",
+            (Self::Review, true) => "变更审阅",
+            (Self::Review, false) => "Review / Changes",
         }
     }
 }
@@ -491,6 +501,8 @@ pub struct SidePanelState {
     pub settings: SideSettingsPaneState,
     pub question: SideQuestionPaneState,
     pub subagent: SideSubagentPaneState,
+    #[serde(default)]
+    pub review: super::diff_panel::DiffPanelState,
 }
 
 impl Default for SidePanelState {
@@ -507,6 +519,7 @@ impl Default for SidePanelState {
             settings: SideSettingsPaneState::default(),
             question: SideQuestionPaneState::default(),
             subagent: SideSubagentPaneState::default(),
+            review: super::diff_panel::DiffPanelState::default(),
         }
     }
 }
@@ -1282,6 +1295,9 @@ fn render_pane_content(
                 .text_color(text_muted)
                 .child("Background Task Output")
         }
+        SidePanelPaneKind::Review => {
+            super::diff_panel::render_diff_panel(&state.review, palette, false)
+        }
     }
 }
 
@@ -1661,5 +1677,18 @@ mod tests {
         );
         assert!(SidePanelPaneKind::ALL.contains(&SidePanelPaneKind::Tasks));
         assert_eq!(LAUNCHER_PRIMARY_PANES.len(), 4);
+    }
+
+    #[std::prelude::v1::test]
+    fn openbot_side_panel_review_changes_pane_metadata_and_state() {
+        assert_eq!(SidePanelPaneKind::parse("review"), Some(SidePanelPaneKind::Review));
+        assert_eq!(SidePanelPaneKind::parse("changes"), Some(SidePanelPaneKind::Review));
+        assert_eq!(SidePanelPaneKind::parse("diff"), Some(SidePanelPaneKind::Review));
+        assert_eq!(SidePanelPaneKind::Review.as_str(), "review");
+        assert_eq!(SidePanelPaneKind::Review.label(), "Review / Changes");
+        assert!(SidePanelPaneKind::ALL.contains(&SidePanelPaneKind::Review));
+        let mut st = SidePanelState::default();
+        st.open_pane(SidePanelPaneKind::Review);
+        assert_eq!(st.active_splits, vec![SidePanelPaneKind::Review]);
     }
 }

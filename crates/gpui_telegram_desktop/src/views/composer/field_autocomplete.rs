@@ -10,7 +10,13 @@
 //! Subsystem: chat_helpers, Feature: TCG-N11
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::time::Duration;
+
+use super::workspace_mention::{
+    DynamicSlashCommand, DynamicSlashRegistry, McpPromptSpec, WorkspaceMention,
+    WorkspaceMentionMatch, WorkspaceMentionProvider,
+};
 
 pub const K_EPHEMERAL_HINT_HOVER_DELAY: Duration = Duration::from_millis(500);
 
@@ -105,7 +111,8 @@ pub struct StickerRow {
     pub emoji: String,
 }
 
-/// Field Autocomplete controller managing popups for `@user`, `#hashtag`, `/command` and stickers.
+/// Field Autocomplete controller managing popups for `@user`/`@workspace`, `#hashtag`,
+/// `/command` (including dynamic `.fabushi`/`.opencode` Markdown & MCP prompts), and stickers.
 /// Target symbol in ledger: `FieldAutocomplete`.
 #[derive(Debug, Clone)]
 pub struct FieldAutocomplete {
@@ -121,6 +128,13 @@ pub struct FieldAutocomplete {
     pub hashtag_rows: Vec<HashtagRow>,
     pub bot_command_rows: Vec<BotCommandRow>,
     pub sticker_rows: Vec<StickerRow>,
+
+    pub workspace_mentions_enabled: bool,
+    pub workspace_provider: WorkspaceMentionProvider,
+    pub workspace_mention_rows: Vec<WorkspaceMentionMatch>,
+    pub dynamic_slash_enabled: bool,
+    pub dynamic_slash_registry: DynamicSlashRegistry,
+    pub dynamic_slash_rows: Vec<DynamicSlashCommand>,
 }
 
 impl Default for FieldAutocomplete {
@@ -137,6 +151,12 @@ impl Default for FieldAutocomplete {
             hashtag_rows: Vec::new(),
             bot_command_rows: Vec::new(),
             sticker_rows: Vec::new(),
+            workspace_mentions_enabled: false,
+            workspace_provider: WorkspaceMentionProvider::new(),
+            workspace_mention_rows: Vec::new(),
+            dynamic_slash_enabled: false,
+            dynamic_slash_registry: DynamicSlashRegistry::new(),
+            dynamic_slash_rows: Vec::new(),
         }
     }
 }
@@ -144,6 +164,70 @@ impl Default for FieldAutocomplete {
 impl FieldAutocomplete {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Enables or disables `@` workspace fuzzy mention completion (`File`/`Directory`/`Agent`/`Skill`/`Session`).
+    pub fn set_workspace_mentions_enabled(&mut self, enabled: bool) {
+        self.workspace_mentions_enabled = enabled;
+        if !enabled {
+            self.workspace_mention_rows.clear();
+        }
+    }
+
+    /// Enables or disables unified dynamic `/` command completion in `FieldAutocomplete`.
+    pub fn set_dynamic_slash_enabled(&mut self, enabled: bool) {
+        self.dynamic_slash_enabled = enabled;
+        if !enabled {
+            self.dynamic_slash_rows.clear();
+        }
+    }
+
+    /// Scans `root` for `@` workspace files/dirs/agents/skills and discovers custom
+    /// `.fabushi/commands/*.md` & `.opencode/commands/*.md` slash commands.
+    pub fn set_workspace_root(&mut self, root: impl Into<PathBuf>) -> (usize, usize) {
+        let root_path = root.into();
+        let files_indexed = self.workspace_provider.scan_workspace(&root_path);
+        let commands_discovered = self.dynamic_slash_registry.discover_commands(&root_path);
+        self.workspace_mentions_enabled = true;
+        self.dynamic_slash_enabled = true;
+        (files_indexed, commands_discovered)
+    }
+
+    pub fn set_workspace_agents(&mut self, agents: Vec<WorkspaceMention>) {
+        self.workspace_provider.set_agents(agents);
+    }
+
+    pub fn set_workspace_skills(&mut self, skills: Vec<WorkspaceMention>) {
+        self.workspace_provider.set_skills(skills);
+    }
+
+    pub fn set_workspace_sessions(&mut self, sessions: Vec<WorkspaceMention>) {
+        self.workspace_provider.set_sessions(sessions);
+    }
+
+    pub fn register_mcp_prompts(&mut self, prompts: Vec<McpPromptSpec>) {
+        self.dynamic_slash_registry.set_mcp_prompts(prompts);
+    }
+
+    pub fn apply_workspace_mention_filter(&mut self) {
+        if !self.workspace_mentions_enabled {
+            self.workspace_mention_rows.clear();
+            return;
+        }
+        self.workspace_mention_rows = self.workspace_provider.search_fuzzy(&self.filter, 24);
+    }
+
+    pub fn apply_dynamic_slash_filter(&mut self) {
+        if !self.dynamic_slash_enabled {
+            self.dynamic_slash_rows.clear();
+            return;
+        }
+        self.dynamic_slash_rows = self
+            .dynamic_slash_registry
+            .search_fuzzy(&self.filter, 24)
+            .into_iter()
+            .map(|(cmd, _)| cmd)
+            .collect();
     }
 
     /// Populates the authoritative `@mention` candidate roster for the active chat/group,
@@ -227,9 +311,25 @@ impl FieldAutocomplete {
 
     pub fn row_count(&self) -> usize {
         match self.autocomplete_type {
-            AutocompleteType::Mentions => self.mention_rows.len(),
+            AutocompleteType::Mentions => {
+                if !self.mention_rows.is_empty() {
+                    self.mention_rows.len()
+                } else if self.workspace_mentions_enabled {
+                    self.workspace_mention_rows.len()
+                } else {
+                    0
+                }
+            }
             AutocompleteType::Hashtags => self.hashtag_rows.len(),
-            AutocompleteType::BotCommands => self.bot_command_rows.len(),
+            AutocompleteType::BotCommands => {
+                if !self.bot_command_rows.is_empty() {
+                    self.bot_command_rows.len()
+                } else if self.dynamic_slash_enabled {
+                    self.dynamic_slash_rows.len()
+                } else {
+                    0
+                }
+            }
             AutocompleteType::Stickers => self.sticker_rows.len(),
         }
     }
@@ -254,8 +354,19 @@ impl FieldAutocomplete {
 
         self.autocomplete_type = kind;
         self.filter = plain.to_lowercase();
-        if kind == AutocompleteType::Mentions {
-            self.apply_mention_filter();
+        match kind {
+            AutocompleteType::Mentions => {
+                self.apply_mention_filter();
+                if self.workspace_mentions_enabled {
+                    self.apply_workspace_mention_filter();
+                }
+            }
+            AutocompleteType::BotCommands => {
+                if self.dynamic_slash_enabled {
+                    self.apply_dynamic_slash_filter();
+                }
+            }
+            AutocompleteType::Hashtags | AutocompleteType::Stickers => {}
         }
         self.is_open = true;
         self.selected_index = if self.row_count() > 0 { 0 } else { -1 };
@@ -265,6 +376,8 @@ impl FieldAutocomplete {
         self.is_open = false;
         self.filter.clear();
         self.selected_index = -1;
+        self.workspace_mention_rows.clear();
+        self.dynamic_slash_rows.clear();
     }
 
     /// Keyboard selection navigation math from `field_autocomplete.cpp:L1530-L1562`.
@@ -326,22 +439,80 @@ impl FieldAutocomplete {
         let idx = self.selected_index as usize;
         match self.autocomplete_type {
             AutocompleteType::Mentions => {
-                let row = &self.mention_rows[idx];
-                Some(if !row.username.is_empty() {
-                    format!("@{}", row.username)
+                if !self.mention_rows.is_empty() {
+                    let row = &self.mention_rows[idx];
+                    Some(if !row.username.is_empty() {
+                        format!("@{}", row.username)
+                    } else {
+                        row.name.clone()
+                    })
+                } else if self.workspace_mentions_enabled {
+                    self.workspace_mention_rows
+                        .get(idx)
+                        .map(|m| m.item.insert_token.clone())
                 } else {
-                    row.name.clone()
-                })
+                    None
+                }
             }
             AutocompleteType::Hashtags => {
                 Some(format!("#{}", self.hashtag_rows[idx].tag))
             }
             AutocompleteType::BotCommands => {
-                Some(format!("/{}", self.bot_command_rows[idx].command))
+                if !self.bot_command_rows.is_empty() {
+                    Some(format!("/{}", self.bot_command_rows[idx].command))
+                } else if self.dynamic_slash_enabled {
+                    self.dynamic_slash_rows
+                        .get(idx)
+                        .map(|c| c.slash_name.clone())
+                } else {
+                    None
+                }
             }
             AutocompleteType::Stickers => {
                 Some(format!("sticker:{}", self.sticker_rows[idx].document_id))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[std::prelude::v1::test]
+    fn field_autocomplete_integrates_workspace_mentions_and_dynamic_slash() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("src")).expect("mkdir src");
+        std::fs::write(root.join("src/main.rs"), "fn main() {}").expect("write main.rs");
+        std::fs::create_dir_all(root.join(".opencode/commands")).expect("mkdir commands");
+        std::fs::write(
+            root.join(".opencode/commands/release.md"),
+            "---\ndescription: Cut Fabushi release\n---\nRelease steps.",
+        )
+        .expect("write release.md");
+
+        let mut ac = FieldAutocomplete::new();
+        let (files, cmds) = ac.set_workspace_root(root);
+        assert!(files >= 1);
+        assert_eq!(cmds, 1);
+
+        ac.show_filtered("@main");
+        assert!(ac.is_open);
+        assert!(ac.row_count() >= 1);
+        let chosen = ac.choose_selected(AutocompleteChooseMethod::ByTab);
+        assert!(chosen.as_deref().is_some_and(|s| s.contains("src/main.rs")));
+
+        ac.show_filtered("/rel");
+        assert!(ac.is_open);
+        assert!(ac.dynamic_slash_rows.iter().any(|c| c.name == "release"));
+        assert_eq!(
+            ac.choose_selected(AutocompleteChooseMethod::ByEnter).as_deref(),
+            Some("/release")
+        );
+
+        // Non-trigger `!cmd` still hides FieldAutocomplete cleanly
+        ac.show_filtered("!cargo check");
+        assert!(!ac.is_open);
     }
 }

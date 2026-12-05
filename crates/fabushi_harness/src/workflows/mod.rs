@@ -14,6 +14,7 @@ pub mod browser_bridge;
 pub mod durable;
 pub mod expr;
 pub mod model;
+mod ops;
 pub mod runtime;
 
 #[cfg(test)]

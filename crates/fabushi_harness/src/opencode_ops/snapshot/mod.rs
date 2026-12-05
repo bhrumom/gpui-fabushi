@@ -199,7 +199,9 @@ impl ShadowSnapshotEngine {
         let data_dir = data_dir.into();
         let project_id = project_id.into();
         let raw_worktree = worktree.into();
-        let worktree = std::fs::canonicalize(&raw_worktree).unwrap_or(raw_worktree);
+        let worktree = crate::workspace::normalize_git_path(
+            std::fs::canonicalize(&raw_worktree).unwrap_or(raw_worktree),
+        );
         let shadow_dir = compute_shadow_dir(&data_dir, &project_id, &worktree);
         Self {
             data_dir,

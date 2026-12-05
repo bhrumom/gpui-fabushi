@@ -2431,6 +2431,7 @@ async fn run_command_bounded(
         .kill_on_drop(true);
 
     let mut child = cmd.spawn().map_err(BoundedCmdError::Spawn)?;
+    #[cfg(unix)]
     let child_pid = child.id();
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();

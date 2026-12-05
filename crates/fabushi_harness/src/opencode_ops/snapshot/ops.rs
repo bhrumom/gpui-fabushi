@@ -399,7 +399,9 @@ impl SnapshotEngineRegistry {
         project_id: &str,
         worktree: &Path,
     ) -> Arc<ShadowSnapshotEngine> {
-        let canon = std::fs::canonicalize(worktree).unwrap_or_else(|_| worktree.to_path_buf());
+        let canon = crate::workspace::normalize_git_path(
+            std::fs::canonicalize(worktree).unwrap_or_else(|_| worktree.to_path_buf()),
+        );
         let mut map = self.engines.lock();
         map.entry(canon.clone())
             .or_insert_with(|| {

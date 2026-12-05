@@ -4,7 +4,7 @@
 //! coupling inside `gpui_telegram_desktop` while preserving real per-account disk isolation for
 //! agents, skills, memories, routines, workflows, and message queues.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -14,7 +14,9 @@ use fabushi_ui_specs::contracts::queue::{QueueDeliveryStatus, QueueSender};
 use fabushi_ui_specs::contracts::routines::{
     RoutineLimitPolicy, RoutineMissedPolicy, RoutineRunKind, RoutineRunPlace, RoutineSchedule,
 };
-use fabushi_ui_specs::contracts::workflows::WorkflowGraph;
+use fabushi_ui_specs::contracts::workflows::{
+    WorkflowBranch, WorkflowEdge, WorkflowFieldValue, WorkflowGraph, WorkflowNode, WorkflowNodeKind,
+};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 
@@ -181,7 +183,7 @@ pub struct WorkflowRunRequest {
     pub idempotency_key: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkflowRunStepOutcome {
     pub node_id: String,
     pub kind: String,
@@ -195,6 +197,19 @@ pub struct WorkflowRunOutcome {
     pub status: String,
     pub steps: Vec<WorkflowRunStepOutcome>,
     pub pending_approval_node: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredFusionWorkflowRun {
+    run_id: String,
+    workflow_id: String,
+    graph: WorkflowGraph,
+    payload: Option<String>,
+    status: String,
+    steps: Vec<WorkflowRunStepOutcome>,
+    pending_approval_node: Option<String>,
+    #[serde(default)]
+    condition_results: BTreeMap<String, bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -281,6 +296,8 @@ struct PersistedFusionState {
     mcp_servers: Vec<McpServerConfig>,
     routines: Vec<FusionRoutineRecord>,
     workflows: Vec<WorkflowDetailRecord>,
+    #[serde(default)]
+    workflow_runs: BTreeMap<String, StoredFusionWorkflowRun>,
     queues: BTreeMap<String, FusionQueueList>,
 }
 
@@ -596,39 +613,116 @@ impl FabushiBotFusionRuntime {
             .ok_or_else(|| format!("workflow '{}' not found", req.workflow_id))?;
         let run_id = req
             .run_id
+            .clone()
             .unwrap_or_else(|| format!("wfrun-{}", uuid::Uuid::new_v4().simple()));
-        let steps: Vec<WorkflowRunStepOutcome> = detail
-            .graph
-            .nodes
-            .iter()
-            .map(|n| WorkflowRunStepOutcome {
-                node_id: n.id.clone(),
-                kind: format!("{:?}", n.kind),
-                status: "completed".to_string(),
-                output: Some(format!("{:?}", n.kind)),
-            })
-            .collect();
-        Ok(WorkflowRunOutcome {
-            run_id,
-            status: "completed".to_string(),
-            steps,
-            pending_approval_node: None,
-        })
+
+        let mut st = self.state.write();
+        let mut run =
+            st.workflow_runs
+                .get(&run_id)
+                .cloned()
+                .unwrap_or_else(|| StoredFusionWorkflowRun {
+                    run_id: run_id.clone(),
+                    workflow_id: detail.summary.id.clone(),
+                    graph: detail.graph.clone(),
+                    payload: req.payload.clone(),
+                    status: "running".to_string(),
+                    steps: Vec::new(),
+                    pending_approval_node: None,
+                    condition_results: BTreeMap::new(),
+                });
+
+        if let Some(ref approved_id) = req.approve_node {
+            if let Some(step) = run
+                .steps
+                .iter_mut()
+                .find(|s| s.node_id == *approved_id && s.status.eq_ignore_ascii_case("approval"))
+            {
+                step.status = "done".to_string();
+                step.output = Some("approved".to_string());
+            }
+        }
+        if let Some(ref rejected_id) = req.reject_node {
+            if let Some(step) = run
+                .steps
+                .iter_mut()
+                .find(|s| s.node_id == *rejected_id && s.status.eq_ignore_ascii_case("approval"))
+            {
+                step.status = "rejected".to_string();
+                step.output = Some("rejected".to_string());
+            }
+        }
+
+        advance_workflow_run(
+            &mut run,
+            req.approve_node.as_deref(),
+            req.reject_node.as_deref(),
+            &req.condition_mocks,
+        );
+
+        let outcome = run.to_outcome();
+        if let Some(wf) = st
+            .workflows
+            .iter_mut()
+            .find(|w| w.summary.id == detail.summary.id)
+        {
+            wf.summary.last_run = Some(WorkflowLastRun {
+                status: run.status.clone(),
+            });
+        }
+        st.workflow_runs.insert(run_id, run);
+        drop(st);
+        self.persist();
+        Ok(outcome)
     }
 
     pub fn decide_approval(
         &self,
         run_id: &str,
-        _node_id: &str,
+        node_id: &str,
         approve: bool,
-        _mocks: &BTreeMap<String, bool>,
+        mocks: &BTreeMap<String, bool>,
     ) -> Result<WorkflowRunOutcome, String> {
-        Ok(WorkflowRunOutcome {
-            run_id: run_id.to_string(),
-            status: if approve { "completed" } else { "rejected" }.to_string(),
-            steps: Vec::new(),
-            pending_approval_node: None,
-        })
+        let mut st = self.state.write();
+        let run = st
+            .workflow_runs
+            .get_mut(run_id)
+            .ok_or_else(|| format!("workflow run '{run_id}' not found"))?;
+        let target = run
+            .steps
+            .iter_mut()
+            .rev()
+            .find(|s| s.node_id == node_id && s.status.eq_ignore_ascii_case("approval"))
+            .ok_or_else(|| {
+                format!("no approval step matching '{node_id}' awaiting approval in run '{run_id}'")
+            })?;
+
+        if approve {
+            target.status = "done".to_string();
+            target.output = Some("approved".to_string());
+            advance_workflow_run(run, None, None, mocks);
+        } else {
+            target.status = "rejected".to_string();
+            target.output = Some("rejected".to_string());
+            run.pending_approval_node = None;
+            run.status = "rejected".to_string();
+        }
+
+        let workflow_id = run.workflow_id.clone();
+        let final_status = run.status.clone();
+        let outcome = run.to_outcome();
+        if let Some(wf) = st
+            .workflows
+            .iter_mut()
+            .find(|w| w.summary.id == workflow_id)
+        {
+            wf.summary.last_run = Some(WorkflowLastRun {
+                status: final_status,
+            });
+        }
+        drop(st);
+        self.persist();
+        Ok(outcome)
     }
 
     // --- Scheduler / Queue ---
@@ -797,5 +891,416 @@ impl AgentMemoryStore {
 
     pub fn delete(&self, agent_id: &str, mem_id: &str) -> Result<bool, String> {
         self.rt.delete(agent_id, mem_id)
+    }
+}
+
+impl StoredFusionWorkflowRun {
+    fn to_outcome(&self) -> WorkflowRunOutcome {
+        WorkflowRunOutcome {
+            run_id: self.run_id.clone(),
+            status: self.status.clone(),
+            steps: self.steps.clone(),
+            pending_approval_node: self.pending_approval_node.clone(),
+        }
+    }
+}
+
+fn workflow_field_text<'a>(node: &'a WorkflowNode, key: &str) -> Option<&'a str> {
+    match node.fields.get(key) {
+        Some(WorkflowFieldValue::Text(s)) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then_some(trimmed)
+        }
+        _ => None,
+    }
+}
+
+fn advance_workflow_run(
+    run: &mut StoredFusionWorkflowRun,
+    approve_node: Option<&str>,
+    reject_node: Option<&str>,
+    condition_mocks: &BTreeMap<String, bool>,
+) {
+    let nodes: Vec<WorkflowNode> = run.graph.nodes.clone();
+    let edges: Vec<WorkflowEdge> = run.graph.edges.clone();
+    let node_by_id: HashMap<&str, &WorkflowNode> =
+        nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+
+    let mut incoming: HashMap<&str, Vec<&WorkflowEdge>> = HashMap::new();
+    for edge in &edges {
+        if node_by_id.contains_key(edge.from.as_str()) && node_by_id.contains_key(edge.to.as_str())
+        {
+            incoming.entry(edge.to.as_str()).or_default().push(edge);
+        }
+    }
+
+    let mut settled: HashMap<String, String> = run
+        .steps
+        .iter()
+        .map(|s| (s.node_id.clone(), s.status.clone()))
+        .collect();
+
+    let max_passes = nodes.len().saturating_add(1);
+    for _ in 0..max_passes {
+        let mut progressed = false;
+
+        for node in &nodes {
+            if settled.contains_key(&node.id) {
+                continue;
+            }
+
+            if !node.kind.is_step() {
+                settled.insert(node.id.clone(), "skipped".to_string());
+                run.steps.push(WorkflowRunStepOutcome {
+                    node_id: node.id.clone(),
+                    kind: format!("{:?}", node.kind),
+                    status: "skipped".to_string(),
+                    output: None,
+                });
+                progressed = true;
+                continue;
+            }
+
+            let step_incoming: Vec<&WorkflowEdge> = incoming
+                .get(node.id.as_str())
+                .map(|list| {
+                    list.iter()
+                        .copied()
+                        .filter(|e| {
+                            node_by_id
+                                .get(e.from.as_str())
+                                .is_some_and(|n| n.kind.is_step())
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            if !step_incoming.is_empty() {
+                let mut waiting_for_upstream = false;
+                let mut blocked_by_gate = false;
+                let mut any_active_input = false;
+
+                for edge in &step_incoming {
+                    let Some(up_status) = settled.get(&edge.from) else {
+                        waiting_for_upstream = true;
+                        break;
+                    };
+                    if up_status.eq_ignore_ascii_case("approval")
+                        || up_status.eq_ignore_ascii_case("rejected")
+                    {
+                        blocked_by_gate = true;
+                        break;
+                    }
+                    if up_status.eq_ignore_ascii_case("skipped") {
+                        continue;
+                    }
+                    if let Some(branch) = edge.branch {
+                        let cond_val = run
+                            .condition_results
+                            .get(&edge.from)
+                            .copied()
+                            .unwrap_or(true);
+                        let matched = matches!(
+                            (branch, cond_val),
+                            (WorkflowBranch::Yes, true) | (WorkflowBranch::No, false)
+                        );
+                        if !matched {
+                            continue;
+                        }
+                    }
+                    any_active_input = true;
+                }
+
+                if waiting_for_upstream || blocked_by_gate {
+                    continue;
+                }
+                if !any_active_input {
+                    settled.insert(node.id.clone(), "skipped".to_string());
+                    run.steps.push(WorkflowRunStepOutcome {
+                        node_id: node.id.clone(),
+                        kind: format!("{:?}", node.kind),
+                        status: "skipped".to_string(),
+                        output: None,
+                    });
+                    progressed = true;
+                    continue;
+                }
+            }
+
+            let (status, output) = match node.kind {
+                WorkflowNodeKind::Trigger => (
+                    "done".to_string(),
+                    run.payload
+                        .clone()
+                        .or_else(|| workflow_field_text(node, "label").map(str::to_string))
+                        .or_else(|| Some("trigger".to_string())),
+                ),
+                WorkflowNodeKind::Prompt => (
+                    "done".to_string(),
+                    workflow_field_text(node, "prompt")
+                        .or_else(|| workflow_field_text(node, "text"))
+                        .map(str::to_string)
+                        .or_else(|| Some("prompt".to_string())),
+                ),
+                WorkflowNodeKind::Condition => {
+                    let branch_ok = condition_mocks.get(&node.id).copied().unwrap_or(true);
+                    run.condition_results.insert(node.id.clone(), branch_ok);
+                    (
+                        "done".to_string(),
+                        Some(if branch_ok { "yes" } else { "no" }.to_string()),
+                    )
+                }
+                WorkflowNodeKind::Approval => {
+                    if approve_node == Some(node.id.as_str()) {
+                        ("done".to_string(), Some("approved".to_string()))
+                    } else if reject_node == Some(node.id.as_str()) {
+                        ("rejected".to_string(), Some("rejected".to_string()))
+                    } else {
+                        let prompt = workflow_field_text(node, "prompt")
+                            .or_else(|| workflow_field_text(node, "title"))
+                            .map(str::to_string)
+                            .or_else(|| Some("awaiting approval".to_string()));
+                        ("approval".to_string(), prompt)
+                    }
+                }
+                WorkflowNodeKind::Output => {
+                    let upstream_out = step_incoming.iter().find_map(|edge| {
+                        run.steps
+                            .iter()
+                            .rev()
+                            .find(|s| s.node_id == edge.from)
+                            .and_then(|s| s.output.clone())
+                    });
+                    let out = workflow_field_text(node, "label")
+                        .map(str::to_string)
+                        .or(upstream_out)
+                        .or_else(|| Some("output".to_string()));
+                    ("done".to_string(), out)
+                }
+                WorkflowNodeKind::Agent
+                | WorkflowNodeKind::Llm
+                | WorkflowNodeKind::Asset
+                | WorkflowNodeKind::Image => {
+                    let out = workflow_field_text(node, "prompt")
+                        .or_else(|| workflow_field_text(node, "label"))
+                        .map(str::to_string)
+                        .or_else(|| run.payload.clone())
+                        .or_else(|| Some(node.kind.as_str().to_string()));
+                    ("done".to_string(), out)
+                }
+                WorkflowNodeKind::Text | WorkflowNodeKind::Note | WorkflowNodeKind::Shape => {
+                    ("skipped".to_string(), None)
+                }
+            };
+
+            settled.insert(node.id.clone(), status.clone());
+            run.steps.push(WorkflowRunStepOutcome {
+                node_id: node.id.clone(),
+                kind: format!("{:?}", node.kind),
+                status,
+                output,
+            });
+            progressed = true;
+        }
+
+        if !progressed {
+            break;
+        }
+    }
+
+    run.pending_approval_node = run
+        .steps
+        .iter()
+        .find(|s| s.status.eq_ignore_ascii_case("approval"))
+        .map(|s| s.node_id.clone());
+
+    run.status = if run.pending_approval_node.is_some() {
+        "approval".to_string()
+    } else if run
+        .steps
+        .iter()
+        .any(|s| s.status.eq_ignore_ascii_case("rejected"))
+    {
+        "rejected".to_string()
+    } else {
+        "completed".to_string()
+    };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fabushi_ui_specs::contracts::workflows::{WorkflowPoint, WorkflowPortType};
+
+    fn sample_four_node_approval_graph() -> WorkflowGraph {
+        let mut approval_fields = BTreeMap::new();
+        approval_fields.insert(
+            "title".to_string(),
+            WorkflowFieldValue::Text("执行审批".to_string()),
+        );
+        approval_fields.insert(
+            "prompt".to_string(),
+            WorkflowFieldValue::Text("确认后继续交付".to_string()),
+        );
+        WorkflowGraph {
+            nodes: vec![
+                WorkflowNode {
+                    id: "n-trigger".to_string(),
+                    kind: WorkflowNodeKind::Trigger,
+                    at: WorkflowPoint { x: 0.0, y: 0.0 },
+                    size: None,
+                    locked: None,
+                    fields: BTreeMap::new(),
+                    schedule: None,
+                },
+                WorkflowNode {
+                    id: "n-agent".to_string(),
+                    kind: WorkflowNodeKind::Agent,
+                    at: WorkflowPoint { x: 200.0, y: 0.0 },
+                    size: None,
+                    locked: None,
+                    fields: BTreeMap::new(),
+                    schedule: None,
+                },
+                WorkflowNode {
+                    id: "n-approval".to_string(),
+                    kind: WorkflowNodeKind::Approval,
+                    at: WorkflowPoint { x: 400.0, y: 0.0 },
+                    size: None,
+                    locked: None,
+                    fields: approval_fields,
+                    schedule: None,
+                },
+                WorkflowNode {
+                    id: "n-output".to_string(),
+                    kind: WorkflowNodeKind::Output,
+                    at: WorkflowPoint { x: 600.0, y: 0.0 },
+                    size: None,
+                    locked: None,
+                    fields: BTreeMap::new(),
+                    schedule: None,
+                },
+            ],
+            edges: vec![
+                WorkflowEdge {
+                    id: "e-1".to_string(),
+                    from: "n-trigger".to_string(),
+                    to: "n-agent".to_string(),
+                    port_type: WorkflowPortType::Text,
+                    branch: None,
+                },
+                WorkflowEdge {
+                    id: "e-2".to_string(),
+                    from: "n-agent".to_string(),
+                    to: "n-approval".to_string(),
+                    port_type: WorkflowPortType::Text,
+                    branch: None,
+                },
+                WorkflowEdge {
+                    id: "e-3".to_string(),
+                    from: "n-approval".to_string(),
+                    to: "n-output".to_string(),
+                    port_type: WorkflowPortType::Text,
+                    branch: None,
+                },
+            ],
+            strokes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn approval_workflow_pauses_at_gate_persists_and_resumes_on_approve() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rt = FabushiBotFusionRuntime::open(dir.path()).expect("open runtime");
+        let saved = rt
+            .workflows()
+            .save_workflow(WorkflowSaveRequest {
+                workflow_id: None,
+                title: "Approval Flow".to_string(),
+                graph: sample_four_node_approval_graph(),
+                raw_json_bytes: None,
+                allow_loops: false,
+                base_revision: None,
+            })
+            .expect("save workflow");
+
+        let paused = rt
+            .workflows()
+            .run_workflow(WorkflowRunRequest {
+                workflow_id: saved.workflow_id.clone(),
+                run_id: None,
+                payload: Some("hello".to_string()),
+                approve_node: None,
+                reject_node: None,
+                condition_mocks: BTreeMap::new(),
+                idempotency_key: None,
+            })
+            .expect("run workflow");
+        assert_eq!(paused.status, "approval");
+        assert_eq!(paused.pending_approval_node.as_deref(), Some("n-approval"));
+        assert!(
+            paused
+                .steps
+                .iter()
+                .any(|s| s.node_id == "n-approval" && s.status == "approval")
+        );
+        assert!(
+            !paused.steps.iter().any(|s| s.node_id == "n-output"),
+            "downstream output node must not execute before approval"
+        );
+
+        // Reload from disk to confirm pending run state survives restart.
+        let reloaded = FabushiBotFusionRuntime::open(dir.path()).expect("reopen runtime");
+        let resumed = reloaded
+            .workflows()
+            .decide_approval(&paused.run_id, "n-approval", true, &BTreeMap::new())
+            .expect("approve workflow");
+        assert_eq!(resumed.status, "completed");
+        assert_eq!(resumed.pending_approval_node, None);
+        assert!(
+            resumed
+                .steps
+                .iter()
+                .any(|s| s.node_id == "n-output" && s.status == "done")
+        );
+    }
+
+    #[test]
+    fn approval_workflow_rejection_stops_downstream_execution() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rt = FabushiBotFusionRuntime::open(dir.path()).expect("open runtime");
+        let saved = rt
+            .workflows()
+            .save_workflow(WorkflowSaveRequest {
+                workflow_id: None,
+                title: "Reject Flow".to_string(),
+                graph: sample_four_node_approval_graph(),
+                raw_json_bytes: None,
+                allow_loops: false,
+                base_revision: None,
+            })
+            .expect("save workflow");
+
+        let paused = rt
+            .workflows()
+            .run_workflow(WorkflowRunRequest {
+                workflow_id: saved.workflow_id,
+                run_id: None,
+                payload: None,
+                approve_node: None,
+                reject_node: None,
+                condition_mocks: BTreeMap::new(),
+                idempotency_key: None,
+            })
+            .expect("run workflow");
+        assert_eq!(paused.pending_approval_node.as_deref(), Some("n-approval"));
+
+        let rejected = rt
+            .workflows()
+            .decide_approval(&paused.run_id, "n-approval", false, &BTreeMap::new())
+            .expect("reject workflow");
+        assert_eq!(rejected.status, "rejected");
+        assert_eq!(rejected.pending_approval_node, None);
+        assert!(!rejected.steps.iter().any(|s| s.node_id == "n-output"));
     }
 }

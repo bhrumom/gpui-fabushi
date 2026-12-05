@@ -630,7 +630,7 @@ pub(super) mod macos_cfnetwork {
     /// Resolves ordered per-URL proxy candidates using native macOS SystemConfiguration +
     /// CFNetwork (honoring global proxies, per-interface Scoped VPN proxies, `ExceptionsList`,
     /// SOCKS5, and PAC URL / JavaScript auto-configuration).
-    pub(super) fn resolve_candidates_for_url(target_url: &str) -> Option<Vec<ProxyRouteCandidate>> {
+    pub(crate) fn resolve_candidates_for_url(target_url: &str) -> Option<Vec<ProxyRouteCandidate>> {
         let cf_target = create_cf_url(target_url)?;
         let settings = OwnedCf::new(unsafe { SCDynamicStoreCopyProxies(ptr::null()) })?;
         let proxies = OwnedCf::new(unsafe { CFNetworkCopyProxiesForURL(cf_target.0, settings.0) })?;

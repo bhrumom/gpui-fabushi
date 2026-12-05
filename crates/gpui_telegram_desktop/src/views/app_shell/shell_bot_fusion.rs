@@ -2784,12 +2784,37 @@ impl AppShell {
                 format!("workflow status: {}", outcome.status),
             );
             if approve {
-                self.enqueue_localized_toast(
-                    "已批准，工作流继续执行完成",
-                    "Approved · workflow resumed",
-                    2200,
-                    cx,
-                );
+                if let Some(next_node_id) = outcome.pending_approval_node.as_deref() {
+                    let wf_title = rt
+                        .workflows()
+                        .get_workflow(&workflow_id)
+                        .ok()
+                        .flatten()
+                        .map(|d| d.summary.title)
+                        .unwrap_or_else(|| workflow_id.clone());
+                    self.bot_fusion.pending_ask_cards.push(BotFusionAskCard {
+                        workflow_id: workflow_id.clone(),
+                        run_id: outcome.run_id.clone(),
+                        node_id: next_node_id.to_string(),
+                        title: format!("工作流审批 · {wf_title}"),
+                        prompt: format!(
+                            "节点 `{next_node_id}` 暂停等待你确认，批准后将自动继续下游交付。"
+                        ),
+                    });
+                    self.enqueue_localized_toast(
+                        "已批准，工作流进入下一审批节点",
+                        "Approved · next approval gate awaiting",
+                        2400,
+                        cx,
+                    );
+                } else {
+                    self.enqueue_localized_toast(
+                        "已批准，工作流继续执行完成",
+                        "Approved · workflow resumed",
+                        2200,
+                        cx,
+                    );
+                }
             } else {
                 self.enqueue_localized_toast(
                     "已拒绝该审批节点",

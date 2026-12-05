@@ -161,6 +161,7 @@ fn probe_binary_version(binary: &Path, timeout: Duration) -> Option<String> {
         cmd.process_group(0);
     }
     let mut child = cmd.spawn().ok()?;
+    #[cfg(unix)]
     let pid = child.id();
     let start = Instant::now();
     loop {

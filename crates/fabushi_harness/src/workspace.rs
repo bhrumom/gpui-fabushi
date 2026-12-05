@@ -178,7 +178,7 @@ impl WorkspaceManager {
             .prefix(&format!("fabushi-{safe_prefix}-"))
             .tempdir()?
             .keep();
-        let canonical = std::fs::canonicalize(&temp_dir).unwrap_or(temp_dir);
+        let canonical = normalize_git_path(std::fs::canonicalize(&temp_dir).unwrap_or(temp_dir));
         Ok(WorkspaceLease {
             lease_id: format!("ws_{}", Uuid::new_v4().simple()),
             kind: WorkspaceLeaseKind::TempSandbox {
@@ -220,8 +220,8 @@ impl WorkspaceManager {
             let container_dir = worktrees_root.join(&hash_dir);
             std::fs::create_dir_all(&container_dir)?;
             let canonical_container =
-                std::fs::canonicalize(&container_dir).unwrap_or(container_dir);
-            let target_path = canonical_container.join(&safe_slug);
+                normalize_git_path(std::fs::canonicalize(&container_dir).unwrap_or(container_dir));
+            let target_path = normalize_git_path(canonical_container.join(&safe_slug));
 
             let desired_branch = match preferred_branch.map(str::trim).filter(|s| !s.is_empty()) {
                 Some(branch) => sanitize_branch_name(branch)?,
@@ -236,8 +236,9 @@ impl WorkspaceManager {
 
             // STRICT ORDER: Step 3 — check reuse / conflict / add.
             if target_path.exists() {
-                let canonical_target =
-                    std::fs::canonicalize(&target_path).unwrap_or_else(|_| target_path.clone());
+                let canonical_target = normalize_git_path(
+                    std::fs::canonicalize(&target_path).unwrap_or_else(|_| target_path.clone()),
+                );
                 if let Some(entry) = existing.iter().find(|e| e.path == canonical_target) {
                     let current_branch = entry
                         .branch
@@ -292,7 +293,8 @@ impl WorkspaceManager {
                 )?;
             }
 
-            let canonical_target = std::fs::canonicalize(&target_path).unwrap_or(target_path);
+            let canonical_target =
+                normalize_git_path(std::fs::canonicalize(&target_path).unwrap_or(target_path));
             Ok(WorkspaceLease {
                 lease_id: format!("ws_{}", Uuid::new_v4().simple()),
                 kind: WorkspaceLeaseKind::GitWorktree {
@@ -320,8 +322,9 @@ impl WorkspaceManager {
                 path: canonical_in.clone(),
             })?;
         DualRepoLock::with_lock(&actual_root, worktrees_root, || {
-            let path_str = worktree_path.to_string_lossy().into_owned();
-            if worktree_path.exists() {
+            let normalized_worktree = normalize_git_path(worktree_path.to_path_buf());
+            let path_str = normalized_worktree.to_string_lossy().into_owned();
+            if normalized_worktree.exists() {
                 let mut args = vec!["worktree", "remove"];
                 if force {
                     args.push("--force");
@@ -329,7 +332,7 @@ impl WorkspaceManager {
                 args.push(&path_str);
                 if run_git_ok(&actual_root, &args).is_err() && force {
                     // Fallback if directory was already detached from git metadata.
-                    let _ = std::fs::remove_dir_all(worktree_path);
+                    let _ = std::fs::remove_dir_all(&normalized_worktree);
                 }
             }
             let _ = run_git_raw(&actual_root, &["worktree", "prune"]);
@@ -372,7 +375,9 @@ impl WorkspaceManager {
                 for entry in std::fs::read_dir(&container_dir)? {
                     let entry = entry?;
                     let path = entry.path();
-                    let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                    let canonical = normalize_git_path(
+                        std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone()),
+                    );
                     if !active_paths.contains(&canonical) {
                         if path.is_dir() {
                             std::fs::remove_dir_all(&path)?;
@@ -440,15 +445,37 @@ impl Drop for DualRepoLock {
     }
 }
 
+/// Strips Windows verbatim path prefixes (`\\?\` and `\\?\UNC\`) returned by
+/// `std::fs::canonicalize` so paths are accepted by `git.exe` (which otherwise fails with
+/// `fatal: could not create leading directories of '//?/C:/...': Invalid argument`).
+fn normalize_git_path_str(raw: &str) -> String {
+    if raw.len() >= 8 && raw.as_bytes()[..8].eq_ignore_ascii_case(br"\\?\UNC\") {
+        format!(r"\\{}", &raw[8..])
+    } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        stripped.to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
+pub(crate) fn normalize_git_path(path: PathBuf) -> PathBuf {
+    match path.to_str() {
+        Some(raw) if raw.starts_with(r"\\?\") => PathBuf::from(normalize_git_path_str(raw)),
+        _ => path,
+    }
+}
+
 fn canonical_existing_dir(path: &Path) -> Result<PathBuf, WorkspaceError> {
     if !path.is_dir() {
         return Err(WorkspaceError::InvalidWorkspaceDir {
             path: path.to_path_buf(),
         });
     }
-    std::fs::canonicalize(path).map_err(|_| WorkspaceError::InvalidWorkspaceDir {
-        path: path.to_path_buf(),
-    })
+    std::fs::canonicalize(path)
+        .map(normalize_git_path)
+        .map_err(|_| WorkspaceError::InvalidWorkspaceDir {
+            path: path.to_path_buf(),
+        })
 }
 
 fn git_repo_root(path: &Path) -> Option<PathBuf> {
@@ -459,7 +486,8 @@ fn git_repo_root(path: &Path) -> Option<PathBuf> {
     }
     std::fs::canonicalize(trimmed)
         .ok()
-        .or_else(|| Some(PathBuf::from(trimmed)))
+        .map(normalize_git_path)
+        .or_else(|| Some(normalize_git_path(PathBuf::from(trimmed))))
 }
 
 fn current_branch_name(cwd: &Path) -> Option<String> {
@@ -490,7 +518,7 @@ fn list_worktrees_unlocked(repo_root: &Path) -> Result<Vec<WorktreeEntry>, Works
                 entries.push(prev);
             }
             let p = PathBuf::from(path_str);
-            let canonical = std::fs::canonicalize(&p).unwrap_or(p);
+            let canonical = normalize_git_path(std::fs::canonicalize(&p).unwrap_or(p));
             current = Some(WorktreeEntry {
                 path: canonical,
                 head: None,
@@ -518,8 +546,9 @@ fn list_worktrees_unlocked(repo_root: &Path) -> Result<Vec<WorktreeEntry>, Works
 }
 
 fn run_git_raw(cwd: &Path, args: &[&str]) -> Result<std::process::Output, WorkspaceError> {
+    let clean_cwd = normalize_git_path(cwd.to_path_buf());
     Command::new("git")
-        .current_dir(cwd)
+        .current_dir(&clean_cwd)
         .args(args)
         .output()
         .map_err(WorkspaceError::Io)
@@ -538,7 +567,9 @@ fn run_git_ok(cwd: &Path, args: &[&str]) -> Result<String, WorkspaceError> {
 }
 
 fn repo_hash_12(repo_root: &Path) -> String {
-    let canonical = std::fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+    let canonical = normalize_git_path(
+        std::fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf()),
+    );
     let digest = Sha256::digest(canonical.to_string_lossy().as_bytes());
     hex::encode(digest)[..12].to_string()
 }
@@ -593,13 +624,37 @@ mod tests {
     }
 
     #[test]
+    fn normalize_git_path_strips_windows_verbatim_and_unc_prefixes() {
+        assert_eq!(
+            normalize_git_path(PathBuf::from(r"\\?\C:\Users\runner\worktrees\task-alpha")),
+            PathBuf::from(r"C:\Users\runner\worktrees\task-alpha")
+        );
+        assert_eq!(
+            normalize_git_path(PathBuf::from(r"\\?\UNC\fileserver\share\repo\task-alpha")),
+            PathBuf::from(r"\\fileserver\share\repo\task-alpha")
+        );
+        assert_eq!(
+            normalize_git_path(PathBuf::from(r"\\?\unc\fileserver\share\repo")),
+            PathBuf::from(r"\\fileserver\share\repo")
+        );
+        assert_eq!(
+            normalize_git_path(PathBuf::from(r"C:\Users\runner\repo")),
+            PathBuf::from(r"C:\Users\runner\repo")
+        );
+        assert_eq!(
+            normalize_git_path(PathBuf::from("/tmp/fabushi/task-alpha")),
+            PathBuf::from("/tmp/fabushi/task-alpha")
+        );
+    }
+
+    #[test]
     fn read_only_and_temp_sandbox_leases_manage_lifecycle() {
         let dir = tempfile::tempdir().expect("dir");
         let ro = WorkspaceManager::acquire_read_only_inherit(dir.path()).expect("ro lease");
         assert!(ro.is_read_only());
         assert_eq!(
             ro.working_dir(),
-            std::fs::canonicalize(dir.path()).expect("canon")
+            normalize_git_path(std::fs::canonicalize(dir.path()).expect("canon"))
         );
         ro.release(true).expect("release ro");
         assert!(dir.path().exists());
@@ -678,7 +733,8 @@ mod tests {
         assert_eq!(leases.len(), 6);
 
         // Plant an unregistered orphan directory inside the container.
-        let canonical_repo = std::fs::canonicalize(repo.path()).expect("canon repo");
+        let canonical_repo =
+            normalize_git_path(std::fs::canonicalize(repo.path()).expect("canon repo"));
         let orphan = wt_root
             .path()
             .join(repo_hash_12(&canonical_repo))

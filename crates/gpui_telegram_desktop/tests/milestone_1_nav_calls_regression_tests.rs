@@ -21,12 +21,12 @@
 //!    - `conversation_stage.rs` message bubble clicks do NOT trigger call overlay requests.
 //! 3. Source-level AST & forbidden string anti-regression assertions.
 
-use std::fs;
-use std::path::Path;
-use gpui_telegram_desktop::views::nav_rail::{NavRail, NavDestination};
 use gpui_telegram_desktop::views::call_overlay::CallOverlay;
 use gpui_telegram_desktop::views::conversation_stage::{ConversationStage, MessageContent};
+use gpui_telegram_desktop::views::nav_rail::{NavDestination, NavRail};
 use gpui_telegram_desktop::views::shell::ActiveWorkspacePanel;
+use std::fs;
+use std::path::Path;
 
 // ============================================================================
 // PART 1: Navigation State Machine Tests
@@ -179,7 +179,9 @@ impl NavigationStateMachineSimulator {
     pub fn close_talk_mode_overlay(&mut self, rail: &mut NavRail) {
         self.talk_mode_overlay_active = false;
         self.last_handled_destination = Some(NavDestination::Chats);
-        if rail.active_destination == NavDestination::Calls || rail.active_destination == NavDestination::TalkMode {
+        if rail.active_destination == NavDestination::Calls
+            || rail.active_destination == NavDestination::TalkMode
+        {
             rail.set_active_destination(NavDestination::Chats);
             self.active_destination = NavDestination::Chats;
         }
@@ -214,10 +216,23 @@ fn test_nav_observer_guard_prevents_spurious_transitions() {
         sm.on_nav_rail_notified(rail.active_destination);
 
         // Invariant: Zero panel switching, zero overlay activations
-        assert_eq!(sm.active_panel, ActiveWorkspacePanel::Chats, "Panel must remain Chats");
-        assert!(!sm.talk_mode_overlay_active, "TalkMode overlay must not activate");
-        assert!(!sm.computer_overlay_active, "Computer overlay must not activate");
-        assert_eq!(sm.transition_trigger_count, 0, "Observer guard must suppress redundant transitions");
+        assert_eq!(
+            sm.active_panel,
+            ActiveWorkspacePanel::Chats,
+            "Panel must remain Chats"
+        );
+        assert!(
+            !sm.talk_mode_overlay_active,
+            "TalkMode overlay must not activate"
+        );
+        assert!(
+            !sm.computer_overlay_active,
+            "Computer overlay must not activate"
+        );
+        assert_eq!(
+            sm.transition_trigger_count, 0,
+            "Observer guard must suppress redundant transitions"
+        );
     }
 
     // Now switch once to Settings
@@ -292,10 +307,24 @@ fn test_back_to_chats_explicitly_syncs_nav_rail() {
         sm.back_to_chats(&mut rail);
 
         // Assert full synchronization:
-        assert_eq!(sm.active_panel, ActiveWorkspacePanel::Chats, "Active panel must return to Chats");
-        assert_eq!(rail.active_destination, NavDestination::Chats, "NavRail destination must be reset to Chats");
-        assert_eq!(rail.selected_index, 0, "NavRail selected index must be 0 (Chats)");
-        assert!(rail.is_active(NavDestination::Chats), "NavRail is_active(Chats) must be true");
+        assert_eq!(
+            sm.active_panel,
+            ActiveWorkspacePanel::Chats,
+            "Active panel must return to Chats"
+        );
+        assert_eq!(
+            rail.active_destination,
+            NavDestination::Chats,
+            "NavRail destination must be reset to Chats"
+        );
+        assert_eq!(
+            rail.selected_index, 0,
+            "NavRail selected index must be 0 (Chats)"
+        );
+        assert!(
+            rail.is_active(NavDestination::Chats),
+            "NavRail is_active(Chats) must be true"
+        );
         assert_eq!(sm.last_handled_destination, Some(NavDestination::Chats));
     }
 }
@@ -316,8 +345,15 @@ fn test_closing_call_overlay_explicitly_resets_nav_rail_and_prevents_resurrectio
     sm.close_talk_mode_overlay(&mut rail);
 
     // Assert overlay cleared AND NavRail destination reset
-    assert!(!sm.talk_mode_overlay_active, "TalkMode overlay must be deactivated");
-    assert_eq!(rail.active_destination, NavDestination::Chats, "NavRail active destination must reset to Chats");
+    assert!(
+        !sm.talk_mode_overlay_active,
+        "TalkMode overlay must be deactivated"
+    );
+    assert_eq!(
+        rail.active_destination,
+        NavDestination::Chats,
+        "NavRail active destination must reset to Chats"
+    );
     assert_eq!(rail.selected_index, 0, "Selected index must reset to 0");
     assert!(rail.is_active(NavDestination::Chats));
 
@@ -325,7 +361,10 @@ fn test_closing_call_overlay_explicitly_resets_nav_rail_and_prevents_resurrectio
     for _ in 0..20 {
         rail.set_connected(true);
         sm.on_nav_rail_notified(rail.active_destination);
-        assert!(!sm.talk_mode_overlay_active, "Spurious notification must NOT resurrect CallOverlay!");
+        assert!(
+            !sm.talk_mode_overlay_active,
+            "Spurious notification must NOT resurrect CallOverlay!"
+        );
         assert_eq!(rail.active_destination, NavDestination::Chats);
     }
 }
@@ -373,7 +412,10 @@ fn test_nav_rail_unread_badges_default_to_zero() {
     let rail = NavRail::new();
 
     // Query Calls badge
-    let calls_item = rail.items.iter().find(|it| it.destination == NavDestination::Calls)
+    let calls_item = rail
+        .items
+        .iter()
+        .find(|it| it.destination == NavDestination::Calls)
         .expect("NavDestination::Calls item must exist in NavRail");
     assert_eq!(
         calls_item.unread_badge, 0,
@@ -381,7 +423,10 @@ fn test_nav_rail_unread_badges_default_to_zero() {
     );
 
     // Query Task Center badge
-    let task_item = rail.items.iter().find(|it| it.destination == NavDestination::TaskCenter)
+    let task_item = rail
+        .items
+        .iter()
+        .find(|it| it.destination == NavDestination::TaskCenter)
         .expect("NavDestination::TaskCenter item must exist in NavRail");
     assert_eq!(
         task_item.unread_badge, 0,
@@ -389,7 +434,10 @@ fn test_nav_rail_unread_badges_default_to_zero() {
     );
 
     // Query McpTools badge
-    let mcp_item = rail.items.iter().find(|it| it.destination == NavDestination::McpTools)
+    let mcp_item = rail
+        .items
+        .iter()
+        .find(|it| it.destination == NavDestination::McpTools)
         .expect("NavDestination::McpTools item must exist in NavRail");
     assert_eq!(mcp_item.unread_badge, 0);
 
@@ -397,7 +445,12 @@ fn test_nav_rail_unread_badges_default_to_zero() {
     let mut mutable_rail = NavRail::new();
     mutable_rail.set_unread(NavDestination::Calls, 3);
     assert_eq!(
-        mutable_rail.items.iter().find(|it| it.destination == NavDestination::Calls).unwrap().unread_badge,
+        mutable_rail
+            .items
+            .iter()
+            .find(|it| it.destination == NavDestination::Calls)
+            .unwrap()
+            .unread_badge,
         3
     );
 }
@@ -411,11 +464,17 @@ fn test_nav_rail_set_active_destination_does_not_increment_trigger_counter() {
 
     rail.set_active_destination(NavDestination::Settings);
     assert_eq!(rail.active_destination, NavDestination::Settings);
-    assert_eq!(rail.trigger_counter, 0, "set_active_destination must not increment trigger_counter");
+    assert_eq!(
+        rail.trigger_counter, 0,
+        "set_active_destination must not increment trigger_counter"
+    );
 
     rail.select(NavDestination::TaskCenter);
     assert_eq!(rail.active_destination, NavDestination::TaskCenter);
-    assert_eq!(rail.trigger_counter, 1, "select must increment trigger_counter");
+    assert_eq!(
+        rail.trigger_counter, 1,
+        "select must increment trigger_counter"
+    );
 }
 
 /// 2.3: Verify clicking messages in `conversation_stage.rs` does NOT trigger fake call overlays.
@@ -460,12 +519,14 @@ fn test_source_oracle_call_overlay_forbidden_strings_removed() {
     let call_overlay_path = Path::new(crate_dir).join("src/views/call_overlay.rs");
 
     if !call_overlay_path.exists() {
-        eprintln!("Skipping static source check: call_overlay.rs not found at {:?}", call_overlay_path);
+        eprintln!(
+            "Skipping static source check: call_overlay.rs not found at {:?}",
+            call_overlay_path
+        );
         return;
     }
 
-    let content = fs::read_to_string(&call_overlay_path)
-        .expect("Failed to read call_overlay.rs");
+    let content = fs::read_to_string(&call_overlay_path).expect("Failed to read call_overlay.rs");
 
     let forbidden_patterns = [
         "Claw Assistant",
@@ -497,19 +558,26 @@ fn test_source_oracle_conversation_stage_no_message_click_call_trigger() {
     let stage_path = Path::new(crate_dir).join("src/views/conversation_stage.rs");
 
     if !stage_path.exists() {
-        eprintln!("Skipping static source check: conversation_stage.rs not found at {:?}", stage_path);
+        eprintln!(
+            "Skipping static source check: conversation_stage.rs not found at {:?}",
+            stage_path
+        );
         return;
     }
 
-    let content = fs::read_to_string(&stage_path)
-        .expect("Failed to read conversation_stage.rs");
+    let content = fs::read_to_string(&stage_path).expect("Failed to read conversation_stage.rs");
+    let normalized = collapse_whitespace(&content);
 
     // Check that `is_call_msg` does not assign `this.pending_call_request = true;`
-    let forbidden_pattern = "else if is_call_msg {\n                                        this.pending_call_request = true;";
+    let forbidden_pattern = "else if is_call_msg { this.pending_call_request = true;";
     assert!(
-        !content.contains(forbidden_pattern),
+        !normalized.contains(forbidden_pattern),
         "CRITICAL REGRESSION: `conversation_stage.rs` contains message click call trigger!"
     );
+}
+
+fn collapse_whitespace(src: &str) -> String {
+    src.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 // ============================================================================
@@ -538,11 +606,31 @@ fn test_adversarial_10000_rapid_background_notifications_blocked_by_guard() {
         sm.on_nav_rail(&rail);
 
         // Assert invariant: zero transitions, active panel stays Chats, no overlays
-        assert_eq!(sm.active_panel, ActiveWorkspacePanel::Chats, "Panel must stay Chats at iter {}", i);
-        assert!(!sm.talk_mode_overlay_active, "TalkMode modal must NEVER spawn at iter {}", i);
-        assert!(!sm.computer_overlay_active, "Computer workbench must NEVER spawn at iter {}", i);
-        assert_eq!(sm.transition_trigger_count, 0, "Spurious transitions must be strictly 0 at iter {}", i);
-        assert_eq!(rail.trigger_counter, 0, "Background notifications must not increment trigger_counter");
+        assert_eq!(
+            sm.active_panel,
+            ActiveWorkspacePanel::Chats,
+            "Panel must stay Chats at iter {}",
+            i
+        );
+        assert!(
+            !sm.talk_mode_overlay_active,
+            "TalkMode modal must NEVER spawn at iter {}",
+            i
+        );
+        assert!(
+            !sm.computer_overlay_active,
+            "Computer workbench must NEVER spawn at iter {}",
+            i
+        );
+        assert_eq!(
+            sm.transition_trigger_count, 0,
+            "Spurious transitions must be strictly 0 at iter {}",
+            i
+        );
+        assert_eq!(
+            rail.trigger_counter, 0,
+            "Background notifications must not increment trigger_counter"
+        );
     }
 
     assert_eq!(sm.spurious_transition_suppressed_count, 10_000);
@@ -562,7 +650,11 @@ fn test_adversarial_10000_rapid_background_notifications_blocked_by_guard() {
         assert_eq!(sm.active_panel, ActiveWorkspacePanel::Settings);
         assert!(!sm.talk_mode_overlay_active);
         assert!(!sm.computer_overlay_active);
-        assert_eq!(sm.transition_trigger_count, 1, "Must not trigger spurious transition at iter {}", i);
+        assert_eq!(
+            sm.transition_trigger_count, 1,
+            "Must not trigger spurious transition at iter {}",
+            i
+        );
     }
 
     assert_eq!(sm.spurious_transition_suppressed_count, 20_000);
@@ -573,7 +665,10 @@ fn test_adversarial_10000_rapid_background_notifications_blocked_by_guard() {
     assert_eq!(sm.active_panel, ActiveWorkspacePanel::Calls);
     assert_eq!(sm.transition_trigger_count, 2);
     assert_eq!(rail.trigger_counter, 2);
-    assert!(!sm.talk_mode_overlay_active, "Calls panel must NEVER spawn TalkMode overlay!");
+    assert!(
+        !sm.talk_mode_overlay_active,
+        "Calls panel must NEVER spawn TalkMode overlay!"
+    );
 
     for i in 1..=10_000 {
         rail.set_connected(i % 3 == 0);
@@ -581,9 +676,16 @@ fn test_adversarial_10000_rapid_background_notifications_blocked_by_guard() {
         sm.on_nav_rail(&rail);
 
         assert_eq!(sm.active_panel, ActiveWorkspacePanel::Calls);
-        assert!(!sm.talk_mode_overlay_active, "Calls background notifications must NEVER spawn TalkMode!");
+        assert!(
+            !sm.talk_mode_overlay_active,
+            "Calls background notifications must NEVER spawn TalkMode!"
+        );
         assert!(!sm.computer_overlay_active);
-        assert_eq!(sm.transition_trigger_count, 2, "Must not trigger spurious transition at iter {}", i);
+        assert_eq!(
+            sm.transition_trigger_count, 2,
+            "Must not trigger spurious transition at iter {}",
+            i
+        );
     }
 
     assert_eq!(sm.spurious_transition_suppressed_count, 30_000);
@@ -609,7 +711,9 @@ fn test_adversarial_rapid_destination_switching_and_back_to_chats() {
 
     let mut rng_state: u64 = 0xDEADBEEFCAFE;
     let mut lcg_next = || -> u64 {
-        rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        rng_state = rng_state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         rng_state
     };
 
@@ -637,7 +741,9 @@ fn test_adversarial_rapid_destination_switching_and_back_to_chats() {
                 assert_eq!(rail.active_destination, dest);
                 assert_eq!(sm.active_destination, dest);
                 match dest {
-                    NavDestination::Chats | NavDestination::Folders | NavDestination::SavedMessages => {
+                    NavDestination::Chats
+                    | NavDestination::Folders
+                    | NavDestination::SavedMessages => {
                         assert_eq!(sm.active_panel, ActiveWorkspacePanel::Chats);
                     }
                     NavDestination::Calls => {
@@ -701,12 +807,20 @@ fn test_adversarial_talk_mode_overlay_lifecycle_and_dismissal_sync() {
         // 1. Intentionally launch TalkMode from Chats
         rail.select(NavDestination::TalkMode);
         sm.on_nav_rail(&rail);
-        assert!(sm.talk_mode_overlay_active, "TalkMode must activate at cycle {}", cycle);
+        assert!(
+            sm.talk_mode_overlay_active,
+            "TalkMode must activate at cycle {}",
+            cycle
+        );
         assert_eq!(rail.active_destination, NavDestination::TalkMode);
 
         // 2. Dismiss overlay (simulating user close or Escape key)
         sm.close_talk_mode_overlay(&mut rail);
-        assert!(!sm.talk_mode_overlay_active, "TalkMode must be dismissed at cycle {}", cycle);
+        assert!(
+            !sm.talk_mode_overlay_active,
+            "TalkMode must be dismissed at cycle {}",
+            cycle
+        );
         assert_eq!(rail.active_destination, NavDestination::Chats);
         assert_eq!(rail.selected_index, 0);
 
@@ -716,7 +830,10 @@ fn test_adversarial_talk_mode_overlay_lifecycle_and_dismissal_sync() {
             rail.set_unread(NavDestination::Chats, (b % 5) as u32);
             sm.on_nav_rail(&rail);
 
-            assert!(!sm.talk_mode_overlay_active, "TalkMode overlay must NEVER resurrect!");
+            assert!(
+                !sm.talk_mode_overlay_active,
+                "TalkMode overlay must NEVER resurrect!"
+            );
             assert_eq!(rail.active_destination, NavDestination::Chats);
         }
     }
@@ -728,7 +845,10 @@ fn test_adversarial_source_oracle_all_back_to_chats_use_set_active_destination()
     let views_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/views");
     let shell_path = views_dir.join("shell.rs");
     if !shell_path.exists() {
-        eprintln!("Skipping static source check: shell.rs not found at {:?}", shell_path);
+        eprintln!(
+            "Skipping static source check: shell.rs not found at {:?}",
+            shell_path
+        );
         return;
     }
 
@@ -760,14 +880,18 @@ fn test_adversarial_source_oracle_all_back_to_chats_use_set_active_destination()
         );
     }
 
+    let normalized = collapse_whitespace(&content);
+
     // 1. Observer guard must inspect BOTH trigger_counter AND active_destination
     assert!(
-        content.contains("shell.last_handled_nav_trigger == trigger && shell.last_handled_nav_dest == Some(dest)"),
+        normalized.contains(
+            "shell.last_handled_nav_trigger == trigger && shell.last_handled_nav_dest == Some(dest)"
+        ),
         "CRITICAL REGRESSION: `shell_observers.rs` must guard on BOTH last_handled_nav_trigger AND last_handled_nav_dest!"
     );
 
     // 2. NavDestination::Calls must map to ActiveWorkspacePanel::Calls, NOT show_talk_mode
-    let calls_arm = content
+    let calls_arm = normalized
         .split("NavDestination::Calls => {")
         .nth(1)
         .and_then(|s| s.split('}').next())
@@ -779,7 +903,9 @@ fn test_adversarial_source_oracle_all_back_to_chats_use_set_active_destination()
     );
 
     // 3. Subpanel back-to-chats buttons must use `set_active_destination(NavDestination::Chats)`
-    let count = content.matches("r.set_active_destination(NavDestination::Chats)").count();
+    let count = normalized
+        .matches("r.set_active_destination(NavDestination::Chats)")
+        .count();
     assert!(
         count >= 5,
         "CRITICAL REGRESSION: Expected at least 5 instances of `r.set_active_destination(NavDestination::Chats)` (Calls, Settings, TaskCenter, McpTools, Overlay Dismissal), found {}",

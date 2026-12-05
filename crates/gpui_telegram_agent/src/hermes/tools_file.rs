@@ -509,20 +509,84 @@ async fn tool_write_file(args: Value, ctx: &HermesToolContext) -> HermesToolResu
         return HermesToolResult::err("write_file", e);
     }
 
+    let allow_format = args
+        .get("auto_format")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let post = run_opencode_post_edit_hooks(&resolved, ctx, allow_format).await;
+    let mut output_msg = format!(
+        "Wrote {} bytes to '{}' (turn {} checkpoint recorded)",
+        final_bytes.len(),
+        resolved.display(),
+        ctx.turn_index
+    );
+    if let Some(ref diag_block) = post.diagnostics_block {
+        output_msg.push('\n');
+        output_msg.push_str(diag_block);
+    }
+
     HermesToolResult::ok(
         "write_file",
-        format!(
-            "Wrote {} bytes to '{}' (turn {} checkpoint recorded)",
-            final_bytes.len(),
-            resolved.display(),
-            ctx.turn_index
-        ),
+        output_msg,
         Some(json!({
             "path": resolved.display().to_string(),
             "bytes_written": final_bytes.len(),
             "turn_index": ctx.turn_index,
+            "diagnostics": post.diagnostics,
+            "formatter": post.format_outcome,
+            "snapshot_tree": post.snapshot_tree,
         })),
     )
+}
+
+struct PostEditHookOutput {
+    format_outcome: crate::opencode::formatter::FormatOutcome,
+    diagnostics: Vec<crate::opencode::lsp::LspDiagnostic>,
+    diagnostics_block: Option<String>,
+    snapshot_tree: Option<String>,
+}
+
+/// Runs OpenCode post-edit hooks (`OC-F20` shadow snapshot capture, `OC-F25` fail-soft
+/// auto-formatter & stdio JSON-RPC LSP diagnostics injection) after `write_file` / `patch`.
+async fn run_opencode_post_edit_hooks(
+    resolved: &Path,
+    ctx: &HermesToolContext,
+    allow_format: bool,
+) -> PostEditHookOutput {
+    let format_outcome = if allow_format {
+        crate::opencode::formatter::AutoFormatter::new()
+            .format_file(resolved)
+            .await
+    } else {
+        crate::opencode::formatter::FormatOutcome::Skipped {
+            reason: "auto_format disabled for edit".to_string(),
+        }
+    };
+
+    let content_after = fs::read_to_string(resolved).unwrap_or_default();
+    let diagnostics = crate::opencode::lsp::LspManager::new()
+        .diagnostics_for_file(&ctx.workspace_root, resolved, &content_after)
+        .await;
+    let diagnostics_block =
+        crate::opencode::lsp::format_diagnostics_for_tool_result(resolved, &diagnostics);
+
+    let shadow_root = std::env::temp_dir().join("fabushi_opencode_snapshots");
+    let snapshot_engine = crate::opencode::snapshot::ShadowSnapshotEngine::new(
+        shadow_root,
+        "hermes_tools",
+        &ctx.workspace_root,
+    );
+    let snapshot_tree = snapshot_engine
+        .capture()
+        .ok()
+        .and_then(|cap| cap.tree_id);
+
+    PostEditHookOutput {
+        format_outcome,
+        diagnostics,
+        diagnostics_block,
+        snapshot_tree,
+    }
 }
 
 async fn tool_patch(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
@@ -609,17 +673,31 @@ async fn tool_patch(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
         return HermesToolResult::err("patch", e);
     }
 
+    let allow_format = args
+        .get("auto_format")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let post = run_opencode_post_edit_hooks(&resolved, ctx, allow_format).await;
+    let mut output_msg = format!(
+        "Patched '{}' ({hunks_applied} hunk(s), strategy={strategy_used})",
+        resolved.display()
+    );
+    if let Some(ref diag_block) = post.diagnostics_block {
+        output_msg.push('\n');
+        output_msg.push_str(diag_block);
+    }
+
     HermesToolResult::ok(
         "patch",
-        format!(
-            "Patched '{}' ({hunks_applied} hunk(s), strategy={strategy_used})",
-            resolved.display()
-        ),
+        output_msg,
         Some(json!({
             "path": resolved.display().to_string(),
             "strategy": strategy_used,
             "hunks_applied": hunks_applied,
             "turn_index": ctx.turn_index,
+            "diagnostics": post.diagnostics,
+            "formatter": post.format_outcome,
+            "snapshot_tree": post.snapshot_tree,
         })),
     )
 }

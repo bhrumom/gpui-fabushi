@@ -57,21 +57,48 @@ fn is_cloud_synced_subscription_provider_id(pid: &str) -> bool {
         || lower.starts_with("magpie_provider:gemini")
 }
 
-/// Strips legacy cloud-synced OAuth subscriptions when connected to a remote server so stale or
-/// unusable credentials from other machines are never displayed or merged into desktop state.
-/// User-configured Custom API-key providers remain untouched.
-/// Strips server/cloud-synced OAuth subscriptions from `MagpieStateDto`.
-/// Cloud credential sync is permanently removed: desktop ONLY discovers and displays
-/// verified canonical local machine accounts (OpenBot-native paths), never server-cached
-/// or cloud-synced OAuth bundles. Server state is strictly limited to non-subscription
-/// custom/API-key endpoints.
+/// Returns `true` when `pid` is a canonical server-bridged provider synced from
+/// `/api/v1/integrations/*` (`sync_active_integration_to_magpie`), distinct from legacy
+/// multi-machine cloud-scraped subscriptions (`codex:*`, `google_vertex:*`, `magpie_provider:*`).
+fn is_canonical_integration_provider_id(pid: &str) -> bool {
+    let lower = pid.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "fabushi"
+            | "openai"
+            | "chatgpt"
+            | "anthropic"
+            | "claude-agent"
+            | "github-copilot"
+            | "google-ai-plan"
+            | "google-vertex"
+            | "xai"
+            | "opencode"
+            | "opencode-go"
+            | "openrouter"
+            | "gitlab"
+            | "azure"
+            | "amazon-bedrock"
+            | "poe"
+            | "digitalocean"
+            | "snowflake-cortex"
+            | "ollama"
+            | "lmstudio"
+            | "vllm"
+    ) || lower.starts_with("wellknown_")
+}
+
+/// Strips legacy cloud-synced OAuth subscriptions from `MagpieStateDto` so stale credentials from
+/// other machines never leak into desktop state, while preserving user-configured Custom API-key
+/// endpoints and canonical accounts explicitly linked through `/api/v1/integrations/*`.
 pub(crate) fn sanitize_remote_magpie_state(
     _base_url: &str,
     mut state: MagpieStateDto,
 ) -> MagpieStateDto {
     state.subscriptions.clear();
     state.providers.retain(|p| {
-        !p.is_subscription && !is_cloud_synced_subscription_provider_id(&p.provider_id)
+        !is_cloud_synced_subscription_provider_id(&p.provider_id)
+            && (!p.is_subscription || is_canonical_integration_provider_id(&p.provider_id))
     });
     let active_pid = state.active_provider.trim().to_string();
     let active_stripped = !active_pid.is_empty()
@@ -107,10 +134,10 @@ fn default_model_for_subscription(sub: &SubscriptionAccountDto) -> String {
         .unwrap_or_default()
 }
 
-/// Reconciles sanitized remote `MagpieStateDto` (which only retains custom API-key providers)
-/// against verified local desktop OAuth subscriptions (`local_dtos`) and persisted local active
-/// provider/model preferences so desktop views NEVER inherit stale cloud models (such as
-/// `gemini-2.5-flash` from another machine) when only local providers (e.g. ChatGPT) are usable.
+/// Reconciles sanitized remote `MagpieStateDto` (which retains custom API-key providers and
+/// explicitly linked `/api/v1/integrations/*` accounts) against verified local desktop OAuth
+/// subscriptions (`local_dtos`) and persisted local active provider/model preferences so desktop
+/// views NEVER inherit stale cloud models from another machine.
 pub(crate) fn reconcile_magpie_state_with_local_providers(
     state: &mut MagpieStateDto,
     local_dtos: &[SubscriptionAccountDto],
@@ -123,7 +150,12 @@ pub(crate) fn reconcile_magpie_state_with_local_providers(
     let usable_customs: Vec<&gpui_telegram_client::net::hermes_client::MagpieProviderDto> = state
         .providers
         .iter()
-        .filter(|p| !p.is_subscription && p.provider_id != "local_hermes" && p.is_selectable())
+        .filter(|p| {
+            p.provider_id != "local_hermes"
+                && p.is_selectable()
+                && !is_cloud_synced_subscription_provider_id(&p.provider_id)
+                && (!p.is_subscription || is_canonical_integration_provider_id(&p.provider_id))
+        })
         .collect();
 
     let active_pid = state.active_provider.trim().to_string();
@@ -289,10 +321,11 @@ fn summarize_magpie_for_main(state: &MagpieStateDto, lang: &str) -> (Option<Stri
 }
 
 impl AppShell {
-    /// Opens Settings directly to `SettingsSectionType::AiProviders` and fetches fresh Magpie state.
+    /// Opens Settings directly to `SettingsSectionType::AiProviders` and fetches fresh Magpie + Integrations state.
     pub fn open_ai_providers_settings(&mut self, cx: &mut Context<Self>) {
         self.navigate_settings_to(SettingsSectionType::AiProviders, cx);
         self.refresh_magpie_state(cx);
+        self.refresh_live_integrations_catalog(cx);
         self.probe_provider_runtimes_and_sync(cx);
     }
 
@@ -2095,6 +2128,8 @@ impl AppShell {
             SubscriptionKind::GeminiCodeAssist => "Gemini Code Assist",
             SubscriptionKind::Antigravity => "Antigravity",
             SubscriptionKind::GrokSuperGrok => "SuperGrok",
+            SubscriptionKind::FabushiCloud => "Fabushi Cloud",
+            SubscriptionKind::OpenCodeGo => "OpenCode Go",
         }
         .to_string();
 
@@ -2773,7 +2808,10 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         match ev {
-            SettingsAiProvidersEvent::RefreshState => self.refresh_magpie_state(cx),
+            SettingsAiProvidersEvent::RefreshState => {
+                self.refresh_magpie_state(cx);
+                self.refresh_live_integrations_catalog(cx);
+            }
             SettingsAiProvidersEvent::ScanSubscriptions => self.run_magpie_subscription_scan(cx),
             SettingsAiProvidersEvent::FetchSubscriptionModels(sub_id) => {
                 self.fetch_subscription_models_live(sub_id.clone(), cx);
@@ -3218,6 +3256,10 @@ impl AppShell {
                     api_mode.clone(),
                     cx,
                 );
+            }
+            SettingsAiProvidersEvent::OpenBillingCenter => {
+                self.navigate_settings_to(SettingsSectionType::Billing, cx);
+                self.refresh_live_billing_center(cx);
             }
         }
     }
@@ -3859,6 +3901,51 @@ mod sanitize_remote_magpie_state_tests {
         assert!(empty_machine.needs_provider_selection);
         assert!(empty_machine.active_provider.is_empty());
         assert!(empty_machine.active_model.is_empty());
+    }
+
+    #[std::prelude::v1::test]
+    fn sanitize_preserves_canonical_integration_bridged_providers() {
+        let raw = MagpieStateDto {
+            active_provider: "fabushi".to_string(),
+            active_model: "gpt-5.4".to_string(),
+            needs_provider_selection: false,
+            providers: vec![
+                MagpieProviderDto {
+                    provider_id: "fabushi".to_string(),
+                    name: "Fabushi Cloud / Go".to_string(),
+                    is_subscription: true,
+                    default_model: "gpt-5.4".to_string(),
+                    usable: true,
+                    ..Default::default()
+                },
+                MagpieProviderDto {
+                    provider_id: "openai".to_string(),
+                    name: "OpenAI (Work)".to_string(),
+                    is_subscription: true,
+                    default_model: "gpt-5.4".to_string(),
+                    usable: true,
+                    ..Default::default()
+                },
+                MagpieProviderDto {
+                    provider_id: "codex:cloud-ghost".to_string(),
+                    name: "Legacy Ghost".to_string(),
+                    is_subscription: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let mut clean = sanitize_remote_magpie_state("https://connect.ombhrum.com", raw);
+        assert_eq!(clean.providers.len(), 2);
+        assert!(clean.providers.iter().any(|p| p.provider_id == "fabushi"));
+        assert!(clean.providers.iter().any(|p| p.provider_id == "openai"));
+        assert_eq!(clean.active_provider, "fabushi");
+
+        reconcile_magpie_state_with_local_providers(&mut clean, &[], None, None, "fabushi");
+        assert_eq!(clean.active_provider, "fabushi");
+        assert_eq!(clean.active_model, "gpt-5.4");
+        assert!(!clean.needs_provider_selection);
     }
 }
 

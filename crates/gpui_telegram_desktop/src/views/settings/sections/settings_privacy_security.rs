@@ -369,14 +369,18 @@ impl SettingsPrivacySecuritySections {
 
     fn localize_privacy_value<'a>(val: &'a str, lang: &str) -> &'a str {
         if !lang.starts_with("zh") {
-            return val;
+            return match val {
+                "Premium" | "Premium Only" => "Fabushi Go Only",
+                "Paid (Stars)" => "Paid (Credits)",
+                _ => val,
+            };
         }
         match val {
             "Everybody" => "所有人",
             "Contacts" | "My Contacts" => "我的联系人",
             "Nobody" => "没有人",
-            "Premium" | "Premium Only" => "仅限高级会员",
-            "Paid (Stars)" => "星币付费",
+            "Premium" | "Premium Only" => "仅限 Fabushi Go",
+            "Paid (Stars)" => "额度付费",
             _ => val,
         }
     }
@@ -1240,7 +1244,7 @@ impl Render for SettingsPrivacySecuritySections {
             ("Voice Messages", "voice_messages_privacy", tr_str(&lang, "语音与视频消息", "Voice & Video Messages"), self.voice_messages_privacy.clone()),
             ("Bio", "bio_privacy", tr_str(&lang, "个人简介", "Bio"), self.bio_privacy.clone()),
             ("Birthday", "birthday_privacy", tr_str(&lang, "生日信息", "Date of Birth"), self.birthday_privacy.clone()),
-            ("Gifts", "gifts_privacy", tr_str(&lang, "星币礼物", "Gifts"), self.gifts_privacy.clone()),
+            ("Gifts", "gifts_privacy", tr_str(&lang, "礼物", "Gifts"), self.gifts_privacy.clone()),
             ("Saved Music", "saved_music_privacy", tr_str(&lang, "收藏音乐", "Saved Music"), self.saved_music_privacy.clone()),
             ("Messages", "messages_privacy", tr_str(&lang, "私信消息权限", "Messages"), self.messages_privacy.clone()),
         ]

@@ -9,7 +9,7 @@ use gpui_telegram_desktop::views::settings::sections::settings_local_passcode::A
 #[test]
 fn test_settings_main_section() {
     let mut main = SettingsMainSections::new();
-    assert_eq!(main.profile.name, "Pavel Durov");
+    assert_eq!(main.profile.name, "Fabushi User");
     assert_eq!(main.profile.phone, "+1 234 567 8900");
     assert!(main.profile.is_verified);
 
@@ -20,7 +20,7 @@ fn test_settings_main_section() {
 #[test]
 fn test_settings_information_section_bio_validation() {
     let mut info = SettingsInformationSections::new();
-    assert_eq!(info.first_name, "Pavel");
+    assert_eq!(info.first_name, "Fabushi");
     assert_eq!(info.accounts.len(), 2);
 
     assert!(info.update_bio("Short bio text"));
@@ -33,8 +33,11 @@ fn test_settings_information_section_bio_validation() {
 #[test]
 fn test_settings_credits_section_economy() {
     let mut credits = SettingsCreditsSections::new();
-    assert_eq!(credits.balance_stars, 1500);
+    assert_eq!(credits.balance_stars, 0);
+    assert!(!credits.can_withdraw());
 
+    credits.sync_wallet(1500, 0.0, Vec::new());
+    assert_eq!(credits.balance_stars, 1500);
     credits.add_stars(500);
     assert_eq!(credits.balance_stars, 2000);
     assert!(credits.can_withdraw());

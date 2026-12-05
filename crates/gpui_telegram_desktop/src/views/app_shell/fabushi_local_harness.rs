@@ -37,8 +37,9 @@ pub const LEGACY_WORKFLOW_EXPORT_FORMAT: &str = "openbot.workflow";
 
 static EPHEMERAL_HARNESS_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Strips legacy gateway prefixes/suffixes (e.g. `"Magpie "` / `" (Magpie)"`) from user-facing
-/// provider or subscription labels without altering underlying provider identifiers.
+/// Strips legacy gateway/CLI prefixes and suffixes (e.g. `"Magpie "`, `" (Magpie)"`,
+/// `" (OpenCode CLI)"`) from user-facing provider or subscription labels without altering
+/// underlying provider identifiers.
 pub fn strip_legacy_gateway_brand(raw: &str) -> String {
     let mut s = raw.trim();
     loop {
@@ -51,6 +52,8 @@ pub fn strip_legacy_gateway_brand(raw: &str) -> String {
             .strip_suffix(" (Magpie)")
             .or_else(|| next.strip_suffix(" (magpie)"))
             .or_else(|| next.strip_suffix("(Magpie)"))
+            .or_else(|| next.strip_suffix(" (OpenCode CLI)"))
+            .or_else(|| next.strip_suffix("(OpenCode CLI)"))
             .unwrap_or(next)
             .trim();
         if next == s {

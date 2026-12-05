@@ -6212,6 +6212,7 @@ impl AppShell {
             }
         }
         self.sync_unified_side_panel_flags(cx);
+        self.reclaim_on_tab_switch_or_close();
         cx.notify();
     }
 
@@ -6320,6 +6321,7 @@ impl AppShell {
             }
         }
         self.sync_unified_side_panel_flags(cx);
+        self.reclaim_on_tab_switch_or_close();
         cx.notify();
     }
 
@@ -12448,6 +12450,72 @@ impl AppShell {
                 let is_dark = pal.mode.is_dark();
                 let is_zh = lang.starts_with("zh");
                 self.render_background_tasks_side_panel_pane(&ob, is_dark, is_zh, lang, cx)
+            }
+            SidePanelPaneKind::Review => {
+                let is_zh = lang.starts_with("zh");
+                let review_state = self.bot_fusion.side_panel.state.review.clone();
+                crate::views::openbot::render_diff_panel_interactive(
+                    &review_state,
+                    pal,
+                    is_zh,
+                    cx,
+                    |this, action, cx| {
+                        match action {
+                            crate::views::openbot::DiffPanelAction::SelectScope(scope) => {
+                                this.bot_fusion.side_panel.state.review.select_scope(scope);
+                            }
+                            crate::views::openbot::DiffPanelAction::SelectFile(path) => {
+                                this.bot_fusion.side_panel.state.review.select_file(&path);
+                            }
+                            crate::views::openbot::DiffPanelAction::SetViewMode(mode) => {
+                                this.bot_fusion.side_panel.state.review.set_view_mode(mode);
+                            }
+                            crate::views::openbot::DiffPanelAction::SendCommentToComposer {
+                                formatted_prompt,
+                                ..
+                            } => {
+                                this.composer.update(cx, |c, ccx| {
+                                    let existing = c.text();
+                                    let merged = if existing.trim().is_empty() {
+                                        formatted_prompt.clone()
+                                    } else {
+                                        format!("{existing}\n{formatted_prompt}")
+                                    };
+                                    c.set_text(merged);
+                                    ccx.notify();
+                                });
+                            }
+                            crate::views::openbot::DiffPanelAction::Refresh => {
+                                this.bot_fusion.side_panel.state.review.begin_refresh();
+                            }
+                            crate::views::openbot::DiffPanelAction::RevertTurn { .. } => {
+                                this.enqueue_localized_toast(
+                                    "已请求回退本轮变更",
+                                    "Requested turn revert",
+                                    1800,
+                                    cx,
+                                );
+                            }
+                            crate::views::openbot::DiffPanelAction::UnrevertTurn => {
+                                this.enqueue_localized_toast(
+                                    "已请求恢复回退变更",
+                                    "Requested unrevert",
+                                    1800,
+                                    cx,
+                                );
+                            }
+                            crate::views::openbot::DiffPanelAction::ForkFromTurn { .. } => {
+                                this.enqueue_localized_toast(
+                                    "已请求从当前节点分叉会话",
+                                    "Requested session fork from turn",
+                                    1800,
+                                    cx,
+                                );
+                            }
+                        }
+                        cx.notify();
+                    },
+                )
             }
         }
     }

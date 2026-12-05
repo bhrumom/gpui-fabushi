@@ -46,7 +46,7 @@ impl HistoryViewInvoiceViewMedia {
 
 impl Default for HistoryViewInvoiceViewMedia {
     fn default() -> Self {
-        Self::new("Telegram Stars", 100, K_CREDITS_CURRENCY)
+        Self::new("Fabushi Credits", 100, K_CREDITS_CURRENCY)
     }
 }
 

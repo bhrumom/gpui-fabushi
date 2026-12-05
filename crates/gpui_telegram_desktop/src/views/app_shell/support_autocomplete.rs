@@ -24,7 +24,7 @@ impl SupportAutocomplete {
                 SupportMacro {
                     tag: "#welcome".to_string(),
                     title: "Welcome Greeting".to_string(),
-                    template_text: "Hello! How can I assist you today with Telegram?".to_string(),
+                    template_text: "Hello! How can I assist you today with Fabushi?".to_string(),
                 },
                 SupportMacro {
                     tag: "#reset_2fa".to_string(),

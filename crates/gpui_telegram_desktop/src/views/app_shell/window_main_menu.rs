@@ -56,7 +56,7 @@ impl WindowMainMenu {
             ],
             accounts_expanded: false,
             night_mode: true,
-            app_version: "Telegram Desktop 5.6.3 (GPUI Rust)".to_string(),
+            app_version: "Fabushi Desktop 5.6.3 (GPUI Rust)".to_string(),
             selected_item: None,
         }
     }

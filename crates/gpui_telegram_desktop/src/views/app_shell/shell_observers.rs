@@ -4,8 +4,9 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use gpui::{AsyncApp, ClipboardItem, Context, WeakEntity};
-use gpui_telegram_client::{ConnectionStatus, TelegramClient};
+use gpui::{AppContext, AsyncApp, ClipboardItem, Context, Entity, WeakEntity};
+use gpui_telegram_client::{BillingClient, ConnectionStatus, IntegrationsClient, TelegramClient};
+use gpui_telegram_proto::billing::{BillingPlanId, CheckoutRequest};
 use gpui_telegram_proto::contracts::auth::{
     TwoFactorSetRequest, UpdateProfileRequest as ProtoUpdateProfileRequest,
 };
@@ -23,14 +24,21 @@ use crate::views::chat_sidebar::{
     AddContactKind, CategorizedSearchResult, CreationInputField, SidebarCreationModal,
 };
 use crate::views::composer::bot_keyboard::BotKeyboardButtonKind;
+use crate::views::composer::limit_tray::LimitTrayEvent;
 use crate::views::content_hub::ContentHubInputTarget;
 use crate::views::drawer::inspector_tabs::{
     BotConfigFocusField, InspectorAction, InspectorSubpage, InspectorTab,
 };
 use crate::views::global_tasks_workspace::StudioInputTarget;
 use crate::views::nav_rail::NavDestination;
-use crate::views::settings::{settings_type::SettingsSectionType, SettingsRouterEvent};
+use crate::views::settings::{
+    sections::{settings_billing::format_usd_micros, BillingCenterTab},
+    settings_type::SettingsSectionType,
+    SettingsRouterEvent,
+};
 use crate::views::shell::{toggled_language_code, ActiveWorkspacePanel, AppShell};
+use crate::views::stage::session_hud::SessionHudAction;
+use crate::views::usage_dialog::{UsageDialogEvent, UsageDialogView};
 
 fn other_input_owns_ime(shell: &AppShell, cx: &gpui::App) -> bool {
     shell.has_active_non_composer_ime_owner(cx)
@@ -1300,6 +1308,7 @@ impl AppShell {
             let (
                 bot_start_clicked,
                 bot_assist_act,
+                hud_action,
                 cur_card_field,
                 cur_chat_id,
                 show_bot_start_bar,
@@ -1311,6 +1320,7 @@ impl AppShell {
                 (
                     std::mem::take(&mut s.pending_bot_start),
                     s.pending_bot_assist_action.take(),
+                    s.take_pending_hud_action(),
                     s.active_bot_card_field.clone(),
                     s.active_chat_id,
                     s.show_bot_start_bar,
@@ -1432,6 +1442,7 @@ impl AppShell {
             };
             let mut shell_dirty = bot_start_clicked
                 || bot_assist_act.is_some()
+                || hud_action.is_some()
                 || stage_any_input_focused_now
                 || stage_input_closing
                 || card_field_switched;
@@ -1454,6 +1465,9 @@ impl AppShell {
             }
             if let Some(act) = bot_assist_act {
                 shell.handle_bot_assist_card_action(act, cx);
+            }
+            if let Some(SessionHudAction::OpenUsageQuota) = hud_action {
+                shell.open_live_usage_dialog(cx);
             }
             if shell.handle_stage_pending_actions_tracked(cx) {
                 shell_dirty = true;
@@ -3036,13 +3050,14 @@ impl AppShell {
                     },
                     |s, res, cx| {
                     match res {
-                        Ok(_) => s.enqueue_localized_non_chat_toast("星币充值已到账", "Stars top-up completed", 2200, cx),
+                        Ok(_) => s.enqueue_localized_non_chat_toast("额度充值已到账", "Credits top-up completed", 2200, cx),
                         Err(e) => {
-                            let pfx = tr_str(s.active_lang_id(), "星币充值失败", "Top-up failed");
+                            let pfx = tr_str(s.active_lang_id(), "额度充值失败", "Top-up failed");
                             s.show_non_chat_toast(format!("{pfx}: {e}"), 2600, cx);
                             cx.notify();
                         }
                     }
+                    s.refresh_live_billing_center(cx);
                     s.refresh_wallet(cx);
                 });
             }
@@ -3061,8 +3076,8 @@ impl AppShell {
                     |s, res, cx| {
                         match res {
                             Ok(_) => s.enqueue_localized_non_chat_toast(
-                                "创作者星币提现成功，已转入 TON 余额",
-                                "Stars withdrawn to TON balance",
+                                "创作者收益提现已提交",
+                                "Creator payout submitted",
                                 2400,
                                 cx,
                             ),
@@ -3071,6 +3086,7 @@ impl AppShell {
                                 s.show_non_chat_toast(format!("{pfx}: {e}"), 2800, cx);
                             }
                         }
+                        s.refresh_live_billing_center(cx);
                         s.refresh_wallet(cx);
                     },
                 );
@@ -3079,66 +3095,106 @@ impl AppShell {
                 let months = *months;
                 if !self.is_authenticated || self.session_sync.session_token.is_none() {
                     self.enqueue_localized_non_chat_toast(
-                        "请先登录后再订阅会员",
+                        "请先登录后再订阅方案",
                         "Sign in before starting subscription checkout",
                         2400,
                         cx,
                     );
                     return;
                 }
-                let plan: &'static str = match months {
-                    1 => "monthly",
-                    3 => "quarterly",
-                    12 | _ => "yearly",
+                let (plan_id, rail, seat_count, currency) = self.settings_router.update(cx, |sr, scx| {
+                    let sb = sr.ensure_billing(scx);
+                    let b = sb.read(scx);
+                    let chosen_plan = match b.selected_plan {
+                        BillingPlanId::Free => match months {
+                            12 => BillingPlanId::GoTeam,
+                            6 => BillingPlanId::GoPlus,
+                            _ => BillingPlanId::Go,
+                        },
+                        other => other,
+                    };
+                    (
+                        chosen_plan,
+                        b.selected_rail,
+                        (chosen_plan == BillingPlanId::GoTeam)
+                            .then_some(b.team_seat_count.max(2)),
+                        b.currency.clone(),
+                    )
+                });
+                let checkout_req = CheckoutRequest {
+                    plan_id: Some(plan_id),
+                    amount_usd_micros: None,
+                    seat_count,
+                    rail,
+                    currency: Some(currency),
+                    success_url: None,
+                    cancel_url: None,
+                    idempotency_key: Some(format!("sub-{}", uuid::Uuid::new_v4())),
                 };
-                self.navigate_settings_to(SettingsSectionType::Premium, cx);
+                self.open_billing_center(BillingCenterTab::Plans, cx);
                 self.spawn_authed_shell_fut(
                     cx,
                     move |fence| async move {
-                        let order_res = fence
-                            .client
-                            .http_client
-                            .create_alipay_order(&fence.token, plan, "web")
-                            .await;
-                        let membership_res = if order_res.is_ok() {
-                            fence
-                                .client
-                                .http_client
-                                .check_membership(&fence.token)
-                                .await
-                                .ok()
-                        } else {
-                            None
-                        };
-                        (order_res, membership_res)
+                        let billing = BillingClient::new(fence.client.http_client.clone())
+                            .with_token(fence.token.clone());
+                        let order_res = billing.checkout_subscription(&checkout_req).await;
+                        let summary_opt = billing.get_summary().await.ok();
+                        (order_res, summary_opt)
                     },
-                    move |s, (order_res, membership_opt), cx| {
-                        if let Some(membership) = membership_opt {
+                    move |s, (order_res, summary_opt), cx| {
+                        if let Some(summary) = summary_opt {
+                            let is_paid = summary.plan_tier.is_go_plan();
+                            let credit_micros = summary.credit_balance_micros;
+                            let extra_enabled = summary.extra_usage_enabled;
                             s.settings_router.update(cx, |sr, scx| {
-                                let sprem = sr.ensure_premium(scx);
-                                sprem.update(scx, |p, pcx| {
-                                    p.is_premium_active = membership.is_premium;
-                                    pcx.notify();
+                                let sb = sr.ensure_billing(scx);
+                                sb.update(scx, |b, bcx| {
+                                    b.apply_summary(summary.clone());
+                                    bcx.notify();
                                 });
+                                if let Some(sprem) = sr.settings_premium.clone() {
+                                    sprem.update(scx, |p, pcx| {
+                                        p.sync_billing_summary(summary.clone());
+                                        pcx.notify();
+                                    });
+                                }
+                                if let Some(scred) = sr.settings_credits.clone() {
+                                    scred.update(scx, |c, ccx| {
+                                        c.sync_billing_summary(summary.clone());
+                                        ccx.notify();
+                                    });
+                                }
                                 if let Some(sm) = sr.settings_main.clone() {
                                     sm.update(scx, |m, mcx| {
-                                        m.profile.is_premium = membership.is_premium;
+                                        m.profile.is_premium = is_paid;
                                         mcx.notify();
                                     });
                                 }
+                                if let Some(si) = sr.settings_information.clone() {
+                                    si.update(scx, |info, icx| {
+                                        info.is_premium = is_paid;
+                                        icx.notify();
+                                    });
+                                }
                             });
+                            s.sync_live_billing_summary_to_shell(
+                                is_paid,
+                                credit_micros,
+                                extra_enabled,
+                                cx,
+                            );
                         }
                         match order_res {
                             Ok(order) => {
                                 let mut opened_browser = false;
-                                if let Some(raw_url) = order.payment_url.as_deref() {
+                                if let Some(raw_url) = order.checkout_url.as_deref() {
                                     let trimmed = raw_url.trim();
                                     let lower = trimmed.to_ascii_lowercase();
-                                    if lower.starts_with("http://") || lower.starts_with("https://")
+                                    if (lower.starts_with("http://") || lower.starts_with("https://"))
+                                        && !cfg!(test)
+                                        && let Ok(validated) = crate::views::app_shell::provider_reauth::validate_external_browser_url(trimmed)
                                     {
-                                        if let Ok(validated) = crate::views::app_shell::provider_reauth::validate_external_browser_url(trimmed) {
-                                            opened_browser = crate::views::app_shell::provider_reauth::open_external_url_in_system_browser(&validated).is_ok();
-                                        }
+                                        opened_browser = crate::views::app_shell::provider_reauth::open_external_url_in_system_browser(&validated).is_ok();
                                     }
                                 }
                                 let is_zh = s.active_lang_id().starts_with("zh");
@@ -3146,23 +3202,23 @@ impl AppShell {
                                     if is_zh {
                                         format!(
                                             "已创建订阅订单 {}（{}），请在浏览器中完成支付",
-                                            order.order_id, order.plan
+                                            order.order_id, order.rail
                                         )
                                     } else {
                                         format!(
                                             "Subscription order {} ({}) opened in browser — complete checkout to activate",
-                                            order.order_id, order.plan
+                                            order.order_id, order.rail
                                         )
                                     }
                                 } else if is_zh {
                                     format!(
-                                        "已创建订阅订单 {}（{}），请完成支付后刷新会员状态",
-                                        order.order_id, order.plan
+                                        "已创建订阅订单 {}（{}），请完成支付后刷新订阅状态",
+                                        order.order_id, order.rail
                                     )
                                 } else {
                                     format!(
                                         "Subscription order {} ({}) created — complete checkout to activate",
-                                        order.order_id, order.plan
+                                        order.order_id, order.rail
                                     )
                                 };
                                 s.show_non_chat_toast(msg, 3800, cx);
@@ -3179,6 +3235,21 @@ impl AppShell {
                             }
                         }
                     },
+                );
+            }
+            SettingsRouterEvent::OpenUsageDialog => {
+                self.open_live_usage_dialog(cx);
+            }
+            SettingsRouterEvent::BillingSummaryUpdated {
+                is_paid,
+                credit_balance_micros,
+                extra_usage_enabled,
+            } => {
+                self.sync_live_billing_summary_to_shell(
+                    *is_paid,
+                    *credit_balance_micros,
+                    *extra_usage_enabled,
+                    cx,
                 );
             }
             SettingsRouterEvent::RegisterPasskey(device_name) => {
@@ -3346,6 +3417,7 @@ impl AppShell {
                 } else if *sec == SettingsSectionType::AiProviders {
                     self.refresh_magpie_state(cx);
                     self.probe_provider_runtimes_and_sync(cx);
+                    self.refresh_live_integrations_catalog(cx);
                 } else if *sec == SettingsSectionType::Browser {
                     self.refresh_browser_settings_async(cx);
                 } else if *sec == SettingsSectionType::PrivacySecurity {
@@ -3354,6 +3426,13 @@ impl AppShell {
                     });
                     self.sync_vault_custody_to_settings(cx);
                     self.refresh_pending_device_sync_requests(cx);
+                } else if matches!(
+                    *sec,
+                    SettingsSectionType::Billing
+                        | SettingsSectionType::Premium
+                        | SettingsSectionType::Credits
+                ) {
+                    self.refresh_live_billing_center(cx);
                 }
                 cx.notify();
             }
@@ -3361,6 +3440,392 @@ impl AppShell {
             SettingsRouterEvent::TriggerOneClickUpdate => self.trigger_one_click_update(cx),
             SettingsRouterEvent::OpenWhatsNew => self.open_whats_new_dialog(cx),
             SettingsRouterEvent::ShowToast(msg) => self.show_non_chat_toast(msg.clone(), 2400, cx),
+        }
+    }
+
+    /// Constructs a session-authenticated typed [`BillingClient`] for live `/api/v1/billing/*` RPCs.
+    pub fn billing_client_for_session(&self) -> Option<BillingClient> {
+        let token = self.session_sync.session_token.as_ref()?.trim();
+        if token.is_empty() {
+            return None;
+        }
+        Some(BillingClient::new(self.client.http_client.clone()).with_token(token.to_string()))
+    }
+
+    /// Constructs a session-authenticated typed [`IntegrationsClient`] for live `/api/v1/integrations/*` RPCs.
+    pub fn integrations_client_for_session(&self) -> Option<IntegrationsClient> {
+        let token = self.session_sync.session_token.as_ref()?.trim();
+        if token.is_empty() {
+            return None;
+        }
+        Some(IntegrationsClient::new(self.client.http_client.clone()).with_token(token.to_string()))
+    }
+
+    /// Attaches [`IntegrationsClient`] to `SettingsAiProvidersSections` and hydrates live
+    /// `/api/v1/integrations` + `/api/v1/credentials` state for the unified Connect Provider Modal.
+    pub fn refresh_live_integrations_catalog(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.integrations_client_for_session() else {
+            return;
+        };
+        let attached = client.clone();
+        self.settings_router.update(cx, |sr, scx| {
+            let sap = sr.ensure_ai_providers(scx);
+            sap.update(scx, |ap, ap_cx| ap.set_integrations_client(attached, ap_cx));
+        });
+        self.spawn_authed_shell_fut(
+            cx,
+            move |fence| async move {
+                let ic = IntegrationsClient::new(fence.client.http_client.clone())
+                    .with_token(fence.token.clone());
+                let integrations = ic.list_integrations().await.ok().map(|r| r.integrations);
+                let credentials = ic.list_credentials(None).await.ok().map(|r| r.credentials);
+                (integrations, credentials)
+            },
+            |shell, (integ_opt, creds_opt), cx| {
+                if integ_opt.is_none() && creds_opt.is_none() {
+                    return;
+                }
+                let integrations = integ_opt.unwrap_or_default();
+                let credentials = creds_opt.unwrap_or_default();
+                shell.settings_router.update(cx, |sr, scx| {
+                    let sap = sr.ensure_ai_providers(scx);
+                    sap.update(scx, |ap, ap_cx| {
+                        ap.sync_connect_catalog(integrations, credentials, ap_cx);
+                    });
+                });
+                cx.notify();
+            },
+        );
+    }
+
+    /// Opens the unified GPUI Connect Provider Modal (`OC-F28`) with live `IntegrationsClient` wired.
+    pub fn open_connect_provider_modal(
+        &mut self,
+        initial_provider_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_usage_dialog(cx);
+        self.navigate_settings_to(SettingsSectionType::AiProviders, cx);
+        self.refresh_live_integrations_catalog(cx);
+        self.settings_router.update(cx, |sr, scx| {
+            let sap = sr.ensure_ai_providers(scx);
+            sap.update(scx, |ap, ap_cx| {
+                ap.open_connect_modal(initial_provider_id, ap_cx);
+            });
+        });
+        cx.notify();
+    }
+
+    /// Opens the unified Fabushi Subscription & Billing Center (`SettingsSectionType::Billing`)
+    /// focused on the requested sub-tab and refreshes live `/api/v1/billing/*` state.
+    pub fn open_billing_center(&mut self, tab: BillingCenterTab, cx: &mut Context<Self>) {
+        self.close_usage_dialog(cx);
+        self.settings_router.update(cx, |sr, scx| {
+            let sb = sr.ensure_billing(scx);
+            sb.update(scx, |b, bcx| {
+                b.set_tab(tab);
+                bcx.notify();
+            });
+        });
+        self.navigate_settings_to(SettingsSectionType::Billing, cx);
+        self.refresh_live_billing_center(cx);
+    }
+
+    fn sync_live_billing_summary_to_shell(
+        &mut self,
+        is_paid: bool,
+        credit_balance_micros: i64,
+        extra_usage_enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.session_go_limit_tray.update(cx, |tray, tcx| {
+            tray.extra_usage_enabled = extra_usage_enabled;
+            tray.credit_balance_micros = credit_balance_micros;
+            if extra_usage_enabled && credit_balance_micros > 0 {
+                tray.visible = false;
+            }
+            tcx.notify();
+        });
+        if is_paid {
+            self.session_free_limit_panel.update(cx, |panel, pcx| {
+                if panel.is_limited() {
+                    let _ = panel.on_paid_provider_connected();
+                    pcx.notify();
+                }
+            });
+        }
+        let formatted_balance = format_usd_micros(credit_balance_micros);
+        self.apple_sidebar.update(cx, |sb, scx| {
+            sb.set_credits_balance_label(Some(formatted_balance));
+            scx.notify();
+        });
+    }
+
+    /// Attaches [`BillingClient`] to the unified `SettingsBillingSections` center and composer
+    /// limit tray, hydrating live summary, plans, scoped API keys, and workspace budgets from
+    /// `/api/v1/billing/*` without eagerly allocating legacy wrapper views.
+    pub fn refresh_live_billing_center(&mut self, cx: &mut Context<Self>) {
+        let Some(billing_client) = self.billing_client_for_session() else {
+            return;
+        };
+        let attached_for_billing = billing_client.clone();
+        let attached_for_tray = billing_client.clone();
+        self.session_go_limit_tray.update(cx, |tray, _| {
+            tray.attach_billing_client(attached_for_tray);
+        });
+        self.settings_router.update(cx, |sr, scx| {
+            let sb = sr.ensure_billing(scx);
+            sb.update(scx, |b, _| b.attach_billing_client(attached_for_billing));
+            if let Some(sprem) = sr.settings_premium.clone() {
+                let c = billing_client.clone();
+                sprem.update(scx, |p, _| p.attach_billing_client(c));
+            }
+            if let Some(scred) = sr.settings_credits.clone() {
+                let c = billing_client.clone();
+                scred.update(scx, |cr, _| cr.attach_billing_client(c));
+            }
+        });
+        self.spawn_authed_shell_fut(
+            cx,
+            move |fence| async move {
+                let client = BillingClient::new(fence.client.http_client.clone())
+                    .with_token(fence.token.clone());
+                let summary = client.get_summary().await.ok();
+                let plans = client.get_plans().await.ok();
+                let keys = client.list_api_keys().await.ok().map(|r| r.api_keys);
+                let budgets = client.list_budgets().await.ok().map(|r| r.budgets);
+                (summary, plans, keys, budgets)
+            },
+            |shell, (summary_opt, plans_opt, keys_opt, budgets_opt), cx| {
+                shell.settings_router.update(cx, |sr, scx| {
+                    let sb = sr.ensure_billing(scx);
+                    sb.update(scx, |b, bcx| {
+                        if let Some(ref summary) = summary_opt {
+                            b.apply_summary(summary.clone());
+                        }
+                        if let Some(ref plans) = plans_opt {
+                            b.apply_plans(plans.clone());
+                        }
+                        if let Some(ref keys) = keys_opt {
+                            b.apply_api_keys(keys.clone());
+                        }
+                        if let Some(ref budgets) = budgets_opt {
+                            b.apply_budgets(budgets.clone());
+                        }
+                        bcx.notify();
+                    });
+                    if let Some(sprem) = sr.settings_premium.clone() {
+                        sprem.update(scx, |p, pcx| {
+                            if let Some(ref summary) = summary_opt {
+                                p.sync_billing_summary(summary.clone());
+                            }
+                            if let Some(ref plans) = plans_opt {
+                                p.sync_billing_plans(plans.clone());
+                            }
+                            if let Some(ref keys) = keys_opt {
+                                p.sync_api_keys(keys.clone());
+                            }
+                            if let Some(ref budgets) = budgets_opt {
+                                p.sync_budgets(budgets.clone());
+                            }
+                            pcx.notify();
+                        });
+                    }
+                    if let Some(scred) = sr.settings_credits.clone() {
+                        scred.update(scx, |c, ccx| {
+                            if let Some(ref summary) = summary_opt {
+                                c.sync_billing_summary(summary.clone());
+                            }
+                            ccx.notify();
+                        });
+                    }
+                    if let Some(ref summary) = summary_opt {
+                        let is_paid = summary.plan_tier.is_go_plan();
+                        if let Some(sm) = sr.settings_main.clone() {
+                            sm.update(scx, |m, mcx| {
+                                m.profile.is_premium = is_paid;
+                                mcx.notify();
+                            });
+                        }
+                        if let Some(si) = sr.settings_information.clone() {
+                            si.update(scx, |info, icx| {
+                                info.is_premium = is_paid;
+                                icx.notify();
+                            });
+                        }
+                    }
+                });
+                if let Some(ref summary) = summary_opt {
+                    shell.sync_live_billing_summary_to_shell(
+                        summary.plan_tier.is_go_plan(),
+                        summary.credit_balance_micros,
+                        summary.extra_usage_enabled,
+                        cx,
+                    );
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    /// Instantiates a live [`UsageDialogView`] pre-populated with polled provider quota rings
+    /// and wired to [`BillingClient`] for live `/api/v1/billing/usage/limits` telemetry (`OC-F30`).
+    pub fn build_live_usage_dialog(&mut self, cx: &mut Context<Self>) -> Entity<UsageDialogView> {
+        let pal = self.theme_state.palette;
+        let lang = self.active_lang_id().to_string();
+        let billing = self.billing_client_for_session();
+        let live_rings = self
+            .openbot_workspace
+            .as_ref()
+            .map(|ws| ws.read(cx).usage_rings.clone())
+            .unwrap_or_default();
+        cx.new(|vcx| {
+            let mut view = UsageDialogView::new(pal, &lang);
+            view.open();
+            view.apply_provider_rings(live_rings);
+            if let Some(client) = billing {
+                view.attach_billing_client(client);
+                view.refresh_from_server(vcx);
+            }
+            view
+        })
+    }
+
+    /// Mounts and opens the live [`UsageDialogView`] overlay in `AppShell`, subscribing to all
+    /// outbound [`UsageDialogEvent`] actions (`SwitchModel`, `EnableExtraUsage`, `OpenBillingTopUp`,
+    /// `OpenConnectProvider`, `Refresh`, `Close`).
+    pub fn open_live_usage_dialog(&mut self, cx: &mut Context<Self>) {
+        self.close_command_palette(cx);
+        let dlg = self.build_live_usage_dialog(cx);
+        cx.subscribe(&dlg, |shell, _, ev: &UsageDialogEvent, cx| {
+            shell.handle_usage_dialog_event(ev.clone(), cx);
+        })
+        .detach();
+        self.overlay_stack.activate("modal");
+        self.usage_dialog = Some(dlg);
+        cx.notify();
+    }
+
+    /// Dismisses the mounted [`UsageDialogView`] overlay and removes its modal stack entry.
+    pub fn close_usage_dialog(&mut self, cx: &mut Context<Self>) {
+        self.overlay_stack.deactivate("modal");
+        if self.usage_dialog.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Handles outbound actions emitted by the mounted [`UsageDialogView`].
+    pub fn handle_usage_dialog_event(&mut self, event: UsageDialogEvent, cx: &mut Context<Self>) {
+        match event {
+            UsageDialogEvent::Close => self.close_usage_dialog(cx),
+            UsageDialogEvent::Refresh => {
+                self.refresh_live_provider_usage_rings(cx);
+                self.refresh_live_billing_center(cx);
+            }
+            UsageDialogEvent::SwitchModel {
+                provider_id,
+                model_id,
+            } => {
+                self.stage.update(cx, |st, scx| {
+                    st.active_model_label = model_id.clone();
+                    st.session_hud.model_label = model_id.clone();
+                    scx.notify();
+                });
+                if let Some(ref dlg) = self.usage_dialog {
+                    dlg.update(cx, |d, dcx| {
+                        d.set_active_model(Some(provider_id.clone()), Some(model_id.clone()));
+                        dcx.notify();
+                    });
+                }
+                let msg = if self.active_lang_id().starts_with("zh") {
+                    format!("已切换默认模型至 {model_id}")
+                } else {
+                    format!("Switched model to {model_id}")
+                };
+                self.show_non_chat_toast(msg, 2400, cx);
+                self.close_usage_dialog(cx);
+            }
+            UsageDialogEvent::EnableExtraUsage => {
+                if let Some(client) = self.billing_client_for_session() {
+                    self.spawn_authed_shell_fut(
+                        cx,
+                        move |_| async move { client.set_extra_usage(true).await },
+                        |shell, res, cx| {
+                            match res {
+                                Ok(_) => {
+                                    shell.enqueue_localized_non_chat_toast(
+                                        "已开启超额用量",
+                                        "Extra Usage enabled",
+                                        2400,
+                                        cx,
+                                    );
+                                    shell.refresh_live_billing_center(cx);
+                                }
+                                Err(err) => {
+                                    shell.show_non_chat_toast(
+                                        format!("Enable Extra Usage failed: {err}"),
+                                        2800,
+                                        cx,
+                                    );
+                                }
+                            }
+                            if let Some(ref dlg) = shell.usage_dialog {
+                                dlg.update(cx, |d, dcx| d.refresh_from_server(dcx));
+                            }
+                        },
+                    );
+                } else {
+                    self.open_billing_center(BillingCenterTab::Plans, cx);
+                }
+            }
+            UsageDialogEvent::OpenBillingTopUp => {
+                self.open_billing_center(BillingCenterTab::CreditsAndInvoices, cx);
+            }
+            UsageDialogEvent::OpenConnectProvider => {
+                self.open_connect_provider_modal(None, cx);
+            }
+        }
+    }
+
+    /// Handles outbound actions from the mounted composer [`SessionGoLimitTray`] and [`SessionFreeLimitPanel`].
+    pub fn handle_limit_tray_event(&mut self, event: LimitTrayEvent, cx: &mut Context<Self>) {
+        match event {
+            LimitTrayEvent::EnableExtraUsage => {
+                self.handle_usage_dialog_event(UsageDialogEvent::EnableExtraUsage, cx);
+            }
+            LimitTrayEvent::ExtraUsageEnabled => {
+                self.enqueue_localized_non_chat_toast(
+                    "已开启超额用量，将继续使用预充额度",
+                    "Extra Usage enabled — overflowing to prepaid credits",
+                    2400,
+                    cx,
+                );
+                self.refresh_live_billing_center(cx);
+            }
+            LimitTrayEvent::SwitchToFreeModel {
+                provider_id,
+                model_id,
+            } => {
+                self.handle_usage_dialog_event(
+                    UsageDialogEvent::SwitchModel {
+                        provider_id,
+                        model_id,
+                    },
+                    cx,
+                );
+            }
+            LimitTrayEvent::OpenSubscribe => {
+                self.open_billing_center(BillingCenterTab::Plans, cx);
+            }
+            LimitTrayEvent::OpenBillingTopUp => {
+                self.open_billing_center(BillingCenterTab::CreditsAndInvoices, cx);
+            }
+            LimitTrayEvent::OpenConnectProvider(pid) => {
+                self.open_connect_provider_modal(pid, cx);
+            }
+            LimitTrayEvent::Dismissed => {
+                cx.notify();
+            }
         }
     }
 }

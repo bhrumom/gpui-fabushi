@@ -1,0 +1,15 @@
+#![forbid(unsafe_code)]
+
+//! Pure-Rust subscription, billing, quota allowance, workspace budget, scoped API key,
+//! multi-rail payment cryptography, signed `x-opencode-actor` JWT, and CSV export engine.
+
+pub mod actor_jwt;
+pub mod allowance;
+pub mod api_keys;
+pub mod budgets;
+pub mod catalog;
+pub mod csv_export;
+pub mod error;
+pub mod payments;
+
+pub use error::SubscriptionError;

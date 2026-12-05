@@ -360,8 +360,10 @@ fn test_bilingual_settings_search_byte_formatting_and_preferences_persistence() 
         ("黑名单", SettingsSectionType::BlockedPeers),
         ("缓存", SettingsSectionType::LocalStorage),
         ("省电", SettingsSectionType::PowerSaving),
-        ("星币", SettingsSectionType::Credits),
-        ("会员", SettingsSectionType::Premium),
+        ("星币", SettingsSectionType::Billing),
+        ("会员", SettingsSectionType::Billing),
+        ("账单", SettingsSectionType::Billing),
+        ("预算", SettingsSectionType::Billing),
     ] {
         search.set_query(query);
         assert!(
@@ -1168,6 +1170,6 @@ fn test_reviewer_regressions_mute_badge_recompute_direct_proxy_global_ttl_reset_
     let mut credits = SettingsCreditsSections::new();
     credits.set_language("zh-CN");
     credits.topup(500);
-    assert_eq!(credits.transactions[0].title, "星币充值");
+    assert_eq!(credits.transactions[0].title, "额度充值");
     assert_eq!(credits.transactions[0].date, "刚刚");
 }

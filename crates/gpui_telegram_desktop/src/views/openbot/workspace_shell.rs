@@ -23,7 +23,6 @@ use openbot_contracts::channels::{ChannelMessageAuthor, ChannelMessageAuthorKind
 use openbot_contracts::conversation::{
     ConversationMessage, ConversationMessageAuthor, ConversationMessageStatus,
 };
-use openbot_contracts::providers::AGENT_PROVIDER_DESCRIPTORS;
 use openbot_contracts::queue::{QueueDeliveryStatus, QueueSender};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -67,7 +66,7 @@ use super::secondary_pages::{
 use super::server_rail::render_server_rail;
 use super::settings_and_shortcuts::{
     AppSettingsState, ServerSettingsState, ShortcutChord, ShortcutCommand, ShortcutRegistry,
-    render_app_settings_modal, render_server_settings_modal, render_shortcuts_overlay,
+    render_server_settings_modal, render_shortcuts_overlay,
 };
 use super::side_panel::{SidePanelPaneKind, SidePanelState, render_side_panel};
 use super::sidebar::{SidebarAgentItem, SidebarChannelItem, render_workspace_sidebar};
@@ -348,6 +347,16 @@ pub struct OpenBotWorkspaceShell {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OpenBotWorkspaceEvent {
     UsageAction(UsageAndCreditsUiAction),
+    /// Routes directly into the canonical unified `Settings > Providers` view (`SettingsAiProvidersSections`).
+    OpenProvidersSettings,
+    /// Opens the unified `ConnectProviderModal` (optionally pre-selecting a canonical integration ID).
+    OpenConnectProviderModal {
+        initial_provider_id: Option<String>,
+    },
+    /// Routes directly into the unified Fabushi Subscription & Billing Center (`SettingsSectionType::Billing`).
+    OpenBillingSettings,
+    /// Routes `OpenBotPage::Settings` directly into canonical `SettingsRouter`.
+    OpenSettingsRouter,
 }
 
 impl EventEmitter<OpenBotWorkspaceEvent> for OpenBotWorkspaceShell {}
@@ -1376,10 +1385,21 @@ impl OpenBotWorkspaceShell {
     }
 
     /// Flushes any page click recorded by the `PageRail` callback into `self.active_page`.
-    pub fn flush_pending_page_select(&mut self) {
+    pub fn flush_pending_page_select(&mut self) -> Option<OpenBotPage> {
         let next_page = self.pending_page_select.lock().take();
         if let Some(page) = next_page {
             self.select_page(page);
+        }
+        next_page
+    }
+
+    fn flush_pending_page_select_with_cx(&mut self, cx: &mut Context<Self>) {
+        if let Some(page) = self.flush_pending_page_select() {
+            match page {
+                OpenBotPage::Providers => cx.emit(OpenBotWorkspaceEvent::OpenProvidersSettings),
+                OpenBotPage::Settings => cx.emit(OpenBotWorkspaceEvent::OpenSettingsRouter),
+                _ => {}
+            }
         }
     }
 
@@ -1626,7 +1646,15 @@ impl OpenBotWorkspaceShell {
                 self.usage_credits.is_loading = true;
                 self.usage_credits.sync_error = None;
             }
-            UsageAndCreditsUiAction::BuyCredits | UsageAndCreditsUiAction::MoveCredits => {}
+            UsageAndCreditsUiAction::BuyCredits => {
+                self.usage_credits.open_popover = UsageOpenPopover::None;
+                self.usage_credits.machine_popover_open = false;
+                self.usage_credits.sync_error = None;
+            }
+            UsageAndCreditsUiAction::MoveCredits => {
+                self.usage_credits.open_popover = UsageOpenPopover::None;
+                self.usage_credits.machine_popover_open = false;
+            }
         }
         cx.emit(OpenBotWorkspaceEvent::UsageAction(action));
         cx.notify();
@@ -1756,14 +1784,12 @@ impl OpenBotWorkspaceShell {
                 }
             }
             OpenBotPage::Library => render_library_panel(&self.library_panel, &self.palette),
-            OpenBotPage::Providers => self.render_providers_surface(),
+            OpenBotPage::Providers => self.render_providers_surface(cx),
             OpenBotPage::Crm => render_crm_page(&self.crm_page, &self.palette),
             OpenBotPage::Marketplace => {
                 render_marketplace_page(&self.marketplace, &self.palette)
             }
-            OpenBotPage::Settings => {
-                render_app_settings_modal(&self.app_settings, &self.palette)
-            }
+            OpenBotPage::Settings => self.render_settings_bridge_surface(cx),
         }
     }
 
@@ -1975,7 +2001,7 @@ impl OpenBotWorkspaceShell {
         self.conversation.side_panel_open = self.side_panel.open;
     }
 
-    fn render_providers_surface(&self) -> Div {
+    fn render_providers_surface(&self, mut cx: Option<&mut Context<Self>>) -> Div {
         let is_zh = self.lang_id.starts_with("zh");
         let bg_canvas = self
             .palette
@@ -1985,6 +2011,387 @@ impl OpenBotWorkspaceShell {
             .palette
             .rgba("--openbot-bg-surface")
             .unwrap_or(rgb(0x212121));
+        let bg_control = self
+            .palette
+            .rgba("--openbot-bg-control")
+            .unwrap_or(rgb(0x2a2a2d));
+        let border = self
+            .palette
+            .rgba("--openbot-border-grouped")
+            .unwrap_or(rgb(0x333335));
+        let text_primary = self
+            .palette
+            .rgba("--openbot-text-primary")
+            .unwrap_or(rgb(0xffffff));
+        let text_secondary = self
+            .palette
+            .rgba("--openbot-text-secondary")
+            .unwrap_or(rgb(0xd1d5db));
+        let text_muted = self
+            .palette
+            .rgba("--openbot-text-muted")
+            .unwrap_or(rgb(0x979797));
+        let accent = self
+            .palette
+            .rgba("--openbot-accent")
+            .unwrap_or(rgb(0x007cf7));
+
+        let mut connect_any_btn = div()
+            .id("openbot-providers-open-connect-modal-btn")
+            .cursor_pointer()
+            .h(px(34.0))
+            .px(px(14.0))
+            .rounded(px(8.0))
+            .bg(accent)
+            .flex()
+            .items_center()
+            .text_size(px(12.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(0xffffff))
+            .child(if is_zh {
+                "+ 连接服务商"
+            } else {
+                "+ Connect Provider"
+            });
+        if let Some(cx) = cx.as_deref_mut() {
+            connect_any_btn = connect_any_btn.on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| {
+                    cx.emit(OpenBotWorkspaceEvent::OpenConnectProviderModal {
+                        initial_provider_id: None,
+                    });
+                }),
+            );
+        }
+
+        let mut open_settings_btn = div()
+            .id("openbot-providers-open-settings-btn")
+            .cursor_pointer()
+            .h(px(34.0))
+            .px(px(13.0))
+            .rounded(px(8.0))
+            .bg(bg_control)
+            .border_1()
+            .border_color(border)
+            .flex()
+            .items_center()
+            .text_size(px(12.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(text_primary)
+            .child(if is_zh {
+                "打开服务商设置"
+            } else {
+                "Open Settings → Providers"
+            });
+        if let Some(cx) = cx.as_deref_mut() {
+            open_settings_btn = open_settings_btn.on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| {
+                    cx.emit(OpenBotWorkspaceEvent::OpenProvidersSettings);
+                }),
+            );
+        }
+
+        let mut fabushi_billing_btn = div()
+            .id("openbot-providers-fabushi-billing-btn")
+            .cursor_pointer()
+            .h(px(32.0))
+            .px(px(12.0))
+            .rounded(px(8.0))
+            .bg(accent)
+            .flex()
+            .items_center()
+            .text_size(px(12.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(0xffffff))
+            .child(if is_zh {
+                "订阅与账单"
+            } else {
+                "Plans & Billing"
+            });
+        if let Some(cx) = cx.as_deref_mut() {
+            fabushi_billing_btn = fabushi_billing_btn.on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| {
+                    cx.emit(OpenBotWorkspaceEvent::OpenBillingSettings);
+                }),
+            );
+        }
+
+        let mut fabushi_connect_btn = div()
+            .id("openbot-providers-fabushi-connect-btn")
+            .cursor_pointer()
+            .h(px(32.0))
+            .px(px(12.0))
+            .rounded(px(8.0))
+            .bg(bg_control)
+            .border_1()
+            .border_color(border)
+            .flex()
+            .items_center()
+            .text_size(px(12.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(text_primary)
+            .child(if is_zh { "连接账号" } else { "Connect" });
+        if let Some(cx) = cx.as_deref_mut() {
+            fabushi_connect_btn = fabushi_connect_btn.on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| {
+                    cx.emit(OpenBotWorkspaceEvent::OpenConnectProviderModal {
+                        initial_provider_id: Some("fabushi".to_string()),
+                    });
+                }),
+            );
+        }
+
+        // Compact quick-connect external providers launching directly into ConnectProviderModal
+        const QUICK_EXTERNAL_PROVIDERS: [(&str, &str, &str, &str, &str); 8] = [
+            ("openai", "ChatGPT / Codex", "codex", "OAuth / 密钥", "OAuth / Key"),
+            ("anthropic", "Claude", "claude", "OAuth / 密钥", "OAuth / Key"),
+            ("google-ai-plan", "Google AI Ultra / Gemini", "gemini", "DPoP OAuth", "DPoP OAuth"),
+            ("github-copilot", "GitHub Copilot", "copilot", "设备码", "Device Flow"),
+            ("xai", "SuperGrok / xAI", "grok", "设备码 / 密钥", "Device / Key"),
+            ("openrouter", "OpenRouter", "openrouter", "多模型路由", "Multi-Model"),
+            ("opencode", "OpenCode", "opencode", "外部订阅", "External"),
+            ("ollama", "Ollama / LM Studio", "ollama", "本地零配置", "Local"),
+        ];
+
+        let mut quick_chips = div().flex().flex_wrap().gap(px(10.0));
+        for (idx, (int_id, label, icon_key, badge_zh, badge_en)) in
+            QUICK_EXTERNAL_PROVIDERS.iter().enumerate()
+        {
+            let mut chip = div()
+                .id(SharedString::from(format!("openbot-quick-connect-{idx}")))
+                .cursor_pointer()
+                .w(px(236.0))
+                .px(px(12.0))
+                .py(px(10.0))
+                .rounded(px(10.0))
+                .bg(bg_surface)
+                .border_1()
+                .border_color(border)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(crate::components::openbot_model_picker::render_provider_icon(
+                            icon_key,
+                            17.0,
+                            text_primary,
+                            true,
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(text_primary)
+                                .child(*label),
+                        ),
+                )
+                .child(
+                    div()
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(5.0))
+                        .bg(bg_control)
+                        .text_size(px(10.5))
+                        .text_color(text_muted)
+                        .child(if is_zh { *badge_zh } else { *badge_en }),
+                );
+            if let Some(cx) = cx.as_deref_mut() {
+                let target_id = (*int_id).to_string();
+                chip = chip.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |_, _, _, cx| {
+                        cx.emit(OpenBotWorkspaceEvent::OpenConnectProviderModal {
+                            initial_provider_id: Some(target_id.clone()),
+                        });
+                    }),
+                );
+            }
+            quick_chips = quick_chips.child(chip);
+        }
+
+        div()
+            .flex_1()
+            .min_h(px(0.0))
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(bg_canvas)
+            .child(
+                div()
+                    .px(px(22.0))
+                    .py(px(16.0))
+                    .border_b_1()
+                    .border_color(border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .text_size(px(17.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(text_primary)
+                                    .child(if is_zh {
+                                        "AI 服务商与外部账号"
+                                    } else {
+                                        "AI Providers & Linked Accounts"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(text_muted)
+                                    .child(if is_zh {
+                                        "统一在「设置 → 服务商」与内置连接窗口管理官方订阅与所有外部账号"
+                                    } else {
+                                        "Manage first-party Fabushi Cloud / Go and all external accounts in Settings → Providers"
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(open_settings_btn)
+                            .child(connect_any_btn),
+                    ),
+            )
+            .child(
+                div()
+                    .id("openbot-providers-bridge-scroll")
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scroll()
+                    .p(px(22.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(18.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .p(px(16.0))
+                            .rounded(px(12.0))
+                            .bg(bg_surface)
+                            .border_1()
+                            .border_color(accent)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(14.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(12.0))
+                                    .child(crate::components::openbot_model_picker::render_provider_icon(
+                                        "fabushi",
+                                        24.0,
+                                        text_primary,
+                                        true,
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(3.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(8.0))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(15.0))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(text_primary)
+                                                            .child("Fabushi Cloud / Go"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .px(px(6.0))
+                                                            .py(px(1.5))
+                                                            .rounded(px(5.0))
+                                                            .bg(bg_control)
+                                                            .text_size(px(10.5))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(accent)
+                                                            .child(if is_zh {
+                                                                "官方订阅"
+                                                            } else {
+                                                                "First-Party"
+                                                            }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .text_color(text_muted)
+                                                    .child(if is_zh {
+                                                        "发布士官方订阅与云端额度，免配置即开即用，支持统一计费与多模型路由"
+                                                    } else {
+                                                        "First-party Fabushi Cloud & Go subscription — zero setup, unified billing & routing"
+                                                    }),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(fabushi_connect_btn)
+                                    .child(fabushi_billing_btn),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(text_secondary)
+                                    .child(if is_zh {
+                                        "快速连接外部服务商（通过内置 OAuth / 设备码 / API 密钥）"
+                                    } else {
+                                        "Quick-Connect External Providers (Native OAuth / Device Flow / API Key)"
+                                    }),
+                            )
+                            .child(quick_chips),
+                    ),
+            )
+    }
+
+    fn render_settings_bridge_surface(&self, mut cx: Option<&mut Context<Self>>) -> Div {
+        let is_zh = self.lang_id.starts_with("zh");
+        let bg_canvas = self
+            .palette
+            .rgba("--openbot-bg-canvas")
+            .unwrap_or(rgb(0x1a1a1a));
+        let bg_surface = self
+            .palette
+            .rgba("--openbot-bg-surface")
+            .unwrap_or(rgb(0x212121));
+        let bg_control = self
+            .palette
+            .rgba("--openbot-bg-control")
+            .unwrap_or(rgb(0x2a2a2d));
         let border = self
             .palette
             .rgba("--openbot-border-grouped")
@@ -2002,101 +2409,79 @@ impl OpenBotWorkspaceShell {
             .rgba("--openbot-accent")
             .unwrap_or(rgb(0x007cf7));
 
-        let mut cards = div()
-            .id("openbot-providers-scroll")
-            .flex_1()
-            .min_h(px(0.0))
-            .overflow_y_scroll()
+        let mut open_settings_btn = div()
+            .id("openbot-settings-bridge-open-btn")
+            .cursor_pointer()
+            .h(px(36.0))
+            .px(px(16.0))
+            .rounded(px(8.0))
+            .bg(accent)
             .flex()
-            .flex_wrap()
-            .gap(px(12.0))
-            .p(px(20.0));
-
-        for desc in &AGENT_PROVIDER_DESCRIPTORS {
-            let icon_key = crate::components::openbot_model_picker::canonical_provider_icon_key(
-                desc.id.as_str(),
+            .items_center()
+            .text_size(px(13.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(0xffffff))
+            .child(if is_zh {
+                "打开统一设置中心"
+            } else {
+                "Open Fabushi Settings"
+            });
+        if let Some(cx) = cx.as_deref_mut() {
+            open_settings_btn = open_settings_btn.on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| {
+                    cx.emit(OpenBotWorkspaceEvent::OpenSettingsRouter);
+                }),
             );
-            let managed_dl = openbot_runtime::is_managed_runtime_provider(desc.id.as_str());
-            cards = cards.child(
-                div()
-                    .w(px(268.0))
-                    .p(px(14.0))
-                    .rounded(px(12.0))
-                    .bg(bg_surface)
-                    .border_1()
-                    .border_color(border)
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(
-                                        crate::components::openbot_model_picker::render_provider_icon(
-                                            icon_key,
-                                            18.0,
-                                            text_primary,
-                                            true,
-                                        ),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(14.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(text_primary)
-                                            .child(desc.display_name.to_string()),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .px(px(6.0))
-                                    .py(px(2.0))
-                                    .rounded(px(6.0))
-                                    .border_1()
-                                    .border_color(accent)
-                                    .text_size(px(10.0))
-                                    .text_color(accent)
-                                    .child(if managed_dl {
-                                        if is_zh {
-                                            "运行时"
-                                        } else {
-                                            "Runtime"
-                                        }
-                                    } else {
-                                        desc.auth_kind
-                                    }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(text_muted)
-                            .child(if desc.default_model.is_empty() {
-                                if is_zh {
-                                    "打开「设置 → 服务商」配置".to_string()
-                                } else {
-                                    "Configure in Settings → Providers".to_string()
-                                }
-                            } else if is_zh {
-                                format!("默认模型：{}", desc.default_model)
-                            } else {
-                                format!("Default: {}", desc.default_model)
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(text_muted)
-                            .child(desc.onboarding_description.to_string()),
-                    ),
+        }
+
+        let mut open_providers_btn = div()
+            .id("openbot-settings-bridge-providers-btn")
+            .cursor_pointer()
+            .h(px(34.0))
+            .px(px(13.0))
+            .rounded(px(8.0))
+            .bg(bg_control)
+            .border_1()
+            .border_color(border)
+            .flex()
+            .items_center()
+            .text_size(px(12.5))
+            .text_color(text_primary)
+            .child(if is_zh { "服务商" } else { "Providers" });
+        if let Some(cx) = cx.as_deref_mut() {
+            open_providers_btn = open_providers_btn.on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| {
+                    cx.emit(OpenBotWorkspaceEvent::OpenProvidersSettings);
+                }),
+            );
+        }
+
+        let mut open_billing_btn = div()
+            .id("openbot-settings-bridge-billing-btn")
+            .cursor_pointer()
+            .h(px(34.0))
+            .px(px(13.0))
+            .rounded(px(8.0))
+            .bg(bg_control)
+            .border_1()
+            .border_color(border)
+            .flex()
+            .items_center()
+            .text_size(px(12.5))
+            .text_color(text_primary)
+            .child(if is_zh {
+                "订阅与账单"
+            } else {
+                "Subscription & Billing"
+            });
+        if let Some(cx) = cx.as_deref_mut() {
+            open_billing_btn = open_billing_btn.on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| {
+                    cx.emit(OpenBotWorkspaceEvent::OpenBillingSettings);
+                }),
             );
         }
 
@@ -2104,41 +2489,56 @@ impl OpenBotWorkspaceShell {
             .flex_1()
             .min_h(px(0.0))
             .size_full()
-            .flex()
-            .flex_col()
             .bg(bg_canvas)
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(px(24.0))
             .child(
                 div()
-                    .px(px(20.0))
-                    .py(px(14.0))
-                    .border_b_1()
+                    .w(px(520.0))
+                    .max_w_full()
+                    .p(px(22.0))
+                    .rounded(px(14.0))
+                    .bg(bg_surface)
+                    .border_1()
                     .border_color(border)
                     .flex()
-                    .items_center()
-                    .justify_between()
+                    .flex_col()
+                    .gap(px(12.0))
                     .child(
                         div()
-                            .text_size(px(16.0))
+                            .text_size(px(17.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(text_primary)
                             .child(if is_zh {
-                                format!("服务商（{} 个内置服务商 + 自定义服务商）", AGENT_PROVIDER_DESCRIPTORS.len())
+                                "发布士统一设置中心"
                             } else {
-                                format!("Providers ({} built-in + Custom)", AGENT_PROVIDER_DESCRIPTORS.len())
+                                "Fabushi Unified Settings"
                             }),
                     )
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(px(12.5))
                             .text_color(text_muted)
                             .child(if is_zh {
-                                "在「设置 → 服务商」中下载运行时、连接账号或配置自定义 API 密钥"
+                                "所有外观主题、AI 服务商、多账号连接、订阅与账单以及安全隐私均在统一设置中心管理。"
                             } else {
-                                "Download runtimes, connect accounts or add Custom API keys in Settings → Providers"
+                                "All appearance themes, AI providers, linked accounts, subscription & billing, and security controls live in Fabushi Settings."
                             }),
+                    )
+                    .child(
+                        div()
+                            .pt(px(4.0))
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(open_settings_btn)
+                            .child(open_providers_btn)
+                            .child(open_billing_btn),
                     ),
             )
-            .child(cards)
     }
 
     fn attach_deferred_overlays(&self, mut root: Div) -> Div {
@@ -2377,7 +2777,7 @@ impl OpenBotWorkspaceShell {
 
 impl Render for OpenBotWorkspaceShell {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.flush_pending_page_select();
+        self.flush_pending_page_select_with_cx(cx);
         if let Some(sweep) = &mut self.theme_sweep {
             sweep.tick_now();
         }

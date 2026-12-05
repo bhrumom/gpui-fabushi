@@ -41,9 +41,9 @@ impl SettingsMainSections {
     pub fn new() -> Self {
         Self {
             profile: SettingsMainProfile {
-                name: "Pavel Durov".into(),
+                name: "Fabushi User".into(),
                 phone: "+1 234 567 8900".into(),
-                username: "durov".into(),
+                username: "fabushi".into(),
                 bio: "Exploring GPUI and high-performance Rust interfaces".into(),
                 is_verified: true,
                 is_premium: true,

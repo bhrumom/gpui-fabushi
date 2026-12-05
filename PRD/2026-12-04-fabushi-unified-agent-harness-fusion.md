@@ -235,3 +235,40 @@
    - **解决**：在生产路径坚持 fail-closed 与真实执行绝不妥协的前提下，为 `openbot_runtime` 抽取显式 `ProviderBackend` / `BrowserBackendBridge` / `WorkflowNodeExecutor` 测试可注入边界；在 `hermes` 中通过 `DirectScene { scene: "computer_use" }` 按需场景提升兼顾 Tier-1 精简预算与首轮直连效率。
 5. **待后续跟进项（因用户指令提前停组推送）**：
    - M1–M3 全部 753 项核心单元测试与 `fabushi_ui_specs` 9 项单测已全部跑通；M4 CLI/Server 与 M5 Desktop 的完整集成测试套件（`gpui_telegram_cli`、`gpui_telegram_server`、`gpui_telegram_desktop` 含 E2E）可在下一轮空闲时段按串行令牌补跑全量 `cargo test`。
+
+---
+
+## 10. 与 `bhrumom/main` (`fda15910`) 无损合并与验收实录（2026-12-05）
+
+### 10.1 合并范围与无损冲突融合策略
+将包含完整统一 Harness 成果的 `main` (`170484f8`) 与远端 `bhrumom/main` (`fda15910`，含 `OC-M2..M6`、`fabushi_subscription` 统一计费、OAuth 集成与桌面统一改动) 执行无损合并（解决 19 个源码冲突文件共 31 处冲突块 + 重算 `Cargo.lock`）：
+- **Agent 层（4 文件）**：
+  - `lib.rs` / `browser_session.rs`：同时保留 `OriginPolicyConfig` + `OriginApprovalGate` + `browser_subagent` 导出与 `opencode::browser_policy::BrowserPolicy` (`BrowserSafetyPolicy`)；
+  - `hermes/mod.rs`：保留 `resolve_turn_tool_surface` 两级渐进工具发现与子代理血缘隔离上下文，将 `AgentMode`（`Plan`/`Explore`）与 `LayeredConfig` 指令提示精准融合至 `prefetch_hints`（且对隔离 `browser_subagent_runtime` 保持不污染）；上下文压缩同时保留 `pinned_ids` 与 Stage 1 pruning 所需可变绑定；
+  - `hermes/toolsets.rs`：保留 `LockedToolPolicy` 不可变子代理策略守卫、MCP `mcp_enabled` 检查，同时集成 `ToolInputRepair::normalize_tool_name`（并对别名规范化后的真实工具名追加二次 `LockedToolPolicy` 校验防别名绕过）与 `ReverseMcpBridge`。
+- **Server 层（2 冲突文件 + 2 路由收敛）**：
+  - `Cargo.toml` / `server.rs`：同时保留 `fabushi_harness` + `fabushi_subscription`、`AppState` 双方全部字段及 CORS 暴露头（`deprecation`、`x-fabushi-canonical-prefix`、`RETRY_AFTER`）；
+  - `routes/fabushi_harness.rs` & `routes/hermes_opencode.rs`：消除 `/api/v1/fabushi/worktrees` 与 `/api/v1/fabushi/worktrees/{id}` 的双路由注册冲突，将 `DELETE` 挂接至 `fabushi_harness::canonical_router()` 单一规范路由，彻底避免 Axum 运行时重复路由 panic。
+- **Desktop 层（13 冲突文件）**：
+  - `shell.rs` & `settings_router.rs`：双向保留 `FabushiLocalHarness` 与 `DraftJournal`/`SessionGoLimitTray`/`SessionFreeLimitPanel`，并同时保留 `SettingsSectionType::Browser` 与 `Billing | Premium | Credits` 键盘路由；
+  - 品牌与文案统一：`strip_legacy_gateway_brand` / `sanitize_provider_display_label` 统一剥离 `Magpie` 与 `(OpenCode CLI)` 后缀；计费文案统一对齐 `Fabushi Credits`；浏览器引擎名称统一为 `Fabushi Browser Engine`（隐藏底层 CEF 版本号）。
+
+### 10.2 合并验收实测记录
+| 检查项 | 执行命令 | 实测结果 |
+|---|---|---|
+| **全 Workspace 离线编译 & `Cargo.lock` 重算** | `CARGO_BUILD_JOBS=4 cargo check --workspace --lib --bins --offline` | **PASS（exit 0，0 error）** |
+| **OpenCode 护栏** | `python3 scripts/check_opencode_guardrails.py` | **6/6 PASS**（3,325 文件，`opencode_core` + `fabushi_subscription` R2/R6 全绿） |
+| **Fabushi Harness 护栏** | `python3 scripts/check_fabushi_harness_guardrails.py` | **7/7 strict PASS** |
+| **Ledger 闭环校验** | `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo` | **Gate 1–6.6 100% PASS**（Gate 6.7 代码符号 0 违规，仅缺本地未打包 `dist/GPUI Telegram.app`） |
+| **CLI 零 GPUI 依赖校验** | `cargo tree -p gpui_telegram_cli --offline` | **0 命中** `gpui_telegram_desktop` / `gpui` |
+| **`fabushi_harness` + `fabushi_ui_specs` + `fabushi_subscription`** | `cargo test -p fabushi_harness -p fabushi_ui_specs -p fabushi_subscription --offline` | **79 passed; 0 failed**（54 + 9 + 16） |
+| **`gpui_telegram_agent` 融合回归套件** | `cargo test -p gpui_telegram_agent --lib / browser_subagent_e2e / fabushi_runtime_unification / hermes_engine / opencode_{engine,session_safety,tools_runtime}` | **225 passed; 0 failed**（168 + 18 + 4 + 12 + 4 + 11 + 8） |
+| **`gpui_telegram_server` 融合回归套件** | `cargo test -p gpui_telegram_server --test billing_subscriptions_tests / integrations_oauth_tests / server_routes_auth_tests / server_unification_bridges_tests` | **38 passed; 0 failed**（7 + 9 + 18 + 4） |
+| **`gpui_telegram_desktop` 融合回归套件** | `cargo test -p gpui_telegram_desktop --test desktop_views_tests / fabushi_desktop_unify_tests / opencode_browser_refactor_tests` | **60 passed; 0 failed**（54 + 3 + 3） |
+
+### 10.3 合并过程中发现并修复的问题
+1. **隔离 `SecurityEngine` 跨分支字段缺失**：`bhrumom/main` 为 `SecurityEngine` 新增 `permission_policy` 字段，我方 `for_delegated_subagent` / `for_browser_subagent` 构造器同步补齐全新隔离的 `PermissionPolicyEngine::new()`，保证子代理绝不继承父会话的 auto-accept/session grants。
+2. **Axum `/api/v1/fabushi/worktrees` 重复路由**：将 `hermes_opencode::worktree_delete` 收拢至 `fabushi_harness::canonical_router()` 的单一 `.route("/api/v1/fabushi/worktrees/{id}", patch(...).delete(...))`，实测 Server 4 套集成测试 38/38 全绿无路由冲突。
+3. **macOS `/var -> /private/var` 软链导致 LSP 诊断路径比对失败**：修复 `crates/gpui_telegram_agent/src/opencode/lsp_format.rs` 的 `scope_and_cap_diagnostics`，在校验通过后将 `d.path` 同步规范化为 canonical path，`opencode_tools_runtime_tests` 8/8 全绿。
+4. **macOS 下 `opencode_browser_refactor_tests` headless GPUI 主线程入口缺失**：参照 `desktop_views_tests.rs` 补齐 `__DATA,__mod_init_func` 主线程入口并增加 `GPUIWindow` ObjC 类注册守卫，使 `opencode_browser_refactor_tests` 在 macOS 上 3/3 全绿。
+5. **宿主机磁盘写满（`No space left on device`）**：编译 Desktop 测试阶段因多代旧哈希缓存再次占满磁盘，通过 `scripts/clean_build_garbage.py` + 陈旧哈希 `.rlib`/`.rmeta` 与已执行测试二进制去重回收释放 7.35 GiB 后全部测试顺利通过。

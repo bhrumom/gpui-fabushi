@@ -13,7 +13,11 @@ use std::rc::Rc;
 
 use gpui::*;
 use gpui::prelude::FluentBuilder;
+use gpui_telegram_agent::opencode::AgentMode;
 use gpui_telegram_client::net::hermes_client::HermesCommandDescriptor;
+use opencode_core::{
+    Attempt, Delivery, DraftJournal, DraftJournalError, FlushReason, QueueEffect,
+};
 
 use crate::app::session::send_as_peers::SendAsPeer;
 use crate::theme::TdesktopThemePalette;
@@ -26,10 +30,18 @@ use crate::views::composer::composer_ui::{
     OPENBOT_COMPOSER_WRAP_THRESHOLD_PX,
 };
 use crate::views::composer::editor_state::ComposerEditorState;
-use crate::views::composer::field_autocomplete::MentionRow;
+use crate::views::composer::field_autocomplete::{AutocompleteType, MentionRow};
 use crate::views::composer::popups_ui::{
     render_attachments_drawer_with_apps, render_formatting_toolbar, render_send_options_popup,
     ComposerOpenBotAddAction,
+};
+use crate::views::composer::prompt_queue_bar::{
+    DispatchedQueueMutation, PromptQueueBar, QueueBarAction,
+};
+use crate::views::composer::workspace_mention::{
+    detect_prompt_mode, parse_direct_shell_input, DirectShellRequest, DynamicSlashCommand,
+    DynamicSlashRegistry, McpPromptSpec, MentionKind, PromptMode, ShellExecOutcome,
+    WorkspaceMention, DEFAULT_DIRECT_SHELL_TIMEOUT_MS,
 };
 use crate::views::stage::view::controls::history_view_bot_menu_button::HistoryViewBotMenuButtonViewControls;
 use crate::views::composer::selector_ui::render_tabbed_selector_popup;
@@ -67,89 +79,39 @@ pub struct BotSlashCommandItem {
     pub avatar_color: u32,
 }
 
-fn default_hermes_slash_commands() -> Vec<HermesSlashOption> {
-    let entries: &[(&str, &[&str], &str, &str, &str, bool)] = &[
-        ("help", &["h", "?"], "/help [command]", "Session", "List Fabushi slash commands & help", true),
-        ("new", &["reset"], "/new [title]", "Session", "Start a new Fabushi agent session", true),
-        ("clear", &[], "/clear", "Session", "Clear messages in the active session", false),
-        ("compact", &["compress"], "/compact [focus]", "Session", "Compress conversation context window", true),
-        ("undo", &[], "/undo", "Session", "Undo last turn and restore session state", false),
-        ("rollback", &[], "/rollback [steps]", "Safety & Control", "Rollback file checkpoints from recent turns", true),
-        ("branch", &[], "/branch [name]", "Session", "Fork current session into a new branch", true),
-        ("branches", &[], "/branches", "Session", "List all branches in current session", false),
-        ("checkout", &[], "/checkout <branch>", "Session", "Switch to an existing session branch", true),
-        ("search", &[], "/search <query>", "Inspection & Export", "FTS5 search across past Fabushi sessions", true),
-        ("history", &[], "/history [limit]", "Inspection & Export", "Show current session message history", true),
-        ("sessions", &[], "/sessions", "Session", "List recent Fabushi sessions", false),
-        ("export", &["save"], "/export [sharegpt|openai|anthropic]", "Inspection & Export", "Export session transcript", true),
-        ("usage", &["cost"], "/usage", "Inspection & Export", "Show token usage & estimated cost summary", false),
-        ("insights", &[], "/insights [days]", "Inspection & Export", "Show workspace productivity & tool insights", true),
-        ("status", &[], "/status", "Inspection & Export", "Show Fabushi runtime health & active config", false),
-        ("doctor", &[], "/doctor", "Inspection & Export", "Run Fabushi diagnostics & provider checks", false),
-        ("model", &[], "/model <name>", "Model & Provider", "Switch active LLM model", true),
-        ("provider", &[], "/provider <id>", "Model & Provider", "Switch active provider / fallback chain", true),
-        ("api-mode", &[], "/api-mode <chat_completions|codex_responses|anthropic_messages|local_hermes>", "Model & Provider", "Select API transport mode", true),
-        ("toolsets", &[], "/toolsets [preset|toggle]", "Tools & Skills", "Inspect or toggle the 28 Fabushi toolsets", true),
-        ("tools", &[], "/tools", "Tools & Skills", "List active tools in current session", false),
-        ("skills", &[], "/skills [filter]", "Tools & Skills", "Browse installed SKILL.md skills", true),
-        ("skill", &[], "/skill <view|create|enable|disable> <name>", "Tools & Skills", "Inspect or manage a specific SKILL.md", true),
-        ("learn", &[], "/learn <skill_name>", "Tools & Skills", "Extract reusable skill from current session", true),
-        ("memory", &[], "/memory [add|replace|remove|clear]", "Memory & Persona", "View or edit MEMORY.md bounded facts", true),
-        ("soul", &[], "/soul [prompt]", "Memory & Persona", "Inspect or update SOUL.md bot persona", true),
-        ("user", &[], "/user [facts]", "Memory & Persona", "View or edit USER.md profile memory", true),
-        ("reload-memory", &[], "/reload-memory", "Memory & Persona", "Refresh frozen session memory snapshot", false),
-        ("honcho", &[], "/honcho [query|on|off]", "Memory & Persona", "Query or toggle Honcho dialectic memory", true),
-        ("cron", &["jobs"], "/cron [list|create|run|delete]", "Workflow & Automation", "Manage scheduled cron automations", true),
-        ("heartbeat", &[], "/heartbeat [on|off|secs]", "Workflow & Automation", "Configure periodic heartbeat check-ins", true),
-        ("kanban", &["board"], "/kanban [board|add|move]", "Workflow & Automation", "Open or manage agent Kanban task board", true),
-        ("goal", &[], "/goal <objective>", "Workflow & Automation", "Run autonomous multi-step /goal loop", true),
-        ("moa", &[], "/moa <prompt>", "Workflow & Automation", "Mixture-of-Agents multi-model synthesis", true),
-        ("approve", &[], "/approve <id> [once|session|permanent]", "Safety & Control", "Approve a pending dangerous command request", true),
-        ("deny", &[], "/deny <id> [reason]", "Safety & Control", "Deny a pending dangerous command request", true),
-        ("yolo", &[], "/yolo [on|off]", "Safety & Control", "Toggle autonomous tool approval bypass", true),
-        ("permissions", &[], "/permissions", "Safety & Control", "Show pending command approvals & policy", false),
-        ("queue", &[], "/queue <prompt>", "Safety & Control", "Queue follow-up prompt after active turn", true),
-        ("steer", &[], "/steer <guidance>", "Safety & Control", "Steer active agent turn mid-flight", true),
-        ("interrupt", &["stop"], "/interrupt", "Safety & Control", "Interrupt current agent turn or TTS", false),
-        ("voice", &["talk"], "/talk", "Modes & UI", "Launch full-duplex AI Talk Mode", false),
-        ("computer", &[], "/computer", "Modes & UI", "Open Remote Computer Workbench", false),
-        ("browser", &[], "/browser [url]", "Modes & UI", "Inspect or control browser automation", true),
-        ("mcp", &[], "/mcp [status|call]", "Tools & Skills", "Inspect connected MCP servers & tools", true),
-        ("diff", &[], "/diff", "Inspection & Export", "Show workspace git diff summary", false),
-        ("context", &[], "/context", "Inspection & Export", "Show context budget & @file/@dir bindings", false),
-        ("verbose", &[], "/verbose [on|off]", "Modes & UI", "Toggle verbose tool call streaming", true),
-        ("reasoning", &[], "/reasoning [on|off|budget]", "Model & Provider", "Configure chain-of-thought reasoning", true),
-        ("debug", &[], "/debug [on|off]", "Inspection & Export", "Toggle raw turn debug telemetry", true),
-        ("config", &[], "/config", "Modes & UI", "Open Fabushi Agent Studio configuration", false),
-        ("version", &[], "/version", "Inspection & Export", "Print Fabushi Rust engine build info", false),
-    ];
-    let mut out = Vec::with_capacity(64);
-    for (name, aliases, syntax, cat, desc, accepts_args) in entries {
+fn slash_options_from_dynamic_commands(commands: &[DynamicSlashCommand]) -> Vec<HermesSlashOption> {
+    let mut out = Vec::with_capacity(commands.len() + 16);
+    for cmd in commands {
         out.push(HermesSlashOption {
-            name: (*name).to_string(),
-            slash_name: format!("/{}", name),
-            aliases: aliases.iter().map(|s| (*s).to_string()).collect(),
-            syntax: (*syntax).to_string(),
-            category: (*cat).to_string(),
-            description: (*desc).to_string(),
-            accepts_args: *accepts_args,
+            name: cmd.name.clone(),
+            slash_name: cmd.slash_name.clone(),
+            aliases: cmd.aliases.clone(),
+            syntax: cmd.syntax.clone(),
+            category: cmd.category.clone(),
+            description: cmd.description.clone(),
+            accepts_args: cmd.accepts_args,
         });
-        for alias in *aliases {
-            if *alias == "?" || *alias == "h" {
+        for alias in &cmd.aliases {
+            if alias == "?" || alias == "h" {
                 continue;
             }
             out.push(HermesSlashOption {
-                name: (*alias).to_string(),
-                slash_name: format!("/{}", alias),
-                aliases: vec![(*name).to_string()],
-                syntax: format!("/{} (alias for /{})", alias, name),
-                category: (*cat).to_string(),
-                description: (*desc).to_string(),
-                accepts_args: *accepts_args,
+                name: alias.clone(),
+                slash_name: format!("/{alias}"),
+                aliases: vec![cmd.name.clone()],
+                syntax: format!("/{alias} (alias for {})", cmd.slash_name),
+                category: cmd.category.clone(),
+                description: cmd.description.clone(),
+                accepts_args: cmd.accepts_args,
             });
         }
     }
     out
+}
+
+fn default_hermes_slash_commands() -> Vec<HermesSlashOption> {
+    let registry = DynamicSlashRegistry::new();
+    slash_options_from_dynamic_commands(&registry.all_commands())
 }
 
 pub fn extract_context_reference_badges(text: &str) -> Vec<(&'static str, String, u32)> {
@@ -158,11 +120,23 @@ pub fn extract_context_reference_badges(text: &str) -> Vec<(&'static str, String
         let tok = raw.trim_matches(|c: char| matches!(c, ',' | ';' | ')' | ']' | '"' | '\''));
         if let Some(rest) = tok.strip_prefix("@file") {
             if rest.is_empty() || rest.starts_with(':') {
-                badges.push(("FILE", tok.to_string(), 0x2AABEE));
+                badges.push(("FILE", tok.to_string(), MentionKind::File.badge_color()));
             }
         } else if let Some(rest) = tok.strip_prefix("@dir") {
             if rest.is_empty() || rest.starts_with(':') {
-                badges.push(("DIR", tok.to_string(), 0x27AE60));
+                badges.push(("DIR", tok.to_string(), MentionKind::Directory.badge_color()));
+            }
+        } else if let Some(rest) = tok.strip_prefix("@agent") {
+            if rest.is_empty() || rest.starts_with(':') {
+                badges.push(("AGENT", tok.to_string(), MentionKind::Agent.badge_color()));
+            }
+        } else if let Some(rest) = tok.strip_prefix("@skill") {
+            if rest.is_empty() || rest.starts_with(':') {
+                badges.push(("SKILL", tok.to_string(), MentionKind::Skill.badge_color()));
+            }
+        } else if let Some(rest) = tok.strip_prefix("@session") {
+            if rest.is_empty() || rest.starts_with(':') {
+                badges.push(("SESSION", tok.to_string(), MentionKind::Session.badge_color()));
             }
         } else if tok == "@diff" || tok == "@staged" || tok.starts_with("@git:") {
             badges.push(("GIT", tok.to_string(), 0xE67E22));
@@ -302,6 +276,16 @@ pub struct CanonicalComposer {
     pub pending_open_schedule_modal: Option<String>,
     pub attachment_media_spoiler: bool,
     pub attachment_invert_caption: bool,
+    // OC-M6 (`OC-F33`): Prompt Queue/Steer, AgentMode (Build/Plan/Explore), !cmd Direct Shell & DraftJournal
+    pub prompt_queue: PromptQueueBar,
+    pub agent_mode: AgentMode,
+    pub pending_agent_mode_change: Option<AgentMode>,
+    pub prompt_mode: PromptMode,
+    pub workspace_root: Option<PathBuf>,
+    pub pending_direct_shell: Option<DirectShellRequest>,
+    pub last_shell_outcome: Option<ShellExecOutcome>,
+    pub draft_journal: Option<DraftJournal>,
+    pub active_draft_chat_key: String,
 }
 
 impl CanonicalComposer {
@@ -415,6 +399,15 @@ impl CanonicalComposer {
             pending_open_schedule_modal: None,
             attachment_media_spoiler: false,
             attachment_invert_caption: false,
+            prompt_queue: PromptQueueBar::new(),
+            agent_mode: AgentMode::Build,
+            pending_agent_mode_change: None,
+            prompt_mode: PromptMode::Chat,
+            workspace_root: None,
+            pending_direct_shell: None,
+            last_shell_outcome: None,
+            draft_journal: None,
+            active_draft_chat_key: "default".to_string(),
         }
     }
 
@@ -799,6 +792,7 @@ impl CanonicalComposer {
     /// so no prior bot's Mini App menu button, slash commands, reply/edit context, attachments,
     /// mention candidates, send-as peer, or draft text leaks into the picker.
     pub fn reset_for_compose_picker(&mut self, cx: Option<&mut Context<Self>>) {
+        let _ = self.flush_draft_journal(FlushReason::SessionEnd);
         self.clear_bot_menu(cx);
         self.clear_bot_slash_commands();
         self.set_hermes_slash_enabled(false);
@@ -996,6 +990,8 @@ impl CanonicalComposer {
             return;
         }
         self.hermes_slash_enabled = enabled;
+        self.autocomplete.set_workspace_mentions_enabled(enabled);
+        self.autocomplete.set_dynamic_slash_enabled(enabled);
         if !enabled {
             self.hermes_ac_visible = false;
             self.hermes_ac_matches.clear();
@@ -1157,6 +1153,24 @@ impl CanonicalComposer {
             || self.measured_editor_height.get() > OPENBOT_COMPOSER_EDITOR_MAX_HEIGHT_PX
     }
 
+    fn now_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    /// Returns `true` when `text` invokes an isolated side-workflow slash command
+    /// (`/btw` one-shot side question or `/goal` autonomous judge control) that may
+    /// dispatch without being deferred into the sequential follow-up prompt queue.
+    pub fn is_side_workflow_command(text: &str) -> bool {
+        let trimmed = text.trim_start();
+        trimmed == "/btw"
+            || trimmed.starts_with("/btw ")
+            || trimmed == "/goal"
+            || trimmed.starts_with("/goal ")
+    }
+
     pub fn set_text(&mut self, text: impl Into<String>) {
         self.ime_machine = ImeSafetyMachine::with_text(text);
         if self.ime_machine.text().is_empty() {
@@ -1164,6 +1178,13 @@ impl CanonicalComposer {
             self.measured_editor_height.set(0.0);
             self.editor_scroll_handle.set_offset(Point::default());
         }
+        self.prompt_mode = detect_prompt_mode(self.ime_machine.text());
+        if self.prompt_queue.is_editing() {
+            self.prompt_queue
+                .update_inline_edit_text(self.ime_machine.text().to_string());
+        }
+        let now = Self::now_ms();
+        self.record_draft_journal_edit(now);
         self.sync_bot_menu_compact_state(None);
     }
 
@@ -1178,6 +1199,7 @@ impl CanonicalComposer {
         self.measured_editor_height.set(0.0);
         self.editor_scroll_handle.set_offset(Point::default());
         self.last_caret_scroll_sig = (0, 0, 0);
+        self.prompt_mode = PromptMode::Chat;
         self.bot_ac_visible = false;
         self.bot_ac_matches.clear();
         self.bot_ac_selected = 0;
@@ -1188,6 +1210,742 @@ impl CanonicalComposer {
         self.hermes_ac_pinned_by_button = false;
         self.autocomplete.hide();
         self.sync_bot_menu_compact_state(None);
+    }
+
+    // -----------------------------------------------------------------------
+    // OC-M6 (`OC-F33`): AgentMode Tab/Shift+Tab Cycling (`Build`/`Plan`/`Explore`)
+    // -----------------------------------------------------------------------
+
+    #[inline]
+    pub const fn agent_mode(&self) -> AgentMode {
+        self.agent_mode
+    }
+
+    pub fn set_agent_mode(&mut self, mode: AgentMode) {
+        self.agent_mode = mode;
+    }
+
+    /// Cycles Fabushi primary agent modes (`Build` -> `Plan` -> `Explore` -> `Build`,
+    /// or reversed on `Shift+Tab` / `backtab`) and queues an outbound mode change hook.
+    pub fn cycle_agent_mode(&mut self, reverse: bool) -> AgentMode {
+        let next = if reverse {
+            match self.agent_mode {
+                AgentMode::Build => AgentMode::Explore,
+                AgentMode::Plan => AgentMode::Build,
+                AgentMode::Explore => AgentMode::Plan,
+            }
+        } else {
+            match self.agent_mode {
+                AgentMode::Build => AgentMode::Plan,
+                AgentMode::Plan => AgentMode::Explore,
+                AgentMode::Explore => AgentMode::Build,
+            }
+        };
+        self.agent_mode = next;
+        self.pending_agent_mode_change = Some(next);
+        next
+    }
+
+    pub fn next_agent_mode(&mut self) -> AgentMode {
+        self.cycle_agent_mode(false)
+    }
+
+    pub fn prev_agent_mode(&mut self) -> AgentMode {
+        self.cycle_agent_mode(true)
+    }
+
+    pub fn take_agent_mode_change(&mut self) -> Option<AgentMode> {
+        self.pending_agent_mode_change.take()
+    }
+
+    // -----------------------------------------------------------------------
+    // OC-M6 (`OC-F33`): Prompt Queue / Steer Strip (`QueueMachine`)
+    // -----------------------------------------------------------------------
+
+    pub fn enqueue_or_steer_prompt(
+        &mut self,
+        text: impl Into<String>,
+        delivery: Delivery,
+        now_ms: u64,
+    ) -> Vec<QueueEffect> {
+        let agent = Some(self.agent_mode.as_str().to_string());
+        let model = (!self.active_model_label.trim().is_empty())
+            .then(|| self.active_model_label.clone());
+        self.prompt_queue
+            .enqueue_prompt(text, delivery, agent, model, now_ms)
+    }
+
+    pub fn set_queue_session_reverted(&mut self, reverted: bool) {
+        self.prompt_queue.set_reverted(reverted);
+    }
+
+    pub fn take_queue_mutations(&mut self) -> Vec<DispatchedQueueMutation> {
+        self.prompt_queue.drain_mutations()
+    }
+
+    pub fn on_queue_mutation_succeeded(&mut self, attempt: Attempt) {
+        let _ = self.prompt_queue.on_mutation_succeeded(attempt);
+        self.apply_queue_editor_side_effects();
+    }
+
+    pub fn on_queue_mutation_failed(
+        &mut self,
+        attempt: Attempt,
+        network_ambiguous: bool,
+        now_ms: u64,
+        error: impl Into<String>,
+    ) {
+        let _ = self
+            .prompt_queue
+            .on_mutation_failed(attempt, network_ambiguous, now_ms, error);
+        self.apply_queue_editor_side_effects();
+    }
+
+    pub fn on_queue_synced(
+        &mut self,
+        server_ids: Vec<String>,
+        delivered_ids: Vec<String>,
+        now_ms: u64,
+    ) {
+        let _ = self
+            .prompt_queue
+            .on_synced(server_ids, delivered_ids, now_ms);
+        self.apply_queue_editor_side_effects();
+    }
+
+    pub fn tick_prompt_queue(&mut self, now_ms: u64) {
+        let _ = self.prompt_queue.tick(now_ms);
+        self.apply_queue_editor_side_effects();
+    }
+
+    pub fn take_queue_unrevert_request(&mut self) -> bool {
+        self.prompt_queue.take_unrevert_request()
+    }
+
+    pub fn handle_queue_bar_action(&mut self, action: QueueBarAction, now_ms: u64) {
+        let draft_stash = if !self.prompt_queue.is_editing() && !self.text().is_empty() {
+            Some(self.text().to_string())
+        } else {
+            None
+        };
+        let _ = self.prompt_queue.handle_action(action, draft_stash, now_ms);
+        self.apply_queue_editor_side_effects();
+    }
+
+    fn apply_queue_editor_side_effects(&mut self) {
+        if let Some(edit_text) = self.prompt_queue.take_editor_load() {
+            self.ime_machine = ImeSafetyMachine::with_text(edit_text);
+            self.prompt_mode = detect_prompt_mode(self.ime_machine.text());
+            self.is_input_focused = true;
+            self.sync_bot_menu_compact_state(None);
+        } else if let Some(restored) = self.prompt_queue.take_draft_restore() {
+            self.ime_machine = ImeSafetyMachine::with_text(restored);
+            self.prompt_mode = detect_prompt_mode(self.ime_machine.text());
+            self.sync_bot_menu_compact_state(None);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // OC-M6 (`OC-F33`): Workspace `@` Fuzzy & Dynamic `/` Commands
+    // -----------------------------------------------------------------------
+
+    /// Binds the active workspace root, indexing `@` fuzzy files/dirs/agents/skills
+    /// and discovering `.fabushi/commands/*.md` & `.opencode/commands/*.md` into the
+    /// single unified slash command list.
+    pub fn set_workspace_root(&mut self, root: impl Into<PathBuf>) -> (usize, usize) {
+        let root_path = root.into();
+        self.workspace_root = Some(root_path.clone());
+        let counts = self.autocomplete.set_workspace_root(root_path);
+        self.sync_hermes_commands_from_registry();
+        counts
+    }
+
+    pub fn set_workspace_agents(&mut self, agents: Vec<WorkspaceMention>) {
+        self.autocomplete.set_workspace_agents(agents);
+    }
+
+    pub fn set_workspace_skills(&mut self, skills: Vec<WorkspaceMention>) {
+        self.autocomplete.set_workspace_skills(skills);
+    }
+
+    pub fn set_workspace_sessions(&mut self, sessions: Vec<WorkspaceMention>) {
+        self.autocomplete.set_workspace_sessions(sessions);
+    }
+
+    pub fn register_mcp_prompts(&mut self, prompts: Vec<McpPromptSpec>) {
+        self.autocomplete.register_mcp_prompts(prompts);
+        self.sync_hermes_commands_from_registry();
+    }
+
+    /// Synchronizes `hermes_commands` from the single unified `DynamicSlashRegistry`.
+    pub fn sync_hermes_commands_from_registry(&mut self) {
+        let unified = self.autocomplete.dynamic_slash_registry.all_commands();
+        self.hermes_commands = slash_options_from_dynamic_commands(&unified);
+        self.sync_autocomplete();
+    }
+
+    // -----------------------------------------------------------------------
+    // OC-M6 (`OC-F33`): `!cmd` Direct Shell Mode
+    // -----------------------------------------------------------------------
+
+    #[inline]
+    pub const fn is_shell_mode(&self) -> bool {
+        matches!(self.prompt_mode, PromptMode::DirectShell)
+    }
+
+    pub fn sync_prompt_mode(&mut self) -> PromptMode {
+        self.prompt_mode = detect_prompt_mode(self.text());
+        self.prompt_mode
+    }
+
+    /// Dispatches a `!cmd` direct shell request when the input starts with `!`.
+    pub fn submit_direct_shell_if_active(&mut self, now_ms: u64) -> bool {
+        if let Some(parsed) = parse_direct_shell_input(self.text()) {
+            self.pending_direct_shell = Some(DirectShellRequest {
+                command: parsed.command,
+                working_dir: self.workspace_root.clone(),
+                timeout_ms: DEFAULT_DIRECT_SHELL_TIMEOUT_MS,
+            });
+            self.clear_active_draft_tombstone(now_ms);
+            self.clear();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn take_direct_shell_request(&mut self) -> Option<DirectShellRequest> {
+        self.pending_direct_shell.take()
+    }
+
+    pub fn set_last_shell_outcome(&mut self, outcome: Option<ShellExecOutcome>) {
+        self.last_shell_outcome = outcome;
+    }
+
+    // -----------------------------------------------------------------------
+    // OC-M6 (`OC-F33`): Crash-Safe `opencode_core::DraftJournal` Persistence
+    // -----------------------------------------------------------------------
+
+    /// Opens or creates a crash-safe [`DraftJournal`] at `path` (owner-only `0600`),
+    /// returning any recovered draft for the active chat key.
+    pub fn attach_draft_journal(
+        &mut self,
+        path: impl Into<PathBuf>,
+    ) -> Result<Option<String>, DraftJournalError> {
+        let journal = DraftJournal::open(path)?;
+        let recovered = journal
+            .get(&self.active_draft_chat_key)
+            .map(|e| e.text.clone())
+            .filter(|s| !s.is_empty());
+        self.draft_journal = Some(journal);
+        if let Some(ref draft) = recovered {
+            if self.text().is_empty() {
+                self.ime_machine = ImeSafetyMachine::with_text(draft.clone());
+                self.prompt_mode = detect_prompt_mode(self.ime_machine.text());
+            }
+        }
+        Ok(recovered)
+    }
+
+    /// Switches the active chat key tracked by the [`DraftJournal`] and returns
+    /// any previously persisted draft for that chat.
+    pub fn set_draft_chat_key(&mut self, chat_key: impl Into<String>) -> Option<String> {
+        self.active_draft_chat_key = chat_key.into();
+        self.draft_journal
+            .as_ref()
+            .and_then(|j| j.get(&self.active_draft_chat_key))
+            .map(|e| e.text.clone())
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Records the current composer buffer into the write-behind [`DraftJournal`].
+    pub fn record_draft_journal_edit(&mut self, now_ms: u64) {
+        if let Some(ref mut journal) = self.draft_journal {
+            let text = self.ime_machine.text().to_string();
+            let unchanged = journal
+                .get(&self.active_draft_chat_key)
+                .is_some_and(|e| e.text == text);
+            if !unchanged {
+                journal.record_edit(self.active_draft_chat_key.clone(), text, now_ms);
+            }
+            let _ = journal.tick_flush(now_ms);
+        }
+    }
+
+    /// Records an empty tombstone in [`DraftJournal`] after a message/command is submitted
+    /// so crash recovery never resurrects an already-sent draft.
+    pub fn clear_active_draft_tombstone(&mut self, now_ms: u64) {
+        if let Some(ref mut journal) = self.draft_journal {
+            journal.clear_draft(self.active_draft_chat_key.clone(), now_ms);
+            let _ = journal.tick_flush(now_ms);
+        }
+    }
+
+    /// Advances write-behind coalescing (250ms window) for the [`DraftJournal`].
+    pub fn tick_draft_journal(&mut self, now_ms: u64) -> Result<bool, DraftJournalError> {
+        match self.draft_journal.as_mut() {
+            Some(journal) => journal.tick_flush(now_ms),
+            None => Ok(false),
+        }
+    }
+
+    /// Synchronously flushes dirty drafts to disk (`.tmp -> sync_all -> rename -> 0600`)
+    /// on Hide / Close / Quit / SessionEnd / Explicit lifecycle transitions.
+    pub fn flush_draft_journal(&mut self, reason: FlushReason) -> Result<bool, DraftJournalError> {
+        match self.draft_journal.as_mut() {
+            Some(journal) => journal.flush_now(reason),
+            None => Ok(false),
+        }
+    }
+
+    fn has_any_autocomplete_popup_open(&self) -> bool {
+        self.inline_bot_query_active.is_some()
+            || (self.dollar_ac_visible && !self.dollar_ac_matches.is_empty())
+            || (self.bot_ac_visible && !self.bot_ac_matches.is_empty())
+            || (self.hermes_slash_enabled
+                && self.bot_slash_commands.is_empty()
+                && self.hermes_ac_visible
+                && !self.hermes_ac_matches.is_empty())
+            || (self.autocomplete.is_open && self.autocomplete.row_count() > 0)
+    }
+
+    fn handle_composer_key_down_oc_m6(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let ks = &event.keystroke;
+        let cmd = ks.modifiers.platform || ks.modifiers.control;
+        let shift = ks.modifiers.shift;
+        let alt = ks.modifiers.alt;
+        let now_ms = Self::now_ms();
+
+        if self.is_input_focused
+            && !(self.editor.selector_search_focused && self.is_emoji_picker_open)
+            && !self.ime_machine.is_composing()
+        {
+            let ac_open = self.has_any_autocomplete_popup_open();
+
+            // 1. Tab / Shift+Tab (backtab) cycles Build / Plan / Explore when no popup is open.
+            if !ac_open && !self.is_compose_isolated && !cmd && !alt {
+                if ks.key == "backtab" || (ks.key == "tab" && shift) {
+                    self.prev_agent_mode();
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                if ks.key == "tab" && !shift {
+                    self.next_agent_mode();
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+            }
+
+            // 2. Inline editing of a queued prompt: Enter saves, Escape cancels & restores draft.
+            if self.prompt_queue.is_editing() && !ac_open {
+                if ks.key == "enter" && !shift {
+                    self.handle_queue_bar_action(QueueBarAction::SaveEdit, now_ms);
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                if ks.key == "escape" {
+                    self.handle_queue_bar_action(QueueBarAction::CancelEdit, now_ms);
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+            }
+
+            // 3. `!cmd` direct shell mode submit / exit.
+            if !ac_open && self.sync_prompt_mode() == PromptMode::DirectShell {
+                if ks.key == "enter" && !shift && !cmd && !alt {
+                    if self.submit_direct_shell_if_active(now_ms) {
+                        cx.notify();
+                        cx.stop_propagation();
+                        return;
+                    }
+                } else if ks.key == "escape" {
+                    self.clear();
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+            }
+
+            // 4. Busy agent submit -> Queue (Enter), QueueFirst (Alt+Enter), Steer (Mod+Enter).
+            if self.is_agent_busy
+                && !ac_open
+                && ks.key == "enter"
+                && !shift
+                && !self.text().trim().is_empty()
+                && !Self::is_side_workflow_command(self.text())
+                && self.editing_message.is_none()
+            {
+                let delivery = PromptQueueBar::delivery_for_submit_modifiers(alt, cmd);
+                let text = self.text().to_string();
+                let effects = self.enqueue_or_steer_prompt(text, delivery, now_ms);
+                let blocked = effects
+                    .iter()
+                    .any(|e| matches!(e, QueueEffect::BlockedByRevert { .. }));
+                if !blocked {
+                    self.clear_active_draft_tombstone(now_ms);
+                    self.clear();
+                }
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+        }
+
+        let prev_submitted = self.submitted_message.is_some();
+        self.handle_key_down(event, cx);
+        self.prompt_mode = detect_prompt_mode(self.text());
+        if self.prompt_queue.is_editing() {
+            self.prompt_queue
+                .update_inline_edit_text(self.text().to_string());
+        }
+        if !prev_submitted && self.submitted_message.is_some() {
+            self.clear_active_draft_tombstone(now_ms);
+        } else {
+            self.record_draft_journal_edit(now_ms);
+        }
+    }
+
+    fn render_workspace_mention_popup(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.autocomplete.is_open
+            || self.autocomplete.autocomplete_type != AutocompleteType::Mentions
+            || !self.autocomplete.mention_rows.is_empty()
+            || !self.autocomplete.workspace_mentions_enabled
+            || self.autocomplete.workspace_mention_rows.is_empty()
+        {
+            return None;
+        }
+        let is_zh = self.lang_id.starts_with("zh");
+        let pal = self.palette;
+        let is_apple = pal.is_apple_style();
+        let ob = pal.openbot_palette();
+        let rows = self.autocomplete.workspace_mention_rows.clone();
+        let total = rows.len();
+        let sel = (self.autocomplete.selected_index.max(0) as usize).min(total.saturating_sub(1));
+        let window_start = if total > 7 && sel >= 4 {
+            (sel - 3).min(total - 7)
+        } else {
+            0
+        };
+        let visible: Vec<_> = rows
+            .into_iter()
+            .enumerate()
+            .skip(window_start)
+            .take(7)
+            .collect();
+        let bg: Rgba = if is_apple {
+            ob.bg_surface_raised()
+        } else {
+            rgb(pal.menu_bg).into()
+        };
+        let border: Rgba = if is_apple {
+            ob.border_hairline()
+        } else {
+            rgb(pal.border_fg).into()
+        };
+        let row_sel: Rgba = if is_apple {
+            ob.bg_control_active()
+        } else {
+            rgb(pal.input_bg).into()
+        };
+        let row_hover: Rgba = if is_apple {
+            ob.hover()
+        } else {
+            rgb(pal.menu_hover_bg).into()
+        };
+
+        Some(
+            div()
+                .id("fabushi-workspace-mention-popup")
+                .mb(px(6.0))
+                .w_full()
+                .max_h(px(240.0))
+                .overflow_y_scroll()
+                .rounded(px(12.0))
+                .bg(bg)
+                .border_1()
+                .border_color(border)
+                .p(px(5.0))
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(pal.accent))
+                                .child(if is_zh {
+                                    format!("Fabushi 工作区引用 ({}/{total})", sel + 1)
+                                } else {
+                                    format!("Fabushi Workspace (@) ({}/{total})", sel + 1)
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(rgb(pal.text_secondary))
+                                .child("File · Dir · Agent · Skill · Session"),
+                        ),
+                )
+                .children(visible.into_iter().map(|(idx, m)| {
+                    let is_sel = idx == sel;
+                    let badge_col = m.item.kind.badge_color();
+                    let badge_lbl = m.item.kind.badge_label(is_zh);
+                    let token_insert = format!("{} ", m.item.insert_token);
+                    div()
+                        .id(SharedString::from(format!("ws-mention-row-{idx}")))
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(7.0))
+                        .when(is_sel, |d| d.bg(row_sel))
+                        .hover(move |s| s.bg(row_hover))
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.replace_active_trigger_token(&token_insert);
+                                this.autocomplete.hide();
+                                cx.notify();
+                            }),
+                        )
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px(px(5.5))
+                                        .py(px(1.5))
+                                        .rounded(px(5.0))
+                                        .bg(TdesktopThemePalette::rgba_with_alpha(badge_col, 0.16))
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(badge_col))
+                                        .child(badge_lbl),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .truncate()
+                                        .text_size(px(12.5))
+                                        .text_color(rgb(pal.text_primary))
+                                        .child(m.item.label),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(10.5))
+                                .text_color(rgb(pal.text_secondary))
+                                .child(m.item.detail),
+                        )
+                }))
+                .into_any_element(),
+        )
+    }
+
+    fn render_shell_mode_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.prompt_mode != PromptMode::DirectShell && self.last_shell_outcome.is_none() {
+            return None;
+        }
+        let is_zh = self.lang_id.starts_with("zh");
+        let outcome_pill = self.last_shell_outcome.as_ref().map(|outcome| {
+            let (badge_col, label) = match outcome {
+                ShellExecOutcome::Exited { exit_code: 0, .. } => {
+                    (0x27AE60u32, outcome.status_badge(is_zh))
+                }
+                ShellExecOutcome::Exited { exit_code: _, .. } => {
+                    (0xE74C3Cu32, outcome.status_badge(is_zh))
+                }
+                ShellExecOutcome::TimedOut { .. } => (0xE67E22u32, outcome.status_badge(is_zh)),
+                ShellExecOutcome::Killed { .. } => (0xE74C3Cu32, outcome.status_badge(is_zh)),
+            };
+            div()
+                .px(px(6.0))
+                .py(px(1.5))
+                .rounded(px(5.0))
+                .bg(TdesktopThemePalette::rgba_with_alpha(badge_col, 0.16))
+                .text_size(px(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(badge_col))
+                .child(label)
+        });
+
+        Some(
+            div()
+                .id("fabushi-direct-shell-mode-banner")
+                .mb(px(5.0))
+                .px(px(10.0))
+                .py(px(5.0))
+                .rounded(px(9.0))
+                .bg(TdesktopThemePalette::rgba_with_alpha(0xE67E22, 0.12))
+                .border_1()
+                .border_color(TdesktopThemePalette::rgba_with_alpha(0xE67E22, 0.42))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(1.5))
+                                .rounded(px(5.0))
+                                .bg(rgb(0xE67E22))
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(0xFFFFFF))
+                                .child("!cmd"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(0xE67E22))
+                                .child(if self.prompt_mode == PromptMode::DirectShell {
+                                    if is_zh {
+                                        "Fabushi Shell 直连模式 · Enter 执行 · Esc 退出"
+                                    } else {
+                                        "Fabushi Direct Shell Mode · Enter to run · Esc to exit"
+                                    }
+                                } else if is_zh {
+                                    "上次 Shell 执行结果"
+                                } else {
+                                    "Last direct shell result"
+                                }),
+                        )
+                        .when_some(outcome_pill, |row, pill| row.child(pill)),
+                )
+                .child(
+                    div()
+                        .id("fabushi-shell-mode-dismiss")
+                        .cursor_pointer()
+                        .text_size(px(11.0))
+                        .text_color(rgb(0xE67E22))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.last_shell_outcome = None;
+                                if this.prompt_mode == PromptMode::DirectShell {
+                                    this.clear();
+                                }
+                                cx.notify();
+                            }),
+                        )
+                        .child("✕"),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_agent_mode_strip(&self, cx: &mut Context<Self>) -> AnyElement {
+        let is_zh = self.lang_id.starts_with("zh");
+        let pal = self.palette;
+        let modes = [
+            (
+                AgentMode::Build,
+                if is_zh { "构建 Build" } else { "Build" },
+                0x2AABEEu32,
+            ),
+            (
+                AgentMode::Plan,
+                if is_zh { "规划 Plan" } else { "Plan" },
+                0x9B51E0u32,
+            ),
+            (
+                AgentMode::Explore,
+                if is_zh { "探索 Explore" } else { "Explore" },
+                0x27AE60u32,
+            ),
+        ];
+
+        div()
+            .id("fabushi-agent-mode-strip")
+            .pb(px(4.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .children(modes.into_iter().map(|(mode, label, col)| {
+                        let active = self.agent_mode == mode;
+                        div()
+                            .id(SharedString::from(format!("agent-mode-{}", mode.as_str())))
+                            .px(px(8.0))
+                            .py(px(2.0))
+                            .rounded(px(999.0))
+                            .cursor_pointer()
+                            .bg(if active {
+                                TdesktopThemePalette::rgba_with_alpha(col, 0.2)
+                            } else {
+                                TdesktopThemePalette::rgba_with_alpha(pal.border_fg, 0.2)
+                            })
+                            .border_1()
+                            .border_color(if active {
+                                rgb(col).into()
+                            } else {
+                                TdesktopThemePalette::rgba_with_alpha(pal.border_fg, 0.35)
+                            })
+                            .text_size(px(10.5))
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(rgb(if active { col } else { pal.text_secondary }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.agent_mode = mode;
+                                    this.pending_agent_mode_change = Some(mode);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(label)
+                    })),
+            )
+            .child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(rgb(pal.text_secondary))
+                    .child(if is_zh {
+                        "Tab / Shift+Tab 切换模式 · !cmd 直连终端"
+                    } else {
+                        "Tab / Shift+Tab cycle mode · !cmd shell"
+                    }),
+            )
+            .into_any_element()
     }
 
     pub fn apply_theme(&mut self, palette: TdesktopThemePalette, lang_id: impl Into<String>) {
@@ -1268,13 +2026,30 @@ impl Render for CanonicalComposer {
         let focus = self.focus_handle.clone().unwrap();
 
         let text = self.ime_machine.text().to_string();
+        self.prompt_mode = detect_prompt_mode(&text);
         let cursor = self.ime_machine.cursor_index;
         let selection = self.editor.selected_range(cursor);
         let preedit = self.ime_machine.preedit_text().map(str::to_string);
         let is_recording = self.voice_gesture.is_recording();
 
         let context_badges = extract_context_reference_badges(&text);
-        let ac_popup = self.render_autocomplete_overlay(&text, cursor, cx);
+        let ac_popup = self
+            .render_autocomplete_overlay(&text, cursor, cx)
+            .or_else(|| self.render_workspace_mention_popup(cx));
+        let queue_bar = (!self.is_compose_isolated)
+            .then(|| {
+                self.prompt_queue
+                    .render(&self.palette, &self.lang_id, cx, |this, act, cx| {
+                        this.handle_queue_bar_action(act, Self::now_ms());
+                        cx.notify();
+                    })
+            })
+            .flatten();
+        let shell_mode_banner = (!self.is_compose_isolated)
+            .then(|| self.render_shell_mode_banner(cx))
+            .flatten();
+        let agent_mode_strip = (!self.is_compose_isolated && self.hermes_slash_enabled)
+            .then(|| self.render_agent_mode_strip(cx));
         let context_ref_strip = self.render_context_ref_strip(context_badges, cx);
         let banner = render_composer_context_banner(
             self.replying_to.as_ref(),
@@ -1365,7 +2140,7 @@ impl Render for CanonicalComposer {
             .track_focus(&focus)
             .key_context("CanonicalComposer")
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                this.handle_key_down(ev, cx);
+                this.handle_composer_key_down_oc_m6(ev, cx);
             }))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
                 if this.voice_gesture.is_recording() && !this.voice_gesture.is_locked() {
@@ -1391,6 +2166,9 @@ impl Render for CanonicalComposer {
             .flex()
             .flex_col()
             .when_some(ac_popup, |el, pop| el.child(wrap_center(pop, false)))
+            .when_some(queue_bar, |el, bar| el.child(wrap_center(bar, false)))
+            .when_some(shell_mode_banner, |el, b| el.child(wrap_center(b, false)))
+            .when_some(agent_mode_strip, |el, s| el.child(wrap_center(s, false)))
             .when(self.attachments_drawer.is_open, |el| {
                 el.child(wrap_center(
                     render_attachments_drawer_with_apps(
@@ -1704,5 +2482,137 @@ impl Render for CanonicalComposer {
                     el.child(wrap_center(kb_view, false))
                 },
             )
+    }
+}
+
+#[cfg(test)]
+mod oc_f33_tests {
+    use super::*;
+
+    #[std::prelude::v1::test]
+    fn canonical_composer_agent_mode_cycles_forward_and_reverse() {
+        let mut comp = CanonicalComposer::new();
+        assert_eq!(comp.agent_mode(), AgentMode::Build);
+        assert_eq!(comp.next_agent_mode(), AgentMode::Plan);
+        assert_eq!(comp.take_agent_mode_change(), Some(AgentMode::Plan));
+        assert_eq!(comp.next_agent_mode(), AgentMode::Explore);
+        assert_eq!(comp.next_agent_mode(), AgentMode::Build);
+        assert_eq!(comp.prev_agent_mode(), AgentMode::Explore);
+        assert_eq!(comp.prev_agent_mode(), AgentMode::Plan);
+    }
+
+    #[std::prelude::v1::test]
+    fn canonical_composer_direct_shell_and_outcome_taxonomy() {
+        let mut comp = CanonicalComposer::new();
+        assert!(!comp.is_shell_mode());
+        comp.set_text("!cargo check -p opencode_core");
+        assert!(comp.is_shell_mode());
+        assert!(comp.submit_direct_shell_if_active(10_000));
+        assert!(!comp.is_shell_mode());
+        let req = comp.take_direct_shell_request().expect("shell request");
+        assert_eq!(req.command, "cargo check -p opencode_core");
+        assert!(comp.text().is_empty());
+
+        comp.set_last_shell_outcome(Some(ShellExecOutcome::TimedOut {
+            timeout_ms: 30_000,
+            partial_output: String::new(),
+        }));
+        assert!(matches!(
+            comp.last_shell_outcome,
+            Some(ShellExecOutcome::TimedOut { .. })
+        ));
+    }
+
+    #[std::prelude::v1::test]
+    fn canonical_composer_draft_journal_write_behind_flush_and_recovery() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let journal_path = tmp.path().join("composer_drafts.ndjson");
+
+        {
+            let mut comp = CanonicalComposer::new();
+            comp.set_draft_chat_key("session:alpha");
+            assert_eq!(comp.attach_draft_journal(&journal_path).expect("attach"), None);
+            comp.set_text("unfinished prompt about @file:src/lib.rs");
+            let flushed = comp
+                .flush_draft_journal(FlushReason::Hide)
+                .expect("hide flush");
+            assert!(flushed);
+        }
+
+        // Crash recovery restores persisted draft cleanly
+        let mut recovered_comp = CanonicalComposer::new();
+        recovered_comp.set_draft_chat_key("session:alpha");
+        let restored = recovered_comp
+            .attach_draft_journal(&journal_path)
+            .expect("recover");
+        assert_eq!(
+            restored.as_deref(),
+            Some("unfinished prompt about @file:src/lib.rs")
+        );
+        assert_eq!(
+            recovered_comp.text(),
+            "unfinished prompt about @file:src/lib.rs"
+        );
+    }
+
+    #[std::prelude::v1::test]
+    fn canonical_composer_workspace_mentions_and_dynamic_slash_unified() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("src")).expect("mkdir src");
+        std::fs::write(root.join("src/engine.rs"), "pub fn run() {}").expect("write engine.rs");
+        std::fs::create_dir_all(root.join(".opencode/commands")).expect("mkdir commands");
+        std::fs::write(
+            root.join(".opencode/commands/verify.md"),
+            "---\ndescription: Run full Fabushi verification\n---\nVerify all crates.",
+        )
+        .expect("write verify.md");
+
+        let mut comp = CanonicalComposer::new();
+        comp.set_hermes_slash_enabled(true);
+        let (files, cmds) = comp.set_workspace_root(root);
+        assert!(files >= 1);
+        assert_eq!(cmds, 1);
+        assert!(comp.hermes_commands.iter().any(|c| c.slash_name == "/verify"));
+        assert!(comp.hermes_commands.iter().any(|c| c.slash_name == "/btw"));
+        assert!(comp.hermes_commands.iter().any(|c| c.slash_name == "/goal"));
+        assert!(comp.hermes_commands.iter().any(|c| c.slash_name == "/billing"));
+
+        comp.set_text("@eng");
+        comp.ime_machine.cursor_index = comp.text().len();
+        comp.sync_autocomplete();
+        assert!(comp.autocomplete.is_open);
+        assert!(comp
+            .autocomplete
+            .workspace_mention_rows
+            .iter()
+            .any(|m| m.item.label == "src/engine.rs"));
+    }
+
+    #[std::prelude::v1::test]
+    fn canonical_composer_prompt_queue_inline_edit_and_revert_guard() {
+        let mut comp = CanonicalComposer::new();
+        comp.set_agent_busy(true);
+        comp.enqueue_or_steer_prompt("follow up 1", Delivery::Queue, 1_000);
+        comp.enqueue_or_steer_prompt("urgent steer", Delivery::Steer, 1_010);
+        let muts = comp.take_queue_mutations();
+        assert_eq!(muts.len(), 2);
+        assert_eq!(comp.prompt_queue.items()[0].text, "urgent steer");
+
+        let steer_id = comp.prompt_queue.items()[0].id.clone();
+        comp.set_text("current unsent thought");
+        comp.handle_queue_bar_action(QueueBarAction::BeginEdit(steer_id), 1_020);
+        assert_eq!(comp.text(), "urgent steer");
+        comp.set_text("edited steer");
+        comp.handle_queue_bar_action(QueueBarAction::SaveEdit, 1_030);
+        assert_eq!(comp.text(), "current unsent thought");
+        assert_eq!(comp.prompt_queue.items()[0].text, "edited steer");
+
+        comp.set_queue_session_reverted(true);
+        let effects = comp.enqueue_or_steer_prompt("blocked", Delivery::Queue, 1_040);
+        assert!(matches!(
+            effects.first(),
+            Some(QueueEffect::BlockedByRevert { .. })
+        ));
     }
 }

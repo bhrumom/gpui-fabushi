@@ -18,6 +18,8 @@ pub enum SubscriptionKind {
     GeminiCodeAssist,
     Antigravity,
     GrokSuperGrok,
+    FabushiCloud,
+    OpenCodeGo,
 }
 
 impl SubscriptionKind {
@@ -30,6 +32,8 @@ impl SubscriptionKind {
             Self::GeminiCodeAssist => "gemini_code_assist",
             Self::Antigravity => "antigravity",
             Self::GrokSuperGrok => "grok_supergrok",
+            Self::FabushiCloud => "fabushi_cloud",
+            Self::OpenCodeGo => "opencode_go",
         }
     }
 
@@ -42,6 +46,8 @@ impl SubscriptionKind {
             Self::GeminiCodeAssist => "Gemini Code Assist",
             Self::Antigravity => "Antigravity OAuth",
             Self::GrokSuperGrok => "Grok / SuperGrok",
+            Self::FabushiCloud => "Fabushi Cloud",
+            Self::OpenCodeGo => "OpenCode Go / Console",
         }
     }
 }
@@ -2625,6 +2631,23 @@ pub fn default_models_for_subscription_kind(kind: SubscriptionKind) -> &'static 
             "gemini-2.5-flash",
         ],
         SubscriptionKind::GrokSuperGrok => &["grok-4", "grok-3", "grok-3-mini"],
+        SubscriptionKind::FabushiCloud => &[
+            "deepseek-chat",
+            "deepseek-reasoner",
+            "qwen3-coder-plus",
+            "glm-5",
+            "kimi-k2.5",
+            "claude-sonnet-4-6",
+            "gpt-5.4-codex",
+        ],
+        SubscriptionKind::OpenCodeGo => &[
+            "big-pickle",
+            "deepseek-v4.1-flash-free",
+            "mimo-v2.6-flash-free",
+            "qwen3-coder",
+            "glm-5",
+            "kimi-k2.5",
+        ],
     }
 }
 
@@ -2714,6 +2737,16 @@ pub fn is_cross_device_syncable_subscription(item: &ClientSubscriptionSyncItem) 
                 || acc.expires_at_ms.is_some()
                 || acc.source_path.ends_with(".credentials.json");
             is_settings_source && !is_oauth_token && !tok.is_empty()
+        }
+        SubscriptionKind::FabushiCloud | SubscriptionKind::OpenCodeGo => {
+            let tok = item
+                .access_token
+                .as_deref()
+                .or(acc.access_token.as_deref())
+                .map(str::trim)
+                .unwrap_or("");
+            acc.expires_at_ms.is_none()
+                && (tok.starts_with("fb_sk_") || tok.starts_with("oc_sk_"))
         }
         SubscriptionKind::CodexChatGpt
         | SubscriptionKind::GeminiCodeAssist
@@ -3907,6 +3940,47 @@ http_headers = { "x-openai-actor-authorization" = "magpie" }
         assert_eq!(mgr.refresh_token(), "rt_rotated_by_cli");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn fabushi_cloud_and_opencode_go_subscription_kind_sync_rules() {
+        assert_eq!(SubscriptionKind::FabushiCloud.as_str(), "fabushi_cloud");
+        assert_eq!(SubscriptionKind::OpenCodeGo.as_str(), "opencode_go");
+        assert!(!default_models_for_subscription_kind(SubscriptionKind::FabushiCloud).is_empty());
+        assert!(!default_models_for_subscription_kind(SubscriptionKind::OpenCodeGo).is_empty());
+
+        let static_key_item = ClientSubscriptionSyncItem {
+            account: SubscriptionAccount {
+                id: "fabushi:key".to_string(),
+                kind: SubscriptionKind::FabushiCloud,
+                label: "Fabushi Cloud".to_string(),
+                email: None,
+                account_id: None,
+                plan: Some("go".to_string()),
+                active: true,
+                base_url: Some("https://connect.ombhrum.com/api/v1/inference/openai/v1".to_string()),
+                protocol: ProtocolKind::ChatCompletions,
+                default_model: Some("deepseek-chat".to_string()),
+                source_path: "credentials".to_string(),
+                expires_at_ms: None,
+                access_token: Some("fb_sk_static_service_key".to_string()),
+                headers: BTreeMap::new(),
+            },
+            access_token: Some("fb_sk_static_service_key".to_string()),
+            raw_headers: BTreeMap::new(),
+            vertex_adc: None,
+            codex_oauth: None,
+            region_id: None,
+            available_models: vec!["deepseek-chat".to_string()],
+        };
+        assert!(is_cross_device_syncable_subscription(&static_key_item));
+
+        // Rotating OAuth token (has expires_at_ms) MUST NOT sync raw across devices
+        let mut oauth_item = static_key_item.clone();
+        oauth_item.account.kind = SubscriptionKind::OpenCodeGo;
+        oauth_item.account.expires_at_ms = Some(1_893_456_000_000);
+        oauth_item.access_token = Some("eyJ.rotating.oauth".to_string());
+        assert!(!is_cross_device_syncable_subscription(&oauth_item));
     }
 }
 

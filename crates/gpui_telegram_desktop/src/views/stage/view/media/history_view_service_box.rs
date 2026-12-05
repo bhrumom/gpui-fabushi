@@ -56,7 +56,7 @@ impl HistoryViewServiceBoxViewMedia {
     pub fn new_star_gift(sender: &str, star_amount: u64, message: &str) -> Self {
         Self {
             category: ServiceBoxCategory::StarGift { star_amount },
-            title_text: format!("{} Telegram Stars", star_amount),
+            title_text: format!("{} Fabushi Credits", star_amount),
             author_text: format!("from {}", sender),
             subtitle_text: message.to_string(),
             action_button_text: Some("View Gift".to_string()),
@@ -65,11 +65,11 @@ impl HistoryViewServiceBoxViewMedia {
         }
     }
 
-    /// Creates a Telegram Premium gift service card.
+    /// Creates a Fabushi Go gift service card.
     pub fn new_premium_gift(sender: &str, months: u32) -> Self {
         Self {
             category: ServiceBoxCategory::PremiumGift { duration_months: months },
-            title_text: format!("Telegram Premium for {} Months", months),
+            title_text: format!("Fabushi Go for {} Months", months),
             author_text: format!("from {}", sender),
             subtitle_text: "Access exclusive stickers, increased limits and faster downloads.".to_string(),
             action_button_text: Some("Open Gift".to_string()),

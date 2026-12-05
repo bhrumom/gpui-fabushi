@@ -114,7 +114,7 @@ pub const WALLPAPER_PRESETS: &[WallpaperPreset] = &[
     },
     WallpaperPreset {
         id: "default_classic",
-        name: "Telegram Classic",
+        name: "Fabushi Classic",
         top_hex: 0xD5E8C8,
         bottom_hex: 0xB8D8A3,
         pattern_hex: 0x93BD7E,
@@ -148,6 +148,9 @@ pub const WALLPAPER_PRESETS: &[WallpaperPreset] = &[
 
 pub fn find_wallpaper_preset(preset_id: &str) -> Option<&'static WallpaperPreset> {
     let needle = preset_id.trim();
+    if needle.eq_ignore_ascii_case("Telegram Classic") {
+        return WALLPAPER_PRESETS.iter().find(|p| p.id == "default_classic");
+    }
     WALLPAPER_PRESETS
         .iter()
         .find(|p| p.id.eq_ignore_ascii_case(needle) || p.name.eq_ignore_ascii_case(needle))

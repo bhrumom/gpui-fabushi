@@ -36,7 +36,7 @@ impl GiveawayTypeRowChannelStatisticsBoostsGiveaway {
             ),
             GiveawayParticipantType::PrepaidVouchers => (
                 "Prepaid Giveaway".to_string(),
-                "Use prepaid Telegram Premium vouchers".to_string(),
+                "Use prepaid Fabushi Go vouchers".to_string(),
             ),
         };
 

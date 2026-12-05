@@ -10,14 +10,34 @@ use super::entities::{
     parse_rich_blocks_cached, push_sanitized_no_breaks, DiffEntityKind, RichBlock, RichEntity,
     StyledSegment,
 };
-use super::openbot_stage_chrome::{
-    openbot_stage_icon, render_openbot_reference_chip, OpenBotStageIcon,
-};
+use super::openbot_stage_chrome::render_openbot_reference_chip;
 use super::selectable_text::{
     merge_selection_highlight, RichTextSelectionContext, SelectableTextElement,
 };
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::{Mutex, OnceLock};
+
+fn expanded_code_blocks() -> &'static Mutex<HashSet<(u64, usize)>> {
+    static EXPANDED: OnceLock<Mutex<HashSet<(u64, usize)>>> = OnceLock::new();
+    EXPANDED.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn is_code_block_expanded(msg_id: u64, block_idx: usize) -> bool {
+    expanded_code_blocks()
+        .lock()
+        .map(|set| set.contains(&(msg_id, block_idx)))
+        .unwrap_or(false)
+}
+
+fn toggle_code_block_expanded(msg_id: u64, block_idx: usize) {
+    if let Ok(mut set) = expanded_code_blocks().lock() {
+        let key = (msg_id, block_idx);
+        if !set.remove(&key) {
+            set.insert(key);
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum RichTextAction {
@@ -205,153 +225,32 @@ pub fn render_rich_message_body_with_selection<V: 'static>(
                 );
             }
             RichBlock::PreCode { language, code } => {
-                let code_copy = code.clone();
-                let normalized_code = code.replace("\r\n", "\n").replace('\r', "\n");
                 let act = on_action.clone();
                 let is_copied = copied_code_msg == Some(msg_id);
-                let is_apple = palette.is_apple_style();
-                let ob = palette.openbot_palette();
-                let lang_label = if language.is_empty() {
-                    "code".to_string()
-                } else {
-                    language
-                };
-                let code_font = if is_apple {
-                    palette.scaled_px((palette.font_size_px as f32 - 1.0).max(13.0))
-                } else {
-                    palette.scaled_px((palette.font_size_px as f32 - 1.5).max(11.5))
-                };
-                let block_bg: Rgba = if is_apple {
-                    if palette.mode.is_dark() {
-                        rgb(0x141414).into()
-                    } else {
-                        rgb(0xF8F8FA).into()
-                    }
-                } else {
-                    rgb(palette.code_bg).into()
-                };
-                let block_border: Rgba = if is_apple {
-                    ob.border_hairline()
-                } else {
-                    TdesktopThemePalette::rgba_with_alpha(palette.border_fg, 0.55)
-                };
-                let hdr_bg: Rgba = if is_apple {
-                    if palette.mode.is_dark() {
-                        rgb(0x212121).into()
-                    } else {
-                        rgb(0xECECEE).into()
-                    }
-                } else {
-                    TdesktopThemePalette::rgba_with_alpha(palette.border_fg, 0.35)
-                };
-                let hdr_fg: Rgba = if is_apple {
-                    ob.text_muted()
-                } else {
-                    rgb(palette.text_secondary).into()
-                };
-                let code_text_fg: Rgba = if is_apple {
-                    ob.text_secondary()
-                } else {
-                    rgb(palette.code_fg).into()
-                };
-                let copy_fg: Rgba = if is_apple {
-                    if is_copied { ob.success() } else { ob.text_muted() }
-                } else {
-                    rgb(palette.accent).into()
-                };
-                let copy_hover: Rgba = if is_apple {
-                    ob.hover()
-                } else {
-                    TdesktopThemePalette::rgba_with_alpha(palette.accent, 0.18)
-                };
-                col = col.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .w_full()
-                        .min_w(px(0.0))
-                        .my(px(4.0))
-                        .rounded(px(if is_apple { 10.0 } else { 8.0 }))
-                        .bg(block_bg)
-                        .border_1()
-                        .border_color(block_border)
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .h(px(if is_apple { 34.0 } else { 28.0 }))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .px(px(12.0))
-                                .bg(hdr_bg)
-                                .border_b_1()
-                                .border_color(block_border)
-                                .child(
-                                    div()
-                                        .text_size(px(if is_apple { 13.0 } else { 11.5 }))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(hdr_fg)
-                                        .child(lang_label),
-                                )
-                                .when(!selection.is_some_and(|s| s.no_forwards), |el| {
-                                    el.child(
-                                        div()
-                                            .id(SharedString::from(format!("copy-code-{}-{}", msg_id, block_idx)))
-                                            .h(px(26.0))
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(4.0))
-                                            .px(px(7.0))
-                                            .rounded(px(6.0))
-                                            .cursor_pointer()
-                                            .hover(move |s| s.bg(copy_hover))
-                                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                            .on_click(cx.listener(move |this, _ev, _window, cx| {
-                                                act(this, RichTextAction::CopyCode(code_copy.clone()), cx);
-                                            }))
-                                            .child(openbot_stage_icon(
-                                                if is_copied {
-                                                    OpenBotStageIcon::Check
-                                                } else {
-                                                    OpenBotStageIcon::Copy
-                                                },
-                                                12.5,
-                                                copy_fg,
-                                            ))
-                                            .child(
-                                                div()
-                                                    .text_size(px(if is_apple { 13.0 } else { 11.5 }))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(copy_fg)
-                                                    .child(if is_copied {
-                                                        tr_key_or(lang_id, "lng_copied", "Copied")
-                                                    } else {
-                                                        tr_key_or(lang_id, "lng_copy", "Copy")
-                                                    }),
-                                            ),
-                                    )
-                                }),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .min_w(px(0.0))
-                                .px(px(palette.scaled_px(12.0)))
-                                .py(px(palette.scaled_px(10.0)))
-                                .text_size(px(code_font))
-                                .line_height(px(code_font + 6.0))
-                                .text_color(code_text_fg)
-                                .child(render_selectable_plain_text(
-                                    SharedString::from(format!(
-                                        "rich-code-{}-{}",
-                                        msg_id, block_idx
-                                    )),
-                                    normalized_code,
-                                    "\n",
-                                    selection,
-                                )),
-                        ),
-                );
+                let is_expanded = is_code_block_expanded(msg_id, block_idx);
+                let allow_copy = !selection.is_some_and(|s| s.no_forwards);
+                let copy_label = tr_key_or(lang_id, "lng_copy", "Copy").to_string();
+                let copied_label = tr_key_or(lang_id, "lng_copied", "Copied").to_string();
+                col = col.child(super::syntax_diff_render::render_code_block(
+                    msg_id,
+                    block_idx,
+                    &language,
+                    &code,
+                    is_expanded,
+                    is_copied,
+                    allow_copy,
+                    palette,
+                    copy_label,
+                    copied_label,
+                    cx,
+                    move |this, copied_text, cx| {
+                        act(this, RichTextAction::CopyCode(copied_text), cx);
+                    },
+                    move |_this, cx| {
+                        toggle_code_block_expanded(msg_id, block_idx);
+                        cx.notify();
+                    },
+                ));
             }
             RichBlock::Blockquote { lines, collapsed_default, block_id } => {
                 let is_expanded = expanded_quotes.contains(&(msg_id, block_id)) || !collapsed_default;

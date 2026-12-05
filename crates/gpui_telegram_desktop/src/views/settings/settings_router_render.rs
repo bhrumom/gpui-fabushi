@@ -19,7 +19,7 @@ struct SettingsNavGroup {
     sections: &'static [SettingsSectionType],
 }
 
-/// OpenBot-aligned concise 10-tab navigation layout (primary ungrouped + Account + This computer).
+/// OpenBot-aligned concise 12-tab navigation layout (primary ungrouped + Account + This computer).
 /// All drill-down sub-pages remain reachable from their parent tab and instant cross-tab search.
 pub(crate) const SETTINGS_NAV_GROUPS: &[SettingsNavGroup] = &[
     SettingsNavGroup {
@@ -38,6 +38,7 @@ pub(crate) const SETTINGS_NAV_GROUPS: &[SettingsNavGroup] = &[
         en: Some("Account"),
         sections: &[
             SettingsSectionType::Information,
+            SettingsSectionType::Billing,
             SettingsSectionType::PrivacySecurity,
         ],
     },
@@ -248,8 +249,9 @@ impl SettingsRouter {
             SettingsSectionType::LocalStorage => self.ensure_local_storage(cx).into_any_element(),
             SettingsSectionType::PowerSaving => self.ensure_power_saving(cx).into_any_element(),
             SettingsSectionType::Calls => self.ensure_calls(cx).into_any_element(),
-            SettingsSectionType::Credits => self.ensure_credits(cx).into_any_element(),
-            SettingsSectionType::Premium => self.ensure_premium(cx).into_any_element(),
+            SettingsSectionType::Billing
+            | SettingsSectionType::Credits
+            | SettingsSectionType::Premium => self.ensure_billing(cx).into_any_element(),
             SettingsSectionType::Shortcuts => self.ensure_shortcuts(cx).into_any_element(),
             SettingsSectionType::Business => self.ensure_business(cx).into_any_element(),
             SettingsSectionType::Computers => self.ensure_computers(cx).into_any_element(),

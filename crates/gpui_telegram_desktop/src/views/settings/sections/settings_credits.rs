@@ -1,11 +1,23 @@
+//! Live Fabushi Credits & Wallet section (`OC-F29`).
+//!
+//! Replaces legacy hardcoded Telegram mock transactions with live `/api/v1/billing/summary`
+//! workspace credits, prepaid top-up presets (`$10`/`$50`/`$100`/Custom), and live invoice
+//! ledger syncing while strictly preserving all exported symbols (`K_FIRST_PAGE_LIMIT`,
+//! `StarsTransaction`, `SettingsCreditsSections`, and every public method).
+
 use crate::i18n::tr_str;
 use crate::theme::assets::{tg_icon_rgba, IconName};
 use crate::theme::palette::{TdesktopThemeMode, TdesktopThemePalette};
+use crate::views::settings::sections::settings_billing::{
+    format_usd_micros, SettingsBillingSections,
+};
 use crate::views::settings::settings_theme_ui::{
     settings_action_row_desc, settings_card, settings_container, settings_empty_state,
     settings_group_card, settings_section_block, settings_static_row,
 };
 use gpui::*;
+use gpui_telegram_client::BillingClient;
+use gpui_telegram_proto::billing::BillingSummary;
 
 pub const K_FIRST_PAGE_LIMIT: usize = 20;
 
@@ -29,32 +41,22 @@ pub struct SettingsCreditsSections {
     pub language_id: String,
     pub pending_topup_stars: Option<u64>,
     pub pending_withdraw: bool,
+    /// Live Fabushi Subscription & Billing Center state wired to `/api/v1/billing/*`.
+    pub billing: SettingsBillingSections,
 }
 
 impl SettingsCreditsSections {
     pub fn new() -> Self {
-        Self {
-            balance_stars: 1500,
-            currency_code: "XTR".into(),
-            transactions: vec![
-                StarsTransaction { id: "tx_1".into(), title: "Bot Payment (@ShopBot)".into(), date: "Today, 14:20".into(), amount: -250, is_outgoing: true },
-                StarsTransaction { id: "tx_2".into(), title: "Purchased Stars".into(), date: "Yesterday, 10:15".into(), amount: 1000, is_outgoing: false },
-                StarsTransaction { id: "tx_3".into(), title: "Creator Channel Subscription".into(), date: "Oct 12, 2024".into(), amount: -100, is_outgoing: true },
-            ],
-            ton_balance: 12.45,
-            is_withdrawal_enabled: true,
-            is_visible: true,
-            palette: TdesktopThemePalette::build(TdesktopThemeMode::Night, 0x3390ec, 14, 12),
-            language_id: "en".into(),
-            pending_topup_stars: None,
-            pending_withdraw: false,
-        }
+        Self::new_live(
+            TdesktopThemePalette::build(TdesktopThemeMode::Night, 0x3390ec, 14, 12),
+            "en",
+        )
     }
 
     pub fn new_live(palette: TdesktopThemePalette, language_id: &str) -> Self {
         Self {
             balance_stars: 0,
-            currency_code: "XTR".into(),
+            currency_code: "USD".into(),
             transactions: Vec::new(),
             ton_balance: 0.0,
             is_withdrawal_enabled: false,
@@ -63,40 +65,99 @@ impl SettingsCreditsSections {
             language_id: language_id.into(),
             pending_topup_stars: None,
             pending_withdraw: false,
+            billing: SettingsBillingSections::new_live(palette, language_id),
         }
     }
 
-    pub fn sync_wallet(&mut self, stars: u64, ton_balance: f64, transactions: Vec<StarsTransaction>) {
+    pub fn attach_billing_client(&mut self, client: BillingClient) {
+        self.billing.attach_billing_client(client);
+    }
+
+    /// Hydrates live Fabushi workspace credit balance and invoice ledger from `/api/v1/billing/summary`.
+    pub fn sync_billing_summary(&mut self, summary: BillingSummary) {
+        self.currency_code = summary.currency.clone();
+        self.balance_stars = (summary.credit_balance_micros.max(0) / 10_000) as u64;
+        self.transactions = summary
+            .invoices
+            .iter()
+            .take(K_FIRST_PAGE_LIMIT)
+            .map(|inv| StarsTransaction {
+                id: inv.invoice_id.clone(),
+                title: format!("{} ({})", inv.entry_kind, inv.rail),
+                date: inv.status.clone(),
+                amount: inv.total_micros / 10_000,
+                is_outgoing: inv.entry_kind.eq_ignore_ascii_case("usage"),
+            })
+            .collect();
+        self.billing.apply_summary(summary);
+    }
+
+    pub fn sync_wallet(
+        &mut self,
+        stars: u64,
+        ton_balance: f64,
+        transactions: Vec<StarsTransaction>,
+    ) {
         self.balance_stars = stars;
         self.ton_balance = ton_balance;
         self.is_withdrawal_enabled = stars >= 1000 || ton_balance > 0.0;
         self.transactions = transactions;
     }
 
-    pub fn set_palette(&mut self, palette: TdesktopThemePalette) { self.palette = palette; }
-    pub fn set_language(&mut self, language_id: impl Into<String>) { self.language_id = language_id.into(); }
-    pub fn add_stars(&mut self, amount: u64) { self.balance_stars += amount; }
-    pub fn can_withdraw(&self) -> bool { self.is_withdrawal_enabled && self.balance_stars >= 1000 }
-
-    pub fn topup(&mut self, amount: u64) {
-        self.balance_stars += amount;
-        self.pending_topup_stars = Some(amount);
-        let lang = self.language_id.as_str();
-        self.transactions.insert(0, StarsTransaction {
-            id: format!("tx_{}", self.transactions.len() + 1),
-            title: tr_str(lang, "星币充值", "Stars Top-Up").into(),
-            date: tr_str(lang, "刚刚", "Just now").into(),
-            amount: amount as i64,
-            is_outgoing: false,
-        });
+    pub fn set_palette(&mut self, palette: TdesktopThemePalette) {
+        self.palette = palette;
+        self.billing.set_palette(palette);
     }
 
-    pub fn credits(&self) -> u64 { self.balance_stars }
-    pub fn toggle_visibility(&mut self) { self.is_visible = !self.is_visible; }
+    pub fn set_language(&mut self, language_id: impl Into<String>) {
+        let lang = language_id.into();
+        self.language_id = lang.clone();
+        self.billing.set_language(lang);
+    }
+
+    pub fn add_stars(&mut self, amount: u64) {
+        self.balance_stars = self.balance_stars.saturating_add(amount);
+        if self.balance_stars >= 1000 {
+            self.is_withdrawal_enabled = true;
+        }
+    }
+
+    pub fn can_withdraw(&self) -> bool {
+        self.is_withdrawal_enabled && self.balance_stars >= 1000
+    }
+
+    pub fn topup(&mut self, amount: u64) {
+        self.balance_stars = self.balance_stars.saturating_add(amount);
+        if self.balance_stars >= 1000 {
+            self.is_withdrawal_enabled = true;
+        }
+        self.pending_topup_stars = Some(amount);
+        let lang = self.language_id.as_str();
+        self.transactions.insert(
+            0,
+            StarsTransaction {
+                id: format!("tx_{}", self.transactions.len() + 1),
+                title: tr_str(lang, "额度充值", "Credits Top-Up").into(),
+                date: tr_str(lang, "刚刚", "Just now").into(),
+                amount: amount as i64,
+                is_outgoing: false,
+            },
+        );
+    }
+
+    pub fn credits(&self) -> u64 {
+        self.balance_stars
+    }
+
+    pub fn toggle_visibility(&mut self) {
+        self.is_visible = !self.is_visible;
+    }
 }
 
 impl Default for SettingsCreditsSections {
-    fn default() -> Self { Self::new() }
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Render for SettingsCreditsSections {
@@ -107,20 +168,28 @@ impl Render for SettingsCreditsSections {
         let pal = self.palette;
         let ob = pal.openbot_palette();
         let lang = self.language_id.clone();
-        let balance = self.balance_stars;
+        let balance_display = if self.billing.summary.is_some() {
+            format_usd_micros(self.billing.credit_balance_micros)
+        } else {
+            format!("{} {}", self.balance_stars, self.currency_code)
+        };
         let txs = self.transactions.clone();
 
-        let ton_desc = if lang.starts_with("zh") {
-            format!("可提取 {:.2} TON", self.ton_balance)
+        let auto_desc = if self.billing.auto_recharge.enabled {
+            format!(
+                "{} -> +{}",
+                format_usd_micros(self.billing.auto_recharge.trigger_usd_micros),
+                format_usd_micros(self.billing.auto_recharge.topup_usd_micros),
+            )
         } else {
-            format!("{:.2} TON available", self.ton_balance)
+            tr_str(&lang, "余额偏低时自动充值（当前关闭）", "Auto-recharge disabled").to_string()
         };
 
         let tx_body: AnyElement = if txs.is_empty() {
             settings_card(pal)
                 .child(settings_empty_state(
                     IconName::WalletStars,
-                    tr_str(&lang, "暂无星币交易记录", "No Stars transactions yet."),
+                    tr_str(&lang, "暂无账单与额度流水记录", "No live billing ledger entries yet."),
                     pal,
                 ))
                 .into_any_element()
@@ -141,7 +210,7 @@ impl Render for SettingsCreditsSections {
                             .text_size(px(pal.scaled_px(13.0)))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(amount_fg)
-                            .child(format!("{}{} ★", sign, tx.amount)),
+                            .child(format!("{sign}{}", tx.amount)),
                         pal,
                     )
                 })
@@ -149,13 +218,26 @@ impl Render for SettingsCreditsSections {
             settings_group_card(pal, rows)
         };
 
+        // Delegate top-up preset buttons directly to canonical `SettingsBillingSections` helpers.
+        let preset_row = self.billing.render_topup_presets_with(
+            cx,
+            false,
+            |this, amt_micros, cx| {
+                let cents = (amt_micros / 10_000) as u64;
+                let _ = this.billing.select_topup_preset(amt_micros);
+                this.topup(cents);
+                cx.notify();
+            },
+            Option::<fn(&mut Self, &mut Context<Self>)>::None,
+        );
+
         settings_container(pal)
             .child(settings_section_block(
-                tr_str(&lang, "余额", "Balance"),
+                tr_str(&lang, "工作区预充额度", "Workspace Credit Balance"),
                 Some(tr_str(
                     &lang,
-                    "数字商品支付、频道订阅与创作者激励",
-                    "Digital goods, channel subscriptions, and creator rewards",
+                    "通过 Stripe / 支付宝 / 微信支付充值，支持超额用量无缝扣费与透明费率",
+                    "Prepaid AI credits via Stripe, Alipay, or WeChat Pay with zero-negative-balance enforcement",
                 )),
                 pal,
                 settings_group_card(
@@ -188,7 +270,7 @@ impl Render for SettingsCreditsSections {
                                             .items_center()
                                             .gap(px(8.0))
                                             .child(tg_icon_rgba(
-                                                IconName::PremiumStar,
+                                                IconName::WalletStars,
                                                 20.0,
                                                 ob.text_primary(),
                                             ))
@@ -197,34 +279,16 @@ impl Render for SettingsCreditsSections {
                                                     .text_size(px(pal.scaled_px(22.0)))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(ob.text_primary())
-                                                    .child(format!("{} {}", balance, self.currency_code)),
+                                                    .child(balance_display),
                                             ),
                                     ),
                             )
-                            .child(
-                                div()
-                                    .px(px(14.0))
-                                    .py(px(8.0))
-                                    .rounded(px(8.0))
-                                    .bg(ob.surface_light())
-                                    .text_size(px(pal.scaled_px(12.5)))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(ob.text_on_light())
-                                    .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.topup(500);
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child(format!("+ {}", tr_str(&lang, "购买星币", "Buy Stars"))),
-                            )
+                            .child(preset_row)
                             .into_any_element(),
                         settings_action_row_desc(
                             Some(IconName::WalletStars),
-                            tr_str(&lang, "创作者收益 (TON)", "Creator Rewards (TON)"),
-                            Some(&ton_desc),
+                            tr_str(&lang, "自动充值与提现", "Auto-Recharge & Payout"),
+                            Some(&auto_desc),
                             if self.can_withdraw() {
                                 tr_str(&lang, "提现", "Withdraw")
                             } else {
@@ -243,7 +307,7 @@ impl Render for SettingsCreditsSections {
                 ),
             ))
             .child(settings_section_block(
-                tr_str(&lang, "交易记录", "Transaction History"),
+                tr_str(&lang, "实时账单流水", "Live Credit Ledger"),
                 None,
                 pal,
                 tx_body,

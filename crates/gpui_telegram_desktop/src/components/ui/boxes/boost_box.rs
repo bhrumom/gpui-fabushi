@@ -43,7 +43,7 @@ pub struct BoostBoxBoxes {
 
 impl Default for BoostBoxBoxes {
     fn default() -> Self {
-        Self::new("Telegram Channel", false)
+        Self::new("Fabushi Channel", false)
     }
 }
 

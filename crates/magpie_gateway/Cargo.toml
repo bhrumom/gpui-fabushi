@@ -21,4 +21,16 @@ futures = { workspace = true }
 uuid = { workspace = true }
 tracing = { workspace = true }
 parking_lot = { workspace = true }
+opencode_core = { path = "../opencode_core" }
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8", "sha256"] }
+ring = "0.17"
+url = "2"
+fs2 = "0.4"
+chacha20poly1305 = { workspace = true }
+hkdf = { workspace = true }
+zeroize = { workspace = true }
+getrandom = { workspace = true }
+hex = { workspace = true }
 
+[dev-dependencies]
+tempfile = "3"

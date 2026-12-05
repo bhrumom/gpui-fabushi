@@ -17,7 +17,7 @@ impl HistoryViewComposeAiTooltipViewControls {
     pub fn new() -> Self {
         Self {
             pref_key: "compose_ai_tooltip_dismissed".to_string(),
-            text: "Generate and refine messages with Telegram AI".to_string(),
+            text: "Generate and refine messages with Fabushi AI".to_string(),
             is_dismissed: false,
             is_visible: true,
         }

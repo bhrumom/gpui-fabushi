@@ -165,7 +165,7 @@ impl MediaViewer {
                 id: 1,
                 url: "https://example.com/photo1.jpg".to_string(),
                 is_video: false,
-                caption: Some("Telegram Desktop GPUI Architecture Showcase".to_string()),
+                caption: Some("Fabushi Desktop GPUI Architecture Showcase".to_string()),
                 sender_name: "Alice Smith".to_string(),
                 date: "Today at 10:15".to_string(),
                 duration_secs: None,

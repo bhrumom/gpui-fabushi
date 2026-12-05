@@ -64,15 +64,15 @@ pub struct SettingsInformationSections {
 impl SettingsInformationSections {
     pub fn new() -> Self {
         Self {
-            first_name: "Pavel".into(),
-            last_name: "Durov".into(),
+            first_name: "Fabushi".into(),
+            last_name: "User".into(),
             bio: "Exploring GPUI and high-performance Rust interfaces".into(),
-            username: "durov".into(),
+            username: "fabushi".into(),
             phone: "+1 234 567 8900".into(),
             birthday: Some("October 10".into()),
             is_premium: true,
             accounts: vec![
-                AccountEntry { account_id: 1, name: "Pavel Durov".into(), phone: "+1 234 567 8900".into(), unread_count: 0, is_active: true },
+                AccountEntry { account_id: 1, name: "Fabushi User".into(), phone: "+1 234 567 8900".into(), unread_count: 0, is_active: true },
                 AccountEntry { account_id: 2, name: "Work Account".into(), phone: "+1 415 555 0138".into(), unread_count: 4, is_active: false },
             ],
             save_pending: false,
@@ -684,41 +684,25 @@ impl Render for SettingsInformationSections {
                 ))
             })
             .child(settings_section_block(
-                tr_str(&lang, "会员与扩展", "Membership & Extras"),
+                tr_str(&lang, "订阅与扩展", "Subscription & Extras"),
                 None,
                 pal,
                 settings_group_card(
                     pal,
                     vec![
                         settings_action_row_desc(
-                            Some(IconName::PremiumStar),
-                            tr_str(&lang, "高级会员", "Premium"),
+                            Some(IconName::WalletStars),
+                            tr_str(&lang, "订阅与账单", "Subscription & Billing"),
                             Some(tr_str(
                                 &lang,
-                                "更大文件上传、加速下载与专属特权。",
-                                "Higher upload limits, faster downloads, and exclusive perks.",
+                                "管理 Fabushi Go 方案、预充额度、发票收据、API 密钥与月度预算。",
+                                "Manage Fabushi Go plans, prepaid credits, invoices, API keys, and budgets.",
                             )),
                             premium_status,
                             pal,
                             false,
                             |this| {
-                                this.pending_nav_section = Some(SettingsSectionType::Premium);
-                            },
-                            cx,
-                        ),
-                        settings_action_row_desc(
-                            Some(IconName::WalletStars),
-                            tr_str(&lang, "星币钱包", "Stars"),
-                            Some(tr_str(
-                                &lang,
-                                "查看可用余额、创作者收益与交易记录。",
-                                "Balance, creator rewards, and transaction history.",
-                            )),
-                            "",
-                            pal,
-                            false,
-                            |this| {
-                                this.pending_nav_section = Some(SettingsSectionType::Credits);
+                                this.pending_nav_section = Some(SettingsSectionType::Billing);
                             },
                             cx,
                         ),

@@ -115,8 +115,8 @@ impl ChatSidebar {
             },
             DialogItemModel {
                 id: 5,
-                peer_name: "Telegram Announcements".to_string(),
-                avatar_initials: "TA".to_string(),
+                peer_name: "Fabushi Announcements".to_string(),
+                avatar_initials: "FA".to_string(),
                 avatar_color: 0xE67E22,
                 last_message: "Version 1.0 is here! Featuring Talk Mode and Remote Computer control.".to_string(),
                 timestamp: "Yesterday".to_string(),
@@ -196,8 +196,8 @@ impl ChatSidebar {
         sidebar.suggestion_manager.add_suggestion(SuggestionItem {
             priority: SuggestionPriority::PremiumGrace,
             key: SuggestionManager::KEY_PREMIUM_GRACE.to_string(),
-            title: "Premium Subscription Paused".to_string(),
-            description: "Update payment method to keep Telegram Premium active.".to_string(),
+            title: "Fabushi Go Subscription Paused".to_string(),
+            description: "Update payment method to keep Fabushi Go active.".to_string(),
             button_text: Some("Renew".to_string()),
             action_url: Some("https://connect.ombhrum.com/premium?start=status".to_string()),
             can_close: true,

@@ -21,8 +21,20 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc, Mutex as AsyncMutex, Notify, OwnedMutexGuard};
 use uuid::Uuid;
 
+use std::path::PathBuf;
+
 use super::trajectory::SecretRedactor;
 use super::HermesEvent;
+pub use crate::opencode::browser_policy::{
+    AllowedUrl, BrowserGrant, BrowserPolicy, BrowserPolicy as BrowserSafetyPolicy, Refusal,
+    is_cdp_method_allowed, sanitize_download_filename,
+};
+
+fn default_browser_safety_policy() -> BrowserPolicy {
+    let ws = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    BrowserPolicy::new(ws, home)
+}
 
 pub const DEFAULT_MAX_STEPS_PER_RUN: usize = 80;
 pub const DEFAULT_EVENT_CHANNEL_CAPACITY: usize = 256;
@@ -554,6 +566,8 @@ pub struct BrowserAutomationSession {
     last_completed_trace: SyncMutex<Option<BrowserActionTrace>>,
     last_distilled_app: SyncMutex<Option<AutomationScriptApp>>,
     last_emitted_mode: Arc<SyncMutex<BrowserControlMode>>,
+    safety_policy: SyncRwLock<BrowserPolicy>,
+    browser_grant: SyncRwLock<BrowserGrant>,
     event_tx: broadcast::Sender<BrowserAutomationEvent>,
     registry_event_tx: Option<broadcast::Sender<BrowserAutomationEvent>>,
 }
@@ -624,7 +638,7 @@ impl BrowserAutomationSession {
         source: SessionBackendSource,
         config: BrowserSessionConfig,
     ) -> Arc<Self> {
-        Self::new_with_registry_tx(session_id, source, config, None, None)
+        Self::new_with_registry_tx(session_id, source, config, None, None, None)
     }
 
     pub(crate) fn new_with_registry_tx(
@@ -633,6 +647,7 @@ impl BrowserAutomationSession {
         config: BrowserSessionConfig,
         registry_event_tx: Option<broadcast::Sender<BrowserAutomationEvent>>,
         registry_orchestrator: Option<Arc<SyncRwLock<Option<Arc<BotBrowserOrchestrator>>>>>,
+        safety_policy: Option<BrowserPolicy>,
     ) -> Arc<Self> {
         let sid = session_id.into();
         let cap = config.event_channel_capacity.max(16);
@@ -654,9 +669,60 @@ impl BrowserAutomationSession {
             last_completed_trace: SyncMutex::new(None),
             last_distilled_app: SyncMutex::new(None),
             last_emitted_mode: Arc::new(SyncMutex::new(BrowserControlMode::Idle)),
+            safety_policy: SyncRwLock::new(
+                safety_policy.unwrap_or_else(default_browser_safety_policy),
+            ),
+            browser_grant: SyncRwLock::new(BrowserGrant::None),
             event_tx,
             registry_event_tx,
         })
+    }
+
+    pub fn safety_policy(&self) -> BrowserPolicy {
+        self.safety_policy.read().clone()
+    }
+
+    pub fn set_safety_policy(&self, policy: BrowserPolicy) {
+        *self.safety_policy.write() = policy;
+    }
+
+    /// Validates a navigation or preview URL against the session's active [`BrowserPolicy`]
+    /// (blocking raw `file://`, embedded credentials, path traversal, DOS devices, and non-loopback HTTP).
+    pub fn check_navigation_url(&self, raw_url: &str) -> Result<AllowedUrl, Refusal> {
+        self.safety_policy.read().check_url(raw_url)
+    }
+
+    /// Validates a DevTools Protocol method against the [`BrowserPolicy`] allow-list.
+    pub fn check_cdp_method(&self, method: &str) -> Result<(), Refusal> {
+        if is_cdp_method_allowed(method) {
+            Ok(())
+        } else {
+            Err(Refusal::CdpDisallowed(method.to_string()))
+        }
+    }
+
+    /// Sanitizes a download filename through [`BrowserPolicy`] confinement rules.
+    pub fn sanitize_download_name(&self, raw_name: &str) -> String {
+        sanitize_download_filename(raw_name)
+    }
+
+    pub fn grant_browser_access(&self, grant: BrowserGrant) {
+        *self.browser_grant.write() = grant;
+    }
+
+    pub fn revoke_browser_access(&self, reason: impl Into<String>) {
+        *self.browser_grant.write() = BrowserGrant::Revoked {
+            reason: reason.into(),
+        };
+    }
+
+    pub fn current_browser_grant(&self) -> BrowserGrant {
+        self.browser_grant.read().clone()
+    }
+
+    pub fn require_browser_grant(&self) -> Result<(), Refusal> {
+        let grant = self.browser_grant.read().clone();
+        self.safety_policy.read().require_grant(&grant)
     }
 
     pub fn session_id(&self) -> &str {
@@ -916,13 +982,27 @@ impl BrowserAutomationSession {
         self.steps_used.store(0, Ordering::SeqCst);
     }
 
-    /// Pause gate + step-budget check + `StepStarted` telemetry executed before each AI step.
+    /// Pause gate + BrowserPolicy URL confinement + step-budget check + `StepStarted` telemetry executed before each AI step.
     pub async fn prepare_step(
         &self,
         operation: &str,
         locator: Option<SemanticLocator>,
         url: Option<String>,
     ) -> Result<StepGateInfo, BotBrowserError> {
+        if let Some(ref raw_url) = url {
+            if let Err(refusal) = self.check_navigation_url(raw_url) {
+                let err_msg = refusal.to_string();
+                let step_index = self.steps_used.load(Ordering::SeqCst);
+                self.emit_event(BrowserAutomationEvent::StepFailed {
+                    session_id: self.session_id.clone(),
+                    step_index,
+                    operation: operation.to_string(),
+                    duration_ms: 0,
+                    error: err_msg.clone(),
+                });
+                return Err(BotBrowserError::Cdp(err_msg));
+            }
+        }
         let pre_step = self.steps_used.load(Ordering::SeqCst);
         let was_paused = matches!(
             self.control_gate.mode(),
@@ -1961,6 +2041,7 @@ pub struct BrowserSessionRegistry {
     origin_policy: SyncRwLock<OriginPolicyConfig>,
     origin_policy_explicitly_set: AtomicBool,
     origin_approval_gate: Arc<OriginApprovalGate>,
+    safety_policy: SyncRwLock<BrowserPolicy>,
     event_tx: broadcast::Sender<BrowserAutomationEvent>,
 }
 
@@ -1986,6 +2067,7 @@ impl BrowserSessionRegistry {
             origin_policy: SyncRwLock::new(OriginPolicyConfig::default()),
             origin_policy_explicitly_set: AtomicBool::new(false),
             origin_approval_gate: Arc::new(OriginApprovalGate::new()),
+            safety_policy: SyncRwLock::new(default_browser_safety_policy()),
             event_tx,
         }
     }
@@ -2045,6 +2127,19 @@ impl BrowserSessionRegistry {
             .resolve_with_allow_always_hook(approval_id, decision, |rule| {
                 self.allow_origin_permanently(rule);
             })
+    }
+
+    pub fn safety_policy(&self) -> BrowserPolicy {
+        self.safety_policy.read().clone()
+    }
+
+    pub fn set_safety_policy(&self, policy: BrowserPolicy) {
+        *self.safety_policy.write() = policy.clone();
+        let existing: Vec<Arc<BrowserAutomationSession>> =
+            self.sessions.read().values().cloned().collect();
+        for sess in existing {
+            sess.set_safety_policy(policy.clone());
+        }
     }
 
     pub fn default_config(&self) -> BrowserSessionConfig {
@@ -2124,6 +2219,7 @@ impl BrowserSessionRegistry {
             self.default_config(),
             Some(self.event_tx.clone()),
             Some(Arc::clone(&self.orchestrator)),
+            Some(self.safety_policy()),
         );
         guard.insert(sid, Arc::clone(&session));
         session
@@ -2201,6 +2297,7 @@ impl BrowserSessionRegistry {
                 self.default_config(),
                 Some(self.event_tx.clone()),
                 Some(Arc::clone(&self.orchestrator)),
+                Some(self.safety_policy()),
             );
             guard.insert(target_id.to_string(), Arc::clone(&session));
             drop(guard);

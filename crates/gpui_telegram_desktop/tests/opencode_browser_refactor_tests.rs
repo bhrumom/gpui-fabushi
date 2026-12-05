@@ -231,7 +231,17 @@ fn body_headless_opencode_browser_workspace_e2e(cx: &mut App) {
     });
 
     // 7. Verify all EngineStatus transitions + live BGRA8 frame push/sync on CefEngineSurface
-    let win_opt = cfg!(target_os = "macos").then(|| {
+    let can_open_macos_window = {
+        #[cfg(target_os = "macos")]
+        {
+            objc::runtime::Class::get("GPUIWindow").is_some()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    };
+    let win_opt = can_open_macos_window.then(|| {
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds(
@@ -285,24 +295,82 @@ fn body_headless_opencode_browser_workspace_e2e(cx: &mut App) {
     }
 }
 
+const HEADLESS_PASS_SENTINEL: &str = "OPENCODE_BROWSER_HEADLESS_E2E_OK";
+
+fn exit_headless_child(code: i32) -> ! {
+    #[cfg(unix)]
+    unsafe {
+        unsafe extern "C" {
+            fn _exit(status: i32) -> !;
+        }
+        _exit(code);
+    }
+    #[cfg(not(unix))]
+    std::process::exit(code);
+}
+
+fn run_headless_child_on_main_thread() -> ! {
+    Application::headless()
+        .with_assets(TelegramAssetSource::new())
+        .run(|cx: &mut App| {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                body_headless_opencode_browser_workspace_e2e(cx);
+            }));
+            match res {
+                Ok(()) => {
+                    println!("{HEADLESS_PASS_SENTINEL}");
+                    let _ = std::io::Write::flush(&mut std::io::stdout());
+                    exit_headless_child(0);
+                }
+                Err(e) => {
+                    eprintln!("headless opencode browser test panicked: {e:?}");
+                    let _ = std::io::Write::flush(&mut std::io::stderr());
+                    exit_headless_child(1);
+                }
+            }
+        });
+    exit_headless_child(1);
+}
+
+// On macOS, GPUI requires `Application::headless()` on the OS main thread AND depends on
+// `#[ctor]` Mach-O `__mod_init_func` initializers (`gpui::platform::mac::window::build_classes`,
+// etc.) having completed first. Invoking `Application::headless()` directly inside a test-crate
+// `__mod_init_func` races ahead of `libgpui`'s initializers (leaving `WINDOW_CLASS == null`).
+// Registering an `atexit` handler from `__mod_init_func` lets all initializers finish, lets
+// `libtest` return cleanly from `main()`, and then executes the headless GPUI test on the OS
+// main thread before process teardown.
+#[cfg(target_os = "macos")]
+#[used]
+#[unsafe(link_section = "__DATA,__mod_init_func")]
+static MACOS_HEADLESS_BROWSER_TEST_ENTRY: extern "C" fn() = macos_mod_init_headless_browser_entry;
+
+#[cfg(target_os = "macos")]
+extern "C" fn macos_atexit_headless_browser_entry() {
+    run_headless_child_on_main_thread();
+}
+
+#[cfg(target_os = "macos")]
+extern "C" fn macos_mod_init_headless_browser_entry() {
+    if std::env::var(HEADLESS_CHILD_ENV).as_deref() == Ok("1") {
+        unsafe extern "C" {
+            fn atexit(cb: extern "C" fn()) -> i32;
+        }
+        unsafe {
+            let _ = atexit(macos_atexit_headless_browser_entry);
+        }
+    }
+}
+
 #[test]
 fn test_opencode_browser_workspace_headless_e2e() {
     if std::env::var(HEADLESS_CHILD_ENV).as_deref() == Ok("1") {
-        Application::headless()
-            .with_assets(TelegramAssetSource::new())
-            .run(|cx: &mut App| {
-                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    body_headless_opencode_browser_workspace_e2e(cx);
-                }));
-                match res {
-                    Ok(()) => std::process::exit(0),
-                    Err(e) => {
-                        eprintln!("headless opencode browser test panicked: {e:?}");
-                        std::process::exit(1);
-                    }
-                }
-            });
-        std::process::exit(0);
+        #[cfg(target_os = "macos")]
+        {
+            // Deferred to `macos_atexit_headless_browser_entry` on the OS main thread.
+            return;
+        }
+        #[cfg(not(target_os = "macos"))]
+        run_headless_child_on_main_thread();
     }
 
     let cfg_dir = TempDir::new().expect("headless config tempdir");
@@ -316,10 +384,10 @@ fn test_opencode_browser_workspace_headless_e2e() {
         .arg("--nocapture")
         .output()
         .expect("spawn headless gpui child");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        output.status.success(),
-        "headless opencode browser test failed:\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        output.status.success() && stdout.contains(HEADLESS_PASS_SENTINEL),
+        "headless opencode browser test failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
 }

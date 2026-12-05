@@ -2790,6 +2790,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "fabushi_subscription"
+version = "2.2.6"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "gpui_telegram_proto",
+ "hex",
+ "hmac",
+ "p256",
+ "ring",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "spki",
+ "subtle",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "fabushi_ui_specs"
 version = "2.2.6"
 dependencies = [
@@ -3714,6 +3733,7 @@ dependencies = [
  "mahayana-host-runtime",
  "mahayana-node-agent-coordinator",
  "md-5",
+ "opencode_core",
  "orca_core",
  "parking_lot",
  "pbkdf2",
@@ -3812,6 +3832,7 @@ dependencies = [
  "fabushi-messaging-core",
  "fabushi_harness",
  "fabushi_remote_engine",
+ "fabushi_subscription",
  "fabushi_ui_specs",
  "futures",
  "getrandom 0.2.17",
@@ -3832,6 +3853,7 @@ dependencies = [
  "openbot_contracts",
  "openbot_runtime",
  "openbot_storage",
+ "opencode_core",
  "orca_bots",
  "orca_core",
  "orca_ide",
@@ -3903,6 +3925,7 @@ dependencies = [
  "ed25519-dalek",
  "fabushi-messaging-core",
  "fabushi_harness",
+ "fabushi_subscription",
  "futures",
  "getrandom 0.2.17",
  "gpui_telegram_agent",
@@ -5073,20 +5096,31 @@ version = "2.2.6"
 dependencies = [
  "axum",
  "base64 0.22.1",
+ "chacha20poly1305",
  "chrono",
+ "fs2",
  "futures",
+ "getrandom 0.2.17",
+ "hex",
+ "hkdf",
  "hmac",
+ "opencode_core",
+ "p256",
  "parking_lot",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tower",
  "tower-http",
  "tracing",
+ "url",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

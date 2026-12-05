@@ -73,7 +73,7 @@ impl Render for SettingsCloudPasswordLoginEmailCloudPassword {
             .child(
                 div()
                     .text_sm()
-                    .child("Add a login email to sign in to your Telegram account using Apple, Google, or email confirmation codes."),
+                    .child("Add a login email to sign in to your Fabushi account using Apple, Google, or email confirmation codes."),
             )
             .child(
                 div()

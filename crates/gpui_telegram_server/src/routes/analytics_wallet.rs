@@ -596,17 +596,37 @@ pub async fn chat_export(auth: AuthBearer, State(state): State<Arc<AppState>>, P
 
 pub async fn wallet_balance(auth: AuthBearer, State(state): State<Arc<AppState>>) -> Response {
     match state.db.get_wallet_balance(auth.user_id) {
-        Ok(b) => (
-            StatusCode::OK,
-            Json(json!({
-                "user_id": b.user_id,
-                "stars_balance": b.stars_balance,
-                "balance_stars": b.stars_balance,
-                "ton_nano": b.ton_nano,
-                "updated_at_ms": b.updated_at_ms,
-            })),
-        )
-            .into_response(),
+        Ok(b) => {
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let workspace_id = crate::db::billing_store::personal_workspace_id(auth.user_id);
+            let billing_summary = state
+                .db
+                .billing_get_summary(&workspace_id, auth.user_id, now_ms)
+                .ok();
+            let credit_balance_micros = billing_summary
+                .as_ref()
+                .map(|s| s.credit_balance_micros)
+                .unwrap_or(0);
+            let plan_tier = billing_summary
+                .as_ref()
+                .map(|s| s.plan_tier.as_str())
+                .unwrap_or("free");
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "user_id": b.user_id,
+                    "workspace_id": workspace_id,
+                    "credit_balance_micros": credit_balance_micros,
+                    "credit_balance_usd": (credit_balance_micros as f64) / 1_000_000.0,
+                    "plan_tier": plan_tier,
+                    "stars_balance": b.stars_balance,
+                    "balance_stars": b.stars_balance,
+                    "ton_nano": b.ton_nano,
+                    "updated_at_ms": b.updated_at_ms,
+                })),
+            )
+                .into_response()
+        }
         Err(e) => map_telegram_err(e),
     }
 }
@@ -745,7 +765,10 @@ pub async fn wallet_topup(auth: AuthBearer, State(state): State<Arc<AppState>>, 
             "Top-up amount must be positive",
         );
     }
-    let desc = payload.get("description").and_then(|v| v.as_str()).unwrap_or("Stars Top-up");
+    let desc = payload
+        .get("description")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Fabushi Credits Top-up");
 
     if crate::routes::hermes::caller_is_admin(&state, auth.user_id) {
         return match state.db.topup_wallet_stars(auth.user_id, amount, desc) {
@@ -824,7 +847,10 @@ pub async fn wallet_send_stars(auth: AuthBearer, State(state): State<Arc<AppStat
             "Recipient's privacy settings forbid receiving gifts from this user",
         );
     }
-    let desc = req.message.as_deref().unwrap_or(req.gift_id.as_deref().unwrap_or("Telegram Stars Gift"));
+    let desc = req
+        .message
+        .as_deref()
+        .unwrap_or(req.gift_id.as_deref().unwrap_or("Fabushi Credits Gift"));
     match state.db.transfer_wallet_stars(auth.user_id, UserId(req.to_user_id), req.amount_stars, desc) {
         Ok((balance, tx)) => (
             StatusCode::OK,

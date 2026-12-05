@@ -554,6 +554,37 @@ impl GlobalSearchState {
         true
     }
 
+    /// Maps the current `GlobalSearchTab` onto the single unified Fabushi [`PaletteScope`].
+    pub const fn palette_scope(&self) -> crate::views::openbot::command_palette::PaletteScope {
+        crate::views::openbot::command_palette::PaletteScope::from_global_search_tab(self.active_tab)
+    }
+
+    /// Feeds this search state's live chats, agents, channels, messages, files, and actions
+    /// directly into the canonical [`CommandPaletteState`] (`All` / `Sessions` / `QuickOpen`).
+    pub fn feed_into_command_palette(
+        &self,
+        palette: &mut crate::views::openbot::command_palette::CommandPaletteState,
+    ) {
+        palette.sync_from_global_search_state(self);
+    }
+
+    /// Single-palette convergence entry point: enforces the modal-blocking guard and opens ONLY
+    /// the unified [`CommandPaletteState`] (feeding live chats/messages into `All`/`Sessions`).
+    pub fn try_open_unified_palette(
+        &mut self,
+        palette: &mut crate::views::openbot::command_palette::CommandPaletteState,
+        modal_open: bool,
+    ) -> bool {
+        if !self.try_open_palette(modal_open) {
+            palette.close();
+            return false;
+        }
+        let scope = self.palette_scope();
+        palette.open(scope);
+        palette.sync_global_search_items(&self.results);
+        true
+    }
+
     /// Closes the floating command palette.
     pub fn close_palette(&mut self) {
         self.open = false;

@@ -83,3 +83,6 @@ pub mod audio_player_bar;
 pub use audio_player_bar::{AudioBarTrack, AudioPlayerBarAction, GlobalAudioPlayerBar};
 pub mod selectable_text;
 pub use selectable_text::*;
+pub mod syntax_diff_render;
+pub mod session_hud;
+pub mod activity_capsule;

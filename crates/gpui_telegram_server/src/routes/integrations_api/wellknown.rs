@@ -1,0 +1,107 @@
+//! Well-Known organizational discovery endpoint:
+//! `POST /api/v1/integrations/wellknown` and `POST /api/experimental/integration/wellknown`.
+
+use std::sync::Arc;
+
+use axum::{
+    extract::State,
+    http::StatusCode,
+    response::{IntoResponse, Json, Response},
+};
+use magpie_gateway::oauth::{normalize_wellknown_origin, WellKnownError, WellKnownRegistry};
+use serde::Deserialize;
+use serde_json::json;
+
+use crate::routes::{err_resp, map_telegram_err};
+use crate::server::{AppState, AuthBearer};
+
+use super::store::{derive_credential_key, list_credentials};
+use super::{attach_user_connections, build_http_client, validate_safe_upstream_url};
+
+#[derive(Debug, Deserialize)]
+pub struct RegisterWellKnownRequest {
+    #[serde(default)]
+    pub origin: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub offline_fallback: Option<bool>,
+}
+
+pub async fn register_wellknown(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<RegisterWellKnownRequest>,
+) -> Response {
+    let raw_origin = req
+        .origin
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| req.url.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+        .unwrap_or("");
+    let normalized = match normalize_wellknown_origin(raw_origin) {
+        Ok(o) => o,
+        Err(e) => {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_wellknown_origin",
+                &e.to_string(),
+            );
+        }
+    };
+    if let Err(msg) = validate_safe_upstream_url(&normalized, true) {
+        return err_resp(StatusCode::BAD_REQUEST, "unsafe_wellknown_origin", &msg);
+    }
+
+    let client = match build_http_client(Some(&normalized)) {
+        Ok(c) => c,
+        Err(msg) => {
+            return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "http_client_error", &msg);
+        }
+    };
+    let env_lookup = |var: &str| std::env::var(var).ok();
+
+    let entry_res = if req.offline_fallback == Some(true) {
+        state
+            .wellknown_registry
+            .load_origin_with_offline_fallback(&client, &normalized, &env_lookup)
+            .await
+    } else {
+        state
+            .wellknown_registry
+            .register_origin(&client, &normalized, &env_lookup)
+            .await
+    };
+
+    let entry = match entry_res {
+        Ok(e) => e,
+        Err(WellKnownError::InvalidOrigin(_, detail)) => {
+            return err_resp(StatusCode::BAD_REQUEST, "invalid_wellknown_origin", &detail);
+        }
+        Err(WellKnownError::InvalidManifest(detail)) => {
+            return err_resp(StatusCode::BAD_REQUEST, "invalid_wellknown_manifest", &detail);
+        }
+        Err(WellKnownError::FetchFailed { detail, .. })
+        | Err(WellKnownError::RemoteConfigFailed { detail, .. }) => {
+            return err_resp(StatusCode::BAD_GATEWAY, "wellknown_fetch_failed", &detail);
+        }
+    };
+
+    let key = match derive_credential_key(&state) {
+        Ok(k) => k,
+        Err(e) => return map_telegram_err(e),
+    };
+    let creds = match list_credentials(&state.db, &key, auth.user_id, Some(&entry.origin)) {
+        Ok(c) => c,
+        Err(e) => return map_telegram_err(e),
+    };
+    let info = WellKnownRegistry::to_integration_info(&entry);
+    let view = attach_user_connections(info, entry.resolved_config.clone(), &creds);
+    let mut payload = serde_json::to_value(&view).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("origin".to_string(), json!(entry.origin));
+        obj.insert("fetched_at_ms".to_string(), json!(entry.fetched_at_ms));
+    }
+    (StatusCode::OK, Json(payload)).into_response()
+}

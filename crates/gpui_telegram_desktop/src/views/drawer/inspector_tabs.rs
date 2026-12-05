@@ -830,9 +830,9 @@ impl InspectorAiModelCatalog {
         let active_provider_name = if effective_needs_selection {
             String::new()
         } else if let Some(sub) = active_sub {
-            crate::views::app_shell::strip_legacy_gateway_brand(&sub.label)
+            crate::components::openbot_model_picker::sanitize_provider_display_label(&sub.label)
         } else if let Some(prov) = active_prov.filter(|p| !p.name.trim().is_empty()) {
-            prov.name.trim().to_string()
+            crate::components::openbot_model_picker::sanitize_provider_display_label(&prov.name)
         } else if !active_provider_id.is_empty() && active_provider_id != "local_hermes" {
             active_provider_id.clone()
         } else {

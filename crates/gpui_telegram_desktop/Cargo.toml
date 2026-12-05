@@ -27,6 +27,8 @@ bot-browser = { workspace = true }
 browser-policy = { workspace = true }
 zeroize = { workspace = true }
 magpie_gateway = { workspace = true }
+opencode_core = { path = "../opencode_core" }
+fabushi_subscription = { workspace = true }
 gpui_telegram_webrtc = { workspace = true }
 orca_core = { workspace = true }
 orca_bots = { workspace = true }

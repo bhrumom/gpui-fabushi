@@ -468,7 +468,7 @@ impl ContextInspector {
             name: "Alice Smith".into(),
             username: "@alice_smith".into(),
             phone: "+1 (555) 019-2834".into(),
-            bio: "Rust & Systems engineer. Building GPUI Telegram 1:1 desktop client.".into(),
+            bio: "Rust & Systems engineer. Building Fabushi Desktop GPUI client.".into(),
             status: "online".into(),
             avatar_initials: "AS".into(),
             avatar_color: 0x2AABEE,

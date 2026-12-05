@@ -149,7 +149,7 @@ impl Render for UsernameBox {
             UsernameCheckStatus::InvalidCharacters => ("Only a-z, 0-9, and underscores allowed.", rgb(0xDC2626)),
             UsernameCheckStatus::Taken => ("This username is already taken.", rgb(0xDC2626)),
             UsernameCheckStatus::PurchaseAvailableOnFragment => ("Available on Fragment auction.", rgb(0x2563EB)),
-            UsernameCheckStatus::Empty => ("You can choose a username on Telegram.", rgb(0x64748B)),
+            UsernameCheckStatus::Empty => ("You can choose a username on Fabushi.", rgb(0x64748B)),
         };
 
         card = card.child(

@@ -138,7 +138,7 @@ impl Render for AboutBox {
                     .text_size(px(18.0))
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgb(0x222222))
-                    .child("Telegram Desktop"),
+                    .child("Fabushi Desktop"),
             )
             // Version link button (`about_box.cpp:L72-L84`)
             .child(
@@ -154,7 +154,7 @@ impl Render for AboutBox {
                     .text_size(px(13.0))
                     .line_height(relative(1.4))
                     .text_color(rgb(0x555555))
-                    .child("Official free messaging app based on Telegram API for speed and security."),
+                    .child("Official Fabushi Desktop messaging and AI workspace app built for speed and security."),
             )
             // Text 2: GPL v3 License (`about_box.cpp:L45-L56`)
             .child(
@@ -170,7 +170,7 @@ impl Render for AboutBox {
                     .text_size(px(13.0))
                     .text_color(rgb(0x5288C1))
                     .cursor_pointer()
-                    .child("Visit Telegram FAQ"),
+                    .child("Visit Fabushi FAQ"),
             )
             // Footer Close Button (`about_box.cpp:L131`)
             .child(

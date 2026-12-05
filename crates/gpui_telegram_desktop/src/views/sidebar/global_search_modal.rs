@@ -1,8 +1,11 @@
-//! Interactive OpenBot `GlobalSearch` (`Cmd/Ctrl+K`) floating command palette entity (`UI-F07`).
+//! Interactive Fabushi Unified `Cmd/Ctrl+K` Command & Global Search Palette entity (`UI-F07` + `OC-F34`).
 //!
-//! Owns its own `FocusHandle` and `EntityInputHandler` `canvas` so macOS/Linux CJK IME
-//! composition, keyboard navigation (`↑/↓`, `Tab`, `Enter`, `Cmd+1..9`, `Esc`), and
-//! `56px` `GlobalSearchPlush` caret tracking work cleanly without touching `shell_input_ime.rs`.
+//! Converges legacy `GlobalSearchState` onto the single unified
+//! [`crate::views::openbot::command_palette::CommandPaletteState`] (`opencode_core::CommandRegistry`
+//! + `fuzzy_score` + `DialogSize::Large` + all 7 `PaletteScope`s), feeding live chats, agents,
+//! channels, messages, files, and settings straight into `All`/`Sessions`/`QuickOpen`/`Commands`
+//! while preserving CJK IME composition (`EntityInputHandler`), debounced remote search, and the
+//! `56px` `GlobalSearchPlush` empty state.
 
 use std::ops::Range;
 
@@ -18,9 +21,9 @@ use crate::i18n::tr_str;
 use crate::theme::{tg_icon_rgba, IconName, TdesktopThemePalette};
 use crate::views::openbot::agent_studio::{
     GlobalSearchResultItem, GlobalSearchSectionKind, GlobalSearchState, GlobalSearchTab,
-    GLOBAL_SEARCH_DEBOUNCE_MS, GLOBAL_SEARCH_RESULT_HEIGHT_PX, GLOBAL_SEARCH_SECTION_HEIGHT_PX,
-    GLOBAL_SEARCH_SPACED_SECTION_HEIGHT_PX,
+    GLOBAL_SEARCH_DEBOUNCE_MS, GLOBAL_SEARCH_RESULT_HEIGHT_PX,
 };
+use crate::views::openbot::command_palette::{CommandPaletteState, PaletteScope};
 use crate::views::sidebar::sidebar_search_view::{snippet_around, split_highlight_segments};
 
 fn now_wall_ms() -> u64 {
@@ -30,9 +33,14 @@ fn now_wall_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Interactive floating `GlobalSearch` (`Cmd/Ctrl+K`) palette entity mounted at root `AppShell`.
+/// Interactive floating Fabushi `Cmd/Ctrl+K` Command & Search Palette entity mounted at root `AppShell`.
+///
+/// Shares [`CommandPaletteState`] as its single ranking/scope engine alongside [`UnifiedCommandPalette`],
+/// ensuring only ONE command palette experience opens across the desktop app.
 pub struct GlobalSearchModal {
     pub state: GlobalSearchState,
+    pub unified: CommandPaletteState,
+    last_synced_tab: GlobalSearchTab,
     pub palette: TdesktopThemePalette,
     pub language_id: String,
     pub focus_handle: FocusHandle,
@@ -50,9 +58,13 @@ impl GlobalSearchModal {
         cx: &mut Context<Self>,
     ) -> Self {
         let mut state = GlobalSearchState::new(false);
-        state.try_open_palette(false);
+        let mut unified = CommandPaletteState::default();
+        state.try_open_unified_palette(&mut unified, false);
+        let last_synced_tab = state.active_tab;
         Self {
             state,
+            unified,
+            last_synced_tab,
             palette,
             language_id: language_id.into(),
             focus_handle: cx.focus_handle(),
@@ -64,13 +76,33 @@ impl GlobalSearchModal {
         }
     }
 
+    /// Synchronizes external `state.active_tab` changes (e.g. `Cmd+Shift+E` -> `Files`) into
+    /// `self.unified.scope` so callers writing `modal.state.active_tab` drive the unified scopes.
+    fn sync_tab_to_unified_scope(&mut self) {
+        if self.state.active_tab != self.last_synced_tab {
+            self.last_synced_tab = self.state.active_tab;
+            self.unified
+                .set_scope(PaletteScope::from_global_search_tab(self.state.active_tab));
+        }
+    }
+
+    pub fn set_scope(&mut self, scope: PaletteScope) {
+        self.unified.set_scope(scope);
+        let mapped_tab = scope.to_global_search_tab();
+        self.state.active_tab = mapped_tab;
+        self.last_synced_tab = mapped_tab;
+        self.state.selected_index = self.unified.selected_index;
+    }
+
     pub fn set_items(&mut self, items: Vec<GlobalSearchResultItem>) {
+        self.sync_tab_to_unified_scope();
         self.state.results = items;
-        let len = self.state.flat_filtered_results().len();
+        self.unified.sync_global_search_items(&self.state.results);
+        let len = self.unified.results.len();
         if len == 0 {
             self.state.selected_index = 0;
         } else {
-            self.state.selected_index = self.state.selected_index.min(len - 1);
+            self.state.selected_index = self.unified.selected_index.min(len - 1);
         }
     }
 
@@ -103,6 +135,8 @@ impl GlobalSearchModal {
     ) -> bool {
         let applied = self.state.apply_remote_results(seq, items);
         if applied {
+            self.unified.sync_global_search_items(&self.state.results);
+            self.state.selected_index = self.unified.selected_index;
             cx.notify();
         }
         applied
@@ -144,28 +178,37 @@ impl GlobalSearchModal {
     pub fn request_close(&mut self, cx: &mut Context<Self>) {
         self.ime.clear_ime_state();
         self.state.close_palette();
+        self.unified.close();
         self.pending_close = true;
         cx.notify();
     }
 
     pub fn activate_item(&mut self, item: GlobalSearchResultItem, cx: &mut Context<Self>) {
         self.ime.clear_ime_state();
-        if let Some(pos) = self
-            .state
-            .flat_filtered_results()
-            .iter()
-            .position(|r| r.id == item.id)
-        {
-            self.state.selected_index = pos;
-        }
-        let activated = self.state.execute_selected().unwrap_or_else(|| {
-            self.state.last_activated_target_id = Some(item.id.clone());
-            self.state.close_palette();
-            item
-        });
-        self.pending_activate = Some(activated);
+        self.state.last_activated_target_id = Some(item.id.clone());
+        self.state.close_palette();
+        self.unified.close();
+        self.pending_activate = Some(item);
         self.pending_close = true;
         cx.notify();
+    }
+
+    fn activate_selected_unified(&mut self, cx: &mut Context<Self>) {
+        if let Some(matched) = self.unified.selected_match() {
+            let item = self.unified.resolve_global_search_item_for_entry(&matched.entry);
+            self.activate_item(item, cx);
+        } else if let Some(item) = self.state.selected_result().cloned() {
+            self.activate_item(item, cx);
+        }
+    }
+
+    fn activate_shortcut_digit(&mut self, digit: usize, cx: &mut Context<Self>) {
+        if let Some(matched) = self.unified.result_at_shortcut_digit(digit) {
+            let item = self.unified.resolve_global_search_item_for_entry(&matched.entry);
+            self.activate_item(item, cx);
+        } else if let Some(item) = self.state.result_at_shortcut_digit(digit).cloned() {
+            self.activate_item(item, cx);
+        }
     }
 
     pub fn insert_committed_text(&mut self, raw: &str, cx: &mut Context<Self>) {
@@ -179,18 +222,23 @@ impl GlobalSearchModal {
             self.state.clear_query(now_ms);
         }
         self.state.push_query_text(&clean, now_ms);
+        self.unified.set_query(self.state.query.clone());
+        self.state.selected_index = self.unified.selected_index;
         self.ime.clear_preedit();
         self.schedule_debounced_remote_search(cx);
         cx.notify();
     }
 
     pub fn handle_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        self.sync_tab_to_unified_scope();
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
         let cmd = mods.platform || mods.control;
         let now_ms = now_wall_ms();
 
-        if key.eq_ignore_ascii_case("escape") || (cmd && !mods.shift && !mods.alt && key.eq_ignore_ascii_case("k")) {
+        if key.eq_ignore_ascii_case("escape")
+            || (cmd && !mods.shift && !mods.alt && key.eq_ignore_ascii_case("k"))
+        {
             cx.stop_propagation();
             self.request_close(cx);
             return;
@@ -198,21 +246,28 @@ impl GlobalSearchModal {
         if key.eq_ignore_ascii_case("up") {
             cx.stop_propagation();
             self.selected_all = false;
-            self.state.move_selection(-1);
+            self.unified.select_prev();
+            self.state.selected_index = self.unified.selected_index;
             cx.notify();
             return;
         }
         if key.eq_ignore_ascii_case("down") {
             cx.stop_propagation();
             self.selected_all = false;
-            self.state.move_selection(1);
+            self.unified.select_next();
+            self.state.selected_index = self.unified.selected_index;
             cx.notify();
             return;
         }
         if key.eq_ignore_ascii_case("tab") {
             cx.stop_propagation();
             self.selected_all = false;
-            self.state.cycle_tab(!mods.shift);
+            let next_scope = if mods.shift {
+                self.unified.scope.prev()
+            } else {
+                self.unified.scope.next()
+            };
+            self.set_scope(next_scope);
             cx.notify();
             return;
         }
@@ -224,9 +279,7 @@ impl GlobalSearchModal {
                 }
                 return;
             }
-            if let Some(item) = self.state.selected_result().cloned() {
-                self.activate_item(item, cx);
-            }
+            self.activate_selected_unified(cx);
             return;
         }
         if cmd && !mods.shift && !mods.alt {
@@ -235,9 +288,7 @@ impl GlobalSearchModal {
                     if ('1'..='9').contains(&ch) {
                         cx.stop_propagation();
                         let digit = (ch as u8 - b'0') as usize;
-                        if let Some(item) = self.state.result_at_shortcut_digit(digit).cloned() {
-                            self.activate_item(item, cx);
-                        }
+                        self.activate_shortcut_digit(digit, cx);
                         return;
                     }
                 }
@@ -271,6 +322,8 @@ impl GlobalSearchModal {
             } else {
                 self.state.backspace_query(now_ms);
             }
+            self.unified.set_query(self.state.query.clone());
+            self.state.selected_index = self.unified.selected_index;
             self.schedule_debounced_remote_search(cx);
             cx.notify();
             return;
@@ -295,6 +348,7 @@ impl GlobalSearchModal {
     /// and active CJK IME composition keys unstopped so GPUI's `NSTextInputClient` / Linux IME
     /// routes input cleanly into `EntityInputHandler`.
     pub fn handle_window_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        self.sync_tab_to_unified_scope();
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
         let cmd = mods.platform || mods.control;
@@ -332,29 +386,34 @@ impl GlobalSearchModal {
         if key.eq_ignore_ascii_case("up") {
             cx.stop_propagation();
             self.selected_all = false;
-            self.state.move_selection(-1);
+            self.unified.select_prev();
+            self.state.selected_index = self.unified.selected_index;
             cx.notify();
             return;
         }
         if key.eq_ignore_ascii_case("down") {
             cx.stop_propagation();
             self.selected_all = false;
-            self.state.move_selection(1);
+            self.unified.select_next();
+            self.state.selected_index = self.unified.selected_index;
             cx.notify();
             return;
         }
         if key.eq_ignore_ascii_case("tab") {
             cx.stop_propagation();
             self.selected_all = false;
-            self.state.cycle_tab(!mods.shift);
+            let next_scope = if mods.shift {
+                self.unified.scope.prev()
+            } else {
+                self.unified.scope.next()
+            };
+            self.set_scope(next_scope);
             cx.notify();
             return;
         }
         if key.eq_ignore_ascii_case("enter") {
             cx.stop_propagation();
-            if let Some(item) = self.state.selected_result().cloned() {
-                self.activate_item(item, cx);
-            }
+            self.activate_selected_unified(cx);
             return;
         }
         if cmd && !mods.shift && !mods.alt {
@@ -363,9 +422,7 @@ impl GlobalSearchModal {
                     if ('1'..='9').contains(&ch) {
                         cx.stop_propagation();
                         let digit = (ch as u8 - b'0') as usize;
-                        if let Some(item) = self.state.result_at_shortcut_digit(digit).cloned() {
-                            self.activate_item(item, cx);
-                        }
+                        self.activate_shortcut_digit(digit, cx);
                         return;
                     }
                 }
@@ -380,6 +437,8 @@ impl GlobalSearchModal {
                 cx.stop_propagation();
                 self.selected_all = false;
                 self.state.clear_query(now_ms);
+                self.unified.set_query("");
+                self.state.selected_index = self.unified.selected_index;
                 self.schedule_debounced_remote_search(cx);
                 cx.notify();
                 return;
@@ -393,6 +452,8 @@ impl GlobalSearchModal {
             } else {
                 self.state.backspace_query(now_ms);
             }
+            self.unified.set_query(self.state.query.clone());
+            self.state.selected_index = self.unified.selected_index;
             self.schedule_debounced_remote_search(cx);
             cx.notify();
             return;
@@ -687,16 +748,23 @@ fn render_result_leading_visual(
 
 impl Render for GlobalSearchModal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_tab_to_unified_scope();
         let ob = self.palette.openbot_palette();
         let is_dark = self.palette.mode.is_dark();
         let lang = self.language_id.clone();
         let vp = window.viewport_size();
+        let vp_w = f32::from(vp.width);
+        let vp_h = f32::from(vp.height);
         let modal_layout = crate::views::openbot::agent_studio::compute_global_search_modal_layout(
-            f32::from(vp.width),
-            f32::from(vp.height),
+            vp_w,
+            vp_h,
             is_dark,
         );
-        let card_bg = rgb(modal_layout.bg_rgb);
+        let (large_w, large_h) = self.unified.modal_dimensions();
+        let card_w = (large_w as f32).min((vp_w - 48.0).max(320.0));
+        let top_offset = modal_layout.top_px.min(84.0);
+        let list_max_h = ((large_h as f32) - 140.0).min(modal_layout.list_max_h_px.max(360.0));
+        let card_bg = rgb(self.palette.card_bg);
         let ring = ob
             .rgba("--openbot-dialog-ring")
             .unwrap_or_else(|| ob.border_strong_hairline());
@@ -707,10 +775,6 @@ impl Render for GlobalSearchModal {
         let text_pri = ob.text_primary();
         let text_sec = ob.text_secondary();
         let text_muted = ob.text_muted();
-        let card_w = modal_layout.width_px;
-        let top_offset = modal_layout.top_px;
-        let list_max_h = modal_layout.list_max_h_px;
-        let row_vms = self.state.build_visible_row_view_models();
 
         let fh = self.focus_handle.clone();
         let view = cx.entity().clone();
@@ -726,44 +790,54 @@ impl Render for GlobalSearchModal {
 
         let query_snapshot = self.state.query.clone();
         let preedit_snapshot = self.ime.ime_preedit.clone().unwrap_or_default();
-        let selected_idx = self.state.selected_index;
+        let active_scope = self.unified.scope;
+        let selected_idx = self.unified.selected_index;
         let now_ms = now_wall_ms() as f64;
-        let sections: Vec<(GlobalSearchSectionKind, Vec<GlobalSearchResultItem>)> = self
-            .state
-            .filtered_sections()
-            .into_iter()
-            .map(|(sec, items)| (sec, items.into_iter().cloned().collect()))
-            .collect();
 
-        let mut tab_strip = div().flex().items_center().gap(px(2.0)).flex_shrink_0();
-        for tab in GlobalSearchTab::ALL {
-            let active = self.state.active_tab == tab;
-            tab_strip = tab_strip.child(
+        let scope_strip = div()
+            .w_full()
+            .px(px(12.0))
+            .py(px(8.0))
+            .border_b_1()
+            .border_color(divider)
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+            .children(PaletteScope::ALL.into_iter().map(|scope| {
+                let active = scope == active_scope;
                 div()
-                    .id(SharedString::from(format!("global-search-tab-{}", tab.as_str())))
-                    .h(px(24.0))
-                    .px(px(8.0))
-                    .rounded(px(6.0))
+                    .id(("global-search-unified-scope", scope as usize))
                     .cursor_pointer()
-                    .when(active, |el| el.bg(active_bg))
-                    .flex()
-                    .items_center()
-                    .text_size(px(13.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(if active { text_pri } else { text_muted })
-                    .hover(move |s| if active { s } else { s.text_color(text_sec) })
+                    .px(px(9.0))
+                    .py(px(4.0))
+                    .rounded_full()
+                    .bg(if active {
+                        ob.surface_light()
+                    } else {
+                        ob.bg_control()
+                    })
+                    .text_size(px(11.5))
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if active {
+                        ob.text_on_light()
+                    } else {
+                        text_sec
+                    })
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            this.state.active_tab = tab;
-                            this.state.selected_index = 0;
+                            this.set_scope(scope);
                             cx.notify();
                         }),
                     )
-                    .child(tab.localized_label(&lang)),
-            );
-        }
+                    .child(scope.label(&lang))
+            }));
 
         let mut list_body = div()
             .id("global-search-results-scroll")
@@ -773,133 +847,140 @@ impl Render for GlobalSearchModal {
             .overflow_y_scroll()
             .p(px(6.0))
             .flex()
-            .flex_col();
+            .flex_col()
+            .gap(px(2.0));
 
-        let mut flat_idx = 0usize;
-        for (sec_idx, (sec_kind, items)) in sections.into_iter().enumerate() {
-            let header_h = if sec_idx == 0 {
-                GLOBAL_SEARCH_SECTION_HEIGHT_PX
-            } else {
-                GLOBAL_SEARCH_SPACED_SECTION_HEIGHT_PX
-            };
+        let visible_matches: Vec<_> = self.unified.results.iter().take(24).cloned().collect();
+        for (row_idx, matched) in visible_matches.iter().enumerate() {
+            let selected = row_idx == selected_idx;
+            let resolved_item = self
+                .unified
+                .resolve_global_search_item_for_entry(&matched.entry);
+            let leading = render_result_leading_visual(&resolved_item, text_muted, is_dark);
+            let snippet = snippet_around(&resolved_item.subtitle, &query_snapshot);
+            let title_el = render_highlighted_text(
+                &matched.entry.title,
+                &query_snapshot,
+                text_pri,
+                text_pri,
+                13.5,
+                FontWeight::MEDIUM,
+            );
+            let subtitle_el = (!snippet.is_empty()).then(|| {
+                render_highlighted_text(
+                    &snippet,
+                    &query_snapshot,
+                    text_muted,
+                    text_pri,
+                    12.5,
+                    FontWeight::NORMAL,
+                )
+            });
+            let slash_alias = matched.entry.slash_alias.clone();
+            let shortcut_hint = matched.entry.shortcut_hint.clone();
+            let badge = resolved_item.badge.clone();
+            let item_for_click = resolved_item;
+
             list_body = list_body.child(
                 div()
-                    .h(px(header_h))
+                    .id(SharedString::from(format!("global-search-row-{row_idx}")))
+                    .h(px(GLOBAL_SEARCH_RESULT_HEIGHT_PX))
+                    .flex_shrink_0()
+                    .w_full()
                     .px(px(8.0))
-                    .pb(px(4.0))
+                    .rounded(px(7.0))
+                    .cursor_pointer()
                     .flex()
-                    .items_end()
+                    .items_center()
                     .justify_between()
-                    .text_size(px(13.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(text_muted)
-                    .child(sec_kind.localized_label(&lang))
-                    .child(items.len().to_string()),
-            );
-            for item in items {
-                let row_idx = flat_idx;
-                let row_vm = row_vms.get(row_idx);
-                let selected = row_vm.map_or(row_idx == selected_idx, |vm| vm.selected);
-                let kbd_enter_visible = row_vm.map_or(selected, |vm| vm.kbd_enter_visible);
-                flat_idx += 1;
-                let leading = render_result_leading_visual(&item, text_muted, is_dark);
-                let snippet = snippet_around(&item.subtitle, &query_snapshot);
-                let title_el = render_highlighted_text(
-                    &item.title,
-                    &query_snapshot,
-                    text_pri,
-                    text_pri,
-                    14.0,
-                    FontWeight::MEDIUM,
-                );
-                let subtitle_el = (!snippet.is_empty()).then(|| {
-                    render_highlighted_text(
-                        &snippet,
-                        &query_snapshot,
-                        text_muted,
-                        text_pri,
-                        13.5,
-                        FontWeight::NORMAL,
+                    .gap(px(8.0))
+                    .when(selected, |el| el.bg(active_bg))
+                    .hover(move |s| if selected { s } else { s.bg(hover_bg) })
+                    .on_hover(cx.listener(move |this, hovered, _, cx| {
+                        if *hovered && this.unified.selected_index != row_idx {
+                            this.unified.selected_index = row_idx;
+                            this.state.selected_index = row_idx;
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.activate_item(item_for_click.clone(), cx);
+                        }),
                     )
-                });
-                let badge = item.badge.clone();
-                let item_for_click = item.clone();
-
-                list_body = list_body.child(
-                    div()
-                        .id(SharedString::from(format!("global-search-row-{row_idx}")))
-                        .h(px(GLOBAL_SEARCH_RESULT_HEIGHT_PX))
-                        .flex_shrink_0()
-                        .w_full()
-                        .px(px(8.0))
-                        .rounded(px(6.0))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .when(selected, |el| el.bg(active_bg))
-                        .hover(move |s| if selected { s } else { s.bg(hover_bg) })
-                        .on_hover(cx.listener(move |this, hovered, _, cx| {
-                            if *hovered && this.state.selected_index != row_idx {
-                                this.state.selected_index = row_idx;
-                                cx.notify();
-                            }
-                        }))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.activate_item(item_for_click.clone(), cx);
-                            }),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .overflow_hidden()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(leading)
-                                .child(
-                                    div()
-                                        .max_w(px(220.0))
-                                        .min_w(px(0.0))
-                                        .flex_shrink_0()
-                                        .overflow_hidden()
-                                        .flex()
-                                        .items_center()
-                                        .child(title_el),
-                                )
-                                .when_some(subtitle_el, |el, sub| el.child(sub)),
-                        )
-                        .when_some(badge, |el, b| {
-                            el.child(
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(leading)
+                            .child(
                                 div()
+                                    .max_w(px(240.0))
+                                    .min_w(px(0.0))
                                     .flex_shrink_0()
-                                    .text_size(px(12.5))
-                                    .text_color(text_muted)
-                                    .child(b),
-                            )
-                        })
-                        .when(kbd_enter_visible, |el| {
-                            el.child(
-                                div()
-                                    .h(px(20.0))
-                                    .px(px(5.0))
-                                    .rounded(px(4.0))
-                                    .bg(kbd_bg)
+                                    .overflow_hidden()
                                     .flex()
                                     .items_center()
-                                    .justify_center()
-                                    .text_size(px(11.0))
-                                    .text_color(text_muted)
-                                    .child("↵"),
+                                    .child(title_el),
                             )
-                        }),
-                );
-            }
+                            .when_some(slash_alias, |el, alias| {
+                                el.child(
+                                    div()
+                                        .px(px(6.0))
+                                        .py(px(1.5))
+                                        .rounded(px(5.0))
+                                        .bg(ob.bg_control())
+                                        .text_size(px(10.5))
+                                        .text_color(text_muted)
+                                        .child(alias),
+                                )
+                            })
+                            .when_some(subtitle_el, |el, sub| el.child(sub)),
+                    )
+                    .when_some(badge, |el, b| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(12.0))
+                                .text_color(text_muted)
+                                .child(b),
+                        )
+                    })
+                    .when_some(shortcut_hint, |el, hint| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(5.0))
+                                .bg(ob.bg_control())
+                                .text_size(px(11.0))
+                                .text_color(text_sec)
+                                .child(hint),
+                        )
+                    })
+                    .when(selected, |el| {
+                        el.child(
+                            div()
+                                .h(px(20.0))
+                                .px(px(5.0))
+                                .rounded(px(4.0))
+                                .bg(kbd_bg)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(11.0))
+                                .text_color(text_muted)
+                                .child("↵"),
+                        )
+                    }),
+            );
         }
 
         if let Some(remote_err) = self.state.remote_error.clone() {
@@ -956,7 +1037,7 @@ impl Render for GlobalSearchModal {
             );
         }
 
-        if self.state.is_plush_visible() || flat_idx == 0 {
+        if visible_matches.is_empty() {
             let empty_plush = self
                 .state
                 .plush
@@ -976,7 +1057,7 @@ impl Render for GlobalSearchModal {
                         div()
                             .text_size(px(14.0))
                             .text_color(text_muted)
-                            .child(tr_str(&lang, "未找到匹配结果", "No results found")),
+                            .child(tr_str(&lang, "无匹配结果", "No results found")),
                     ),
             );
         }
@@ -1000,11 +1081,15 @@ impl Render for GlobalSearchModal {
             crate::components::ui::SingleLineInputProps {
                 text: &query_snapshot,
                 preedit: (!preedit_snapshot.is_empty()).then_some(preedit_snapshot.as_str()),
-                placeholder: tr_str(&lang, "搜索", "Search"),
+                placeholder: tr_str(
+                    &lang,
+                    "搜索发布士会话、命令、文件、服务商与账单...",
+                    "Search Fabushi sessions, commands, files, providers, billing...",
+                ),
                 focused: true,
                 masked: false,
                 selected_all: self.selected_all,
-                font_size_px: 15.0,
+                font_size_px: 14.5,
                 text_color: text_pri,
                 placeholder_color: text_muted,
                 caret_color: text_pri,
@@ -1041,14 +1126,17 @@ impl Render for GlobalSearchModal {
                     .id("global-search-dialog-card")
                     .relative()
                     .w(px(card_w))
-                    .rounded(px(16.0))
+                    .rounded(px(14.0))
                     .bg(card_bg)
                     .border_1()
                     .border_color(ring)
                     .shadow(self.palette.popover_shadows())
                     .overflow_hidden()
                     .occlude()
-                    .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                    )
                     .flex()
                     .flex_col()
                     .child(ime_canvas)
@@ -1057,17 +1145,17 @@ impl Render for GlobalSearchModal {
                             .h(px(modal_layout.input_height_px))
                             .flex_shrink_0()
                             .w_full()
-                            .pl(px(16.0))
-                            .pr(px(8.0))
+                            .pl(px(14.0))
+                            .pr(px(12.0))
                             .border_b_1()
                             .border_color(divider)
                             .flex()
                             .items_center()
                             .gap(px(8.0))
                             .child(tg_icon_rgba(IconName::Search, 16.0, text_muted))
-                            .child(input_display)
-                            .child(tab_strip),
+                            .child(input_display),
                     )
+                    .child(scope_strip)
                     .child(list_body)
                     .child(
                         div()
@@ -1105,7 +1193,7 @@ impl Render for GlobalSearchModal {
                                     .items_center()
                                     .gap(px(5.0))
                                     .child(kbd_chip("Tab"))
-                                    .child(tr_str(&lang, "筛选", "Filter")),
+                                    .child(tr_str(&lang, "筛选", "Scope")),
                             )
                             .child(
                                 div()
@@ -1119,3 +1207,4 @@ impl Render for GlobalSearchModal {
             )
     }
 }
+

@@ -787,6 +787,8 @@ pub fn pick_ordered_bootstrap_candidates(
         SubscriptionKind::GitHubCopilot => 6,
         SubscriptionKind::Antigravity => 7,
         SubscriptionKind::GrokSuperGrok => 8,
+        SubscriptionKind::FabushiCloud => 9,
+        SubscriptionKind::OpenCodeGo => 10,
     });
     active
 }

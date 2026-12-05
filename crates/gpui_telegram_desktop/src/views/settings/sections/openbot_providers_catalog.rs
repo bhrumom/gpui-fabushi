@@ -20,8 +20,29 @@ pub struct OpenBotBuiltInProviderDef {
     pub default_models: &'static [&'static str],
 }
 
-/// All 17 built-in OpenBot providers in exact OpenBot ordering.
+/// All 18 built-in providers led by first-party Fabushi Cloud / Go, followed by external providers.
 pub const OPENBOT_BUILTIN_PROVIDERS: &[OpenBotBuiltInProviderDef] = &[
+    OpenBotBuiltInProviderDef {
+        id: "fabushi",
+        display_name: "Fabushi Cloud / Go",
+        icon_key: "fabushi",
+        cli_name: "Fabushi Cloud",
+        requires_download: false,
+        supports_oauth_accounts: true,
+        supports_api_key: true,
+        subscription_kind_hint: Some("fabushi_cloud"),
+        default_api_base_url: None,
+        default_api_mode: "chat_completions",
+        key_console_url: None,
+        description_zh: "发布士官方订阅与云端额度，免配置即开即用",
+        description_en: "First-party Fabushi Cloud & Go subscription — zero setup, ready out of the box",
+        default_models: &[
+            "gpt-5.4",
+            "claude-sonnet-4-6",
+            "gemini-2.5-pro",
+            "deepseek-chat",
+        ],
+    },
     OpenBotBuiltInProviderDef {
         id: "codex",
         display_name: "ChatGPT",
@@ -34,8 +55,8 @@ pub const OPENBOT_BUILTIN_PROVIDERS: &[OpenBotBuiltInProviderDef] = &[
         default_api_base_url: Some("https://api.openai.com/v1"),
         default_api_mode: "codex_responses",
         key_console_url: Some("https://platform.openai.com/api-keys"),
-        description_zh: "使用 ChatGPT Plus / Pro 订阅或 OpenAI API 密钥",
-        description_en: "Sign in with ChatGPT Plus / Pro or add an OpenAI API key",
+        description_zh: "通过内置连接窗口登录 ChatGPT Plus / Pro 订阅或配置 OpenAI API 密钥",
+        description_en: "Connect ChatGPT Plus / Pro via native OAuth or add an OpenAI API key",
         default_models: &[
             "gpt-6-luna",
             "gpt-5.4",
@@ -59,8 +80,8 @@ pub const OPENBOT_BUILTIN_PROVIDERS: &[OpenBotBuiltInProviderDef] = &[
         default_api_base_url: Some("https://api.anthropic.com/v1"),
         default_api_mode: "anthropic_messages",
         key_console_url: Some("https://console.anthropic.com/settings/keys"),
-        description_zh: "使用 Claude 订阅或 Anthropic API 密钥",
-        description_en: "Sign in with Claude or add an Anthropic API key",
+        description_zh: "通过内置连接窗口登录 Claude Pro / Max 订阅或配置 Anthropic API 密钥",
+        description_en: "Connect Claude Pro / Max via native OAuth or add an Anthropic API key",
         default_models: &[
             "claude-sonnet-4-6",
             "claude-opus-4-6",
@@ -80,24 +101,24 @@ pub const OPENBOT_BUILTIN_PROVIDERS: &[OpenBotBuiltInProviderDef] = &[
         default_api_base_url: Some("https://api.x.ai/v1"),
         default_api_mode: "chat_completions",
         key_console_url: Some("https://console.x.ai"),
-        description_zh: "下载 Grok CLI 运行时后登录 SuperGrok 或配置 xAI API 密钥",
-        description_en: "Download Grok CLI to sign in or configure an xAI API key",
+        description_zh: "通过内置设备码授权连接 SuperGrok 外部账号或配置 xAI API 密钥",
+        description_en: "Connect SuperGrok via native Device Flow or configure an xAI API key",
         default_models: &["grok-4.7", "grok-4", "grok-3", "grok-3-mini"],
     },
     OpenBotBuiltInProviderDef {
         id: "opencode",
         display_name: "OpenCode",
         icon_key: "opencode",
-        cli_name: "OpenCode CLI",
+        cli_name: "OpenCode",
         requires_download: true,
-        supports_oauth_accounts: false,
+        supports_oauth_accounts: true,
         supports_api_key: true,
-        subscription_kind_hint: None,
+        subscription_kind_hint: Some("opencode_go"),
         default_api_base_url: Some("https://opencode.ai/zen/v1"),
         default_api_mode: "chat_completions",
         key_console_url: Some("https://opencode.ai"),
-        description_zh: "免费模型与 OpenCode Go 密钥，下载运行时即可使用",
-        description_en: "Free models and OpenCode Go key with managed CLI runtime",
+        description_zh: "连接外部 OpenCode / OpenCode Go 订阅账号或配置 API 密钥",
+        description_en: "Link an external OpenCode / OpenCode Go account or API key",
         default_models: &["opencode/big-pickle", "opencode/gpt-5"],
     },
     OpenBotBuiltInProviderDef {
@@ -112,8 +133,8 @@ pub const OPENBOT_BUILTIN_PROVIDERS: &[OpenBotBuiltInProviderDef] = &[
         default_api_base_url: Some("https://generativelanguage.googleapis.com/v1beta"),
         default_api_mode: "gemini_generate_content",
         key_console_url: Some("https://aistudio.google.com/apikey"),
-        description_zh: "Google AI Pro / Ultra 订阅或 Gemini API 密钥",
-        description_en: "Google AI Pro / Ultra subscription or Gemini API key",
+        description_zh: "通过内置 OAuth 连接 Google AI Pro / Ultra / Vertex 或配置 Gemini API 密钥",
+        description_en: "Connect Google AI Pro / Ultra / Vertex via native OAuth or Gemini API key",
         default_models: &[
             "gemini-2.5-pro",
             "gemini-2.5-flash",
@@ -132,8 +153,8 @@ pub const OPENBOT_BUILTIN_PROVIDERS: &[OpenBotBuiltInProviderDef] = &[
         default_api_base_url: None,
         default_api_mode: "chat_completions",
         key_console_url: Some("https://cursor.com/settings"),
-        description_zh: "下载 Cursor CLI 运行时以连接 Cursor 订阅或 API 密钥",
-        description_en: "Download Cursor CLI runtime to use your Cursor plan or API key",
+        description_zh: "连接 Cursor 外部订阅账号或配置 API 密钥",
+        description_en: "Connect your Cursor subscription or API key",
         default_models: &["auto", "claude-sonnet-4-6", "gpt-5"],
     },
     OpenBotBuiltInProviderDef {
@@ -148,8 +169,8 @@ pub const OPENBOT_BUILTIN_PROVIDERS: &[OpenBotBuiltInProviderDef] = &[
         default_api_base_url: None,
         default_api_mode: "chat_completions",
         key_console_url: Some("https://app.cline.bot"),
-        description_zh: "下载 Cline CLI 运行时以使用 Cline 免费模型与账号",
-        description_en: "Download Cline CLI runtime for Cline account and free models",
+        description_zh: "连接 Cline 外部账号或免费模型",
+        description_en: "Connect your Cline account or free models",
         default_models: &["cline/default"],
     },
     OpenBotBuiltInProviderDef {
@@ -222,14 +243,14 @@ pub const OPENBOT_BUILTIN_PROVIDERS: &[OpenBotBuiltInProviderDef] = &[
         icon_key: "openrouter",
         cli_name: "OpenRouter API",
         requires_download: false,
-        supports_oauth_accounts: false,
+        supports_oauth_accounts: true,
         supports_api_key: true,
         subscription_kind_hint: None,
         default_api_base_url: Some("https://openrouter.ai/api/v1"),
         default_api_mode: "chat_completions",
         key_console_url: Some("https://openrouter.ai/keys"),
-        description_zh: "通过单一 OpenRouter API 密钥访问上百款主流模型",
-        description_en: "Access 100+ models with a single OpenRouter API key",
+        description_zh: "通过内置 OAuth 或 OpenRouter API 密钥访问上百款主流模型",
+        description_en: "Connect via native OAuth or OpenRouter API key for 100+ models",
         default_models: &[
             "openai/gpt-5",
             "anthropic/claude-sonnet-4-6",
@@ -264,9 +285,9 @@ pub const OPENBOT_BUILTIN_PROVIDERS: &[OpenBotBuiltInProviderDef] = &[
         subscription_kind_hint: None,
         default_api_base_url: Some("https://api.moonshot.cn/v1"),
         default_api_mode: "chat_completions",
-        key_console_url: Some("https://platform.moonshot.cn/console/api-keys"),
-        description_zh: "下载 Kimi CLI 运行时或配置 Moonshot API 密钥",
-        description_en: "Download Kimi CLI runtime or add a Moonshot API key",
+        key_console_url: Some("https://platform.moonshot.cn/console/api_keys"),
+        description_zh: "连接 Kimi 账号或配置 Moonshot API 密钥",
+        description_en: "Connect your Kimi account or add a Moonshot API key",
         default_models: &["kimi-k2-0905-preview", "kimi-k2-thinking"],
     },
     OpenBotBuiltInProviderDef {
@@ -297,8 +318,8 @@ pub const OPENBOT_BUILTIN_PROVIDERS: &[OpenBotBuiltInProviderDef] = &[
         default_api_base_url: None,
         default_api_mode: "chat_completions",
         key_console_url: None,
-        description_zh: "下载 GitHub Copilot CLI 并使用 GitHub 账号授权",
-        description_en: "Download Copilot CLI and authorize with GitHub",
+        description_zh: "通过内置设备码授权连接 GitHub Copilot 外部订阅",
+        description_en: "Connect GitHub Copilot via native GitHub Device Flow",
         default_models: &["gpt-4.1", "gpt-4o", "claude-sonnet-4-5"],
     },
     OpenBotBuiltInProviderDef {
@@ -313,23 +334,29 @@ pub const OPENBOT_BUILTIN_PROVIDERS: &[OpenBotBuiltInProviderDef] = &[
         default_api_base_url: Some("https://api.mistral.ai/v1"),
         default_api_mode: "chat_completions",
         key_console_url: Some("https://console.mistral.ai/api-keys"),
-        description_zh: "下载 Mistral Vibe CLI 运行时或配置 Mistral API 密钥",
-        description_en: "Download Mistral CLI runtime or configure a Mistral API key",
+        description_zh: "连接 Mistral 账号或配置 Mistral API 密钥",
+        description_en: "Connect Mistral or configure a Mistral API key",
         default_models: &["mistral-large-latest", "codestral-latest", "devstral-medium"],
     },
 ];
 
-/// Maps any subscription ID, kind, or provider key to its canonical OpenBot built-in provider ID.
+/// Maps any subscription ID, kind, integration ID, or provider key to its canonical built-in provider ID.
 pub fn canonical_builtin_provider_id(kind_or_id: &str) -> Option<&'static str> {
     let lower = kind_or_id.trim().to_ascii_lowercase();
     let head = lower.split(':').next().unwrap_or(lower.as_str());
     match head {
-        "codex" | "codex_acct" | "codex_chatgpt" | "chatgpt" | "magpie_codex" => Some("codex"),
-        "claude" | "claude_acct" | "claude_code" => Some("claude"),
-        "grok" | "grok_acct" | "grok_supergrok" => Some("grok"),
-        "opencode" => Some("opencode"),
+        "fabushi" | "fabushi_cloud" | "fabushi-cloud" | "fabushi_go" | "fabushi-go" => {
+            Some("fabushi")
+        }
+        "codex" | "codex_acct" | "codex_chatgpt" | "chatgpt" | "openai" | "magpie_codex" => {
+            Some("codex")
+        }
+        "claude" | "claude_acct" | "claude_code" | "claude-agent" | "anthropic" => Some("claude"),
+        "grok" | "grok_acct" | "grok_supergrok" | "supergrok" | "xai" => Some("grok"),
+        "opencode" | "opencode-go" | "opencode_go" => Some("opencode"),
         "antigravity" | "antigravity_acct" | "gemini" | "gemini_acct" | "gemini_code_assist"
-        | "google_vertex" | "google-vertex" | "magpie_gemini" => Some("antigravity"),
+        | "google_vertex" | "google-vertex" | "google-ai-plan" | "google_ai_plan"
+        | "magpie_gemini" => Some("antigravity"),
         "cursor" | "cursor_cli" => Some("cursor"),
         "cline" => Some("cline"),
         "pi" => Some("pi"),
@@ -340,7 +367,7 @@ pub fn canonical_builtin_provider_id(kind_or_id: &str) -> Option<&'static str> {
         "hermes" | "local_hermes" => Some("hermes"),
         "kimi" | "moonshot" => Some("kimi"),
         "devin" => Some("devin"),
-        "copilot" | "github_copilot" => Some("copilot"),
+        "copilot" | "github_copilot" | "github-copilot" => Some("copilot"),
         "mistral" => Some("mistral"),
         _ => None,
     }

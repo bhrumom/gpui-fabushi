@@ -8,6 +8,164 @@ use crate::views::settings::settings_theme_ui::{
 };
 use crate::views::settings::settings_type::SettingsSectionType;
 
+/// Duration of the Settings rail search highlight reveal flash in milliseconds.
+pub const SETTINGS_REVEAL_FLASH_MS: u64 = 1_800;
+
+/// Active reveal flash highlight target triggered when jumping from Settings search.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingsRevealFlash {
+    pub entry_id: String,
+    pub section: SettingsSectionType,
+    pub started_at_ms: u64,
+    pub flash_until_ms: u64,
+}
+
+impl SettingsRevealFlash {
+    /// Creates a reveal flash window lasting `SETTINGS_REVEAL_FLASH_MS` (`1_800` ms).
+    pub fn new(
+        entry_id: impl Into<String>,
+        section: SettingsSectionType,
+        now_ms: u64,
+    ) -> Self {
+        Self {
+            entry_id: entry_id.into(),
+            section,
+            started_at_ms: now_ms,
+            flash_until_ms: now_ms.saturating_add(SETTINGS_REVEAL_FLASH_MS),
+        }
+    }
+
+    /// Returns `true` while the reveal flash highlight is active at `now_ms`.
+    pub const fn is_active(&self, now_ms: u64) -> bool {
+        now_ms < self.flash_until_ms
+    }
+}
+
+/// Offline / remote-unavailable state displayed instead of a blank Settings panel (`OC-F35`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingsServerUnavailableState {
+    pub endpoint: String,
+    pub reason: String,
+    pub retry_count: u32,
+    pub is_retrying: bool,
+}
+
+impl SettingsServerUnavailableState {
+    pub fn new(endpoint: impl Into<String>, reason: impl Into<String>) -> Self {
+        Self {
+            endpoint: endpoint.into(),
+            reason: reason.into(),
+            retry_count: 0,
+            is_retrying: false,
+        }
+    }
+}
+
+/// Standalone fallback panel rendered when a remote Fabushi settings endpoint is unreachable.
+pub struct SettingsServerUnavailable {
+    pub state: SettingsServerUnavailableState,
+    pub palette: TdesktopThemePalette,
+    pub language_id: String,
+}
+
+impl SettingsServerUnavailable {
+    pub fn new(
+        endpoint: impl Into<String>,
+        reason: impl Into<String>,
+        palette: TdesktopThemePalette,
+        language_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            state: SettingsServerUnavailableState::new(endpoint, reason),
+            palette,
+            language_id: language_id.into(),
+        }
+    }
+}
+
+/// Renders the remote-unavailable Settings fallback card with an actionable `Retry` button.
+pub fn render_settings_server_unavailable<V: 'static>(
+    state: &SettingsServerUnavailableState,
+    pal: TdesktopThemePalette,
+    lang: &str,
+    cx: &mut Context<V>,
+    on_retry: impl Fn(&mut V, &mut Context<V>) + 'static,
+) -> AnyElement {
+    let ob = pal.openbot_palette();
+    let reason = if state.reason.trim().is_empty() {
+        tr_str(
+            lang,
+            "无法连接发布士服务，请检查网络后重试。",
+            "Fabushi server is temporarily unreachable. Please check your connection and retry.",
+        )
+        .to_string()
+    } else {
+        state.reason.clone()
+    };
+    settings_card(pal)
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ob.text_primary())
+                        .child(tr_str(
+                            lang,
+                            "远程设置服务暂不可用",
+                            "Settings Server Unavailable",
+                        )),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(ob.text_muted())
+                        .child(reason),
+                )
+                .when(!state.endpoint.trim().is_empty(), |el| {
+                    el.child(
+                        div()
+                            .text_xs()
+                            .text_color(ob.text_secondary())
+                            .child(state.endpoint.clone()),
+                    )
+                })
+                .child(
+                    div()
+                        .pt(px(4.0))
+                        .flex()
+                        .items_center()
+                        .child(
+                            div()
+                                .id("settings-server-unavailable-retry-btn")
+                                .cursor_pointer()
+                                .px(px(12.0))
+                                .py(px(6.0))
+                                .rounded(px(8.0))
+                                .bg(ob.surface_light())
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ob.text_on_light())
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        on_retry(this, cx);
+                                    }),
+                                )
+                                .child(if state.is_retrying {
+                                    tr_str(lang, "正在重试...", "Retrying...")
+                                } else {
+                                    tr_str(lang, "重试", "Retry")
+                                }),
+                        ),
+                ),
+        )
+        .into_any_element()
+}
+
 #[derive(Debug, Clone)]
 pub struct SearchResultItem {
     pub id: String,
@@ -28,6 +186,8 @@ pub struct SettingsSearch {
     pub palette: TdesktopThemePalette,
     pub language_id: String,
     pub pending_selected_section: Option<SettingsSectionType>,
+    pub reveal_flash: Option<SettingsRevealFlash>,
+    pub server_unavailable: Option<SettingsServerUnavailableState>,
 }
 
 impl SettingsSearch {
@@ -43,6 +203,8 @@ impl SettingsSearch {
             palette: TdesktopThemePalette::build_openbot(TdesktopThemeMode::Night, 0, 14, 12),
             language_id: "en".into(),
             pending_selected_section: None,
+            reveal_flash: None,
+            server_unavailable: None,
         }
     }
 
@@ -63,13 +225,77 @@ impl SettingsSearch {
     pub fn set_palette(&mut self, palette: TdesktopThemePalette) { self.palette = palette; }
     pub fn set_language(&mut self, language_id: impl Into<String>) { self.language_id = language_id.into(); }
     pub fn take_selected_section(&mut self) -> Option<SettingsSectionType> { self.pending_selected_section.take() }
+    pub fn search_query(&self) -> &str { self.query.as_str() }
+
+    /// Filters settings by `query`, clearing any stale reveal flash when no entries match.
+    pub fn filter_settings(&mut self, query: &str) -> &[SearchResultItem] {
+        self.set_query(query);
+        &self.results
+    }
+
+    /// Triggers a `1_800` ms highlight reveal flash on the selected settings entry.
+    pub fn trigger_reveal_flash(
+        &mut self,
+        entry_id: impl Into<String>,
+        section: SettingsSectionType,
+        now_ms: u64,
+    ) {
+        self.reveal_flash = Some(SettingsRevealFlash::new(entry_id, section, now_ms));
+    }
+
+    /// Clears any active reveal flash immediately.
+    pub fn clear_reveal_flash(&mut self) {
+        self.reveal_flash = None;
+    }
+
+    /// Returns `true` iff `entry_id` is currently highlighted by an active reveal flash.
+    pub fn is_entry_flashing(&self, entry_id: &str, now_ms: u64) -> bool {
+        self.reveal_flash
+            .as_ref()
+            .is_some_and(|flash| flash.entry_id == entry_id && flash.is_active(now_ms))
+    }
+
+    /// Expires the reveal flash once `now_ms >= flash_until_ms`.
+    pub fn tick_reveal_flash(&mut self, now_ms: u64) -> bool {
+        if let Some(ref flash) = self.reveal_flash {
+            if !flash.is_active(now_ms) {
+                self.reveal_flash = None;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Marks the remote settings server as unavailable so a Retry panel renders instead of a blank view.
+    pub fn set_server_unavailable(
+        &mut self,
+        endpoint: impl Into<String>,
+        reason: impl Into<String>,
+    ) {
+        self.server_unavailable = Some(SettingsServerUnavailableState::new(endpoint, reason));
+    }
+
+    /// Clears the remote-unavailable banner after reconnection succeeds.
+    pub fn clear_server_unavailable(&mut self) {
+        self.server_unavailable = None;
+    }
+
+    /// Handles the `Retry` action on the `SettingsServerUnavailable` fallback panel.
+    pub fn on_retry(&mut self) -> bool {
+        if let Some(ref mut st) = self.server_unavailable {
+            st.retry_count = st.retry_count.saturating_add(1);
+            st.is_retrying = true;
+            return true;
+        }
+        false
+    }
 
     pub fn init_search_index(&mut self) {
-        let rows: [(&str, &str, SettingsSectionType, &str, &[&str]); 24] = [
+        let rows: [(&str, &str, SettingsSectionType, &str, &[&str]); 23] = [
             ("ai_providers_magpie", "Providers", SettingsSectionType::AiProviders, "Settings > Providers", &["ai", "magpie", "provider", "providers", "subscription", "model", "api", "key", "deepseek", "kimi", "moonshot", "zhipu", "glm", "qwen", "openai", "chatgpt", "anthropic", "claude", "gemini", "grok", "opencode", "cursor", "cline", "ollama", "codex", "masking", "routing", "服务商", "供应商", "模型", "订阅", "密钥", "脱敏", "路由"]),
             ("browser_settings", "Browser", SettingsSectionType::Browser, "Settings > Browser", &["browser", "chromium", "cef", "engine", "cookies", "import", "history", "permissions", "search", "links", "浏览器", "引擎", "导入", "历史", "权限", "搜索引擎", "链接"]),
             ("account_name", "Edit Name", SettingsSectionType::Information, "Account > Edit Profile", &["first", "last", "name", "profile", "编辑资料", "姓名", "昵称", "个人资料", "手机号", "phone"]),
-            ("account_username", "Username", SettingsSectionType::Information, "Account > Edit Profile", &["username", "handle", "t.me", "用户名", "账号"]),
+            ("account_username", "Username", SettingsSectionType::Information, "Account > Edit Profile", &["username", "handle", "用户名", "账号"]),
             ("account_bio", "Bio", SettingsSectionType::Information, "Account > Edit Profile", &["bio", "about", "status", "简介", "签名", "个人简介"]),
             ("notif_sounds", "Notifications & Sounds", SettingsSectionType::Notifications, "Settings > Notifications", &["sound", "alert", "ringtone", "quiet", "badge", "通知", "声音", "消息提醒", "免打扰", "角标"]),
             ("privacy_2fa", "Two-Step Verification", SettingsSectionType::PrivacySecurity, "Settings > Privacy", &["password", "2fa", "security", "cloud", "privacy", "隐私", "安全", "两步验证", "云密码"]),
@@ -85,8 +311,7 @@ impl SettingsSearch {
             ("storage_cache", "Local Storage & Cache", SettingsSectionType::LocalStorage, "Settings > Advanced > Storage", &["cache", "storage", "disk", "clear", "本地存储", "缓存", "清理", "磁盘空间"]),
             ("power_saving", "Power Saving & Battery", SettingsSectionType::PowerSaving, "Settings > Advanced > Power Saving", &["power", "battery", "autoplay", "animation", "省电", "电池", "自动播放", "动画"]),
             ("shortcuts_keys", "Keyboard Shortcuts", SettingsSectionType::Shortcuts, "Settings > Shortcuts", &["shortcut", "hotkey", "keyboard", "快捷键", "热键", "键盘"]),
-            ("stars_balance", "Stars Balance", SettingsSectionType::Credits, "Settings > Stars", &["stars", "credits", "balance", "topup", "wallet", "星币", "余额", "充值", "钱包"]),
-            ("premium_features", "Premium", SettingsSectionType::Premium, "Settings > Premium", &["premium", "4gb", "speed", "subscription", "会员", "高级会员", "订阅", "特权"]),
+            ("fabushi_billing", "Subscription & Billing", SettingsSectionType::Billing, "Account > Subscription & Billing", &["billing", "premium", "subscription", "plans", "go", "go plus", "go teams", "credits", "balance", "topup", "wallet", "invoice", "receipt", "api key", "fb_sk", "budget", "redeem", "auto-recharge", "extra usage", "stars", "订阅", "账单", "会员", "高级会员", "额度", "余额", "充值", "钱包", "发票", "密钥", "预算", "兑换码", "星币"]),
             ("calls_device", "Call Audio & Video Settings", SettingsSectionType::Calls, "Settings > Calls", &["microphone", "mic", "speakers", "camera", "volume", "p2p", "通话", "音视频", "麦克风", "扬声器", "摄像头"]),
             ("business_tools", "Business Tools", SettingsSectionType::Business, "Settings > Business", &["business", "hours", "greeting", "quick reply", "商业", "企业", "快捷回复", "营业时间"]),
             ("lang_picker", "Language", SettingsSectionType::Language, "Settings > Language", &["language", "english", "chinese", "locale", "语言", "中文", "英文", "多语言"]),
@@ -124,8 +349,7 @@ impl SettingsSearch {
             "storage_cache" => ("本地存储与缓存清理", "设置 > 高级设置 > 本地存储"),
             "power_saving" => ("省电模式与动画控制", "设置 > 高级设置 > 省电模式"),
             "shortcuts_keys" => ("键盘快捷键", "设置 > 快捷键"),
-            "stars_balance" => ("星币余额与充值", "设置 > 星币"),
-            "premium_features" => ("高级会员 (Premium)", "设置 > 高级会员"),
+            "fabushi_billing" => ("订阅与账单", "账号 > 订阅与账单"),
             "calls_device" => ("音视频通话与设备设置", "设置 > 通话设置"),
             "business_tools" => ("商业版工具", "设置 > 商业版"),
             "lang_picker" => ("界面语言 (Language)", "设置 > 语言"),
@@ -144,13 +368,17 @@ impl SettingsSearch {
 
     pub fn handle_key_input(&mut self, key: &str) {
         if key == "backspace" { self.query.pop(); }
-        else if key == "escape" { self.query.clear(); }
+        else if key == "escape" {
+            self.query.clear();
+            self.reveal_flash = None;
+        }
         else if key == "down" { self.select_next(); return; }
         else if key == "up" { self.select_prev(); return; }
         else if key == "enter" {
             if let Some(sel) = self.selected_entry().cloned() {
                 self.pending_selected_section = Some(sel.section);
                 self.bump_recent_entry(&sel.id);
+                self.trigger_reveal_flash(sel.id, sel.section, 0);
             }
             return;
         } else if key.chars().count() == 1 { self.query.push_str(key); }
@@ -188,6 +416,13 @@ impl SettingsSearch {
             scored.sort_by_key(|(rank, idx, _)| (*rank, *idx));
             scored.into_iter().map(|(_, _, item)| item).collect()
         };
+        if self.results.is_empty() {
+            self.reveal_flash = None;
+        } else if let Some(ref flash) = self.reveal_flash {
+            if !self.results.iter().any(|r| r.id == flash.entry_id) {
+                self.reveal_flash = None;
+            }
+        }
         self.selected_index = 0;
     }
 
@@ -219,6 +454,22 @@ impl Render for SettingsSearch {
         let query_empty = self.query.is_empty();
         let hover_row = ob.hover();
         let hover_chip = ob.bg_control_hover();
+        let flashed_entry_id = self.reveal_flash.as_ref().map(|f| f.entry_id.clone());
+
+        if let Some(unavailable) = self.server_unavailable.clone() {
+            return settings_container(pal)
+                .child(render_settings_server_unavailable(
+                    &unavailable,
+                    pal,
+                    &lang,
+                    cx,
+                    |this, cx| {
+                        this.on_retry();
+                        cx.notify();
+                    },
+                ))
+                .into_any_element();
+        }
 
         settings_container(pal)
             .child(
@@ -265,6 +516,7 @@ impl Render for SettingsSearch {
                                     MouseButton::Left,
                                     cx.listener(|this, _, _, cx| {
                                         this.set_query("");
+                                        this.clear_reveal_flash();
                                         cx.notify();
                                     }),
                                 )
@@ -284,7 +536,7 @@ impl Render for SettingsSearch {
                             ("privacy", tr_str(&lang, "隐私", "privacy")),
                             ("theme", tr_str(&lang, "主题", "theme")),
                             ("storage", tr_str(&lang, "存储", "storage")),
-                            ("stars", tr_str(&lang, "星币", "stars")),
+                            ("billing", tr_str(&lang, "订阅与账单", "billing")),
                             ("mic", tr_str(&lang, "通话", "mic")),
                             ("language", tr_str(&lang, "语言", "language")),
                         ]
@@ -340,7 +592,7 @@ impl Render for SettingsSearch {
             .child(if self.results.is_empty() {
                 settings_empty_state(
                     IconName::Search,
-                    tr_str(&lang, "未找到匹配设置", "No matching settings found."),
+                    tr_str(&lang, "无匹配设置项", "No matching settings found."),
                     pal,
                 )
                 .into_any_element()
@@ -348,6 +600,7 @@ impl Render for SettingsSearch {
                 settings_card(pal)
                     .children(self.results.iter().enumerate().map(|(idx, res)| {
                         let is_sel = idx == sel_idx;
+                        let is_flashing = flashed_entry_id.as_deref() == Some(res.id.as_str());
                         let sec = res.section;
                         let rid = res.id.clone();
                         let (disp_title, disp_sub) = Self::localized_labels(res, &lang);
@@ -359,6 +612,14 @@ impl Render for SettingsSearch {
                             .py(px(8.0))
                             .rounded(px(8.0))
                             .when(is_sel, |el| el.bg(ob.bg_control_hover()))
+                            .when(is_flashing, |el| {
+                                el.border_1()
+                                    .border_color(TdesktopThemePalette::rgba_with_alpha(
+                                        pal.accent,
+                                        0.75,
+                                    ))
+                                    .bg(TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.14))
+                            })
                             .hover(move |s| s.bg(hover_row))
                             .cursor_pointer()
                             .on_mouse_down(
@@ -367,6 +628,7 @@ impl Render for SettingsSearch {
                                     this.selected_index = idx;
                                     this.pending_selected_section = Some(sec);
                                     this.bump_recent_entry(&rid);
+                                    this.trigger_reveal_flash(rid.clone(), sec, 0);
                                     cx.notify();
                                 }),
                             )
@@ -389,3 +651,43 @@ impl Render for SettingsSearch {
             .into_any_element()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[std::prelude::v1::test]
+    fn reveal_flash_highlights_for_1800ms_and_clears_on_no_match() {
+        let mut search = SettingsSearch::with_default_entries();
+        let hits = search.filter_settings("theme");
+        assert!(!hits.is_empty());
+        let first_id = hits[0].id.clone();
+        let first_sec = hits[0].section;
+
+        search.trigger_reveal_flash(first_id.clone(), first_sec, 10_000);
+        assert!(search.is_entry_flashing(&first_id, 10_500));
+        assert!(search.is_entry_flashing(&first_id, 11_799));
+        assert!(!search.is_entry_flashing(&first_id, 11_800));
+
+        // No-match query MUST clear any stale reveal flash cleanly.
+        search.trigger_reveal_flash(first_id.clone(), first_sec, 10_000);
+        assert!(search.reveal_flash.is_some());
+        let empty = search.filter_settings("zzz_no_such_setting_xyz");
+        assert!(empty.is_empty());
+        assert!(search.reveal_flash.is_none());
+    }
+
+    #[std::prelude::v1::test]
+    fn server_unavailable_state_tracks_retry_cleanly() {
+        let mut search = SettingsSearch::with_default_entries();
+        search.set_server_unavailable("https://api.fabushi.local/settings", "connection refused");
+        assert!(search.server_unavailable.is_some());
+        assert!(search.on_retry());
+        let st = search.server_unavailable.as_ref().expect("unavailable state");
+        assert_eq!(st.retry_count, 1);
+        assert!(st.is_retrying);
+        search.clear_server_unavailable();
+        assert!(search.server_unavailable.is_none());
+    }
+}
+

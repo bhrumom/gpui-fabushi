@@ -11,10 +11,12 @@ pub mod api_features;
 pub mod api_marketplace;
 pub mod api_miniapps;
 pub mod api_user_vault;
+pub mod billing_client;
 pub mod hermes_client;
 pub mod http_client;
 pub mod http_client_m2_parity;
 pub mod http_helpers;
+pub mod integrations_client;
 pub mod m2_dtos;
 pub mod orca_client;
 pub mod proxy;
@@ -175,6 +177,39 @@ pub use gpui_telegram_proto::automation_apps::{
     ListAutomationAppsResponse, ListInstalledAutomationAppsResponse, PublishAutomationAppRequest,
     RecordAutomationRunRequest, RecordAutomationRunResponse, UninstallAutomationAppResponse,
     AUTOMATION_APP_SCHEMA_VERSION_V1,
+};
+pub use billing_client::{
+    ApiKeysListResponse, ApiWireError, AutoRechargeResponse, BillingClient, BillingClientError,
+    BillingModelCatalogEntry, BillingPlansCatalogResponse, BudgetsListResponse,
+    ByokCustomCostRequest, ByokProvidersListResponse, CancelSubscriptionRequest,
+    CancelSubscriptionResponse, CreateApiKeyRequest, CreateBudgetRequest, DeleteBudgetResponse,
+    DeleteByokProviderResponse, ExtraUsageRequest, ExtraUsageResponse, GoUsageResponse,
+    JwkEcPublicKeyDto, JwksDocumentDto, PatchBudgetRequest, PaySubscriptionWithCreditRequest,
+    PayWithCreditResponse, PriorityLaneDispatcher, RevokeApiKeyResponse, UpsertByokProviderRequest,
+    UsageExportJsonResponse, VerifyIapRequest, VerifyIapResponse, DEFAULT_API_TIMEOUT_SECS,
+    DEFAULT_MAX_CONCURRENT_REQUESTS, HEADER_OPENCODE_ORG_ID,
+};
+pub use gpui_telegram_proto::billing::{
+    ApiKeyAccountKind, ApiKeyPermissionLevel, ApiKeyResourceScope, AutoRechargeRule,
+    BillingInvoice, BillingPaymentRail, BillingPlanId, BillingPortalResponse, BillingSource,
+    BillingSubscriptionInfo, BillingSummary, BillingUsageExportRow, BudgetAudienceType,
+    BudgetCoverage, BudgetPer, BudgetPolicy, BudgetScope, BudgetUsageSummary, CheckoutRequest,
+    CheckoutResponse, GoAllowanceWindow, GoAllowanceWindows, OpenCodeTokenBreakdown,
+    OpenCodeUsageDetail, PlanCatalogEntry, RedeemCodeRequest, RedeemCodeResponse, ScopedApiKey,
+    UsageCostEnvelope, UsageLimitsInfo, UsageWorkspaceInfo, WorkspaceByokProvider,
+};
+pub use integrations_client::{
+    AttemptStateDto, AttemptTimeDto, CommandAttemptStatusResponse, CompleteOAuthRequest,
+    ConnectExternalRequest, ConnectKeyRequest, CreateCredentialRequest, CredentialSummaryDto,
+    CredentialValueDto, CredentialsExportPayloadDto, DeleteCredentialResponse,
+    ExportedCredentialRecordDto, ImportCredentialsResponse, IntegrationConnectMethod,
+    IntegrationConnectMethodKind, IntegrationConnectionDto, IntegrationConnectionKind,
+    IntegrationFormField, IntegrationFormFieldType, IntegrationFormOption,
+    IntegrationFormPredicate, IntegrationOAuthMode, IntegrationViewDto, IntegrationsClient,
+    IntegrationsClientError, ListCredentialsResponse, ListIntegrationsResponse,
+    OAuthAttemptStatusResponse, PatchCredentialRequest, RegisterWellKnownRequest,
+    RegisterWellKnownResponse, RevokeReportDto, StartCommandRequest, StartOAuthRequest,
+    StartOAuthResponse,
 };
 pub use m2_dtos::*;
 pub use orca_client::{OrcaClient, OrcaClientError};

@@ -5661,7 +5661,7 @@ impl BrowserWorkspace {
         cx: &mut Context<Self>,
     ) {
         let Some(client) = self.client.clone() else {
-            self.store.publish_error = Some("TelegramClient is not attached".to_string());
+            self.store.publish_error = Some("Fabushi client is not attached".to_string());
             cx.notify();
             return;
         };
@@ -5803,7 +5803,7 @@ impl BrowserWorkspace {
 
     pub fn install_store_app(&mut self, app_id: &str, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
-            self.store.store_error = Some("TelegramClient is not attached".to_string());
+            self.store.store_error = Some("Fabushi client is not attached".to_string());
             cx.notify();
             return;
         };

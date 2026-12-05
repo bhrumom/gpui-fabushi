@@ -36,7 +36,7 @@ impl Default for UrlAuthBoxContent {
                     granted: true,
                 },
                 UrlAuthScope {
-                    name: "Telegram User ID".into(),
+                    name: "Fabushi User ID".into(),
                     description: "Authenticate your account identifier".into(),
                     granted: true,
                 },

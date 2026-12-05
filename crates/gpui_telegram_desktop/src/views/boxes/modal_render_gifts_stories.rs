@@ -94,7 +94,7 @@ pub fn render_send_credits<V: 'static>(
     modal_card(390.0, pal)
         .child(modal_header(
             IconName::WalletStars,
-            tr_str(lang, "确认星币支付", "Confirm Fabushi Stars"),
+            tr_str(lang, "确认额度支付", "Confirm Fabushi Credits"),
             pal,
             on_close,
             cx,
@@ -112,7 +112,12 @@ pub fn render_send_credits<V: 'static>(
         )
         .map(|el| {
             if !can_pay {
-                el.child(modal_error_banner(Some(&format!("Insufficient Stars (need {} more)", box_state.missing_stars())), pal))
+                let err = if lang.starts_with("zh") {
+                    format!("Fabushi 额度不足（还差 {}）", box_state.missing_stars())
+                } else {
+                    format!("Insufficient Fabushi Credits (need {} more)", box_state.missing_stars())
+                };
+                el.child(modal_error_banner(Some(&err), pal))
             } else {
                 el
             }

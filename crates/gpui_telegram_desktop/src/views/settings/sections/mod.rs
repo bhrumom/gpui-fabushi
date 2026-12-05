@@ -4,6 +4,7 @@ pub mod openbot_providers_catalog;
 pub mod settings_active_sessions;
 pub mod settings_advanced;
 pub mod settings_ai_providers;
+pub mod settings_billing;
 pub mod settings_blocked_peers;
 pub mod settings_browser;
 pub mod settings_business;
@@ -31,6 +32,9 @@ pub use settings_advanced::SettingsAdvancedSections;
 pub use settings_ai_providers::{
     AiPresetCategory, AiProviderField, AiProvidersTab, SettingsAiProvidersEvent,
     SettingsAiProvidersSections,
+};
+pub use settings_billing::{
+    BillingCenterEvent, BillingCenterTab, SettingsBillingSections,
 };
 pub use settings_blocked_peers::SettingsBlockedPeersSections;
 pub use settings_browser::{

@@ -16,9 +16,11 @@ pub mod agent_studio;
 pub mod ask_ui;
 pub mod channel_editor;
 pub mod channel_view;
+pub mod command_palette;
 pub mod composer;
 pub mod context_usage;
 pub mod conversation;
+pub mod diff_panel;
 pub mod machine_metrics;
 pub mod os_surfaces;
 pub mod page_rail;
@@ -31,6 +33,7 @@ pub mod shell_state;
 pub mod side_panel;
 pub mod sidebar;
 pub mod steps_and_trace;
+pub mod tool_permission_dock;
 pub mod ui_probe;
 pub mod workflow_canvas;
 pub mod workflow_interactive;
@@ -40,7 +43,21 @@ pub use agent_studio::{AgentSettingsState, FirstAgentSetupState, GlobalSearchSta
 pub use ask_ui::{RuntimeTurnCard, UiBlockCardState, UiBlockEvaluationResult, UiBlockValidationError};
 pub use channel_editor::{ChannelEditorAgentOption, ChannelEditorState, ChannelSettingsPaneState};
 pub use channel_view::{ChannelConversationState, ChannelRoutingEvent, ChannelStoppedTasksState};
+pub use command_palette::{
+    CommandPaletteAction, CommandPaletteState, MOD_HOLD_TAB_HINT_DELAY_MS, ModHoldTabHintState,
+    PaletteScope, TabHintItem, UnifiedCommandPalette, build_default_overlay_stack,
+    render_tab_hints_overlay,
+};
 pub use composer::{ComposerAttachmentDraft, ComposerState, ComposerTrigger};
+pub use diff_panel::{
+    DiffFileEntry, DiffLoadState, DiffPanelAction, DiffPanelState, DiffScopeTab, InlineLineComment,
+    render_diff_panel, render_diff_panel_interactive,
+};
+pub use tool_permission_dock::{
+    ControlLanePayload, FormField, FormFieldKind, FormFieldValue, FormValidationError,
+    OpenBotToolPermissionDock, PendingForm, PermissionGlobPreview, PermissionReplyKind,
+    ToolPermissionDockEvent, UpgradedToolPermissionRequest,
+};
 pub use context_usage::{
     COMPACTION_DONE_HOLD_MS, ContextCompactionMarkerModel, ContextMeterLevel,
     ContextPopoverUiAction, ContextUsageViewModel, format_compact_tokens,

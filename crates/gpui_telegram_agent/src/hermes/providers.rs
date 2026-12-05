@@ -1566,7 +1566,9 @@ pub fn is_subscription_account_cross_device_syncable(sub: &SubscriptionAccount) 
         return false;
     }
     match sub.kind {
-        SubscriptionKind::GoogleVertex => true,
+        SubscriptionKind::GoogleVertex
+        | SubscriptionKind::FabushiCloud
+        | SubscriptionKind::OpenCodeGo => true,
         SubscriptionKind::ClaudeCode => {
             let tok = sub.access_token.as_deref().map(str::trim).unwrap_or("");
             let is_settings = sub.id == "claude_code:settings"

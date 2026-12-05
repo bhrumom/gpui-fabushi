@@ -33,13 +33,13 @@ impl SupportTemplates {
                     id: 1,
                     category: TemplateCategory::General,
                     title: "Welcome".to_string(),
-                    content: "Hello! Thank you for contacting Telegram Support.".to_string(),
+                    content: "Hello! Thank you for contacting Fabushi Support.".to_string(),
                 },
                 TemplateItem {
                     id: 2,
                     category: TemplateCategory::AccountRecovery,
                     title: "SMS Code Delivery".to_string(),
-                    content: "If you cannot receive the login SMS code, please check if you have an active Telegram session on another device.".to_string(),
+                    content: "If you cannot receive the login SMS code, please check if you have an active Fabushi session on another device.".to_string(),
                 },
                 TemplateItem {
                     id: 3,

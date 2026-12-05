@@ -311,7 +311,7 @@ impl Render for WindowConnectingWidget {
 mod tests {
     use super::*;
 
-    #[test]
+    #[std::prelude::v1::test]
     fn retry_state_and_error_detail_summary_formats_cleanly() {
         let mut w = WindowConnectingWidget::new();
         w.set_status(ConnectionStatus::Updating);
@@ -337,7 +337,7 @@ mod tests {
         assert!(truncated.ends_with('…'));
     }
 
-    #[test]
+    #[std::prelude::v1::test]
     fn connected_status_clears_retry_error_and_reconnect_flag() {
         let mut w = WindowConnectingWidget::new();
         w.set_status(ConnectionStatus::WaitingForNetwork);
@@ -362,7 +362,7 @@ mod tests {
         assert_eq!(w.pending_outbox_count, 4);
     }
 
-    #[test]
+    #[std::prelude::v1::test]
     fn pending_outbox_badge_and_reconnect_request_take_semantics() {
         let mut w = WindowConnectingWidget::new();
         assert_eq!(w.pending_outbox_badge_text("en"), None);

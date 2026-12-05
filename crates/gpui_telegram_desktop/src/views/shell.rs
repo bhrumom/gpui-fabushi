@@ -54,6 +54,9 @@ use crate::views::chat_sidebar::{
     BotGrokAvatarVisual, DialogDeliveryStatus, DialogItemModel, PendingCreateGroupRequest,
 };
 use crate::views::composer::field_autocomplete::MentionRow;
+use crate::views::composer::limit_tray::{
+    LimitTrayEvent, SessionFreeLimitPanel, SessionGoLimitTray,
+};
 use crate::views::composer::BotKeyboard;
 use crate::views::nav_rail::NavDestination;
 use crate::views::openbot::{
@@ -69,7 +72,9 @@ use crate::views::openbot::channel_editor::{
     ChannelCreateDialogModal, ChannelCreateMemberCandidate, ChannelCreateSubmission,
 };
 use crate::views::settings::{
-    sections::SettingsLocalPasscodeSections, settings_type::SettingsSectionType, SettingsRouter,
+    sections::{BillingCenterTab, SettingsLocalPasscodeSections},
+    settings_type::SettingsSectionType,
+    SettingsRouter,
 };
 use crate::views::sidebar::global_search_modal::GlobalSearchModal;
 use crate::views::sidebar::openbot_sidebar_chrome::render_openbot_sidebar_topbar;
@@ -82,13 +87,30 @@ use crate::views::orca::{
     OrcaBotsWorkspace, OrcaDesktopRuntime, OrcaIdeWorkspace, ScopedJumpPalette,
     SecuritySurfaceModal,
 };
+use crate::views::openbot::command_palette::{
+    CommandPaletteAction, MOD_HOLD_TAB_HINT_DELAY_MS, ModHoldTabHintState, PaletteScope,
+    UnifiedCommandPalette, build_default_overlay_stack, render_tab_hints_overlay,
+};
+use crate::views::theme::global_theme_registry;
 use crate::views::{
     AppleAppSidebar, BrowserWorkspace, CallOverlay, CanonicalComposer, ChatSidebar,
     CommunityWorkspace, ContentHubSection, ContentHubWorkspace, ContextInspector,
     ConversationStage, DownloadsManagerView, GlobalAudioPlayerBar, GlobalTasksWorkspace,
-    MainMenuDrawer, MediaViewer, NavRail,
+    MainMenuDrawer, MediaViewer, NavRail, UsageDialogView,
 };
 use crate::window::WindowSubsystemRuntime;
+use opencode_core::{
+    CompiledOverlayStack, DEFAULT_COALESCE_MS, DraftJournal, FlushReason, HostOs, Keymap,
+    MemorySweepEffect, MemorySweepEvent, MemorySweepMachine, MemorySweepState,
+};
+
+/// Narrow-viewport (`< 768px`) reading anchor tuple preserved across layout collapse (`OC-F32`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShellReadingAnchor {
+    pub session_id: String,
+    pub anchor_key: String,
+    pub scroll_y: f32,
+}
 
 /// Top-level workspace panel state when authenticated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,6 +241,32 @@ pub struct AppShell {
     pub global_search_modal: Option<Entity<GlobalSearchModal>>,
     /// Floating `440px` OpenBot `ChannelCreateDialog` modal (`UI-F11`).
     pub channel_create_dialog: Option<Entity<ChannelCreateDialogModal>>,
+    /// Unified Fabushi `⌘K` / `⌘P` Command Palette entity (`OC-F34`).
+    pub command_palette: Option<Entity<UnifiedCommandPalette>>,
+    /// Mounted live Fabushi Usage & Quotas Dialog overlay (`OC-F30`).
+    pub usage_dialog: Option<Entity<UsageDialogView>>,
+    /// Mounted non-blocking inline composer tray for `429 provider.go-limit` (`OC-F30`).
+    pub session_go_limit_tray: Entity<SessionGoLimitTray>,
+    /// Mounted composer gate for `429 provider.free-limit` backed by `FreeLimitMachine` (`OC-F30`).
+    pub session_free_limit_panel: Entity<SessionFreeLimitPanel>,
+    /// Deterministic overlay stacking & Escape-priority kernel (`OC-F04`/`OC-F34`).
+    pub overlay_stack: CompiledOverlayStack,
+    /// Per-OS single-table keymap (`OC-F04`/`OC-F34`).
+    pub keymap: Keymap,
+    /// Quiet 30s active / zero-rested-wake memory reclamation state machine (`OC-F35`).
+    pub memory_sweep: MemorySweepMachine,
+    /// 400ms `Mod`-hold `1..=9` workspace tab hint overlay state (`OC-F34`).
+    pub tab_hint_state: ModHoldTabHintState,
+    /// Per-project `⇧⌘A` routine permission Auto-Accept state (`OC-F34`).
+    pub auto_accept_enabled: bool,
+    /// Active primary agent mode (`Build` / `Plan` / `Explore`) cycled via `Tab`/`Shift+Tab`.
+    pub active_agent_mode: &'static str,
+    /// Crash-safe write-behind composer draft journal flushed on hide/close (`OC-F07`/`OC-F33`).
+    pub draft_journal: DraftJournal,
+    /// Preserved `(session_id, anchor_key, scroll_y)` tuple across narrow `< 768px` resizes (`OC-F32`).
+    pub last_reading_anchor: Option<ShellReadingAnchor>,
+    /// Active lazy multi-theme preset identifier (`OC-F35`).
+    pub active_theme_preset_id: String,
     pub(crate) chat_nav_history: crate::views::app_shell::openbot_shell_layout::ChatNavHistory,
     pub(crate) chat_nav_suppress_push: bool,
     pub(crate) last_nav_observed_selection_rev: u64,
@@ -379,6 +427,10 @@ impl AppShell {
             None
         };
 
+        let draft_journal_path = init_prefs_dir.join("composer_drafts.ndjson");
+        let session_go_limit_tray = cx.new(|_| SessionGoLimitTray::new(init_palette, init_lang));
+        let session_free_limit_panel =
+            cx.new(|_| SessionFreeLimitPanel::new(init_palette, init_lang));
         let mut shell_instance = Self {
             nav_rail,
             apple_sidebar,
@@ -443,6 +495,23 @@ impl AppShell {
             last_ime_modal_snapshot: None,
             global_search_modal: None,
             channel_create_dialog: None,
+            command_palette: None,
+            usage_dialog: None,
+            session_go_limit_tray,
+            session_free_limit_panel,
+            overlay_stack: build_default_overlay_stack(),
+            keymap: Keymap::for_os(HostOs::current()),
+            memory_sweep: MemorySweepMachine::new(),
+            tab_hint_state: ModHoldTabHintState::new(),
+            auto_accept_enabled: false,
+            active_agent_mode: "Build",
+            draft_journal: DraftJournal::new(draft_journal_path, DEFAULT_COALESCE_MS),
+            last_reading_anchor: None,
+            active_theme_preset_id: if theme_mode.is_dark() {
+                "dark".to_string()
+            } else {
+                "light".to_string()
+            },
             chat_nav_history: crate::views::app_shell::openbot_shell_layout::ChatNavHistory::new(),
             chat_nav_suppress_push: false,
             last_nav_observed_selection_rev: 0,
@@ -450,6 +519,20 @@ impl AppShell {
 
         shell_instance.overlays.is_passcode_locked = shell_instance.has_local_passcode_configured();
         shell_instance.wire_workspace_observers(cx);
+        cx.subscribe(
+            &shell_instance.session_go_limit_tray,
+            |shell, _, ev: &LimitTrayEvent, cx| {
+                shell.handle_limit_tray_event(ev.clone(), cx);
+            },
+        )
+        .detach();
+        cx.subscribe(
+            &shell_instance.session_free_limit_panel,
+            |shell, _, ev: &LimitTrayEvent, cx| {
+                shell.handle_limit_tray_event(ev.clone(), cx);
+            },
+        )
+        .detach();
         cx.observe(&shell_instance.tasks_workspace, |shell, _, cx| {
             shell.sync_discovered_subscriptions_to_local_fabushi_and_vault(cx);
         })
@@ -1481,6 +1564,20 @@ impl AppShell {
         self.bot_browser.reset_on_logout();
         self.bot_fusion.reset_for_account_boundary();
         self.global_search_modal = None;
+        self.command_palette = None;
+        self.usage_dialog = None;
+        self.overlay_stack.deactivate("command_palette");
+        self.overlay_stack.deactivate("modal");
+        self.session_go_limit_tray.update(cx, |t, tcx| {
+            t.dismiss();
+            tcx.notify();
+        });
+        self.session_free_limit_panel.update(cx, |p, pcx| {
+            let _ = p.clear();
+            pcx.notify();
+        });
+        self.tab_hint_state.cancel_tab_hints();
+        self.flush_draft_journal_on_lifecycle(FlushReason::SessionEnd, cx);
         self.channel_create_dialog = None;
         self.chat_nav_history.clear();
         self.last_nav_observed_selection_rev = 0;
@@ -2070,21 +2167,43 @@ impl AppShell {
         let cached_wallet = self
             .settings_router
             .read(cx)
-            .settings_credits
+            .settings_billing
             .as_ref()
-            .map(|sc_ent| {
-                let sc = sc_ent.read(cx);
-                let ledger: Vec<CreditLedgerEntry> = sc
-                    .transactions
-                    .iter()
-                    .map(|t| CreditLedgerEntry {
-                        id: t.id.clone(),
-                        label: t.title.clone(),
-                        delta_credits: t.amount,
-                        created_at: t.date.clone(),
+            .and_then(|sb_ent| {
+                let sb = sb_ent.read(cx);
+                sb.summary.as_ref().map(|_| {
+                    let ledger: Vec<CreditLedgerEntry> = sb
+                        .invoices
+                        .iter()
+                        .map(|inv| CreditLedgerEntry {
+                            id: inv.invoice_id.clone(),
+                            label: format!("{} ({})", inv.entry_kind, inv.rail),
+                            delta_credits: inv.total_micros / 10_000,
+                            created_at: inv.status.clone(),
+                        })
+                        .collect();
+                    (sb.credit_balance_micros.max(0) / 10_000, 0.0, ledger)
+                })
+            })
+            .or_else(|| {
+                self.settings_router
+                    .read(cx)
+                    .settings_credits
+                    .as_ref()
+                    .map(|sc_ent| {
+                        let sc = sc_ent.read(cx);
+                        let ledger: Vec<CreditLedgerEntry> = sc
+                            .transactions
+                            .iter()
+                            .map(|t| CreditLedgerEntry {
+                                id: t.id.clone(),
+                                label: t.title.clone(),
+                                delta_credits: t.amount,
+                                created_at: t.date.clone(),
+                            })
+                            .collect();
+                        (sc.balance_stars as i64, sc.ton_balance, ledger)
                     })
-                    .collect();
-                (sc.balance_stars as i64, sc.ton_balance, ledger)
             });
         let shared_runtime = self.ensure_native_openbot_runtime();
         let created = cx.new(|_| {
@@ -2124,8 +2243,22 @@ impl AppShell {
                 OpenBotWorkspaceEvent::UsageAction(
                     UsageAndCreditsUiAction::BuyCredits | UsageAndCreditsUiAction::MoveCredits,
                 ) => {
-                    this.navigate_settings_to(SettingsSectionType::Credits, cx);
+                    this.open_billing_center(BillingCenterTab::CreditsAndInvoices, cx);
                     this.refresh_wallet(cx);
+                }
+                OpenBotWorkspaceEvent::OpenProvidersSettings => {
+                    this.navigate_settings_to(SettingsSectionType::AiProviders, cx);
+                }
+                OpenBotWorkspaceEvent::OpenConnectProviderModal {
+                    initial_provider_id,
+                } => {
+                    this.open_connect_provider_modal(initial_provider_id.clone(), cx);
+                }
+                OpenBotWorkspaceEvent::OpenBillingSettings => {
+                    this.open_billing_center(BillingCenterTab::Plans, cx);
+                }
+                OpenBotWorkspaceEvent::OpenSettingsRouter => {
+                    this.navigate_settings_to(SettingsSectionType::Main, cx);
                 }
                 _ => {}
             },
@@ -3569,6 +3702,12 @@ impl AppShell {
         self.overlays.passcode_unlock_input.clear();
         self.overlays.passcode_unlock_error = None;
         self.global_search_modal = None;
+        self.command_palette = None;
+        self.usage_dialog = None;
+        self.overlay_stack.deactivate("command_palette");
+        self.overlay_stack.deactivate("modal");
+        self.tab_hint_state.cancel_tab_hints();
+        self.flush_draft_journal_on_lifecycle(FlushReason::Hide, cx);
         self.channel_create_dialog = None;
         self.orca_jump_palette = None;
         self.overlays.media_viewer_overlay = None;
@@ -4350,6 +4489,7 @@ impl AppShell {
             || self.active_panel != ActiveWorkspacePanel::Chats
             || self.overlays.is_passcode_locked
             || self.overlays.whats_new.open
+            || self.usage_dialog.is_some()
             || self.rtc_talk.talk_mode_overlay.is_some()
             || self.overlays.media_viewer_overlay.is_some()
             || self.overlays.iv_viewer_overlay.is_some()
@@ -4653,6 +4793,7 @@ impl AppShell {
         if !self.is_authenticated
             || self.overlays.is_passcode_locked
             || self.overlays.whats_new.open
+            || self.usage_dialog.is_some()
             || self.global_search_modal.is_some()
             || self.channel_create_dialog.is_some()
         {
@@ -4834,6 +4975,18 @@ impl Render for AppShell {
         if (vp_w - self.overlays.last_viewport_width).abs() >= 1.0 && vp_w > 0.0 {
             self.overlays.last_viewport_width = vp_w;
             self.app.sync_viewport_size(vp_w, vp_h);
+            self.stage.update(cx, |st, _| {
+                let _ = st.handle_viewport_resize(vp_w);
+            });
+            if vp_w < 768.0 {
+                let active_sid = self
+                    .stage
+                    .read(cx)
+                    .active_chat_id
+                    .map(|id| id.to_string())
+                    .unwrap_or_default();
+                self.preserve_reading_anchor_on_narrow_resize(vp_w, active_sid, "viewport_resize", 0.0);
+            }
             if let Some(ref ws) = self.openbot_workspace {
                 ws.update(cx, |shell, _| shell.set_window_width(vp_w.round() as u32));
             }
@@ -5118,6 +5271,7 @@ impl Render for AppShell {
             || self.active_panel != ActiveWorkspacePanel::Chats
             || self.overlays.is_passcode_locked
             || self.overlays.whats_new.open
+            || self.usage_dialog.is_some()
             || self.rtc_talk.talk_mode_overlay.is_some()
             || self.overlays.media_viewer_overlay.is_some()
             || self.overlays.iv_viewer_overlay.is_some()
@@ -5550,7 +5704,33 @@ impl Render for AppShell {
                                         }),
                                 )
                                 .when_some(bot_fusion_strip, |el, strip| el.child(strip))
-                                .when(!hide_composer, |el| el.child(self.composer.clone()))
+                                .when(!hide_composer, |el| {
+                                    let show_go_tray = self.session_go_limit_tray.read(cx).visible;
+                                    let show_free_panel =
+                                        self.session_free_limit_panel.read(cx).is_limited();
+                                    el.when(show_go_tray || show_free_panel, |col| {
+                                        col.child(
+                                            div()
+                                                .id("composer-limit-tray-host")
+                                                .w_full()
+                                                .px(px(14.0))
+                                                .pb(px(6.0))
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(6.0))
+                                                .when(show_go_tray, |tray_box| {
+                                                    tray_box
+                                                        .child(self.session_go_limit_tray.clone())
+                                                })
+                                                .when(show_free_panel, |tray_box| {
+                                                    tray_box.child(
+                                                        self.session_free_limit_panel.clone(),
+                                                    )
+                                                }),
+                                        )
+                                    })
+                                    .child(self.composer.clone())
+                                })
                                 .when(show_floating_profile_card, |el| {
                                     let edge = profile_motion_frame.edge_inset_px;
                                     let card_w = profile_motion_frame.card_width_px;
@@ -5769,6 +5949,18 @@ impl Render for AppShell {
                 let mods = event.keystroke.modifiers;
                 let cmd = mods.platform || mods.control;
                 if key.eq_ignore_ascii_case("escape") {
+                    if this.overlay_stack_top_escape_target() == Some("command_palette")
+                        || this.command_palette.is_some()
+                    {
+                        this.close_command_palette(cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if this.usage_dialog.is_some() {
+                        this.close_usage_dialog(cx);
+                        cx.stop_propagation();
+                        return;
+                    }
                     if this.overlays.whats_new.open {
                         this.close_whats_new_dialog(cx);
                         cx.stop_propagation();
@@ -6361,7 +6553,15 @@ impl Render for AppShell {
             .when_some(self.orca_jump_palette.clone(), |el, ov| el.child(ov))
             .when_some(self.orca_security_modal.clone(), |el, ov| el.child(ov))
             .when_some(self.global_search_modal.clone(), |el, ov| el.child(ov))
+            .when_some(self.usage_dialog.clone(), |el, ov| {
+                el.child(self.render_usage_dialog_overlay(ov, cx))
+            })
+            .when_some(self.command_palette.clone(), |el, ov| el.child(ov))
             .when_some(self.channel_create_dialog.clone(), |el, ov| el.child(ov))
+            .when_some(
+                render_tab_hints_overlay(&self.tab_hint_state, &pal, self.active_lang_id()),
+                |el, ov| el.child(ov),
+            )
             .when(self.overlays.whats_new.open, |el| {
                 el.child(self.render_whats_new_overlay(effective_vp_w, effective_vp_h, cx))
             })
@@ -7074,6 +7274,7 @@ impl AppShell {
         // 7: Settings shortcuts
         let settings_entries = [
             ("setting:main", tr_str(lang, "通用设置", "General Settings"), tr_str(lang, "应用偏好与账号设置", "Preferences & account")),
+            ("setting:billing", tr_str(lang, "订阅与账单", "Subscription & Billing"), tr_str(lang, "Fabushi Go 方案、预充额度、发票与预算", "Fabushi Go plans, credits, invoices & budgets")),
             ("setting:chat", tr_str(lang, "外观与主题", "Appearance & Chat"), tr_str(lang, "主题、缩放与消息样式", "Theme, scale, and chat layout")),
             ("setting:folders", tr_str(lang, "聊天分组", "Chat Folders"), tr_str(lang, "管理侧边栏标签页", "Manage sidebar folder tabs")),
             ("setting:ai_providers", tr_str(lang, "AI 模型提供商", "AI Providers"), tr_str(lang, "配置模型密钥与默认模型", "Configure model providers & keys")),
@@ -7103,6 +7304,7 @@ impl AppShell {
     ) {
         let modal_blocked = self.modal_container.read(cx).is_modal_active()
             || self.overlays.whats_new.open
+            || self.usage_dialog.is_some()
             || self.channel_create_dialog.is_some()
             || self.is_publish_review_modal_active(cx)
             || self.miniapps.pending_miniapp_confirm.is_some();
@@ -7343,6 +7545,238 @@ impl AppShell {
         } else {
             self.open_global_search_palette(initial_tab, cx);
         }
+    }
+
+    /// Opens the unified Fabushi `⌘K` / `⌘P` Command Palette (`OC-F34`), registering it on `overlay_stack`.
+    pub fn open_command_palette(&mut self, scope: PaletteScope, cx: &mut Context<Self>) {
+        self.close_global_search_palette(cx);
+        let pal = self.theme_state.palette;
+        let lang = self.active_lang_id().to_string();
+        let sessions: Vec<(String, String)> = self
+            .sidebar
+            .read(cx)
+            .dialogs
+            .iter()
+            .take(32)
+            .map(|d| (d.id.to_string(), d.peer_name.clone()))
+            .collect();
+        let entity = cx.new(|pcx| {
+            let mut palette = UnifiedCommandPalette::new(pal, lang, pcx);
+            palette.state.sync_sessions(&sessions);
+            palette.state.open(scope);
+            palette
+        });
+        cx.subscribe(&entity, |shell, _ent, action: &CommandPaletteAction, cx| {
+            shell.handle_command_palette_action(action.clone(), cx);
+        })
+        .detach();
+        self.overlay_stack.activate("command_palette");
+        self.command_palette = Some(entity);
+        cx.notify();
+    }
+
+    /// Closes the unified Fabushi Command Palette cleanly and removes it from `overlay_stack`.
+    pub fn close_command_palette(&mut self, cx: &mut Context<Self>) {
+        self.overlay_stack.deactivate("command_palette");
+        if self.command_palette.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Toggles the unified Fabushi Command Palette on the requested scope.
+    pub fn toggle_command_palette(&mut self, scope: PaletteScope, cx: &mut Context<Self>) {
+        if let Some(ref existing) = self.command_palette {
+            if existing.read(cx).state.scope != scope {
+                existing.update(cx, |p, pcx| {
+                    p.state.set_scope(scope);
+                    pcx.notify();
+                });
+                cx.notify();
+                return;
+            }
+            self.close_command_palette(cx);
+        } else {
+            self.open_command_palette(scope, cx);
+        }
+    }
+
+    /// Executes an action emitted by the unified Fabushi Command Palette.
+    pub fn handle_command_palette_action(
+        &mut self,
+        action: CommandPaletteAction,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_command_palette(cx);
+        match action {
+            CommandPaletteAction::Close => {}
+            CommandPaletteAction::ToggleAutoAccept => {
+                let _ = self.toggle_auto_accept_shortcut(cx);
+            }
+            CommandPaletteAction::OpenSettings { .. } => {
+                self.navigate_settings_to(SettingsSectionType::Main, cx);
+            }
+            CommandPaletteAction::OpenProviderConnect { .. } => {
+                self.navigate_settings_to(SettingsSectionType::AiProviders, cx);
+            }
+            CommandPaletteAction::OpenBilling { target } => {
+                let tab = match target.as_str() {
+                    "credits" | "topup" | "invoices" | "redeem" => {
+                        BillingCenterTab::CreditsAndInvoices
+                    }
+                    "keys" | "api_keys" | "budgets" => BillingCenterTab::KeysAndBudgets,
+                    _ => BillingCenterTab::Plans,
+                };
+                self.open_billing_center(tab, cx);
+            }
+            CommandPaletteAction::OpenUsageDialog => {
+                self.open_live_usage_dialog(cx);
+            }
+            CommandPaletteAction::OpenSession { session_id, .. } => {
+                if let Ok(cid) = session_id.parse::<u64>() {
+                    self.active_panel = ActiveWorkspacePanel::Chats;
+                    self.open_or_select_chat(cid, None, false, cx);
+                    self.reclaim_on_tab_switch_or_close();
+                }
+            }
+            CommandPaletteAction::QuickOpenFile { .. }
+            | CommandPaletteAction::ExecuteCommand { .. } => {}
+        }
+        cx.notify();
+    }
+
+    /// Returns the highest-priority Escape target according to `opencode_core::OverlayStack`.
+    pub fn overlay_stack_top_escape_target(&self) -> Option<&str> {
+        self.overlay_stack.active_top_escape_target()
+    }
+
+    /// Starts the 400ms `Mod`-hold `1..=9` tab hint timer (`MOD_HOLD_TAB_HINT_DELAY_MS = 400`).
+    pub fn begin_mod_hold_tab_hints(&mut self, now_ms: u64) {
+        self.tab_hint_state.threshold_ms = MOD_HOLD_TAB_HINT_DELAY_MS;
+        self.tab_hint_state.on_mod_pressed(now_ms);
+    }
+
+    /// Advances the 400ms `Mod`-hold clock and reveals `tab_hints_visible` once 400ms elapses.
+    pub fn tick_mod_hold_tab_hints(&mut self, now_ms: u64, cx: &mut Context<Self>) -> bool {
+        let changed = self.tab_hint_state.tick(now_ms);
+        if changed {
+            cx.notify();
+        }
+        changed
+    }
+
+    /// Cancels `Mod`-hold tab hints immediately on modifier release (including before 400ms).
+    pub fn cancel_tab_hints(&mut self, cx: &mut Context<Self>) -> bool {
+        let changed = self.tab_hint_state.cancel_tab_hints();
+        if changed {
+            cx.notify();
+        }
+        changed
+    }
+
+    /// Marks streaming/animation activity started on `MemorySweepMachine` (30s active cadence).
+    pub fn notify_memory_sweep_activity_started(&mut self, now_ms: u64) -> Option<u64> {
+        let _ = self
+            .memory_sweep
+            .step(MemorySweepEvent::ActivityStarted { now_ms });
+        self.memory_sweep.next_wake_at_ms()
+    }
+
+    /// Marks activity stopped on `MemorySweepMachine`; rested state schedules zero idle wakes.
+    pub fn notify_memory_sweep_activity_stopped(&mut self, settle_reclaim: bool) {
+        let effect = self
+            .memory_sweep
+            .step(MemorySweepEvent::ActivityStopped { settle_reclaim });
+        if effect == MemorySweepEffect::ReclaimQuiet {
+            self.reclaim_quiet();
+        }
+        debug_assert_eq!(self.memory_sweep.state(), &MemorySweepState::Rested);
+    }
+
+    /// Advances the 30s quiet `MemorySweepMachine` timer and runs quiet reclamation when due.
+    pub fn tick_memory_sweep(&mut self, now_ms: u64) -> bool {
+        let effect = self.memory_sweep.step(MemorySweepEvent::Tick { now_ms });
+        if effect == MemorySweepEffect::ReclaimQuiet {
+            self.reclaim_quiet();
+            return true;
+        }
+        false
+    }
+
+    /// Runs immediate lightweight resource reclamation on tab switch or tab close (`OC-F35`).
+    pub fn reclaim_on_tab_switch_or_close(&mut self) {
+        let effect = self.memory_sweep.step(MemorySweepEvent::TabSwitched);
+        if effect == MemorySweepEffect::ReclaimQuiet {
+            self.trim_caches();
+            self.reclaim_quiet();
+        }
+    }
+
+    /// Trims transient UI/history caches quietly without blocking render frames.
+    pub fn trim_caches(&mut self) {
+        self.tab_hint_state.hide_tab_hints();
+    }
+
+    /// Performs quiet memory sweep reclamation without stalling active UI interaction.
+    pub fn reclaim_quiet(&mut self) {
+        if self.command_palette.is_none() {
+            self.overlay_stack.deactivate("command_palette");
+        }
+    }
+
+    /// Flushes the crash-safe composer [`DraftJournal`] on lifecycle hide/close/session switch.
+    pub fn flush_draft_journal_on_lifecycle(&mut self, reason: FlushReason, cx: &mut Context<Self>) {
+        let _ = self.draft_journal.flush_now(reason);
+        self.composer.update(cx, |c, _| {
+            let _ = c.flush_draft_journal(reason);
+        });
+    }
+
+    /// Preserves the exact `(session_id, anchor_key, scroll_y)` reading anchor across narrow `< 768px` resizes.
+    pub fn preserve_reading_anchor_on_narrow_resize(
+        &mut self,
+        viewport_width_px: f32,
+        session_id: impl Into<String>,
+        anchor_key: impl Into<String>,
+        scroll_y: f32,
+    ) {
+        if viewport_width_px < 768.0 {
+            self.last_reading_anchor = Some(ShellReadingAnchor {
+                session_id: session_id.into(),
+                anchor_key: anchor_key.into(),
+                scroll_y,
+            });
+        }
+    }
+
+    /// Safe `Ctrl+B` background detach hook: strictly no-op when `!can_background`.
+    pub fn try_background_active_work(&mut self, can_background: bool, cx: &mut Context<Self>) -> bool {
+        if !can_background {
+            return false;
+        }
+        self.enqueue_localized_toast(
+            "已将当前运行任务转入后台",
+            "Moved running task to background",
+            1800,
+            cx,
+        );
+        cx.notify();
+        true
+    }
+
+    /// Applies a named Fabushi lazy multi-theme preset from `views::theme::ThemeRegistry`.
+    pub fn apply_theme_preset(&mut self, preset_id: &str, cx: &mut Context<Self>) {
+        let reg = global_theme_registry();
+        let prefer_dark = self.theme_state.theme_mode.is_dark();
+        let preset = reg.get_or_default(preset_id, prefer_dark);
+        let pal = preset.to_tdesktop_palette(
+            self.preferences.appearance.font_size.max(11),
+            self.theme_state.bubble_radius_px,
+        );
+        self.active_theme_preset_id = preset.id;
+        self.theme_state.palette = pal;
+        self.theme_state.theme_mode = pal.mode;
+        self.sync_theme_and_locale_to_views(cx);
+        cx.notify();
     }
 
     fn handle_global_search_activation(

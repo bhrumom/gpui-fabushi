@@ -276,7 +276,7 @@ fn test_materialize_all_22_settings_sections() {
 
     // 2. SettingsInformationSections
     let info = SettingsInformationSections::new();
-    assert_eq!(info.first_name, "Pavel");
+    assert_eq!(info.first_name, "Fabushi");
     assert!(info.bio_limit() >= 70);
 
     // 3. SettingsNotificationsSections
@@ -365,7 +365,9 @@ fn test_materialize_all_22_settings_sections() {
 
     // 17. SettingsCreditsSections
     let mut credits = SettingsCreditsSections::new();
-    assert_eq!(credits.balance_stars, 1500);
+    assert_eq!(credits.balance_stars, 0);
+    assert!(!credits.is_withdrawal_enabled);
+    credits.sync_wallet(1500, 0.0, Vec::new());
     assert!(credits.is_withdrawal_enabled);
     credits.topup(500);
     assert_eq!(credits.balance_stars, 2000);

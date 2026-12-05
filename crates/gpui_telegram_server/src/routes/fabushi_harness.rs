@@ -23,8 +23,8 @@ use gpui_telegram_proto::fabushi_harness_contracts::{
 use serde::Deserialize;
 
 use crate::routes::{
-    magpie_api, orca_bots, orca_bots_groups, orca_bots_items, orca_ide, orca_orchestration,
-    orca_rpc, orca_share_wake, orca_telegram_bridge, orca_webhooks,
+    hermes_opencode, magpie_api, orca_bots, orca_bots_groups, orca_bots_items, orca_ide,
+    orca_orchestration, orca_rpc, orca_share_wake, orca_telegram_bridge, orca_webhooks,
 };
 use crate::server::{AppState, AuthBearer};
 
@@ -126,8 +126,13 @@ pub fn canonical_router() -> Router<Arc<AppState>> {
         .route("/api/v1/fabushi/orchestration/hosts", get(orca_orchestration::list_hosts).post(orca_orchestration::register_host))
         .route("/api/v1/fabushi/orchestration/hosts/select", post(orca_orchestration::select_host))
         // Canonical Git Worktrees & Artifacts
+        // (`DELETE /api/v1/fabushi/worktrees/{id}` attaches `hermes_opencode::worktree_delete`
+        // on the single canonical route to avoid duplicate-route panics in Axum.)
         .route("/api/v1/fabushi/worktrees", get(orca_ide::list_worktrees).post(orca_ide::create_worktree))
-        .route("/api/v1/fabushi/worktrees/{id}", patch(orca_ide::patch_worktree))
+        .route(
+            "/api/v1/fabushi/worktrees/{id}",
+            patch(orca_ide::patch_worktree).delete(hermes_opencode::worktree_delete),
+        )
         .route("/api/v1/fabushi/worktrees/include-copy", post(orca_ide::worktree_include_copy))
         .route("/api/v1/fabushi/worktrees/ports", get(orca_ide::worktree_ports))
         .route("/api/v1/fabushi/worktrees/cleanup", post(orca_ide::cleanup_worktree))

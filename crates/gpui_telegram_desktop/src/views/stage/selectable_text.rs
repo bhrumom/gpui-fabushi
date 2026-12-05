@@ -414,9 +414,10 @@ pub fn closest_byte_offset_for_position(
             let start = floor_char_boundary(text, idx);
             let next = next_char_boundary(text, start);
             if next > start {
-                if let (Some(p0), Some(p1)) =
-                    (layout.position_for_index(start), layout.position_for_index(next))
-                {
+                if let (Some(p0), Some(p1)) = (
+                    layout.position_for_index(start),
+                    layout.position_for_index(next),
+                ) {
                     if (f32::from(p1.y) - f32::from(p0.y)).abs() < 1.5 {
                         let mid_x = (f32::from(p0.x) + f32::from(p1.x)) * 0.5;
                         if f32::from(position.x) > mid_x {
@@ -803,9 +804,7 @@ impl Element for TextSelectionDragObserver {
         if let Some(on_up) = self.on_mouse_up.take() {
             let flag = self.is_dragging.clone();
             window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
-                if phase == DispatchPhase::Bubble
-                    && event.button == MouseButton::Left
-                    && flag.get()
+                if phase == DispatchPhase::Bubble && event.button == MouseButton::Left && flag.get()
                 {
                     on_up(event, window, cx);
                 }

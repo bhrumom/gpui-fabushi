@@ -19,8 +19,8 @@ use crate::memory::{FabushiMemoryService, MemoryAddOutcome, MemorySearchHit};
 use crate::storage::FabushiStateDb;
 
 use super::types::{
-    AutomationWatchRecord, BotGroupRecord, BotItemRecord, BotRecord, CreateBotInput,
-    PatchBotInput, ServerOpsError, UpNextEntry, WebhookCallRecord, WebhookRecord,
+    AutomationWatchRecord, BotGroupRecord, BotItemRecord, BotRecord, CreateBotInput, PatchBotInput,
+    ServerOpsError, UpNextEntry, WebhookCallRecord, WebhookRecord,
 };
 
 /// Unified bot lifecycle, items, groups, webhooks, automations, memory & relay operations.
@@ -54,7 +54,10 @@ impl FabushiBotsOps {
         }
     }
 
-    fn list_prefix_json<T: DeserializeOwned>(&self, prefix: &str) -> Result<Vec<T>, ServerOpsError> {
+    fn list_prefix_json<T: DeserializeOwned>(
+        &self,
+        prefix: &str,
+    ) -> Result<Vec<T>, ServerOpsError> {
         let pairs = self.state_db.kv_list_prefix(prefix)?;
         let mut out = Vec::with_capacity(pairs.len());
         for (_, raw) in pairs {
@@ -79,7 +82,9 @@ impl FabushiBotsOps {
     pub fn create_bot(&self, input: CreateBotInput) -> Result<BotRecord, ServerOpsError> {
         let name = input.name.trim();
         if name.is_empty() {
-            return Err(ServerOpsError::InvalidArgument("bot name cannot be empty".into()));
+            return Err(ServerOpsError::InvalidArgument(
+                "bot name cannot be empty".into(),
+            ));
         }
         let id = input
             .id
@@ -87,7 +92,9 @@ impl FabushiBotsOps {
             .unwrap_or_else(|| format!("bot_{}", Uuid::new_v4().simple()));
         let key = format!("ops:bot:{id}");
         if self.state_db.kv_get(&key)?.is_some() {
-            return Err(ServerOpsError::Conflict(format!("bot `{id}` already exists")));
+            return Err(ServerOpsError::Conflict(format!(
+                "bot `{id}` already exists"
+            )));
         }
         let now = Utc::now().to_rfc3339();
         let rec = BotRecord {
@@ -108,7 +115,11 @@ impl FabushiBotsOps {
         Ok(rec)
     }
 
-    pub fn patch_bot(&self, bot_id: &str, patch: PatchBotInput) -> Result<BotRecord, ServerOpsError> {
+    pub fn patch_bot(
+        &self,
+        bot_id: &str,
+        patch: PatchBotInput,
+    ) -> Result<BotRecord, ServerOpsError> {
         let mut rec = self.get_bot(bot_id)?;
         if let Some(name) = patch.name.filter(|s| !s.trim().is_empty()) {
             rec.name = name.trim().to_string();
@@ -138,19 +149,31 @@ impl FabushiBotsOps {
 
     pub fn delete_bot(&self, bot_id: &str) -> Result<bool, ServerOpsError> {
         let deleted = self.state_db.kv_delete(&format!("ops:bot:{bot_id}"))?;
-        for (k, _) in self.state_db.kv_list_prefix(&format!("ops:bot_home:{bot_id}:"))? {
+        for (k, _) in self
+            .state_db
+            .kv_list_prefix(&format!("ops:bot_home:{bot_id}:"))?
+        {
             let _ = self.state_db.kv_delete(&k);
         }
-        for (k, _) in self.state_db.kv_list_prefix(&format!("ops:item:{bot_id}:"))? {
+        for (k, _) in self
+            .state_db
+            .kv_list_prefix(&format!("ops:item:{bot_id}:"))?
+        {
             let _ = self.state_db.kv_delete(&k);
         }
-        for (k, _) in self.state_db.kv_list_prefix(&format!("ops:up_next:{bot_id}:"))? {
+        for (k, _) in self
+            .state_db
+            .kv_list_prefix(&format!("ops:up_next:{bot_id}:"))?
+        {
             let _ = self.state_db.kv_delete(&k);
         }
         Ok(deleted)
     }
 
-    pub fn list_bot_home_files(&self, bot_id: &str) -> Result<Vec<(String, String)>, ServerOpsError> {
+    pub fn list_bot_home_files(
+        &self,
+        bot_id: &str,
+    ) -> Result<Vec<(String, String)>, ServerOpsError> {
         let prefix = format!("ops:bot_home:{bot_id}:");
         let pairs = self.state_db.kv_list_prefix(&prefix)?;
         Ok(pairs
@@ -167,7 +190,9 @@ impl FabushiBotsOps {
     ) -> Result<(), ServerOpsError> {
         let clean = rel_path.trim().trim_start_matches('/');
         if clean.is_empty() || clean.contains("..") || clean.contains('\\') {
-            return Err(ServerOpsError::InvalidArgument("invalid bot home file path".into()));
+            return Err(ServerOpsError::InvalidArgument(
+                "invalid bot home file path".into(),
+            ));
         }
         self.state_db
             .kv_set(&format!("ops:bot_home:{bot_id}:{clean}"), content)?;
@@ -220,7 +245,9 @@ impl FabushiBotsOps {
     }
 
     pub fn delete_item(&self, bot_id: &str, item_id: &str) -> Result<bool, ServerOpsError> {
-        Ok(self.state_db.kv_delete(&format!("ops:item:{bot_id}:{item_id}"))?)
+        Ok(self
+            .state_db
+            .kv_delete(&format!("ops:item:{bot_id}:{item_id}"))?)
     }
 
     // ---- Bot Groups ----
@@ -273,7 +300,11 @@ impl FabushiBotsOps {
         self.list_prefix_json(&format!("ops:up_next:{bot_id}:"))
     }
 
-    pub fn enqueue_up_next(&self, bot_id: &str, prompt: String) -> Result<UpNextEntry, ServerOpsError> {
+    pub fn enqueue_up_next(
+        &self,
+        bot_id: &str,
+        prompt: String,
+    ) -> Result<UpNextEntry, ServerOpsError> {
         let entry = UpNextEntry {
             id: format!("upn_{}", Uuid::new_v4().simple()),
             bot_id: bot_id.to_string(),
@@ -286,7 +317,9 @@ impl FabushiBotsOps {
     }
 
     pub fn delete_up_next(&self, bot_id: &str, entry_id: &str) -> Result<bool, ServerOpsError> {
-        Ok(self.state_db.kv_delete(&format!("ops:up_next:{bot_id}:{entry_id}"))?)
+        Ok(self
+            .state_db
+            .kv_delete(&format!("ops:up_next:{bot_id}:{entry_id}"))?)
     }
 
     // ---- Webhooks & Automations ----
@@ -335,11 +368,17 @@ impl FabushiBotsOps {
             status: "accepted".into(),
             received_at: Utc::now().to_rfc3339(),
         };
-        self.save_json(&format!("ops:webhook_call:{hook_id}:{}", call.call_id), &call)?;
+        self.save_json(
+            &format!("ops:webhook_call:{hook_id}:{}", call.call_id),
+            &call,
+        )?;
         Ok(call)
     }
 
-    pub fn list_webhook_calls(&self, hook_id: &str) -> Result<Vec<WebhookCallRecord>, ServerOpsError> {
+    pub fn list_webhook_calls(
+        &self,
+        hook_id: &str,
+    ) -> Result<Vec<WebhookCallRecord>, ServerOpsError> {
         self.list_prefix_json(&format!("ops:webhook_call:{hook_id}:"))
     }
 
@@ -420,9 +459,9 @@ impl FabushiBotsOps {
     }
 
     pub fn import_bot_package(&self, package: Value) -> Result<BotRecord, ServerOpsError> {
-        let bot_val = package
-            .get("bot")
-            .ok_or_else(|| ServerOpsError::InvalidArgument("missing `bot` object in package".into()))?;
+        let bot_val = package.get("bot").ok_or_else(|| {
+            ServerOpsError::InvalidArgument("missing `bot` object in package".into())
+        })?;
         let bot: BotRecord = serde_json::from_value(bot_val.clone())?;
         self.create_bot(CreateBotInput {
             id: None,

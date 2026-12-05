@@ -55,7 +55,9 @@ impl SupportTemplates {
         let q = query.to_lowercase();
         self.templates
             .iter()
-            .filter(|t| t.title.to_lowercase().contains(&q) || t.content.to_lowercase().contains(&q))
+            .filter(|t| {
+                t.title.to_lowercase().contains(&q) || t.content.to_lowercase().contains(&q)
+            })
             .collect()
     }
 
@@ -75,9 +77,9 @@ impl Default for SupportTemplates {
 
 impl Render for SupportTemplates {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .text_xs()
-            .text_color(rgb(0x82868A))
-            .child(format!("SupportTemplates: {} entries", self.templates.len()))
+        div().text_xs().text_color(rgb(0x82868A)).child(format!(
+            "SupportTemplates: {} entries",
+            self.templates.len()
+        ))
     }
 }

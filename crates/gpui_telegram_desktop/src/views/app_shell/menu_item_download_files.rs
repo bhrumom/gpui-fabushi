@@ -38,9 +38,9 @@ impl Default for MenuItemDownloadFiles {
 
 impl Render for MenuItemDownloadFiles {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .text_xs()
-            .text_color(rgb(0x82868A))
-            .child(format!("DownloadFiles: {} items selected", self.selected_item_ids.len()))
+        div().text_xs().text_color(rgb(0x82868A)).child(format!(
+            "DownloadFiles: {} items selected",
+            self.selected_item_ids.len()
+        ))
     }
 }

@@ -6,13 +6,13 @@ use std::sync::LazyLock;
 use crate::contracts::{BloubExpression, BloubParametricState, EngineShapeId};
 
 use super::eyefit_data::{
-    expression_def, expression_index, project_eyes_3d, sym_eyes, ComposedEyeTransform,
-    DecalageOffset, ExpressionDef, EyeSpec, GazeAngles, EYE_H_DEFAULT, EYE_SPLIT_DEFAULT,
-    EYE_W_DEFAULT, HORIZON_CULL_DEPTH, REST_GAZE, WANDER_PITCH_BOUND, WANDER_YAW_BOUND,
+    ComposedEyeTransform, DecalageOffset, EYE_H_DEFAULT, EYE_SPLIT_DEFAULT, EYE_W_DEFAULT,
+    ExpressionDef, EyeSpec, GazeAngles, HORIZON_CULL_DEPTH, REST_GAZE, WANDER_PITCH_BOUND,
+    WANDER_YAW_BOUND, expression_def, expression_index, project_eyes_3d, sym_eyes,
 };
 use super::silhouettes::{
-    engine_shape_index, engine_shape_radii, project_silhouette_points, radius_at_angle, Silhouette,
-    RAYON,
+    RAYON, Silhouette, engine_shape_index, engine_shape_radii, project_silhouette_points,
+    radius_at_angle,
 };
 
 struct EyeFootprint {
@@ -220,11 +220,7 @@ fn solve_decalage_cases(cases: &[FitCase]) -> DecalageOffset {
     };
     let quant = |v: f64| -> f64 {
         let q = ((v / RAYON) * 1e6).round() / 1e6;
-        if q == 0.0 {
-            0.0
-        } else {
-            q
-        }
+        if q == 0.0 { 0.0 } else { q }
     };
     DecalageOffset {
         x: quant(hx),
@@ -568,5 +564,3 @@ pub fn fit_eyes_zero_clipping(sil: &Silhouette, eyes: &mut [ComposedEyeTransform
         ok
     }
 }
-
-

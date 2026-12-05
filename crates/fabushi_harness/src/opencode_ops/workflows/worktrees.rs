@@ -22,7 +22,9 @@ pub enum WorktreeError {
     InvalidBranch(String),
     #[error("managed worktree not found: {0}")]
     NotFound(String),
-    #[error("worktree '{id}' has uncommitted changes ({dirty_files} item(s)); pass force=true to discard")]
+    #[error(
+        "worktree '{id}' has uncommitted changes ({dirty_files} item(s)); pass force=true to discard"
+    )]
     DirtyWorktree { id: String, dirty_files: usize },
     #[error("git command failed: {0}")]
     GitCommandFailed(String),
@@ -77,7 +79,11 @@ impl WorktreeManager {
 
         let branch_exists = git_branch_exists(&canonical_repo, &branch_name);
         let mut cmd = Command::new("git");
-        cmd.arg("-C").arg(&canonical_repo).arg("worktree").arg("add").arg("-q");
+        cmd.arg("-C")
+            .arg(&canonical_repo)
+            .arg("worktree")
+            .arg("add")
+            .arg("-q");
         if branch_exists {
             cmd.arg(&wt_path).arg(&branch_name);
         } else {
@@ -125,8 +131,11 @@ impl WorktreeManager {
         repo_path_filter: Option<&Path>,
         branch_query: Option<&str>,
     ) -> Vec<WorktreeRecord> {
-        let canonical_filter = repo_path_filter
-            .and_then(|p| resolve_git_toplevel(p).ok().or_else(|| fs::canonicalize(p).ok()));
+        let canonical_filter = repo_path_filter.and_then(|p| {
+            resolve_git_toplevel(p)
+                .ok()
+                .or_else(|| fs::canonicalize(p).ok())
+        });
         let branch_needle = branch_query
             .map(str::trim)
             .filter(|s| !s.is_empty())

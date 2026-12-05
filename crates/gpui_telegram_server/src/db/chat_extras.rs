@@ -5,17 +5,28 @@ use gpui_telegram_proto::contracts::{
     BlockedUserDto, ContactDto, DraftDto, FolderDto, FolderShareLinkDto, InviteLinkDto,
     UpsertFolderRequest, UserPrivacySettingsDto,
 };
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{OptionalExtension, params};
 use serde_json::Value;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InviteJoinOutcome {
     Joined(ChatId),
-    PendingApproval { chat_id: ChatId, invite_id: String, request_id: i64, },
+    PendingApproval {
+        chat_id: ChatId,
+        invite_id: String,
+        request_id: i64,
+    },
 }
 
 impl ServerDatabase {
-    pub fn upsert_contact(&self, owner: UserId, contact_id: UserId, first_name: &str, last_name: Option<&str>, phone: Option<&str>) -> Result<ContactDto> {
+    pub fn upsert_contact(
+        &self,
+        owner: UserId,
+        contact_id: UserId,
+        first_name: &str,
+        last_name: Option<&str>,
+        phone: Option<&str>,
+    ) -> Result<ContactDto> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_conn(|conn| {
             conn.execute(
@@ -60,23 +71,32 @@ impl ServerDatabase {
 
     pub fn delete_contact(&self, owner: UserId, contact_id: UserId) -> Result<bool> {
         self.pool.with_conn(|conn| {
-            let n = conn.execute("DELETE FROM contacts WHERE owner_user_id = ?1 AND contact_user_id = ?2",
-                params![owner.0 as i64, contact_id.0 as i64]).map_db()?;
+            let n = conn
+                .execute(
+                    "DELETE FROM contacts WHERE owner_user_id = ?1 AND contact_user_id = ?2",
+                    params![owner.0 as i64, contact_id.0 as i64],
+                )
+                .map_db()?;
             Ok(n > 0)
         })
     }
 
-
     pub fn delete_chat(&self, chat_id: ChatId) -> Result<bool> {
         self.pool.with_conn(|conn| {
-            let n = conn.execute("DELETE FROM chats WHERE chat_id = ?1", params![chat_id.0]).map_db()?;
+            let n = conn
+                .execute("DELETE FROM chats WHERE chat_id = ?1", params![chat_id.0])
+                .map_db()?;
             Ok(n > 0)
         })
     }
 
     pub fn format_invite_link(public_base_url: &str, code: &str) -> String {
         let base = public_base_url.trim().trim_end_matches('/');
-        let clean_base = if base.is_empty() { crate::config::DEFAULT_PUBLIC_BASE_URL } else { base };
+        let clean_base = if base.is_empty() {
+            crate::config::DEFAULT_PUBLIC_BASE_URL
+        } else {
+            base
+        };
         let clean_code = code.trim().trim_start_matches('+');
         format!("{clean_base}/+{clean_code}")
     }
@@ -86,7 +106,9 @@ impl ServerDatabase {
         if let Some(rest) = trimmed
             .strip_prefix("tg://join?invite=")
             .or_else(|| trimmed.strip_prefix("TG://join?invite="))
-        { return rest.split('&').next().unwrap_or(rest).trim(); }
+        {
+            return rest.split('&').next().unwrap_or(rest).trim();
+        }
         let no_scheme = trimmed
             .strip_prefix("https://")
             .or_else(|| trimmed.strip_prefix("http://"))
@@ -101,7 +123,6 @@ impl ServerDatabase {
         }
         trimmed.trim_start_matches('+')
     }
-
 
     pub fn create_chat_invite_with_base_url(
         &self,
@@ -131,7 +152,6 @@ impl ServerDatabase {
         })
     }
 
-
     pub fn list_chat_invites_with_base_url(
         &self,
         chat_id: ChatId,
@@ -158,13 +178,21 @@ impl ServerDatabase {
 
     pub fn revoke_chat_invite(&self, chat_id: ChatId, invite_id: &str) -> Result<bool> {
         self.pool.with_conn(|conn| {
-            let n = conn.execute("UPDATE chat_invites SET is_revoked = 1 WHERE chat_id = ?1 AND invite_id = ?2", params![chat_id.0, invite_id]).map_db()?;
+            let n = conn
+                .execute(
+                    "UPDATE chat_invites SET is_revoked = 1 WHERE chat_id = ?1 AND invite_id = ?2",
+                    params![chat_id.0, invite_id],
+                )
+                .map_db()?;
             Ok(n > 0)
         })
     }
 
-
-    pub fn join_chat_by_invite_code_outcome(&self, user_id: UserId, code_or_link: &str) -> Result<InviteJoinOutcome> {
+    pub fn join_chat_by_invite_code_outcome(
+        &self,
+        user_id: UserId,
+        code_or_link: &str,
+    ) -> Result<InviteJoinOutcome> {
         let code = Self::extract_invite_code(code_or_link);
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_transaction(|tx| {
@@ -254,7 +282,12 @@ impl ServerDatabase {
         })
     }
 
-    pub fn upsert_folder(&self, user_id: UserId, folder_id: Option<i64>, req: &UpsertFolderRequest) -> Result<FolderDto> {
+    pub fn upsert_folder(
+        &self,
+        user_id: UserId,
+        folder_id: Option<i64>,
+        req: &UpsertFolderRequest,
+    ) -> Result<FolderDto> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let mut fid = folder_id.unwrap_or(req.id);
         self.pool.with_conn(|conn| {
@@ -300,7 +333,12 @@ impl ServerDatabase {
                 "DELETE FROM chat_folder_links WHERE owner_user_id = ?1 AND folder_id = ?2",
                 params![user_id.0 as i64, folder_id],
             );
-            let n = conn.execute("DELETE FROM chat_folders WHERE user_id = ?1 AND folder_id = ?2", params![user_id.0 as i64, folder_id]).map_db()?;
+            let n = conn
+                .execute(
+                    "DELETE FROM chat_folders WHERE user_id = ?1 AND folder_id = ?2",
+                    params![user_id.0 as i64, folder_id],
+                )
+                .map_db()?;
             Ok(n > 0)
         })
     }
@@ -403,7 +441,13 @@ impl ServerDatabase {
     ) -> Result<Option<(UserId, FolderShareLinkDto)>> {
         let base = public_base_url.trim_end_matches('/');
         let clean = slug.trim().trim_start_matches('/');
-        let extracted = clean.rsplit("/addlist/").next().unwrap_or(clean).split(['?', '#']).next().unwrap_or(clean)
+        let extracted = clean
+            .rsplit("/addlist/")
+            .next()
+            .unwrap_or(clean)
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(clean)
             .trim();
         self.pool.with_reader(|conn| {
             conn.query_row(
@@ -507,7 +551,15 @@ impl ServerDatabase {
         })
     }
 
-    pub fn set_chat_setting(&self, user_id: UserId, chat_id: ChatId, archived: Option<bool>, pinned: Option<bool>, muted: Option<bool>, mute_until_ms: Option<Option<i64>>) -> Result<(bool, bool, bool, Option<i64>)> {
+    pub fn set_chat_setting(
+        &self,
+        user_id: UserId,
+        chat_id: ChatId,
+        archived: Option<bool>,
+        pinned: Option<bool>,
+        muted: Option<bool>,
+        mute_until_ms: Option<Option<i64>>,
+    ) -> Result<(bool, bool, bool, Option<i64>)> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_transaction(|tx| {
             tx.execute(
@@ -539,7 +591,11 @@ impl ServerDatabase {
         })
     }
 
-    pub fn get_user_chat_setting(&self, user_id: UserId, chat_id: ChatId) -> Result<(bool, bool, bool, Option<i64>)> {
+    pub fn get_user_chat_setting(
+        &self,
+        user_id: UserId,
+        chat_id: ChatId,
+    ) -> Result<(bool, bool, bool, Option<i64>)> {
         self.pool.with_reader(|conn| {
             conn.query_row(
                 "SELECT is_archived, is_pinned, is_muted, mute_until_ms FROM user_chat_settings WHERE user_id = ?1 AND chat_id = ?2",
@@ -549,7 +605,12 @@ impl ServerDatabase {
         })
     }
 
-    pub fn pin_message(&self, chat_id: ChatId, message_id: MsgId, user_id: UserId) -> Result<Vec<i64>> {
+    pub fn pin_message(
+        &self,
+        chat_id: ChatId,
+        message_id: MsgId,
+        user_id: UserId,
+    ) -> Result<Vec<i64>> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_transaction(|tx| {
             tx.execute(
@@ -566,16 +627,25 @@ impl ServerDatabase {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_transaction(|tx| {
             if let Some(mid) = message_id {
-                tx.execute("DELETE FROM pinned_messages WHERE chat_id = ?1 AND message_id = ?2", params![chat_id.0, mid.0])
-                    .map_err(|e| TelegramError::Database(e.to_string()))?;
+                tx.execute(
+                    "DELETE FROM pinned_messages WHERE chat_id = ?1 AND message_id = ?2",
+                    params![chat_id.0, mid.0],
+                )
+                .map_err(|e| TelegramError::Database(e.to_string()))?;
             } else {
-                tx.execute("DELETE FROM pinned_messages WHERE chat_id = ?1", params![chat_id.0])
-                    .map_err(|e| TelegramError::Database(e.to_string()))?;
+                tx.execute(
+                    "DELETE FROM pinned_messages WHERE chat_id = ?1",
+                    params![chat_id.0],
+                )
+                .map_err(|e| TelegramError::Database(e.to_string()))?;
             }
             let ids = Self::query_pinned_ids_tx(tx, chat_id)?;
             let latest = ids.first().copied();
-            tx.execute("UPDATE chats SET pinned_message_id = ?1, updated_at_ms = ?2 WHERE chat_id = ?3", params![latest, now_ms, chat_id.0])
-                .map_err(|e| TelegramError::Database(e.to_string()))?;
+            tx.execute(
+                "UPDATE chats SET pinned_message_id = ?1, updated_at_ms = ?2 WHERE chat_id = ?3",
+                params![latest, now_ms, chat_id.0],
+            )
+            .map_err(|e| TelegramError::Database(e.to_string()))?;
             Ok(ids)
         })
     }
@@ -593,7 +663,6 @@ impl ServerDatabase {
             rows.collect::<std::result::Result<Vec<i64>, _>>().map_db()
         })
     }
-
 
     pub fn list_pinned_message_dtos_for_user(
         &self,
@@ -633,18 +702,32 @@ impl ServerDatabase {
     }
 
     fn query_pinned_ids_tx(tx: &rusqlite::Transaction<'_>, chat_id: ChatId) -> Result<Vec<i64>> {
-        let mut stmt = tx.prepare(
+        let mut stmt = tx
+            .prepare(
                 "SELECT pm.message_id
                  FROM pinned_messages pm
                  INNER JOIN messages m ON m.chat_id = pm.chat_id AND m.message_id = pm.message_id
                  WHERE pm.chat_id = ?1 AND m.deleted_at_ms IS NULL
                  ORDER BY pm.pinned_at_ms DESC, pm.message_id DESC",
-            ).map_err(|e| TelegramError::Database(e.to_string()))?;
-        let rows = stmt.query_map(params![chat_id.0], |r| r.get(0)).map_err(|e| TelegramError::Database(e.to_string()))?;
-        rows.collect::<std::result::Result<Vec<i64>, _>>().map_err(|e| TelegramError::Database(e.to_string()))
+            )
+            .map_err(|e| TelegramError::Database(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![chat_id.0], |r| r.get(0))
+            .map_err(|e| TelegramError::Database(e.to_string()))?;
+        rows.collect::<std::result::Result<Vec<i64>, _>>()
+            .map_err(|e| TelegramError::Database(e.to_string()))
     }
 
-    pub fn upsert_draft(&self, user_id: UserId, chat_id: ChatId, topic_id: i64, text: &str, entities: &Value, reply_to: Option<i64>, no_webpage: bool) -> Result<Option<DraftDto>> {
+    pub fn upsert_draft(
+        &self,
+        user_id: UserId,
+        chat_id: ChatId,
+        topic_id: i64,
+        text: &str,
+        entities: &Value,
+        reply_to: Option<i64>,
+        no_webpage: bool,
+    ) -> Result<Option<DraftDto>> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_conn(|conn| {
             if text.is_empty() && reply_to.is_none() {
@@ -668,7 +751,12 @@ impl ServerDatabase {
         })
     }
 
-    pub fn get_draft(&self, user_id: UserId, chat_id: ChatId, topic_id: i64) -> Result<Option<DraftDto>> {
+    pub fn get_draft(
+        &self,
+        user_id: UserId,
+        chat_id: ChatId,
+        topic_id: i64,
+    ) -> Result<Option<DraftDto>> {
         self.pool.with_reader(|conn| {
             conn.query_row(
                 "SELECT text, entities_json, reply_to_msg_id, date_ms FROM drafts WHERE user_id = ?1 AND chat_id = ?2 AND topic_id = ?3",
@@ -683,10 +771,15 @@ impl ServerDatabase {
     }
 
     pub fn clear_chat_history(&self, chat_id: ChatId, user_id: UserId) -> Result<usize> {
-        self.clear_chat_history_with_ids(chat_id, user_id).map(|ids| ids.len())
+        self.clear_chat_history_with_ids(chat_id, user_id)
+            .map(|ids| ids.len())
     }
 
-    pub fn clear_chat_history_with_ids(&self, chat_id: ChatId, user_id: UserId) -> Result<Vec<MsgId>> {
+    pub fn clear_chat_history_with_ids(
+        &self,
+        chat_id: ChatId,
+        user_id: UserId,
+    ) -> Result<Vec<MsgId>> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_transaction(|tx| {
             let ids: Vec<MsgId> = {
@@ -727,7 +820,9 @@ impl ServerDatabase {
             rows.collect::<std::result::Result<Vec<_>, _>>().map_db()
         })?;
 
-        if expired_pairs.is_empty() { return Ok(Vec::new()); }
+        if expired_pairs.is_empty() {
+            return Ok(Vec::new());
+        }
 
         self.pool.with_transaction(|tx| {
             let mut grouped: Vec<(ChatId, Vec<MsgId>)> = Vec::new();
@@ -775,21 +870,29 @@ impl ServerDatabase {
 
     pub fn leave_or_delete_chat(&self, chat_id: ChatId, user_id: UserId) -> Result<bool> {
         self.pool.with_transaction(|tx| {
-            let chat_info: Option<(i64, i64)> = tx.query_row(
+            let chat_info: Option<(i64, i64)> = tx
+                .query_row(
                     "SELECT chat_type, creator_id FROM chats WHERE chat_id = ?1",
                     params![chat_id.0],
                     |r| Ok((r.get(0)?, r.get(1)?)),
-                ).optional().map_err(|e| TelegramError::Database(e.to_string()))?;
-            let Some((chat_type, creator_id)) = chat_info else { return Ok(false); };
+                )
+                .optional()
+                .map_err(|e| TelegramError::Database(e.to_string()))?;
+            let Some((chat_type, creator_id)) = chat_info else {
+                return Ok(false);
+            };
             if matches!(chat_type, 0 | 4 | 5) || creator_id == user_id.0 as i64 {
-                let n = tx.execute("DELETE FROM chats WHERE chat_id = ?1", params![chat_id.0])
+                let n = tx
+                    .execute("DELETE FROM chats WHERE chat_id = ?1", params![chat_id.0])
                     .map_err(|e| TelegramError::Database(e.to_string()))?;
                 Ok(n > 0)
             } else {
-                let n = tx.execute(
+                let n = tx
+                    .execute(
                         "DELETE FROM chat_members WHERE chat_id = ?1 AND user_id = ?2",
                         params![chat_id.0, user_id.0 as i64],
-                    ).map_err(|e| TelegramError::Database(e.to_string()))?;
+                    )
+                    .map_err(|e| TelegramError::Database(e.to_string()))?;
                 let _ = tx.execute(
                     "DELETE FROM user_chat_settings WHERE chat_id = ?1 AND user_id = ?2",
                     params![chat_id.0, user_id.0 as i64],
@@ -805,7 +908,8 @@ impl ServerDatabase {
             conn.execute(
                 "UPDATE chats SET message_ttl_seconds = ?1, updated_at_ms = ?2 WHERE chat_id = ?3",
                 params![ttl_seconds as i64, now_ms, chat_id.0],
-            ).map_db()?;
+            )
+            .map_db()?;
             Ok(ttl_seconds)
         })
     }
@@ -816,12 +920,17 @@ impl ServerDatabase {
                 "SELECT message_ttl_seconds FROM chats WHERE chat_id = ?1",
                 params![chat_id.0],
                 |r| Ok(r.get::<_, i64>(0)?.max(0) as u32),
-            ).optional().map_db().map(|o| o.unwrap_or(0))
+            )
+            .optional()
+            .map_db()
+            .map(|o| o.unwrap_or(0))
         })
     }
 
     pub fn block_user(&self, owner: UserId, target: UserId) -> Result<BlockedUserDto> {
-        if owner == target { return Err(TelegramError::Validation("Cannot block yourself".into())); }
+        if owner == target {
+            return Err(TelegramError::Validation("Cannot block yourself".into()));
+        }
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_conn(|conn| {
             let exists: bool = conn.query_row(
@@ -857,10 +966,12 @@ impl ServerDatabase {
 
     pub fn unblock_user(&self, owner: UserId, target: UserId) -> Result<bool> {
         self.pool.with_conn(|conn| {
-            let n = conn.execute(
+            let n = conn
+                .execute(
                     "DELETE FROM blocked_users WHERE owner_user_id = ?1 AND blocked_user_id = ?2",
                     params![owner.0 as i64, target.0 as i64],
-                ).map_db()?;
+                )
+                .map_db()?;
             Ok(n > 0)
         })
     }
@@ -899,16 +1010,18 @@ impl ServerDatabase {
 
     pub fn get_user_privacy_settings(&self, user_id: UserId) -> Result<UserPrivacySettingsDto> {
         self.pool.with_reader(|conn| {
-            let raw: Option<String> = conn.query_row(
+            let raw: Option<String> = conn
+                .query_row(
                     "SELECT settings_json FROM user_privacy_settings WHERE user_id = ?1",
                     params![user_id.0 as i64],
                     |r| r.get(0),
-                ).optional().map_db()?;
+                )
+                .optional()
+                .map_db()?;
             match raw {
                 Some(s) => Ok(serde_json::from_str(&s).unwrap_or_default()),
                 None => Ok(UserPrivacySettingsDto::default()),
             }
         })
     }
-
 }

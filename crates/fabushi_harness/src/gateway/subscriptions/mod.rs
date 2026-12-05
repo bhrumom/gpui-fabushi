@@ -1,6 +1,6 @@
 use crate::gateway::presets::ProtocolKind;
-use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine as _;
+use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -173,10 +173,6 @@ impl SubscriptionRegistry {
         self.accounts.iter().any(|a| a.active)
     }
 
-    pub fn active_accounts(&self) -> Vec<&SubscriptionAccount> {
-        self.accounts.iter().filter(|a| a.active).collect()
-    }
-
     pub fn find(&self, id: &str) -> Option<&SubscriptionAccount> {
         self.accounts.iter().find(|a| a.id == id)
     }
@@ -228,7 +224,12 @@ pub fn parse_gcloud_config_default(raw: &str) -> (Option<String>, Option<String>
         }
         if let Some((k, v)) = line.split_once('=') {
             let key = k.trim().to_ascii_lowercase();
-            let val = v.trim().trim_matches('"').trim_matches('\'').trim().to_string();
+            let val = v
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .trim()
+                .to_string();
             if val.is_empty() {
                 continue;
             }
@@ -252,7 +253,11 @@ pub fn scan_vertex_adc(home: &Path, env_path: Option<&Path>) -> Option<Subscript
         .join("application_default_credentials.json");
     let windows_appdata_path = std::env::var_os("APPDATA")
         .filter(|v| !v.is_empty())
-        .map(|v| PathBuf::from(v).join("gcloud").join("application_default_credentials.json"));
+        .map(|v| {
+            PathBuf::from(v)
+                .join("gcloud")
+                .join("application_default_credentials.json")
+        });
     let cred_path = if let Some(p) = env_path {
         if p.is_file() {
             p.to_path_buf()
@@ -276,7 +281,11 @@ pub fn scan_vertex_adc(home: &Path, env_path: Option<&Path>) -> Option<Subscript
 
     // Fallback: check ~/.config/gcloud/configurations/config_default
     if creds.quota_project_id.is_none() || creds.account.is_none() {
-        let config_default_path = home.join(".config").join("gcloud").join("configurations").join("config_default");
+        let config_default_path = home
+            .join(".config")
+            .join("gcloud")
+            .join("configurations")
+            .join("config_default");
         if let Ok(cfg_raw) = std::fs::read_to_string(&config_default_path) {
             let (fb_proj, fb_acct) = parse_gcloud_config_default(&cfg_raw);
             if creds.quota_project_id.is_none() {
@@ -288,7 +297,9 @@ pub fn scan_vertex_adc(home: &Path, env_path: Option<&Path>) -> Option<Subscript
         }
     }
 
-    let id_suffix = creds.account.as_deref()
+    let id_suffix = creds
+        .account
+        .as_deref()
         .or(creds.quota_project_id.as_deref())
         .unwrap_or("adc");
     let label = match (&creds.account, &creds.quota_project_id) {
@@ -349,12 +360,13 @@ pub fn redact_oauth_error_body(raw: &str) -> String {
         trimmed.to_string()
     };
 
-    let masker = crate::gateway::masking::MaskingEngine::new(crate::gateway::masking::MaskingConfig {
-        enabled: true,
-        mask_secrets: true,
-        mask_personal: false,
-        ..Default::default()
-    });
+    let masker =
+        crate::gateway::masking::MaskingEngine::new(crate::gateway::masking::MaskingConfig {
+            enabled: true,
+            mask_secrets: true,
+            mask_personal: false,
+            ..Default::default()
+        });
     let masked = masker.mask_text(&summary).masked_text;
     let max_chars = 200;
     if masked.chars().count() > max_chars {
@@ -551,8 +563,9 @@ impl VertexTokenManager {
             });
         }
 
-        let token_resp: GoogleOAuthTokenResponse = serde_json::from_str(&body)
-            .map_err(|e| TokenRefreshError::Parse(format!("{e}: {}", redact_oauth_error_body(&body))))?;
+        let token_resp: GoogleOAuthTokenResponse = serde_json::from_str(&body).map_err(|e| {
+            TokenRefreshError::Parse(format!("{e}: {}", redact_oauth_error_body(&body)))
+        })?;
         Ok(token_resp)
     }
 }
@@ -603,7 +616,10 @@ pub fn persist_codex_auth_json(
     }
 
     let mut root = serde_json::Map::new();
-    root.insert("auth_mode".to_string(), Value::String("chatgpt".to_string()));
+    root.insert(
+        "auth_mode".to_string(),
+        Value::String("chatgpt".to_string()),
+    );
     root.insert(
         "OPENAI_API_KEY".to_string(),
         match api_key.map(str::trim).filter(|s| !s.is_empty()) {
@@ -682,30 +698,29 @@ fn update_codex_auth_json_tokens(
     write_private_json_atomic(path, &doc)
 }
 
-
 mod part_2;
-pub use part_2::*;
-use part_2::non_empty_str;
 use part_2::extract_codex_jwt_email;
+use part_2::non_empty_str;
+pub use part_2::*;
 mod part_3;
-pub use part_3::*;
-use part_3::scan_codex_dir;
 use part_3::scan_claude_config_dir;
+use part_3::scan_codex_dir;
 use part_3::scan_copilot_dir;
+pub use part_3::*;
 mod part_4;
-pub use part_4::*;
-use part_4::scan_gemini_dir;
-use part_4::scan_antigravity_dir;
-use part_4::scan_grok_dir;
-use part_4::parse_codex_config_summary;
-use part_4::read_vertex_adc_for_account;
-use part_4::read_codex_oauth_for_account;
-use part_4::read_magpie_vertex_location;
+use part_4::build_available_models;
+use part_4::dedup_syncable_items;
 use part_4::normalize_sync_display_label;
 use part_4::normalize_sync_plan_label;
-use part_4::dedup_syncable_items;
+use part_4::parse_codex_config_summary;
+use part_4::read_codex_oauth_for_account;
 use part_4::read_local_codex_cached_models;
 use part_4::read_local_vertex_and_gemini_cached_models;
-use part_4::build_available_models;
+use part_4::read_magpie_vertex_location;
+use part_4::read_vertex_adc_for_account;
+use part_4::scan_antigravity_dir;
+use part_4::scan_gemini_dir;
+use part_4::scan_grok_dir;
+pub use part_4::*;
 mod part_5;
 pub use part_5::*;

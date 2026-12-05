@@ -13,9 +13,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use gpui::{Modifiers, RenderImage};
 use fabushi_ui_specs::contracts::avatar::{AvatarHue, BloubShape};
 use fabushi_ui_specs::contracts::limits::INPUT_LIMITS;
+use gpui::{Modifiers, RenderImage};
 
 /// Default URL opened for new OpenBot browser tabs (`browser-suggestions.ts`).
 pub const BROWSER_NEW_TAB_URL: &str = "https://www.google.com";
@@ -338,7 +338,9 @@ pub fn browser_suggestions(
 
     let matches_page = |url: &str, title: &str| {
         title.to_ascii_lowercase().contains(&text)
-            || browser_display_url(url).to_ascii_lowercase().contains(&text)
+            || browser_display_url(url)
+                .to_ascii_lowercase()
+                .contains(&text)
     };
     let mut rows: Vec<BrowserSuggestion> = Vec::new();
     let mut add = |row: BrowserSuggestion| {
@@ -462,7 +464,11 @@ pub fn resolve_browser_view_command(
         && !mods.alt
         && (key == "pageup" || key == "pagedown")
     {
-        return Some(BrowserViewCommand::Move(if key == "pagedown" { 1 } else { -1 }));
+        return Some(BrowserViewCommand::Move(if key == "pagedown" {
+            1
+        } else {
+            -1
+        }));
     }
     if !mod_primary {
         return None;
@@ -493,14 +499,30 @@ pub fn resolve_browser_view_command(
         "r" => Some(BrowserViewCommand::Reload),
         "[" => Some(BrowserViewCommand::Back),
         "]" => Some(BrowserViewCommand::Forward),
-        "1" => Some(BrowserViewCommand::SelectIndex(BrowserTabIndexTarget::Index(0))),
-        "2" => Some(BrowserViewCommand::SelectIndex(BrowserTabIndexTarget::Index(1))),
-        "3" => Some(BrowserViewCommand::SelectIndex(BrowserTabIndexTarget::Index(2))),
-        "4" => Some(BrowserViewCommand::SelectIndex(BrowserTabIndexTarget::Index(3))),
-        "5" => Some(BrowserViewCommand::SelectIndex(BrowserTabIndexTarget::Index(4))),
-        "6" => Some(BrowserViewCommand::SelectIndex(BrowserTabIndexTarget::Index(5))),
-        "7" => Some(BrowserViewCommand::SelectIndex(BrowserTabIndexTarget::Index(6))),
-        "8" => Some(BrowserViewCommand::SelectIndex(BrowserTabIndexTarget::Index(7))),
+        "1" => Some(BrowserViewCommand::SelectIndex(
+            BrowserTabIndexTarget::Index(0),
+        )),
+        "2" => Some(BrowserViewCommand::SelectIndex(
+            BrowserTabIndexTarget::Index(1),
+        )),
+        "3" => Some(BrowserViewCommand::SelectIndex(
+            BrowserTabIndexTarget::Index(2),
+        )),
+        "4" => Some(BrowserViewCommand::SelectIndex(
+            BrowserTabIndexTarget::Index(3),
+        )),
+        "5" => Some(BrowserViewCommand::SelectIndex(
+            BrowserTabIndexTarget::Index(4),
+        )),
+        "6" => Some(BrowserViewCommand::SelectIndex(
+            BrowserTabIndexTarget::Index(5),
+        )),
+        "7" => Some(BrowserViewCommand::SelectIndex(
+            BrowserTabIndexTarget::Index(6),
+        )),
+        "8" => Some(BrowserViewCommand::SelectIndex(
+            BrowserTabIndexTarget::Index(7),
+        )),
         "9" => Some(BrowserViewCommand::SelectIndex(BrowserTabIndexTarget::Last)),
         _ => None,
     }
@@ -869,11 +891,7 @@ impl OpenBotBrowserSession {
                 return Some(idx);
             }
         }
-        if self.tabs.is_empty() {
-            None
-        } else {
-            Some(0)
-        }
+        if self.tabs.is_empty() { None } else { Some(0) }
     }
 
     pub fn tab_by_id(&self, tab_id: &str) -> Option<&BrowserTabEntry> {
@@ -1119,7 +1137,11 @@ impl OpenBotBrowserSession {
             .iter()
             .position(|e| e.url == url)
             .map(|idx| self.history.remove(idx));
-        let visits = prev.as_ref().map(|p| p.visits).unwrap_or(0).saturating_add(1);
+        let visits = prev
+            .as_ref()
+            .map(|p| p.visits)
+            .unwrap_or(0)
+            .saturating_add(1);
         let resolved_title = if !title.trim().is_empty() {
             title.trim().to_string()
         } else if let Some(p) = prev {
@@ -1204,8 +1226,8 @@ impl OpenBotBrowserSession {
             return false;
         };
         let id = self.tabs[idx].id.clone();
-        let next = (idx as isize + offset)
-            .clamp(0, self.tabs.len().saturating_sub(1) as isize) as usize;
+        let next =
+            (idx as isize + offset).clamp(0, self.tabs.len().saturating_sub(1) as isize) as usize;
         self.move_tab(&id, next)
     }
 }

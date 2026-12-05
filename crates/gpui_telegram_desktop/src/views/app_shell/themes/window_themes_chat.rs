@@ -38,9 +38,9 @@ impl Default for WindowThemesChatThemes {
 
 impl Render for WindowThemesChatThemes {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .text_xs()
-            .text_color(rgb(0x82868A))
-            .child(format!("ChatTheme [peer={}]: emoticon={:?}", self.peer_id, self.emoticon))
+        div().text_xs().text_color(rgb(0x82868A)).child(format!(
+            "ChatTheme [peer={}]: emoticon={:?}",
+            self.peer_id, self.emoticon
+        ))
     }
 }

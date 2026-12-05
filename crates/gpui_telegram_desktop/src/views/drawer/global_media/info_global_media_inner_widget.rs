@@ -2,7 +2,6 @@
 //! Upstream: Telegram/SourceFiles/info/global_media/info_global_media_inner_widget.cpp
 //! Subsystem: info | Feature ID: TCG-N23 | Disposition: gpui_ui_1to1
 
-
 use gpui::*;
 use std::collections::HashSet;
 
@@ -156,49 +155,52 @@ impl Render for InfoGlobalMediaInnerWidgetGlobalMedia {
         let mut root = div().flex().flex_col().size_full().p(px(12.0));
 
         if is_empty {
-            root = root.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .py(px(40.0))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(0x707579))
-                            .child(if query.is_empty() {
+            root =
+                root.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .py(px(40.0))
+                        .child(div().text_sm().text_color(rgb(0x707579)).child(
+                            if query.is_empty() {
                                 "No media files found".to_string()
                             } else {
                                 format!("No results for \"{}\"", query)
-                            }),
-                    ),
-            );
+                            },
+                        )),
+                );
         } else {
-            root = root.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .children(self.items.iter().map(|item| {
-                        let is_selected = self.selected_ids.contains(&item.id);
-                        div()
-                            .flex()
-                            .flex_row()
-                            .justify_between()
-                            .items_center()
-                            .p(px(8.0))
-                            .rounded(px(6.0))
-                            .bg(if is_selected { rgb(0x2b5278) } else { rgb(0x17212b) })
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .child(div().text_sm().child(item.title.clone()))
-                                    .child(div().text_xs().text_color(rgb(0x707579)).child(item.subtitle.clone())),
-                            )
-                    })),
-            );
+            root = root.child(div().flex().flex_col().gap(px(4.0)).children(
+                self.items.iter().map(|item| {
+                    let is_selected = self.selected_ids.contains(&item.id);
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_between()
+                        .items_center()
+                        .p(px(8.0))
+                        .rounded(px(6.0))
+                        .bg(if is_selected {
+                            rgb(0x2b5278)
+                        } else {
+                            rgb(0x17212b)
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .child(div().text_sm().child(item.title.clone()))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(0x707579))
+                                        .child(item.subtitle.clone()),
+                                ),
+                        )
+                }),
+            ));
         }
 
         root

@@ -1,7 +1,10 @@
 //! Pure-Rust conversation status, subagent, memory-change & turn-trace contracts.
 
+use super::limits::{
+    INPUT_LIMITS, double_option, is_bounded_string, is_identifier, is_iso_timestamp,
+    is_nullable_bounded_string, non_null_option,
+};
 use serde::{Deserialize, Serialize};
-use super::limits::{INPUT_LIMITS, double_option, is_bounded_string, is_identifier, is_iso_timestamp, is_nullable_bounded_string, non_null_option};
 
 pub const CONVERSATION_SUBAGENT_LIMIT: usize = 24;
 pub const CONVERSATION_SUBAGENT_STEP_LIMIT: usize = 40;
@@ -30,7 +33,6 @@ pub enum ConversationMessageStatus {
     Failed,
     Interrupted,
 }
-
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -95,7 +97,10 @@ impl ConversationSubagent {
             && is_bounded_string(&self.started_at, 160)
             && is_nullable_bounded_string(self.ended_at.as_deref(), 160)
             && self.steps.len() <= CONVERSATION_SUBAGENT_STEP_LIMIT
-            && self.steps.iter().all(|s| is_identifier(&s.id) && is_bounded_string(&s.text, 500))
+            && self
+                .steps
+                .iter()
+                .all(|s| is_identifier(&s.id) && is_bounded_string(&s.text, 500))
             && is_nullable_bounded_string(self.error.as_deref(), 500)
             && self.background.is_none_or(|b| b)
     }
@@ -229,7 +234,11 @@ pub struct ConversationTurnTrace {
         deserialize_with = "non_null_option"
     )]
     pub cached_input: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none", with = "double_option")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "double_option"
+    )]
     pub cost_usd: Option<Option<f64>>,
 }
 
@@ -240,11 +249,18 @@ impl ConversationTurnTrace {
             && self.steps.len() <= CONVERSATION_TRACE_STEP_LIMIT
             && self.steps.iter().all(|s| {
                 is_identifier(&s.id)
-                    && s.text.as_deref().is_none_or(|t| is_bounded_string(t, CONVERSATION_TRACE_TEXT_LIMIT))
-                    && s.command.as_deref().is_none_or(|c| is_bounded_string(c, CONVERSATION_TRACE_TEXT_LIMIT))
-                    && s.error.as_deref().is_none_or(|e| is_bounded_string(e, CONVERSATION_TRACE_TEXT_LIMIT))
+                    && s.text
+                        .as_deref()
+                        .is_none_or(|t| is_bounded_string(t, CONVERSATION_TRACE_TEXT_LIMIT))
+                    && s.command
+                        .as_deref()
+                        .is_none_or(|c| is_bounded_string(c, CONVERSATION_TRACE_TEXT_LIMIT))
+                    && s.error
+                        .as_deref()
+                        .is_none_or(|e| is_bounded_string(e, CONVERSATION_TRACE_TEXT_LIMIT))
                     && s.recipient_agent_ids.as_ref().is_none_or(|ids| {
-                        ids.len() <= INPUT_LIMITS.message_recipients && ids.iter().all(|id| is_identifier(id))
+                        ids.len() <= INPUT_LIMITS.message_recipients
+                            && ids.iter().all(|id| is_identifier(id))
                     })
                     && is_bounded_string(&s.started_at, 160)
                     && is_nullable_bounded_string(s.ended_at.as_deref(), 160)
@@ -252,6 +268,9 @@ impl ConversationTurnTrace {
             })
             && self.tokens.is_none_or(|t| t <= MAX_JS_SAFE_INTEGER)
             && self.cached_input.is_none_or(|c| c <= MAX_JS_SAFE_INTEGER)
-            && self.cost_usd.as_ref().is_none_or(|opt| opt.is_none_or(|c| c.is_finite() && c >= 0.0))
+            && self
+                .cost_usd
+                .as_ref()
+                .is_none_or(|opt| opt.is_none_or(|c| c.is_finite() && c >= 0.0))
     }
 }

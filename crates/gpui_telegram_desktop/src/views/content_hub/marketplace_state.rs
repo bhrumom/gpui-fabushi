@@ -3,20 +3,20 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use gpui_telegram_proto::marketplace::{
-    MarketplaceAppListingDto, MarketplaceConnectionDto, MarketplaceOAuthConfigResponse,
-    MarketplaceToolSchemaDto,
-};
-use fabushi_harness::marketplace::{
-    DEFAULT_GITHUB_APP_SLUG, DEFAULT_GITHUB_DEVICE_CLIENT_ID, GitHubRepoSummary,
-    VaultCliProbeStatus,
-};
 use fabushi_harness::marketplace::{
     ConnectedAppRecord, OpenBotAgentCatalogItem, OpenBotCatalog, OpenBotConnectorCatalogItem,
     OpenBotPluginCatalogItem, OpenBotSkillCatalogItem, SKILL_CATEGORIES,
     openbot_marketplace_catalog,
 };
+use fabushi_harness::marketplace::{
+    DEFAULT_GITHUB_APP_SLUG, DEFAULT_GITHUB_DEVICE_CLIENT_ID, GitHubRepoSummary,
+    VaultCliProbeStatus,
+};
 use fabushi_harness::marketplace::{McpKeyValue, McpServerConfig, McpTransport};
+use gpui_telegram_proto::marketplace::{
+    MarketplaceAppListingDto, MarketplaceConnectionDto, MarketplaceOAuthConfigResponse,
+    MarketplaceToolSchemaDto,
+};
 
 use crate::i18n::tr_str;
 use crate::views::content_hub::EditableFieldState;
@@ -188,7 +188,8 @@ impl MarketplaceAppEntry {
                 McpTransport::Stdio => {
                     let cmd = s.command.as_deref().unwrap_or("").trim();
                     if cmd.is_empty() {
-                        tr_str(lang, "自定义 STDIO MCP 服务器", "Custom STDIO MCP server").to_string()
+                        tr_str(lang, "自定义 STDIO MCP 服务器", "Custom STDIO MCP server")
+                            .to_string()
                     } else {
                         format!("STDIO · {cmd}")
                     }
@@ -696,9 +697,14 @@ impl MarketplaceHubState {
             }
             if let Some(rec) = self.connected_record(app_id) {
                 for (k, v) in &rec.metadata {
-                    let is_empty_repos = (k == "github_repos_json" && (v.trim().is_empty() || v.trim() == "[]"))
+                    let is_empty_repos = (k == "github_repos_json"
+                        && (v.trim().is_empty() || v.trim() == "[]"))
                         || (k == "github_repo_count" && v.trim() == "0");
-                    if is_empty_repos && merged.get(k).is_some_and(|sv| !sv.trim().is_empty() && sv.trim() != "[]" && sv.trim() != "0") {
+                    if is_empty_repos
+                        && merged.get(k).is_some_and(|sv| {
+                            !sv.trim().is_empty() && sv.trim() != "[]" && sv.trim() != "0"
+                        })
+                    {
                         continue;
                     }
                     merged.insert(k.clone(), v.clone());
@@ -799,7 +805,10 @@ impl MarketplaceHubState {
     /// status is `"connected"` (never for `needs_reauth`, `needs_sign_in`, `expired`, or `error`).
     pub fn is_app_connected(&self, app_id: &str) -> bool {
         if let Some(custom_id) = app_id.strip_prefix("custom:") {
-            return self.mcp_servers.iter().any(|s| s.id == custom_id && s.enabled);
+            return self
+                .mcp_servers
+                .iter()
+                .any(|s| s.id == custom_id && s.enabled);
         }
         self.connection_status(app_id)
             .is_some_and(|st| st.eq_ignore_ascii_case("connected"))

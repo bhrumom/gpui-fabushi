@@ -77,7 +77,9 @@ pub enum Refusal {
     Blocked(String),
     #[error("Refusal::Web:{0}")]
     Web(String),
-    #[error("Refusal::GrantRequired: active BrowserGrant::Held is required before calling browser_* tools")]
+    #[error(
+        "Refusal::GrantRequired: active BrowserGrant::Held is required before calling browser_* tools"
+    )]
     GrantRequired,
     #[error("Refusal::CdpDisallowed:{0}")]
     CdpDisallowed(String),
@@ -86,10 +88,7 @@ pub enum Refusal {
 /// Verified URL approved by [`BrowserPolicy::check_url`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AllowedUrl {
-    OcPreview {
-        url: String,
-        resolved_path: PathBuf,
-    },
+    OcPreview { url: String, resolved_path: PathBuf },
     Https(String),
     LoopbackHttp(String),
 }

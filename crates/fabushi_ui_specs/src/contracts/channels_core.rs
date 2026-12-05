@@ -138,8 +138,25 @@ impl ChannelIconName {
 }
 
 pub const CHANNEL_ICON_NAMES: [&str; 20] = [
-    "megaphone", "chart", "lifebuoy", "search", "briefcase", "code", "globe", "mail", "calendar",
-    "gift", "palette", "brain", "book", "sparkles", "star", "zap", "shield", "store", "workflow",
+    "megaphone",
+    "chart",
+    "lifebuoy",
+    "search",
+    "briefcase",
+    "code",
+    "globe",
+    "mail",
+    "calendar",
+    "gift",
+    "palette",
+    "brain",
+    "book",
+    "sparkles",
+    "star",
+    "zap",
+    "shield",
+    "store",
+    "workflow",
     "card",
 ];
 
@@ -249,7 +266,11 @@ pub struct ChannelDraft {
         deserialize_with = "non_null_option"
     )]
     pub browser: Option<ChannelBrowser>,
-    #[serde(default, skip_serializing_if = "Option::is_none", with = "double_option")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "double_option"
+    )]
     pub icon: Option<Option<ChannelIcon>>,
 }
 
@@ -264,21 +285,31 @@ pub fn with_browser_member(draft: &mut ChannelDraft) {
 impl ChannelDraft {
     pub fn validate_with_limit(&self, instructions_limit: usize) -> Result<(), ContractError> {
         if self.name.trim().is_empty() || !is_bounded_string(&self.name, INPUT_LIMITS.agent_name) {
-            return Err(ContractError::InvalidValue("Invalid channel name.".to_string()));
+            return Err(ContractError::InvalidValue(
+                "Invalid channel name.".to_string(),
+            ));
         }
         if !is_bounded_string(&self.title, INPUT_LIMITS.agent_title) {
-            return Err(ContractError::InvalidValue("Invalid channel title.".to_string()));
+            return Err(ContractError::InvalidValue(
+                "Invalid channel title.".to_string(),
+            ));
         }
         if !is_bounded_string(&self.instructions, instructions_limit) {
-            return Err(ContractError::InvalidValue("Channel instructions exceed limit.".to_string()));
+            return Err(ContractError::InvalidValue(
+                "Channel instructions exceed limit.".to_string(),
+            ));
         }
         if self.members.len() > INPUT_LIMITS.agents {
-            return Err(ContractError::InvalidValue("Too many channel members.".to_string()));
+            return Err(ContractError::InvalidValue(
+                "Too many channel members.".to_string(),
+            ));
         }
         let mut member_ids = HashSet::new();
         for m in &self.members {
             if !is_identifier(&m.agent_id) || !member_ids.insert(m.agent_id.as_str()) {
-                return Err(ContractError::InvalidValue("Invalid or duplicate channel member.".to_string()));
+                return Err(ContractError::InvalidValue(
+                    "Invalid or duplicate channel member.".to_string(),
+                ));
             }
         }
         if let Some(lead) = &self.lead_agent_id
@@ -298,14 +329,19 @@ impl ChannelDraft {
         if let Some(Some(icon)) = &self.icon
             && !icon.is_valid()
         {
-            return Err(ContractError::InvalidValue("Invalid channel icon.".to_string()));
+            return Err(ContractError::InvalidValue(
+                "Invalid channel icon.".to_string(),
+            ));
         }
         Ok(())
     }
 
     /// Strict write-side validator: enforces `agent_description = 2_000` on modified instructions,
     /// while allowing `stored_channel_instructions = 32_000` when instructions are unchanged (`channel-service.ts:L660-L664`).
-    pub fn validate_strict(&self, existing_instructions: Option<&str>) -> Result<(), ContractError> {
+    pub fn validate_strict(
+        &self,
+        existing_instructions: Option<&str>,
+    ) -> Result<(), ContractError> {
         let limit = if existing_instructions == Some(self.instructions.as_str()) {
             INPUT_LIMITS.stored_channel_instructions
         } else {
@@ -324,7 +360,11 @@ pub struct Channel {
     pub archived: bool,
     pub revision: u64,
     pub created_at: String,
-    #[serde(default, skip_serializing_if = "Option::is_none", with = "double_option")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "double_option"
+    )]
     pub image_url: Option<Option<String>>,
     #[serde(
         default,
@@ -348,14 +388,17 @@ impl Channel {
                 .is_none_or(|opt| opt.as_deref().is_none_or(|u| is_bounded_string(u, 2_048)))
             && self.folders.as_ref().is_none_or(|f| {
                 f.len() <= CHANNEL_FOLDER_LIMIT
-                    && f.iter().all(|p| !p.is_empty() && is_bounded_string(p, INPUT_LIMITS.path))
+                    && f.iter()
+                        .all(|p| !p.is_empty() && is_bounded_string(p, INPUT_LIMITS.path))
             })
     }
 
     /// Lenient read-side decoder (`ipc-chat-channels.ts:decodeChannel` / `normalizeSavedChannel`, `L222-L248`).
     pub fn decode_normalized(raw: &serde_json::Value) -> Result<Self, ContractError> {
         let serde_json::Value::Object(mut map) = raw.clone() else {
-            return Err(ContractError::InvalidValue("Invalid channel response.".to_string()));
+            return Err(ContractError::InvalidValue(
+                "Invalid channel response.".to_string(),
+            ));
         };
         if let Some(purpose_val) = map.remove("purpose") {
             let purpose_str = purpose_val.as_str().unwrap_or("").to_string();
@@ -414,7 +457,9 @@ impl Channel {
         let channel: Self = serde_json::from_value(serde_json::Value::Object(map))
             .map_err(|e| ContractError::Json(e.to_string()))?;
         if !channel.is_valid_stored() {
-            return Err(ContractError::InvalidValue("Invalid channel response.".to_string()));
+            return Err(ContractError::InvalidValue(
+                "Invalid channel response.".to_string(),
+            ));
         }
         Ok(channel)
     }
@@ -482,7 +527,8 @@ pub fn is_reply_task(task: &ChannelTask) -> bool {
 
 /// Failed reply subtask deadlock guard (`channel-service.ts:settled`, `L4038-L4040`).
 pub fn is_task_settled(task: &ChannelTask, state: ChannelTaskState) -> bool {
-    state == ChannelTaskState::Completed || (state == ChannelTaskState::Failed && is_reply_task(task))
+    state == ChannelTaskState::Completed
+        || (state == ChannelTaskState::Failed && is_reply_task(task))
 }
 
 pub fn released_parent_task(

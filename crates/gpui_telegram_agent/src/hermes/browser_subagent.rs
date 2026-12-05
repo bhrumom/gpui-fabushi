@@ -24,7 +24,7 @@ use bot_browser::{
 };
 use parking_lot::{Mutex as SyncMutex, RwLock as SyncRwLock};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -174,26 +174,13 @@ impl ManagedBrowserSubagentSession {
     pub fn unpin(&self) {
         let _ = self
             .pinned_count
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| Some(v.saturating_sub(1)));
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                Some(v.saturating_sub(1))
+            });
     }
 
     pub fn is_pinned(&self) -> bool {
         self.pinned_count.load(Ordering::SeqCst) > 0
-    }
-
-    /// Test/diagnostics helper to backdate `last_active_at` when testing TTL reaping.
-    pub fn set_last_active_at_for_test(&self, instant: Instant) {
-        *self.last_active_at.lock() = instant;
-    }
-
-    pub fn allowed_origins_snapshot(&self) -> Vec<String> {
-        let mut out: Vec<String> = self
-            .session_allowed_origins
-            .read()
-            .map(|g| g.iter().cloned().collect())
-            .unwrap_or_default();
-        out.sort();
-        out
     }
 }
 
@@ -240,7 +227,8 @@ impl UploadsCleanupGuard {
         self.active = false;
         if let Ok(cleanup) = self.sandbox.clear_uploads() {
             if cleanup.removed_files > 0 {
-                self.host_facts.record_uploads_cleaned(cleanup.removed_files);
+                self.host_facts
+                    .record_uploads_cleaned(cleanup.removed_files);
             }
         }
     }
@@ -391,15 +379,14 @@ impl BrowserSubagentManager {
         self.max_iterations.load(Ordering::SeqCst)
     }
 
-    pub fn set_idle_ttl(&self, ttl: Duration) {
-        *self.idle_ttl.write() = ttl;
-    }
-
     pub fn idle_ttl(&self) -> Duration {
         *self.idle_ttl.read()
     }
 
-    pub fn get_session(&self, subagent_session_id: &str) -> Option<Arc<ManagedBrowserSubagentSession>> {
+    pub fn get_session(
+        &self,
+        subagent_session_id: &str,
+    ) -> Option<Arc<ManagedBrowserSubagentSession>> {
         self.sessions.read().get(subagent_session_id).cloned()
     }
 
@@ -642,18 +629,15 @@ fn validate_host_projection_source(
     } else {
         workspace_root.join(&expanded)
     };
-    let cand_meta = std::fs::symlink_metadata(&candidate).map_err(|e| {
-        format!("Cannot inspect host source file '{raw_entry}': {e}")
-    })?;
+    let cand_meta = std::fs::symlink_metadata(&candidate)
+        .map_err(|e| format!("Cannot inspect host source file '{raw_entry}': {e}"))?;
     if cand_meta.file_type().is_symlink() {
         return Err(format!(
             "Refusing to project symlink '{raw_entry}' into browser subagent sandbox"
         ));
     }
     if !cand_meta.is_file() {
-        return Err(format!(
-            "Host source '{raw_entry}' is not a regular file"
-        ));
+        return Err(format!("Host source '{raw_entry}' is not a regular file"));
     }
 
     // For relative paths inside workspace_root, also verify no intermediate path component is a symlink.
@@ -685,12 +669,10 @@ fn validate_host_projection_source(
     }
 
     // 3. Re-validate the canonicalized file path against TirPolicy to catch any symlinked ancestors.
-    let canon = std::fs::canonicalize(&validated).map_err(|e| {
-        format!("Cannot canonicalize host source file '{raw_entry}': {e}")
-    })?;
-    let canon_meta = std::fs::symlink_metadata(&canon).map_err(|e| {
-        format!("Cannot inspect canonical host source '{raw_entry}': {e}")
-    })?;
+    let canon = std::fs::canonicalize(&validated)
+        .map_err(|e| format!("Cannot canonicalize host source file '{raw_entry}': {e}"))?;
+    let canon_meta = std::fs::symlink_metadata(&canon)
+        .map_err(|e| format!("Cannot inspect canonical host source '{raw_entry}': {e}"))?;
     if !canon_meta.is_file() {
         return Err(format!("Host source '{raw_entry}' is not a regular file"));
     }
@@ -889,17 +871,14 @@ impl BrowserSubagentTransport for LocalBrowserSubagentTransport {
         let locked_policy = LockedToolPolicy::for_browser_subagent();
 
         // Model tiering: explicit browser_subagent_model overrides parent model; None inherits parent.
-        let effective_model = self
-            .manager
-            .model()
-            .or_else(|| {
-                parent_ctx
-                    .active_model
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string)
-            });
+        let effective_model = self.manager.model().or_else(|| {
+            parent_ctx
+                .active_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        });
 
         let max_iters = req
             .max_iterations
@@ -1189,9 +1168,11 @@ impl BrowserSubagentTransport for LocalBrowserSubagentTransport {
                     let origin = NormalizedOrigin::parse(&u)
                         .ok()
                         .map(|o| o.as_str().to_string());
-                    managed
-                        .host_facts
-                        .update_current_page(u, origin, live_title.unwrap_or_default());
+                    managed.host_facts.update_current_page(
+                        u,
+                        origin,
+                        live_title.unwrap_or_default(),
+                    );
                 }
             }
         }

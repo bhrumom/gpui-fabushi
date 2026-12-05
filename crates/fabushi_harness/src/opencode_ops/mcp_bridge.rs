@@ -13,7 +13,7 @@ pub use super::browser_policy::{
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -278,8 +278,16 @@ impl ReverseMcpBridge {
             "open_file" => {
                 let raw_path = required_str(&tool, &call.arguments, "path")?;
                 let resolved = self.resolve_workspace_path(raw_path)?;
-                let line = call.arguments.get("line").and_then(Value::as_u64).map(|v| v as u32);
-                let column = call.arguments.get("column").and_then(Value::as_u64).map(|v| v as u32);
+                let line = call
+                    .arguments
+                    .get("line")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u32);
+                let column = call
+                    .arguments
+                    .get("column")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u32);
                 (
                     DesktopBridgeAction::OpenFile {
                         path: resolved.clone(),
@@ -297,9 +305,21 @@ impl ReverseMcpBridge {
             "open_diff" => {
                 let raw_path = required_str(&tool, &call.arguments, "path")?;
                 let resolved = self.resolve_workspace_path(raw_path)?;
-                let before = call.arguments.get("before").and_then(Value::as_str).map(ToString::to_string);
-                let after = call.arguments.get("after").and_then(Value::as_str).map(ToString::to_string);
-                let title = call.arguments.get("title").and_then(Value::as_str).map(ToString::to_string);
+                let before = call
+                    .arguments
+                    .get("before")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                let after = call
+                    .arguments
+                    .get("after")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                let title = call
+                    .arguments
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
                 (
                     DesktopBridgeAction::OpenDiff {
                         path: resolved.clone(),
@@ -319,8 +339,16 @@ impl ReverseMcpBridge {
                     Some(raw) if !raw.trim().is_empty() => self.resolve_workspace_path(raw)?,
                     _ => self.policy.workspace_root.clone(),
                 };
-                let command = call.arguments.get("command").and_then(Value::as_str).map(ToString::to_string);
-                let title = call.arguments.get("title").and_then(Value::as_str).map(ToString::to_string);
+                let command = call
+                    .arguments
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                let title = call
+                    .arguments
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
                 (
                     DesktopBridgeAction::OpenTerminal {
                         cwd: cwd.clone(),
@@ -428,14 +456,6 @@ impl ReverseMcpBridge {
         Ok(result)
     }
 
-    /// Returns all reverse MCP desktop actions dispatched through this bridge.
-    pub fn dispatched_actions(&self) -> Vec<ReverseMcpResult> {
-        self.dispatched
-            .read()
-            .map(|g| g.clone())
-            .unwrap_or_default()
-    }
-
     fn resolve_workspace_path(&self, raw_path: &str) -> Result<PathBuf, McpBridgeError> {
         let trimmed = raw_path.trim();
         if trimmed.is_empty() || trimmed.contains('\0') {
@@ -470,7 +490,8 @@ impl ReverseMcpBridge {
                 }
                 return Ok(canon_target);
             }
-            if !joined.starts_with(&self.policy.workspace_root) && !joined.starts_with(&canon_root) {
+            if !joined.starts_with(&self.policy.workspace_root) && !joined.starts_with(&canon_root)
+            {
                 return Err(McpBridgeError::WorkspaceEscape(raw_path.to_string()));
             }
         } else if !joined.starts_with(&self.policy.workspace_root) {

@@ -19,5 +19,5 @@ pub use window_theme_preview::WindowThemePreviewThemes;
 pub use window_theme_warning::WindowThemeWarningThemes;
 pub use window_themes_chat::WindowThemesChatThemes;
 pub use window_themes_cloud_list::WindowThemesCloudListThemes;
-pub use window_themes_embedded::{WindowThemesEmbeddedThemes, BuiltinTheme};
+pub use window_themes_embedded::{BuiltinTheme, WindowThemesEmbeddedThemes};
 pub use window_themes_generate_name::WindowThemesGenerateNameThemes;

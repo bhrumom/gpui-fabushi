@@ -16,22 +16,13 @@ pub const BRAND_SLUG: &str = "fabushi";
 pub const PRIMARY_CONFIG_DIR_NAME: &str = ".fabushi";
 
 /// Legacy configuration directories searched in read-only fallback order.
-pub const LEGACY_CONFIG_DIR_REL_PATHS: &[&str] = &[
-    ".openbot",
-    ".hermes",
-    ".config/gpui_telegram",
-];
+pub const LEGACY_CONFIG_DIR_REL_PATHS: &[&str] = &[".openbot", ".hermes", ".config/gpui_telegram"];
 
 /// Primary environment variable prefix.
 pub const PRIMARY_ENV_PREFIX: &str = "FABUSHI_";
 
 /// Legacy environment variable prefixes searched in read-only fallback order.
-pub const LEGACY_ENV_PREFIXES: &[&str] = &[
-    "OPENBOT_",
-    "HERMES_",
-    "GPUI_TELEGRAM_",
-    "ORCA_",
-];
+pub const LEGACY_ENV_PREFIXES: &[&str] = &["OPENBOT_", "HERMES_", "GPUI_TELEGRAM_", "ORCA_"];
 
 /// Primary OS keyring service identifier.
 pub const PRIMARY_KEYRING_SERVICE: &str = "com.fabushi.harness";
@@ -284,10 +275,7 @@ impl KeyringServicePolicy {
 
     /// Scoped sub-service policy (`com.fabushi.harness.<component>`) with explicit legacy fallbacks.
     pub fn for_component(component: &str, extra_legacy: &[&str]) -> Self {
-        let clean = component
-            .trim()
-            .trim_matches('.')
-            .to_ascii_lowercase();
+        let clean = component.trim().trim_matches('.').to_ascii_lowercase();
         let primary_service = if clean.is_empty() {
             PRIMARY_KEYRING_SERVICE.to_string()
         } else {
@@ -299,7 +287,10 @@ impl KeyringServicePolicy {
             .filter(|s| !s.is_empty() && *s != primary_service)
             .collect();
         for default_legacy in LEGACY_KEYRING_SERVICES {
-            if !legacy_services.iter().any(|existing| existing == default_legacy) {
+            if !legacy_services
+                .iter()
+                .any(|existing| existing == default_legacy)
+            {
                 legacy_services.push((*default_legacy).to_string());
             }
         }
@@ -347,15 +338,22 @@ mod tests {
         let gpui_dir = home.join(".config/gpui_telegram");
         fs::create_dir_all(&gpui_dir).expect("mkdir gpui");
         fs::write(gpui_dir.join("config.toml"), "legacy=gpui").expect("write gpui");
-        let hit = paths.resolve_existing("config.toml").expect("fallback gpui");
-        assert_eq!(hit.source, PathSource::Legacy(".config/gpui_telegram".into()));
+        let hit = paths
+            .resolve_existing("config.toml")
+            .expect("fallback gpui");
+        assert_eq!(
+            hit.source,
+            PathSource::Legacy(".config/gpui_telegram".into())
+        );
         assert!(hit.is_legacy());
 
         // Higher-priority legacy ~/.openbot shadows ~/.config/gpui_telegram.
         let openbot_dir = home.join(".openbot");
         fs::create_dir_all(&openbot_dir).expect("mkdir openbot");
         fs::write(openbot_dir.join("config.toml"), "legacy=openbot").expect("write openbot");
-        let hit = paths.resolve_existing("config.toml").expect("fallback openbot");
+        let hit = paths
+            .resolve_existing("config.toml")
+            .expect("fallback openbot");
         assert_eq!(hit.source, PathSource::Legacy(".openbot".into()));
 
         // Primary ~/.fabushi always wins for reads and writes.
@@ -397,12 +395,17 @@ mod tests {
         assert_eq!(policy.primary_service(), "com.fabushi.harness");
         let candidates = policy.read_candidates();
         assert_eq!(candidates[0], ("com.fabushi.harness", false));
-        assert!(candidates[1..].iter().all(|(svc, is_legacy)| {
-            *is_legacy && svc.starts_with("com.gpui-telegram.")
-        }));
+        assert!(
+            candidates[1..]
+                .iter()
+                .all(|(svc, is_legacy)| { *is_legacy && svc.starts_with("com.gpui-telegram.") })
+        );
 
         let scoped = KeyringServicePolicy::for_component("vault", &["com.gpui-telegram.custom"]);
         assert_eq!(scoped.primary_service(), "com.fabushi.harness.vault");
-        assert_eq!(scoped.read_candidates()[1], ("com.gpui-telegram.custom", true));
+        assert_eq!(
+            scoped.read_candidates()[1],
+            ("com.gpui-telegram.custom", true)
+        );
     }
 }

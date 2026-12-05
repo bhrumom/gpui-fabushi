@@ -7,11 +7,12 @@ use gpui::{AsyncApp, Context, WeakEntity};
 use gpui_telegram_client::net::http_client::AddContactHttpRequest;
 
 use crate::i18n::tr_str;
+use crate::views::MessageContent;
 use crate::views::app_shell::shell_actions::map_stage_media_to_gallery;
 use crate::views::app_shell::shell_truth::{
-    apply_authoritative_chat_history_with_locals, apply_fenced_chat_list_response,
-    apply_fenced_history_response_preserving_with_locals, build_cached_history_models,
-    derive_initials, overlay_rich_message_metadata, SessionRequestFence,
+    SessionRequestFence, apply_authoritative_chat_history_with_locals,
+    apply_fenced_chat_list_response, apply_fenced_history_response_preserving_with_locals,
+    build_cached_history_models, derive_initials, overlay_rich_message_metadata,
 };
 use crate::views::boxes::modal_types::ModalDialogKind;
 use crate::views::chat_sidebar::{
@@ -19,7 +20,6 @@ use crate::views::chat_sidebar::{
     PendingCreateGroupRequest,
 };
 use crate::views::shell::{ActiveWorkspacePanel, AppShell};
-use crate::views::MessageContent;
 
 impl AppShell {
     /// Dispatches `POST /api/v1/contacts/add` for adding a friend or creating an AI bot dialog.
@@ -40,128 +40,133 @@ impl AppShell {
         let avatar_shape = req.avatar_shape.clone();
         let avatar_color = req.avatar_color.clone();
 
-        cx.spawn(async move |weak_shell: WeakEntity<Self>, app: &mut AsyncApp| {
-            if !fence.preflight_ui(&weak_shell, app).await {
-                return;
-            }
-            let res = fence
-                .client
-                .http_client
-                .add_contact_with_avatar(&fence.token, http_req, avatar_shape, avatar_color)
-                .await;
-            let _ = weak_shell.update(app, |shell, cx| {
-                if !fence.is_valid(shell) {
+        cx.spawn(
+            async move |weak_shell: WeakEntity<Self>, app: &mut AsyncApp| {
+                if !fence.preflight_ui(&weak_shell, app).await {
                     return;
                 }
-                if let Ok(resp) = res {
-                    let server_chat_id = resp.chat_id;
-                    let mut selected_peer: Option<DialogItemModel> = None;
-                    shell.sidebar.update(cx, |sb, sb_cx| {
-                        if let Some(d) = sb.dialogs.iter_mut().find(|d| d.id == local_dialog_id) {
-                            d.id = server_chat_id;
-                            d.peer_name = resp.title.clone();
-                            d.avatar_color = resp.avatar_color.unwrap_or(0x2AABEE);
-                            selected_peer = Some(d.clone());
-                        }
-                        if sb.active_chat_id == Some(local_dialog_id) {
-                            sb.active_chat_id = Some(server_chat_id);
-                        }
-                        if sb.bot_ids.remove(&local_dialog_id) {
-                            sb.bot_ids.insert(server_chat_id);
-                        }
-                        if let Some(mut grok_vis) = sb.bot_grok_avatars.remove(&local_dialog_id) {
-                            if let Some(ref srv_shape) = resp.avatar_shape {
-                                grok_vis.shape = srv_shape.clone();
+                let res = fence
+                    .client
+                    .http_client
+                    .add_contact_with_avatar(&fence.token, http_req, avatar_shape, avatar_color)
+                    .await;
+                let _ = weak_shell.update(app, |shell, cx| {
+                    if !fence.is_valid(shell) {
+                        return;
+                    }
+                    if let Ok(resp) = res {
+                        let server_chat_id = resp.chat_id;
+                        let mut selected_peer: Option<DialogItemModel> = None;
+                        shell.sidebar.update(cx, |sb, sb_cx| {
+                            if let Some(d) = sb.dialogs.iter_mut().find(|d| d.id == local_dialog_id)
+                            {
+                                d.id = server_chat_id;
+                                d.peer_name = resp.title.clone();
+                                d.avatar_color = resp.avatar_color.unwrap_or(0x2AABEE);
+                                selected_peer = Some(d.clone());
                             }
-                            if let Some(ref srv_col) = resp.avatar_color_id {
-                                grok_vis.color = srv_col.clone();
+                            if sb.active_chat_id == Some(local_dialog_id) {
+                                sb.active_chat_id = Some(server_chat_id);
                             }
-                            if !resp.username.is_empty() {
-                                grok_vis.agent_id = resp.username.clone();
+                            if sb.bot_ids.remove(&local_dialog_id) {
+                                sb.bot_ids.insert(server_chat_id);
                             }
-                            sb.bot_grok_avatars.insert(server_chat_id, grok_vis);
-                        } else if let Some(ref srv_shape) = resp.avatar_shape {
-                            if !srv_shape.eq_ignore_ascii_case("classic") {
-                                let color_str = resp.avatar_color_id.clone().unwrap_or_else(|| {
-                                    resp.avatar_color
-                                        .map(|c| format!("#{:06X}", c & 0xFF_FFFF))
-                                        .unwrap_or_else(|| "blue".to_string())
-                                });
-                                sb.bot_grok_avatars.insert(
-                                    server_chat_id,
-                                    BotGrokAvatarVisual {
-                                        agent_id: if resp.username.is_empty() {
-                                            server_chat_id.to_string()
-                                        } else {
-                                            resp.username.clone()
+                            if let Some(mut grok_vis) = sb.bot_grok_avatars.remove(&local_dialog_id)
+                            {
+                                if let Some(ref srv_shape) = resp.avatar_shape {
+                                    grok_vis.shape = srv_shape.clone();
+                                }
+                                if let Some(ref srv_col) = resp.avatar_color_id {
+                                    grok_vis.color = srv_col.clone();
+                                }
+                                if !resp.username.is_empty() {
+                                    grok_vis.agent_id = resp.username.clone();
+                                }
+                                sb.bot_grok_avatars.insert(server_chat_id, grok_vis);
+                            } else if let Some(ref srv_shape) = resp.avatar_shape {
+                                if !srv_shape.eq_ignore_ascii_case("classic") {
+                                    let color_str =
+                                        resp.avatar_color_id.clone().unwrap_or_else(|| {
+                                            resp.avatar_color
+                                                .map(|c| format!("#{:06X}", c & 0xFF_FFFF))
+                                                .unwrap_or_else(|| "blue".to_string())
+                                        });
+                                    sb.bot_grok_avatars.insert(
+                                        server_chat_id,
+                                        BotGrokAvatarVisual {
+                                            agent_id: if resp.username.is_empty() {
+                                                server_chat_id.to_string()
+                                            } else {
+                                                resp.username.clone()
+                                            },
+                                            shape: srv_shape.clone(),
+                                            color: color_str,
+                                            execution_state: "idle".to_string(),
                                         },
-                                        shape: srv_shape.clone(),
-                                        color: color_str,
-                                        execution_state: "idle".to_string(),
-                                    },
-                                );
-                            } else {
-                                sb.bot_grok_avatars.remove(&server_chat_id);
+                                    );
+                                } else {
+                                    sb.bot_grok_avatars.remove(&server_chat_id);
+                                }
                             }
-                        }
-                        if let Some(fab_vis) = sb.bot_fabushi_visuals.remove(&local_dialog_id) {
-                            sb.bot_fabushi_visuals.insert(server_chat_id, fab_vis);
-                        }
-                        sb_cx.notify();
-                    });
-                    if let Some(d) = selected_peer {
-                        shell.stage.update(cx, |st, st_cx| {
-                            st.set_chat(
-                                server_chat_id,
-                                &d.peer_name,
-                                "online",
-                                &d.avatar_initials,
-                                d.avatar_color,
-                            );
-                            st_cx.notify();
+                            if let Some(fab_vis) = sb.bot_fabushi_visuals.remove(&local_dialog_id) {
+                                sb.bot_fabushi_visuals.insert(server_chat_id, fab_vis);
+                            }
+                            sb_cx.notify();
                         });
-                    }
-                    shell.reconcile_chat_scoped_toasts(cx);
-                    if shell.stage.read(cx).active_chat_id == Some(server_chat_id) {
-                        shell.load_historical_messages(server_chat_id, cx);
-                    }
-                    if is_bot {
-                        shell.refresh_miniapps_catalog(None, cx);
-                    }
-                    cx.notify();
-                } else if let Err(err) = res {
-                    // Roll back the optimistic local dialog so non-existent/unverified contacts never appear as fake data.
-                    shell.sidebar.update(cx, |sb, sb_cx| {
-                        sb.dialogs.retain(|d| d.id != local_dialog_id);
-                        sb.bot_ids.remove(&local_dialog_id);
-                        sb.bot_grok_avatars.remove(&local_dialog_id);
-                        sb.bot_fabushi_visuals.remove(&local_dialog_id);
-                        if sb.active_chat_id == Some(local_dialog_id) {
-                            sb.active_chat_id = sb.dialogs.first().map(|d| d.id);
-                            sb.selection_revision = sb.selection_revision.wrapping_add(1);
+                        if let Some(d) = selected_peer {
+                            shell.stage.update(cx, |st, st_cx| {
+                                st.set_chat(
+                                    server_chat_id,
+                                    &d.peer_name,
+                                    "online",
+                                    &d.avatar_initials,
+                                    d.avatar_color,
+                                );
+                                st_cx.notify();
+                            });
                         }
-                        sb_cx.notify();
-                    });
-                    let lang = shell.active_lang_id();
-                    let msg = if !is_bot {
-                        tr_str(
-                            lang,
-                            "未找到该注册用户，请核对对方的用户名或手机号",
-                            "User not found. Please check the username or phone number.",
-                        )
-                        .to_string()
-                    } else {
-                        format!(
-                            "{}: {}",
-                            tr_str(lang, "添加联系人失败", "Failed to add contact"),
-                            err
-                        )
-                    };
-                    shell.show_non_chat_toast(msg, 3200, cx);
-                    cx.notify();
-                }
-            });
-        })
+                        shell.reconcile_chat_scoped_toasts(cx);
+                        if shell.stage.read(cx).active_chat_id == Some(server_chat_id) {
+                            shell.load_historical_messages(server_chat_id, cx);
+                        }
+                        if is_bot {
+                            shell.refresh_miniapps_catalog(None, cx);
+                        }
+                        cx.notify();
+                    } else if let Err(err) = res {
+                        // Roll back the optimistic local dialog so non-existent/unverified contacts never appear as fake data.
+                        shell.sidebar.update(cx, |sb, sb_cx| {
+                            sb.dialogs.retain(|d| d.id != local_dialog_id);
+                            sb.bot_ids.remove(&local_dialog_id);
+                            sb.bot_grok_avatars.remove(&local_dialog_id);
+                            sb.bot_fabushi_visuals.remove(&local_dialog_id);
+                            if sb.active_chat_id == Some(local_dialog_id) {
+                                sb.active_chat_id = sb.dialogs.first().map(|d| d.id);
+                                sb.selection_revision = sb.selection_revision.wrapping_add(1);
+                            }
+                            sb_cx.notify();
+                        });
+                        let lang = shell.active_lang_id();
+                        let msg = if !is_bot {
+                            tr_str(
+                                lang,
+                                "未找到该注册用户，请核对对方的用户名或手机号",
+                                "User not found. Please check the username or phone number.",
+                            )
+                            .to_string()
+                        } else {
+                            format!(
+                                "{}: {}",
+                                tr_str(lang, "添加联系人失败", "Failed to add contact"),
+                                err
+                            )
+                        };
+                        shell.show_non_chat_toast(msg, 3200, cx);
+                        cx.notify();
+                    }
+                });
+            },
+        )
         .detach();
     }
 
@@ -183,137 +188,143 @@ impl AppShell {
         let lead_user_id = req.lead_user_id;
         let local_dialog_id = req.local_dialog_id;
 
-        cx.spawn(async move |weak_shell: WeakEntity<Self>, app: &mut AsyncApp| {
-            if !fence.preflight_ui(&weak_shell, app).await {
-                return;
-            }
-            let res = fence
-                .client
-                .http_client
-                .create_group_with_options_token(
-                    &fence.token,
-                    &title,
-                    member_ids,
-                    member_usernames,
-                    about,
-                    lead_user_id,
-                )
-                .await;
-            let _ = weak_shell.update(app, |shell, cx| {
-                if !fence.is_valid(shell) {
+        cx.spawn(
+            async move |weak_shell: WeakEntity<Self>, app: &mut AsyncApp| {
+                if !fence.preflight_ui(&weak_shell, app).await {
                     return;
                 }
-                let lang = shell.active_lang_id().to_string();
-                match res {
-                    Ok(resp) if resp.chat_id > 0 => {
-                        let server_chat_id = resp.chat_id as u64;
-                        let final_title = if resp.title.trim().is_empty() {
-                            title.clone()
-                        } else {
-                            resp.title.trim().to_string()
-                        };
-                        let resolved_lead_uid = lead_user_id.or_else(|| {
-                            member_ids_for_cache.iter().copied().find(|uid| {
-                                shell.miniapps.fabushi_bots.iter().any(|fb| {
-                                    fb.bot_user_id > 0 && fb.bot_user_id as u64 == *uid
-                                })
-                            })
-                        });
-                        if let Some(luid) = resolved_lead_uid {
-                            shell
-                                .session_sync
-                                .channel_lead_by_chat
-                                .insert(server_chat_id, luid);
-                            shell
-                                .bot_browser
-                                .group_orchestrator
-                                .configs
-                                .entry(server_chat_id)
-                                .or_default()
-                                .lead_user_id = Some(luid);
-                        }
-                        if let Some(instr) = about_for_cache
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                        {
-                            shell
-                                .bot_browser
-                                .group_orchestrator
-                                .configs
-                                .entry(server_chat_id)
-                                .or_default()
-                                .instructions = instr.to_string();
-                        }
-                        // Pre-seed cached members from selected IDs + local fabushi_bots so
-                        // immediate first messages route cleanly before async get_chat_members returns.
-                        let mut seeded_members: Vec<gpui_telegram_client::net::http_client::ChatMemberItem> =
-                            Vec::new();
-                        for uid in &member_ids_for_cache {
-                            if let Some(fb) = shell
-                                .miniapps
-                                .fabushi_bots
-                                .iter()
-                                .find(|b| b.bot_user_id > 0 && b.bot_user_id as u64 == *uid)
-                            {
-                                let is_lead = resolved_lead_uid == Some(*uid);
-                                seeded_members.push(
-                                    gpui_telegram_client::net::http_client::ChatMemberItem {
-                                        user_id: *uid,
-                                        role: if is_lead {
-                                            "admin".to_string()
-                                        } else {
-                                            "member".to_string()
-                                        },
-                                        admin_title: is_lead.then(|| "Lead".to_string()),
-                                        username: Some(fb.username.clone()),
-                                        first_name: Some(fb.display_name.clone()),
-                                        is_bot: true,
-                                        agent_id: (!fb.agent_id.trim().is_empty())
-                                            .then(|| fb.agent_id.clone()),
-                                        avatar_shape: (!fb.avatar_shape.trim().is_empty())
-                                            .then(|| fb.avatar_shape.clone()),
-                                        avatar_color: (!fb.avatar_color.trim().is_empty())
-                                            .then(|| fb.avatar_color.clone()),
-                                        ..Default::default()
-                                    },
-                                );
-                            }
-                        }
-                        if !seeded_members.is_empty() {
-                            shell
-                                .session_sync
-                                .chat_members_by_chat
-                                .insert(server_chat_id, seeded_members);
-                        }
-                        let mut selected_peer: Option<DialogItemModel> = None;
-                        let mut moved_briefs = None;
-                        shell.sidebar.update(cx, |sb, sb_cx| {
-                            sb.group_chat_ids.remove(&local_dialog_id);
-                            sb.group_chat_ids.insert(server_chat_id);
-                            if let Some(briefs) = sb.group_member_briefs.remove(&local_dialog_id) {
-                                moved_briefs = Some(briefs.clone());
-                                sb.group_member_briefs.insert(server_chat_id, briefs);
-                            }
-                            if let Some(d) = sb.dialogs.iter_mut().find(|d| d.id == local_dialog_id) {
-                                d.id = server_chat_id;
-                                d.peer_name = final_title.clone();
-                                d.last_message =
-                                    tr_str(&lang, "群聊已创建", "Channel created").to_string();
-                                selected_peer = Some(d.clone());
-                            } else if let Some(d) =
-                                sb.dialogs.iter_mut().find(|d| d.id == server_chat_id)
-                            {
-                                d.peer_name = final_title.clone();
-                                selected_peer = Some(d.clone());
+                let res = fence
+                    .client
+                    .http_client
+                    .create_group_with_options_token(
+                        &fence.token,
+                        &title,
+                        member_ids,
+                        member_usernames,
+                        about,
+                        lead_user_id,
+                    )
+                    .await;
+                let _ = weak_shell.update(app, |shell, cx| {
+                    if !fence.is_valid(shell) {
+                        return;
+                    }
+                    let lang = shell.active_lang_id().to_string();
+                    match res {
+                        Ok(resp) if resp.chat_id > 0 => {
+                            let server_chat_id = resp.chat_id as u64;
+                            let final_title = if resp.title.trim().is_empty() {
+                                title.clone()
                             } else {
-                                let derived = derive_initials(&final_title);
-                                let initials = if derived.is_empty() {
-                                    "G".to_string()
+                                resp.title.trim().to_string()
+                            };
+                            let resolved_lead_uid = lead_user_id.or_else(|| {
+                                member_ids_for_cache.iter().copied().find(|uid| {
+                                    shell.miniapps.fabushi_bots.iter().any(|fb| {
+                                        fb.bot_user_id > 0 && fb.bot_user_id as u64 == *uid
+                                    })
+                                })
+                            });
+                            if let Some(luid) = resolved_lead_uid {
+                                shell
+                                    .session_sync
+                                    .channel_lead_by_chat
+                                    .insert(server_chat_id, luid);
+                                shell
+                                    .bot_browser
+                                    .group_orchestrator
+                                    .configs
+                                    .entry(server_chat_id)
+                                    .or_default()
+                                    .lead_user_id = Some(luid);
+                            }
+                            if let Some(instr) = about_for_cache
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                shell
+                                    .bot_browser
+                                    .group_orchestrator
+                                    .configs
+                                    .entry(server_chat_id)
+                                    .or_default()
+                                    .instructions = instr.to_string();
+                            }
+                            // Pre-seed cached members from selected IDs + local fabushi_bots so
+                            // immediate first messages route cleanly before async get_chat_members returns.
+                            let mut seeded_members: Vec<
+                                gpui_telegram_client::net::http_client::ChatMemberItem,
+                            > = Vec::new();
+                            for uid in &member_ids_for_cache {
+                                if let Some(fb) = shell
+                                    .miniapps
+                                    .fabushi_bots
+                                    .iter()
+                                    .find(|b| b.bot_user_id > 0 && b.bot_user_id as u64 == *uid)
+                                {
+                                    let is_lead = resolved_lead_uid == Some(*uid);
+                                    seeded_members.push(
+                                        gpui_telegram_client::net::http_client::ChatMemberItem {
+                                            user_id: *uid,
+                                            role: if is_lead {
+                                                "admin".to_string()
+                                            } else {
+                                                "member".to_string()
+                                            },
+                                            admin_title: is_lead.then(|| "Lead".to_string()),
+                                            username: Some(fb.username.clone()),
+                                            first_name: Some(fb.display_name.clone()),
+                                            is_bot: true,
+                                            agent_id: (!fb.agent_id.trim().is_empty())
+                                                .then(|| fb.agent_id.clone()),
+                                            avatar_shape: (!fb.avatar_shape.trim().is_empty())
+                                                .then(|| fb.avatar_shape.clone()),
+                                            avatar_color: (!fb.avatar_color.trim().is_empty())
+                                                .then(|| fb.avatar_color.clone()),
+                                            ..Default::default()
+                                        },
+                                    );
+                                }
+                            }
+                            if !seeded_members.is_empty() {
+                                shell
+                                    .session_sync
+                                    .chat_members_by_chat
+                                    .insert(server_chat_id, seeded_members);
+                            }
+                            let mut selected_peer: Option<DialogItemModel> = None;
+                            let mut moved_briefs = None;
+                            shell.sidebar.update(cx, |sb, sb_cx| {
+                                sb.group_chat_ids.remove(&local_dialog_id);
+                                sb.group_chat_ids.insert(server_chat_id);
+                                if let Some(briefs) =
+                                    sb.group_member_briefs.remove(&local_dialog_id)
+                                {
+                                    moved_briefs = Some(briefs.clone());
+                                    sb.group_member_briefs.insert(server_chat_id, briefs);
+                                }
+                                if let Some(d) =
+                                    sb.dialogs.iter_mut().find(|d| d.id == local_dialog_id)
+                                {
+                                    d.id = server_chat_id;
+                                    d.peer_name = final_title.clone();
+                                    d.last_message =
+                                        tr_str(&lang, "群聊已创建", "Channel created").to_string();
+                                    selected_peer = Some(d.clone());
+                                } else if let Some(d) =
+                                    sb.dialogs.iter_mut().find(|d| d.id == server_chat_id)
+                                {
+                                    d.peer_name = final_title.clone();
+                                    selected_peer = Some(d.clone());
                                 } else {
-                                    derived
-                                };
-                                let inserted = DialogItemModel {
+                                    let derived = derive_initials(&final_title);
+                                    let initials = if derived.is_empty() {
+                                        "G".to_string()
+                                    } else {
+                                        derived
+                                    };
+                                    let inserted = DialogItemModel {
                                     id: server_chat_id,
                                     peer_name: final_title.clone(),
                                     avatar_initials: initials,
@@ -333,93 +344,94 @@ impl AppShell {
                                         crate::views::chat_sidebar::DialogDeliveryStatus::Read,
                                     folder: "Groups".to_string(),
                                 };
-                                selected_peer = Some(inserted.clone());
-                                sb.dialogs.insert(0, inserted);
-                            }
-                            sb.active_chat_id = Some(server_chat_id);
-                            sb.recompute_folder_badges();
-                            sb_cx.notify();
-                        });
-                        if let Some(d) = selected_peer {
-                            shell.stage.update(cx, |st, st_cx| {
-                                st.set_chat(
-                                    server_chat_id,
-                                    &d.peer_name,
-                                    "group",
-                                    &d.avatar_initials,
-                                    d.avatar_color,
-                                );
-                                st.is_group_chat = true;
-                                if let Some(briefs) = moved_briefs {
-                                    st.set_group_member_briefs(briefs);
+                                    selected_peer = Some(inserted.clone());
+                                    sb.dialogs.insert(0, inserted);
                                 }
-                                st_cx.notify();
+                                sb.active_chat_id = Some(server_chat_id);
+                                sb.recompute_folder_badges();
+                                sb_cx.notify();
                             });
+                            if let Some(d) = selected_peer {
+                                shell.stage.update(cx, |st, st_cx| {
+                                    st.set_chat(
+                                        server_chat_id,
+                                        &d.peer_name,
+                                        "group",
+                                        &d.avatar_initials,
+                                        d.avatar_color,
+                                    );
+                                    st.is_group_chat = true;
+                                    if let Some(briefs) = moved_briefs {
+                                        st.set_group_member_briefs(briefs);
+                                    }
+                                    st_cx.notify();
+                                });
+                            }
+                            let _ = shell.client.subscribe_chat(server_chat_id as i64);
+                            shell.reconcile_chat_scoped_toasts(cx);
+                            shell.sync_selected_chat_inspector_and_stage(server_chat_id, cx);
+                            shell.load_historical_messages(server_chat_id, cx);
+                            shell.refresh_chats(cx);
+                            shell.show_chat_toast(
+                                server_chat_id,
+                                format!(
+                                    "{}: {}",
+                                    tr_str(&lang, "已创建群聊", "Created channel"),
+                                    final_title
+                                ),
+                                2400,
+                                cx,
+                            );
+                            cx.notify();
                         }
-                        let _ = shell.client.subscribe_chat(server_chat_id as i64);
-                        shell.reconcile_chat_scoped_toasts(cx);
-                        shell.sync_selected_chat_inspector_and_stage(server_chat_id, cx);
-                        shell.load_historical_messages(server_chat_id, cx);
-                        shell.refresh_chats(cx);
-                        shell.show_chat_toast(
-                            server_chat_id,
-                            format!(
-                                "{}: {}",
-                                tr_str(&lang, "已创建群聊", "Created channel"),
-                                final_title
-                            ),
-                            2400,
-                            cx,
-                        );
-                        cx.notify();
+                        Ok(_) => {
+                            shell.sidebar.update(cx, |sb, sb_cx| {
+                                sb.dialogs.retain(|d| d.id != local_dialog_id);
+                                sb.group_chat_ids.remove(&local_dialog_id);
+                                sb.group_member_briefs.remove(&local_dialog_id);
+                                if sb.active_chat_id == Some(local_dialog_id) {
+                                    sb.active_chat_id = sb.dialogs.first().map(|d| d.id);
+                                }
+                                sb.recompute_folder_badges();
+                                sb_cx.notify();
+                            });
+                            shell.show_non_chat_toast(
+                                tr_str(
+                                    &lang,
+                                    "创建群聊失败：服务器未返回有效群聊 ID",
+                                    "Failed to create channel: invalid server chat ID",
+                                )
+                                .to_string(),
+                                3200,
+                                cx,
+                            );
+                            cx.notify();
+                        }
+                        Err(err) => {
+                            shell.sidebar.update(cx, |sb, sb_cx| {
+                                sb.dialogs.retain(|d| d.id != local_dialog_id);
+                                sb.group_chat_ids.remove(&local_dialog_id);
+                                sb.group_member_briefs.remove(&local_dialog_id);
+                                if sb.active_chat_id == Some(local_dialog_id) {
+                                    sb.active_chat_id = sb.dialogs.first().map(|d| d.id);
+                                }
+                                sb.recompute_folder_badges();
+                                sb_cx.notify();
+                            });
+                            shell.show_non_chat_toast(
+                                format!(
+                                    "{}: {err}",
+                                    tr_str(&lang, "创建群聊失败", "Failed to create channel")
+                                ),
+                                3600,
+                                cx,
+                            );
+                            cx.notify();
+                        }
                     }
-                    Ok(_) => {
-                        shell.sidebar.update(cx, |sb, sb_cx| {
-                            sb.dialogs.retain(|d| d.id != local_dialog_id);
-                            sb.group_chat_ids.remove(&local_dialog_id);
-                            sb.group_member_briefs.remove(&local_dialog_id);
-                            if sb.active_chat_id == Some(local_dialog_id) {
-                                sb.active_chat_id = sb.dialogs.first().map(|d| d.id);
-                            }
-                            sb.recompute_folder_badges();
-                            sb_cx.notify();
-                        });
-                        shell.show_non_chat_toast(
-                            tr_str(
-                                &lang,
-                                "创建群聊失败：服务器未返回有效群聊 ID",
-                                "Failed to create channel: invalid server chat ID",
-                            )
-                            .to_string(),
-                            3200,
-                            cx,
-                        );
-                        cx.notify();
-                    }
-                    Err(err) => {
-                        shell.sidebar.update(cx, |sb, sb_cx| {
-                            sb.dialogs.retain(|d| d.id != local_dialog_id);
-                            sb.group_chat_ids.remove(&local_dialog_id);
-                            sb.group_member_briefs.remove(&local_dialog_id);
-                            if sb.active_chat_id == Some(local_dialog_id) {
-                                sb.active_chat_id = sb.dialogs.first().map(|d| d.id);
-                            }
-                            sb.recompute_folder_badges();
-                            sb_cx.notify();
-                        });
-                        shell.show_non_chat_toast(
-                            format!(
-                                "{}: {err}",
-                                tr_str(&lang, "创建群聊失败", "Failed to create channel")
-                            ),
-                            3600,
-                            cx,
-                        );
-                        cx.notify();
-                    }
-                }
-            });
-        })
+                });
+            },
+        )
         .detach();
     }
 
@@ -440,158 +452,166 @@ impl AppShell {
             return;
         };
 
-        cx.spawn(async move |weak_shell: WeakEntity<Self>, app: &mut AsyncApp| {
-            if !fence.preflight_ui(&weak_shell, app).await {
-                return;
-            }
-            let cat_opt = (!category.trim().is_empty() && !category.eq_ignore_ascii_case("All"))
-                .then(|| category.clone());
-            let trimmed_q = query.trim();
-            let hashtag_opt = trimmed_q
-                .strip_prefix('#')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string);
-            let search_req = gpui_telegram_client::net::m2_dtos::UnifiedSearchQuery {
-                q: if hashtag_opt.is_some() {
-                    String::new()
-                } else {
-                    query.clone()
-                },
-                category: cat_opt,
-                hashtag: hashtag_opt,
-                include_public: true,
-                limit: Some(40),
-                ..Default::default()
-            };
-            let res = fence.client.search_unified_extended(&search_req).await;
-            let _ = weak_shell.update(app, |shell, cx| {
-                if !fence.is_valid(shell)
-                    || shell.sidebar.read(cx).search_request_seq != search_seq
-                {
+        cx.spawn(
+            async move |weak_shell: WeakEntity<Self>, app: &mut AsyncApp| {
+                if !fence.preflight_ui(&weak_shell, app).await {
                     return;
                 }
-                if let Ok(resp) = res {
-                    let mut mapped: Vec<CategorizedSearchResult> = Vec::new();
-                    for hit in resp.results {
-                        let title = if hit.title.is_empty() {
-                            format!("Chat #{}", hit.chat_id)
-                        } else {
-                            hit.title
-                        };
-                        let initials = title.chars().take(2).collect::<String>().to_uppercase();
-                        let cat = if hit.category.is_empty() {
-                            category.clone()
-                        } else {
-                            hit.category
-                        };
-                        mapped.push(CategorizedSearchResult {
-                            chat_id: hit.chat_id,
-                            message_id: hit.message_id,
-                            category: cat,
-                            title,
-                            subtitle: hit.snippet,
-                            timestamp: "刚刚".to_string(),
-                            avatar_initials: if initials.is_empty() {
-                                "TG".to_string()
-                            } else {
-                                initials
-                            },
-                            avatar_color: hit.avatar_color.filter(|&c| c != 0).unwrap_or(0x2AABEE),
-                            is_bot: hit.is_bot,
-                        });
+                let cat_opt = (!category.trim().is_empty()
+                    && !category.eq_ignore_ascii_case("All"))
+                .then(|| category.clone());
+                let trimmed_q = query.trim();
+                let hashtag_opt = trimmed_q
+                    .strip_prefix('#')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let search_req = gpui_telegram_client::net::m2_dtos::UnifiedSearchQuery {
+                    q: if hashtag_opt.is_some() {
+                        String::new()
+                    } else {
+                        query.clone()
+                    },
+                    category: cat_opt,
+                    hashtag: hashtag_opt,
+                    include_public: true,
+                    limit: Some(40),
+                    ..Default::default()
+                };
+                let res = fence.client.search_unified_extended(&search_req).await;
+                let _ = weak_shell.update(app, |shell, cx| {
+                    if !fence.is_valid(shell)
+                        || shell.sidebar.read(cx).search_request_seq != search_seq
+                    {
+                        return;
                     }
-                    for hit in resp.hits {
-                        let cid = u64::try_from(hit.chat_id).unwrap_or(0);
-                        let mid = u64::try_from(hit.message_id).unwrap_or(0);
-                        if cid == 0
-                            || mapped
-                                .iter()
-                                .any(|m| m.chat_id == cid && m.message_id == mid)
-                        {
-                            continue;
+                    if let Ok(resp) = res {
+                        let mut mapped: Vec<CategorizedSearchResult> = Vec::new();
+                        for hit in resp.results {
+                            let title = if hit.title.is_empty() {
+                                format!("Chat #{}", hit.chat_id)
+                            } else {
+                                hit.title
+                            };
+                            let initials = title.chars().take(2).collect::<String>().to_uppercase();
+                            let cat = if hit.category.is_empty() {
+                                category.clone()
+                            } else {
+                                hit.category
+                            };
+                            mapped.push(CategorizedSearchResult {
+                                chat_id: hit.chat_id,
+                                message_id: hit.message_id,
+                                category: cat,
+                                title,
+                                subtitle: hit.snippet,
+                                timestamp: "刚刚".to_string(),
+                                avatar_initials: if initials.is_empty() {
+                                    "TG".to_string()
+                                } else {
+                                    initials
+                                },
+                                avatar_color: hit
+                                    .avatar_color
+                                    .filter(|&c| c != 0)
+                                    .unwrap_or(0x2AABEE),
+                                is_bot: hit.is_bot,
+                            });
                         }
-                        let title = shell
-                            .sidebar
-                            .read(cx)
-                            .dialogs
-                            .iter()
-                            .find(|d| d.id == cid)
-                            .map(|d| d.peer_name.clone())
-                            .unwrap_or_else(|| format!("Chat #{cid}"));
-                        let initials = derive_initials(&title);
-                        let snippet = if !hit.text.trim().is_empty() {
-                            hit.text
-                        } else {
-                            hit.snippet_html
-                        };
-                        mapped.push(CategorizedSearchResult {
-                            chat_id: cid,
-                            message_id: mid,
-                            category: category.clone(),
-                            title,
-                            subtitle: snippet,
-                            timestamp: "刚刚".to_string(),
-                            avatar_initials: if initials.is_empty() {
-                                "TG".to_string()
+                        for hit in resp.hits {
+                            let cid = u64::try_from(hit.chat_id).unwrap_or(0);
+                            let mid = u64::try_from(hit.message_id).unwrap_or(0);
+                            if cid == 0
+                                || mapped
+                                    .iter()
+                                    .any(|m| m.chat_id == cid && m.message_id == mid)
+                            {
+                                continue;
+                            }
+                            let title = shell
+                                .sidebar
+                                .read(cx)
+                                .dialogs
+                                .iter()
+                                .find(|d| d.id == cid)
+                                .map(|d| d.peer_name.clone())
+                                .unwrap_or_else(|| format!("Chat #{cid}"));
+                            let initials = derive_initials(&title);
+                            let snippet = if !hit.text.trim().is_empty() {
+                                hit.text
                             } else {
-                                initials
-                            },
-                            avatar_color: crate::views::app_shell::shell_actions::peer_avatar_color(cid),
-                            is_bot: false,
+                                hit.snippet_html
+                            };
+                            mapped.push(CategorizedSearchResult {
+                                chat_id: cid,
+                                message_id: mid,
+                                category: category.clone(),
+                                title,
+                                subtitle: snippet,
+                                timestamp: "刚刚".to_string(),
+                                avatar_initials: if initials.is_empty() {
+                                    "TG".to_string()
+                                } else {
+                                    initials
+                                },
+                                avatar_color:
+                                    crate::views::app_shell::shell_actions::peer_avatar_color(cid),
+                                is_bot: false,
+                            });
+                        }
+                        for peer in resp.public_peers {
+                            let pid = u64::try_from(peer.peer_id).unwrap_or(0);
+                            let title = if !peer.title.trim().is_empty() {
+                                peer.title.clone()
+                            } else if let Some(ref u) = peer.username {
+                                format!("@{u}")
+                            } else {
+                                format!("Peer #{pid}")
+                            };
+                            let subtitle = match (peer.username.as_deref(), peer.about.as_deref()) {
+                                (Some(u), Some(a)) if !a.trim().is_empty() => format!("@{u} · {a}"),
+                                (Some(u), _) => format!("@{u}"),
+                                (None, Some(a)) => a.to_string(),
+                                (None, None) => peer.kind.clone(),
+                            };
+                            let initials = derive_initials(&title);
+                            let cat = if peer.is_bot {
+                                "Bots".to_string()
+                            } else if peer.kind.eq_ignore_ascii_case("channel") {
+                                "Channels".to_string()
+                            } else {
+                                "Chats".to_string()
+                            };
+                            mapped.push(CategorizedSearchResult {
+                                chat_id: if peer.kind.eq_ignore_ascii_case("user") {
+                                    0
+                                } else {
+                                    pid
+                                },
+                                message_id: 0,
+                                category: cat,
+                                title,
+                                subtitle,
+                                timestamp: String::new(),
+                                avatar_initials: if initials.is_empty() {
+                                    "TG".to_string()
+                                } else {
+                                    initials
+                                },
+                                avatar_color:
+                                    crate::views::app_shell::shell_actions::peer_avatar_color(pid),
+                                is_bot: peer.is_bot,
+                            });
+                        }
+                        shell.sidebar.update(cx, |sb, sb_cx| {
+                            sb.remote_search_results = mapped;
+                            sb_cx.notify();
                         });
+                        cx.notify();
                     }
-                    for peer in resp.public_peers {
-                        let pid = u64::try_from(peer.peer_id).unwrap_or(0);
-                        let title = if !peer.title.trim().is_empty() {
-                            peer.title.clone()
-                        } else if let Some(ref u) = peer.username {
-                            format!("@{u}")
-                        } else {
-                            format!("Peer #{pid}")
-                        };
-                        let subtitle = match (peer.username.as_deref(), peer.about.as_deref()) {
-                            (Some(u), Some(a)) if !a.trim().is_empty() => format!("@{u} · {a}"),
-                            (Some(u), _) => format!("@{u}"),
-                            (None, Some(a)) => a.to_string(),
-                            (None, None) => peer.kind.clone(),
-                        };
-                        let initials = derive_initials(&title);
-                        let cat = if peer.is_bot {
-                            "Bots".to_string()
-                        } else if peer.kind.eq_ignore_ascii_case("channel") {
-                            "Channels".to_string()
-                        } else {
-                            "Chats".to_string()
-                        };
-                        mapped.push(CategorizedSearchResult {
-                            chat_id: if peer.kind.eq_ignore_ascii_case("user") {
-                                0
-                            } else {
-                                pid
-                            },
-                            message_id: 0,
-                            category: cat,
-                            title,
-                            subtitle,
-                            timestamp: String::new(),
-                            avatar_initials: if initials.is_empty() {
-                                "TG".to_string()
-                            } else {
-                                initials
-                            },
-                            avatar_color: crate::views::app_shell::shell_actions::peer_avatar_color(pid),
-                            is_bot: peer.is_bot,
-                        });
-                    }
-                    shell.sidebar.update(cx, |sb, sb_cx| {
-                        sb.remote_search_results = mapped;
-                        sb_cx.notify();
-                    });
-                    cx.notify();
-                }
-            });
-        })
+                });
+            },
+        )
         .detach();
     }
 
@@ -609,8 +629,10 @@ impl AppShell {
         let Some(call_fence) = self.capture_client_fence() else {
             return;
         };
-        self.session_sync.chat_list_request_generation =
-            self.session_sync.chat_list_request_generation.wrapping_add(1);
+        self.session_sync.chat_list_request_generation = self
+            .session_sync
+            .chat_list_request_generation
+            .wrapping_add(1);
         self.session_sync.chat_list_in_flight_since = Some(std::time::Instant::now());
 
         let show_loading_skeleton = {
@@ -872,7 +894,8 @@ impl AppShell {
         let candidates: Vec<(u64, String, String, u32)> = {
             let sb = self.sidebar.read(cx);
             let st = self.stage.read(cx);
-            let mut ordered: Vec<&DialogItemModel> = sb.dialogs.iter().filter(|d| d.is_pinned).collect();
+            let mut ordered: Vec<&DialogItemModel> =
+                sb.dialogs.iter().filter(|d| d.is_pinned).collect();
             ordered.extend(sb.dialogs.iter().filter(|d| !d.is_pinned));
             ordered
                 .into_iter()
@@ -891,7 +914,14 @@ impl AppShell {
                             .map_or(true, |snap| snap.messages.is_empty())
                 })
                 .take(8)
-                .map(|d| (d.id, d.peer_name.clone(), d.avatar_initials.clone(), d.avatar_color))
+                .map(|d| {
+                    (
+                        d.id,
+                        d.peer_name.clone(),
+                        d.avatar_initials.clone(),
+                        d.avatar_color,
+                    )
+                })
                 .collect()
         };
         if candidates.is_empty() {

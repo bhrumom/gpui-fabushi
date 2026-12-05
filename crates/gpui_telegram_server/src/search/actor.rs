@@ -8,11 +8,11 @@ use tokio::sync::{mpsc, oneshot};
 /// Commands sent to the background Tantivy writer actor.
 pub enum IndexCommand {
     IndexMessage(SearchDocument),
-    DeleteMessage { message_id: String, },
-    DeleteChatMessage { chat_id: String, message_id: String, },
-    DeleteChat { chat_id: String, },
-    Commit { reply: Option<oneshot::Sender<()>>, },
-    Shutdown { reply: oneshot::Sender<()>, },
+    DeleteMessage { message_id: String },
+    DeleteChatMessage { chat_id: String, message_id: String },
+    DeleteChat { chat_id: String },
+    Commit { reply: Option<oneshot::Sender<()>> },
+    Shutdown { reply: oneshot::Sender<()> },
 }
 
 /// Dedicated asynchronous background task that handles Tantivy writes with batched commits.
@@ -30,16 +30,28 @@ impl TantivyWriterTask {
         writer: IndexWriter,
         reader: IndexReader,
         receiver: mpsc::Receiver<IndexCommand>,
-    ) -> Self { Self { fields, writer, reader, receiver, } }
+    ) -> Self {
+        Self {
+            fields,
+            writer,
+            reader,
+            receiver,
+        }
+    }
 
     /// Spawns the writer actor onto a dedicated OS thread so async shutdown is never starved on single-threaded runtimes.
     pub fn spawn(self) -> Option<std::thread::JoinHandle<()>> {
         std::thread::Builder::new()
             .name("tantivy-writer".into())
             .spawn(move || {
-                if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_time().build()
-                { rt.block_on(self.run()); }
-            }).ok()
+                if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_time()
+                    .build()
+                {
+                    rt.block_on(self.run());
+                }
+            })
+            .ok()
     }
 
     /// Background event loop handling commands and batched commits.

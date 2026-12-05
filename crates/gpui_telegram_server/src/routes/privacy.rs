@@ -1,8 +1,10 @@
-use crate::db::schema::UserRecord;
 use crate::db::ServerDatabase;
+use crate::db::schema::UserRecord;
 use crate::server::AppState;
 use gpui_telegram_core::types::UserId;
-use gpui_telegram_proto::contracts::{PrivacyExceptionsDto, UserPrivacySettingsDto, UserProfileDto};
+use gpui_telegram_proto::contracts::{
+    PrivacyExceptionsDto, UserPrivacySettingsDto, UserProfileDto,
+};
 use serde_json::Value;
 
 pub type PrivacyExceptions = PrivacyExceptionsDto;
@@ -67,9 +69,15 @@ impl PrivacyCategory {
 }
 
 pub fn get_extended_privacy(db: &ServerDatabase, user_id: UserId) -> ExtendedPrivacySettings {
-    let mut parsed: ExtendedPrivacySettings = db.get_user_privacy_raw_json(user_id).ok().flatten()
-        .and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default();
-    if parsed.p2p_calls_privacy.is_none() { parsed.p2p_calls_privacy = Some(parsed.p2p_mode.clone()); }
+    let mut parsed: ExtendedPrivacySettings = db
+        .get_user_privacy_raw_json(user_id)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    if parsed.p2p_calls_privacy.is_none() {
+        parsed.p2p_calls_privacy = Some(parsed.p2p_mode.clone());
+    }
     match db.get_user_membership(user_id) {
         Ok(membership) if membership.is_active => {
             parsed.is_premium = true;
@@ -85,7 +93,10 @@ pub fn get_extended_privacy(db: &ServerDatabase, user_id: UserId) -> ExtendedPri
             };
             parsed.premium_months = remaining_months;
         }
-        _ => { parsed.is_premium = false; parsed.premium_months = 0; }
+        _ => {
+            parsed.is_premium = false;
+            parsed.premium_months = 0;
+        }
     }
     parsed
 }
@@ -148,15 +159,23 @@ fn is_valid_privacy_scope(raw: &str) -> bool {
 }
 
 pub fn validate_privacy_patch(patch: &Value) -> std::result::Result<(), String> {
-    let Some(obj) = patch.as_object() else { return Ok(()); };
+    let Some(obj) = patch.as_object() else {
+        return Ok(());
+    };
     for &key in PRIVACY_SCOPE_KEYS {
         if let Some(val) = obj.get(key) {
-            if val.is_null() && key == "p2p_calls_privacy" { continue; }
+            if val.is_null() && key == "p2p_calls_privacy" {
+                continue;
+            }
             let Some(s) = val.as_str() else {
-                return Err(format!("Privacy field '{key}' must be a valid visibility scope string"));
+                return Err(format!(
+                    "Privacy field '{key}' must be a valid visibility scope string"
+                ));
             };
             if !is_valid_privacy_scope(s) {
-                return Err(format!("Invalid privacy visibility scope '{s}' for '{key}'"));
+                return Err(format!(
+                    "Invalid privacy visibility scope '{s}' for '{key}'"
+                ));
             }
         }
     }
@@ -167,15 +186,19 @@ pub fn merge_privacy_patch(current: &mut ExtendedPrivacySettings, patch: &Value)
     let preserved_is_premium = current.is_premium;
     let preserved_premium_months = current.premium_months;
 
-    let mut base_val = serde_json::to_value(&*current).unwrap_or_else(|_| Value::Object(Default::default()));
+    let mut base_val =
+        serde_json::to_value(&*current).unwrap_or_else(|_| Value::Object(Default::default()));
     if let (Some(dst), Some(src)) = (base_val.as_object_mut(), patch.as_object()) {
         for (k, v) in src {
             if k == "exceptions" {
                 if let Some(exc_obj) = v.as_object() {
-                    let dst_exc = dst.entry("exceptions".to_string())
+                    let dst_exc = dst
+                        .entry("exceptions".to_string())
                         .or_insert_with(|| Value::Object(Default::default()));
                     if let Some(d_map) = dst_exc.as_object_mut() {
-                        for (ek, ev) in exc_obj { d_map.insert(ek.clone(), ev.clone()); }
+                        for (ek, ev) in exc_obj {
+                            d_map.insert(ek.clone(), ev.clone());
+                        }
                     }
                 }
             } else {
@@ -187,7 +210,9 @@ pub fn merge_privacy_patch(current: &mut ExtendedPrivacySettings, patch: &Value)
                     "notify_sound" => "notifications_sound",
                     other => other,
                 };
-                if matches!(canonical_key, "is_premium" | "premium_months") { continue; }
+                if matches!(canonical_key, "is_premium" | "premium_months") {
+                    continue;
+                }
                 dst.insert(canonical_key.to_string(), v.clone());
                 if canonical_key == "p2p_calls_privacy" {
                     dst.insert("p2p_mode".to_string(), v.clone());
@@ -204,29 +229,60 @@ pub fn merge_privacy_patch(current: &mut ExtendedPrivacySettings, patch: &Value)
     }
 }
 
-fn evaluate_single_direction(db: &ServerDatabase, target: UserId, viewer: UserId, category: PrivacyCategory) -> bool {
-    if viewer == target { return true; }
+fn evaluate_single_direction(
+    db: &ServerDatabase,
+    target: UserId,
+    viewer: UserId,
+    category: PrivacyCategory,
+) -> bool {
+    if viewer == target {
+        return true;
+    }
     if db.is_user_blocked(target, viewer).unwrap_or(false)
         || db.is_user_blocked(viewer, target).unwrap_or(false)
-    { return false; }
-    let settings = get_extended_privacy(db, target);
-    if category == PrivacyCategory::Calls && !settings.accept_calls { return false; }
-    if let Some(exc) = settings.exceptions.get(category.key()) {
-        if exc.deny_user_ids.contains(&viewer.0) { return false; }
-        if exc.allow_user_ids.contains(&viewer.0) { return true; }
+    {
+        return false;
     }
-    match category.rule_value(&settings).trim().to_ascii_lowercase().as_str() {
+    let settings = get_extended_privacy(db, target);
+    if category == PrivacyCategory::Calls && !settings.accept_calls {
+        return false;
+    }
+    if let Some(exc) = settings.exceptions.get(category.key()) {
+        if exc.deny_user_ids.contains(&viewer.0) {
+            return false;
+        }
+        if exc.allow_user_ids.contains(&viewer.0) {
+            return true;
+        }
+    }
+    match category
+        .rule_value(&settings)
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "everybody" | "everyone" | "all" | "public" | "always" => true,
-        "contacts" | "my_contacts" | "my contacts" => db.is_user_contact(target, viewer).unwrap_or(false),
+        "contacts" | "my_contacts" | "my contacts" => {
+            db.is_user_contact(target, viewer).unwrap_or(false)
+        }
         "nobody" | "none" | "private" | "never" => false,
         _ => false,
     }
 }
 
-pub fn evaluate_privacy_rule(db: &ServerDatabase, target: UserId, viewer: UserId, category: PrivacyCategory) -> bool {
-    if viewer == target { return true; }
+pub fn evaluate_privacy_rule(
+    db: &ServerDatabase,
+    target: UserId,
+    viewer: UserId,
+    category: PrivacyCategory,
+) -> bool {
+    if viewer == target {
+        return true;
+    }
     let allowed = evaluate_single_direction(db, target, viewer, category);
-    if !allowed { return false; }
+    if !allowed {
+        return false;
+    }
     if category == PrivacyCategory::LastSeen {
         // Upstream reciprocity: if viewer hides their own last_seen from target, viewer cannot see target's exact online/last_seen.
         return evaluate_single_direction(db, viewer, target, PrivacyCategory::LastSeen);
@@ -235,7 +291,9 @@ pub fn evaluate_privacy_rule(db: &ServerDatabase, target: UserId, viewer: UserId
 }
 
 pub fn bucket_last_seen_status(last_seen_ms: Option<i64>, now_ms: i64) -> &'static str {
-    let Some(ts) = last_seen_ms else { return "recently"; };
+    let Some(ts) = last_seen_ms else {
+        return "recently";
+    };
     let age_ms = (now_ms - ts).max(0);
     const THREE_DAYS_MS: i64 = 3 * 86_400_000;
     const SEVEN_DAYS_MS: i64 = 7 * 86_400_000;
@@ -256,10 +314,18 @@ pub fn redact_user_profile_for_viewer(
     target: &UserRecord,
     viewer: Option<UserId>,
 ) -> UserProfileDto {
-    let emoji_status = state.db.get_user_emoji_status(target.user_id).ok().flatten();
+    let emoji_status = state
+        .db
+        .get_user_emoji_status(target.user_id)
+        .ok()
+        .flatten();
     let online = state.gateway_hub.user_connection_count(target.user_id) > 0;
     let ext = get_extended_privacy(&state.db, target.user_id);
-    let true_last_seen_ms = state.db.get_user_last_seen_ms(target.user_id).ok().flatten()
+    let true_last_seen_ms = state
+        .db
+        .get_user_last_seen_ms(target.user_id)
+        .ok()
+        .flatten()
         .or(Some(target.updated_at_ms));
     let now_ms = chrono::Utc::now().timestamp_millis();
 
@@ -277,7 +343,11 @@ pub fn redact_user_profile_for_viewer(
             is_bot: target.is_bot,
             is_verified: target.is_verified,
             is_premium: ext.is_premium,
-            status: if online { "online".into() } else { "offline".into() },
+            status: if online {
+                "online".into()
+            } else {
+                "offline".into()
+            },
             last_seen_ms: true_last_seen_ms,
         };
     };
@@ -285,14 +355,25 @@ pub fn redact_user_profile_for_viewer(
     let show_phone = evaluate_privacy_rule(&state.db, target.user_id, v, PrivacyCategory::Phone);
     let show_bio = evaluate_privacy_rule(&state.db, target.user_id, v, PrivacyCategory::Bio);
     let show_photo = evaluate_privacy_rule(&state.db, target.user_id, v, PrivacyCategory::Photo);
-    let show_last_seen = evaluate_privacy_rule(&state.db, target.user_id, v, PrivacyCategory::LastSeen);
+    let show_last_seen =
+        evaluate_privacy_rule(&state.db, target.user_id, v, PrivacyCategory::LastSeen);
 
     let (status, last_seen_ms) = if target.is_bot {
         ("online".to_string(), true_last_seen_ms)
     } else if show_last_seen {
-        (if online { "online".into() } else { "offline".into() }, true_last_seen_ms)
+        (
+            if online {
+                "online".into()
+            } else {
+                "offline".into()
+            },
+            true_last_seen_ms,
+        )
     } else {
-        (bucket_last_seen_status(true_last_seen_ms, now_ms).to_string(), None)
+        (
+            bucket_last_seen_status(true_last_seen_ms, now_ms).to_string(),
+            None,
+        )
     };
 
     UserProfileDto {
@@ -301,9 +382,21 @@ pub fn redact_user_profile_for_viewer(
         first_name: target.first_name.clone(),
         last_name: target.last_name.clone(),
         bio: if show_bio { target.bio.clone() } else { None },
-        phone: if show_phone { target.phone.clone() } else { None },
-        avatar_media_id: if show_photo { target.profile_photo_file_id.clone() } else { None },
-        photo_file_id: if show_photo { target.profile_photo_file_id.clone() } else { None },
+        phone: if show_phone {
+            target.phone.clone()
+        } else {
+            None
+        },
+        avatar_media_id: if show_photo {
+            target.profile_photo_file_id.clone()
+        } else {
+            None
+        },
+        photo_file_id: if show_photo {
+            target.profile_photo_file_id.clone()
+        } else {
+            None
+        },
         emoji_status,
         is_bot: target.is_bot,
         is_verified: target.is_verified,
@@ -312,4 +405,3 @@ pub fn redact_user_profile_for_viewer(
         last_seen_ms,
     }
 }
-

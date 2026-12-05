@@ -562,7 +562,13 @@ pub enum ShapeSafeStateId {
 }
 
 impl ShapeSafeStateId {
-    pub const ALL: [Self; 5] = [Self::Idle, Self::Wink, Self::Wide, Self::Notify, Self::Swirl];
+    pub const ALL: [Self; 5] = [
+        Self::Idle,
+        Self::Wink,
+        Self::Wide,
+        Self::Notify,
+        Self::Swirl,
+    ];
 
     pub const fn to_parametric(self) -> BloubParametricState {
         match self {

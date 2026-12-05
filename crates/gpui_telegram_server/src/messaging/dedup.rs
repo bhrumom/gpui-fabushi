@@ -48,11 +48,18 @@ impl LruSlidingWindow {
     fn insert(&mut self, sender_id: u64, nonce: u64, entry: CachedNonceEntry) {
         let key = (sender_id, nonce);
 
-        if self.entries.contains_key(&key) { self.entries.insert(key, entry); return; }
+        if self.entries.contains_key(&key) {
+            self.entries.insert(key, entry);
+            return;
+        }
 
         // Evict oldest items if at capacity
         while self.entries.len() >= self.capacity {
-            if let Some(oldest_key) = self.order.pop_front() { self.entries.remove(&oldest_key); } else { break; }
+            if let Some(oldest_key) = self.order.pop_front() {
+                self.entries.remove(&oldest_key);
+            } else {
+                break;
+            }
         }
 
         self.entries.insert(key, entry);
@@ -60,7 +67,9 @@ impl LruSlidingWindow {
     }
 
     fn prune_expired(&mut self, now_ms: i64) {
-        if self.ttl_ms <= 0 { return; }
+        if self.ttl_ms <= 0 {
+            return;
+        }
         let cutoff = now_ms - self.ttl_ms;
         self.entries.retain(|_, v| v.timestamp_ms >= cutoff);
         self.order.retain(|k| self.entries.contains_key(k));
@@ -74,12 +83,16 @@ pub struct MessageNonceDedup {
 }
 
 impl Default for MessageNonceDedup {
-    fn default() -> Self { Self::new(DEFAULT_DEDUP_CAPACITY, DEFAULT_DEDUP_TTL_MS) }
+    fn default() -> Self {
+        Self::new(DEFAULT_DEDUP_CAPACITY, DEFAULT_DEDUP_TTL_MS)
+    }
 }
 
 impl MessageNonceDedup {
     pub fn new(capacity: usize, ttl_ms: i64) -> Self {
-        Self { inner: Arc::new(RwLock::new(LruSlidingWindow::new(capacity, ttl_ms))), }
+        Self {
+            inner: Arc::new(RwLock::new(LruSlidingWindow::new(capacity, ttl_ms))),
+        }
     }
 
     /// Looks up a cached message by (sender_id, nonce).
@@ -94,17 +107,22 @@ impl MessageNonceDedup {
     }
 
     /// Checks if a nonce exists, returning true if present.
-    pub fn contains(&self, sender_id: u64, nonce: u64) -> bool { self.get(sender_id, nonce).is_some() }
+    pub fn contains(&self, sender_id: u64, nonce: u64) -> bool {
+        self.get(sender_id, nonce).is_some()
+    }
 
     /// Returns the current number of cached nonces.
-    pub fn len(&self) -> usize { self.inner.read().entries.len() }
+    pub fn len(&self) -> usize {
+        self.inner.read().entries.len()
+    }
 
-    pub fn is_empty(&self) -> bool { self.len() == 0 }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 
     /// Prunes expired nonces from memory.
     pub fn prune_expired(&self) {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.inner.write().prune_expired(now_ms);
     }
-
 }

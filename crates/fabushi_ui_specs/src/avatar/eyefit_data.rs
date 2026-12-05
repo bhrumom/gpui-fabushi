@@ -4,7 +4,7 @@
 use crate::contracts::BloubExpression;
 use serde::{Deserialize, Serialize};
 
-use super::silhouettes::{fmt_svg_num, radius_at_angle, Silhouette};
+use super::silhouettes::{Silhouette, fmt_svg_num, radius_at_angle};
 
 /// Default inter-ocular angular half-split in degrees (`me = 15.46`).
 pub const EYE_SPLIT_DEFAULT: f64 = 15.46;
@@ -492,4 +492,3 @@ pub fn eye_matrix_svg_attr(matrix: &[f64; 6]) -> String {
         t(matrix[5]),
     )
 }
-

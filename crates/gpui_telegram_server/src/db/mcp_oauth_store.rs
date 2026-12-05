@@ -1,8 +1,8 @@
 use crate::db::{ServerDatabase, SqliteResultExt};
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use gpui_telegram_core::error::Result;
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
@@ -78,13 +78,15 @@ CREATE INDEX IF NOT EXISTS idx_mcp_tool_audit_user_time ON mcp_tool_audit_log(us
 pub fn sha256_hex(input: &str) -> String {
     let digest = Sha256::digest(input.as_bytes());
     let mut out = String::with_capacity(64);
-    for b in digest { use std::fmt::Write; let _ = write!(&mut out, "{b:02x}"); }
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
     out
 }
 
 pub fn ct_str_eq(a: &str, b: &str) -> bool {
-    a.as_bytes().len() == b.as_bytes().len()
-        && bool::from(a.as_bytes().ct_eq(b.as_bytes()))
+    a.as_bytes().len() == b.as_bytes().len() && bool::from(a.as_bytes().ct_eq(b.as_bytes()))
 }
 
 pub fn random_hex(num_bytes: usize) -> String {
@@ -98,7 +100,10 @@ pub fn random_hex(num_bytes: usize) -> String {
         buf.copy_from_slice(&combined[..num_bytes.min(32)]);
     }
     let mut out = String::with_capacity(buf.len() * 2);
-    for b in buf { use std::fmt::Write; let _ = write!(&mut out, "{b:02x}"); }
+    for b in buf {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
     out
 }
 
@@ -118,11 +123,15 @@ pub fn random_b64url(num_bytes: usize) -> String {
 pub fn is_valid_pkce_verifier(verifier: &str) -> bool {
     let len = verifier.len();
     (43..=128).contains(&len)
-        && verifier.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
+        && verifier
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
 }
 
 pub fn verify_pkce_s256(verifier: &str, expected_challenge: &str) -> bool {
-    if !is_valid_pkce_verifier(verifier) || expected_challenge.is_empty() { return false; }
+    if !is_valid_pkce_verifier(verifier) || expected_challenge.is_empty() {
+        return false;
+    }
     let digest = Sha256::digest(verifier.as_bytes());
     let computed = URL_SAFE_NO_PAD.encode(digest);
     ct_str_eq(&computed, expected_challenge.trim())
@@ -245,23 +254,31 @@ fn parse_token_lookup_id(raw_token: &str) -> Option<String> {
     let trimmed = raw_token.trim();
     if let Some(rest) = trimmed.strip_prefix("fbmcp_at_") {
         if let Some((id_hex, secret)) = rest.split_once('.') {
-            if !id_hex.is_empty() && !secret.is_empty() { return Some(format!("at_{id_hex}")); }
+            if !id_hex.is_empty() && !secret.is_empty() {
+                return Some(format!("at_{id_hex}"));
+            }
         }
     }
     if let Some(rest) = trimmed.strip_prefix("fbmcp_rt_") {
         if let Some((id_hex, secret)) = rest.split_once('.') {
-            if !id_hex.is_empty() && !secret.is_empty() { return Some(format!("rt_{id_hex}")); }
+            if !id_hex.is_empty() && !secret.is_empty() {
+                return Some(format!("rt_{id_hex}"));
+            }
         }
     }
     None
 }
 
-fn normalize_resource_str(r: &str) -> String { r.trim().trim_end_matches('/').to_string() }
+fn normalize_resource_str(r: &str) -> String {
+    r.trim().trim_end_matches('/').to_string()
+}
 
 fn resource_matches(bound: &str, requested: &str) -> bool {
     let b = normalize_resource_str(bound);
     let req = normalize_resource_str(requested);
-    if b.is_empty() || req.is_empty() { return true; }
+    if b.is_empty() || req.is_empty() {
+        return true;
+    }
     b == req
 }
 
@@ -298,7 +315,9 @@ impl ServerDatabase {
 
     pub fn get_mcp_oauth_client(&self, client_id: &str) -> Result<Option<McpOAuthClientRecord>> {
         let trimmed = client_id.trim();
-        if trimmed.is_empty() { return Ok(None); }
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
         self.pool.with_reader(|conn| {
             conn.query_row(
                 r#"
@@ -323,7 +342,9 @@ impl ServerDatabase {
                         created_at_ms: row.get(6)?,
                     })
                 },
-            ).optional().map_db()
+            )
+            .optional()
+            .map_db()
         })
     }
 
@@ -353,7 +374,8 @@ impl ServerDatabase {
                     rec.expires_at_ms,
                     rec.consumed_at_ms,
                 ],
-            ).map_db()?;
+            )
+            .map_db()?;
             Ok(())
         })
     }
@@ -527,7 +549,8 @@ impl ServerDatabase {
                 now_ms,
                 at_exp,
             ],
-        ).map_db()?;
+        )
+        .map_db()?;
 
         tx.execute(
             r#"
@@ -549,7 +572,8 @@ impl ServerDatabase {
                 now_ms,
                 rt_exp,
             ],
-        ).map_db()?;
+        )
+        .map_db()?;
 
         Ok(McpIssuedTokenPair {
             family_id: family_id.to_string(),
@@ -564,9 +588,14 @@ impl ServerDatabase {
         })
     }
 
-    fn find_token_row_conn(conn: &rusqlite::Connection, raw_token: &str) -> Result<Option<TokenRow>> {
+    fn find_token_row_conn(
+        conn: &rusqlite::Connection,
+        raw_token: &str,
+    ) -> Result<Option<TokenRow>> {
         let trimmed = raw_token.trim();
-        if trimmed.is_empty() { return Ok(None); }
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
         let candidate_hash = sha256_hex(trimmed);
         let lookup_id = parse_token_lookup_id(trimmed);
 
@@ -599,7 +628,9 @@ impl ServerDatabase {
                 "#,
                 params![tid],
                 map_row,
-            ).optional().map_db()?
+            )
+            .optional()
+            .map_db()?
         } else {
             conn.query_row(
                 r#"
@@ -611,11 +642,17 @@ impl ServerDatabase {
                 "#,
                 params![&candidate_hash],
                 map_row,
-            ).optional().map_db()?
+            )
+            .optional()
+            .map_db()?
         };
 
-        let Some(found) = row else { return Ok(None); };
-        if !ct_str_eq(&candidate_hash, &found.token_hash) { return Ok(None); }
+        let Some(found) = row else {
+            return Ok(None);
+        };
+        if !ct_str_eq(&candidate_hash, &found.token_hash) {
+            return Ok(None);
+        }
         Ok(Some(found))
     }
 
@@ -718,15 +755,24 @@ impl ServerDatabase {
         now_ms: i64,
     ) -> Result<Option<McpVerifiedAccessToken>> {
         let verified = self.pool.with_reader(|conn| {
-            let Some(row) = Self::find_token_row_conn(conn, raw_access_token)? else { return Ok(None); };
-            if row.token_kind != "access" || row.revoked_at_ms.is_some() || now_ms > row.expires_at_ms {
+            let Some(row) = Self::find_token_row_conn(conn, raw_access_token)? else {
+                return Ok(None);
+            };
+            if row.token_kind != "access"
+                || row.revoked_at_ms.is_some()
+                || now_ms > row.expires_at_ms
+            {
                 return Ok(None);
             }
-            let client_name: String = conn.query_row(
+            let client_name: String = conn
+                .query_row(
                     "SELECT client_name FROM mcp_oauth_clients WHERE client_id = ?1 LIMIT 1",
                     params![&row.client_id],
                     |r| r.get(0),
-                ).optional().map_db()?.unwrap_or_else(|| row.client_id.clone());
+                )
+                .optional()
+                .map_db()?
+                .unwrap_or_else(|| row.client_id.clone());
 
             Ok(Some(McpVerifiedAccessToken {
                 token_id: row.token_id,
@@ -747,7 +793,8 @@ impl ServerDatabase {
                 conn.execute(
                     "UPDATE mcp_oauth_tokens SET last_used_at_ms = ?1 WHERE token_id = ?2",
                     params![now_ms, tid],
-                ).map_db()?;
+                )
+                .map_db()?;
                 Ok(())
             });
         }
@@ -775,7 +822,8 @@ impl ServerDatabase {
 
     pub fn list_mcp_oauth_grants(&self, user_id: u64, now_ms: i64) -> Result<Vec<McpGrantRecord>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn
+                .prepare(
                     r#"
                     SELECT t.family_id, t.client_id, COALESCE(c.client_name, t.client_id),
                            t.scopes_json, t.allowed_node_ids_json,
@@ -787,8 +835,10 @@ impl ServerDatabase {
                       AND t.expires_at_ms > ?2
                     ORDER BY t.created_at_ms DESC
                     "#,
-                ).map_db()?;
-            let rows = stmt.query_map(params![user_id as i64, now_ms], |r| {
+                )
+                .map_db()?;
+            let rows = stmt
+                .query_map(params![user_id as i64, now_ms], |r| {
                     let scopes_s: String = r.get(3)?;
                     let allowed_s: String = r.get(4)?;
                     Ok((
@@ -802,28 +852,43 @@ impl ServerDatabase {
                         r.get::<_, i64>(7)?,
                         r.get::<_, String>(8)?,
                     ))
-                }).map_db()?;
+                })
+                .map_db()?;
 
             let mut by_family: HashMap<String, McpGrantRecord> = HashMap::new();
             for item in rows {
-                let (family_id, client_id, client_name, scopes, allowed_node_ids, created_at_ms, last_used_ms, expires_at_ms, kind) =
-                    item.map_db()?;
-                let entry = by_family.entry(family_id.clone()).or_insert_with(|| McpGrantRecord {
+                let (
                     family_id,
                     client_id,
                     client_name,
-                    scopes: scopes.clone(),
-                    allowed_node_ids: allowed_node_ids.clone(),
+                    scopes,
+                    allowed_node_ids,
                     created_at_ms,
                     last_used_ms,
                     expires_at_ms,
-                });
+                    kind,
+                ) = item.map_db()?;
+                let entry = by_family
+                    .entry(family_id.clone())
+                    .or_insert_with(|| McpGrantRecord {
+                        family_id,
+                        client_id,
+                        client_name,
+                        scopes: scopes.clone(),
+                        allowed_node_ids: allowed_node_ids.clone(),
+                        created_at_ms,
+                        last_used_ms,
+                        expires_at_ms,
+                    });
                 entry.created_at_ms = entry.created_at_ms.min(created_at_ms);
                 entry.expires_at_ms = entry.expires_at_ms.max(expires_at_ms);
                 if let Some(lu) = last_used_ms {
                     entry.last_used_ms = Some(entry.last_used_ms.map_or(lu, |cur| cur.max(lu)));
                 }
-                if kind == "access" { entry.scopes = scopes; entry.allowed_node_ids = allowed_node_ids; }
+                if kind == "access" {
+                    entry.scopes = scopes;
+                    entry.allowed_node_ids = allowed_node_ids;
+                }
             }
             let mut grants: Vec<McpGrantRecord> = by_family.into_values().collect();
             grants.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
@@ -831,7 +896,12 @@ impl ServerDatabase {
         })
     }
 
-    pub fn revoke_mcp_grant_family(&self, user_id: u64, family_id: &str, now_ms: i64) -> Result<bool> {
+    pub fn revoke_mcp_grant_family(
+        &self,
+        user_id: u64,
+        family_id: &str,
+        now_ms: i64,
+    ) -> Result<bool> {
         self.pool.with_conn(|conn| {
             let changed = conn.execute(
                     "UPDATE mcp_oauth_tokens SET revoked_at_ms = COALESCE(revoked_at_ms, ?1) WHERE user_id = ?2 AND family_id = ?3 AND revoked_at_ms IS NULL",
@@ -864,15 +934,21 @@ impl ServerDatabase {
                     rec.duration_ms,
                     rec.created_at_ms,
                 ],
-            ).map_db()?;
+            )
+            .map_db()?;
             Ok(())
         })
     }
 
-    pub fn list_mcp_tool_audit(&self, user_id: u64, limit: usize) -> Result<Vec<McpToolAuditRecord>> {
+    pub fn list_mcp_tool_audit(
+        &self,
+        user_id: u64,
+        limit: usize,
+    ) -> Result<Vec<McpToolAuditRecord>> {
         let lim = limit.clamp(1, 500) as i64;
         self.pool.with_reader(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn
+                .prepare(
                     r#"
                     SELECT audit_id, user_id, client_id, family_id, session_id, tool_name,
                            target_node_id, args_summary, ok, error_code, duration_ms, created_at_ms
@@ -881,8 +957,10 @@ impl ServerDatabase {
                     ORDER BY created_at_ms DESC
                     LIMIT ?2
                     "#,
-                ).map_db()?;
-            let rows = stmt.query_map(params![user_id as i64, lim], |r| {
+                )
+                .map_db()?;
+            let rows = stmt
+                .query_map(params![user_id as i64, lim], |r| {
                     Ok(McpToolAuditRecord {
                         audit_id: r.get(0)?,
                         user_id: r.get::<_, i64>(1)?.max(0) as u64,
@@ -897,7 +975,8 @@ impl ServerDatabase {
                         duration_ms: r.get(10)?,
                         created_at_ms: r.get(11)?,
                     })
-                }).map_db()?;
+                })
+                .map_db()?;
             rows.collect::<std::result::Result<Vec<_>, _>>().map_db()
         })
     }

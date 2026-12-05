@@ -447,7 +447,10 @@ pub fn expand_chat_tag_references<F>(
 where
     F: FnMut(&ChatTagReference) -> Option<String>,
 {
-    let first_non_ws = value.char_indices().find(|(_, c)| !c.is_whitespace()).map(|(i, _)| i);
+    let first_non_ws = value
+        .char_indices()
+        .find(|(_, c)| !c.is_whitespace())
+        .map(|(i, _)| i);
     let last_trimmed = value.trim_end().len();
     let refs = chat_tag_references(value);
     if refs.is_empty() {
@@ -483,15 +486,24 @@ where
                 .and_then(|f| f(&r))
                 .unwrap_or_else(|| r.name.clone()),
             ChatTagKind::Agent => {
-                let n = resolve_name.as_mut().and_then(|f| f(&r)).unwrap_or_else(|| r.name.clone());
+                let n = resolve_name
+                    .as_mut()
+                    .and_then(|f| f(&r))
+                    .unwrap_or_else(|| r.name.clone());
                 format!("@{n}")
             }
             ChatTagKind::Mcp => {
-                let n = resolve_name.as_mut().and_then(|f| f(&r)).unwrap_or_else(|| r.name.clone());
+                let n = resolve_name
+                    .as_mut()
+                    .and_then(|f| f(&r))
+                    .unwrap_or_else(|| r.name.clone());
                 format!("{n} (MCP server)")
             }
             ChatTagKind::Skill => {
-                let n = resolve_name.as_mut().and_then(|f| f(&r)).unwrap_or_else(|| r.name.clone());
+                let n = resolve_name
+                    .as_mut()
+                    .and_then(|f| f(&r))
+                    .unwrap_or_else(|| r.name.clone());
                 format!("{n} (skill)")
             }
         };

@@ -19,10 +19,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bot_browser::e2ee_sync::{
-    derive_split_key, AiOauthVaultBundle, Argon2KdfParams, BrowserProfileSnapshot,
-    DeviceKeyTransfer, DeviceSyncKeypair, EncryptedVaultBlob, UnlockedUserVaultKey,
-    UserVaultCategory, UserVaultCrypto, UserVaultKeyEnvelope, USER_VAULT_KDF_ALG_ARGON2ID,
-    USER_VAULT_KDF_ALG_SPLIT_KEY_V2,
+    AiOauthVaultBundle, Argon2KdfParams, BrowserProfileSnapshot, DeviceKeyTransfer,
+    DeviceSyncKeypair, EncryptedVaultBlob, USER_VAULT_KDF_ALG_ARGON2ID,
+    USER_VAULT_KDF_ALG_SPLIT_KEY_V2, UnlockedUserVaultKey, UserVaultCategory, UserVaultCrypto,
+    UserVaultKeyEnvelope, derive_split_key,
 };
 use bot_browser::orchestrator::{BotBrowserOrchestrator, OrchestratorConfig};
 use bot_browser::vault::{
@@ -32,14 +32,15 @@ use bot_browser::{
     AssistCardPayload, AssistCardStatus, AutomationScriptApp, BotBrowserError, BotBrowserEvent,
     BrowserControlMode, BrowserSessionBackend, CredentialMeta, ReusePolicy,
 };
+use fabushi_harness::gateway::ClientSubscriptionSyncItem;
 use gpui::{App, AppContext as _, AsyncApp, Context, Entity, WeakEntity};
 use gpui_telegram_agent::fabushi_bot::{
     FabushiBotHost, FabushiBotProvisionSpec, OFFICIAL_DEFAULT_BOT_USER_ID,
 };
 use gpui_telegram_agent::hermes::browser_session::BrowserSessionRegistry;
 use gpui_telegram_agent::hermes::progress::{
-    extract_command_preview, extract_thought_title, human_step_label, tool_review_label,
-    HermesPlanStepStatus,
+    HermesPlanStepStatus, extract_command_preview, extract_thought_title, human_step_label,
+    tool_review_label,
 };
 use gpui_telegram_agent::hermes::security::ApprovalMode;
 use gpui_telegram_agent::hermes::toolsets::ToolsetPreset;
@@ -53,10 +54,9 @@ use gpui_telegram_core::types::ChatId;
 use gpui_telegram_proto::miniapp_contracts::BOTFATHER_USER_ID;
 use gpui_telegram_proto::user_vault::{
     ApproveDeviceSyncRequest, ArchiveLocalBotReplyRequest, Argon2KdfParamsDto,
-    DeviceSyncRequestBody, UpgradeSplitKeyRequest, UpsertUserVaultItemRequest,
-    UserVaultKeyEnvelopeDto, USER_VAULT_CATEGORY_PASSWORD,
+    DeviceSyncRequestBody, USER_VAULT_CATEGORY_PASSWORD, UpgradeSplitKeyRequest,
+    UpsertUserVaultItemRequest, UserVaultKeyEnvelopeDto,
 };
-use fabushi_harness::gateway::ClientSubscriptionSyncItem;
 use parking_lot::RwLock as SyncRwLock;
 use zeroize::{Zeroize as _, Zeroizing};
 
@@ -67,23 +67,23 @@ use crate::views::app_shell::local_subscription_bridge::{
 };
 use crate::views::app_shell::shell_actions::{peer_avatar_color, resolve_active_target_chat_id};
 use crate::views::app_shell::shell_settings_sync::format_ms_human;
-use crate::views::app_shell::shell_truth::ClientCallFence;
 use crate::views::app_shell::shell_state::reconcile_stage_message_list;
+use crate::views::app_shell::shell_truth::ClientCallFence;
 use crate::views::app_shell::shell_truth::{derive_initials, format_authoritative_timestamp};
 use crate::views::auth::PendingAuthVaultBootstrap;
 use crate::views::browser::{ActiveBrowserInput, BrowserWorkspace, BrowserWorkspaceConfig};
 use crate::views::chat_sidebar::DialogDeliveryStatus;
 use crate::views::nav_rail::NavDestination;
 use crate::views::openbot::steps_and_trace::{
-    AgentStepEntry, AgentStepKind, TraceSpanIcon, TraceSpanItem, TraceSpanKind,
-    TraceWaterfallState, TRACE_HUE_BANDS,
+    AgentStepEntry, AgentStepKind, TRACE_HUE_BANDS, TraceSpanIcon, TraceSpanItem, TraceSpanKind,
+    TraceWaterfallState,
 };
 use crate::views::settings::sections::{PendingDeviceSyncRow, VaultCustodyStatus};
 use crate::views::shell::{ActiveWorkspacePanel, AppShell};
 use crate::views::stage::cards::{
-    AgentPlanCardModel, AgentPlanStepItem, AgentPlanStepStatus, BotAssistCardAction,
-    DeliveryStatus, InlineButtonType, InlineKeyboardButton, MessageContent, MessageDirection,
-    MessageItemModel, ServiceType, BOT_ASSIST_LOCAL_MSG_ID_BASE,
+    AgentPlanCardModel, AgentPlanStepItem, AgentPlanStepStatus, BOT_ASSIST_LOCAL_MSG_ID_BASE,
+    BotAssistCardAction, DeliveryStatus, InlineButtonType, InlineKeyboardButton, MessageContent,
+    MessageDirection, MessageItemModel, ServiceType,
 };
 
 pub const MAX_PROFILE_BUNDLE_BYTES: usize = 16 * 1024 * 1024;
@@ -178,9 +178,8 @@ pub struct ShellBotBrowserState {
     pub selected_background_task_id: Option<String>,
     /// Live authenticated cloud session handle shared with desktop MCP tool handlers so tool
     /// closures never hold stale session tokens or client epochs after reconnect/update.
-    pub shared_marketplace_call_ctx: Arc<
-        std::sync::RwLock<Option<super::shell_marketplace::DesktopMarketplaceCallContext>>,
-    >,
+    pub shared_marketplace_call_ctx:
+        Arc<std::sync::RwLock<Option<super::shell_marketplace::DesktopMarketplaceCallContext>>>,
     /// Tracks connector `app_id`s already silently probed during the current login session so
     /// startup/post-update token refresh runs once per session without spamming `/probe`.
     pub startup_probed_connectors: std::collections::HashSet<String>,
@@ -509,11 +508,15 @@ pub struct VaultPushReport {
 }
 
 pub fn user_bot_browser_dir(preferences_dir: &Path, user_id: u64) -> PathBuf {
-    preferences_dir.join("bot_browser").join(user_id.to_string())
+    preferences_dir
+        .join("bot_browser")
+        .join(user_id.to_string())
 }
 
 pub fn user_local_fabushi_dir(preferences_dir: &Path, user_id: u64) -> PathBuf {
-    preferences_dir.join("local_fabushi").join(user_id.to_string())
+    preferences_dir
+        .join("local_fabushi")
+        .join(user_id.to_string())
 }
 
 /// Validates, normalizes, and persists an `AllowAlways` browser domain rule into `preferences.json`
@@ -882,7 +885,12 @@ async fn seal_and_put_vault_item_with_session(
                     .await
             }
         }
-        .map_err(|e| format!("Vault upload failed ({}/{item_key}): {e}", category.as_str()))?;
+        .map_err(|e| {
+            format!(
+                "Vault upload failed ({}/{item_key}): {e}",
+                category.as_str()
+            )
+        })?;
         *known_latest_rev = resp.revision;
         if resp.revision == predicted_rev {
             return Ok(resp.revision);
@@ -998,9 +1006,12 @@ async fn pull_and_apply_user_vault_items_with_session(
             deleted: item.deleted,
             updated_at_ms: item.updated_at_ms,
         };
-        let plaintext = key
-            .open_item(user_id, &blob)
-            .map_err(|e| format!("Failed decrypting {} '{}': {e}", item.category, item.item_key))?;
+        let plaintext = key.open_item(user_id, &blob).map_err(|e| {
+            format!(
+                "Failed decrypting {} '{}': {e}",
+                item.category, item.item_key
+            )
+        })?;
 
         match category {
             UserVaultCategory::Password => {
@@ -1246,9 +1257,7 @@ fn export_unmigrated_local_credentials_if_any(
         .unwrap_or_default()
 }
 
-async fn fetch_pending_device_sync_rows(
-    fence: &ClientCallFence,
-) -> Vec<PendingDeviceSyncRow> {
+async fn fetch_pending_device_sync_rows(fence: &ClientCallFence) -> Vec<PendingDeviceSyncRow> {
     match fence
         .client
         .device_sync_pending_with_token(&fence.token, fence.client_epoch)
@@ -1314,34 +1323,35 @@ async fn finalize_unlocked_vault_runtime(
     let cached_subs_owned = cached_subs.to_vec();
     let key_for_open = Arc::clone(&unlocked_key);
 
-    let (vault, orch, host, local_subs, keychain_saved) = tokio::task::spawn_blocking(move || -> Result<_, String> {
-        let saved = if already_in_keychain {
-            true
-        } else if save_to_keychain {
-            save_device_vault_root_key(&scope_slug, &user_browser_dir_owned, &key_for_open)
-        } else {
-            false
-        };
-        let vault = Arc::new(
-            open_vault_with_e2ee_key_preserving(
-                &vault_db_path,
-                &key_for_open,
-                pre_exported,
-                wipe_existing_before_import,
-            )
-            .map_err(|e| format!("failed opening user vault: {e}"))?,
-        );
-        let orch = Arc::new(BotBrowserOrchestrator::with_cef_host(
-            OrchestratorConfig::new(&user_browser_dir_owned),
-            Arc::clone(&vault),
-            cef_host,
-        ));
-        let host = build_local_fabushi_host(&fabushi_dir_owned, Arc::clone(&orch)).ok();
-        let subs = cached_subs_owned;
-        Ok((vault, orch, host, subs, saved))
-    })
-    .await
-    .map_err(|e| format!("vault open task join error: {e}"))??;
+    let (vault, orch, host, local_subs, keychain_saved) =
+        tokio::task::spawn_blocking(move || -> Result<_, String> {
+            let saved = if already_in_keychain {
+                true
+            } else if save_to_keychain {
+                save_device_vault_root_key(&scope_slug, &user_browser_dir_owned, &key_for_open)
+            } else {
+                false
+            };
+            let vault = Arc::new(
+                open_vault_with_e2ee_key_preserving(
+                    &vault_db_path,
+                    &key_for_open,
+                    pre_exported,
+                    wipe_existing_before_import,
+                )
+                .map_err(|e| format!("failed opening user vault: {e}"))?,
+            );
+            let orch = Arc::new(BotBrowserOrchestrator::with_cef_host(
+                OrchestratorConfig::new(&user_browser_dir_owned),
+                Arc::clone(&vault),
+                cef_host,
+            ));
+            let host = build_local_fabushi_host(&fabushi_dir_owned, Arc::clone(&orch)).ok();
+            let subs = cached_subs_owned;
+            Ok((vault, orch, host, subs, saved))
+        })
+        .await
+        .map_err(|e| format!("vault open task join error: {e}"))??;
 
     fence
         .client
@@ -1397,9 +1407,10 @@ async fn finalize_unlocked_vault_runtime(
     }
 
     let vault_for_metas = Arc::clone(&vault);
-    let credential_metas = tokio::task::spawn_blocking(move || collect_credential_metas_from_vault(&vault_for_metas))
-        .await
-        .unwrap_or_default();
+    let credential_metas =
+        tokio::task::spawn_blocking(move || collect_credential_metas_from_vault(&vault_for_metas))
+            .await
+            .unwrap_or_default();
 
     let pending_approvals = if pull_from_cloud {
         fetch_pending_device_sync_rows(fence).await
@@ -1440,8 +1451,8 @@ async fn execute_silent_split_key_upgrade(
     };
 
     if let Some(env) = existing_envelope {
-        let needs_rewrap = env.kdf_alg != USER_VAULT_KDF_ALG_SPLIT_KEY_V2
-            || env.kdf_salt_b64 != *auth_salt_b64;
+        let needs_rewrap =
+            env.kdf_alg != USER_VAULT_KDF_ALG_SPLIT_KEY_V2 || env.kdf_salt_b64 != *auth_salt_b64;
         if needs_rewrap {
             let new_env = UserVaultCrypto::rewrap_root_key_with_kek(
                 user_id,
@@ -1513,8 +1524,7 @@ impl AppShell {
                 w.set_orchestrator(Arc::clone(&orchestrator));
             });
         }
-        self.bot_browser.listener_generation =
-            self.bot_browser.listener_generation.wrapping_add(1);
+        self.bot_browser.listener_generation = self.bot_browser.listener_generation.wrapping_add(1);
         let listener_gen = self.bot_browser.listener_generation;
 
         for card in orchestrator.list_cards_for_chat(None) {
@@ -1642,8 +1652,10 @@ impl AppShell {
         host: &Arc<FabushiBotHost>,
         cx: &mut Context<Self>,
     ) {
-        self.bot_browser.allow_always_listener_generation =
-            self.bot_browser.allow_always_listener_generation.wrapping_add(1);
+        self.bot_browser.allow_always_listener_generation = self
+            .bot_browser
+            .allow_always_listener_generation
+            .wrapping_add(1);
         let expected_gen = self.bot_browser.allow_always_listener_generation;
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         let prefs_dir = self.preferences_dir.clone();
@@ -1682,7 +1694,8 @@ impl AppShell {
         self.bot_browser.watch_listener_generation =
             self.bot_browser.watch_listener_generation.wrapping_add(1);
         let expected_gen = self.bot_browser.watch_listener_generation;
-        self.bot_browser.background_watch_tasks = host.watch_runtime().list_tasks(None, None, false);
+        self.bot_browser.background_watch_tasks =
+            host.watch_runtime().list_tasks(None, None, false);
         if self.bot_browser.selected_background_task_id.is_none() {
             self.bot_browser.selected_background_task_id = self
                 .bot_browser
@@ -1691,53 +1704,51 @@ impl AppShell {
                 .map(|t| t.watch_id.clone());
         }
         let mut rx = host.subscribe_watch_events();
-        cx.spawn(async move |weak_shell: WeakEntity<Self>, app: &mut AsyncApp| {
-            loop {
-                match rx.recv().await {
-                    Ok(ev) => {
-                        let keep_running = weak_shell
-                            .update(app, |shell, cx| {
-                                if shell.bot_browser.watch_listener_generation != expected_gen {
-                                    return false;
-                                }
-                                shell.apply_watch_runtime_event(ev, cx);
-                                true
-                            })
-                            .unwrap_or(false);
-                        if !keep_running {
-                            break;
+        cx.spawn(
+            async move |weak_shell: WeakEntity<Self>, app: &mut AsyncApp| {
+                loop {
+                    match rx.recv().await {
+                        Ok(ev) => {
+                            let keep_running = weak_shell
+                                .update(app, |shell, cx| {
+                                    if shell.bot_browser.watch_listener_generation != expected_gen {
+                                        return false;
+                                    }
+                                    shell.apply_watch_runtime_event(ev, cx);
+                                    true
+                                })
+                                .unwrap_or(false);
+                            if !keep_running {
+                                break;
+                            }
                         }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        let keep_running = weak_shell
-                            .update(app, |shell, cx| {
-                                if shell.bot_browser.watch_listener_generation != expected_gen {
-                                    return false;
-                                }
-                                if let Some(ref h) = shell.bot_browser.local_fabushi {
-                                    shell.bot_browser.background_watch_tasks =
-                                        h.watch_runtime().list_tasks(None, None, false);
-                                    cx.notify();
-                                }
-                                true
-                            })
-                            .unwrap_or(false);
-                        if !keep_running {
-                            break;
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            let keep_running = weak_shell
+                                .update(app, |shell, cx| {
+                                    if shell.bot_browser.watch_listener_generation != expected_gen {
+                                        return false;
+                                    }
+                                    if let Some(ref h) = shell.bot_browser.local_fabushi {
+                                        shell.bot_browser.background_watch_tasks =
+                                            h.watch_runtime().list_tasks(None, None, false);
+                                        cx.notify();
+                                    }
+                                    true
+                                })
+                                .unwrap_or(false);
+                            if !keep_running {
+                                break;
+                            }
                         }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
-            }
-        })
+            },
+        )
         .detach();
     }
 
-    pub fn apply_watch_runtime_event(
-        &mut self,
-        event: WatchRuntimeEvent,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn apply_watch_runtime_event(&mut self, event: WatchRuntimeEvent, cx: &mut Context<Self>) {
         match event {
             WatchRuntimeEvent::TaskUpdated(task) => {
                 let watch_id = task.watch_id.clone();
@@ -1840,7 +1851,11 @@ impl AppShell {
             return;
         };
 
-        let is_busy = self.bot_browser.active_local_turns.lock().contains_key(&chat_id);
+        let is_busy = self
+            .bot_browser
+            .active_local_turns
+            .lock()
+            .contains_key(&chat_id);
         if is_busy {
             let queue = self
                 .bot_browser
@@ -1919,14 +1934,7 @@ impl AppShell {
         self.show_toast(toast_msg, 2400, cx);
 
         let prompt = wakeup.build_wakeup_prompt();
-        self.spawn_local_fabushi_turn_with_images(
-            chat_id,
-            target,
-            None,
-            prompt,
-            Vec::new(),
-            cx,
-        );
+        self.spawn_local_fabushi_turn_with_images(chat_id, target, None, prompt, Vec::new(), cx);
     }
 
     /// Returns `true` if `chat_id` currently has a live, unfinished local Fabushi bot turn,
@@ -2112,7 +2120,9 @@ impl AppShell {
         cx: &App,
     ) -> Option<LocalFabushiBotTarget> {
         let rich_chat = self.session_sync.rich_chats_by_id.get(&chat_id);
-        if rich_chat.is_some_and(|rc| rc.is_group || rc.is_channel || matches!(rc.chat_type, 1 | 2 | 3 | 5)) {
+        if rich_chat
+            .is_some_and(|rc| rc.is_group || rc.is_channel || matches!(rc.chat_type, 1 | 2 | 3 | 5))
+        {
             return None;
         }
         let sb = self.sidebar.read(cx);
@@ -2172,9 +2182,14 @@ impl AppShell {
                     avatar_color: (!fb.avatar_color.trim().is_empty())
                         .then(|| fb.avatar_color.clone()),
                     preferred_model: {
-                        let comp_prof = self.computers.bot_profiles.get(&(fb.bot_user_id.max(0) as u64));
+                        let comp_prof = self
+                            .computers
+                            .bot_profiles
+                            .get(&(fb.bot_user_id.max(0) as u64));
                         let raw = match comp_prof {
-                            Some(p) if !p.preferred_model.trim().is_empty() => p.preferred_model.trim(),
+                            Some(p) if !p.preferred_model.trim().is_empty() => {
+                                p.preferred_model.trim()
+                            }
                             Some(p) if p.updated_at_ms > 0 => "",
                             _ => fb.preferred_model.trim(),
                         };
@@ -2237,10 +2252,14 @@ impl AppShell {
                     avatar_color: (!prof.bot.avatar_color.trim().is_empty())
                         .then(|| prof.bot.avatar_color.clone()),
                     preferred_model: {
-                        let comp_prof =
-                            self.computers.bot_profiles.get(&(prof.bot.bot_user_id.max(0) as u64));
+                        let comp_prof = self
+                            .computers
+                            .bot_profiles
+                            .get(&(prof.bot.bot_user_id.max(0) as u64));
                         let raw = match comp_prof {
-                            Some(p) if !p.preferred_model.trim().is_empty() => p.preferred_model.trim(),
+                            Some(p) if !p.preferred_model.trim().is_empty() => {
+                                p.preferred_model.trim()
+                            }
                             Some(p) if p.updated_at_ms > 0 => "",
                             _ => prof.bot.preferred_model.trim(),
                         };
@@ -2301,9 +2320,7 @@ impl AppShell {
             });
         }
 
-        if self.is_chat_bot(chat_id, cx)
-            && peer_uid == Some(OFFICIAL_DEFAULT_BOT_USER_ID as u64)
-        {
+        if self.is_chat_bot(chat_id, cx) && peer_uid == Some(OFFICIAL_DEFAULT_BOT_USER_ID as u64) {
             let st_title = sb
                 .dialogs
                 .iter()
@@ -3298,17 +3315,18 @@ impl AppShell {
                                 verification_code: sync_resp.verification_code.clone(),
                                 expires_at: sync_resp.expires_at,
                             };
-                        shell.bot_browser.vault_custody_status_note = Some(if lang.starts_with("zh") {
-                            format!(
-                                "已发送设备同步请求，请在可信设备核对验证码 {}",
-                                sync_resp.verification_code
-                            )
-                        } else {
-                            format!(
-                                "Device sync requested — verify code {} on a trusted device",
-                                sync_resp.verification_code
-                            )
-                        });
+                        shell.bot_browser.vault_custody_status_note =
+                            Some(if lang.starts_with("zh") {
+                                format!(
+                                    "已发送设备同步请求，请在可信设备核对验证码 {}",
+                                    sync_resp.verification_code
+                                )
+                            } else {
+                                format!(
+                                    "Device sync requested — verify code {} on a trusted device",
+                                    sync_resp.verification_code
+                                )
+                            });
                         shell.bot_browser.pending_device_sync = Some(PendingDeviceSyncSession {
                             request_id: sync_resp.request_id.clone(),
                             verification_code: sync_resp.verification_code,
@@ -3684,7 +3702,11 @@ impl AppShell {
                         }
                         shell.sync_vault_custody_to_settings(cx);
                         shell.show_non_chat_toast(
-                            tr_str(lang, "已从保管库移除该站点凭据", "Removed credential from vault"),
+                            tr_str(
+                                lang,
+                                "已从保管库移除该站点凭据",
+                                "Removed credential from vault",
+                            ),
                             2400,
                             cx,
                         );
@@ -3730,7 +3752,11 @@ impl AppShell {
         let lang = self.active_lang_id();
         if !self.is_authenticated {
             self.show_non_chat_toast(
-                tr_str(lang, "请先登录后再操作安全保险库", "Sign in before running vault commands"),
+                tr_str(
+                    lang,
+                    "请先登录后再操作安全保险库",
+                    "Sign in before running vault commands",
+                ),
                 2600,
                 cx,
             );
@@ -3803,7 +3829,11 @@ impl AppShell {
 
         self.emit_local_vault_toast(
             active_chat_opt,
-            tr_str(lang, "正在初始化端到端加密保险库…", "Initializing E2EE user vault…"),
+            tr_str(
+                lang,
+                "正在初始化端到端加密保险库…",
+                "Initializing E2EE user vault…",
+            ),
             2200,
             cx,
         );
@@ -4056,7 +4086,11 @@ impl AppShell {
 
         self.emit_local_vault_toast(
             active_chat_opt,
-            tr_str(lang, "正在本地解锁并解密同步数据…", "Unlocking & decrypting vault locally…"),
+            tr_str(
+                lang,
+                "正在本地解锁并解密同步数据…",
+                "Unlocking & decrypting vault locally…",
+            ),
             2200,
             cx,
         );
@@ -4681,8 +4715,7 @@ impl AppShell {
 
         let lang = self.active_lang_id().to_string();
         let is_zh = lang.starts_with("zh");
-        let thinking_txt =
-            tr_str(&lang, "正在思考…", "Thinking…").to_string();
+        let thinking_txt = tr_str(&lang, "正在思考…", "Thinking…").to_string();
         self.sidebar.update(cx, |sb, sb_cx| {
             sb.set_typing(chat_id, Some(thinking_txt.clone()));
             sb.set_bot_execution_state(chat_id, "working");
@@ -4780,7 +4813,8 @@ impl AppShell {
             out
         }
 
-        let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<Result<HermesEvent, String>>();
+        let (ev_tx, mut ev_rx) =
+            tokio::sync::mpsc::unbounded_channel::<Result<HermesEvent, String>>();
 
         // Spawn Hermes streaming engine on the Tokio runtime and forward every live event.
         {
@@ -4806,7 +4840,9 @@ impl AppShell {
                     .map(|m| m.trim().to_string())
                     .filter(|m| {
                         !m.is_empty()
-                            && !crate::views::drawer::InspectorAiModelCatalog::is_placeholder_model(m)
+                            && !crate::views::drawer::InspectorAiModelCatalog::is_placeholder_model(
+                                m,
+                            )
                     });
                 let engine = if bot_user_id != OFFICIAL_DEFAULT_BOT_USER_ID {
                     if let Some(spec) = provision_spec {
@@ -6356,11 +6392,8 @@ impl AppShell {
             );
             crate::views::openbot::ContextUsageViewModel::from_session_state(&state)
         } else {
-            let window = gpui_telegram_agent::resolve_model_context_window(
-                "",
-                &fallback_model,
-                None,
-            ) as u64;
+            let window =
+                gpui_telegram_agent::resolve_model_context_window("", &fallback_model, None) as u64;
             let used = fallback_est_tokens as u64;
             crate::views::openbot::ContextUsageViewModel {
                 used_tokens: used,
@@ -6554,7 +6587,9 @@ impl AppShell {
                 match result {
                     Ok(state) => {
                         let mut vm =
-                            crate::views::openbot::ContextUsageViewModel::from_session_state(&state);
+                            crate::views::openbot::ContextUsageViewModel::from_session_state(
+                                &state,
+                            );
                         vm.compaction_id = Some(provisional_id.clone());
                         vm.compaction_finished_at_ms = Some(finished_ms);
                         let mut final_marker = state
@@ -6564,8 +6599,7 @@ impl AppShell {
                             .unwrap_or_else(|| {
                                 crate::views::openbot::ContextCompactionMarkerModel {
                                     compaction_id: provisional_id.clone(),
-                                    status:
-                                        gpui_telegram_agent::ContextCompactionStatus::Completed,
+                                    status: gpui_telegram_agent::ContextCompactionStatus::Completed,
                                     before_tokens,
                                     after_tokens: Some(vm.used_tokens),
                                     reason: Some(
@@ -6652,9 +6686,7 @@ impl AppShell {
                                 before_tokens,
                                 after_tokens: None,
                                 expected_ms: Some(6_000),
-                                reason: Some(
-                                    gpui_telegram_agent::ContextCompactionReason::Manual,
-                                ),
+                                reason: Some(gpui_telegram_agent::ContextCompactionReason::Manual),
                                 summarized_messages: None,
                                 error_message: Some(err_msg.clone()),
                             };
@@ -6757,7 +6789,8 @@ impl AppShell {
             Ok(state) => {
                 let vm = crate::views::openbot::ContextUsageViewModel::from_session_state(&state);
                 let local_id = self.bot_browser.next_ephemeral_local_msg_id();
-                let ts = format_authoritative_timestamp(Some(chrono::Utc::now().timestamp_millis()));
+                let ts =
+                    format_authoritative_timestamp(Some(chrono::Utc::now().timestamp_millis()));
                 let divider = MessageItemModel {
                     id: local_id,
                     sender_id: 0,
@@ -6770,8 +6803,12 @@ impl AppShell {
                     reply_to: None,
                     reactions: Vec::new(),
                     content: MessageContent::Service {
-                        text: tr_str(&lang, "已开始新对话 · 上下文已重置", "New chat · context reset")
-                            .to_string(),
+                        text: tr_str(
+                            &lang,
+                            "已开始新对话 · 上下文已重置",
+                            "New chat · context reset",
+                        )
+                        .to_string(),
                         service_type: ServiceType::DateDivider,
                     },
                     bot_keyboard: None,
@@ -6790,7 +6827,11 @@ impl AppShell {
                 });
                 self.show_chat_toast(
                     chat_id,
-                    tr_str(&lang, "已开启新对话，上下文已重置", "Started a new chat — context reset"),
+                    tr_str(
+                        &lang,
+                        "已开启新对话，上下文已重置",
+                        "Started a new chat — context reset",
+                    ),
                     2000,
                     cx,
                 );
@@ -7001,7 +7042,11 @@ impl AppShell {
                 chat_id,
                 local_msg_id: model.id,
                 anchor_remote_msg_id,
-                created_at_ms: if created_at_ms > 0 { created_at_ms } else { now_ms },
+                created_at_ms: if created_at_ms > 0 {
+                    created_at_ms
+                } else {
+                    now_ms
+                },
                 updated_at_ms: now_ms,
                 payload_json,
             },
@@ -7078,12 +7123,7 @@ impl AppShell {
         for (chat_id, model) in cards {
             let fallback_anchor = self.fallback_cached_remote_anchor(chat_id);
             let (anchor, created_ms) = self.stage.update(cx, |st, _| {
-                st.record_local_message_anchor_if_absent(
-                    chat_id,
-                    model.id,
-                    fallback_anchor,
-                    now_ms,
-                )
+                st.record_local_message_anchor_if_absent(chat_id, model.id, fallback_anchor, now_ms)
             });
             self.bot_browser.ensure_next_local_msg_id_above(model.id);
             self.persist_local_chat_message_record(chat_id, &model, anchor, created_ms);
@@ -7125,11 +7165,7 @@ impl AppShell {
         };
         let initials = {
             let i = derive_initials(&sender_name);
-            if i.is_empty() {
-                "FA".to_string()
-            } else {
-                i
-            }
+            if i.is_empty() { "FA".to_string() } else { i }
         };
         let color = peer_avatar_color(bot_user_id.max(1) as u64);
         let local_id = self.bot_browser.next_ephemeral_local_msg_id();
@@ -7193,7 +7229,8 @@ impl AppShell {
         {
             if let Some(ref host) = self.bot_browser.local_fabushi {
                 if let Some(uid) = self.session_sync.user_id {
-                    host.core_engine().persist_user_providers_state(&uid.to_string());
+                    host.core_engine()
+                        .persist_user_providers_state(&uid.to_string());
                 }
                 host.sync_all_providers();
             }
@@ -7218,8 +7255,12 @@ impl AppShell {
         let model = MessageItemModel {
             id: local_id,
             sender_id: 0,
-            sender_name: tr_str(self.active_lang_id(), "本地安全保险库", "Local Security Vault")
-                .to_string(),
+            sender_name: tr_str(
+                self.active_lang_id(),
+                "本地安全保险库",
+                "Local Security Vault",
+            )
+            .to_string(),
             avatar_initials: "🔐".to_string(),
             avatar_color: 0x0F766E,
             direction: MessageDirection::Incoming,
@@ -7235,7 +7276,12 @@ impl AppShell {
             is_pinned: false,
         };
         let chat_exists = self.stage.read(cx).active_chat_id == Some(chat_id)
-            || self.sidebar.read(cx).dialogs.iter().any(|d| d.id == chat_id);
+            || self
+                .sidebar
+                .read(cx)
+                .dialogs
+                .iter()
+                .any(|d| d.id == chat_id);
         if !chat_exists {
             return;
         }
@@ -7263,7 +7309,12 @@ impl AppShell {
         event_chat_id
             .and_then(|cid| u64::try_from(cid).ok())
             .filter(|&cid| cid > 0)
-            .or_else(|| self.bot_browser.card_locations.get(card_id).map(|&(c, _)| c))
+            .or_else(|| {
+                self.bot_browser
+                    .card_locations
+                    .get(card_id)
+                    .map(|&(c, _)| c)
+            })
             .or_else(|| {
                 resolve_active_target_chat_id(
                     self.stage.read(cx).active_chat_id,
@@ -7279,59 +7330,59 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         let mut rx = orchestrator.subscribe_events();
-        cx.spawn(async move |weak_shell: WeakEntity<Self>, app: &mut AsyncApp| {
-            loop {
-                match rx.recv().await {
-                    Ok(ev) => {
-                        let keep_running = weak_shell
-                            .update(app, |shell, cx| {
-                                if shell.bot_browser.listener_generation != expected_gen {
-                                    return false;
-                                }
-                                shell.apply_bot_browser_event(ev, cx);
-                                true
-                            })
-                            .unwrap_or(false);
-                        if !keep_running {
-                            break;
+        cx.spawn(
+            async move |weak_shell: WeakEntity<Self>, app: &mut AsyncApp| {
+                loop {
+                    match rx.recv().await {
+                        Ok(ev) => {
+                            let keep_running = weak_shell
+                                .update(app, |shell, cx| {
+                                    if shell.bot_browser.listener_generation != expected_gen {
+                                        return false;
+                                    }
+                                    shell.apply_bot_browser_event(ev, cx);
+                                    true
+                                })
+                                .unwrap_or(false);
+                            if !keep_running {
+                                break;
+                            }
                         }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
-            }
-        })
+            },
+        )
         .detach();
     }
 
-    fn spawn_bot_browser_registry_listener(
-        &self,
-        expected_gen: u64,
-        cx: &mut Context<Self>,
-    ) {
+    fn spawn_bot_browser_registry_listener(&self, expected_gen: u64, cx: &mut Context<Self>) {
         let mut rx = self.bot_browser.browser_registry.subscribe();
-        cx.spawn(async move |weak_shell: WeakEntity<Self>, app: &mut AsyncApp| {
-            loop {
-                match rx.recv().await {
-                    Ok(ev) => {
-                        let keep_running = weak_shell
-                            .update(app, |shell, cx| {
-                                if shell.bot_browser.listener_generation != expected_gen {
-                                    return false;
-                                }
-                                shell.apply_browser_automation_event(ev, cx);
-                                true
-                            })
-                            .unwrap_or(false);
-                        if !keep_running {
-                            break;
+        cx.spawn(
+            async move |weak_shell: WeakEntity<Self>, app: &mut AsyncApp| {
+                loop {
+                    match rx.recv().await {
+                        Ok(ev) => {
+                            let keep_running = weak_shell
+                                .update(app, |shell, cx| {
+                                    if shell.bot_browser.listener_generation != expected_gen {
+                                        return false;
+                                    }
+                                    shell.apply_browser_automation_event(ev, cx);
+                                    true
+                                })
+                                .unwrap_or(false);
+                            if !keep_running {
+                                break;
+                            }
                         }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
-            }
-        })
+            },
+        )
         .detach();
     }
 
@@ -7438,8 +7489,7 @@ impl AppShell {
                             raw_mode,
                             bot_browser::BrowserControlMode::UserTakeover { .. }
                                 | bot_browser::BrowserControlMode::WaitingForTakeover { .. }
-                        )
-                    {
+                        ) {
                         bot_browser::BrowserControlMode::WaitingForTakeover {
                             reason: takeover_reason
                                 .clone()
@@ -7495,27 +7545,26 @@ impl AppShell {
                             .find_active_browser_live_card_id(chat_id, &session_id)
                     };
                     if let Some(card_id) = target_card_id {
-                        let existing_snapshot = self
-                            .stage
-                            .read(cx)
-                            .find_bot_assist_card(&card_id)
-                            .and_then(|c| match &c.payload {
-                                AssistCardPayload::BrowserLivePreview {
-                                    target_url,
-                                    page_title,
-                                    png_bytes,
-                                    status,
-                                    reason,
-                                    ..
-                                } => Some((
-                                    target_url.clone(),
-                                    page_title.clone(),
-                                    png_bytes.clone(),
-                                    *status,
-                                    reason.clone(),
-                                )),
-                                _ => None,
-                            });
+                        let existing_snapshot =
+                            self.stage.read(cx).find_bot_assist_card(&card_id).and_then(
+                                |c| match &c.payload {
+                                    AssistCardPayload::BrowserLivePreview {
+                                        target_url,
+                                        page_title,
+                                        png_bytes,
+                                        status,
+                                        reason,
+                                        ..
+                                    } => Some((
+                                        target_url.clone(),
+                                        page_title.clone(),
+                                        png_bytes.clone(),
+                                        *status,
+                                        reason.clone(),
+                                    )),
+                                    _ => None,
+                                },
+                            );
                         let effective_url = if !url.trim().is_empty()
                             && !url.trim().eq_ignore_ascii_case("about:blank")
                         {
@@ -7573,9 +7622,8 @@ impl AppShell {
                             status_note: None,
                             created_at_ms: now_ms,
                         };
-                        let local_msg_id = self
-                            .bot_browser
-                            .allocate_local_msg_id(&card_id, chat_id);
+                        let local_msg_id =
+                            self.bot_browser.allocate_local_msg_id(&card_id, chat_id);
                         let ts = format_authoritative_timestamp(Some(now_ms));
                         self.stage.update(cx, |st, st_cx| {
                             st.upsert_bot_assist_card(chat_id, local_msg_id, payload, ts);
@@ -7619,9 +7667,12 @@ impl AppShell {
                         .active_takeover_reasons
                         .insert(session_id.clone(), tr.clone());
                 }
-                let effective_takeover_reason = takeover_reason
-                    .clone()
-                    .or_else(|| self.bot_browser.active_takeover_reasons.get(&session_id).cloned());
+                let effective_takeover_reason = takeover_reason.clone().or_else(|| {
+                    self.bot_browser
+                        .active_takeover_reasons
+                        .get(&session_id)
+                        .cloned()
+                });
                 let mut cur_url = String::new();
                 let mut cur_title = String::new();
                 let mut live_cef_png: Vec<u8> = Vec::new();
@@ -7755,9 +7806,7 @@ impl AppShell {
                         status_note: None,
                         created_at_ms: now_ms,
                     };
-                    let local_msg_id = self
-                        .bot_browser
-                        .allocate_local_msg_id(&card_id, chat_id);
+                    let local_msg_id = self.bot_browser.allocate_local_msg_id(&card_id, chat_id);
                     let ts = format_authoritative_timestamp(Some(now_ms));
                     let tr_for_card = effective_takeover_reason.clone();
                     self.stage.update(cx, |st, st_cx| {
@@ -7792,8 +7841,10 @@ impl AppShell {
                                         .and_then(|r| r.ok())
                                         .unwrap_or_default();
                                         if png.is_empty() {
-                                            tokio::time::sleep(std::time::Duration::from_millis(300))
-                                                .await;
+                                            tokio::time::sleep(std::time::Duration::from_millis(
+                                                300,
+                                            ))
+                                            .await;
                                             png = tokio::time::timeout(
                                                 std::time::Duration::from_millis(2500),
                                                 backend.capture_screenshot(),
@@ -7892,8 +7943,8 @@ impl AppShell {
                         );
                     });
                 }
-                let cid_u64 = Self::extract_chat_id_from_browser_session_id(&session_id)
-                    .or_else(|| {
+                let cid_u64 =
+                    Self::extract_chat_id_from_browser_session_id(&session_id).or_else(|| {
                         resolve_active_target_chat_id(
                             self.stage.read(cx).active_chat_id,
                             self.sidebar.read(cx).active_chat_id,
@@ -7941,13 +7992,7 @@ impl AppShell {
                     if let Some((new_status, note)) = next_update {
                         let changed = self.stage.update(cx, |st, st_cx| {
                             if st.update_bot_assist_card_status(
-                                cid_u64,
-                                &card_id,
-                                new_status,
-                                note,
-                                None,
-                                None,
-                                None,
+                                cid_u64, &card_id, new_status, note, None, None, None,
                             ) {
                                 st_cx.notify();
                                 true
@@ -8146,7 +8191,8 @@ impl AppShell {
                     &payload,
                     is_subagent_session,
                 ) {
-                    let chat_id_opt = self.resolve_bot_card_chat_id(&card_id, payload.chat_id(), cx);
+                    let chat_id_opt =
+                        self.resolve_bot_card_chat_id(&card_id, payload.chat_id(), cx);
                     let sid = payload.session_id().to_string();
                     let reason = match &payload {
                         AssistCardPayload::ClickCaptcha {
@@ -8181,15 +8227,13 @@ impl AppShell {
                     );
                     return;
                 }
-                let Some(chat_id) =
-                    self.resolve_bot_card_chat_id(&card_id, payload.chat_id(), cx)
+                let Some(chat_id) = self.resolve_bot_card_chat_id(&card_id, payload.chat_id(), cx)
                 else {
                     return;
                 };
-                let local_msg_id = self
-                    .bot_browser
-                    .allocate_local_msg_id(&card_id, chat_id);
-                let ts = format_authoritative_timestamp(Some(chrono::Utc::now().timestamp_millis()));
+                let local_msg_id = self.bot_browser.allocate_local_msg_id(&card_id, chat_id);
+                let ts =
+                    format_authoritative_timestamp(Some(chrono::Utc::now().timestamp_millis()));
                 self.stage.update(cx, |st, st_cx| {
                     st.upsert_bot_assist_card(chat_id, local_msg_id, payload, ts);
                     st_cx.notify();
@@ -8438,7 +8482,8 @@ impl AppShell {
                                     )
                                 };
                                 if let Some(cid) = cid_u64.filter(|&c| c != 0) {
-                                    let in_origin_chat = shell.active_panel == ActiveWorkspacePanel::Chats
+                                    let in_origin_chat = shell.active_panel
+                                        == ActiveWorkspacePanel::Chats
                                         && !(shell.theme_state.palette.is_apple_style()
                                             && shell.sidebar.read(cx).is_plus_menu_open)
                                         && shell.stage.read(cx).active_chat_id == Some(cid);
@@ -8452,7 +8497,8 @@ impl AppShell {
                             Err(e) => {
                                 let err_toast = format!("Vault login error: {e}");
                                 if let Some(cid) = cid_u64.filter(|&c| c != 0) {
-                                    let in_origin_chat = shell.active_panel == ActiveWorkspacePanel::Chats
+                                    let in_origin_chat = shell.active_panel
+                                        == ActiveWorkspacePanel::Chats
                                         && !(shell.theme_state.palette.is_apple_style()
                                             && shell.sidebar.read(cx).is_plus_menu_open)
                                         && shell.stage.read(cx).active_chat_id == Some(cid);
@@ -8532,7 +8578,8 @@ impl AppShell {
                             Err(e) => {
                                 let err_toast = format!("Reuse approval failed: {e}");
                                 if let Some(cid) = cid_u64.filter(|&c| c != 0) {
-                                    let in_origin_chat = shell.active_panel == ActiveWorkspacePanel::Chats
+                                    let in_origin_chat = shell.active_panel
+                                        == ActiveWorkspacePanel::Chats
                                         && !(shell.theme_state.palette.is_apple_style()
                                             && shell.sidebar.read(cx).is_plus_menu_open)
                                         && shell.stage.read(cx).active_chat_id == Some(cid);
@@ -8546,7 +8593,8 @@ impl AppShell {
                                     );
                                     if shell.active_panel == captured_panel
                                         && cur_active.is_none()
-                                        && shell.sidebar.read(cx).is_plus_menu_open == captured_plus_open
+                                        && shell.sidebar.read(cx).is_plus_menu_open
+                                            == captured_plus_open
                                     {
                                         shell.show_non_chat_toast(err_toast, 2800, cx);
                                     }
@@ -8621,7 +8669,8 @@ impl AppShell {
                             Err(e) => {
                                 let err_toast = format!("Click captcha failed: {e}");
                                 if let Some(cid) = cid_u64.filter(|&c| c != 0) {
-                                    let in_origin_chat = shell.active_panel == ActiveWorkspacePanel::Chats
+                                    let in_origin_chat = shell.active_panel
+                                        == ActiveWorkspacePanel::Chats
                                         && !(shell.theme_state.palette.is_apple_style()
                                             && shell.sidebar.read(cx).is_plus_menu_open)
                                         && shell.stage.read(cx).active_chat_id == Some(cid);
@@ -8635,7 +8684,8 @@ impl AppShell {
                                     );
                                     if shell.active_panel == captured_panel
                                         && cur_active.is_none()
-                                        && shell.sidebar.read(cx).is_plus_menu_open == captured_plus_open
+                                        && shell.sidebar.read(cx).is_plus_menu_open
+                                            == captured_plus_open
                                     {
                                         shell.show_non_chat_toast(err_toast, 2800, cx);
                                     }
@@ -8753,7 +8803,9 @@ impl AppShell {
                     .cloned()
                     .or_else(|| self.stage.read(cx).find_subagent_activity_card(&card_id));
                 let export_res = match activity_card {
-                    None => Err("安全拦截：未找到对应的浏览器子代理活动卡片，已拒绝导出".to_string()),
+                    None => {
+                        Err("安全拦截：未找到对应的浏览器子代理活动卡片，已拒绝导出".to_string())
+                    }
                     Some(act) => {
                         let registered_item = act
                             .downloads
@@ -8777,10 +8829,10 @@ impl AppShell {
                                     &target_dir,
                                 )
                             }
-                            (None, _) => Err(
-                                "安全拦截：目标下载项未登记在该子代理会话记录中，已拒绝导出"
-                                    .to_string(),
-                            ),
+                            (None, _) => {
+                                Err("安全拦截：目标下载项未登记在该子代理会话记录中，已拒绝导出"
+                                    .to_string())
+                            }
                             (_, None) => Err(
                                 "安全拦截：该子代理会话隔离下载沙盒未就绪或已销毁，已拒绝导出"
                                     .to_string(),
@@ -9086,9 +9138,7 @@ impl AppShell {
             let snapshot = entry.clone();
             let card_id = snapshot.card_id.clone();
             last_summary = Some(snapshot.summary_line(is_zh));
-            let local_msg_id = self
-                .bot_browser
-                .allocate_local_msg_id(&card_id, chat_id);
+            let local_msg_id = self.bot_browser.allocate_local_msg_id(&card_id, chat_id);
             self.stage.update(cx, |st, st_cx| {
                 st.upsert_subagent_card(
                     chat_id,
@@ -9107,7 +9157,11 @@ impl AppShell {
                     w.set_subagent_step_summary(Some(s_clone), wcx);
                 });
             }
-            self.bot_fusion.side_panel.state.browser.subagent_step_summary = Some(summary);
+            self.bot_fusion
+                .side_panel
+                .state
+                .browser
+                .subagent_step_summary = Some(summary);
         }
     }
 
@@ -9182,9 +9236,7 @@ impl AppShell {
         let card_snapshot = entry.clone();
         let card_id = card_snapshot.card_id.clone();
         let summary_line = card_snapshot.summary_line(self.active_lang_id().starts_with("zh"));
-        let local_msg_id = self
-            .bot_browser
-            .allocate_local_msg_id(&card_id, chat_id);
+        let local_msg_id = self.bot_browser.allocate_local_msg_id(&card_id, chat_id);
         let ts = format_authoritative_timestamp(Some(chrono::Utc::now().timestamp_millis()));
         self.stage.update(cx, |st, st_cx| {
             st.upsert_subagent_card(
@@ -9203,7 +9255,11 @@ impl AppShell {
                 w.set_subagent_step_summary(Some(sum_clone), wcx);
             });
         }
-        self.bot_fusion.side_panel.state.browser.subagent_step_summary = Some(summary_line);
+        self.bot_fusion
+            .side_panel
+            .state
+            .browser
+            .subagent_step_summary = Some(summary_line);
 
         if (is_first_for_session || step_index == 0)
             && self.preferences.browser.auto_open_agent_pages
@@ -9266,9 +9322,7 @@ impl AppShell {
             });
         if let Some(chat_id) = resolved_chat_id {
             let card_id = card.card_id.clone();
-            let local_msg_id = self
-                .bot_browser
-                .allocate_local_msg_id(&card_id, chat_id);
+            let local_msg_id = self.bot_browser.allocate_local_msg_id(&card_id, chat_id);
             let ts = format_authoritative_timestamp(Some(card.created_at_ms));
             self.stage.update(cx, |st, st_cx| {
                 st.upsert_subagent_card(
@@ -9365,9 +9419,7 @@ impl AppShell {
                 status_note: None,
                 created_at_ms: now_ms,
             };
-            let local_msg_id = self
-                .bot_browser
-                .allocate_local_msg_id(&card_id, chat_id);
+            let local_msg_id = self.bot_browser.allocate_local_msg_id(&card_id, chat_id);
             let ts = format_authoritative_timestamp(Some(now_ms));
             self.stage.update(cx, |st, st_cx| {
                 st.upsert_bot_assist_card_with_takeover_reason(
@@ -9554,8 +9606,10 @@ impl AppShell {
         let mut woke_active_waiter = pre_resumed_waiter.unwrap_or(false);
         if pre_resumed_waiter.is_none() {
             if !effective_sid.is_empty() {
-                if let Some(live_sess) =
-                    self.bot_browser.browser_registry.get_session(&effective_sid)
+                if let Some(live_sess) = self
+                    .bot_browser
+                    .browser_registry
+                    .get_session(&effective_sid)
                 {
                     woke_active_waiter |= live_sess.user_resume_ai_checked();
                 }
@@ -9751,13 +9805,7 @@ impl AppShell {
                     .fabushi_bots
                     .iter()
                     .find(|fb| fb.bot_user_id == bot_uid && !fb.username.trim().is_empty())
-                    .map(|fb| {
-                        format!(
-                            "@{} {}",
-                            fb.username.trim().trim_start_matches('@'),
-                            prompt
-                        )
-                    })
+                    .map(|fb| format!("@{} {}", fb.username.trim().trim_start_matches('@'), prompt))
                     .unwrap_or(prompt)
             } else {
                 prompt
@@ -9834,10 +9882,11 @@ impl AppShell {
     pub fn active_browser_dock_owner(&self, cx: &App) -> crate::views::browser::BrowserTabOwner {
         let st = self.stage.read(cx);
         if let Some(ref fab) = st.active_fabushi_bot {
-            let (shape, hue, color_hex) = crate::views::stage::openbot_stage_chrome::normalize_fabushi_plush_spec(
-                &fab.avatar_shape,
-                &fab.avatar_color,
-            );
+            let (shape, hue, color_hex) =
+                crate::views::stage::openbot_stage_chrome::normalize_fabushi_plush_spec(
+                    &fab.avatar_shape,
+                    &fab.avatar_color,
+                );
             let avatar_seed = shape
                 .map(|s| format!("plush:{}", s.as_str()))
                 .unwrap_or_else(|| {
@@ -9862,7 +9911,8 @@ impl AppShell {
                 avatar_seed,
                 avatar_hue: hue.or(Some(fabushi_ui_specs::contracts::avatar::AvatarHue::Violet)),
                 avatar_color: color_hex,
-                avatar_shape: shape.or(Some(fabushi_ui_specs::contracts::avatar::BloubShape::Galet)),
+                avatar_shape: shape
+                    .or(Some(fabushi_ui_specs::contracts::avatar::BloubShape::Galet)),
                 avatar_url: st.chat_avatar_url.clone(),
             };
         }
@@ -9985,9 +10035,12 @@ impl AppShell {
                 bot_browser::BrowserControlMode::WaitingForTakeover { .. }
             );
             let status_label = match &ctrl {
-                bot_browser::BrowserControlMode::WaitingForTakeover { .. } => {
-                    if is_zh { "须采取行动" } else { "Action needed" }.to_string()
+                bot_browser::BrowserControlMode::WaitingForTakeover { .. } => if is_zh {
+                    "须采取行动"
+                } else {
+                    "Action needed"
                 }
+                .to_string(),
                 bot_browser::BrowserControlMode::UserTakeover { .. } => {
                     if is_zh { "控制中" } else { "Controlling" }.to_string()
                 }
@@ -10030,13 +10083,15 @@ impl AppShell {
                 .session
                 .tabs
                 .iter()
-                .map(|t| crate::views::drawer::inspector_tabs::SyncedBrowserTabSummary {
-                    id: t.id.clone(),
-                    title: t.preview_title(is_zh),
-                    url: t.url.clone(),
-                    loading: t.loading,
-                    user_control: t.user_control,
-                })
+                .map(
+                    |t| crate::views::drawer::inspector_tabs::SyncedBrowserTabSummary {
+                        id: t.id.clone(),
+                        title: t.preview_title(is_zh),
+                        url: t.url.clone(),
+                        loading: t.loading,
+                        user_control: t.user_control,
+                    },
+                )
                 .collect();
             let snap = crate::views::drawer::inspector_tabs::SyncedBrowserProfileSnapshot {
                 active_session_id: r
@@ -10228,8 +10283,7 @@ impl AppShell {
         let shared_fabushi = Arc::clone(&self.bot_browser.shared_local_fabushi);
         let bw = self.ensure_browser_workspace_background(cx);
         bw.update(cx, |w, wcx| {
-            let was_hidden =
-                was_outside || !w.is_workspace_visible() || w.is_externally_occluded();
+            let was_hidden = was_outside || !w.is_workspace_visible() || w.is_externally_occluded();
             if was_hidden && w.active_input != ActiveBrowserInput::None {
                 w.set_active_input(ActiveBrowserInput::None, None, wcx);
             }
@@ -10389,7 +10443,9 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) -> Result<AutomationScriptApp, String> {
         let bw = self.open_browser_workspace(cx);
-        bw.update(cx, |w, wcx| w.distill_last_trace(name, description, category, wcx))
+        bw.update(cx, |w, wcx| {
+            w.distill_last_trace(name, description, category, wcx)
+        })
     }
 
     pub fn browser_run_script_app(
@@ -10404,11 +10460,7 @@ impl AppShell {
         });
     }
 
-    pub fn browser_publish_script_app(
-        &mut self,
-        app: AutomationScriptApp,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn browser_publish_script_app(&mut self, app: AutomationScriptApp, cx: &mut Context<Self>) {
         let bw = self.open_browser_workspace(cx);
         bw.update(cx, |w, wcx| {
             w.publish_script_app(app, wcx);
@@ -10481,7 +10533,9 @@ impl AppShell {
         }
         let bw = self.open_browser_workspace(cx);
         bw.update(cx, |w, wcx| {
-            if w.open_new_tab(Some(trimmed), None, false, None, wcx).is_err() {
+            if w.open_new_tab(Some(trimmed), None, false, None, wcx)
+                .is_err()
+            {
                 w.navigate(trimmed, wcx);
             }
             w.session.mark_all_tabs_noticed();
@@ -10547,11 +10601,10 @@ impl AppShell {
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
             let (tx, rx) = futures::channel::oneshot::channel();
             tokio_handle.spawn(async move {
-                let detected = tokio::task::spawn_blocking(
-                    bot_browser::engine::discover_external_browsers,
-                )
-                .await
-                .unwrap_or_default();
+                let detected =
+                    tokio::task::spawn_blocking(bot_browser::engine::discover_external_browsers)
+                        .await
+                        .unwrap_or_default();
                 let cookie_count = if host_bg.is_connected() {
                     host_bg.cookie_count_async().await.ok()
                 } else {
@@ -10607,7 +10660,9 @@ impl AppShell {
                             true
                         } else {
                             idle_ticks = idle_ticks.saturating_add(1);
-                            if idle_ticks == 1 && matches!(st, bot_browser::engine::EngineStatus::Ready) {
+                            if idle_ticks == 1
+                                && matches!(st, bot_browser::engine::EngineStatus::Ready)
+                            {
                                 shell.refresh_browser_settings_async(cx);
                             }
                             idle_ticks < 2
@@ -10668,7 +10723,8 @@ impl AppShell {
                     if is_zh {
                         "正在清理旧引擎并重新下载校验安装…".to_string()
                     } else {
-                        "Cleaning existing engine and downloading a fresh verified copy…".to_string()
+                        "Cleaning existing engine and downloading a fresh verified copy…"
+                            .to_string()
                     },
                 ));
                 host.reinstall_engine(&handle);
@@ -10683,7 +10739,8 @@ impl AppShell {
                         self.bot_browser.browser_settings_notice = Some((
                             false,
                             if is_zh {
-                                "已卸载内置浏览器引擎，你的书签/历史/Cookie 配置已保留。".to_string()
+                                "已卸载内置浏览器引擎，你的书签/历史/Cookie 配置已保留。"
+                                    .to_string()
                             } else {
                                 "Browser engine uninstalled. Your history, cookies, and site permissions were kept.".to_string()
                             },
@@ -10829,7 +10886,8 @@ impl AppShell {
                                 if host.is_connected() {
                                     host.import_profile_cookies_async(cookies).await
                                 } else {
-                                    Err("browser engine is not installed or running yet".to_string())
+                                    Err("browser engine is not installed or running yet"
+                                        .to_string())
                                 }
                             }
                             Err(err) => Err(err),

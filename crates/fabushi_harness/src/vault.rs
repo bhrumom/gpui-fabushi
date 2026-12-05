@@ -341,9 +341,10 @@ pub(crate) mod test_support {
         }
 
         pub(crate) fn seed(&self, service: &str, account: &str, secret: &str) {
-            self.entries
-                .lock()
-                .insert((service.to_string(), account.to_string()), secret.to_string());
+            self.entries.lock().insert(
+                (service.to_string(), account.to_string()),
+                secret.to_string(),
+            );
         }
 
         pub(crate) fn contains(&self, service: &str, account: &str) -> bool {
@@ -370,18 +371,14 @@ pub(crate) mod test_support {
                 .map(Zeroizing::new))
         }
 
-        fn set_secret(
-            &self,
-            service: &str,
-            account: &str,
-            secret: &str,
-        ) -> Result<(), VaultError> {
+        fn set_secret(&self, service: &str, account: &str, secret: &str) -> Result<(), VaultError> {
             if let Some(reason) = self.unavailable_reason.lock().clone() {
                 return Err(VaultError::KeyringUnavailable(reason));
             }
-            self.entries
-                .lock()
-                .insert((service.to_string(), account.to_string()), secret.to_string());
+            self.entries.lock().insert(
+                (service.to_string(), account.to_string()),
+                secret.to_string(),
+            );
             Ok(())
         }
 
@@ -407,7 +404,8 @@ mod tests {
         let backend = InMemoryKeyringForTest::new();
         backend.seed("com.gpui-telegram.orca", "master-key", &"ab".repeat(32));
 
-        let store = SecretStore::with_backend(backend.clone(), KeyringServicePolicy::harness_default());
+        let store =
+            SecretStore::with_backend(backend.clone(), KeyringServicePolicy::harness_default());
         let found = store
             .get_secret("master-key", true)
             .expect("read secret")
@@ -437,7 +435,8 @@ mod tests {
     #[test]
     fn master_key_persists_across_store_restarts_and_seals_aead() {
         let backend = InMemoryKeyringForTest::new();
-        let store1 = SecretStore::with_backend(backend.clone(), KeyringServicePolicy::harness_default());
+        let store1 =
+            SecretStore::with_backend(backend.clone(), KeyringServicePolicy::harness_default());
         let key1 = store1
             .load_or_create_master_key("vault-master", true)
             .expect("create key");

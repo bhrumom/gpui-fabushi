@@ -12,8 +12,6 @@
 use std::collections::{HashMap, HashSet};
 
 use chrono::Utc;
-use gpui::prelude::FluentBuilder;
-use gpui::*;
 use fabushi_ui_specs::contracts::avatar::AvatarMood;
 use fabushi_ui_specs::contracts::limits::INPUT_LIMITS;
 use fabushi_ui_specs::contracts::queue::{
@@ -21,6 +19,8 @@ use fabushi_ui_specs::contracts::queue::{
     QueueHold, QueueSender, QueueSteerFallback, routine_runs_turn,
 };
 use fabushi_ui_specs::contracts::voice::{SPEECH_SPEEDS, next_speech_speed};
+use gpui::prelude::FluentBuilder;
+use gpui::*;
 use serde::{Deserialize, Serialize};
 
 use crate::components::bloub_avatar::{AgentAvatarProps, render_agent_avatar};
@@ -185,7 +185,8 @@ impl QueuePanelState {
             ));
         }
         let pos = (self.items.len() + 1) as u32;
-        self.items.push(QueuePanelItem::new(delivery_id, text, sender, pos));
+        self.items
+            .push(QueuePanelItem::new(delivery_id, text, sender, pos));
         Ok(self.items.len())
     }
 
@@ -282,7 +283,11 @@ impl QueuePanelState {
     }
 
     /// Synchronizes `active_turn_routine` from raw `fabushi_ui_specs::contracts::queue::QueueDelivery` rows.
-    pub fn sync_from_deliveries(&mut self, deliveries: &[QueueDelivery], active_turn_id: Option<&str>) {
+    pub fn sync_from_deliveries(
+        &mut self,
+        deliveries: &[QueueDelivery],
+        active_turn_id: Option<&str>,
+    ) {
         self.active_turn_id = active_turn_id.map(ToString::to_string);
         self.active_turn_routine = routine_runs_turn(deliveries, active_turn_id);
         self.items = deliveries
@@ -310,7 +315,9 @@ impl QueuePanelState {
             .iter()
             .position(|item| item.delivery_id == delivery_id)
         else {
-            return Err(format!("Queued delivery '{delivery_id}' not found for editing."));
+            return Err(format!(
+                "Queued delivery '{delivery_id}' not found for editing."
+            ));
         };
 
         for item in &mut self.items {
@@ -355,7 +362,10 @@ impl QueuePanelState {
             item.editing = false;
             Ok(())
         } else {
-            Err(format!("Queued delivery '{}' no longer exists.", lock.delivery_id))
+            Err(format!(
+                "Queued delivery '{}' no longer exists.",
+                lock.delivery_id
+            ))
         }
     }
 
@@ -464,6 +474,693 @@ fn sender_badge(sender: &QueueSender) -> String {
     }
 }
 
+/// Renders the steerable FIFO `QueuePanel` above the composer, including reorder controls,
+/// pause/resume toggle, 10-min edit hold + confirm-delete banner, and `steerRefused` routine guard.
+pub fn render_queue_panel(state: &QueuePanelState, palette: &OpenBotPalette) -> Div {
+    let surface = palette_color(palette, "--openbot-bg-surface", 0x212121);
+    let surface_raised = palette_color(palette, "--openbot-bg-surface-raised", 0x242424);
+    let border = palette_color(palette, "--openbot-border-strong", 0x333335);
+    let text_primary = palette_color(palette, "--openbot-text-primary", 0xffffff);
+    let text_muted = palette_color(palette, "--openbot-text-muted", 0x979797);
+    let accent = palette_color(palette, "--openbot-accent", 0x007cf7);
+    let accent_soft = palette_color(palette, "--openbot-accent-soft", 0x1a304d);
+    let warning = palette_color(palette, "--openbot-warning", 0xff9412);
+    let warning_soft = palette_color(palette, "--openbot-warning-soft", 0x3a2b16);
+    let danger = palette_color(palette, "--openbot-danger", 0xfd2f3b);
+    let danger_soft = palette_color(palette, "--openbot-danger-soft", 0x3d191c);
+
+    let steer_eval = state.evaluate_steer_for_state(false);
+
+    let mut list = div()
+        .id("openbot-queue-panel-list")
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .max_h(px(196.0))
+        .min_h(px(0.0))
+        .overflow_y_scroll();
+
+    for (idx, item) in state.items.iter().enumerate() {
+        let is_drag_target = state.drag_target_index == Some(idx);
+        let row_border = if is_drag_target { accent } else { border };
+        let fallback_badge: Option<(&str, &str)> =
+            if state.active_turn_routine || item.routine_steer_refused {
+                Some((ROUTINE_STEER_BADGE, ROUTINE_STEER_TOOLTIP))
+            } else {
+                item.steer_fallback.map(steer_fallback_copy)
+            };
+
+        let clean_row_text =
+            crate::views::composer::format_compact_queue_preview(&item.text, false);
+        list = list.child(
+            div()
+                .id(("openbot-queue-row", idx))
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .px(px(8.0))
+                .py(px(6.0))
+                .rounded(px(10.0))
+                .bg(surface_raised)
+                .border_1()
+                .border_color(row_border)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .flex_1()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(text_muted)
+                                .child(format!("#{}", item.position)),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .rounded(px(6.0))
+                                .bg(accent_soft)
+                                .text_xs()
+                                .text_color(accent)
+                                .child(sender_badge(&item.sender)),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(text_primary)
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .min_w(px(0.0))
+                                .flex_1()
+                                .child(clean_row_text),
+                        )
+                        .when(item.editing, |el| {
+                            el.child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(1.0))
+                                    .rounded(px(999.0))
+                                    .bg(warning_soft)
+                                    .text_xs()
+                                    .text_color(warning)
+                                    .child("Editing (10m hold)"),
+                            )
+                        })
+                        .when_some(fallback_badge, |el, (badge, tooltip)| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .px(px(6.0))
+                                    .py(px(1.0))
+                                    .rounded(px(999.0))
+                                    .bg(warning_soft)
+                                    .text_xs()
+                                    .text_color(warning)
+                                    .child(format!("{badge} · {tooltip}")),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(6.0))
+                                .bg(if steer_eval.can_steer {
+                                    accent_soft
+                                } else {
+                                    surface
+                                })
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if steer_eval.can_steer {
+                                    accent
+                                } else {
+                                    text_muted
+                                })
+                                .child(if steer_eval.can_steer {
+                                    "Steer (Tab)"
+                                } else {
+                                    "Steer off"
+                                }),
+                        )
+                        .child(tg_icon_rgba(IconName::Edit, 12.0, text_muted))
+                        .child(tg_icon_rgba(IconName::DeleteTrash, 12.0, text_muted)),
+                ),
+        );
+    }
+
+    let mut panel = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .p(px(8.0))
+        .rounded(px(14.0))
+        .bg(surface)
+        .border_1()
+        .border_color(border)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(text_primary)
+                                .child(format!(
+                                    "Queue ({}/{})",
+                                    state.items.len(),
+                                    QUEUE_REORDER_LIMIT
+                                )),
+                        )
+                        .when(state.active_turn_routine, |el| {
+                            el.child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(1.0))
+                                    .rounded(px(999.0))
+                                    .bg(warning_soft)
+                                    .text_xs()
+                                    .text_color(warning)
+                                    .child(format!(
+                                        "{ROUTINE_STEER_BADGE} · {ROUTINE_STEER_TOOLTIP}"
+                                    )),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(text_muted)
+                                .child("Alt+↑/↓ reorder"),
+                        )
+                        .child(
+                            div()
+                                .id("openbot-queue-pause-toggle")
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .px(px(8.0))
+                                .py(px(2.0))
+                                .rounded(px(999.0))
+                                .bg(if state.paused {
+                                    warning_soft
+                                } else {
+                                    accent_soft
+                                })
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if state.paused { warning } else { accent })
+                                .child(tg_icon_rgba(
+                                    if state.paused {
+                                        IconName::Play
+                                    } else {
+                                        IconName::Pause
+                                    },
+                                    11.0,
+                                    if state.paused { warning } else { accent },
+                                ))
+                                .child(if state.paused { "Resume" } else { "Pause" }),
+                        ),
+                ),
+        )
+        .child(list);
+
+    if let Some(lock) = state.edit_lock.as_ref()
+        && lock.confirm_delete_pending
+    {
+        panel = panel.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .px(px(8.0))
+                .py(px(5.0))
+                .rounded(px(8.0))
+                .bg(danger_soft)
+                .border_1()
+                .border_color(danger)
+                .child(div().text_xs().text_color(danger).child(format!(
+                    "Confirm delete of held delivery '{}'?",
+                    lock.delivery_id
+                )))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(danger)
+                        .child("Confirm Delete"),
+                ),
+        );
+    }
+
+    panel
+}
+
+/// Duplex voice pill lifecycle phase (`VoicePill.tsx`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VoicePillPhase {
+    Starting,
+    Listening,
+    Thinking,
+    Speaking,
+    #[default]
+    Offline,
+}
+
+impl VoicePillPhase {
+    pub const ALL: [Self; 5] = [
+        Self::Starting,
+        Self::Listening,
+        Self::Thinking,
+        Self::Speaking,
+        Self::Offline,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Starting => "starting",
+            Self::Listening => "listening",
+            Self::Thinking => "thinking",
+            Self::Speaking => "speaking",
+            Self::Offline => "offline",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "starting" | "connecting" => Some(Self::Starting),
+            "listening" => Some(Self::Listening),
+            "thinking" => Some(Self::Thinking),
+            "speaking" => Some(Self::Speaking),
+            "offline" => Some(Self::Offline),
+            _ => None,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Starting => "Starting",
+            Self::Listening => "Listening",
+            Self::Thinking => "Thinking",
+            Self::Speaking => "Speaking",
+            Self::Offline => "Offline",
+        }
+    }
+
+    pub const fn is_live(self) -> bool {
+        matches!(
+            self,
+            Self::Starting | Self::Listening | Self::Thinking | Self::Speaking
+        )
+    }
+
+    pub const fn avatar_mood(self) -> AvatarMood {
+        match self {
+            Self::Starting => AvatarMood::Connecting,
+            Self::Listening => AvatarMood::Waiting,
+            Self::Thinking => AvatarMood::Working,
+            Self::Speaking => AvatarMood::Responded,
+            Self::Offline => AvatarMood::Idle,
+        }
+    }
+}
+
+/// Duplex voice microphone activation mode (`open` hands-free vs `push` push-to-talk).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VoiceTalkMode {
+    #[default]
+    Open,
+    Push,
+}
+
+impl VoiceTalkMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Push => "push",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "open" => Some(Self::Open),
+            "push" => Some(Self::Push),
+            _ => None,
+        }
+    }
+
+    /// Push-to-talk key bindings are suppressed while focus sits inside an editable text field.
+    pub const fn ignores_talk_key(self, focus_in_editable: bool) -> bool {
+        matches!(self, Self::Push) && focus_in_editable
+    }
+}
+
+/// Full interactive state for the floating duplex `VoicePill` widget.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VoicePillState {
+    pub phase: VoicePillPhase,
+    pub talk_mode: VoiceTalkMode,
+    pub levels: [f32; PILL_LEVELS],
+    pub muted: bool,
+    pub speed_index: usize,
+    pub download_progress: Option<f32>,
+    pub talk_key_label: String,
+    pub reduced_motion: bool,
+}
+
+impl Default for VoicePillState {
+    fn default() -> Self {
+        Self::new(VoicePillPhase::Offline, VoiceTalkMode::Open)
+    }
+}
+
+impl VoicePillState {
+    pub fn new(phase: VoicePillPhase, talk_mode: VoiceTalkMode) -> Self {
+        Self {
+            phase,
+            talk_mode,
+            levels: [0.18; PILL_LEVELS],
+            muted: false,
+            speed_index: 1, // SPEECH_SPEEDS[1] == 1.0x
+            download_progress: None,
+            talk_key_label: "Space".to_string(),
+            reduced_motion: false,
+        }
+    }
+
+    pub const fn is_live(&self) -> bool {
+        self.phase.is_live()
+    }
+
+    pub const fn bar_count(&self) -> usize {
+        PILL_LEVELS
+    }
+
+    pub fn current_speed(&self) -> f64 {
+        SPEECH_SPEEDS[self.speed_index % SPEECH_SPEEDS.len()]
+    }
+
+    /// Cycles TTS speed through `fabushi_ui_specs::contracts::voice::SPEECH_SPEEDS` (`1.0->1.25->1.5->2.0->0.75->1.0`).
+    pub fn cycle_speed(&mut self) -> f64 {
+        let next = next_speech_speed(self.current_speed());
+        if let Some(idx) = SPEECH_SPEEDS
+            .iter()
+            .position(|&s| (s - next).abs() < f64::EPSILON)
+        {
+            self.speed_index = idx;
+        }
+        next
+    }
+
+    pub fn formatted_speed(&self) -> String {
+        let speed = self.current_speed();
+        if (speed - speed.round()).abs() < 1e-6 {
+            format!("{}x", speed.round() as u32)
+        } else {
+            format!("{speed}x")
+        }
+    }
+
+    pub fn toggle_mute(&mut self) {
+        self.muted = !self.muted;
+    }
+
+    pub fn toggle_talk_mode(&mut self) {
+        self.talk_mode = match self.talk_mode {
+            VoiceTalkMode::Open => VoiceTalkMode::Push,
+            VoiceTalkMode::Push => VoiceTalkMode::Open,
+        };
+    }
+
+    pub fn interrupt(&mut self) {
+        if matches!(
+            self.phase,
+            VoicePillPhase::Speaking | VoicePillPhase::Thinking
+        ) {
+            self.phase = VoicePillPhase::Listening;
+        }
+    }
+
+    pub fn end_call(&mut self) {
+        self.phase = VoicePillPhase::Offline;
+        self.levels = [0.14; PILL_LEVELS];
+        self.download_progress = None;
+    }
+
+    /// Computes live 12-bar normalized waveform amplitudes (`0.12..=1.0`) for `now_sec`.
+    pub fn sample_waveform_levels(&self, now_sec: f64) -> [f32; PILL_LEVELS] {
+        let mut out = [0.14_f32; PILL_LEVELS];
+        if self.muted || self.phase == VoicePillPhase::Offline {
+            return out;
+        }
+        for (i, slot) in out.iter_mut().enumerate() {
+            let base = self.levels[i].clamp(0.12, 1.0);
+            if self.reduced_motion {
+                let envelope = 1.0 - ((i as f32 - 5.5).abs() / 6.5) * 0.45;
+                *slot = (base.max(0.42) * envelope).clamp(0.14, 0.95);
+            } else {
+                let freq = match self.phase {
+                    VoicePillPhase::Speaking => 6.4,
+                    VoicePillPhase::Listening => 4.2,
+                    VoicePillPhase::Thinking => 2.6,
+                    VoicePillPhase::Starting => 2.0,
+                    VoicePillPhase::Offline => 0.0,
+                };
+                let phase_shift = (i as f64) * 0.58;
+                let wave = ((now_sec * freq + phase_shift).sin() * 0.5 + 0.5) as f32;
+                let center_weight = 1.0 - ((i as f32 - 5.5).abs() / 7.0) * 0.35;
+                let target = (0.18 + 0.78 * wave * center_weight).max(base * 0.6);
+                *slot = target.clamp(0.14, 1.0);
+            }
+        }
+        out
+    }
+}
+
+fn render_voice_waveform_canvas(levels: [f32; PILL_LEVELS], bar_color: Rgba) -> Div {
+    div().w(px(64.0)).h(px(22.0)).flex_shrink_0().child(
+        canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _cx| {
+                let x0 = f32::from(bounds.origin.x);
+                let y0 = f32::from(bounds.origin.y);
+                let w = f32::from(bounds.size.width).max(12.0);
+                let h = f32::from(bounds.size.height).max(6.0);
+                let slot_w = w / (PILL_LEVELS as f32);
+                let bar_w = (slot_w * 0.54).clamp(2.0, 4.0);
+                let mut builder = PathBuilder::fill();
+
+                for (idx, level) in levels.iter().copied().enumerate() {
+                    let bar_h = (h * level.clamp(0.14, 1.0)).max(3.0);
+                    let bx = x0 + (idx as f32) * slot_w + (slot_w - bar_w) * 0.5;
+                    let by = y0 + (h - bar_h) * 0.5;
+                    builder.move_to(point(px(bx), px(by)));
+                    builder.line_to(point(px(bx + bar_w), px(by)));
+                    builder.line_to(point(px(bx + bar_w), px(by + bar_h)));
+                    builder.line_to(point(px(bx), px(by + bar_h)));
+                    builder.close();
+                }
+
+                if let Ok(path) = builder.build() {
+                    window.paint_path(path, bar_color);
+                }
+            },
+        )
+        .size_full(),
+    )
+}
+
+/// Renders the floating duplex `VoicePill` with agent avatar, 12-bar `VoiceWaveform` canvas,
+/// phase & talk-mode badges, download progress (when `Starting`), mute, interrupt, speed cycle
+/// chip, and end-call button.
+pub fn render_voice_pill(
+    state: &VoicePillState,
+    agent_seed: &str,
+    palette: &OpenBotPalette,
+    now_sec: f64,
+) -> Div {
+    let glass = palette_color(palette, "--openbot-bg-glass", 0x212121);
+    let control = palette_color(palette, "--openbot-bg-control", 0x212121);
+    let control_hover = palette_color(palette, "--openbot-bg-control-hover", 0x2a2a2a);
+    let border = palette_color(palette, "--openbot-dialog-ring", 0x3a3a3c);
+    let text_primary = palette_color(palette, "--openbot-text-primary", 0xffffff);
+    let text_muted = palette_color(palette, "--openbot-text-muted", 0x979797);
+    let text_dim = palette_color(palette, "--openbot-text-dim", 0x6a6a6a);
+    let accent = palette_color(palette, "--openbot-accent", 0x007cf7);
+    let success = palette_color(palette, "--openbot-success", 0x31cf76);
+    let warning = palette_color(palette, "--openbot-warning", 0xff9412);
+    let danger = palette_color(palette, "--openbot-danger", 0xfd2f3b);
+    let danger_soft = palette_color(palette, "--openbot-danger-soft", 0x3d191c);
+    let text_on_accent = palette_color(palette, "--openbot-text-on-accent", 0xffffff);
+
+    let wave_color = if state.muted || state.phase == VoicePillPhase::Offline {
+        text_dim
+    } else {
+        match state.phase {
+            VoicePillPhase::Speaking => success,
+            VoicePillPhase::Listening => accent,
+            VoicePillPhase::Thinking | VoicePillPhase::Starting => warning,
+            VoicePillPhase::Offline => text_dim,
+        }
+    };
+
+    let avatar_props = AgentAvatarProps::new(agent_seed)
+        .with_size(26.0)
+        .with_mood(state.phase.avatar_mood());
+    let levels = state.sample_waveform_levels(now_sec);
+
+    let mode_text = match state.talk_mode {
+        VoiceTalkMode::Open => "Open mic".to_string(),
+        VoiceTalkMode::Push => format!("Hold {}", state.talk_key_label),
+    };
+
+    div()
+        .flex()
+        .items_center()
+        .gap(px(10.0))
+        .px(px(12.0))
+        .py(px(6.0))
+        .rounded(px(999.0))
+        .bg(glass)
+        .border_1()
+        .border_color(border)
+        .child(render_agent_avatar(&avatar_props, None, now_sec))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(1.0))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(text_primary)
+                        .child(state.phase.label()),
+                )
+                .child(div().text_xs().text_color(text_muted).child(
+                    if let Some(p) = state.download_progress
+                        && state.phase == VoicePillPhase::Starting
+                    {
+                        format!("Downloading {}%", (p.clamp(0.0, 1.0) * 100.0).round() as u8)
+                    } else {
+                        mode_text
+                    },
+                )),
+        )
+        .child(render_voice_waveform_canvas(levels, wave_color))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .id("openbot-voice-mute-btn")
+                        .w(px(28.0))
+                        .h(px(28.0))
+                        .rounded(px(999.0))
+                        .bg(if state.muted { danger_soft } else { control })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .hover(move |s| s.bg(control_hover))
+                        .child(tg_icon_rgba(
+                            if state.muted {
+                                IconName::Mute
+                            } else {
+                                IconName::Mic
+                            },
+                            13.0,
+                            if state.muted { danger } else { text_primary },
+                        )),
+                )
+                .when(
+                    matches!(
+                        state.phase,
+                        VoicePillPhase::Speaking | VoicePillPhase::Thinking
+                    ),
+                    |el| {
+                        el.child(
+                            div()
+                                .id("openbot-voice-interrupt-btn")
+                                .px(px(8.0))
+                                .h(px(26.0))
+                                .rounded(px(999.0))
+                                .bg(control)
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(text_primary)
+                                .hover(move |s| s.bg(control_hover))
+                                .child(tg_icon_rgba(IconName::Pause, 11.0, text_primary))
+                                .child("Stop"),
+                        )
+                    },
+                )
+                .child(
+                    div()
+                        .id("openbot-voice-speed-btn")
+                        .px(px(8.0))
+                        .h(px(26.0))
+                        .rounded(px(999.0))
+                        .bg(control)
+                        .flex()
+                        .items_center()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(text_primary)
+                        .hover(move |s| s.bg(control_hover))
+                        .child(state.formatted_speed()),
+                )
+                .child(
+                    div()
+                        .id("openbot-voice-end-btn")
+                        .w(px(28.0))
+                        .h(px(28.0))
+                        .rounded(px(999.0))
+                        .bg(danger)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(tg_icon_rgba(IconName::Hangup, 13.0, text_on_accent)),
+                ),
+        )
+}
 
 pub const COMPOSER_STACK_RADIUS_PX: f32 = 14.0;
 pub const COMPOSER_STACK_OVERLAP_BOTTOM_PX: f32 = 24.0;
@@ -537,11 +1234,11 @@ pub struct ComposerStackLayoutSnapshot {
 
 /// Computes the single-source-of-truth tucked `.composer-stack` geometry consumed directly by
 /// `render_bot_fusion_composer_strip` (`UI-F14`).
-pub fn compute_composer_stack_layout(input: &ComposerStackInput<'_>) -> ComposerStackLayoutSnapshot {
+pub fn compute_composer_stack_layout(
+    input: &ComposerStackInput<'_>,
+) -> ComposerStackLayoutSnapshot {
     let queue_visible_rows = input.queue_items.len().min(COMPOSER_STACK_MAX_VISIBLE_ROWS);
-    let reply_preview_visible = input
-        .reply_sender
-        .is_some_and(|s| !s.trim().is_empty());
+    let reply_preview_visible = input.reply_sender.is_some_and(|s| !s.trim().is_empty());
     let awaiting_visible = !input.awaiting_tasks.is_empty();
     let stopped_visible = !input.stopped_tasks.is_empty();
     let open_waits_count = input.open_waits_count.min(COMPOSER_OPEN_WAITS_MAX);
@@ -561,10 +1258,20 @@ pub fn compute_composer_stack_layout(input: &ComposerStackInput<'_>) -> Composer
         height_px += COMPOSER_REPLY_PREVIEW_MIN_HEIGHT_PX;
     }
     if awaiting_visible {
-        height_px += 28.0 + (input.awaiting_tasks.len().min(COMPOSER_STACK_MAX_VISIBLE_ROWS) as f32) * COMPOSER_STACK_ROW_HEIGHT_PX;
+        height_px += 28.0
+            + (input
+                .awaiting_tasks
+                .len()
+                .min(COMPOSER_STACK_MAX_VISIBLE_ROWS) as f32)
+                * COMPOSER_STACK_ROW_HEIGHT_PX;
     }
     if stopped_visible {
-        height_px += 28.0 + (input.stopped_tasks.len().min(COMPOSER_STACK_MAX_VISIBLE_ROWS) as f32) * COMPOSER_STACK_ROW_HEIGHT_PX;
+        height_px += 28.0
+            + (input
+                .stopped_tasks
+                .len()
+                .min(COMPOSER_STACK_MAX_VISIBLE_ROWS) as f32)
+                * COMPOSER_STACK_ROW_HEIGHT_PX;
     }
     if open_waits_count > 0 {
         height_px += COMPOSER_STACK_ROW_HEIGHT_PX;
@@ -599,7 +1306,9 @@ pub fn compute_composer_stack_layout(input: &ComposerStackInput<'_>) -> Composer
         stopped_tasks: input.stopped_tasks.to_vec(),
         open_waits_count,
         notice_visible,
-        notice_has_copy_details: input.notice.is_some_and(ComposerNoticeState::has_copy_details),
+        notice_has_copy_details: input
+            .notice
+            .is_some_and(ComposerNoticeState::has_copy_details),
         notice_truncated: input.notice.is_some_and(ComposerNoticeState::is_truncated),
     }
 }

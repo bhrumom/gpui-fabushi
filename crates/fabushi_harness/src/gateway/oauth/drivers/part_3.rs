@@ -125,9 +125,7 @@ impl GoogleAiPlanReconsentStore {
     }
 
     pub fn set_reconsent_required(&self, key: impl Into<String>, required: bool) {
-        self.reconsent_required
-            .write()
-            .insert(key.into(), required);
+        self.reconsent_required.write().insert(key.into(), required);
     }
 }
 
@@ -215,7 +213,9 @@ pub async fn verify_google_dpop_refresh_at_signin(
                         .send(),
                 )
                 .await
-                .map_err(|_| DpopError::Transport("DPoP refresh verification timed out".to_string()))?
+                .map_err(|_| {
+                    DpopError::Transport("DPoP refresh verification timed out".to_string())
+                })?
                 .map_err(|e| DpopError::Transport(e.to_string()))?;
 
                 let status = resp.status().as_u16();
@@ -351,19 +351,6 @@ impl ClaudeConfigDirRotator {
         }
     }
 
-    pub fn from_setting_value(val: &Value) -> Self {
-        let dirs = match val {
-            Value::String(s) => s.split(',').map(|p| p.trim().to_string()).collect(),
-            Value::Array(arr) => arr
-                .iter()
-                .filter_map(Value::as_str)
-                .map(ToOwned::to_owned)
-                .collect(),
-            _ => Vec::new(),
-        };
-        Self::new(dirs)
-    }
-
     pub fn dirs(&self) -> &[String] {
         &self.dirs
     }
@@ -395,23 +382,5 @@ impl ClaudeConfigDirRotator {
             .iter()
             .min_by_key(|d| cooldowns.get(*d).copied().unwrap_or(0))
             .cloned()
-    }
-
-    /// Marks `current_dir` rate-limited until `now_ms + cooldown_ms`, advances cursor,
-    /// and returns the next available healthy `configDir`.
-    pub fn rotate_on_limit(
-        &self,
-        current_dir: &str,
-        now_ms: i64,
-        cooldown_ms: i64,
-    ) -> Option<String> {
-        if self.dirs.is_empty() {
-            return None;
-        }
-        self.mark_rate_limited(current_dir, now_ms.saturating_add(cooldown_ms.max(1_000)));
-        if let Some(pos) = self.dirs.iter().position(|d| d == current_dir) {
-            *self.cursor.write() = (pos + 1) % self.dirs.len();
-        }
-        self.select_active_dir(now_ms)
     }
 }

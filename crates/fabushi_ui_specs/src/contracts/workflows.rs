@@ -1,9 +1,9 @@
 //! Pure-Rust workflow graph contracts.
 
-use std::collections::BTreeMap;
-use serde::{Deserialize, Serialize};
 use super::limits::{INPUT_LIMITS, is_bounded_string, is_identifier, non_null_option};
 use super::routines::RoutineSchedule;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 pub const WORKFLOW_MAX_COORDINATE: f64 = 1_000_000.0;
 pub const WORKFLOW_MAX_SIZE: f64 = 100_000.0;
@@ -156,18 +156,51 @@ pub const fn workflow_ports(kind: WorkflowNodeKind) -> WorkflowNodePorts {
 }
 
 pub const WORKFLOW_PORTS: [(WorkflowNodeKind, WorkflowNodePorts); 12] = [
-    (WorkflowNodeKind::Trigger, workflow_ports(WorkflowNodeKind::Trigger)),
-    (WorkflowNodeKind::Prompt, workflow_ports(WorkflowNodeKind::Prompt)),
-    (WorkflowNodeKind::Asset, workflow_ports(WorkflowNodeKind::Asset)),
+    (
+        WorkflowNodeKind::Trigger,
+        workflow_ports(WorkflowNodeKind::Trigger),
+    ),
+    (
+        WorkflowNodeKind::Prompt,
+        workflow_ports(WorkflowNodeKind::Prompt),
+    ),
+    (
+        WorkflowNodeKind::Asset,
+        workflow_ports(WorkflowNodeKind::Asset),
+    ),
     (WorkflowNodeKind::Llm, workflow_ports(WorkflowNodeKind::Llm)),
-    (WorkflowNodeKind::Agent, workflow_ports(WorkflowNodeKind::Agent)),
-    (WorkflowNodeKind::Image, workflow_ports(WorkflowNodeKind::Image)),
-    (WorkflowNodeKind::Condition, workflow_ports(WorkflowNodeKind::Condition)),
-    (WorkflowNodeKind::Approval, workflow_ports(WorkflowNodeKind::Approval)),
-    (WorkflowNodeKind::Output, workflow_ports(WorkflowNodeKind::Output)),
-    (WorkflowNodeKind::Text, workflow_ports(WorkflowNodeKind::Text)),
-    (WorkflowNodeKind::Note, workflow_ports(WorkflowNodeKind::Note)),
-    (WorkflowNodeKind::Shape, workflow_ports(WorkflowNodeKind::Shape)),
+    (
+        WorkflowNodeKind::Agent,
+        workflow_ports(WorkflowNodeKind::Agent),
+    ),
+    (
+        WorkflowNodeKind::Image,
+        workflow_ports(WorkflowNodeKind::Image),
+    ),
+    (
+        WorkflowNodeKind::Condition,
+        workflow_ports(WorkflowNodeKind::Condition),
+    ),
+    (
+        WorkflowNodeKind::Approval,
+        workflow_ports(WorkflowNodeKind::Approval),
+    ),
+    (
+        WorkflowNodeKind::Output,
+        workflow_ports(WorkflowNodeKind::Output),
+    ),
+    (
+        WorkflowNodeKind::Text,
+        workflow_ports(WorkflowNodeKind::Text),
+    ),
+    (
+        WorkflowNodeKind::Note,
+        workflow_ports(WorkflowNodeKind::Note),
+    ),
+    (
+        WorkflowNodeKind::Shape,
+        workflow_ports(WorkflowNodeKind::Shape),
+    ),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -240,17 +273,30 @@ impl WorkflowPoint {
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct WorkflowNodeSize {
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "non_null_option")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "non_null_option"
+    )]
     pub width: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "non_null_option")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "non_null_option"
+    )]
     pub height: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "non_null_option")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "non_null_option"
+    )]
     pub font: Option<f64>,
 }
 
 impl WorkflowNodeSize {
     pub fn is_valid(self) -> bool {
-        let dim_ok = |v: Option<f64>| v.is_none_or(|n| n.is_finite() && n > 0.0 && n <= WORKFLOW_MAX_SIZE);
+        let dim_ok =
+            |v: Option<f64>| v.is_none_or(|n| n.is_finite() && n > 0.0 && n <= WORKFLOW_MAX_SIZE);
         dim_ok(self.width) && dim_ok(self.height) && dim_ok(self.font)
     }
 }
@@ -261,12 +307,24 @@ pub struct WorkflowNode {
     pub id: String,
     pub kind: WorkflowNodeKind,
     pub at: WorkflowPoint,
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "non_null_option")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "non_null_option"
+    )]
     pub size: Option<WorkflowNodeSize>,
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "non_null_option")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "non_null_option"
+    )]
     pub locked: Option<bool>,
     pub fields: WorkflowFields,
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "non_null_option")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "non_null_option"
+    )]
     pub schedule: Option<RoutineSchedule>,
 }
 
@@ -312,7 +370,11 @@ pub struct WorkflowEdge {
     pub to: String,
     #[serde(rename = "type")]
     pub port_type: WorkflowPortType,
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "non_null_option")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "non_null_option"
+    )]
     pub branch: Option<WorkflowBranch>,
 }
 
@@ -374,7 +436,10 @@ impl WorkflowGraph {
         }
         for edge in &self.edges {
             if !ids.contains(edge.from.as_str()) || !ids.contains(edge.to.as_str()) {
-                return Err(format!("edge references missing node: {} -> {}", edge.from, edge.to));
+                return Err(format!(
+                    "edge references missing node: {} -> {}",
+                    edge.from, edge.to
+                ));
             }
         }
         Ok(())

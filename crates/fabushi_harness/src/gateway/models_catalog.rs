@@ -18,10 +18,7 @@ use serde_json::Value;
 use crate::gateway::subscriptions::SubscriptionKind;
 
 pub const MODELS_DEV_API_URL: &str = "https://models.dev/api.json";
-pub const MODELS_DEV_V2_API_URL: &str = "https://models.dev/experimental/v2.0/api.json";
 pub const MODELS_DEV_CACHE_TTL_MS: i64 = 6 * 60 * 60 * 1_000; // 6 hours
-pub const OPENAI_CHATGPT_ALLOWLIST_KEY: &str = "openai-chatgpt";
-pub const OPENAI_CODEX_ALLOWLIST_KEY: &str = "openai-codex";
 
 /// Compact cached snapshot of `https://models.dev/api.json` mapping provider IDs to sorted model IDs.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -255,15 +252,8 @@ pub fn parse_vertex_or_gemini_models_response(val: &Value) -> Vec<String> {
             .and_then(Value::as_str)
             .or_else(|| item.get("id").and_then(Value::as_str))
             .unwrap_or("");
-        let clean = raw_name
-            .rsplit('/')
-            .next()
-            .unwrap_or(raw_name)
-            .trim();
-        if clean.is_empty()
-            || !clean.starts_with("gemini-")
-            || is_non_chat_utility_model(clean)
-        {
+        let clean = raw_name.rsplit('/').next().unwrap_or(raw_name).trim();
+        if clean.is_empty() || !clean.starts_with("gemini-") || is_non_chat_utility_model(clean) {
             continue;
         }
         if !out.iter().any(|x| x == clean) {
@@ -356,7 +346,10 @@ pub async fn fetch_live_upstream_models(
                 .map_err(|_| "Vertex AI models request timed out".to_string())?
                 .map_err(|e| format!("Vertex AI models request failed: {e}"))?;
             if !resp.status().is_success() {
-                return Err(format!("Vertex AI models endpoint returned HTTP {}", resp.status()));
+                return Err(format!(
+                    "Vertex AI models endpoint returned HTTP {}",
+                    resp.status()
+                ));
             }
             let val: Value = resp
                 .json()
@@ -400,7 +393,10 @@ pub async fn fetch_live_upstream_models(
                 .map_err(|_| "Codex models request timed out".to_string())?
                 .map_err(|e| format!("Codex models request failed: {e}"))?;
             if !resp.status().is_success() {
-                return Err(format!("Codex models endpoint returned HTTP {}", resp.status()));
+                return Err(format!(
+                    "Codex models endpoint returned HTTP {}",
+                    resp.status()
+                ));
             }
             let val: Value = resp
                 .json()
@@ -422,9 +418,7 @@ pub async fn fetch_live_upstream_models(
                 .filter(|s| !s.is_empty())
                 .unwrap_or("https://api.anthropic.com/v1");
             let url = format!("{base}/models");
-            let mut req = client
-                .get(&url)
-                .header("anthropic-version", "2023-06-01");
+            let mut req = client.get(&url).header("anthropic-version", "2023-06-01");
             if bearer.starts_with("sk-ant-") {
                 req = req.header("x-api-key", bearer);
             } else {
@@ -435,7 +429,10 @@ pub async fn fetch_live_upstream_models(
                 .map_err(|_| "Anthropic models request timed out".to_string())?
                 .map_err(|e| format!("Anthropic models request failed: {e}"))?;
             if !resp.status().is_success() {
-                return Err(format!("Anthropic models endpoint returned HTTP {}", resp.status()));
+                return Err(format!(
+                    "Anthropic models endpoint returned HTTP {}",
+                    resp.status()
+                ));
             }
             let val: Value = resp
                 .json()
@@ -461,7 +458,10 @@ pub async fn fetch_live_upstream_models(
             .map_err(|_| "Gemini models request timed out".to_string())?
             .map_err(|e| format!("Gemini models request failed: {e}"))?;
             if !resp.status().is_success() {
-                return Err(format!("Gemini models endpoint returned HTTP {}", resp.status()));
+                return Err(format!(
+                    "Gemini models endpoint returned HTTP {}",
+                    resp.status()
+                ));
             }
             let val: Value = resp
                 .json()
@@ -489,7 +489,10 @@ pub async fn fetch_live_upstream_models(
                 .map_err(|_| "Upstream models request timed out".to_string())?
                 .map_err(|e| format!("Upstream models request failed: {e}"))?;
             if !resp.status().is_success() {
-                return Err(format!("Upstream models endpoint returned HTTP {}", resp.status()));
+                return Err(format!(
+                    "Upstream models endpoint returned HTTP {}",
+                    resp.status()
+                ));
             }
             let val: Value = resp
                 .json()
@@ -519,171 +522,3 @@ pub fn merge_discovered_models(sources: &[&[String]]) -> Vec<String> {
     }
     out
 }
-
-// --- models.dev v2 Structured Catalog (with v1 fallback & bundled offline snapshot) ---
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct ModelCacheCostV2 {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub read: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub write: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub write_5m: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub write_1h: Option<f64>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct ModelCostOverrideV2 {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub context_over: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tier: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub input: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub output: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cache_read: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cache_write: Option<f64>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct ModelCostV2 {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub input: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub output: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reasoning: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cache: Option<ModelCacheCostV2>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub overrides: Vec<ModelCostOverrideV2>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub multipliers: BTreeMap<String, f64>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ModelLimitV2 {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub context: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub input: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub output: Option<u64>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ModelReasoningCapabilityV2 {
-    #[serde(default)]
-    pub supported: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_effort: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub efforts: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub budget_tokens: Option<u64>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ModelCapabilitiesV2 {
-    #[serde(default)]
-    pub attachment: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reasoning: Option<ModelReasoningCapabilityV2>,
-    #[serde(default)]
-    pub temperature: bool,
-    #[serde(default)]
-    pub tool_call: bool,
-    #[serde(default)]
-    pub structured_output: bool,
-    #[serde(default)]
-    pub interleaved: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub service_tiers: Vec<String>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ModelModalitiesV2 {
-    #[serde(default)]
-    pub input: Vec<String>,
-    #[serde(default)]
-    pub output: Vec<String>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ModelApiRouteV2 {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub npm: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub protocol: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub path: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct ModelsDevModelV2 {
-    pub id: String,
-    #[serde(default)]
-    pub name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub family: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub release_date: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_updated: Option<String>,
-    #[serde(default)]
-    pub open_weights: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub status: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cost: Option<ModelCostV2>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub limit: Option<ModelLimitV2>,
-    #[serde(default)]
-    pub capabilities: ModelCapabilitiesV2,
-    #[serde(default)]
-    pub modalities: ModelModalitiesV2,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub api: Option<ModelApiRouteV2>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct ModelsDevProviderV2 {
-    pub id: String,
-    #[serde(default)]
-    pub name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub api: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub npm: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub env: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub doc: Option<String>,
-    #[serde(default)]
-    pub models: BTreeMap<String, ModelsDevModelV2>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct ModelsDevV2Catalog {
-    #[serde(default)]
-    pub fetched_at_ms: i64,
-    #[serde(default)]
-    pub source: String,
-    #[serde(default)]
-    pub schema_version: String,
-    #[serde(default)]
-    pub providers: BTreeMap<String, ModelsDevProviderV2>,
-    #[serde(default)]
-    pub subscription_allowlists: BTreeMap<String, Vec<String>>,
-}
-
-
-mod part_2;
-pub use part_2::*;

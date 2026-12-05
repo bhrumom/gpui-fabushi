@@ -27,9 +27,9 @@
 //! 5. AppShell Integration:
 //!    - Multi-view orchestration and overlay presentations
 
-use gpui_telegram_desktop::{views::*, TelegramApp};
+use gpui::{Point, Size, px};
 use gpui_telegram_desktop::views::conversation_stage::*;
-use gpui::{px, Point, Size};
+use gpui_telegram_desktop::{TelegramApp, views::*};
 
 // ============================================================================
 // 1. ConversationStage & 11 Canonical Message Cards Tests
@@ -153,7 +153,11 @@ fn test_canonical_text_message_reactions_toggle() {
 #[test]
 fn test_canonical_voice_message_5bit_waveform_renderer_samples() {
     let stage = ConversationStage::new_demo();
-    let voice_msg = stage.messages.iter().find(|m| matches!(m.content, MessageContent::Voice { .. })).unwrap();
+    let voice_msg = stage
+        .messages
+        .iter()
+        .find(|m| matches!(m.content, MessageContent::Voice { .. }))
+        .unwrap();
 
     if let MessageContent::Voice {
         duration_secs,
@@ -170,7 +174,11 @@ fn test_canonical_voice_message_5bit_waveform_renderer_samples() {
 
         // Validate that each sample is authentic 5-bit (0..31)
         for &sample in waveform_5bit {
-            assert!(sample <= 31, "Waveform sample {} exceeds 5-bit limit (31)!", sample);
+            assert!(
+                sample <= 31,
+                "Waveform sample {} exceeds 5-bit limit (31)!",
+                sample
+            );
         }
     } else {
         panic!("Expected Voice message");
@@ -209,7 +217,11 @@ fn test_canonical_poll_voting_and_percentages() {
 #[test]
 fn test_canonical_invoice_stars_payment_card() {
     let stage = ConversationStage::new_demo();
-    let invoice_msg = stage.messages.iter().find(|m| matches!(m.content, MessageContent::Invoice { .. })).unwrap();
+    let invoice_msg = stage
+        .messages
+        .iter()
+        .find(|m| matches!(m.content, MessageContent::Invoice { .. }))
+        .unwrap();
 
     if let MessageContent::Invoice {
         ref title,
@@ -288,7 +300,11 @@ fn test_voice_hold_to_record_gesture_state_machine() {
     gesture.tick(0.6, 0.8);
     gesture.tick(0.4, 0.6);
     gesture.on_press_end();
-    if let VoiceGestureState::Completed { duration_secs, ref waveform } = gesture.state {
+    if let VoiceGestureState::Completed {
+        duration_secs,
+        ref waveform,
+    } = gesture.state
+    {
         assert!(duration_secs >= 1.0);
         assert_eq!(waveform.len(), 2);
         for &s in waveform {
@@ -302,7 +318,10 @@ fn test_voice_hold_to_record_gesture_state_machine() {
     gesture.on_press_start(100.0, 200.0);
     gesture.tick(0.5, 0.4);
     gesture.on_pointer_move(10.0, 200.0); // delta_x = -90px < -80px threshold
-    assert!(matches!(gesture.state, VoiceGestureState::SlideCanceling { .. }));
+    assert!(matches!(
+        gesture.state,
+        VoiceGestureState::SlideCanceling { .. }
+    ));
     gesture.on_press_end();
     assert_eq!(gesture.state, VoiceGestureState::Discarded);
 
@@ -312,7 +331,10 @@ fn test_voice_hold_to_record_gesture_state_machine() {
     gesture.on_pointer_move(100.0, 140.0); // delta_y = -60px < -50px threshold
     assert!(gesture.is_locked());
     gesture.on_press_end();
-    assert!(gesture.is_locked(), "Locked recording should stay locked after releasing mouse");
+    assert!(
+        gesture.is_locked(),
+        "Locked recording should stay locked after releasing mouse"
+    );
     gesture.tick(1.0, 0.7);
     gesture.stop_and_send();
     assert!(matches!(gesture.state, VoiceGestureState::Completed { .. }));
@@ -398,7 +420,11 @@ fn test_talk_mode_orb_overlay_state_machine_and_transcript() {
     let mut overlay = CallOverlay::new("Alice Smith".to_string());
     assert_eq!(overlay.state, TalkModeState::Listening);
     assert!(!overlay.is_mic_muted);
-    assert_eq!(overlay.transcript.len(), 0, "Authentic CallOverlay starts with an empty transcript");
+    assert_eq!(
+        overlay.transcript.len(),
+        0,
+        "Authentic CallOverlay starts with an empty transcript"
+    );
 
     // Mute microphone
     overlay.toggle_mute();
@@ -419,7 +445,10 @@ fn test_talk_mode_orb_overlay_state_machine_and_transcript() {
     // Add transcript turn
     overlay.add_transcript("You", "Run full test suite", true);
     assert_eq!(overlay.transcript.len(), 1);
-    assert_eq!(overlay.transcript.last().unwrap().text, "Run full test suite");
+    assert_eq!(
+        overlay.transcript.last().unwrap().text,
+        "Run full test suite"
+    );
 }
 
 #[test]
@@ -500,7 +529,12 @@ fn test_interactive_click_state_transitions_and_modal_container() {
     stage.vote_poll(poll_msg_id, 2);
     stage.vote_poll(poll_msg_id, 3);
     let msg = stage.messages.iter().find(|m| m.id == poll_msg_id).unwrap();
-    if let MessageContent::Poll { ref options, selected_option_id, .. } = msg.content {
+    if let MessageContent::Poll {
+        ref options,
+        selected_option_id,
+        ..
+    } = msg.content
+    {
         assert_eq!(selected_option_id, Some(3));
         let opt1 = options.iter().find(|o| o.id == 1).unwrap();
         let opt2 = options.iter().find(|o| o.id == 2).unwrap();
@@ -513,7 +547,8 @@ fn test_interactive_click_state_transitions_and_modal_container() {
     }
 
     // 2. Text message click pins snippet and toggles reaction
-    stage.pinned_message = Some("Hey! Have you tested the new GPUI 120fps Telegram Desktop build?".to_string());
+    stage.pinned_message =
+        Some("Hey! Have you tested the new GPUI 120fps Telegram Desktop build?".to_string());
     stage.toggle_reaction(101, "👍");
     assert!(stage.pinned_message.as_deref().unwrap().contains("120fps"));
     let msg101 = stage.messages.iter().find(|m| m.id == 101).unwrap();
@@ -523,7 +558,10 @@ fn test_interactive_click_state_transitions_and_modal_container() {
     let mut inspector = ContextInspector::new_demo();
     inspector.set_peer("Rust Core Team", "12 members", "RC", 0xE67E22);
     assert_eq!(inspector.profile.name, "Rust Core Team");
-    assert!(inspector.profile.username.is_empty(), "Display names must not invent usernames");
+    assert!(
+        inspector.profile.username.is_empty(),
+        "Display names must not invent usernames"
+    );
     assert_eq!(inspector.profile.avatar_initials, "RC");
     assert_eq!(inspector.profile.avatar_color, 0xE67E22);
 
@@ -532,14 +570,26 @@ fn test_interactive_click_state_transitions_and_modal_container() {
     inspector.is_contact_blocked = !inspector.is_contact_blocked;
     assert!(inspector.is_contact_blocked);
     inspector.pending_media_open = Some(("https://gpui.rs/docs".to_string(), false));
-    assert_eq!(inspector.pending_media_open.as_ref().unwrap().0, "https://gpui.rs/docs");
+    assert_eq!(
+        inspector.pending_media_open.as_ref().unwrap().0,
+        "https://gpui.rs/docs"
+    );
 
     inspector.shared_media.active_subtab = drawer::inspector_tabs::SharedMediaSubTab::Files;
-    assert_eq!(inspector.shared_media.active_subtab, drawer::inspector_tabs::SharedMediaSubTab::Files);
+    assert_eq!(
+        inspector.shared_media.active_subtab,
+        drawer::inspector_tabs::SharedMediaSubTab::Files
+    );
     inspector.shared_media.active_subtab = drawer::inspector_tabs::SharedMediaSubTab::Voice;
-    assert_eq!(inspector.shared_media.active_subtab, drawer::inspector_tabs::SharedMediaSubTab::Voice);
+    assert_eq!(
+        inspector.shared_media.active_subtab,
+        drawer::inspector_tabs::SharedMediaSubTab::Voice
+    );
     inspector.shared_media.active_subtab = drawer::inspector_tabs::SharedMediaSubTab::Links;
-    assert_eq!(inspector.shared_media.active_subtab, drawer::inspector_tabs::SharedMediaSubTab::Links);
+    assert_eq!(
+        inspector.shared_media.active_subtab,
+        drawer::inspector_tabs::SharedMediaSubTab::Links
+    );
 
     // 4. ModalContainer push/dismiss stack (including "Docs" inline bot keyboard modal)
     let mut modal = ModalContainer::new();
@@ -551,7 +601,10 @@ fn test_interactive_click_state_transitions_and_modal_container() {
         gpui_telegram_desktop::components::ui::layers::LayerStackOption::CloseOther,
     );
     assert!(modal.is_modal_active());
-    assert_eq!(modal.current_box().unwrap().title, "Docs • GPUI Telegram Docs");
+    assert_eq!(
+        modal.current_box().unwrap().title,
+        "Docs • GPUI Telegram Docs"
+    );
     assert!(modal.dismiss_top().is_some());
     assert!(!modal.is_modal_active());
 }
@@ -636,13 +689,22 @@ fn test_chat_sidebar_1to1_geometry_and_resize_bounds() {
 
     // Test resize clamp within [240, 360]
     sidebar.set_width(200.0);
-    assert_eq!(sidebar.width, 240.0, "Width below minimum must clamp to 240px");
+    assert_eq!(
+        sidebar.width, 240.0,
+        "Width below minimum must clamp to 240px"
+    );
 
     sidebar.set_width(400.0);
-    assert_eq!(sidebar.width, 360.0, "Width above maximum must clamp to 360px");
+    assert_eq!(
+        sidebar.width, 360.0,
+        "Width above maximum must clamp to 360px"
+    );
 
     sidebar.set_width(310.0);
-    assert_eq!(sidebar.width, 310.0, "Width inside bounds must update directly");
+    assert_eq!(
+        sidebar.width, 310.0,
+        "Width inside bounds must update directly"
+    );
 
     sidebar.reset_width();
     assert_eq!(sidebar.width, 288.0);

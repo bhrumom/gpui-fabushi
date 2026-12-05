@@ -1,7 +1,13 @@
 use crate::db::schema::DevicePushTokenRecord;
 use crate::push::PushPlatform;
 use crate::server::{AppState, AuthBearer};
-use axum::{ body::Bytes, extract::State, http::StatusCode, response::{IntoResponse, Response}, Json, };
+use axum::{
+    Json,
+    body::Bytes,
+    extract::State,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
 use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
@@ -27,7 +33,11 @@ pub struct UnregisterPushPayload {
     pub token: String,
 }
 
-pub async fn handle_register_push(auth: AuthBearer, State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+pub async fn handle_register_push(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    body: Bytes,
+) -> Response {
     let payload = match serde_json::from_slice::<RegisterPushPayload>(&body) {
         Ok(p) => p,
         Err(e) => {
@@ -38,7 +48,8 @@ pub async fn handle_register_push(auth: AuthBearer, State(state): State<Arc<AppS
                     "error": "invalid_payload",
                     "message": format!("Malformed register_push payload: {e}")
                 })),
-            ).into_response();
+            )
+                .into_response();
         }
     };
 
@@ -50,7 +61,8 @@ pub async fn handle_register_push(auth: AuthBearer, State(state): State<Arc<AppS
                 "error": "empty_token",
                 "message": "Push device token cannot be empty"
             })),
-        ).into_response();
+        )
+            .into_response();
     }
 
     let platform = match PushPlatform::from_str_loose(&payload.platform) {
@@ -63,7 +75,8 @@ pub async fn handle_register_push(auth: AuthBearer, State(state): State<Arc<AppS
                     "error": "unsupported_platform",
                     "message": format!("Unsupported push platform: '{}'", payload.platform)
                 })),
-            ).into_response();
+            )
+                .into_response();
         }
     };
 
@@ -98,7 +111,8 @@ pub async fn handle_register_push(auth: AuthBearer, State(state): State<Arc<AppS
                     "token_preview": token_preview,
                     "updated_at_ms": now_ms,
                 })),
-            ).into_response()
+            )
+                .into_response()
         }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -107,11 +121,16 @@ pub async fn handle_register_push(auth: AuthBearer, State(state): State<Arc<AppS
                 "error": "database_error",
                 "message": format!("Failed to register push token: {e}")
             })),
-        ).into_response(),
+        )
+            .into_response(),
     }
 }
 
-pub async fn handle_unregister_push(auth: AuthBearer, State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+pub async fn handle_unregister_push(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    body: Bytes,
+) -> Response {
     let payload = match serde_json::from_slice::<UnregisterPushPayload>(&body) {
         Ok(p) => p,
         Err(e) => {
@@ -122,15 +141,20 @@ pub async fn handle_unregister_push(auth: AuthBearer, State(state): State<Arc<Ap
                     "error": "invalid_payload",
                     "message": format!("Malformed unregister payload: {e}")
                 })),
-            ).into_response();
+            )
+                .into_response();
         }
     };
 
-    match state.db.delete_device_push_token(auth.user_id, &payload.token) {
+    match state
+        .db
+        .delete_device_push_token(auth.user_id, &payload.token)
+    {
         Ok(deleted) => (
             StatusCode::OK,
             Json(json!({ "success": true, "deleted": deleted, "user_id": auth.user_id.0 })),
-        ).into_response(),
+        )
+            .into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({
@@ -138,6 +162,7 @@ pub async fn handle_unregister_push(auth: AuthBearer, State(state): State<Arc<Ap
                 "error": "database_error",
                 "message": format!("Failed to delete push token: {e}")
             })),
-        ).into_response(),
+        )
+            .into_response(),
     }
 }

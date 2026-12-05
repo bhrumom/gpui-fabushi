@@ -1,6 +1,6 @@
 //! Fabushi Live E2E — Harness Status, Tool Catalog & Billing Summary Flow.
 
-use e2e_suite::common::{boot_test_server, E2eSystemDriver};
+use e2e_suite::common::{E2eSystemDriver, boot_test_server};
 use reqwest::Method;
 
 #[tokio::test]
@@ -10,7 +10,12 @@ async fn fabushi_harness_and_billing_live_flow() -> anyhow::Result<()> {
     let (_uid, tok) = driver.register_user("harness_user", "pass1234").await?;
 
     let (st_status, status_body) = driver
-        .json_req(Method::GET, "/api/v1/fabushi/harness/status", Some(&tok), None)
+        .json_req(
+            Method::GET,
+            "/api/v1/fabushi/harness/status",
+            Some(&tok),
+            None,
+        )
         .await?;
     assert_eq!(st_status, 200, "harness status failed: {status_body}");
 

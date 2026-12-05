@@ -1,30 +1,30 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use bot_browser::backend::{BrowserHealthReport, BrowserSessionBackend, CdpBrowserBackend};
+use bot_browser::observer::FABUSHI_OBSERVER_BOOT_JS;
 use bot_browser::orchestrator::{BotBrowserOrchestrator, QrAssistResult};
 use bot_browser::script_app::{
     AutomationScriptApp, BrowserActionTrace, BrowserControlGate, BrowserControlMode,
     CredentialVaultSecretResolver, DeterministicScriptRunner, RecordedActionKind,
     ScriptAppMetadata, ScriptCompiler, ScriptReplayReport, VaultSecretResolver,
 };
-use bot_browser::observer::FABUSHI_OBSERVER_BOOT_JS;
 use bot_browser::types::{
     BotBrowserError, BrowserBackendKind, BrowserSnapshot, BrowserTransientEvent, NormalizedOrigin,
     SemanticLocator, TakeoverReason,
 };
-use browser_policy::{normalize_origin_rule, OriginPolicyConfig};
+use browser_policy::{OriginPolicyConfig, normalize_origin_rule};
 use parking_lot::{Mutex as SyncMutex, RwLock as SyncRwLock};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{broadcast, mpsc, Mutex as AsyncMutex, Notify, OwnedMutexGuard};
+use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard, broadcast, mpsc};
 use uuid::Uuid;
 
 use std::path::PathBuf;
 
-use super::trajectory::SecretRedactor;
 use super::HermesEvent;
+use super::trajectory::SecretRedactor;
 pub use crate::opencode::browser_policy::{
     AllowedUrl, BrowserGrant, BrowserPolicy, BrowserPolicy as BrowserSafetyPolicy, Refusal,
     is_cdp_method_allowed, sanitize_download_filename,
@@ -220,13 +220,6 @@ impl OriginApprovalGate {
             .collect();
         out.sort_by(|a, b| a.approval_id.cmp(&b.approval_id));
         out
-    }
-
-    pub fn get_pending(&self, approval_id: &str) -> Option<PendingOriginApproval> {
-        self.pending
-            .lock()
-            .get(approval_id)
-            .map(|entry| entry.meta.clone())
     }
 
     pub fn has_pending_for_browser_session(&self, browser_session_id: &str) -> bool {
@@ -491,7 +484,9 @@ impl SessionBackendSource {
     pub fn as_backend(&self) -> Arc<dyn BrowserSessionBackend> {
         match self {
             Self::Registered(b) => Arc::clone(b),
-            Self::Orchestrator { backend, .. } => Arc::clone(backend) as Arc<dyn BrowserSessionBackend>,
+            Self::Orchestrator { backend, .. } => {
+                Arc::clone(backend) as Arc<dyn BrowserSessionBackend>
+            }
         }
     }
 
@@ -692,15 +687,6 @@ impl BrowserAutomationSession {
         self.safety_policy.read().check_url(raw_url)
     }
 
-    /// Validates a DevTools Protocol method against the [`BrowserPolicy`] allow-list.
-    pub fn check_cdp_method(&self, method: &str) -> Result<(), Refusal> {
-        if is_cdp_method_allowed(method) {
-            Ok(())
-        } else {
-            Err(Refusal::CdpDisallowed(method.to_string()))
-        }
-    }
-
     /// Sanitizes a download filename through [`BrowserPolicy`] confinement rules.
     pub fn sanitize_download_name(&self, raw_name: &str) -> String {
         sanitize_download_filename(raw_name)
@@ -714,15 +700,6 @@ impl BrowserAutomationSession {
         *self.browser_grant.write() = BrowserGrant::Revoked {
             reason: reason.into(),
         };
-    }
-
-    pub fn current_browser_grant(&self) -> BrowserGrant {
-        self.browser_grant.read().clone()
-    }
-
-    pub fn require_browser_grant(&self) -> Result<(), Refusal> {
-        let grant = self.browser_grant.read().clone();
-        self.safety_policy.read().require_grant(&grant)
     }
 
     pub fn session_id(&self) -> &str {
@@ -741,17 +718,6 @@ impl BrowserAutomationSession {
         *self.source.write() = SessionBackendSource::Registered(backend);
     }
 
-    pub fn set_orchestrator_backend(
-        &self,
-        orchestrator: Arc<BotBrowserOrchestrator>,
-        backend: Arc<CdpBrowserBackend>,
-    ) {
-        *self.source.write() = SessionBackendSource::Orchestrator {
-            orchestrator,
-            backend,
-        };
-    }
-
     pub fn control_gate(&self) -> &Arc<BrowserControlGate> {
         &self.control_gate
     }
@@ -764,26 +730,12 @@ impl BrowserAutomationSession {
         self.max_steps_per_run.load(Ordering::SeqCst)
     }
 
-    pub fn set_max_steps_per_run(&self, max_steps: usize) {
-        self.max_steps_per_run
-            .store(max_steps.max(1), Ordering::SeqCst);
-    }
-
     pub fn steps_used(&self) -> usize {
         self.steps_used.load(Ordering::SeqCst)
     }
 
     pub fn auto_pause_on_sensitive_origin(&self) -> bool {
         self.auto_pause_on_sensitive_origin.load(Ordering::SeqCst)
-    }
-
-    pub fn set_auto_pause_on_sensitive_origin(&self, enabled: bool) {
-        self.auto_pause_on_sensitive_origin
-            .store(enabled, Ordering::SeqCst);
-    }
-
-    pub fn is_ai_locked(&self) -> bool {
-        self.ai_lock.try_lock().is_err()
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<BrowserAutomationEvent> {
@@ -793,7 +745,10 @@ impl BrowserAutomationSession {
     pub fn subscribe_mpsc(
         &self,
         capacity: usize,
-    ) -> (mpsc::Receiver<BrowserAutomationEvent>, tokio::task::JoinHandle<()>) {
+    ) -> (
+        mpsc::Receiver<BrowserAutomationEvent>,
+        tokio::task::JoinHandle<()>,
+    ) {
         let (tx, rx) = mpsc::channel(capacity.max(16));
         let handle = forward_events_to_mpsc(self.subscribe(), tx);
         (rx, handle)
@@ -814,16 +769,11 @@ impl BrowserAutomationSession {
         if wants_pin {
             let mut pin_guard = self.takeover_pinned_orch.lock();
             if pin_guard.is_none() {
-                let orch_opt = self
-                    .source
-                    .read()
-                    .orchestrator()
-                    .cloned()
-                    .or_else(|| {
-                        self.registry_orchestrator
-                            .as_ref()
-                            .and_then(|o| o.read().clone())
-                    });
+                let orch_opt = self.source.read().orchestrator().cloned().or_else(|| {
+                    self.registry_orchestrator
+                        .as_ref()
+                        .and_then(|o| o.read().clone())
+                });
                 if let Some(orch) = orch_opt {
                     orch.pin_session(&self.session_id);
                     *pin_guard = Some(orch);
@@ -844,10 +794,6 @@ impl BrowserAutomationSession {
             &self.event_tx,
             self.registry_event_tx.as_ref(),
         );
-    }
-
-    pub fn has_active_takeover_waiter(&self) -> bool {
-        self.control_gate.has_active_waiter()
     }
 
     pub fn register_takeover_waiter(&self) -> bot_browser::BrowserControlWaiterGuard<'_> {
@@ -873,13 +819,6 @@ impl BrowserAutomationSession {
 
     pub fn user_cancel_ai(&self) {
         self.control_gate.user_cancel_ai();
-        self.emit_mode_if_changed();
-    }
-
-    pub fn reset_control(&self) {
-        self.control_gate.reset();
-        self.pause_checkpoint_recorded
-            .store(false, Ordering::SeqCst);
         self.emit_mode_if_changed();
     }
 
@@ -976,10 +915,6 @@ impl BrowserAutomationSession {
 
     pub fn last_distilled_app(&self) -> Option<AutomationScriptApp> {
         self.last_distilled_app.lock().clone()
-    }
-
-    pub fn reset_step_budget(&self) {
-        self.steps_used.store(0, Ordering::SeqCst);
     }
 
     /// Pause gate + BrowserPolicy URL confinement + step-budget check + `StepStarted` telemetry executed before each AI step.
@@ -1211,8 +1146,7 @@ impl BrowserAutomationSession {
                 .await
                 .ok()
                 .map(|u| redact_url_for_trace(&u));
-            self.pause_checkpoint_recorded
-                .store(true, Ordering::SeqCst);
+            self.pause_checkpoint_recorded.store(true, Ordering::SeqCst);
             self.trace.lock().push_action(
                 current_url,
                 RecordedActionKind::HumanCheckpoint {
@@ -1269,15 +1203,14 @@ impl BrowserAutomationSession {
             .await
             .ok()
             .and_then(|r| r.ok());
-        let snapshot = match tokio::time::timeout(Duration::from_secs(10), backend.snapshot_dom())
-            .await
-        {
-            Ok(Ok(mut snap)) => {
-                redact_snapshot_for_observation(&mut snap);
-                Some(snap)
-            }
-            _ => None,
-        };
+        let snapshot =
+            match tokio::time::timeout(Duration::from_secs(10), backend.snapshot_dom()).await {
+                Ok(Ok(mut snap)) => {
+                    redact_snapshot_for_observation(&mut snap);
+                    Some(snap)
+                }
+                _ => None,
+            };
         (url, title, snapshot)
     }
 
@@ -1294,7 +1227,12 @@ impl BrowserAutomationSession {
         );
     }
 
-    pub fn record_click(&self, page_url: Option<String>, locator: SemanticLocator, duration_ms: u64) {
+    pub fn record_click(
+        &self,
+        page_url: Option<String>,
+        locator: SemanticLocator,
+        duration_ms: u64,
+    ) {
         let redacted_url = page_url.map(|u| redact_url_for_trace(&u));
         self.trace.lock().push_action(
             redacted_url,
@@ -1543,9 +1481,9 @@ impl BrowserAutomationSession {
                 auth_cookie_names
                     .iter()
                     .find(|name| {
-                        current_cookies.get(*name).is_some_and(|v| {
-                            !v.is_empty() && initial_cookies.get(*name) != Some(v)
-                        })
+                        current_cookies
+                            .get(*name)
+                            .is_some_and(|v| !v.is_empty() && initial_cookies.get(*name) != Some(v))
                     })
                     .cloned()
             };
@@ -1553,7 +1491,8 @@ impl BrowserAutomationSession {
             if url_matched || url_changed || matched_cookie.is_some() {
                 wait_guard.disarm();
                 self.control_gate.user_resume_ai();
-                self.pause_checkpoint_recorded.store(false, Ordering::SeqCst);
+                self.pause_checkpoint_recorded
+                    .store(false, Ordering::SeqCst);
                 self.emit_mode_if_changed();
                 return Ok(QrAssistResult {
                     status: "qr_login_succeeded".to_string(),
@@ -1567,7 +1506,8 @@ impl BrowserAutomationSession {
             if started.elapsed() >= max_wait {
                 wait_guard.disarm();
                 self.control_gate.user_resume_ai();
-                self.pause_checkpoint_recorded.store(false, Ordering::SeqCst);
+                self.pause_checkpoint_recorded
+                    .store(false, Ordering::SeqCst);
                 self.emit_mode_if_changed();
                 return Ok(QrAssistResult {
                     status: "expired".to_string(),
@@ -1595,16 +1535,12 @@ impl BrowserAutomationSession {
                 (completed, true)
             } else {
                 drop(active);
-                let prev = self
-                    .last_completed_trace
-                    .lock()
-                    .clone()
-                    .ok_or_else(|| {
-                        BotBrowserError::ScriptCompilation(format!(
-                            "No browser actions recorded yet for session '{}'",
-                            self.session_id
-                        ))
-                    })?;
+                let prev = self.last_completed_trace.lock().clone().ok_or_else(|| {
+                    BotBrowserError::ScriptCompilation(format!(
+                        "No browser actions recorded yet for session '{}'",
+                        self.session_id
+                    ))
+                })?;
                 (prev, false)
             }
         };
@@ -1802,12 +1738,17 @@ impl BrowserAutomationSession {
         since_seq: u64,
     ) -> Result<PassivePageObservation, BotBrowserError> {
         let backend = self.backend();
-        let sel_present_json = serde_json::to_string(&selector_present).unwrap_or_else(|_| "null".into());
+        let sel_present_json =
+            serde_json::to_string(&selector_present).unwrap_or_else(|_| "null".into());
         let sel_gone_json = serde_json::to_string(&selector_gone).unwrap_or_else(|_| "null".into());
-        let text_contains_json = serde_json::to_string(&text_contains).unwrap_or_else(|_| "null".into());
-        let text_absent_json = serde_json::to_string(&text_absent).unwrap_or_else(|_| "null".into());
+        let text_contains_json =
+            serde_json::to_string(&text_contains).unwrap_or_else(|_| "null".into());
+        let text_absent_json =
+            serde_json::to_string(&text_absent).unwrap_or_else(|_| "null".into());
         let js_cond_block = match js_condition.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(expr) => format!("try {{ jsMatched = Boolean(({expr})); }} catch (_) {{ jsMatched = false; }}"),
+            Some(expr) => format!(
+                "try {{ jsMatched = Boolean(({expr})); }} catch (_) {{ jsMatched = false; }}"
+            ),
             None => "jsMatched = null;".to_owned(),
         };
 
@@ -1881,7 +1822,8 @@ impl BrowserAutomationSession {
 }})()"#
         );
 
-        let eval_res = tokio::time::timeout(Duration::from_secs(6), backend.eval_js(&probe_js)).await;
+        let eval_res =
+            tokio::time::timeout(Duration::from_secs(6), backend.eval_js(&probe_js)).await;
         match eval_res {
             Ok(Ok(val)) => {
                 let parsed: Option<PassivePageObservation> = if let Some(s) = val.as_str() {
@@ -1954,9 +1896,8 @@ impl BrowserAutomationSession {
             .into_iter()
             .filter(|ev| since_seq == 0 || ev.seq > since_seq)
             .collect();
-        let text_contains_res = text_contains.map(|n| {
-            text.contains(n) || filtered_events.iter().any(|ev| ev.text.contains(n))
-        });
+        let text_contains_res = text_contains
+            .map(|n| text.contains(n) || filtered_events.iter().any(|ev| ev.text.contains(n)));
         Ok(PassivePageObservation {
             url: snap.url,
             title: snap.title,
@@ -2096,7 +2037,11 @@ impl BrowserSessionRegistry {
         }
         let updated = {
             let mut guard = self.origin_policy.write();
-            if !guard.allowlist.iter().any(|r| r.eq_ignore_ascii_case(&rule)) {
+            if !guard
+                .allowlist
+                .iter()
+                .any(|r| r.eq_ignore_ascii_case(&rule))
+            {
                 guard.allowlist.push(rule);
             }
             guard.clone()
@@ -2146,10 +2091,6 @@ impl BrowserSessionRegistry {
         self.default_config.read().clone()
     }
 
-    pub fn set_default_config(&self, config: BrowserSessionConfig) {
-        *self.default_config.write() = config;
-    }
-
     pub fn set_orchestrator(&self, orchestrator: Arc<BotBrowserOrchestrator>) {
         if self.origin_policy_explicitly_set.load(Ordering::SeqCst) {
             orchestrator.set_origin_policy(Some(self.origin_policy()));
@@ -2183,7 +2124,10 @@ impl BrowserSessionRegistry {
     pub fn subscribe_mpsc(
         &self,
         capacity: usize,
-    ) -> (mpsc::Receiver<BrowserAutomationEvent>, tokio::task::JoinHandle<()>) {
+    ) -> (
+        mpsc::Receiver<BrowserAutomationEvent>,
+        tokio::task::JoinHandle<()>,
+    ) {
         let (tx, rx) = mpsc::channel(capacity.max(16));
         let handle = forward_events_to_mpsc(self.subscribe(), tx);
         (rx, handle)
@@ -2268,10 +2212,7 @@ impl BrowserSessionRegistry {
         }
 
         // If caller did not explicitly target a specific tab ID, check active default tab fallback.
-        if explicit_session_id
-            .map(str::trim)
-            .is_none_or(str::is_empty)
-        {
+        if explicit_session_id.map(str::trim).is_none_or(str::is_empty) {
             if let Some(active_id) = self.active_session_id() {
                 if let Some(active_sess) = self.get_session(&active_id) {
                     return Ok(active_sess);
@@ -2347,11 +2288,13 @@ impl BrowserSessionRegistry {
         session_id: &str,
         meta: ScriptAppMetadata,
     ) -> Result<AutomationScriptApp, BotBrowserError> {
-        let session = self.resolve_session_for_distill(session_id).ok_or_else(|| {
-            BotBrowserError::ScriptCompilation(format!(
-                "No browser session found for '{session_id}' to distill"
-            ))
-        })?;
+        let session = self
+            .resolve_session_for_distill(session_id)
+            .ok_or_else(|| {
+                BotBrowserError::ScriptCompilation(format!(
+                    "No browser session found for '{session_id}' to distill"
+                ))
+            })?;
         session.distill_script_app(meta)
     }
 
@@ -2367,7 +2310,13 @@ impl BrowserSessionRegistry {
             .first()
             .and_then(|d| NormalizedOrigin::parse(&format!("https://{d}")).ok());
         let session = self
-            .resolve_session(Some(session_id), session_id, None, None, origin_hint.as_ref())
+            .resolve_session(
+                Some(session_id),
+                session_id,
+                None,
+                None,
+                origin_hint.as_ref(),
+            )
             .await?;
         session.replay_script_app(app, params, vault_resolver).await
     }
@@ -2459,7 +2408,12 @@ fn is_sensitive_url_param_name(name: &str) -> bool {
         || lower.contains("totp")
         || lower
             .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|tok| matches!(tok, "otp" | "ct0" | "pwd" | "token" | "pin" | "sid" | "bearer" | "cookie"))
+            .any(|tok| {
+                matches!(
+                    tok,
+                    "otp" | "ct0" | "pwd" | "token" | "pin" | "sid" | "bearer" | "cookie"
+                )
+            })
 }
 
 fn is_jwt_token_str(s: &str) -> bool {
@@ -2568,10 +2522,13 @@ pub fn redact_url_for_trace(url: &str) -> String {
         let redacted_parts: Vec<String> = frag
             .split('&')
             .map(|part| {
-                let kv_opt = part.split_once('=').map(|(fk, fv)| (fk, fv, false)).or_else(|| {
-                    let dec = percent_decode_lossy(part);
-                    dec.split_once('=').map(|_| ("", "", true))
-                });
+                let kv_opt = part
+                    .split_once('=')
+                    .map(|(fk, fv)| (fk, fv, false))
+                    .or_else(|| {
+                        let dec = percent_decode_lossy(part);
+                        dec.split_once('=').map(|_| ("", "", true))
+                    });
                 if let Some((fk, fv, is_encoded_kv)) = kv_opt {
                     if is_encoded_kv {
                         let dec = percent_decode_lossy(part);
@@ -2684,15 +2641,17 @@ pub fn redact_snapshot_for_observation(snapshot: &mut BrowserSnapshot) {
                 .is_some_and(|t| t.eq_ignore_ascii_case("password"))
             || loc.is_sensitive_hint()
             || node.id.as_deref().is_some_and(is_sensitive_field_hint)
-            || node.placeholder.as_deref().is_some_and(is_sensitive_field_hint)
+            || node
+                .placeholder
+                .as_deref()
+                .is_some_and(is_sensitive_field_hint)
             || is_sensitive_field_hint(&node.selector);
 
         if is_sensitive {
             if let Some(ref val) = node.value {
                 if !val.is_empty() && val != "[REDACTED]" {
                     node.value = Some("[REDACTED]".to_string());
-                    snapshot.redacted_field_count =
-                        snapshot.redacted_field_count.saturating_add(1);
+                    snapshot.redacted_field_count = snapshot.redacted_field_count.saturating_add(1);
                 }
             }
         } else if let Some(ref val) = node.value {
@@ -2772,4 +2731,3 @@ fn infer_target_domains_from_trace(trace: &BrowserActionTrace) -> Vec<String> {
     }
     domains
 }
-

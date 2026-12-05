@@ -1,6 +1,6 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
@@ -12,8 +12,8 @@ pub(crate) const MAX_READ_FILE_BYTES: u64 = 16 * 1024 * 1024;
 pub(crate) const MAX_REGEX_BACKTRACK_STEPS: usize = 50_000;
 
 fn read_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
-    let meta = fs::metadata(path)
-        .map_err(|e| format!("Failed to stat '{}': {e}", path.display()))?;
+    let meta =
+        fs::metadata(path).map_err(|e| format!("Failed to stat '{}': {e}", path.display()))?;
     if !meta.is_file() {
         return Err(format!("Path '{}' is not a regular file", path.display()));
     }
@@ -26,8 +26,8 @@ fn read_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
             max_bytes / (1024 * 1024)
         ));
     }
-    let file = fs::File::open(path)
-        .map_err(|e| format!("Failed to read '{}': {e}", path.display()))?;
+    let file =
+        fs::File::open(path).map_err(|e| format!("Failed to read '{}': {e}", path.display()))?;
     let mut bytes = Vec::with_capacity((meta.len() as usize).min(256 * 1024));
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut bytes)
@@ -55,16 +55,28 @@ pub(crate) fn atomic_write_file(target: &Path, bytes: &[u8]) -> Result<(), Strin
             parent.display()
         )
     })?;
-    tmp.write_all(bytes)
-        .map_err(|e| format!("Failed writing temporary file for '{}': {e}", target.display()))?;
-    tmp.as_file()
-        .sync_all()
-        .map_err(|e| format!("Failed syncing temporary file for '{}': {e}", target.display()))?;
+    tmp.write_all(bytes).map_err(|e| {
+        format!(
+            "Failed writing temporary file for '{}': {e}",
+            target.display()
+        )
+    })?;
+    tmp.as_file().sync_all().map_err(|e| {
+        format!(
+            "Failed syncing temporary file for '{}': {e}",
+            target.display()
+        )
+    })?;
     if let Some(perms) = existing_perms {
         let _ = fs::set_permissions(tmp.path(), perms);
     }
-    tmp.persist(target)
-        .map_err(|e| format!("Failed atomically renaming into '{}': {}", target.display(), e.error))?;
+    tmp.persist(target).map_err(|e| {
+        format!(
+            "Failed atomically renaming into '{}': {}",
+            target.display(),
+            e.error
+        )
+    })?;
     Ok(())
 }
 
@@ -194,14 +206,16 @@ impl FileCheckpointManager {
                     let _ = fs::create_dir_all(parent);
                 }
                 let bytes = entry.original_bytes.unwrap_or_default();
-                fs::write(&entry.path, &bytes).map_err(|e| {
-                    format!("Failed to restore '{}': {e}", entry.path.display())
-                })?;
+                fs::write(&entry.path, &bytes)
+                    .map_err(|e| format!("Failed to restore '{}': {e}", entry.path.display()))?;
                 restored_files.push(entry.path.display().to_string());
             } else {
                 if entry.path.exists() {
                     fs::remove_file(&entry.path).map_err(|e| {
-                        format!("Failed to remove created file '{}': {e}", entry.path.display())
+                        format!(
+                            "Failed to remove created file '{}': {e}",
+                            entry.path.display()
+                        )
                     })?;
                 }
                 deleted_files.push(entry.path.display().to_string());
@@ -447,10 +461,7 @@ fn tool_read_file(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
     )
 }
 
-async fn snapshot_and_record(
-    resolved: &Path,
-    ctx: &HermesToolContext,
-) -> Result<(), String> {
+async fn snapshot_and_record(resolved: &Path, ctx: &HermesToolContext) -> Result<(), String> {
     let orig = {
         let mut mgr = ctx
             .checkpoints
@@ -474,7 +485,10 @@ async fn tool_write_file(args: Value, ctx: &HermesToolContext) -> HermesToolResu
     let Some(content) = args.get("content").and_then(|v| v.as_str()) else {
         return HermesToolResult::err("write_file", "Missing required 'content' parameter");
     };
-    let append = args.get("append").and_then(|v| v.as_bool()).unwrap_or(false);
+    let append = args
+        .get("append")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
 
     let resolved = match validate_ctx_path(raw_path, ctx) {
         Ok(p) => p,
@@ -576,10 +590,7 @@ async fn run_opencode_post_edit_hooks(
         "hermes_tools",
         &ctx.workspace_root,
     );
-    let snapshot_tree = snapshot_engine
-        .capture()
-        .ok()
-        .and_then(|cap| cap.tree_id);
+    let snapshot_tree = snapshot_engine.capture().ok().and_then(|cap| cap.tree_id);
 
     PostEditHookOutput {
         format_outcome,
@@ -603,7 +614,7 @@ async fn tool_patch(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
             return HermesToolResult::err(
                 "patch",
                 format!("Failed to read '{}' for patching: {e}", resolved.display()),
-            )
+            );
         }
     };
 
@@ -612,58 +623,57 @@ async fn tool_patch(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
-    let (patched, strategy_used, hunks_applied) = if let Some(v4a_text) =
-        args.get("patch").and_then(|v| v.as_str())
-    {
-        match apply_v4a_or_unified_patch(&original, v4a_text) {
-            Ok((out, count)) => (out, "v4a_hunk".to_string(), count),
-            Err(e) => return HermesToolResult::err("patch", e),
-        }
-    } else if let Some(edits) = args.get("edits").and_then(|v| v.as_array()) {
-        let mut cur = original.clone();
-        let mut applied = 0usize;
-        let mut last_strat = "exact".to_string();
-        for edit in edits {
-            let old_t = edit
-                .get("old_text")
-                .or_else(|| edit.get("search"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let new_t = edit
-                .get("new_text")
-                .or_else(|| edit.get("replace"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            match apply_fuzzy_search_replace(&cur, old_t, new_t, replace_all) {
-                Ok((next, strat)) => {
-                    cur = next;
-                    last_strat = strat;
-                    applied += 1;
-                }
+    let (patched, strategy_used, hunks_applied) =
+        if let Some(v4a_text) = args.get("patch").and_then(|v| v.as_str()) {
+            match apply_v4a_or_unified_patch(&original, v4a_text) {
+                Ok((out, count)) => (out, "v4a_hunk".to_string(), count),
                 Err(e) => return HermesToolResult::err("patch", e),
             }
-        }
-        (cur, last_strat, applied)
-    } else {
-        let old_text = args
-            .get("old_text")
-            .or_else(|| args.get("search"))
-            .and_then(|v| v.as_str());
-        let new_text = args
-            .get("new_text")
-            .or_else(|| args.get("replace"))
-            .and_then(|v| v.as_str());
-        let (Some(old_t), Some(new_t)) = (old_text, new_text) else {
-            return HermesToolResult::err(
-                "patch",
-                "Provide either ('old_text', 'new_text'), 'edits', or 'patch' hunks",
-            );
+        } else if let Some(edits) = args.get("edits").and_then(|v| v.as_array()) {
+            let mut cur = original.clone();
+            let mut applied = 0usize;
+            let mut last_strat = "exact".to_string();
+            for edit in edits {
+                let old_t = edit
+                    .get("old_text")
+                    .or_else(|| edit.get("search"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let new_t = edit
+                    .get("new_text")
+                    .or_else(|| edit.get("replace"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                match apply_fuzzy_search_replace(&cur, old_t, new_t, replace_all) {
+                    Ok((next, strat)) => {
+                        cur = next;
+                        last_strat = strat;
+                        applied += 1;
+                    }
+                    Err(e) => return HermesToolResult::err("patch", e),
+                }
+            }
+            (cur, last_strat, applied)
+        } else {
+            let old_text = args
+                .get("old_text")
+                .or_else(|| args.get("search"))
+                .and_then(|v| v.as_str());
+            let new_text = args
+                .get("new_text")
+                .or_else(|| args.get("replace"))
+                .and_then(|v| v.as_str());
+            let (Some(old_t), Some(new_t)) = (old_text, new_text) else {
+                return HermesToolResult::err(
+                    "patch",
+                    "Provide either ('old_text', 'new_text'), 'edits', or 'patch' hunks",
+                );
+            };
+            match apply_fuzzy_search_replace(&original, old_t, new_t, replace_all) {
+                Ok((out, strat)) => (out, strat, 1),
+                Err(e) => return HermesToolResult::err("patch", e),
+            }
         };
-        match apply_fuzzy_search_replace(&original, old_t, new_t, replace_all) {
-            Ok((out, strat)) => (out, strat, 1),
-            Err(e) => return HermesToolResult::err("patch", e),
-        }
-    };
 
     if let Err(e) = snapshot_and_record(&resolved, ctx).await {
         return HermesToolResult::err("patch", e);
@@ -733,7 +743,11 @@ pub fn apply_fuzzy_search_replace(
     }
 
     // Line-oriented fuzzy passes
-    let newline = if content.contains("\r\n") { "\r\n" } else { "\n" };
+    let newline = if content.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
     let had_trailing_nl = content.ends_with('\n');
     let content_lines: Vec<&str> = content.lines().collect();
     let search_lines: Vec<&str> = search.lines().collect();
@@ -745,7 +759,9 @@ pub fn apply_fuzzy_search_replace(
     let passes: [(&str, LineNormFn); 3] = [
         ("line_trimmed", |s: &str| s.trim().to_string()),
         ("whitespace_normalized", normalize_ws_line),
-        ("unicode_normalized", |s: &str| normalize_unicode_line(&normalize_ws_line(s))),
+        ("unicode_normalized", |s: &str| {
+            normalize_unicode_line(&normalize_ws_line(s))
+        }),
     ];
 
     for (strat_name, norm_fn) in passes {
@@ -791,7 +807,11 @@ pub fn apply_fuzzy_search_replace(
                     .collect();
 
                 for (r_idx, r_line) in replace_lines.iter().enumerate() {
-                    if r_idx == 0 && search_first_indent.is_empty() && !matched_indent.is_empty() && !r_line.starts_with(&matched_indent) {
+                    if r_idx == 0
+                        && search_first_indent.is_empty()
+                        && !matched_indent.is_empty()
+                        && !r_line.starts_with(&matched_indent)
+                    {
                         result_lines.push(format!("{matched_indent}{}", r_line.trim_start()));
                     } else {
                         result_lines.push((*r_line).to_string());
@@ -856,7 +876,9 @@ pub fn apply_v4a_or_unified_patch(
             in_hunk = true;
             continue;
         }
-        if !in_hunk && (raw_line.starts_with(' ') || raw_line.starts_with('-') || raw_line.starts_with('+')) {
+        if !in_hunk
+            && (raw_line.starts_with(' ') || raw_line.starts_with('-') || raw_line.starts_with('+'))
+        {
             in_hunk = true;
         }
         if !in_hunk {
@@ -942,14 +964,13 @@ fn tool_search_files(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
                 .unwrap_or(&file)
                 .to_string_lossy()
                 .replace('\\', "/");
-            let file_name = file
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("");
-            let glob_ok = glob_pat.is_none_or(|g| glob_matches(g, &rel) || glob_matches(g, file_name));
+            let file_name = file.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let glob_ok =
+                glob_pat.is_none_or(|g| glob_matches(g, &rel) || glob_matches(g, file_name));
             let query_ok = query.is_empty()
                 || if case_insensitive {
-                    rel.to_ascii_lowercase().contains(&query.to_ascii_lowercase())
+                    rel.to_ascii_lowercase()
+                        .contains(&query.to_ascii_lowercase())
                 } else {
                     rel.contains(query)
                 };
@@ -1020,7 +1041,14 @@ fn tool_search_files(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
     } else {
         matches
             .iter()
-            .map(|m| format!("{}:{}: {}", m["file"].as_str().unwrap_or(""), m["line"], m["text"].as_str().unwrap_or("")))
+            .map(|m| {
+                format!(
+                    "{}:{}: {}",
+                    m["file"].as_str().unwrap_or(""),
+                    m["line"],
+                    m["text"].as_str().unwrap_or("")
+                )
+            })
             .collect::<Vec<_>>()
             .join("\n")
     };
@@ -1109,7 +1137,10 @@ pub fn glob_matches(pattern: &str, text: &str) -> bool {
             }
         }
     }
-    glob_match_chars(&pat.chars().collect::<Vec<_>>(), &text.chars().collect::<Vec<_>>())
+    glob_match_chars(
+        &pat.chars().collect::<Vec<_>>(),
+        &text.chars().collect::<Vec<_>>(),
+    )
 }
 
 fn glob_match_chars(p: &[char], s: &[char]) -> bool {
@@ -1158,7 +1189,10 @@ enum RegexMatcher {
     Digit,
     Word,
     Space,
-    Class { ranges: Vec<(char, char)>, negated: bool },
+    Class {
+        ranges: Vec<(char, char)>,
+        negated: bool,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -1233,7 +1267,8 @@ impl MiniRegex {
     fn is_match_checked(&self, line: &str) -> (bool, bool) {
         if let Some(lit) = &self.literal_fallback {
             let hit = if self.case_insensitive {
-                line.to_ascii_lowercase().contains(&lit.to_ascii_lowercase())
+                line.to_ascii_lowercase()
+                    .contains(&lit.to_ascii_lowercase())
             } else {
                 line.contains(lit)
             };
@@ -1281,7 +1316,11 @@ impl MiniRegex {
 }
 
 fn split_top_level_alternation(p: &str) -> Vec<String> {
-    let trimmed = if p.starts_with('(') && p.ends_with(')') && p.matches('(').count() == 1 && p.matches(')').count() == 1 {
+    let trimmed = if p.starts_with('(')
+        && p.ends_with(')')
+        && p.matches('(').count() == 1
+        && p.matches(')').count() == 1
+    {
         &p[1..p.len() - 1]
     } else {
         p
@@ -1508,7 +1547,15 @@ fn tool_list_dir(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
 
     let mut entries = Vec::new();
     let mut visited = HashSet::new();
-    list_dir_walk(&resolved, &resolved, 0, max_depth, include_hidden, &mut visited, &mut entries);
+    list_dir_walk(
+        &resolved,
+        &resolved,
+        0,
+        max_depth,
+        include_hidden,
+        &mut visited,
+        &mut entries,
+    );
 
     let lines: Vec<String> = entries
         .iter()
@@ -1580,7 +1627,15 @@ fn list_dir_walk(
             "bytes": size,
         }));
         if is_dir && depth + 1 < max_depth {
-            list_dir_walk(root, &path, depth + 1, max_depth, include_hidden, visited, out);
+            list_dir_walk(
+                root,
+                &path,
+                depth + 1,
+                max_depth,
+                include_hidden,
+                visited,
+                out,
+            );
         }
     }
 }
@@ -1662,7 +1717,9 @@ fn tool_todo_write(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
     let Ok(mut store) = ctx.todos.lock() else {
         return HermesToolResult::err("todo_write", "TodoStore lock poisoned");
     };
-    store.by_session.insert(ctx.session_id.clone(), items.clone());
+    store
+        .by_session
+        .insert(ctx.session_id.clone(), items.clone());
 
     HermesToolResult::ok(
         "todo_write",
@@ -1685,7 +1742,14 @@ fn tool_todo_read(ctx: &HermesToolContext) -> HermesToolResult {
     } else {
         items
             .iter()
-            .map(|t| format!("- [{}] ({}) {}", format!("{:?}", t.status).to_lowercase(), t.id, t.content))
+            .map(|t| {
+                format!(
+                    "- [{}] ({}) {}",
+                    format!("{:?}", t.status).to_lowercase(),
+                    t.id,
+                    t.content
+                )
+            })
             .collect::<Vec<_>>()
             .join("\n")
     };
@@ -1753,7 +1817,11 @@ fn tool_plan_create(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
 
     HermesToolResult::ok(
         "plan_create",
-        format!("Created plan '{}' with {} step(s)", plan.title, plan.steps.len()),
+        format!(
+            "Created plan '{}' with {} step(s)",
+            plan.title,
+            plan.steps.len()
+        ),
         Some(serde_json::to_value(&plan).unwrap_or_default()),
     )
 }

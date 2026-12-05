@@ -1,15 +1,15 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::task::JoinSet;
 
 use crate::acp::{SubagentLifecycleStatus, SubagentLineage};
 use crate::computer::{
-    redact_cloud_secrets, AgentCloudServerConfigInput, AgentComputerExecInput,
-    AgentComputerExecOutput, ComputerCloudProvider, CuaAction, CuaExecutor,
-    CUA_BACKEND_UNAVAILABLE_ERR,
+    AgentCloudServerConfigInput, AgentComputerExecInput, AgentComputerExecOutput,
+    CUA_BACKEND_UNAVAILABLE_ERR, ComputerCloudProvider, CuaAction, CuaExecutor,
+    redact_cloud_secrets,
 };
 use crate::mcp::{ToolPermissionDock, ToolPermissionRequest, ToolRiskLevel};
 use crate::talk::TalkSessionState;
@@ -20,7 +20,7 @@ use mahayana_host_runtime::agents::agent_messaging::{
 };
 
 use super::security::{
-    compute_content_sha256, scan_content_for_injection, ApprovalMode, AutoReviewVerdict,
+    ApprovalMode, AutoReviewVerdict, compute_content_sha256, scan_content_for_injection,
 };
 use super::toolsets::{
     HermesInlineButton, HermesToolContext, HermesToolResult, HermesUiAction,
@@ -624,7 +624,9 @@ async fn tool_delegate_task(args: Value, ctx: &HermesToolContext) -> HermesToolR
             max_depth,
             synthesized
         ),
-        Some(json!({"count": all_outcomes.len(), "depth": ctx.caller_depth + 1, "max_depth": max_depth, "max_concurrent": max_concurrent, "outcomes": all_outcomes, })),
+        Some(
+            json!({"count": all_outcomes.len(), "depth": ctx.caller_depth + 1, "max_depth": max_depth, "max_concurrent": max_concurrent, "outcomes": all_outcomes, }),
+        ),
     );
     if !all_ok {
         res.success = false;
@@ -746,8 +748,14 @@ async fn tool_cronjob_manage(args: Value, ctx: &HermesToolContext) -> HermesTool
             let job = LocalCronJob {
                 routine,
                 prompt,
-                target_chat_id: args.get("target_chat_id").and_then(|v| v.as_i64()).or(ctx.chat_id),
-                model: args.get("model").and_then(|v| v.as_str()).map(ToString::to_string),
+                target_chat_id: args
+                    .get("target_chat_id")
+                    .and_then(|v| v.as_i64())
+                    .or(ctx.chat_id),
+                model: args
+                    .get("model")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string),
             };
             store.cron_jobs.insert(id.clone(), job.clone());
             HermesToolResult::ok(
@@ -770,7 +778,10 @@ async fn tool_cronjob_manage(args: Value, ctx: &HermesToolContext) -> HermesTool
                 return HermesToolResult::err("cronjob_manage", "Missing required 'id'");
             };
             let Some(job) = store.cron_jobs.get(id) else {
-                return HermesToolResult::err("cronjob_manage", format!("Cron job '{id}' not found"));
+                return HermesToolResult::err(
+                    "cronjob_manage",
+                    format!("Cron job '{id}' not found"),
+                );
             };
             if action == "preview" {
                 let summary = job.routine.preview_next_7_days(Utc::now());
@@ -784,7 +795,8 @@ async fn tool_cronjob_manage(args: Value, ctx: &HermesToolContext) -> HermesTool
             if action == "history" {
                 return HermesToolResult::ok(
                     "cronjob_manage",
-                    serde_json::to_string_pretty(&job.routine.execution_records).unwrap_or_default(),
+                    serde_json::to_string_pretty(&job.routine.execution_records)
+                        .unwrap_or_default(),
                     Some(json!({ "id": id, "history": job.routine.execution_records })),
                 );
             }
@@ -799,7 +811,10 @@ async fn tool_cronjob_manage(args: Value, ctx: &HermesToolContext) -> HermesTool
                 return HermesToolResult::err("cronjob_manage", "Missing required 'id'");
             };
             let Some(job) = store.cron_jobs.get_mut(id) else {
-                return HermesToolResult::err("cronjob_manage", format!("Cron job '{id}' not found"));
+                return HermesToolResult::err(
+                    "cronjob_manage",
+                    format!("Cron job '{id}' not found"),
+                );
             };
             let enabled = action == "resume";
             job.routine.toggle_enabled(enabled);
@@ -815,7 +830,10 @@ async fn tool_cronjob_manage(args: Value, ctx: &HermesToolContext) -> HermesTool
             };
             let removed = store.cron_jobs.remove(id);
             if removed.is_none() {
-                return HermesToolResult::err("cronjob_manage", format!("Cron job '{id}' not found"));
+                return HermesToolResult::err(
+                    "cronjob_manage",
+                    format!("Cron job '{id}' not found"),
+                );
             }
             HermesToolResult::ok(
                 "cronjob_manage",
@@ -828,7 +846,10 @@ async fn tool_cronjob_manage(args: Value, ctx: &HermesToolContext) -> HermesTool
                 return HermesToolResult::err("cronjob_manage", "Missing required 'id'");
             };
             let Some(job) = store.cron_jobs.get_mut(id) else {
-                return HermesToolResult::err("cronjob_manage", format!("Cron job '{id}' not found"));
+                return HermesToolResult::err(
+                    "cronjob_manage",
+                    format!("Cron job '{id}' not found"),
+                );
             };
             let now = Utc::now();
             let rec = CronExecutionRecord {
@@ -846,7 +867,10 @@ async fn tool_cronjob_manage(args: Value, ctx: &HermesToolContext) -> HermesTool
                 Some(serde_json::to_value(&rec).unwrap_or_default()),
             )
         }
-        _ => HermesToolResult::err("cronjob_manage", format!("Unsupported cron action '{action}'")),
+        _ => HermesToolResult::err(
+            "cronjob_manage",
+            format!("Unsupported cron action '{action}'"),
+        ),
     }
 }
 
@@ -881,13 +905,22 @@ async fn tool_kanban(name: &str, args: Value, ctx: &HermesToolContext) -> Hermes
             )
         }
         "kanban_create_board" => {
-            let Some(b_name) = args.get("name").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
+            let Some(b_name) = args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
                 return HermesToolResult::err(name, "Missing required 'name'");
             };
             let cols: Vec<String> = args
                 .get("columns")
                 .and_then(|v| v.as_array())
-                .map(|a| a.iter().filter_map(|x| x.as_str().map(ToString::to_string)).collect())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(ToString::to_string))
+                        .collect()
+                })
                 .filter(|v: &Vec<String>| !v.is_empty())
                 .unwrap_or_else(|| {
                     vec![
@@ -901,7 +934,11 @@ async fn tool_kanban(name: &str, args: Value, ctx: &HermesToolContext) -> Hermes
             let board = KanbanBoard {
                 id: format!("board_{}", uuid::Uuid::new_v4().simple()),
                 name: b_name.to_string(),
-                description: args.get("description").and_then(|v| v.as_str()).unwrap_or("").into(),
+                description: args
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .into(),
                 columns: cols,
                 created_at: Utc::now(),
             };
@@ -960,7 +997,11 @@ async fn tool_kanban(name: &str, args: Value, ctx: &HermesToolContext) -> Hermes
             let labels = args
                 .get("labels")
                 .and_then(|v| v.as_array())
-                .map(|a| a.iter().filter_map(|x| x.as_str().map(ToString::to_string)).collect())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(ToString::to_string))
+                        .collect()
+                })
                 .unwrap_or_default();
             let now = Utc::now();
             let card = KanbanCard {
@@ -969,10 +1010,21 @@ async fn tool_kanban(name: &str, args: Value, ctx: &HermesToolContext) -> Hermes
                 column,
                 position: pos,
                 title: title.to_string(),
-                description: args.get("description").and_then(|v| v.as_str()).unwrap_or("").into(),
-                priority: args.get("priority").and_then(|v| v.as_str()).unwrap_or("medium").into(),
+                description: args
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .into(),
+                priority: args
+                    .get("priority")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("medium")
+                    .into(),
                 labels,
-                assignee: args.get("assignee").and_then(|v| v.as_str()).map(ToString::to_string),
+                assignee: args
+                    .get("assignee")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string),
                 comments: Vec::new(),
                 checklists: Vec::new(),
                 created_at: now,
@@ -981,7 +1033,10 @@ async fn tool_kanban(name: &str, args: Value, ctx: &HermesToolContext) -> Hermes
             store.cards.insert(card.id.clone(), card.clone());
             HermesToolResult::ok(
                 name,
-                format!("Created card '{}' ({}) in '{}'", card.title, card.id, card.column),
+                format!(
+                    "Created card '{}' ({}) in '{}'",
+                    card.title, card.id, card.column
+                ),
                 Some(serde_json::to_value(&card).unwrap_or_default()),
             )
         }
@@ -1015,7 +1070,10 @@ async fn tool_kanban(name: &str, args: Value, ctx: &HermesToolContext) -> Hermes
                 card.priority = p.to_string();
             }
             if let Some(arr) = args.get("labels").and_then(|v| v.as_array()) {
-                card.labels = arr.iter().filter_map(|x| x.as_str().map(ToString::to_string)).collect();
+                card.labels = arr
+                    .iter()
+                    .filter_map(|x| x.as_str().map(ToString::to_string))
+                    .collect();
             }
             card.updated_at = Utc::now();
             HermesToolResult::ok(
@@ -1083,7 +1141,10 @@ async fn tool_kanban(name: &str, args: Value, ctx: &HermesToolContext) -> Hermes
             let Some(body) = args.get("body").and_then(|v| v.as_str()) else {
                 return HermesToolResult::err(name, "Missing required 'body'");
             };
-            let author = args.get("author").and_then(|v| v.as_str()).unwrap_or("hermes");
+            let author = args
+                .get("author")
+                .and_then(|v| v.as_str())
+                .unwrap_or("hermes");
             let Some(card) = store.cards.get_mut(card_id) else {
                 return HermesToolResult::err(name, format!("Card '{card_id}' not found"));
             };
@@ -1146,7 +1207,10 @@ async fn tool_kanban(name: &str, args: Value, ctx: &HermesToolContext) -> Hermes
             card.updated_at = Utc::now();
             HermesToolResult::ok(
                 name,
-                format!("Added checklist '{}' ({}) to card '{card_id}'", checklist.title, checklist.id),
+                format!(
+                    "Added checklist '{}' ({}) to card '{card_id}'",
+                    checklist.title, checklist.id
+                ),
                 Some(serde_json::to_value(&checklist).unwrap_or_default()),
             )
         }
@@ -1170,13 +1234,19 @@ async fn tool_kanban(name: &str, args: Value, ctx: &HermesToolContext) -> Hermes
                 return HermesToolResult::err(name, "Checklist not found on card");
             };
             let Some(item) = checklist.items.get_mut(item_index) else {
-                return HermesToolResult::err(name, format!("Checklist item index {item_index} out of range"));
+                return HermesToolResult::err(
+                    name,
+                    format!("Checklist item index {item_index} out of range"),
+                );
             };
             item.checked = explicit_checked.unwrap_or(!item.checked);
             card.updated_at = Utc::now();
             HermesToolResult::ok(
                 name,
-                format!("Checklist item [{}] '{}' checked={}", item_index, item.text, item.checked),
+                format!(
+                    "Checklist item [{}] '{}' checked={}",
+                    item_index, item.text, item.checked
+                ),
                 Some(serde_json::to_value(checklist).unwrap_or_default()),
             )
         }
@@ -1225,7 +1295,11 @@ async fn tool_clarify(args: Value, ctx: &HermesToolContext) -> HermesToolResult 
     let options: Vec<String> = args
         .get("options")
         .and_then(|v| v.as_array())
-        .map(|a| a.iter().filter_map(|x| x.as_str().map(ToString::to_string)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(ToString::to_string))
+                .collect()
+        })
         .unwrap_or_default();
     let allow_free_text = args
         .get("allow_free_text")
@@ -1351,7 +1425,9 @@ async fn tool_computer_use(args: Value, ctx: &HermesToolContext) -> HermesToolRe
                     ),
                     Some(serde_json::to_value(&lease).unwrap_or_default()),
                 ),
-                None => HermesToolResult::err("computer_use", "Failed to acquire ComputerControlLease"),
+                None => {
+                    HermesToolResult::err("computer_use", "Failed to acquire ComputerControlLease")
+                }
             }
         }
         "release_lease" => {
@@ -1378,7 +1454,9 @@ async fn tool_computer_use(args: Value, ctx: &HermesToolContext) -> HermesToolRe
             let generation = broker.emergency_takeover();
             HermesToolResult::ok(
                 "computer_use",
-                format!("Emergency human takeover triggered; bumped generation fence to {generation}"),
+                format!(
+                    "Emergency human takeover triggered; bumped generation fence to {generation}"
+                ),
                 Some(json!({ "generation": generation, "active": false })),
             )
         }
@@ -1400,17 +1478,29 @@ async fn tool_computer_use(args: Value, ctx: &HermesToolContext) -> HermesToolRe
                 "click" => CuaAction::Click {
                     x: args.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
                     y: args.get("y").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
-                    button: args.get("button").and_then(|v| v.as_str()).unwrap_or("left").into(),
+                    button: args
+                        .get("button")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("left")
+                        .into(),
                 },
                 "move_cursor" => CuaAction::MoveCursor {
                     x: args.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
                     y: args.get("y").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
                 },
                 "key_press" => CuaAction::KeyPress {
-                    key: args.get("key").and_then(|v| v.as_str()).unwrap_or("Return").into(),
+                    key: args
+                        .get("key")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Return")
+                        .into(),
                 },
                 "type_string" => CuaAction::TypeString {
-                    text: args.get("text").and_then(|v| v.as_str()).unwrap_or("").into(),
+                    text: args
+                        .get("text")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .into(),
                 },
                 "screenshot" => CuaAction::TakeScreenshot,
                 "wait" => CuaAction::Wait {
@@ -1421,7 +1511,10 @@ async fn tool_computer_use(args: Value, ctx: &HermesToolContext) -> HermesToolRe
 
             let (lease, generation) = {
                 let Ok(broker) = ctx.computer_broker.lock() else {
-                    return HermesToolResult::err("computer_use", "ComputerLeaseBroker lock poisoned");
+                    return HermesToolResult::err(
+                        "computer_use",
+                        "ComputerLeaseBroker lock poisoned",
+                    );
                 };
                 let Some(lease) = broker.active_lease().cloned() else {
                     return HermesToolResult::err(
@@ -1453,7 +1546,8 @@ async fn tool_computer_use(args: Value, ctx: &HermesToolContext) -> HermesToolRe
                 } else {
                     match provider.list_computers(user_id, bot_id).await {
                         Ok(nodes) => {
-                            let bound_online = nodes.iter().find(|n| n.online && n.bound_to_this_bot);
+                            let bound_online =
+                                nodes.iter().find(|n| n.online && n.bound_to_this_bot);
                             let single_online = {
                                 let online: Vec<_> = nodes.iter().filter(|n| n.online).collect();
                                 (online.len() == 1).then(|| online[0])
@@ -1521,13 +1615,18 @@ async fn tool_computer_use(args: Value, ctx: &HermesToolContext) -> HermesToolRe
                     HermesToolResult::ok(
                         "computer_use",
                         msg,
-                        Some(json!({"generation": generation, "lease_id": lease.lease_id, "protocol_action": proto, })),
+                        Some(
+                            json!({"generation": generation, "lease_id": lease.lease_id, "protocol_action": proto, }),
+                        ),
                     )
                 }
                 Err(e) => HermesToolResult::err("computer_use", e.to_string()),
             }
         }
-        other => HermesToolResult::err("computer_use", format!("Unknown computer_use action '{other}'")),
+        other => HermesToolResult::err(
+            "computer_use",
+            format!("Unknown computer_use action '{other}'"),
+        ),
     }
 }
 
@@ -1554,10 +1653,14 @@ fn require_computer_provider_and_user(
 async fn tool_computer_list(ctx: &HermesToolContext) -> HermesToolResult {
     let Some(provider) = ctx.computer_provider.as_ref().map(Arc::clone) else {
         let lease = tool_computer_use(json!({ "action": "lease_status" }), ctx).await;
-        let payload = json!({"fallback": "lease_status", "computers": [], "lease": lease.structured, });
+        let payload =
+            json!({"fallback": "lease_status", "computers": [], "lease": lease.structured, });
         return HermesToolResult::ok(
             "computer_list",
-            format!("ComputerCloudProvider unavailable; fallback lease status: {}", lease.output),
+            format!(
+                "ComputerCloudProvider unavailable; fallback lease status: {}",
+                lease.output
+            ),
             Some(payload),
         );
     };
@@ -1580,7 +1683,8 @@ async fn tool_computer_list(ctx: &HermesToolContext) -> HermesToolResult {
 }
 
 async fn tool_computer_bind(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
-    let (provider, user_id, bot_id) = match require_computer_provider_and_user("computer_bind", ctx) {
+    let (provider, user_id, bot_id) = match require_computer_provider_and_user("computer_bind", ctx)
+    {
         Ok(v) => v,
         Err(err_res) => return err_res,
     };
@@ -1746,7 +1850,11 @@ async fn tool_computer_configure_cloud(args: Value, ctx: &HermesToolContext) -> 
     match provider.configure_cloud_server(user_id, bot_id, cfg).await {
         Ok(node) => {
             let payload = json!({"node": node, "node_id": node.node_id, "display_name": node.display_name, "host": node.host, "online": node.online, "bound_to_this_bot": node.bound_to_this_bot, "run_policy": node.run_policy, "secret_redacted": true, });
-            HermesToolResult::ok("computer_configure_cloud", payload.to_string(), Some(payload))
+            HermesToolResult::ok(
+                "computer_configure_cloud",
+                payload.to_string(),
+                Some(payload),
+            )
         }
         Err(err) => HermesToolResult::err(
             "computer_configure_cloud",
@@ -1756,7 +1864,8 @@ async fn tool_computer_configure_cloud(args: Value, ctx: &HermesToolContext) -> 
 }
 
 async fn tool_computer_exec(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
-    let (provider, user_id, bot_id) = match require_computer_provider_and_user("computer_exec", ctx) {
+    let (provider, user_id, bot_id) = match require_computer_provider_and_user("computer_exec", ctx)
+    {
         Ok(v) => v,
         Err(err_res) => return err_res,
     };
@@ -1797,7 +1906,8 @@ async fn tool_computer_exec(args: Value, ctx: &HermesToolContext) -> HermesToolR
 }
 
 async fn tool_computer_file(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
-    let (provider, user_id, bot_id) = match require_computer_provider_and_user("computer_file", ctx) {
+    let (provider, user_id, bot_id) = match require_computer_provider_and_user("computer_file", ctx)
+    {
         Ok(v) => v,
         Err(err_res) => return err_res,
     };
@@ -1938,7 +2048,9 @@ async fn tool_computer_screen(args: Value, ctx: &HermesToolContext) -> HermesToo
 
     match provider.execute_on_computer(user_id, req).await {
         Ok(out) => exec_output_to_tool_result("computer_screen", out),
-        Err(err) => HermesToolResult::err("computer_screen", redact_cloud_secrets(&err.to_string())),
+        Err(err) => {
+            HermesToolResult::err("computer_screen", redact_cloud_secrets(&err.to_string()))
+        }
     }
 }
 
@@ -2003,7 +2115,12 @@ fn tool_voice_session(args: Value, ctx: &HermesToolContext) -> HermesToolResult 
         "close" => {
             talk.close();
         }
-        other => return HermesToolResult::err("voice_session", format!("Unknown voice action '{other}'")),
+        other => {
+            return HermesToolResult::err(
+                "voice_session",
+                format!("Unknown voice action '{other}'"),
+            );
+        }
     }
     HermesToolResult::ok(
         "voice_session",
@@ -2014,7 +2131,9 @@ fn tool_voice_session(args: Value, ctx: &HermesToolContext) -> HermesToolResult 
             talk.generation,
             talk.buffered_chunks_count()
         ),
-        Some(json!({"session_id": talk.session_id, "state": talk.state, "generation": talk.generation, "signal_seq": talk.signal_seq, "buffered_chunks": talk.buffered_chunks_count(), })),
+        Some(
+            json!({"session_id": talk.session_id, "state": talk.state, "generation": talk.generation, "signal_seq": talk.signal_seq, "buffered_chunks": talk.buffered_chunks_count(), }),
+        ),
     )
 }
 
@@ -2112,7 +2231,9 @@ fn classify_connector_error(err_msg: &str) -> Option<ClassifiedConnectorIssue> {
     None
 }
 
-fn canonical_native_connector_display(slug: &str) -> Option<(&'static str, &'static str, &'static str)> {
+fn canonical_native_connector_display(
+    slug: &str,
+) -> Option<(&'static str, &'static str, &'static str)> {
     match slug.trim().to_ascii_lowercase().as_str() {
         "github" => Some(("connector:github", "github", "GitHub")),
         "slack" => Some(("connector:slack", "slack", "Slack")),
@@ -2135,7 +2256,8 @@ fn resolve_connector_identity(
     let stripped = q.strip_prefix("connector:").unwrap_or(q);
     if let Some(integ) = bridged.iter().find(|i| {
         i.app_id.eq_ignore_ascii_case(q)
-            || i.app_id.eq_ignore_ascii_case(&format!("connector:{stripped}"))
+            || i.app_id
+                .eq_ignore_ascii_case(&format!("connector:{stripped}"))
             || i.provider.eq_ignore_ascii_case(q)
             || i.provider.eq_ignore_ascii_case(stripped)
             || i.name.eq_ignore_ascii_case(q)
@@ -2148,12 +2270,7 @@ fn resolve_connector_identity(
         );
     }
     if let Some((app_id, cid, name)) = canonical_native_connector_display(stripped) {
-        return (
-            app_id.to_string(),
-            cid.to_string(),
-            name.to_string(),
-            None,
-        );
+        return (app_id.to_string(), cid.to_string(), name.to_string(), None);
     }
     let clean_slug = stripped.to_ascii_lowercase();
     let app_id = if q.contains(':') {
@@ -2369,7 +2486,9 @@ async fn tool_manage_connections(args: Value, ctx: &HermesToolContext) -> Hermes
                 HermesToolResult::ok(
                     "manage_connections",
                     serde_json::to_string(&list).unwrap_or_default(),
-                    Some(json!({"count": list.len(), "unhealthy_count": issues.len(), "issues": issues, "connections": list, })),
+                    Some(
+                        json!({"count": list.len(), "unhealthy_count": issues.len(), "issues": issues, "connections": list, }),
+                    ),
                 )
             }
             "diagnose" => {
@@ -2386,7 +2505,9 @@ async fn tool_manage_connections(args: Value, ctx: &HermesToolContext) -> Hermes
                     if let Some(q) = filter_name {
                         let stripped = q.strip_prefix("connector:").unwrap_or(q);
                         let is_hit = integ.app_id.eq_ignore_ascii_case(q)
-                            || integ.app_id.eq_ignore_ascii_case(&format!("connector:{stripped}"))
+                            || integ
+                                .app_id
+                                .eq_ignore_ascii_case(&format!("connector:{stripped}"))
                             || integ.provider.eq_ignore_ascii_case(q)
                             || integ.provider.eq_ignore_ascii_case(stripped)
                             || integ.name.eq_ignore_ascii_case(q);
@@ -2479,17 +2600,24 @@ async fn tool_manage_connections(args: Value, ctx: &HermesToolContext) -> Hermes
                         Some(serde_json::to_value(entry).unwrap_or_default()),
                     )
                 } else {
-                    HermesToolResult::err("manage_connections", format!("Connection '{name}' not found"))
+                    HermesToolResult::err(
+                        "manage_connections",
+                        format!("Connection '{name}' not found"),
+                    )
                 }
             }
             "test" => {
                 let Some(name) = args.get("name").and_then(|v| v.as_str()) else {
                     return HermesToolResult::err("manage_connections", "Missing required 'name'");
                 };
-                let stripped = name.trim().strip_prefix("connector:").unwrap_or(name.trim());
+                let stripped = name
+                    .trim()
+                    .strip_prefix("connector:")
+                    .unwrap_or(name.trim());
                 if let Some(integ) = bridged_integrations.iter().find(|i| {
                     i.app_id.eq_ignore_ascii_case(name)
-                        || i.app_id.eq_ignore_ascii_case(&format!("connector:{stripped}"))
+                        || i.app_id
+                            .eq_ignore_ascii_case(&format!("connector:{stripped}"))
                         || i.provider.eq_ignore_ascii_case(name)
                         || i.provider.eq_ignore_ascii_case(stripped)
                         || i.name.eq_ignore_ascii_case(name)
@@ -2507,7 +2635,10 @@ async fn tool_manage_connections(args: Value, ctx: &HermesToolContext) -> Hermes
                             integ.name,
                             integ.health_state,
                             integ.requires_reauth,
-                            integ.last_error.as_deref().unwrap_or("re-authorization required")
+                            integ
+                                .last_error
+                                .as_deref()
+                                .unwrap_or("re-authorization required")
                         )
                     };
                     HermesToolResult::ok(
@@ -2535,17 +2666,24 @@ async fn tool_manage_connections(args: Value, ctx: &HermesToolContext) -> Hermes
                         Some(json!({ "name": name, "healthy": healthy, "connection": entry })),
                     )
                 } else {
-                    HermesToolResult::err("manage_connections", format!("Connection '{name}' not found"))
+                    HermesToolResult::err(
+                        "manage_connections",
+                        format!("Connection '{name}' not found"),
+                    )
                 }
             }
             "get" => {
                 let Some(name) = args.get("name").and_then(|v| v.as_str()) else {
                     return HermesToolResult::err("manage_connections", "Missing required 'name'");
                 };
-                let stripped = name.trim().strip_prefix("connector:").unwrap_or(name.trim());
+                let stripped = name
+                    .trim()
+                    .strip_prefix("connector:")
+                    .unwrap_or(name.trim());
                 if let Some(integ) = bridged_integrations.iter().find(|i| {
                     i.app_id.eq_ignore_ascii_case(name)
-                        || i.app_id.eq_ignore_ascii_case(&format!("connector:{stripped}"))
+                        || i.app_id
+                            .eq_ignore_ascii_case(&format!("connector:{stripped}"))
                         || i.provider.eq_ignore_ascii_case(name)
                         || i.provider.eq_ignore_ascii_case(stripped)
                         || i.name.eq_ignore_ascii_case(name)
@@ -2569,7 +2707,10 @@ async fn tool_manage_connections(args: Value, ctx: &HermesToolContext) -> Hermes
                     }
                 }
             }
-            _ => HermesToolResult::err("manage_connections", format!("Unsupported action '{action}'")),
+            _ => HermesToolResult::err(
+                "manage_connections",
+                format!("Unsupported action '{action}'"),
+            ),
         }
     };
 
@@ -2577,7 +2718,8 @@ async fn tool_manage_connections(args: Value, ctx: &HermesToolContext) -> Hermes
         match bridge.connections_op(&args).await {
             Ok(val) => {
                 // When listing/diagnosing, preserve bridged Marketplace integrations & live issues.
-                if matches!(action.as_str(), "list" | "diagnose") && !bridged_integrations.is_empty()
+                if matches!(action.as_str(), "list" | "diagnose")
+                    && !bridged_integrations.is_empty()
                 {
                     return local_res;
                 }
@@ -2621,7 +2763,9 @@ fn tool_reasoning(name: &str, args: Value) -> HermesToolResult {
         } else {
             format!("Reasoning concluded: {conclusion}")
         },
-        Some(json!({"thought": thought, "steps": steps, "conclusion": conclusion, "confidence": args.get("confidence").cloned().unwrap_or(Value::Null), })),
+        Some(
+            json!({"thought": thought, "steps": steps, "conclusion": conclusion, "confidence": args.get("confidence").cloned().unwrap_or(Value::Null), }),
+        ),
     )
 }
 
@@ -2740,7 +2884,9 @@ async fn tool_mcp_call(args: Value, ctx: &HermesToolContext) -> HermesToolResult
                     ) {
                         return HermesToolResult::err(
                             "mcp_call",
-                            format!("Value-bound approval rejected for MCP tool '{tool_name}': {err}"),
+                            format!(
+                                "Value-bound approval rejected for MCP tool '{tool_name}': {err}"
+                            ),
                         );
                     }
                 } else {
@@ -2763,7 +2909,9 @@ async fn tool_mcp_call(args: Value, ctx: &HermesToolContext) -> HermesToolResult
                             "MCP tool '{tool_name}' requires user approval in ToolPermissionDock (request_id={req_id}, proposed_rule='{proposed_allow_rule}')"
                         ),
                     );
-                    res.structured = Some(json!({"approval_required": true, "request_id": req_id, "tool_name": tool_name, "risk_level": format!("{assessed:?}"), "proposed_allow_rule": proposed_allow_rule, }));
+                    res.structured = Some(
+                        json!({"approval_required": true, "request_id": req_id, "tool_name": tool_name, "risk_level": format!("{assessed:?}"), "proposed_allow_rule": proposed_allow_rule, }),
+                    );
                     return res;
                 }
             }
@@ -2871,7 +3019,9 @@ async fn tool_mcp_call(args: Value, ctx: &HermesToolContext) -> HermesToolResult
                     ));
                 }
                 let mut res = HermesToolResult::err("mcp_call", err_text);
-                res.structured = Some(json!({"connector_issue": {"app_id": app_id, "connector_id": connector_id, "connector_name": connector_name, "account_label": account_label, "issue_kind": issue.issue_kind.as_str(), "health_state": issue.health_state, "error_code": issue.error_code, "requires_reauth": issue.requires_reauth, "reason": e, "recovery_hint": issue.recovery_hint, "card_emitted": card_emitted, "card_id": card_id, }}));
+                res.structured = Some(
+                    json!({"connector_issue": {"app_id": app_id, "connector_id": connector_id, "connector_name": connector_name, "account_label": account_label, "issue_kind": issue.issue_kind.as_str(), "health_state": issue.health_state, "error_code": issue.error_code, "requires_reauth": issue.requires_reauth, "reason": e, "recovery_hint": issue.recovery_hint, "card_emitted": card_emitted, "card_id": card_id, }}),
+                );
                 return res;
             }
             HermesToolResult::err("mcp_call", e)
@@ -2963,7 +3113,8 @@ async fn tool_group_workspace_read(args: Value, ctx: &HermesToolContext) -> Herm
             )
         }
         Ok(None) => {
-            let payload = json!({"chat_id": chat_id, "key": key, "found": false, "entry": Value::Null, });
+            let payload =
+                json!({"chat_id": chat_id, "key": key, "found": false, "entry": Value::Null, });
             HermesToolResult::ok(
                 "group_workspace_read",
                 format!("Workspace key '{key}' not found in chat {chat_id}"),
@@ -2990,7 +3141,10 @@ async fn tool_group_workspace_write(args: Value, ctx: &HermesToolContext) -> Her
         return HermesToolResult::err("group_workspace_write", "Missing required 'key' parameter");
     };
     let Some(value) = args.get("value").cloned() else {
-        return HermesToolResult::err("group_workspace_write", "Missing required 'value' parameter");
+        return HermesToolResult::err(
+            "group_workspace_write",
+            "Missing required 'value' parameter",
+        );
     };
     let expected_revision = args.get("expected_revision").and_then(Value::as_u64);
     let chat_id = match resolve_group_workspace_chat_id("group_workspace_write", &args, ctx) {
@@ -3070,9 +3224,19 @@ async fn tool_memory(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
         };
     }
 
-    let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("read");
-    let target = args.get("target").and_then(|v| v.as_str()).unwrap_or("memory");
-    let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let action = args
+        .get("action")
+        .and_then(|v| v.as_str())
+        .unwrap_or("read");
+    let target = args
+        .get("target")
+        .and_then(|v| v.as_str())
+        .unwrap_or("memory");
+    let content = args
+        .get("content")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
     let old_text = args.get("old_text").and_then(|v| v.as_str()).unwrap_or("");
 
     let Ok(mut store) = ctx.agentic_store.lock() else {
@@ -3090,8 +3254,14 @@ async fn tool_memory(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
             let rendered = entries.join(MEMORY_ENTRY_DELIMITER);
             HermesToolResult::ok(
                 "memory",
-                if rendered.is_empty() { "(empty)".into() } else { rendered.clone() },
-                Some(json!({"target": target, "chars": rendered.chars().count(), "limit": limit, "entries": entries, })),
+                if rendered.is_empty() {
+                    "(empty)".into()
+                } else {
+                    rendered.clone()
+                },
+                Some(
+                    json!({"target": target, "chars": rendered.chars().count(), "limit": limit, "entries": entries, }),
+                ),
             )
         }
         "add" => {
@@ -3136,7 +3306,11 @@ async fn tool_memory(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
             }
         }
         "remove" => {
-            let needle = if old_text.is_empty() { content } else { old_text };
+            let needle = if old_text.is_empty() {
+                content
+            } else {
+                old_text
+            };
             let before = entries.len();
             entries.retain(|e| !e.contains(needle));
             let removed = before - entries.len();
@@ -3162,7 +3336,10 @@ async fn tool_skill_manage(args: Value, ctx: &HermesToolContext) -> HermesToolRe
         };
     }
 
-    let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("list");
+    let action = args
+        .get("action")
+        .and_then(|v| v.as_str())
+        .unwrap_or("list");
     let Ok(mut store) = ctx.agentic_store.lock() else {
         return HermesToolResult::err("skill_manage", "LocalAgenticStore lock poisoned");
     };
@@ -3198,11 +3375,18 @@ async fn tool_skill_manage(args: Value, ctx: &HermesToolContext) -> HermesToolRe
                 return HermesToolResult::err("skill_manage", "Missing 'name'");
             };
             let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
-            let desc = args.get("description").and_then(|v| v.as_str()).unwrap_or("");
+            let desc = args
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             let tags = args
                 .get("tags")
                 .and_then(|v| v.as_array())
-                .map(|a| a.iter().filter_map(|x| x.as_str().map(ToString::to_string)).collect())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(ToString::to_string))
+                        .collect()
+                })
                 .unwrap_or_default();
             let entry = LocalSkillEntry {
                 name: name.to_string(),
@@ -3272,7 +3456,10 @@ async fn tool_skill_manage(args: Value, ctx: &HermesToolContext) -> HermesToolRe
                 Some(serde_json::to_value(&scan).unwrap_or_default()),
             )
         }
-        other => HermesToolResult::err("skill_manage", format!("Unsupported skill action '{other}'")),
+        other => HermesToolResult::err(
+            "skill_manage",
+            format!("Unsupported skill action '{other}'"),
+        ),
     }
 }
 
@@ -3288,16 +3475,28 @@ async fn tool_honcho_profile(args: Value, ctx: &HermesToolContext) -> HermesTool
         };
     }
 
-    let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("profile");
-    let user_id = args.get("user_id").and_then(|v| v.as_str()).unwrap_or("default_user");
+    let action = args
+        .get("action")
+        .and_then(|v| v.as_str())
+        .unwrap_or("profile");
+    let user_id = args
+        .get("user_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("default_user");
     let Ok(mut store) = ctx.agentic_store.lock() else {
         return HermesToolResult::err("honcho_profile", "LocalAgenticStore lock poisoned");
     };
 
     match action {
         "record_observation" => {
-            let obs = args.get("observation").and_then(|v| v.as_str()).unwrap_or("");
-            let cat = args.get("category").and_then(|v| v.as_str()).unwrap_or("fact");
+            let obs = args
+                .get("observation")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let cat = args
+                .get("category")
+                .and_then(|v| v.as_str())
+                .unwrap_or("fact");
             if obs.trim().is_empty() {
                 return HermesToolResult::err("honcho_profile", "Missing 'observation'");
             }
@@ -3313,7 +3512,11 @@ async fn tool_honcho_profile(args: Value, ctx: &HermesToolContext) -> HermesTool
             )
         }
         "query" => {
-            let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
+            let q = args
+                .get("query")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
             let list: Vec<Value> = store
                 .honcho_observations
                 .get(user_id)
@@ -3346,7 +3549,9 @@ async fn tool_honcho_profile(args: Value, ctx: &HermesToolContext) -> HermesTool
                 Some(json!({ "user_id": user_id, "observation_count": obs.len() })),
             )
         }
-        other => HermesToolResult::err("honcho_profile", format!("Unsupported honcho action '{other}'")),
+        other => HermesToolResult::err(
+            "honcho_profile",
+            format!("Unsupported honcho action '{other}'"),
+        ),
     }
 }
-

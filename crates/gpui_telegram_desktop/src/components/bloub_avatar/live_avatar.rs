@@ -18,13 +18,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use fabushi_ui_specs::contracts::avatar::{
+    AvatarMood, AvatarStyle, BloubExpression, BloubShape, PlushState, bloub_avatar_profile,
+};
 use gpui::{
     AnyWindowHandle, App, AppContext, AsyncApp, Bounds, Corners, DispatchPhase, Div, EntityId,
     HitboxBehavior, MouseMoveEvent, ObjectFit, ParentElement, Pixels, RenderImage, Styled,
     StyledImage, Window, canvas, div, fill, img, point, px, rgb, size,
-};
-use fabushi_ui_specs::contracts::avatar::{
-    AvatarMood, AvatarStyle, BloubExpression, BloubShape, PlushState, bloub_avatar_profile,
 };
 use parking_lot::Mutex;
 
@@ -37,9 +37,9 @@ use super::clusters_and_editor::{
     compute_working_badge_layout,
 };
 use super::plush_felt::{
-    PlushCharacterId, PlushFeltRenderer, bloub_shape_to_engine,
-    cached_animated_plush_render_image, cached_static_plush_render_image,
-    composite_plush_rgba, plush_pixels, rgba_to_gpui_render_image, small_size_eye_scale,
+    PlushCharacterId, PlushFeltRenderer, bloub_shape_to_engine, cached_animated_plush_render_image,
+    cached_static_plush_render_image, composite_plush_rgba, plush_pixels,
+    rgba_to_gpui_render_image, small_size_eye_scale,
 };
 use super::silhouettes::{
     DEFAULT_PAPER, Silhouette, VIEW_BOX, bloub_shape_radii, silhouette_gpui_path,
@@ -64,8 +64,9 @@ struct ThrottledViewTick {
 }
 
 static AVATAR_CLOCK_EPOCH: OnceLock<Instant> = OnceLock::new();
-static THROTTLED_VIEW_TICKS: OnceLock<Mutex<HashMap<(AnyWindowHandle, EntityId), ThrottledViewTick>>> =
-    OnceLock::new();
+static THROTTLED_VIEW_TICKS: OnceLock<
+    Mutex<HashMap<(AnyWindowHandle, EntityId), ThrottledViewTick>>,
+> = OnceLock::new();
 static NEXT_THROTTLED_TICK_GEN: AtomicU64 = AtomicU64::new(1);
 
 #[inline]
@@ -149,8 +150,14 @@ pub(crate) fn schedule_throttled_window_frame(window: &Window, cx: &mut App, tar
 }
 
 #[inline]
-fn pointer_gaze_anim_active(follow_pointer: bool, last_pointer_move_sec: f64, now_sec: f64) -> bool {
-    follow_pointer && last_pointer_move_sec.is_finite() && (now_sec - last_pointer_move_sec) <= MORPH_SETTLE_SEC
+fn pointer_gaze_anim_active(
+    follow_pointer: bool,
+    last_pointer_move_sec: f64,
+    now_sec: f64,
+) -> bool {
+    follow_pointer
+        && last_pointer_move_sec.is_finite()
+        && (now_sec - last_pointer_move_sec) <= MORPH_SETTLE_SEC
 }
 
 #[inline]
@@ -319,8 +326,7 @@ impl LiveAvatarRegistry {
             .instances
             .iter()
             .filter(|(_, rt)| {
-                !rt.direct_hovered
-                    && (now_sec - rt.last_seen_sec) > STALE_LIVE_AVATAR_TTL_SEC
+                !rt.direct_hovered && (now_sec - rt.last_seen_sec) > STALE_LIVE_AVATAR_TTL_SEC
             })
             .map(|(k, _)| k.clone())
             .collect();
@@ -754,7 +760,9 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                                     rt.direct_hovered = is_over;
                                     needs_notify = true;
                                 }
-                                if move_follow_pointer && (win.is_window_active() || win.is_window_hovered()) {
+                                if move_follow_pointer
+                                    && (win.is_window_active() || win.is_window_hovered())
+                                {
                                     let vp = win.viewport_size();
                                     let cx_px = f32::from(move_bounds.center().x);
                                     let cy_px = f32::from(move_bounds.center().y);
@@ -774,8 +782,9 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                                         let move_now = avatar_clock_sec();
                                         rt.pointer_gaze = Some((nx, ny));
                                         rt.last_pointer_move_sec = move_now;
-                                        rt.morph_settle_until_sec =
-                                            rt.morph_settle_until_sec.max(move_now + MORPH_SETTLE_SEC);
+                                        rt.morph_settle_until_sec = rt
+                                            .morph_settle_until_sec
+                                            .max(move_now + MORPH_SETTLE_SEC);
                                         needs_notify = true;
                                     }
                                 }
@@ -804,8 +813,7 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                     // Pause live animation whenever the window is neither active nor hovered
                     // so background Fabushi consumes 0% GPU/CPU.
                     let mut live_props = spec_arc.props.clone();
-                    live_props.document_focused =
-                        spec_arc.props.document_focused && window_focused;
+                    live_props.document_focused = spec_arc.props.document_focused && window_focused;
 
                     enum PaintPlan {
                         CustomImage {
@@ -889,7 +897,8 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                                 disp,
                                 inset,
                             }
-                        } else if resolved.style == AvatarStyle::Flat && spec_arc.character.is_none()
+                        } else if resolved.style == AvatarStyle::Flat
+                            && spec_arc.character.is_none()
                         {
                             let anim_t = now_sec + resolved.initial_phase;
                             let eng_shape = bloub_shape_to_engine(resolved.shape);
@@ -946,15 +955,14 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                                 };
                                 requested_fps = Some(fps);
                             }
-                            let breathe_scale =
-                                if resolved.breathe_amount > 0.0 && is_animating {
-                                    let wave = ((std::f64::consts::TAU * now_sec)
-                                        / AVATAR_BREATHE_PERIOD_SEC)
-                                        .cos();
-                                    (1.0 - resolved.breathe_amount * wave) as f32
-                                } else {
-                                    1.0
-                                };
+                            let breathe_scale = if resolved.breathe_amount > 0.0 && is_animating {
+                                let wave = ((std::f64::consts::TAU * now_sec)
+                                    / AVATAR_BREATHE_PERIOD_SEC)
+                                    .cos();
+                                (1.0 - resolved.breathe_amount * wave) as f32
+                            } else {
+                                1.0
+                            };
                             let sample = rt.flat.as_ref().expect("flat engine").sample(
                                 if is_animating {
                                     anim_t
@@ -986,15 +994,14 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                                 && window_focused
                                 && (resolved.animated || settling);
 
-                            let breathe_scale =
-                                if resolved.breathe_amount > 0.0 && is_animating {
-                                    let wave = ((std::f64::consts::TAU * now_sec)
-                                        / AVATAR_BREATHE_PERIOD_SEC)
-                                        .cos();
-                                    (1.0 - resolved.breathe_amount * wave) as f32
-                                } else {
-                                    1.0
-                                };
+                            let breathe_scale = if resolved.breathe_amount > 0.0 && is_animating {
+                                let wave = ((std::f64::consts::TAU * now_sec)
+                                    / AVATAR_BREATHE_PERIOD_SEC)
+                                    .cos();
+                                (1.0 - resolved.breathe_amount * wave) as f32
+                            } else {
+                                1.0
+                            };
                             let optical_box = live_props.optical_box_px() * breathe_scale;
                             let optical_offset_y = live_props.optical_offset_px();
                             let plush_px = optical_box * resolved.plush_body_scale;
@@ -1039,8 +1046,7 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                                         cached_static_plush_render_image(&sample, target_pixels)
                                     };
                                     let plush_left = (base_size - plush_px) * 0.5;
-                                    let plush_top =
-                                        (base_size - plush_px) * 0.5 + optical_offset_y;
+                                    let plush_top = (base_size - plush_px) * 0.5 + optical_offset_y;
                                     PaintPlan::Plush {
                                         image: static_img,
                                         ring_kind: live_props.cutout_ring,
@@ -1070,8 +1076,10 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                                     let anim_t = now_sec + resolved.initial_phase;
                                     let sample = renderer.sample_plush_frame(anim_t, false);
                                     let img_to_paint = if need_fresh {
-                                        let (fresh, evicted) =
-                                            cached_animated_plush_render_image(&sample, target_pixels);
+                                        let (fresh, evicted) = cached_animated_plush_render_image(
+                                            &sample,
+                                            target_pixels,
+                                        );
                                         to_drop.extend(evicted);
                                         let same_frame = rt
                                             .current_image
@@ -1081,7 +1089,8 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                                             if let Some(old) = rt.retired_image.take() {
                                                 to_drop.push(old);
                                             }
-                                            rt.retired_image = rt.current_image.replace(fresh.clone());
+                                            rt.retired_image =
+                                                rt.current_image.replace(fresh.clone());
                                         }
                                         rt.current_image_pixels = target_pixels;
                                         rt.last_frame_sec = now_sec;
@@ -1093,8 +1102,7 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                                     };
                                     let shake_dx = (sample.shake_deg * 0.14) as f32;
                                     let plush_left = (base_size - plush_px) * 0.5 + shake_dx;
-                                    let plush_top =
-                                        (base_size - plush_px) * 0.5 + optical_offset_y;
+                                    let plush_top = (base_size - plush_px) * 0.5 + optical_offset_y;
                                     PaintPlan::Plush {
                                         image: img_to_paint,
                                         ring_kind: live_props.cutout_ring,
@@ -1119,10 +1127,7 @@ pub fn render_live_agent_avatar(spec: LiveAvatarSpec) -> Div {
                     match plan {
                         PaintPlan::CustomImage { image, disp, inset } => {
                             let img_bounds = Bounds::new(
-                                point(
-                                    bounds.origin.x + px(inset),
-                                    bounds.origin.y + px(inset),
-                                ),
+                                point(bounds.origin.x + px(inset), bounds.origin.y + px(inset)),
                                 size(px(disp), px(disp)),
                             );
                             let _ = window.paint_image(

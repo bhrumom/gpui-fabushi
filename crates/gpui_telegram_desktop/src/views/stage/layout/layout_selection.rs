@@ -11,7 +11,10 @@ pub struct TextSelection {
 
 impl TextSelection {
     pub const EMPTY: TextSelection = TextSelection { from: 0, to: 0 };
-    pub const FULL: TextSelection = TextSelection { from: 0xFFFF, to: 0xFFFF };
+    pub const FULL: TextSelection = TextSelection {
+        from: 0xFFFF,
+        to: 0xFFFF,
+    };
 
     #[inline]
     pub const fn new(from: u16, to: u16) -> Self {
@@ -85,7 +88,10 @@ impl LayoutSelection {
     /// In accordance with C++ `AddGroupItemSelection`:
     /// Sets bit `(1 << index)` in `selection.to` with `from = 0xFFFF`.
     pub fn add_group_item_selection(selection: TextSelection, index: usize) -> TextSelection {
-        assert!(index < MAX_GROUP_SELECTION_ITEMS, "index out of group bounds");
+        assert!(
+            index < MAX_GROUP_SELECTION_ITEMS,
+            "index out of group bounds"
+        );
         let bit = 1u16 << index;
         let to = if Self::is_sub_group_selection(selection) {
             selection.to | bit

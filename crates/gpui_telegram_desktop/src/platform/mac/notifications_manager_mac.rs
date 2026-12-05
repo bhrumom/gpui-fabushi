@@ -66,20 +66,26 @@ impl NotificationsManagerMacMac {
     }
 
     pub fn clear_from_item(&mut self, msg_id: i64) -> Result<()> {
-        self.clearing_queue.push_back(MacClearTask::ClearFromItem { msg_id });
-        self.delivered_notifications.retain(|_, n| n.msg_id != msg_id);
+        self.clearing_queue
+            .push_back(MacClearTask::ClearFromItem { msg_id });
+        self.delivered_notifications
+            .retain(|_, n| n.msg_id != msg_id);
         Ok(())
     }
 
     pub fn clear_from_history(&mut self, peer_id: u64) -> Result<()> {
-        self.clearing_queue.push_back(MacClearTask::ClearFromHistory { peer_id });
-        self.delivered_notifications.retain(|_, n| n.peer_id != peer_id);
+        self.clearing_queue
+            .push_back(MacClearTask::ClearFromHistory { peer_id });
+        self.delivered_notifications
+            .retain(|_, n| n.peer_id != peer_id);
         Ok(())
     }
 
     pub fn clear_from_session(&mut self, session_id: u64) -> Result<()> {
-        self.clearing_queue.push_back(MacClearTask::ClearFromSession { session_id });
-        self.delivered_notifications.retain(|_, n| n.session_id != session_id);
+        self.clearing_queue
+            .push_back(MacClearTask::ClearFromSession { session_id });
+        self.delivered_notifications
+            .retain(|_, n| n.session_id != session_id);
         Ok(())
     }
 

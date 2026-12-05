@@ -26,40 +26,40 @@ use crate::hermes::toolsets::{
     AgenticStateBackend, FabushiTeammateHandler, PlatformImBridge, ToolsetId, ToolsetPreset,
 };
 use crate::hermes::{HermesEngine, HermesEngineConfig, WatchRuntime, WatchRuntimeEvent};
+use crate::mcp::{McpRegistry, ToolPermissionDock};
 use bot_browser::backend::BrowserSessionBackend;
 use bot_browser::script_app::{
     AutomationScriptApp, ScriptAppMetadata, ScriptReplayReport, VaultSecretResolver,
 };
 use bot_browser::types::BotBrowserError;
 use browser_policy::OriginPolicyConfig;
-use crate::mcp::{McpRegistry, ToolPermissionDock};
-use fabushi_harness::group_coord::GroupWorkspaceBridge;
 use chrono::Utc;
+use fabushi_harness::group_coord::GroupWorkspaceBridge;
 use fabushi_messaging_core::actor::ActorId;
 use fabushi_messaging_core::bot::{BotCommand, BotInvocation, BotProfile, BotRegistry};
 use fabushi_messaging_core::conversation::ConversationId;
 use fabushi_messaging_core::message::FormattedText;
 use gpui_telegram_core::error::{Result, TelegramError};
 use gpui_telegram_proto::miniapp_contracts::{
-    derive_safe_agent_id, normalize_fabushi_avatar_color, normalize_fabushi_avatar_shape,
-    BotCommandSpec, FabushiBotSummaryDto, BOTFATHER_USER_ID,
+    BOTFATHER_USER_ID, BotCommandSpec, FabushiBotSummaryDto, derive_safe_agent_id,
+    normalize_fabushi_avatar_color, normalize_fabushi_avatar_shape,
 };
 pub use mahayana_host_runtime::agents::agent_messaging::{AgentAddress, AgentGroupAddress};
 use mahayana_host_runtime::agents::agent_messaging::{
     build_mentioned_agents_context, render_agent_directory_system_prompt,
 };
 use mahayana_host_runtime::agents::agent_profile::{
-    get_sand_profile_path, read_sand_profile_file, write_sand_profile_file, SandAgentProfile,
+    SandAgentProfile, get_sand_profile_path, read_sand_profile_file, write_sand_profile_file,
 };
 use mahayana_host_runtime::agents::agent_roster::normalize_agent_id;
 use mahayana_host_runtime::agents::settings_file::{
-    get_sand_settings_path, read_sand_settings_file, write_sand_settings_file, SandAgentSettings,
-    DEFAULT_HIDDEN_FROM_SIDEBAR, DEFAULT_NOTIFY_ON_AGENT_UPDATES,
+    DEFAULT_HIDDEN_FROM_SIDEBAR, DEFAULT_NOTIFY_ON_AGENT_UPDATES, SandAgentSettings,
+    get_sand_settings_path, read_sand_settings_file, write_sand_settings_file,
 };
 use mahayana_host_runtime::runner::sand_agent_profile_prompt::{
-    normalize_agent_profile_identity, persist_announced_agent_profile_snapshot,
-    render_agent_profile_update, resolve_agent_profile_prompt_snapshot, AgentProfileIdentity,
-    AgentProfilePromptSnapshot,
+    AgentProfileIdentity, AgentProfilePromptSnapshot, normalize_agent_profile_identity,
+    persist_announced_agent_profile_snapshot, render_agent_profile_update,
+    resolve_agent_profile_prompt_snapshot,
 };
 use mahayana_host_runtime::storage::agent_paths::assert_valid_sand_agent_id;
 use serde_json::{Map, Value};
@@ -254,51 +254,6 @@ impl FabushiBotInstance {
             is_group: false,
         }
     }
-
-    pub fn to_summary_dto(&self, companion_chat_id: Option<i64>) -> FabushiBotSummaryDto {
-        let profile = self.profile();
-        let settings = self.settings();
-        let memory_entries_count = self
-            .hermes
-            .memory()
-            .read(MemoryTarget::Memory)
-            .map(|r| r.entries.len())
-            .unwrap_or(0);
-        let skills_count = self.hermes.skills().skills_list(None).len();
-        let effective_model = if !settings.preferred_model.trim().is_empty() {
-            settings.preferred_model.clone()
-        } else {
-            let active = self.hermes.providers().active_info().1;
-            if active.eq_ignore_ascii_case("hermes-local-v1") {
-                String::new()
-            } else {
-                active
-            }
-        };
-
-        FabushiBotSummaryDto {
-            bot_user_id: self.bot_user_id,
-            owner_user_id: settings.owner_user_id,
-            agent_id: self.agent_id.clone(),
-            username: settings.username,
-            display_name: profile.name,
-            description: profile.description,
-            title: profile.title,
-            avatar_shape: profile.avatar_shape,
-            avatar_color: profile.avatar_color,
-            preferred_model: effective_model,
-            thinking_level: settings.thinking_level,
-            approval_mode: settings.approval_mode,
-            toolset_preset: settings.toolset_preset,
-            notify_on_agent_updates: settings.sand.notify_on_agent_updates,
-            hidden_from_sidebar: settings.sand.hidden_from_sidebar,
-            memory_entries_count,
-            skills_count,
-            execution_state: self.execution_state_label().to_string(),
-            companion_chat_id,
-            coding_agent: None,
-        }
-    }
 }
 
 pub struct FabushiExecutionGuard {
@@ -323,7 +278,10 @@ impl FabushiExecutionGuard {
 
 impl Drop for FabushiExecutionGuard {
     fn drop(&mut self) {
-        let _ = self.instance.active_executions.fetch_sub(1, Ordering::SeqCst);
+        let _ = self
+            .instance
+            .active_executions
+            .fetch_sub(1, Ordering::SeqCst);
         if let Ok(mut reg) = self.registry.lock() {
             let now_ms = Utc::now().timestamp_millis();
             let _ = reg.finish_execution(
@@ -477,7 +435,9 @@ impl FabushiBotHost {
     /// Constructs an ephemeral in-memory unified Fabushi Agent Host for tests and sandboxes.
     pub fn new_unified_ephemeral(default_model: impl Into<String>) -> Result<Self> {
         let temp_dir = TempDir::new().map_err(|e| {
-            TelegramError::Internal(format!("Failed to create ephemeral Fabushi agents dir: {e}"))
+            TelegramError::Internal(format!(
+                "Failed to create ephemeral Fabushi agents dir: {e}"
+            ))
         })?;
         let root = temp_dir.path().to_path_buf();
         let model = default_model.into();
@@ -488,10 +448,8 @@ impl FabushiBotHost {
             default_model: model.clone(),
             ..Default::default()
         };
-        let core_engine = Arc::new(
-            HermesEngine::new(core_cfg)
-                .or_else(|_| HermesEngine::in_memory())?,
-        );
+        let core_engine =
+            Arc::new(HermesEngine::new(core_cfg).or_else(|_| HermesEngine::in_memory())?);
         core_engine.set_bound_agent_id(OFFICIAL_DEFAULT_AGENT_ID);
         let browser_registry = core_engine.browser_registry();
         let watch_runtime = core_engine.watch_runtime();
@@ -519,42 +477,11 @@ impl FabushiBotHost {
         })
     }
 
-    pub fn new_with_dir(
-        agents_root: impl AsRef<Path>,
-        core_engine: Arc<HermesEngine>,
-    ) -> Result<Self> {
-        let root = agents_root.as_ref().to_path_buf();
-        std::fs::create_dir_all(&root)?;
-        let default_model = core_engine.providers().active_info().1;
-        let browser_registry = core_engine.browser_registry();
-        let watch_runtime = core_engine.watch_runtime();
-        let acp_runner =
-            Arc::new(AcpRunner::new(&default_model).with_hermes_engine(Arc::clone(&core_engine)));
-        Ok(Self {
-            agents_root: root,
-            _ephemeral_dir: None,
-            core_engine,
-            acp_runner: RwLock::new(acp_runner),
-            computer_provider: RwLock::new(None),
-            bot_browser: RwLock::new(None),
-            browser_registry: RwLock::new(browser_registry),
-            watch_runtime: RwLock::new(watch_runtime),
-            teammate_handler: RwLock::new(None),
-            platform_im_bridge: RwLock::new(None),
-            agentic_backend: RwLock::new(None),
-            group_workspace_bridge: RwLock::new(None),
-            permission_dock: RwLock::new(None),
-            shared_mcp_registry: RwLock::new(None),
-            instances: RwLock::new(HashMap::new()),
-            agent_id_index: RwLock::new(HashMap::new()),
-            username_index: RwLock::new(HashMap::new()),
-            core_registry: Arc::new(Mutex::new(BotRegistry::default())),
-        })
-    }
-
     pub fn new_ephemeral(core_engine: Arc<HermesEngine>) -> Result<Self> {
         let temp_dir = TempDir::new().map_err(|e| {
-            TelegramError::Internal(format!("Failed to create ephemeral Fabushi agents dir: {e}"))
+            TelegramError::Internal(format!(
+                "Failed to create ephemeral Fabushi agents dir: {e}"
+            ))
         })?;
         let root = temp_dir.path().to_path_buf();
         let default_model = core_engine.providers().active_info().1;
@@ -595,11 +522,6 @@ impl FabushiBotHost {
             .clone()
     }
 
-    pub fn set_acp_runner(&self, runner: Arc<AcpRunner>) {
-        let mut guard = self.acp_runner.write().unwrap_or_else(|e| e.into_inner());
-        *guard = runner;
-    }
-
     pub fn engine_for_bot(&self, bot_user_id: Option<i64>) -> Arc<HermesEngine> {
         if let Some(uid) = bot_user_id {
             if let Some(inst) = self.get_by_user_id(uid) {
@@ -626,12 +548,22 @@ impl FabushiBotHost {
         out
     }
 
-    pub fn engine_for_session(&self, bot_user_id: Option<i64>, session_id: &str) -> Arc<HermesEngine> {
+    pub fn engine_for_session(
+        &self,
+        bot_user_id: Option<i64>,
+        session_id: &str,
+    ) -> Arc<HermesEngine> {
         if bot_user_id.is_some() {
             return self.engine_for_bot(bot_user_id);
         }
         for (_, engine) in self.all_engines() {
-            if engine.store().get_session(session_id).ok().flatten().is_some() {
+            if engine
+                .store()
+                .get_session(session_id)
+                .ok()
+                .flatten()
+                .is_some()
+            {
                 return engine;
             }
         }
@@ -640,7 +572,11 @@ impl FabushiBotHost {
 
     pub async fn run_all_due_cron_jobs(
         &self,
-    ) -> Vec<(Option<i64>, Arc<HermesEngine>, crate::hermes::CronRunOutcome)> {
+    ) -> Vec<(
+        Option<i64>,
+        Arc<HermesEngine>,
+        crate::hermes::CronRunOutcome,
+    )> {
         let mut out = Vec::new();
         for (bot_uid, engine) in self.all_engines() {
             if let Ok(outcomes) = engine.run_due_cron_jobs().await {
@@ -654,7 +590,11 @@ impl FabushiBotHost {
 
     pub async fn tick_all_due_heartbeats(
         &self,
-    ) -> Vec<(Option<i64>, Arc<HermesEngine>, crate::hermes::HeartbeatTickOutcome)> {
+    ) -> Vec<(
+        Option<i64>,
+        Arc<HermesEngine>,
+        crate::hermes::HeartbeatTickOutcome,
+    )> {
         let mut out = Vec::new();
         for (bot_uid, engine) in self.all_engines() {
             if let Ok(Some(hb)) = engine.tick_heartbeat_if_due().await {
@@ -672,7 +612,8 @@ impl FabushiBotHost {
         if let Ok(mut guard) = self.computer_provider.write() {
             *guard = Some(Arc::clone(&provider));
         }
-        self.core_engine.set_computer_provider(Arc::clone(&provider));
+        self.core_engine
+            .set_computer_provider(Arc::clone(&provider));
         if let Ok(instances) = self.instances.read() {
             for inst in instances.values() {
                 if !Arc::ptr_eq(&inst.hermes, &self.core_engine) {
@@ -701,9 +642,7 @@ impl FabushiBotHost {
         }
     }
 
-    pub fn bot_browser(
-        &self,
-    ) -> Option<Arc<bot_browser::orchestrator::BotBrowserOrchestrator>> {
+    pub fn bot_browser(&self) -> Option<Arc<bot_browser::orchestrator::BotBrowserOrchestrator>> {
         self.bot_browser
             .read()
             .ok()
@@ -740,7 +679,8 @@ impl FabushiBotHost {
         session_id: impl Into<String>,
         backend: Arc<dyn BrowserSessionBackend>,
     ) -> Arc<BrowserAutomationSession> {
-        self.browser_registry().register_backend(session_id, backend)
+        self.browser_registry()
+            .register_backend(session_id, backend)
     }
 
     pub fn unregister_browser_session(
@@ -961,7 +901,8 @@ impl FabushiBotHost {
         if let Ok(mut guard) = self.shared_mcp_registry.write() {
             *guard = Some(Arc::clone(&registry));
         }
-        self.core_engine.set_shared_mcp_registry(Arc::clone(&registry));
+        self.core_engine
+            .set_shared_mcp_registry(Arc::clone(&registry));
         if let Ok(instances) = self.instances.read() {
             for inst in instances.values() {
                 if !Arc::ptr_eq(&inst.hermes, &self.core_engine) {
@@ -989,7 +930,9 @@ impl FabushiBotHost {
     pub fn refresh_http_clients(&self, user_id: Option<&str>) {
         self.core_engine.providers().refresh_http_client();
         if let Some(uid) = user_id.map(str::trim).filter(|s| !s.is_empty()) {
-            self.core_engine.providers_for_user(uid).refresh_http_client();
+            self.core_engine
+                .providers_for_user(uid)
+                .refresh_http_client();
         }
         if let Ok(instances) = self.instances.read() {
             for inst in instances.values() {
@@ -1213,7 +1156,9 @@ impl FabushiBotHost {
                 ToolsetId::Connections,
             ];
             if has_online_computer
-                && (lower.contains("computer") || trimmed.contains("电脑") || trimmed.contains("桌面"))
+                && (lower.contains("computer")
+                    || trimmed.contains("电脑")
+                    || trimmed.contains("桌面"))
             {
                 sets.push(ToolsetId::ComputerUse);
             }
@@ -1271,11 +1216,8 @@ impl FabushiBotHost {
         username: &str,
         bot_user_id: i64,
     ) -> Result<String> {
-        let mut candidate = normalize_agent_id(&derive_safe_agent_id(
-            preferred,
-            username,
-            bot_user_id,
-        ));
+        let mut candidate =
+            normalize_agent_id(&derive_safe_agent_id(preferred, username, bot_user_id));
         if assert_valid_sand_agent_id(&candidate).is_err() {
             candidate = format!("fabushi-agent-{}", bot_user_id.max(0));
         }
@@ -1291,9 +1233,8 @@ impl FabushiBotHost {
             let suffix = format!("{}-{}", candidate, bot_user_id.max(0));
             candidate = suffix.chars().take(60).collect();
         }
-        assert_valid_sand_agent_id(&candidate).map_err(|e| {
-            TelegramError::Validation(format!("Invalid Fabushi agent_id: {e}"))
-        })?;
+        assert_valid_sand_agent_id(&candidate)
+            .map_err(|e| TelegramError::Validation(format!("Invalid Fabushi agent_id: {e}")))?;
         Ok(candidate)
     }
 
@@ -1394,8 +1335,7 @@ impl FabushiBotHost {
     ) -> Result<Arc<FabushiBotInstance>> {
         if spec.bot_user_id == BOTFATHER_USER_ID as i64 {
             return Err(TelegramError::Validation(
-                "BotFather factory user cannot be registered as a conversational agent"
-                    .to_string(),
+                "BotFather factory user cannot be registered as a conversational agent".to_string(),
             ));
         }
 
@@ -1451,19 +1391,22 @@ impl FabushiBotHost {
                         st.toolset_preset = Self::normalize_toolset_preset_name(Some(p));
                     }
                 }
-                Self::write_settings_json(get_sand_settings_path(&existing.agent_dir).as_path(), &st);
+                Self::write_settings_json(
+                    get_sand_settings_path(&existing.agent_dir).as_path(),
+                    &st,
+                );
             }
             if !Arc::ptr_eq(&existing.hermes, &self.core_engine) {
                 existing
                     .hermes
                     .sync_providers_from(self.core_engine.providers());
-                existing
-                    .hermes
-                    .share_user_providers_from(&self.core_engine);
+                existing.hermes.share_user_providers_from(&self.core_engine);
                 if let Some(orch) = self.bot_browser() {
                     existing.hermes.set_bot_browser(orch);
                 }
-                existing.hermes.set_browser_registry(self.browser_registry());
+                existing
+                    .hermes
+                    .set_browser_registry(self.browser_registry());
                 existing.hermes.set_watch_runtime(self.watch_runtime());
             }
             let prof_snap = existing.profile();
@@ -1642,12 +1585,7 @@ impl FabushiBotHost {
             engine.sync_providers_from(self.core_engine.providers());
             engine.share_user_providers_from(&self.core_engine);
             engine.set_bound_agent_id(&agent_id);
-            if let Some(provider) = self
-                .computer_provider
-                .read()
-                .ok()
-                .and_then(|g| g.clone())
-            {
+            if let Some(provider) = self.computer_provider.read().ok().and_then(|g| g.clone()) {
                 engine.set_computer_provider(provider);
             } else if let Some(provider) = self.core_engine.computer_provider() {
                 engine.set_computer_provider(provider);
@@ -1689,12 +1627,7 @@ impl FabushiBotHost {
             } else if let Some(dock) = self.core_engine.permission_dock() {
                 engine.set_permission_dock(dock);
             }
-            if let Some(reg) = self
-                .shared_mcp_registry
-                .read()
-                .ok()
-                .and_then(|g| g.clone())
-            {
+            if let Some(reg) = self.shared_mcp_registry.read().ok().and_then(|g| g.clone()) {
                 engine.set_shared_mcp_registry(reg);
             } else {
                 engine.set_shared_mcp_registry(self.core_engine.effective_mcp_registry());
@@ -1828,7 +1761,13 @@ impl FabushiBotHost {
         }
 
         let updated_profile = instance.profile();
-        self.register_in_core_registry(bot_user_id, &instance.agent_id, &updated_profile, &[], false);
+        self.register_in_core_registry(
+            bot_user_id,
+            &instance.agent_id,
+            &updated_profile,
+            &[],
+            false,
+        );
 
         Ok(instance)
     }
@@ -1993,10 +1932,7 @@ impl FabushiBotHost {
         if !profile.description.trim().is_empty() {
             profile_lines.push(format!("Persona & Mandate: {}", profile.description));
         }
-        profile_lines.push(format!(
-            "Isolated Home: {}",
-            instance.agent_dir.display()
-        ));
+        profile_lines.push(format!("Isolated Home: {}", instance.agent_dir.display()));
         if group_ctx.is_some() {
             profile_lines.push(format!("Room Session Scope: {}", room_session_key(chat_id)));
         }

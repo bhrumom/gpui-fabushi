@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 pub enum LayoutMode {
     #[default]
     ThreeColumn, // Width >= 1200: Dialogs | History | ThirdSection
-    TwoColumn,   // Width >= 800:  Dialogs | History (ThirdSection as modal layer)
-    OneColumn,   // Width < 800:   Single stack view (Dialogs OR History)
+    TwoColumn, // Width >= 800:  Dialogs | History (ThirdSection as modal layer)
+    OneColumn, // Width < 800:   Single stack view (Dialogs OR History)
 }
 
 /// Navigation stack frame for chats and section mementos.

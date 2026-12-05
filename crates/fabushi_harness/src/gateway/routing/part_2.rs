@@ -1,7 +1,11 @@
 use super::*;
 
 /// Classify a turn into `Fast`, `Standard`, or `Deep` without an external classifier model.
-pub fn classify_intent(prompt_preview: &str, messages_count: usize, tools_count: usize) -> IntentTier {
+pub fn classify_intent(
+    prompt_preview: &str,
+    messages_count: usize,
+    tools_count: usize,
+) -> IntentTier {
     let trimmed = prompt_preview.trim();
     let lower = trimmed.to_ascii_lowercase();
     let chars = trimmed.chars().count();
@@ -104,7 +108,10 @@ pub(super) fn flatten_group_members(
     if depth >= MAX_GROUP_DEPTH {
         return Err(RoutingError::MaxDepthExceeded(MAX_GROUP_DEPTH));
     }
-    let clean_id = group_id.trim().strip_prefix("group/").unwrap_or(group_id.trim());
+    let clean_id = group_id
+        .trim()
+        .strip_prefix("group/")
+        .unwrap_or(group_id.trim());
     if !visiting.insert(clean_id.to_string()) {
         return Err(RoutingError::CycleDetected(clean_id.to_string()));
     }
@@ -141,7 +148,10 @@ pub fn resolve_group_targets(
     tools_count: usize,
     now_ms: i64,
 ) -> Result<Vec<ResolvedRouteTarget>, RoutingError> {
-    let clean_id = group_id.trim().strip_prefix("group/").unwrap_or(group_id.trim());
+    let clean_id = group_id
+        .trim()
+        .strip_prefix("group/")
+        .unwrap_or(group_id.trim());
     let group = groups
         .get(clean_id)
         .ok_or_else(|| RoutingError::GroupNotFound(clean_id.to_string()))?;
@@ -172,7 +182,9 @@ pub fn resolve_group_targets(
     };
 
     let is_cooled = |target: &str, m: &RouteRuntimeMetrics| -> bool {
-        m.seats.get(target).is_some_and(|s| s.is_in_cooldown(now_ms))
+        m.seats
+            .get(target)
+            .is_some_and(|s| s.is_in_cooldown(now_ms))
             || m.circuit_breaker.is_in_rest(target, now_ms)
     };
 
@@ -268,11 +280,11 @@ pub fn resolve_group_targets(
 
                 let latency_score = |s: Option<&RouteSeatMetrics>| -> f64 {
                     let Some(seat) = s else { return 500.0 };
-                    let base_latency = seat
-                        .ttft_ms
-                        .or(seat.last_latency_ms)
-                        .unwrap_or(500) as f64;
-                    let tps_bonus = seat.tps.map(|rate| (rate / 50.0).min(5.0) * 20.0).unwrap_or(0.0);
+                    let base_latency = seat.ttft_ms.or(seat.last_latency_ms).unwrap_or(500) as f64;
+                    let tps_bonus = seat
+                        .tps
+                        .map(|rate| (rate / 50.0).min(5.0) * 20.0)
+                        .unwrap_or(0.0);
                     (base_latency - tps_bonus).max(1.0)
                 };
 
@@ -289,14 +301,20 @@ pub fn resolve_group_targets(
             let valid_pinned = pinned_target.and_then(|pt| {
                 let pos = flat.iter().position(|m| m.target == pt)?;
                 let cooled = is_cooled(&pt, metrics)
-                    || metrics.seats.get(&pt).is_some_and(|s| s.quota_used_pct >= 99.5);
+                    || metrics
+                        .seats
+                        .get(&pt)
+                        .is_some_and(|s| s.quota_used_pct >= 99.5);
                 (!cooled).then_some(pos)
             });
             let chosen_pos = valid_pinned.unwrap_or_else(|| {
                 flat.iter()
                     .position(|m| {
                         !is_cooled(&m.target, metrics)
-                            && !metrics.seats.get(&m.target).is_some_and(|s| s.quota_used_pct >= 99.5)
+                            && !metrics
+                                .seats
+                                .get(&m.target)
+                                .is_some_and(|s| s.quota_used_pct >= 99.5)
                     })
                     .unwrap_or(0)
             });
@@ -311,17 +329,26 @@ pub fn resolve_group_targets(
                 let mb = &flat[b];
                 let sa = metrics.seats.get(&ma.target);
                 let sb = metrics.seats.get(&mb.target);
-                let smart_cost = |m: &RoutingGroupMember, seat: Option<&RouteSeatMetrics>| -> (u8, f64) {
-                    let cooled = is_cooled(&m.target, metrics);
-                    let tier = if cooled { 2 } else if seat.is_some_and(|s| s.quota_used_pct >= 90.0) { 1 } else { 0 };
-                    let weight = m.weight.max(1) as f64;
-                    let load = seat.map(|s| s.decayed_usage(now_ms)).unwrap_or(0.0) / weight;
-                    let free_bonus = if m.free { -1000.0 } else { 0.0 };
-                    (tier, load + free_bonus)
-                };
+                let smart_cost =
+                    |m: &RoutingGroupMember, seat: Option<&RouteSeatMetrics>| -> (u8, f64) {
+                        let cooled = is_cooled(&m.target, metrics);
+                        let tier = if cooled {
+                            2
+                        } else if seat.is_some_and(|s| s.quota_used_pct >= 90.0) {
+                            1
+                        } else {
+                            0
+                        };
+                        let weight = m.weight.max(1) as f64;
+                        let load = seat.map(|s| s.decayed_usage(now_ms)).unwrap_or(0.0) / weight;
+                        let free_bonus = if m.free { -1000.0 } else { 0.0 };
+                        (tier, load + free_bonus)
+                    };
                 let (ta, la) = smart_cost(ma, sa);
                 let (tb, lb) = smart_cost(mb, sb);
-                ta.cmp(&tb).then_with(|| la.total_cmp(&lb)).then_with(|| a.cmp(&b))
+                ta.cmp(&tb)
+                    .then_with(|| la.total_cmp(&lb))
+                    .then_with(|| a.cmp(&b))
             });
         }
     }
@@ -341,9 +368,9 @@ pub fn resolve_group_targets(
     let mut push_unique = |target_str: &str, reason: &str| {
         let (provider_id, model) = split_target_spec(target_str, default_provider_id);
         if !model.is_empty()
-            && !out.iter().any(|r: &ResolvedRouteTarget| {
-                r.provider_id == provider_id && r.model == model
-            })
+            && !out
+                .iter()
+                .any(|r: &ResolvedRouteTarget| r.provider_id == provider_id && r.model == model)
         {
             out.push(ResolvedRouteTarget {
                 provider_id,

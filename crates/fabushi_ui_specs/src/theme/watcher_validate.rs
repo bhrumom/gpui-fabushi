@@ -3,9 +3,7 @@
 use std::fs;
 use std::path::Path;
 
-use super::tokens::{
-    AppThemePalette, OpenBotColorScheme, OpenBotThemeColors, ThemePaletteError,
-};
+use super::tokens::{AppThemePalette, OpenBotColorScheme, OpenBotThemeColors, ThemePaletteError};
 
 pub const THEME_PALETTE_DIRECTORY: &str = "themes";
 pub const APPEARANCE_PREFERENCE_FILE_NAME: &str = "openbot-appearance-preference-v1.json";

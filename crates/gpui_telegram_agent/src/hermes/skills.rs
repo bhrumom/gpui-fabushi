@@ -280,10 +280,8 @@ impl SkillsManager {
                             loaded.insert(doc.frontmatter.name.clone(), doc);
                         }
                     } else if path.extension().and_then(|e| e.to_str()) == Some("md") {
-                        let file_stem = path
-                            .file_stem()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("skill");
+                        let file_stem =
+                            path.file_stem().and_then(|s| s.to_str()).unwrap_or("skill");
                         let raw = std::fs::read_to_string(&path)?;
                         let mut doc = parse_skill_markdown(&raw, Some(file_stem), &[])?;
                         doc.source_path = Some(path);
@@ -353,7 +351,8 @@ impl SkillsManager {
         const FOOTER_RESERVE_CHARS: usize = 140;
 
         let total = index.len();
-        let effective_budget = max_chars.max(OPEN_TAG.len() + CLOSE_TAG.len() + FOOTER_RESERVE_CHARS);
+        let effective_budget =
+            max_chars.max(OPEN_TAG.len() + CLOSE_TAG.len() + FOOTER_RESERVE_CHARS);
         let entry_budget = effective_budget.saturating_sub(CLOSE_TAG.len() + FOOTER_RESERVE_CHARS);
 
         let mut out = String::from(OPEN_TAG);
@@ -490,12 +489,7 @@ impl SkillsManager {
         Ok(doc)
     }
 
-    pub fn skill_patch(
-        &self,
-        name: &str,
-        old_text: &str,
-        new_text: &str,
-    ) -> Result<SkillDocument> {
+    pub fn skill_patch(&self, name: &str, old_text: &str, new_text: &str) -> Result<SkillDocument> {
         let key = normalize_skill_name(name);
         let existing = self.skill_view(&key)?;
 
@@ -658,7 +652,11 @@ impl SkillsManager {
             body,
             platforms: Some(vec!["macos".into(), "linux".into()]),
             toolsets: Some(vec!["browser".into()]),
-            tags: Some(vec!["browser".into(), "script_app".into(), "distilled".into()]),
+            tags: Some(vec![
+                "browser".into(),
+                "script_app".into(),
+                "distilled".into(),
+            ]),
             version: Some(app.version.clone()),
             origin: Some(SkillOrigin::Learned),
             trusted: Some(true),
@@ -681,36 +679,6 @@ impl SkillsManager {
     /// durable facts or reusable procedures should be persisted to `memory` / `skill_manage`.
     pub fn should_consider_self_learning(tool_calls_count: usize) -> bool {
         tool_calls_count >= Self::SELF_LEARNING_TOOL_CALL_THRESHOLD
-    }
-
-    /// Renders a deterministic self-learning prompt reminder for complex multi-step workflows
-    /// (`>= 5` tool calls) without breaking Tier-1/Tier-2 system prompt caching.
-    pub fn render_self_learning_nudge(
-        tool_calls_count: usize,
-        observed_tools: &[String],
-    ) -> Option<String> {
-        if !Self::should_consider_self_learning(tool_calls_count) {
-            return None;
-        }
-        let mut unique_tools = Vec::new();
-        for tool in observed_tools {
-            let trimmed = tool.trim();
-            if !trimmed.is_empty() && !unique_tools.iter().any(|existing| existing == trimmed) {
-                unique_tools.push(trimmed.to_string());
-            }
-        }
-        unique_tools.sort();
-        let tools_summary = if unique_tools.is_empty() {
-            "none recorded".to_string()
-        } else {
-            unique_tools.join(", ")
-        };
-        Some(format!(
-            "[Self-Learning Check: Completed {tool_calls_count} tool calls ({tools_summary}). \
-             If you discovered durable environment details, host quirks, or user preferences, save them via `memory`; \
-             if you established a reusable multi-step procedure, inspect existing skills with `skill_list` / `skill_view` \
-             and distill or update one with `skill_manage`.]"
-        ))
     }
 
     // =========================================================================
@@ -761,9 +729,9 @@ impl SkillsManager {
         allow_high_risk: bool,
     ) -> Result<SkillDocument> {
         let mut proposals = self.pending_writes.write();
-        let proposal = proposals
-            .get_mut(proposal_id)
-            .ok_or_else(|| TelegramError::NotFound(format!("Skill proposal '{proposal_id}' not found")))?;
+        let proposal = proposals.get_mut(proposal_id).ok_or_else(|| {
+            TelegramError::NotFound(format!("Skill proposal '{proposal_id}' not found"))
+        })?;
 
         if proposal.status != SkillWriteStatus::Pending {
             return Err(TelegramError::Validation(format!(
@@ -792,9 +760,9 @@ impl SkillsManager {
         reason: Option<&str>,
     ) -> Result<SkillWriteProposal> {
         let mut proposals = self.pending_writes.write();
-        let proposal = proposals
-            .get_mut(proposal_id)
-            .ok_or_else(|| TelegramError::NotFound(format!("Skill proposal '{proposal_id}' not found")))?;
+        let proposal = proposals.get_mut(proposal_id).ok_or_else(|| {
+            TelegramError::NotFound(format!("Skill proposal '{proposal_id}' not found"))
+        })?;
         proposal.status = SkillWriteStatus::Rejected;
         proposal.rejection_reason = reason.map(ToString::to_string);
         Ok(proposal.clone())
@@ -964,15 +932,16 @@ fn parse_yaml_frontmatter(yaml: &str, fm: &mut SkillFrontmatter) {
     let mut multiline_key: Option<String> = None;
     let mut multiline_buf: Vec<String> = Vec::new();
 
-    let flush_multiline = |key: &mut Option<String>, buf: &mut Vec<String>, fm: &mut SkillFrontmatter| {
-        if let Some(k) = key.take() {
-            let joined = buf.join("\n").trim().to_string();
-            buf.clear();
-            if k == "description" && !joined.is_empty() {
-                fm.description = joined;
+    let flush_multiline =
+        |key: &mut Option<String>, buf: &mut Vec<String>, fm: &mut SkillFrontmatter| {
+            if let Some(k) = key.take() {
+                let joined = buf.join("\n").trim().to_string();
+                buf.clear();
+                if k == "description" && !joined.is_empty() {
+                    fm.description = joined;
+                }
             }
-        }
-    };
+        };
 
     for raw_line in yaml.lines() {
         let trimmed = raw_line.trim();

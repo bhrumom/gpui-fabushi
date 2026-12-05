@@ -2,7 +2,6 @@
 //! Upstream: Telegram/SourceFiles/info/bot/starref/info_bot_starref_common.h, info_bot_starref_common.cpp
 //! Exact affiliate program commission formatting, duration calculation, and connected bot cards.
 
-
 use gpui::*;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,13 +99,13 @@ impl Render for InfoBotStarrefCommonBotStarref {
             .child(
                 div()
                     .font_weight(FontWeight::BOLD)
-                    .child(self.title.clone())
+                    .child(self.title.clone()),
             )
             .child(
                 div()
                     .text_sm()
                     .text_color(rgb(0x71717A))
-                    .child(format!("Connected Affiliate Bots: {}", count))
+                    .child(format!("Connected Affiliate Bots: {}", count)),
             )
     }
 }

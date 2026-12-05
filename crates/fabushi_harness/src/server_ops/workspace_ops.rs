@@ -52,7 +52,10 @@ impl FabushiWorkspaceOps {
         }
     }
 
-    fn list_prefix_json<T: DeserializeOwned>(&self, prefix: &str) -> Result<Vec<T>, ServerOpsError> {
+    fn list_prefix_json<T: DeserializeOwned>(
+        &self,
+        prefix: &str,
+    ) -> Result<Vec<T>, ServerOpsError> {
         let pairs = self.state_db.kv_list_prefix(prefix)?;
         let mut out = Vec::with_capacity(pairs.len());
         for (_, raw) in pairs {
@@ -242,7 +245,11 @@ impl FabushiWorkspaceOps {
         Ok(doc)
     }
 
-    pub fn search_vault(&self, query: &str, limit: usize) -> Result<Vec<VaultIndexDoc>, ServerOpsError> {
+    pub fn search_vault(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<VaultIndexDoc>, ServerOpsError> {
         let needle = query.trim().to_ascii_lowercase();
         let all: Vec<VaultIndexDoc> = self.list_prefix_json("ops:vault_idx:")?;
         let mut hits: Vec<VaultIndexDoc> = all
@@ -474,12 +481,17 @@ impl FabushiWorkspaceOps {
         Ok(rec)
     }
 
-    pub fn list_journal(&self, session_id: &str) -> Result<Vec<JournalEntryRecord>, ServerOpsError> {
+    pub fn list_journal(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<JournalEntryRecord>, ServerOpsError> {
         self.list_prefix_json(&format!("ops:journal:{session_id}:"))
     }
 
     pub fn get_profile_state(&self) -> Result<Value, ServerOpsError> {
-        Ok(self.load_json("ops:profile:state")?.unwrap_or_else(|| json!({})))
+        Ok(self
+            .load_json("ops:profile:state")?
+            .unwrap_or_else(|| json!({})))
     }
 
     pub fn set_profile_state(&self, state: Value) -> Result<Value, ServerOpsError> {

@@ -1,4 +1,4 @@
-use crate::db::mcp_oauth_store::{random_hex, McpToolAuditRecord, McpVerifiedAccessToken};
+use crate::db::mcp_oauth_store::{McpToolAuditRecord, McpVerifiedAccessToken, random_hex};
 use crate::db::remote_assist_store::is_valid_custom_assist_code;
 use crate::routes::check_active_membership;
 use crate::routes::mcp_oauth::{resolve_public_base_url, validate_target_resource};
@@ -8,19 +8,24 @@ use crate::server::AppState;
 use axum::{
     body::to_bytes,
     extract::State,
-    http::{header, HeaderMap, HeaderValue, StatusCode},
-    response::{ sse::{Event, KeepAlive, Sse}, IntoResponse, Json, Response, },
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::{
+        IntoResponse, Json, Response,
+        sse::{Event, KeepAlive, Sse},
+    },
 };
 use chrono::Utc;
 use gpui_telegram_agent::tasks::TaskFsm;
 use gpui_telegram_core::types::{ChatId, UserId};
 use gpui_telegram_proto::computer_contracts::{RemoteComputerCommandRequest, RemoteComputerOp};
-use gpui_telegram_proto::remote_control_contracts::{ PowerActionKind, RemoteControlMode, RemoteControllerKind, };
+use gpui_telegram_proto::remote_control_contracts::{
+    PowerActionKind, RemoteControlMode, RemoteControllerKind,
+};
 use gpui_telegram_proto::sync::events::UpdateEvent;
 use gpui_telegram_proto::tailnet_contracts::TailnetRelayMode;
 use gpui_telegram_proto::ws::WsServerFrame;
 use parking_lot::RwLock;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -60,13 +65,23 @@ pub struct McpSessionRegistry {
 }
 
 impl McpSessionRegistry {
-    pub fn new() -> Self { Self::default() }
-
-    pub fn record_token_seen(&self, user_id: u64, token_id: &str) {
-        self.user_seen_tokens.write().entry(user_id).or_default().insert(token_id.to_string());
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    pub fn create_session(&self, ctx: &McpVerifiedAccessToken, protocol_version: &str) -> McpSessionEntry {
+    pub fn record_token_seen(&self, user_id: u64, token_id: &str) {
+        self.user_seen_tokens
+            .write()
+            .entry(user_id)
+            .or_default()
+            .insert(token_id.to_string());
+    }
+
+    pub fn create_session(
+        &self,
+        ctx: &McpVerifiedAccessToken,
+        protocol_version: &str,
+    ) -> McpSessionEntry {
         self.record_token_seen(ctx.user_id, &ctx.token_id);
         let now_ms = Utc::now().timestamp_millis();
         let session_id = format!("mcp_sess_{}", random_hex(16));
@@ -91,9 +106,15 @@ impl McpSessionRegistry {
     }
 
     pub fn is_terminated(&self, session_id: &str, token: &McpVerifiedAccessToken) -> bool {
-        if self.terminated_families.read().contains(&token.family_id) { return true; }
+        if self.terminated_families.read().contains(&token.family_id) {
+            return true;
+        }
         if !session_id.is_empty() && !session_id.starts_with("mcp_tok_") {
-            if let Some(entry) = self.sessions.read().get(session_id) { if entry.terminated { return true; } }
+            if let Some(entry) = self.sessions.read().get(session_id) {
+                if entry.terminated {
+                    return true;
+                }
+            }
         }
         let tok_key = format!("mcp_tok_{}", token.token_id);
         self.terminated_tokens.read().contains(&tok_key)
@@ -108,16 +129,25 @@ impl McpSessionRegistry {
                     "jsonrpc": "2.0",
                     "method": "notifications/terminated",
                     "params": { "reason": "disconnected" }
-                }).to_string(),
+                })
+                .to_string(),
             );
         }
-        self.terminated_tokens.write().insert(session_id.to_string());
+        self.terminated_tokens
+            .write()
+            .insert(session_id.to_string());
     }
 
     pub fn terminate_by_family_id(&self, family_id: &str) {
-        self.terminated_families.write().insert(family_id.to_string());
+        self.terminated_families
+            .write()
+            .insert(family_id.to_string());
         let mut guard = self.sessions.write();
-        for entry in guard.values_mut() { if entry.family_id == family_id { entry.terminated = true; } }
+        for entry in guard.values_mut() {
+            if entry.family_id == family_id {
+                entry.terminated = true;
+            }
+        }
     }
 
     pub fn terminate_all_for_user(&self, user_id: u64) {
@@ -131,25 +161,35 @@ impl McpSessionRegistry {
                             "jsonrpc": "2.0",
                             "method": "notifications/terminated",
                             "params": { "reason": "user_kill_switch" }
-                        }).to_string(),
+                        })
+                        .to_string(),
                     );
                 }
             }
         }
         if let Some(toks) = self.user_seen_tokens.read().get(&user_id) {
             let mut killed = self.terminated_tokens.write();
-            for tid in toks { killed.insert(format!("mcp_tok_{tid}")); }
+            for tid in toks {
+                killed.insert(format!("mcp_tok_{tid}"));
+            }
         }
     }
 }
 
 fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {
-    headers.get(name).and_then(|v| v.to_str().ok()).map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string)
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
 }
 
 fn negotiate_protocol_version(requested: Option<&str>) -> String {
     if let Some(req) = requested.map(str::trim).filter(|s| !s.is_empty()) {
-        if SUPPORTED_MCP_VERSIONS.contains(&req) { return req.to_string(); }
+        if SUPPORTED_MCP_VERSIONS.contains(&req) {
+            return req.to_string();
+        }
     }
     DEFAULT_MCP_VERSION.to_string()
 }
@@ -169,8 +209,11 @@ fn unauthorized_mcp_challenge(base_url: &str, rpc_id: Value, message: &str) -> R
                 "message": message,
             }
         })),
-    ).into_response();
-    if let Ok(val) = HeaderValue::from_str(&www_auth) { resp.headers_mut().insert(header::WWW_AUTHENTICATE, val); }
+    )
+        .into_response();
+    if let Ok(val) = HeaderValue::from_str(&www_auth) {
+        resp.headers_mut().insert(header::WWW_AUTHENTICATE, val);
+    }
     resp
 }
 
@@ -183,7 +226,9 @@ fn build_step_up_scope_string(current_scopes: &[String], required_scope: &str) -
         }
     }
     let req = required_scope.trim();
-    if !req.is_empty() && !merged.iter().any(|existing| existing == req) { merged.push(req.to_string()); }
+    if !req.is_empty() && !merged.iter().any(|existing| existing == req) {
+        merged.push(req.to_string());
+    }
     merged.join(" ")
 }
 
@@ -209,16 +254,32 @@ fn insufficient_scope_challenge(
                 "data": { "required_scope": required_scope, "scope": merged_scope, }
             }
         })),
-    ).into_response();
-    if let Ok(val) = HeaderValue::from_str(&www_auth) { resp.headers_mut().insert(header::WWW_AUTHENTICATE, val); }
+    )
+        .into_response();
+    if let Ok(val) = HeaderValue::from_str(&www_auth) {
+        resp.headers_mut().insert(header::WWW_AUTHENTICATE, val);
+    }
     resp
 }
 
-fn jsonrpc_ok(id: Value, result: Value, protocol_version: &str, session_id: Option<&str>) -> Response {
-    let mut resp = (StatusCode::OK, Json(json!({ "jsonrpc": "2.0", "id": id, "result": result, }))).into_response();
-    if let Ok(pv) = HeaderValue::from_str(protocol_version) { resp.headers_mut().insert("MCP-Protocol-Version", pv); }
+fn jsonrpc_ok(
+    id: Value,
+    result: Value,
+    protocol_version: &str,
+    session_id: Option<&str>,
+) -> Response {
+    let mut resp = (
+        StatusCode::OK,
+        Json(json!({ "jsonrpc": "2.0", "id": id, "result": result, })),
+    )
+        .into_response();
+    if let Ok(pv) = HeaderValue::from_str(protocol_version) {
+        resp.headers_mut().insert("MCP-Protocol-Version", pv);
+    }
     if let Some(sid) = session_id {
-        if let Ok(sv) = HeaderValue::from_str(sid) { resp.headers_mut().insert("Mcp-Session-Id", sv); }
+        if let Ok(sv) = HeaderValue::from_str(sid) {
+            resp.headers_mut().insert("Mcp-Session-Id", sv);
+        }
     }
     resp
 }
@@ -234,7 +295,8 @@ fn jsonrpc_err(status: StatusCode, id: Value, code: i64, message: &str) -> Respo
                 "message": message,
             }
         })),
-    ).into_response()
+    )
+        .into_response()
 }
 
 fn authenticate_mcp_bearer(
@@ -243,17 +305,44 @@ fn authenticate_mcp_bearer(
     base_url: &str,
     rpc_id: Value,
 ) -> std::result::Result<McpVerifiedAccessToken, Response> {
-    let auth_header = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).map(str::trim).unwrap_or("");
+    let auth_header = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .unwrap_or("");
     let Some(token) = auth_header.strip_prefix("Bearer ").map(str::trim) else {
-        return Err(unauthorized_mcp_challenge(base_url, rpc_id, "Missing or malformed Bearer token"));
+        return Err(unauthorized_mcp_challenge(
+            base_url,
+            rpc_id,
+            "Missing or malformed Bearer token",
+        ));
     };
-    if token.is_empty() { return Err(unauthorized_mcp_challenge(base_url, rpc_id, "Empty Bearer token",)); }
+    if token.is_empty() {
+        return Err(unauthorized_mcp_challenge(
+            base_url,
+            rpc_id,
+            "Empty Bearer token",
+        ));
+    }
 
     let now_ms = Utc::now().timestamp_millis();
-    let verified = state.db.verify_mcp_access_token(token, now_ms)
-        .map_err(|e| { jsonrpc_err(StatusCode::INTERNAL_SERVER_ERROR, rpc_id.clone(), -32603, &e.to_string(),) })?;
+    let verified = state
+        .db
+        .verify_mcp_access_token(token, now_ms)
+        .map_err(|e| {
+            jsonrpc_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                rpc_id.clone(),
+                -32603,
+                &e.to_string(),
+            )
+        })?;
     let Some(verified) = verified else {
-        return Err(unauthorized_mcp_challenge(base_url, rpc_id, "Invalid, expired, or revoked MCP access token"));
+        return Err(unauthorized_mcp_challenge(
+            base_url,
+            rpc_id,
+            "Invalid, expired, or revoked MCP access token",
+        ));
     };
 
     if !verified.resource.is_empty()
@@ -266,16 +355,27 @@ fn authenticate_mcp_bearer(
         ));
     }
 
-    state.mcp_sessions.record_token_seen(verified.user_id, &verified.token_id);
+    state
+        .mcp_sessions
+        .record_token_seen(verified.user_id, &verified.token_id);
 
     Ok(verified)
 }
 
 /// `POST /mcp` — Streamable HTTP JSON-RPC 2.0 endpoint
-pub async fn mcp_post(headers: HeaderMap, State(state): State<Arc<AppState>>, body: axum::body::Bytes) -> Response {
+pub async fn mcp_post(
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+    body: axum::body::Bytes,
+) -> Response {
     let base_url = resolve_public_base_url(&headers, &state);
     let parsed_body = serde_json::from_slice::<Value>(&body);
-    let rpc_id = parsed_body.as_ref().ok().and_then(|v| v.get("id")).cloned().unwrap_or(Value::Null);
+    let rpc_id = parsed_body
+        .as_ref()
+        .ok()
+        .and_then(|v| v.get("id"))
+        .cloned()
+        .unwrap_or(Value::Null);
 
     let verified = match authenticate_mcp_bearer(&headers, &state, &base_url, rpc_id.clone()) {
         Ok(v) => v,
@@ -284,7 +384,14 @@ pub async fn mcp_post(headers: HeaderMap, State(state): State<Arc<AppState>>, bo
 
     let payload: Value = match parsed_body {
         Ok(v) => v,
-        Err(e) => { return jsonrpc_err(StatusCode::BAD_REQUEST, Value::Null, -32700, &format!("Parse error: {e}"),); }
+        Err(e) => {
+            return jsonrpc_err(
+                StatusCode::BAD_REQUEST,
+                Value::Null,
+                -32700,
+                &format!("Parse error: {e}"),
+            );
+        }
     };
 
     if let Some(hdr_ver) = header_str(&headers, "MCP-Protocol-Version") {
@@ -321,14 +428,29 @@ pub async fn mcp_post(headers: HeaderMap, State(state): State<Arc<AppState>>, bo
                 );
             }
         } else {
-            return jsonrpc_err(StatusCode::NOT_FOUND, rpc_id, -32001, "Unknown or expired Mcp-Session-Id");
+            return jsonrpc_err(
+                StatusCode::NOT_FOUND,
+                rpc_id,
+                -32001,
+                "Unknown or expired Mcp-Session-Id",
+            );
         }
     }
 
     match method {
         "initialize" => {
-            if state.mcp_sessions.terminated_families.read().contains(&verified.family_id)
-            { return unauthorized_mcp_challenge(&base_url, rpc_id, "OAuth grant family has been revoked",); }
+            if state
+                .mcp_sessions
+                .terminated_families
+                .read()
+                .contains(&verified.family_id)
+            {
+                return unauthorized_mcp_challenge(
+                    &base_url,
+                    rpc_id,
+                    "OAuth grant family has been revoked",
+                );
+            }
             let req_ver = params.get("protocolVersion").and_then(|v| v.as_str());
             let negotiated = negotiate_protocol_version(req_ver);
             let sess = state.mcp_sessions.create_session(&verified, &negotiated);
@@ -342,7 +464,11 @@ pub async fn mcp_post(headers: HeaderMap, State(state): State<Arc<AppState>>, bo
                     controller_name: verified.client_name.clone(),
                     controller_platform: "mcp".to_string(),
                     controller_id: verified.client_id.clone(),
-                    target_node_id: verified.allowed_node_ids.first().cloned().unwrap_or_else(|| "*".to_string()),
+                    target_node_id: verified
+                        .allowed_node_ids
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| "*".to_string()),
                     target_device_id: "mcp".to_string(),
                     mode: RemoteControlMode::Desktop,
                     active_tool: None,
@@ -370,17 +496,27 @@ pub async fn mcp_post(headers: HeaderMap, State(state): State<Arc<AppState>>, bo
                 Some(&sess.session_id),
             )
         }
-        m if m.starts_with("notifications/") => { (StatusCode::ACCEPTED, HeaderMap::new()).into_response() }
+        m if m.starts_with("notifications/") => {
+            (StatusCode::ACCEPTED, HeaderMap::new()).into_response()
+        }
         "ping" => {
-            let pv = header_str(&headers, "MCP-Protocol-Version").unwrap_or_else(|| DEFAULT_MCP_VERSION.to_string());
+            let pv = header_str(&headers, "MCP-Protocol-Version")
+                .unwrap_or_else(|| DEFAULT_MCP_VERSION.to_string());
             jsonrpc_ok(rpc_id, json!({}), &pv, session_hdr.as_deref())
         }
         "tools/list" => {
-            let pv = header_str(&headers, "MCP-Protocol-Version").unwrap_or_else(|| DEFAULT_MCP_VERSION.to_string());
-            jsonrpc_ok(rpc_id, json!({ "tools": mcp_tool_definitions() }), &pv, session_hdr.as_deref(),)
+            let pv = header_str(&headers, "MCP-Protocol-Version")
+                .unwrap_or_else(|| DEFAULT_MCP_VERSION.to_string());
+            jsonrpc_ok(
+                rpc_id,
+                json!({ "tools": mcp_tool_definitions() }),
+                &pv,
+                session_hdr.as_deref(),
+            )
         }
         "resources/list" => {
-            let pv = header_str(&headers, "MCP-Protocol-Version").unwrap_or_else(|| DEFAULT_MCP_VERSION.to_string());
+            let pv = header_str(&headers, "MCP-Protocol-Version")
+                .unwrap_or_else(|| DEFAULT_MCP_VERSION.to_string());
             jsonrpc_ok(
                 rpc_id,
                 json!({
@@ -410,14 +546,41 @@ pub async fn mcp_post(headers: HeaderMap, State(state): State<Arc<AppState>>, bo
             )
         }
         "resources/read" => {
-            handle_resources_read(&headers, &state, &base_url, &verified, rpc_id, &params, session_hdr.as_deref(),)
+            handle_resources_read(
+                &headers,
+                &state,
+                &base_url,
+                &verified,
+                rpc_id,
+                &params,
+                session_hdr.as_deref(),
+            )
             .await
         }
         "tools/call" => {
-            handle_tools_call(&headers, &state, &base_url, &verified, rpc_id, &params, session_hdr.as_deref(),).await
+            handle_tools_call(
+                &headers,
+                &state,
+                &base_url,
+                &verified,
+                rpc_id,
+                &params,
+                session_hdr.as_deref(),
+            )
+            .await
         }
-        "" => jsonrpc_err(StatusCode::BAD_REQUEST, rpc_id, -32600, "Missing JSON-RPC method"),
-        other => jsonrpc_err(StatusCode::OK, rpc_id, -32601, &format!("Method not found: {other}"),),
+        "" => jsonrpc_err(
+            StatusCode::BAD_REQUEST,
+            rpc_id,
+            -32600,
+            "Missing JSON-RPC method",
+        ),
+        other => jsonrpc_err(
+            StatusCode::OK,
+            rpc_id,
+            -32601,
+            &format!("Method not found: {other}"),
+        ),
     }
 }
 
@@ -432,10 +595,20 @@ pub async fn mcp_get_sse(headers: HeaderMap, State(state): State<Arc<AppState>>)
     let sid = header_str(&headers, "Mcp-Session-Id");
     let rx = if let Some(ref s) = sid {
         let Some(entry) = state.mcp_sessions.get_session(s) else {
-            return jsonrpc_err(StatusCode::NOT_FOUND, Value::Null, -32001, "Unknown Mcp-Session-Id");
+            return jsonrpc_err(
+                StatusCode::NOT_FOUND,
+                Value::Null,
+                -32001,
+                "Unknown Mcp-Session-Id",
+            );
         };
         if entry.user_id != verified.user_id || entry.terminated {
-            return jsonrpc_err(StatusCode::GONE, Value::Null, -32001, "MCP session unavailable or terminated");
+            return jsonrpc_err(
+                StatusCode::GONE,
+                Value::Null,
+                -32001,
+                "MCP session unavailable or terminated",
+            );
         }
         entry.event_tx.subscribe()
     } else {
@@ -445,7 +618,8 @@ pub async fn mcp_get_sse(headers: HeaderMap, State(state): State<Arc<AppState>>)
                 "jsonrpc": "2.0",
                 "method": "notifications/ready",
                 "params": { "server": "fabushi-official-mcp" }
-            }).to_string(),
+            })
+            .to_string(),
         );
         rx
     };
@@ -453,13 +627,21 @@ pub async fn mcp_get_sse(headers: HeaderMap, State(state): State<Arc<AppState>>)
     let stream = futures::stream::unfold(rx, |mut rx| async move {
         loop {
             match rx.recv().await {
-                Ok(msg) => { return Some((Ok::<Event, Infallible>(Event::default().data(msg)), rx)); }
+                Ok(msg) => {
+                    return Some((Ok::<Event, Infallible>(Event::default().data(msg)), rx));
+                }
                 Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(broadcast::error::RecvError::Closed) => return None,
             }
         }
     });
-    Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(20)).text("ping"),).into_response()
+    Sse::new(stream)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(20))
+                .text("ping"),
+        )
+        .into_response()
 }
 
 /// `DELETE /mcp` — Closes an explicit `Mcp-Session-Id`
@@ -470,10 +652,20 @@ pub async fn mcp_delete(headers: HeaderMap, State(state): State<Arc<AppState>>) 
         Err(resp) => return resp,
     };
     let Some(sid) = header_str(&headers, "Mcp-Session-Id") else {
-        return jsonrpc_err(StatusCode::BAD_REQUEST, Value::Null, -32602, "Mcp-Session-Id header is required");
+        return jsonrpc_err(
+            StatusCode::BAD_REQUEST,
+            Value::Null,
+            -32602,
+            "Mcp-Session-Id header is required",
+        );
     };
     let Some(entry) = state.mcp_sessions.get_session(&sid) else {
-        return jsonrpc_err(StatusCode::NOT_FOUND, Value::Null, -32001, "Unknown Mcp-Session-Id");
+        return jsonrpc_err(
+            StatusCode::NOT_FOUND,
+            Value::Null,
+            -32001,
+            "Unknown Mcp-Session-Id",
+        );
     };
     if entry.user_id != verified.user_id {
         return jsonrpc_err(
@@ -483,8 +675,14 @@ pub async fn mcp_delete(headers: HeaderMap, State(state): State<Arc<AppState>>) 
             "Mcp-Session-Id belongs to a different user",
         );
     }
-    state.remote_sessions.disconnect_session(&state, verified.user_id, &sid, "mcp_client_delete");
-    (StatusCode::OK, Json(json!({ "closed": true, "session_id": sid }))).into_response()
+    state
+        .remote_sessions
+        .disconnect_session(&state, verified.user_id, &sid, "mcp_client_delete");
+    (
+        StatusCode::OK,
+        Json(json!({ "closed": true, "session_id": sid })),
+    )
+        .into_response()
 }
 
 async fn handle_resources_read(
@@ -496,14 +694,24 @@ async fn handle_resources_read(
     params: &Value,
     session_id: Option<&str>,
 ) -> Response {
-    let pv = header_str(headers, "MCP-Protocol-Version").unwrap_or_else(|| DEFAULT_MCP_VERSION.to_string());
-    let uri = params.get("uri").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+    let pv = header_str(headers, "MCP-Protocol-Version")
+        .unwrap_or_else(|| DEFAULT_MCP_VERSION.to_string());
+    let uri = params
+        .get("uri")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
 
     let (required_scope, payload_val) = match uri {
         "fabushi://devices" => {
             let now_ms = Utc::now().timestamp_millis();
-            let nodes = state.db.list_computer_nodes(verified.user_id, None, now_ms).unwrap_or_default().into_iter()
-                .filter(|n| is_node_allowed(verified, &n.node_id)).collect::<Vec<_>>();
+            let nodes = state
+                .db
+                .list_computer_nodes(verified.user_id, None, now_ms)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|n| is_node_allowed(verified, &n.node_id))
+                .collect::<Vec<_>>();
             ("devices:read", json!({ "devices": nodes }))
         }
         "fabushi://sessions" => {
@@ -511,10 +719,20 @@ async fn handle_resources_read(
             ("devices:read", json!({ "sessions": sessions }))
         }
         "fabushi://dialogs" => {
-            let chats = state.db.list_user_chats(UserId(verified.user_id)).unwrap_or_default();
+            let chats = state
+                .db
+                .list_user_chats(UserId(verified.user_id))
+                .unwrap_or_default();
             ("chats:read", json!({ "dialogs": chats }))
         }
-        _ => { return jsonrpc_err(StatusCode::NOT_FOUND, rpc_id, -32002, &format!("Resource not found: `{uri}`"),); }
+        _ => {
+            return jsonrpc_err(
+                StatusCode::NOT_FOUND,
+                rpc_id,
+                -32002,
+                &format!("Resource not found: `{uri}`"),
+            );
+        }
     };
 
     if !has_scope(verified, required_scope) {
@@ -541,9 +759,17 @@ fn has_scope(verified: &McpVerifiedAccessToken, required: &str) -> bool {
 
 fn is_node_allowed(verified: &McpVerifiedAccessToken, node_id: &str) -> bool {
     if verified.allowed_node_ids.is_empty()
-        || verified.allowed_node_ids.iter().any(|allowed| allowed == "*")
-    { return true; }
-    verified.allowed_node_ids.iter().any(|allowed| allowed == node_id)
+        || verified
+            .allowed_node_ids
+            .iter()
+            .any(|allowed| allowed == "*")
+    {
+        return true;
+    }
+    verified
+        .allowed_node_ids
+        .iter()
+        .any(|allowed| allowed == node_id)
 }
 
 fn required_scope_for_tool(tool_name: &str) -> Option<&'static str> {
@@ -551,12 +777,10 @@ fn required_scope_for_tool(tool_name: &str) -> Option<&'static str> {
         "list_devices" | "get_device_status" => Some("devices:read"),
         "request_human_takeover" => Some("devices:connect"),
         "capture_screen" | "get_accessibility_tree" => Some("screen:view"),
-        "semantic_ui_action" | "mouse_action" | "keyboard_type" | "keyboard_hotkey" => { Some("input:control") }
-        "terminal_list"
-        | "terminal_open"
-        | "terminal_exec"
-        | "terminal_send"
-        | "terminal_read"
+        "semantic_ui_action" | "mouse_action" | "keyboard_type" | "keyboard_hotkey" => {
+            Some("input:control")
+        }
+        "terminal_list" | "terminal_open" | "terminal_exec" | "terminal_send" | "terminal_read"
         | "terminal_kill" => Some("terminal:exec"),
         "file_list" | "file_read" | "clipboard_get" => Some("files:read"),
         "file_write" | "clipboard_set" => Some("files:write"),
@@ -576,12 +800,18 @@ fn summarize_tool_args(args: &Value) -> String {
     if let Some(obj) = clone.as_object_mut() {
         for sensitive in ["code", "text", "content", "data", "password"] {
             if let Some(v) = obj.get_mut(sensitive) {
-                if let Some(s) = v.as_str() { *v = Value::String(format!("<{} chars>", s.chars().count())); }
+                if let Some(s) = v.as_str() {
+                    *v = Value::String(format!("<{} chars>", s.chars().count()));
+                }
             }
         }
     }
     let s = clone.to_string();
-    if s.len() > 280 { format!("{}...", s.chars().take(277).collect::<String>()) } else { s }
+    if s.len() > 280 {
+        format!("{}...", s.chars().take(277).collect::<String>())
+    } else {
+        s
+    }
 }
 
 fn record_audit(
@@ -622,19 +852,37 @@ async fn handle_tools_call(
     session_hdr: Option<&str>,
 ) -> Response {
     let started = Instant::now();
-    let pv = header_str(headers, "MCP-Protocol-Version").unwrap_or_else(|| DEFAULT_MCP_VERSION.to_string());
+    let pv = header_str(headers, "MCP-Protocol-Version")
+        .unwrap_or_else(|| DEFAULT_MCP_VERSION.to_string());
 
-    let tool_name = params.get("name").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
-    let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+    let tool_name = params
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    let args = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
 
     let Some(req_scope) = required_scope_for_tool(tool_name) else {
-        return jsonrpc_err(StatusCode::NOT_FOUND, rpc_id, -32601, &format!("Unknown MCP tool `{tool_name}`"),);
+        return jsonrpc_err(
+            StatusCode::NOT_FOUND,
+            rpc_id,
+            -32601,
+            &format!("Unknown MCP tool `{tool_name}`"),
+        );
     };
 
-    let target_node_opt = args.get("node_id").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty())
+    let target_node_opt = args
+        .get("node_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(ToString::to_string);
 
-    let effective_session_id = session_hdr.map(ToString::to_string)
+    let effective_session_id = session_hdr
+        .map(ToString::to_string)
         .unwrap_or_else(|| format!("mcp_tok_{}", verified.token_id));
 
     if !has_scope(verified, req_scope) {
@@ -658,7 +906,9 @@ async fn handle_tools_call(
         );
     }
 
-    if state.mcp_sessions.is_terminated(&effective_session_id, verified)
+    if state
+        .mcp_sessions
+        .is_terminated(&effective_session_id, verified)
     {
         record_audit(
             state,
@@ -712,7 +962,11 @@ async fn handle_tools_call(
             controller_platform: "mcp".to_string(),
             controller_id: verified.client_id.clone(),
             target_node_id: target_node_opt.clone().unwrap_or_else(|| {
-                verified.allowed_node_ids.first().cloned().unwrap_or_else(|| "*".to_string())
+                verified
+                    .allowed_node_ids
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "*".to_string())
             }),
             target_device_id: "mcp".to_string(),
             mode: RemoteControlMode::Desktop,
@@ -746,7 +1000,9 @@ async fn handle_tools_call(
         res = execute_mcp_tool(state, verified, &effective_session_id, tool_name, &args) => res,
     };
 
-    state.remote_sessions.update_active_tool(state, &effective_session_id, None);
+    state
+        .remote_sessions
+        .update_active_tool(state, &effective_session_id, None);
 
     match exec_res {
         Ok(call_result) => {
@@ -787,7 +1043,11 @@ fn resolve_target_node_id(
     verified: &McpVerifiedAccessToken,
     args: &Value,
 ) -> std::result::Result<String, (StatusCode, i64, String, &'static str)> {
-    if let Some(nid) = args.get("node_id").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty())
+    if let Some(nid) = args
+        .get("node_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
     {
         if !is_node_allowed(verified, nid) {
             return Err((
@@ -805,11 +1065,20 @@ fn resolve_target_node_id(
     }
 
     let now_ms = Utc::now().timestamp_millis();
-    let nodes = state.db.list_computer_nodes(verified.user_id, None, now_ms).unwrap_or_default().into_iter()
-        .filter(|n| is_node_allowed(verified, &n.node_id)).collect::<Vec<_>>();
+    let nodes = state
+        .db
+        .list_computer_nodes(verified.user_id, None, now_ms)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|n| is_node_allowed(verified, &n.node_id))
+        .collect::<Vec<_>>();
 
-    if let Some(online) = nodes.iter().find(|n| n.online) { return Ok(online.node_id.clone()); }
-    if let Some(first) = nodes.first() { return Ok(first.node_id.clone()); }
+    if let Some(online) = nodes.iter().find(|n| n.online) {
+        return Ok(online.node_id.clone());
+    }
+    if let Some(first) = nodes.first() {
+        return Ok(first.node_id.clone());
+    }
 
     Err((
         StatusCode::BAD_REQUEST,
@@ -834,7 +1103,11 @@ async fn run_device_op(
         operation: op,
     };
 
-    let res = state.computers.execute_remote_command_preauthorized(verified.user_id, req, None).await.map_err(|e| {
+    let res = state
+        .computers
+        .execute_remote_command_preauthorized(verified.user_id, req, None)
+        .await
+        .map_err(|e| {
             (
                 StatusCode::OK,
                 -32000,
@@ -855,9 +1128,21 @@ fn text_tool_result(val: &Value) -> Value {
     })
 }
 
-fn extract_arg_str(args: &Value, key: &str) -> std::result::Result<String, (StatusCode, i64, String, &'static str)> {
-    args.get(key).and_then(|v| v.as_str()).map(|s| s.to_string()).filter(|s| !s.is_empty()).ok_or_else(|| {
-            (StatusCode::BAD_REQUEST, -32602, format!("Missing required argument `{key}`"), "invalid_params")
+fn extract_arg_str(
+    args: &Value,
+    key: &str,
+) -> std::result::Result<String, (StatusCode, i64, String, &'static str)> {
+    args.get(key)
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                -32602,
+                format!("Missing required argument `{key}`"),
+                "invalid_params",
+            )
         })
 }
 
@@ -873,22 +1158,34 @@ async fn execute_mcp_tool(
 
     match tool_name {
         "list_devices" => {
-            let nodes = state.db.list_computer_nodes(verified.user_id, None, now_ms).map_err(|e| {
+            let nodes = state
+                .db
+                .list_computer_nodes(verified.user_id, None, now_ms)
+                .map_err(|e| {
                     (
                         StatusCode::INTERNAL_SERVER_ERROR,
                         -32603,
                         e.to_string(),
                         "db_error",
                     )
-                })?.into_iter().filter(|n| is_node_allowed(verified, &n.node_id)).collect::<Vec<_>>();
+                })?
+                .into_iter()
+                .filter(|n| is_node_allowed(verified, &n.node_id))
+                .collect::<Vec<_>>();
             Ok(text_tool_result(&json!({ "devices": nodes })))
         }
         "get_device_status" => {
             let node_id = resolve_target_node_id(state, verified, args)?;
-            let node = state.db.list_computer_nodes(verified.user_id, None, now_ms).unwrap_or_default().into_iter()
+            let node = state
+                .db
+                .list_computer_nodes(verified.user_id, None, now_ms)
+                .unwrap_or_default()
+                .into_iter()
                 .find(|n| n.node_id == node_id);
             let displays = if node.as_ref().is_some_and(|n| n.online) {
-                state.computers.execute_remote_command_preauthorized(
+                state
+                    .computers
+                    .execute_remote_command_preauthorized(
                         verified.user_id,
                         RemoteComputerCommandRequest {
                             node_id: node_id.clone(),
@@ -898,14 +1195,19 @@ async fn execute_mcp_tool(
                             operation: RemoteComputerOp::DisplayList,
                         },
                         None,
-                    ).await.ok()
+                    )
+                    .await
+                    .ok()
             } else {
                 None
             };
-            Ok(text_tool_result(&json!({ "node_id": node_id, "node": node, "displays": displays, })))
+            Ok(text_tool_result(
+                &json!({ "node_id": node_id, "node": node, "displays": displays, }),
+            ))
         }
         "capture_screen" => {
-            let (node_id, val) = run_device_op(state, verified, args, RemoteComputerOp::CaptureScreen).await?;
+            let (node_id, val) =
+                run_device_op(state, verified, args, RemoteComputerOp::CaptureScreen).await?;
 
             let mut content = Vec::new();
             if let Some(data_url) = val.get("frame_data_url").and_then(|v| v.as_str()) {
@@ -929,41 +1231,93 @@ async fn execute_mcp_tool(
             }))
         }
         "get_accessibility_tree" => {
-            let max_depth = args.get("max_depth").and_then(|v| v.as_u64()).map(|v| v as u32);
-            let (_, val) = run_device_op(state, verified, args, RemoteComputerOp::AccessibilityTree { max_depth })
+            let max_depth = args
+                .get("max_depth")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32);
+            let (_, val) = run_device_op(
+                state,
+                verified,
+                args,
+                RemoteComputerOp::AccessibilityTree { max_depth },
+            )
             .await?;
             Ok(text_tool_result(&val))
         }
         "semantic_ui_action" => {
             let action = extract_arg_str(args, "action")?;
-            let element_id = args.get("element_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let value = args.get("value").or_else(|| args.get("text")).and_then(|v| v.as_str())
+            let element_id = args
+                .get("element_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let value = args
+                .get("value")
+                .or_else(|| args.get("text"))
+                .and_then(|v| v.as_str())
                 .map(ToString::to_string);
             let (_, val) = run_device_op(
                 state,
                 verified,
                 args,
-                RemoteComputerOp::SemanticAction { element_id, action, value, },
-            ).await?;
+                RemoteComputerOp::SemanticAction {
+                    element_id,
+                    action,
+                    value,
+                },
+            )
+            .await?;
             Ok(text_tool_result(&val))
         }
         "mouse_action" => {
             let action = extract_arg_str(args, "action")?;
             let x = args.get("x").and_then(|v| v.as_i64()).map(|v| v as i32);
             let y = args.get("y").and_then(|v| v.as_i64()).map(|v| v as i32);
-            let dx = args.get("dx").or_else(|| args.get("delta_x")).and_then(|v| v.as_i64()).map(|v| v as i32);
-            let dy = args.get("dy").or_else(|| args.get("delta_y")).and_then(|v| v.as_i64()).map(|v| v as i32);
-            let button = args.get("button").and_then(|v| v.as_str()).map(ToString::to_string);
+            let dx = args
+                .get("dx")
+                .or_else(|| args.get("delta_x"))
+                .and_then(|v| v.as_i64())
+                .map(|v| v as i32);
+            let dy = args
+                .get("dy")
+                .or_else(|| args.get("delta_y"))
+                .and_then(|v| v.as_i64())
+                .map(|v| v as i32);
+            let button = args
+                .get("button")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string);
             let clicks = args.get("clicks").and_then(|v| v.as_u64()).map(|v| v as u8);
-            let scroll_x = args.get("scroll_x").and_then(|v| v.as_i64()).map(|v| v as i32);
-            let scroll_y = args.get("scroll_y").and_then(|v| v.as_i64()).map(|v| v as i32);
-            let relative = args.get("relative").and_then(|v| v.as_bool()).unwrap_or(false);
+            let scroll_x = args
+                .get("scroll_x")
+                .and_then(|v| v.as_i64())
+                .map(|v| v as i32);
+            let scroll_y = args
+                .get("scroll_y")
+                .and_then(|v| v.as_i64())
+                .map(|v| v as i32);
+            let relative = args
+                .get("relative")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let (_, val) = run_device_op(
                 state,
                 verified,
                 args,
-                RemoteComputerOp::MouseAction { action, x, y, dx, dy, button, clicks, scroll_x, scroll_y, relative, },
-            ).await?;
+                RemoteComputerOp::MouseAction {
+                    action,
+                    x,
+                    y,
+                    dx,
+                    dy,
+                    button,
+                    clicks,
+                    scroll_x,
+                    scroll_y,
+                    relative,
+                },
+            )
+            .await?;
             Ok(text_tool_result(&val))
         }
         "keyboard_type" => {
@@ -978,12 +1332,19 @@ async fn execute_mcp_tool(
                     key: None,
                     modifiers: vec![],
                 },
-            ).await?;
+            )
+            .await?;
             Ok(text_tool_result(&val))
         }
         "keyboard_hotkey" => {
-            let keys: Vec<String> = args.get("keys").and_then(|v| v.as_array())
-                .map(|arr| { arr.iter().filter_map(|item| item.as_str().map(ToString::to_string)).collect() })
+            let keys: Vec<String> = args
+                .get("keys")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| item.as_str().map(ToString::to_string))
+                        .collect()
+                })
                 .unwrap_or_default();
             if keys.is_empty() {
                 return Err((
@@ -995,7 +1356,10 @@ async fn execute_mcp_tool(
             }
             let (modifiers, key) = if keys.len() > 1 {
                 (
-                    keys[..keys.len() - 1].iter().map(|k| k.to_ascii_lowercase()).collect(),
+                    keys[..keys.len() - 1]
+                        .iter()
+                        .map(|k| k.to_ascii_lowercase())
+                        .collect(),
                     keys[keys.len() - 1].clone(),
                 )
             } else {
@@ -1011,7 +1375,8 @@ async fn execute_mcp_tool(
                     key: Some(key),
                     modifiers,
                 },
-            ).await?;
+            )
+            .await?;
             Ok(text_tool_result(&val))
         }
         "terminal_list" => {
@@ -1030,11 +1395,15 @@ async fn execute_mcp_tool(
                     timeout_ms: None,
                     new_name: None,
                 },
-            ).await?;
+            )
+            .await?;
             Ok(text_tool_result(&val))
         }
         "terminal_open" => {
-            let session_name = args.get("session_name").or_else(|| args.get("session_id")).and_then(|v| v.as_str())
+            let session_name = args
+                .get("session_name")
+                .or_else(|| args.get("session_id"))
+                .and_then(|v| v.as_str())
                 .map(ToString::to_string);
             let (_, val) = run_device_op(
                 state,
@@ -1043,7 +1412,10 @@ async fn execute_mcp_tool(
                 RemoteComputerOp::TerminalOp {
                     op: "open".to_string(),
                     session_name,
-                    shell: args.get("shell").and_then(|v| v.as_str()).map(ToString::to_string),
+                    shell: args
+                        .get("shell")
+                        .and_then(|v| v.as_str())
+                        .map(ToString::to_string),
                     input: None,
                     command: None,
                     cols: args.get("cols").and_then(|v| v.as_u64()).map(|v| v as u16),
@@ -1051,25 +1423,42 @@ async fn execute_mcp_tool(
                     timeout_ms: None,
                     new_name: None,
                 },
-            ).await?;
+            )
+            .await?;
             Ok(text_tool_result(&val))
         }
         "terminal_exec" => {
             let command = extract_arg_str(args, "command")?;
-            let cwd = args.get("cwd").and_then(|v| v.as_str()).map(ToString::to_string);
-            let timeout_ms = args.get("timeout_ms").and_then(|v| v.as_u64())
-                .or_else(|| { args.get("timeout_secs").and_then(|v| v.as_u64()).map(|s| s * 1000) });
+            let cwd = args
+                .get("cwd")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string);
+            let timeout_ms = args.get("timeout_ms").and_then(|v| v.as_u64()).or_else(|| {
+                args.get("timeout_secs")
+                    .and_then(|v| v.as_u64())
+                    .map(|s| s * 1000)
+            });
             let (_, val) = run_device_op(
                 state,
                 verified,
                 args,
-                RemoteComputerOp::ShellExec { command, cwd, timeout_ms, },
-            ).await?;
+                RemoteComputerOp::ShellExec {
+                    command,
+                    cwd,
+                    timeout_ms,
+                },
+            )
+            .await?;
             Ok(text_tool_result(&val))
         }
         "terminal_send" => {
-            let tid = args.get("session_name").or_else(|| args.get("session_id")).and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty()).map(ToString::to_string).ok_or_else(|| {
+            let tid = args
+                .get("session_name")
+                .or_else(|| args.get("session_id"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .ok_or_else(|| {
                     (
                         StatusCode::BAD_REQUEST,
                         -32602,
@@ -1077,9 +1466,18 @@ async fn execute_mcp_tool(
                         "invalid_params",
                     )
                 })?;
-            let input = args.get("input").or_else(|| args.get("data")).and_then(|v| v.as_str())
-                .map(ToString::to_string).ok_or_else(|| {
-                    (StatusCode::BAD_REQUEST, -32602, "`input` string is required".to_string(), "invalid_params")
+            let input = args
+                .get("input")
+                .or_else(|| args.get("data"))
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string)
+                .ok_or_else(|| {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        -32602,
+                        "`input` string is required".to_string(),
+                        "invalid_params",
+                    )
                 })?;
             let (_, val) = run_device_op(
                 state,
@@ -1096,12 +1494,18 @@ async fn execute_mcp_tool(
                     timeout_ms: None,
                     new_name: None,
                 },
-            ).await?;
+            )
+            .await?;
             Ok(text_tool_result(&val))
         }
         "terminal_read" => {
-            let tid = args.get("session_name").or_else(|| args.get("session_id")).and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty()).map(ToString::to_string).ok_or_else(|| {
+            let tid = args
+                .get("session_name")
+                .or_else(|| args.get("session_id"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .ok_or_else(|| {
                     (
                         StatusCode::BAD_REQUEST,
                         -32602,
@@ -1124,12 +1528,18 @@ async fn execute_mcp_tool(
                     timeout_ms: None,
                     new_name: None,
                 },
-            ).await?;
+            )
+            .await?;
             Ok(text_tool_result(&val))
         }
         "terminal_kill" => {
-            let tid = args.get("session_name").or_else(|| args.get("session_id")).and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty()).map(ToString::to_string).ok_or_else(|| {
+            let tid = args
+                .get("session_name")
+                .or_else(|| args.get("session_id"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .ok_or_else(|| {
                     (
                         StatusCode::BAD_REQUEST,
                         -32602,
@@ -1152,34 +1562,64 @@ async fn execute_mcp_tool(
                     timeout_ms: None,
                     new_name: None,
                 },
-            ).await?;
+            )
+            .await?;
             Ok(text_tool_result(&val))
         }
         "file_list" => {
-            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".").to_string();
+            let path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or(".")
+                .to_string();
             let (_, val) =
                 run_device_op(state, verified, args, RemoteComputerOp::ListDir { path }).await?;
             Ok(text_tool_result(&val))
         }
         "file_read" => {
             let path = extract_arg_str(args, "path")?;
-            let max_bytes = args.get("max_bytes").and_then(|v| v.as_u64()).map(|v| v as usize);
-            let (_, val) = run_device_op(state, verified, args, RemoteComputerOp::ReadFile { path, max_bytes })
+            let max_bytes = args
+                .get("max_bytes")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize);
+            let (_, val) = run_device_op(
+                state,
+                verified,
+                args,
+                RemoteComputerOp::ReadFile { path, max_bytes },
+            )
             .await?;
             Ok(text_tool_result(&val))
         }
         "file_write" => {
             let path = extract_arg_str(args, "path")?;
-            let content = args.get("content").and_then(|v| v.as_str()).map(ToString::to_string).ok_or_else(|| {
-                    (StatusCode::BAD_REQUEST, -32602, "`content` string is required".to_string(), "invalid_params")
+            let content = args
+                .get("content")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string)
+                .ok_or_else(|| {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        -32602,
+                        "`content` string is required".to_string(),
+                        "invalid_params",
+                    )
                 })?;
-            let create_dirs = args.get("create_dirs").and_then(|v| v.as_bool()).unwrap_or(true);
+            let create_dirs = args
+                .get("create_dirs")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
             let (_, val) = run_device_op(
                 state,
                 verified,
                 args,
-                RemoteComputerOp::WriteFile { path, content, create_dirs, },
-            ).await?;
+                RemoteComputerOp::WriteFile {
+                    path,
+                    content,
+                    create_dirs,
+                },
+            )
+            .await?;
             Ok(text_tool_result(&val))
         }
         "clipboard_get" => {
@@ -1188,8 +1628,17 @@ async fn execute_mcp_tool(
             Ok(text_tool_result(&val))
         }
         "clipboard_set" => {
-            let text = args.get("text").and_then(|v| v.as_str()).map(ToString::to_string).ok_or_else(|| {
-                    (StatusCode::BAD_REQUEST, -32602, "`text` is required".to_string(), "invalid_params")
+            let text = args
+                .get("text")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string)
+                .ok_or_else(|| {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        -32602,
+                        "`text` is required".to_string(),
+                        "invalid_params",
+                    )
                 })?;
             let (_, val) = run_device_op(
                 state,
@@ -1200,13 +1649,21 @@ async fn execute_mcp_tool(
                     image_b64: None,
                     mime_type: Some("text/plain".to_string()),
                 },
-            ).await?;
+            )
+            .await?;
             Ok(text_tool_result(&val))
         }
         "assist_get_info" => {
-            let dev = args.get("device_id").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty())
+            let dev = args
+                .get("device_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .unwrap_or("default");
-            let rec = state.db.get_or_init_assist_device(verified.user_id, dev, now_ms).map_err(|e| {
+            let rec = state
+                .db
+                .get_or_init_assist_device(verified.user_id, dev, now_ms)
+                .map_err(|e| {
                     (
                         StatusCode::INTERNAL_SERVER_ERROR,
                         -32603,
@@ -1225,11 +1682,18 @@ async fn execute_mcp_tool(
         }
         "assist_manage" => {
             let action = extract_arg_str(args, "action")?;
-            let dev = args.get("device_id").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty())
+            let dev = args
+                .get("device_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .unwrap_or("default");
             let rec = match action.as_str() {
                 "allow" => {
-                    let allow = args.get("allow_assist").and_then(|v| v.as_bool()).ok_or_else(|| {
+                    let allow = args
+                        .get("allow_assist")
+                        .and_then(|v| v.as_bool())
+                        .ok_or_else(|| {
                             (
                                 StatusCode::BAD_REQUEST,
                                 -32602,
@@ -1237,7 +1701,10 @@ async fn execute_mcp_tool(
                                 "invalid_params",
                             )
                         })?;
-                    state.db.set_assist_allow(verified.user_id, dev, allow, now_ms).map_err(|e| {
+                    state
+                        .db
+                        .set_assist_allow(verified.user_id, dev, allow, now_ms)
+                        .map_err(|e| {
                             (
                                 StatusCode::INTERNAL_SERVER_ERROR,
                                 -32603,
@@ -1246,7 +1713,10 @@ async fn execute_mcp_tool(
                             )
                         })?
                 }
-                "reset_code" => state.db.reset_assist_temp_code(verified.user_id, dev, now_ms).map_err(|e| {
+                "reset_code" => state
+                    .db
+                    .reset_assist_temp_code(verified.user_id, dev, now_ms)
+                    .map_err(|e| {
                         (
                             StatusCode::INTERNAL_SERVER_ERROR,
                             -32603,
@@ -1264,8 +1734,17 @@ async fn execute_mcp_tool(
                             "invalid_params",
                         ));
                     }
-                    state.db.set_assist_custom_code(verified.user_id, dev, &code, now_ms)
-                        .map_err(|e| (StatusCode::BAD_REQUEST, -32602, e.to_string(), "invalid_params"))?
+                    state
+                        .db
+                        .set_assist_custom_code(verified.user_id, dev, &code, now_ms)
+                        .map_err(|e| {
+                            (
+                                StatusCode::BAD_REQUEST,
+                                -32602,
+                                e.to_string(),
+                                "invalid_params",
+                            )
+                        })?
                 }
                 _ => {
                     return Err((
@@ -1304,19 +1783,28 @@ async fn execute_mcp_tool(
                     return Err((
                         StatusCode::BAD_REQUEST,
                         -32602,
-                        "Unsupported power action; use lock, sleep, restart, or shutdown".to_string(),
+                        "Unsupported power action; use lock, sleep, restart, or shutdown"
+                            .to_string(),
                         "invalid_params",
                     ));
                 }
             };
-            let (_, val) =
-                run_device_op(state, verified, args, RemoteComputerOp::PowerAction { action }).await?;
+            let (_, val) = run_device_op(
+                state,
+                verified,
+                args,
+                RemoteComputerOp::PowerAction { action },
+            )
+            .await?;
             Ok(text_tool_result(&val))
         }
         "request_human_takeover" => {
             let node_id = resolve_target_node_id(state, verified, args)?;
             let reason = extract_arg_str(args, "reason")?;
-            let instructions = args.get("instructions").and_then(|v| v.as_str()).unwrap_or("");
+            let instructions = args
+                .get("instructions")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             let event = UpdateEvent::BotActivityChanged {
                 chat_id: ChatId(0),
                 bot_user_id: uid,
@@ -1328,11 +1816,16 @@ async fn execute_mcp_tool(
                         "client_name": verified.client_name,
                         "reason": reason,
                         "instructions": instructions,
-                    }).to_string(),
+                    })
+                    .to_string(),
                 ),
             };
-            state.gateway_hub.broadcast_to_user(uid, WsServerFrame::Update(event));
-            Ok(text_tool_result(&json!({ "status": "takeover_requested", "node_id": node_id, "reason": reason, })))
+            state
+                .gateway_hub
+                .broadcast_to_user(uid, WsServerFrame::Update(event));
+            Ok(text_tool_result(
+                &json!({ "status": "takeover_requested", "node_id": node_id, "reason": reason, }),
+            ))
         }
         "list_dialogs" => {
             let chats = state.db.list_user_chats(uid).map_err(|e| {
@@ -1348,16 +1841,36 @@ async fn execute_mcp_tool(
             Ok(text_tool_result(&json!({ "dialogs": sliced })))
         }
         "get_chat_history" => {
-            let chat_id_raw = args.get("chat_id").and_then(|v| v.as_i64()).ok_or_else(|| {
-                (StatusCode::BAD_REQUEST, -32602, "`chat_id` integer is required".to_string(), "invalid_params")
-            })?;
+            let chat_id_raw = args
+                .get("chat_id")
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        -32602,
+                        "`chat_id` integer is required".to_string(),
+                        "invalid_params",
+                    )
+                })?;
             let chat_id = ChatId(chat_id_raw);
             check_active_membership(state, chat_id, uid).map_err(|_| {
-                (StatusCode::FORBIDDEN, -32003, "User is not an active member of this chat".to_string(), "forbidden")
+                (
+                    StatusCode::FORBIDDEN,
+                    -32003,
+                    "User is not an active member of this chat".to_string(),
+                    "forbidden",
+                )
             })?;
-            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(30).clamp(1, 100) as u32;
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(30)
+                .clamp(1, 100) as u32;
             let before_id = args.get("before_id").and_then(|v| v.as_i64());
-            let msgs = state.db.list_messages_with_topic(chat_id, None, before_id, limit).map_err(|e| {
+            let msgs = state
+                .db
+                .list_messages_with_topic(chat_id, None, before_id, limit)
+                .map_err(|e| {
                     (
                         StatusCode::INTERNAL_SERVER_ERROR,
                         -32603,
@@ -1365,23 +1878,43 @@ async fn execute_mcp_tool(
                         "db_error",
                     )
                 })?;
-            let formatted: Vec<Value> = msgs.iter()
-                .map(|m| crate::routes::messages::format_message_json(state, m, uid)).collect();
-            Ok(text_tool_result(&json!({ "chat_id": chat_id_raw, "messages": formatted, })))
+            let formatted: Vec<Value> = msgs
+                .iter()
+                .map(|m| crate::routes::messages::format_message_json(state, m, uid))
+                .collect();
+            Ok(text_tool_result(
+                &json!({ "chat_id": chat_id_raw, "messages": formatted, }),
+            ))
         }
         "send_message" => {
-            let chat_id_raw = args.get("chat_id").and_then(|v| v.as_i64()).ok_or_else(|| {
-                (StatusCode::BAD_REQUEST, -32602, "`chat_id` integer is required".to_string(), "invalid_params")
-            })?;
+            let chat_id_raw = args
+                .get("chat_id")
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        -32602,
+                        "`chat_id` integer is required".to_string(),
+                        "invalid_params",
+                    )
+                })?;
             let text = extract_arg_str(args, "text")?;
             let mut body = json!({ "text": text });
             if let Some(reply_to) = args.get("reply_to_msg_id").and_then(|v| v.as_i64()) {
                 body["reply_to_msg_id"] = json!(reply_to);
             }
-            let resp = crate::routes::messages::send_for_chat(state, uid, chat_id_raw, body, StatusCode::CREATED)
+            let resp = crate::routes::messages::send_for_chat(
+                state,
+                uid,
+                chat_id_raw,
+                body,
+                StatusCode::CREATED,
+            )
             .await;
             let status = resp.status();
-            let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap_or_default();
+            let bytes = to_bytes(resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap_or_default();
             let parsed: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
             if !status.is_success() {
                 return Err((
@@ -1389,7 +1922,9 @@ async fn execute_mcp_tool(
                     -32000,
                     parsed
                         .get("error")
-                        .and_then(|e| e.get("message")).and_then(|v| v.as_str()).unwrap_or("Failed to send message")
+                        .and_then(|e| e.get("message"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Failed to send message")
                         .to_string(),
                     "send_message_failed",
                 ));
@@ -1398,7 +1933,11 @@ async fn execute_mcp_tool(
         }
         "search_messages" => {
             let query_str = extract_arg_str(args, "query")?;
-            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20).clamp(1, 100) as usize;
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(20)
+                .clamp(1, 100) as usize;
             let member_chat_ids = state.db.list_user_member_chat_ids(uid).unwrap_or_default();
             let member_set: HashSet<i64> = member_chat_ids.iter().map(|c| c.0).collect();
 
@@ -1415,9 +1954,19 @@ async fn execute_mcp_tool(
                 search_params = search_params.with_chat_id(cid.to_string());
             }
 
-            let mut results: Vec<Value> = state.search_indexer.search_hits(&search_params).unwrap_or_default()
-                .into_iter().filter(|h| { h.chat_id.parse::<i64>().is_ok_and(|cid| member_set.contains(&cid)) })
-                .take(limit).map(|h| json!(h)).collect();
+            let mut results: Vec<Value> = state
+                .search_indexer
+                .search_hits(&search_params)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|h| {
+                    h.chat_id
+                        .parse::<i64>()
+                        .is_ok_and(|cid| member_set.contains(&cid))
+                })
+                .take(limit)
+                .map(|h| json!(h))
+                .collect();
 
             if results.is_empty() {
                 let q_lower = query_str.to_ascii_lowercase();
@@ -1431,12 +1980,18 @@ async fn execute_mcp_tool(
                     if let Ok(msgs) = state.db.list_messages_with_topic(cid, None, None, 50) {
                         for m in msgs {
                             if m.content_json.to_ascii_lowercase().contains(&q_lower) {
-                                results.push(crate::routes::messages::format_message_json(state, &m, uid));
-                                if results.len() >= limit { break; }
+                                results.push(crate::routes::messages::format_message_json(
+                                    state, &m, uid,
+                                ));
+                                if results.len() >= limit {
+                                    break;
+                                }
                             }
                         }
                     }
-                    if results.len() >= limit { break; }
+                    if results.len() >= limit {
+                        break;
+                    }
                 }
             }
             Ok(text_tool_result(&json!({ "hits": results })))
@@ -1450,10 +2005,17 @@ async fn execute_mcp_tool(
         }
         "create_task" => {
             let title = extract_arg_str(args, "title")?;
-            let description = args.get("description").and_then(|v| v.as_str()).unwrap_or("");
+            let description = args
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             let task_id = format!("task_{}", random_hex(8));
             let fsm = TaskFsm::new(task_id.clone());
-            state.task_registry.write().await.insert(task_id.clone(), fsm);
+            state
+                .task_registry
+                .write()
+                .await
+                .insert(task_id.clone(), fsm);
             Ok(text_tool_result(&json!({
                 "task_id": task_id,
                 "title": title,
@@ -1462,16 +2024,34 @@ async fn execute_mcp_tool(
             })))
         }
         "list_bots" => {
-            let bots = state.db.list_all_bots().unwrap_or_default().into_iter()
-                .filter(|b| b.owner_user_id == verified.user_id as i64 || b.is_official).collect::<Vec<_>>();
+            let bots = state
+                .db
+                .list_all_bots()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|b| b.owner_user_id == verified.user_id as i64 || b.is_official)
+                .collect::<Vec<_>>();
             Ok(text_tool_result(&json!({ "bots": bots })))
         }
         "miniapp_list" => {
-            let installed = state.db.list_user_installed_mini_apps(verified.user_id as i64).unwrap_or_default();
-            let published = state.db.search_published_mini_apps("", None).unwrap_or_default();
-            Ok(text_tool_result(&json!({ "installed": installed, "published": published, })))
+            let installed = state
+                .db
+                .list_user_installed_mini_apps(verified.user_id as i64)
+                .unwrap_or_default();
+            let published = state
+                .db
+                .search_published_mini_apps("", None)
+                .unwrap_or_default();
+            Ok(text_tool_result(
+                &json!({ "installed": installed, "published": published, }),
+            ))
         }
-        _ => Err((StatusCode::NOT_FOUND, -32601, format!("Unknown MCP tool `{tool_name}`"), "unknown_tool")),
+        _ => Err((
+            StatusCode::NOT_FOUND,
+            -32601,
+            format!("Unknown MCP tool `{tool_name}`"),
+            "unknown_tool",
+        )),
     }
 }
 

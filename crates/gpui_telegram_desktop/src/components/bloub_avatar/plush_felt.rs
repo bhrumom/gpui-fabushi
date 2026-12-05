@@ -10,13 +10,15 @@ use std::f64::consts::TAU;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use gpui::{ObjectFit, ParentElement, Styled, StyledImage, div, img, px};
 use fabushi_ui_specs::contracts::avatar::{
     AvatarHue, AvatarMood, BloubShape, EngineShapeId, PlushState, PlushTransition,
 };
+use gpui::{ObjectFit, ParentElement, Styled, StyledImage, div, img, px};
 use parking_lot::Mutex;
 
-use super::silhouettes::{DEMI_VIEWBOX, RAYON, Silhouette, VIEW_BOX, engine_shape_radii, radius_at_angle};
+use super::silhouettes::{
+    DEMI_VIEWBOX, RAYON, Silhouette, VIEW_BOX, engine_shape_radii, radius_at_angle,
+};
 
 pub const EXPECTED_BUNDLED_WEBP_COUNT: usize = 73;
 const SHAPE_MORPH_SEC: f64 = 0.45;
@@ -342,7 +344,9 @@ impl BundledPlushAssets {
             _ => (*base).clone(),
         };
         let tinted = Arc::new(tint_rgba_image(&working, &resolved_hex));
-        self.tinted_rgba_cache.lock().insert(cache_key, tinted.clone());
+        self.tinted_rgba_cache
+            .lock()
+            .insert(cache_key, tinted.clone());
         Ok(tinted)
     }
 
@@ -428,12 +432,32 @@ pub fn tint_rgba_image(src: &image::RgbaImage, hex: &str) -> image::RgbaImage {
 
 /// Rec.709 desaturation color matrix (`plush-draw.ts:L219-L243`).
 pub fn saturation_matrix(s: f64) -> [f64; 20] {
-    let sat = if s.is_finite() { s.clamp(0.0, 2.0) } else { 1.0 };
+    let sat = if s.is_finite() {
+        s.clamp(0.0, 2.0)
+    } else {
+        1.0
+    };
     [
-        0.213 + 0.787 * sat, 0.715 - 0.715 * sat, 0.072 - 0.072 * sat, 0.0, 0.0,
-        0.213 - 0.213 * sat, 0.715 + 0.285 * sat, 0.072 - 0.072 * sat, 0.0, 0.0,
-        0.213 - 0.213 * sat, 0.715 - 0.715 * sat, 0.072 + 0.928 * sat, 0.0, 0.0,
-        0.0,                 0.0,                 0.0,                 1.0, 0.0,
+        0.213 + 0.787 * sat,
+        0.715 - 0.715 * sat,
+        0.072 - 0.072 * sat,
+        0.0,
+        0.0,
+        0.213 - 0.213 * sat,
+        0.715 + 0.285 * sat,
+        0.072 - 0.072 * sat,
+        0.0,
+        0.0,
+        0.213 - 0.213 * sat,
+        0.715 - 0.715 * sat,
+        0.072 + 0.928 * sat,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
     ]
 }
 
@@ -444,9 +468,15 @@ pub fn desaturate_rgba_image(src: &image::RgbaImage, saturation: f64) -> image::
         let r = f64::from(px[0]);
         let g = f64::from(px[1]);
         let b = f64::from(px[2]);
-        px[0] = (m[0] * r + m[1] * g + m[2] * b + 0.5).floor().clamp(0.0, 255.0) as u8;
-        px[1] = (m[5] * r + m[6] * g + m[7] * b + 0.5).floor().clamp(0.0, 255.0) as u8;
-        px[2] = (m[10] * r + m[11] * g + m[12] * b + 0.5).floor().clamp(0.0, 255.0) as u8;
+        px[0] = (m[0] * r + m[1] * g + m[2] * b + 0.5)
+            .floor()
+            .clamp(0.0, 255.0) as u8;
+        px[1] = (m[5] * r + m[6] * g + m[7] * b + 0.5)
+            .floor()
+            .clamp(0.0, 255.0) as u8;
+        px[2] = (m[10] * r + m[11] * g + m[12] * b + 0.5)
+            .floor()
+            .clamp(0.0, 255.0) as u8;
     }
     out
 }
@@ -480,7 +510,11 @@ pub fn plush_pixels(size_px: f32, scale_factor: f32) -> u32 {
 
 #[inline]
 fn clamp01(v: f64) -> f64 {
-    if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
 }
 
 #[inline]
@@ -927,31 +961,30 @@ pub fn composite_plush_rgba_with_assets(
                     Some(sz),
                 );
                 match (avant_img, apres_img) {
-                    (Some(av), Some(ap)) if sample.transition == PlushTransition::Warp => Some(
-                        Arc::new(warp_blend_bodies(
+                    (Some(av), Some(ap)) if sample.transition == PlushTransition::Warp => {
+                        Some(Arc::new(warp_blend_bodies(
                             &av,
                             &ap,
                             &sample.avant_radii,
                             &sample.apres_radii,
                             sample.transition_elapsed_sec,
                             sz,
-                        )),
-                    ),
-                    (Some(av), Some(ap)) if sample.transition == PlushTransition::Dissolve => Some(
-                        Arc::new(dissolve_blend_bodies(
+                        )))
+                    }
+                    (Some(av), Some(ap)) if sample.transition == PlushTransition::Dissolve => {
+                        Some(Arc::new(dissolve_blend_bodies(
                             &av,
                             &ap,
                             sample.transition_sample.melange,
                             sz,
-                        )),
-                    ),
+                        )))
+                    }
                     (_, ap) => ap,
                 }
             }
         };
         if let Some(body_tex) = blended_body {
-            let unit_scale =
-                (body_sx - 1.0).abs() < 1e-4 && (body_sy - 1.0).abs() < 1e-4;
+            let unit_scale = (body_sx - 1.0).abs() < 1e-4 && (body_sy - 1.0).abs() < 1e-4;
             if unit_scale && body_tex.width() == sz && body_tex.height() == sz {
                 let raw = body_tex.as_raw();
                 let inv_255 = 1.0 / 255.0;
@@ -1030,30 +1063,70 @@ pub fn composite_plush_rgba_with_assets(
             half_px,
         ];
         for eye in &sample.eyes {
-            paint_plush_eye_layer(&mut buf, sz, &vp_body, eye, sample.eye_scale, body_alpha, assets);
+            paint_plush_eye_layer(
+                &mut buf,
+                sz,
+                &vp_body,
+                eye,
+                sample.eye_scale,
+                body_alpha,
+                assets,
+            );
         }
     }
 
     if !sample.busy_dots.is_empty() {
         if let Ok(dot_tex) = assets.tinted_rgba("bloub/boule.webp", &sample.ink_hex, None) {
             for dot in &sample.busy_dots {
-                blit_viewbox_sprite(&mut buf, sz, px_per_vb, &dot_tex, dot.x, dot.y, dot.size, dot.size, dot.opacity);
+                blit_viewbox_sprite(
+                    &mut buf,
+                    sz,
+                    px_per_vb,
+                    &dot_tex,
+                    dot.x,
+                    dot.y,
+                    dot.size,
+                    dot.size,
+                    dot.opacity,
+                );
             }
         }
     }
     if let Some(notif) = sample.notif_ball {
         if let Ok(notif_tex) = assets.tinted_rgba("bloub/boule.webp", NOTIFY_COLOR, None) {
-            blit_viewbox_sprite(&mut buf, sz, px_per_vb, &notif_tex, notif.x, notif.y, notif.size, notif.size, notif.opacity);
+            blit_viewbox_sprite(
+                &mut buf,
+                sz,
+                px_per_vb,
+                &notif_tex,
+                notif.x,
+                notif.y,
+                notif.size,
+                notif.size,
+                notif.opacity,
+            );
         }
     }
     if !sample.sleep_zs.is_empty() {
         let ink_rgb = parse_hex_rgb(&sample.ink_hex);
         for z in &sample.sleep_zs {
             let pts = [
-                (half_px + (z.x - z.half) * px_per_vb, half_px + (z.y - z.half) * px_per_vb),
-                (half_px + (z.x + z.half) * px_per_vb, half_px + (z.y - z.half) * px_per_vb),
-                (half_px + (z.x - z.half) * px_per_vb, half_px + (z.y + z.half) * px_per_vb),
-                (half_px + (z.x + z.half) * px_per_vb, half_px + (z.y + z.half) * px_per_vb),
+                (
+                    half_px + (z.x - z.half) * px_per_vb,
+                    half_px + (z.y - z.half) * px_per_vb,
+                ),
+                (
+                    half_px + (z.x + z.half) * px_per_vb,
+                    half_px + (z.y - z.half) * px_per_vb,
+                ),
+                (
+                    half_px + (z.x - z.half) * px_per_vb,
+                    half_px + (z.y + z.half) * px_per_vb,
+                ),
+                (
+                    half_px + (z.x + z.half) * px_per_vb,
+                    half_px + (z.y + z.half) * px_per_vb,
+                ),
             ];
             rasterize_round_polyline(&mut buf, sz, &pts, z.width * px_per_vb, ink_rgb, z.opacity);
         }
@@ -1290,7 +1363,11 @@ pub fn cached_static_plush_render_image(
 fn plush_pose_signature(sample: &PlushFrameSample, pixel_size: u32) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    sample.character.as_ref().map(std::mem::discriminant).hash(&mut h);
+    sample
+        .character
+        .as_ref()
+        .map(std::mem::discriminant)
+        .hash(&mut h);
     std::mem::discriminant(&sample.shape).hash(&mut h);
     std::mem::discriminant(&sample.state).hash(&mut h);
     std::mem::discriminant(&sample.expression).hash(&mut h);
@@ -1320,7 +1397,12 @@ fn plush_pose_signature(sample: &PlushFrameSample, pixel_size: u32) -> u64 {
         ((eye.translate_y * 2.0).round() as i32).hash(&mut h);
         eye.lid.is_some().hash(&mut h);
         eye.closed_arc
-            .map(|a| ((a.opacity * 32.0).round() as i32, (a.bend_y * 4.0).round() as i32))
+            .map(|a| {
+                (
+                    (a.opacity * 32.0).round() as i32,
+                    (a.bend_y * 4.0).round() as i32,
+                )
+            })
             .hash(&mut h);
     }
     sample.busy_dots.len().hash(&mut h);
@@ -1376,9 +1458,7 @@ pub fn cached_animated_plush_render_image(
     }
     let rgba = composite_plush_rgba(sample, pixel_size);
     let rendered = rgba_to_gpui_render_image(rgba);
-    let evicted = cache
-        .lock()
-        .insert_returning_evicted(key, rendered.clone());
+    let evicted = cache.lock().insert_returning_evicted(key, rendered.clone());
     (rendered, evicted)
 }
 
@@ -1450,4 +1530,3 @@ pub fn render_plush_seed_avatar(
     let sample = renderer.sample_plush_frame(now_sec, reduced_motion);
     render_plush_avatar_element(&sample, size_px)
 }
-

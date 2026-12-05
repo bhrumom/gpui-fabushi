@@ -2,6 +2,11 @@
 
 use std::fs;
 
+use fabushi_ui_specs::contracts::avatar::{
+    AVATAR_EXPRESSIONS, AvatarStyle, BloubExpression, EngineShapeId, PlushState, PlushTransition,
+    stable_index,
+};
+use fabushi_ui_specs::contracts::channels::{ChannelIcon, ChannelMember};
 use gpui::{point, px, size};
 use gpui_telegram_desktop::components::avatar::{
     Avatar, GROK_COLOR_PALETTE, GrokPersonaState, parse_fabushi_hex_color,
@@ -11,11 +16,6 @@ use gpui_telegram_desktop::components::bloub_avatar::*;
 use gpui_telegram_desktop::theme::openbot_palette::*;
 use gpui_telegram_desktop::theme::{TdesktopThemeMode, TdesktopThemePalette};
 use image::{ImageEncoder, Rgba, RgbaImage};
-use fabushi_ui_specs::contracts::avatar::{
-    AVATAR_EXPRESSIONS, AvatarStyle, BloubExpression, EngineShapeId, PlushState, PlushTransition,
-    stable_index,
-};
-use fabushi_ui_specs::contracts::channels::{ChannelIcon, ChannelMember};
 
 fn encode_test_png(width: u32, height: u32, noisy: bool) -> Vec<u8> {
     let mut img = RgbaImage::new(width, height);
@@ -23,7 +23,12 @@ fn encode_test_png(width: u32, height: u32, noisy: bool) -> Vec<u8> {
         for x in 0..width {
             let px_val = if noisy {
                 let h = (x.wrapping_mul(2_654_435_761)) ^ (y.wrapping_mul(2_246_822_519));
-                Rgba([(h & 0xFF) as u8, ((h >> 8) & 0xFF) as u8, ((h >> 16) & 0xFF) as u8, 255])
+                Rgba([
+                    (h & 0xFF) as u8,
+                    ((h >> 8) & 0xFF) as u8,
+                    ((h >> 16) & 0xFF) as u8,
+                    255,
+                ])
             } else {
                 Rgba([59, 147, 240, 255])
             };
@@ -446,8 +451,7 @@ fn ob_f04_clusters_284px_editor_normalizer_crew_pile_mascots_and_app_logo() {
             agent_id: format!("agent-{i}"),
         })
         .collect();
-    let row_eval =
-        resolve_channel_cluster(&members_5, ChannelAvatarLayout::Row, None, None, false);
+    let row_eval = resolve_channel_cluster(&members_5, ChannelAvatarLayout::Row, None, None, false);
     assert_eq!(row_eval.shown_faces, 3);
     assert_eq!(row_eval.plus_pill, None);
     assert_eq!(row_eval.row_overlap_px, -16.0);
@@ -466,7 +470,10 @@ fn ob_f04_clusters_284px_editor_normalizer_crew_pile_mascots_and_app_logo() {
     assert_eq!(broken_eval.mode, ChannelClusterMode::IconTile);
 
     // 284px AgentAvatarEditorState
-    assert_eq!(AgentAvatarEditorState::popover_width_for_panel(400.0), 284.0);
+    assert_eq!(
+        AgentAvatarEditorState::popover_width_for_panel(400.0),
+        284.0
+    );
     let mut editor = AgentAvatarEditorState::new("agent-1", None, None, None, None);
     assert_eq!(editor.style(), AvatarStyle::Plush);
     assert!(editor.automatic_color_selected());
@@ -474,7 +481,13 @@ fn ob_f04_clusters_284px_editor_normalizer_crew_pile_mascots_and_app_logo() {
         .set_style(AvatarStyle::Flat)
         .expect("switch to flat")
         .expect("patch emitted");
-    assert!(flat_patch.avatar_seed.as_deref().unwrap_or("").contains(":flat:"));
+    assert!(
+        flat_patch
+            .avatar_seed
+            .as_deref()
+            .unwrap_or("")
+            .contains(":flat:")
+    );
     assert_eq!(editor.style(), AvatarStyle::Flat);
     let mut rng = Mulberry32::new(42);
     let _ = editor.shuffle(&mut rng).expect("shuffle succeeds");
@@ -513,8 +526,9 @@ fn ob_f04_clusters_284px_editor_normalizer_crew_pile_mascots_and_app_logo() {
     assert_eq!(gi.frame_count, 4);
     assert!(gi.byte_length <= 524_288);
 
-    let noisy_out = AvatarImageNormalizer::normalize_bytes(&encode_test_png(600, 600, true), Some("image/png"))
-        .expect("noisy png normalizes within 512 KiB");
+    let noisy_out =
+        AvatarImageNormalizer::normalize_bytes(&encode_test_png(600, 600, true), Some("image/png"))
+            .expect("noisy png normalizes within 512 KiB");
     assert!(noisy_out.byte_length <= 524_288);
 
     let huge = vec![0u8; 11 * 1024 * 1024];
@@ -651,9 +665,15 @@ fn ob_f05_palette_oklab_watcher_transitions_and_six_backdrops() {
     assert!(custom_backdrop_kind("image/svg+xml", 128).is_none());
 
     // sweepTheme & beam overlays
-    let sweep_state = ThemeSweepState::new(OpenBotColorScheme::Dark, OpenBotColorScheme::Light, false);
+    let sweep_state =
+        ThemeSweepState::new(OpenBotColorScheme::Dark, OpenBotColorScheme::Light, false);
     let _sweep_el = render_theme_sweep_overlay(&sweep_state);
-    let beam_state = BeamWaveState::new(point(px(32.0), px(96.0)), size(px(960.0), px(640.0)), true, false);
+    let beam_state = BeamWaveState::new(
+        point(px(32.0), px(96.0)),
+        size(px(960.0), px(640.0)),
+        true,
+        false,
+    );
     let _beam_el = render_beam_overlay(&beam_state);
 }
 
@@ -715,8 +735,19 @@ fn all_six_m2_ui_probes_and_baseline_avatar_tdesktop_non_regression() {
         assert_eq!(parse_fabushi_hex_color(spec.id), Some(spec.swatch_rgb));
     }
     for shape in [
-        "classic", "blob", "pebble", "squircle", "tablet", "wedge", "hex", "cloud", "teardrop",
-        "bloub:pentagone", "bloub:agent-1", "plush:nexo", "plush:agent-1",
+        "classic",
+        "blob",
+        "pebble",
+        "squircle",
+        "tablet",
+        "wedge",
+        "hex",
+        "cloud",
+        "teardrop",
+        "bloub:pentagone",
+        "bloub:agent-1",
+        "plush:nexo",
+        "plush:agent-1",
     ] {
         let _el = render_fabushi_shape_avatar(shape, 0x2AABEE, "Alice Bot", 36.0);
     }
@@ -879,17 +910,20 @@ fn m1_ui_f01_openbot_tokens_typed_accessors_oklab_and_chrome_sync() {
 
 #[test]
 fn m1_ui_f02_plush_bot_default_routing_felt_badges_and_channel_avatar() {
+    use fabushi_ui_specs::contracts::avatar::{
+        ACTIVITY_HOLD_MS, AgentStepActivity, AvatarHue, AvatarMood, BloubShape,
+    };
     use gpui_telegram_desktop::components::avatar::{
         FeltStatusBadgeState, GrokBotAvatarProps, legacy_shape_to_bloub_shape,
         render_channel_avatar, render_felt_status_badge, render_grok_bot_avatar,
         render_plush_bot_avatar, render_plush_bot_avatar_with_controller,
     };
-    use fabushi_ui_specs::contracts::avatar::{
-        ACTIVITY_HOLD_MS, AgentStepActivity, AvatarHue, AvatarMood, BloubShape,
-    };
 
     // Legacy shape mappings & deterministic fallback for generic blob/teardrop/empty
-    assert_eq!(legacy_shape_to_bloub_shape("pebble"), Some(BloubShape::Galet));
+    assert_eq!(
+        legacy_shape_to_bloub_shape("pebble"),
+        Some(BloubShape::Galet)
+    );
     assert_eq!(
         legacy_shape_to_bloub_shape("squircle"),
         Some(BloubShape::Squircle)
@@ -906,7 +940,10 @@ fn m1_ui_f02_plush_bot_default_routing_felt_badges_and_channel_avatar() {
         legacy_shape_to_bloub_shape("hexagon"),
         Some(BloubShape::Hexagone)
     );
-    assert_eq!(legacy_shape_to_bloub_shape("cloud"), Some(BloubShape::Nuage));
+    assert_eq!(
+        legacy_shape_to_bloub_shape("cloud"),
+        Some(BloubShape::Nuage)
+    );
     assert_eq!(
         legacy_shape_to_bloub_shape("wedge"),
         Some(BloubShape::Triangle)
@@ -959,7 +996,8 @@ fn m1_ui_f02_plush_bot_default_routing_felt_badges_and_channel_avatar() {
         AvatarMood::Connecting,
         AvatarMood::Asleep,
     ] {
-        let _div = render_plush_bot_avatar("bot-mood", None, None, Some("#3b93f0"), 36.0, mood, None);
+        let _div =
+            render_plush_bot_avatar("bot-mood", None, None, Some("#3b93f0"), 36.0, mood, None);
     }
     for act in [
         AgentStepActivity::Searching,
@@ -1191,12 +1229,12 @@ fn m1_ui_f04_page_rail_width_pins_persistence_and_more_menu_highlight() {
 
 #[test]
 fn energy_avatar_and_backdrop_frame_caps_and_idle_zero_fps_regression() {
+    use fabushi_ui_specs::contracts::avatar::AvatarMood;
     use gpui_telegram_desktop::components::bloub_avatar::{
         AVATAR_FPS, AgentAvatarProps, BACKGROUND_AVATAR_FPS, LiveAvatarSpec,
         step_live_avatar_for_test,
     };
     use gpui_telegram_desktop::theme::openbot_palette::BACKDROP_FRAME_MS;
-    use fabushi_ui_specs::contracts::avatar::AvatarMood;
 
     assert!(AVATAR_FPS <= 30, "AVATAR_FPS must be capped <= 30");
     assert!(
@@ -1250,13 +1288,13 @@ fn exit_throttled_window_child(code: i32, use_underscore_exit: bool) -> ! {
 }
 
 fn dispatch_throttled_window_child(use_underscore_exit: bool) -> ! {
+    use fabushi_ui_specs::contracts::avatar::AvatarMood;
     use futures::FutureExt as _;
     use gpui::{
         App, AppContext, Application, AsyncApp, Bounds, Context, IntoElement, ParentElement,
         Render, Styled, Window, WindowBounds, WindowOptions, div,
     };
     use gpui_telegram_desktop::theme::TelegramAssetSource;
-    use fabushi_ui_specs::contracts::avatar::AvatarMood;
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},

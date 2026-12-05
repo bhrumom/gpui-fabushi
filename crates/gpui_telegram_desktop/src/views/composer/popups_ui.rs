@@ -1,16 +1,16 @@
 //! Autocomplete Popup, Attachments Drawer, Formatting Toolbar & Send Options Menu (`popups_ui`).
 
-use gpui::*;
 use gpui::prelude::FluentBuilder;
+use gpui::*;
 
-use crate::components::avatar::render_plush_bot_avatar;
-use crate::components::bots::bot_attach_web_view::peer_matches_types;
-use crate::i18n::{tr_key_or, tr_str};
-use crate::theme::{tg_icon, IconName, TdesktopThemePalette};
-use crate::views::stage::openbot_stage_chrome::{openbot_stage_icon, OpenBotStageIcon};
 use super::attachments_drawer::{AttachmentKind, ComposerAttachMiniApp};
 use super::field_autocomplete::{AutocompleteType, FieldAutocomplete};
 use super::formatting_bar::{FormattingBar, TextStyleKind};
+use crate::components::avatar::render_plush_bot_avatar;
+use crate::components::bots::bot_attach_web_view::peer_matches_types;
+use crate::i18n::{tr_key_or, tr_str};
+use crate::theme::{IconName, TdesktopThemePalette, tg_icon};
+use crate::views::stage::openbot_stage_chrome::{OpenBotStageIcon, openbot_stage_icon};
 
 /// OpenBot `+` `ComposerAddMenu` semantic actions (`UI-F13`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,9 +47,8 @@ pub const OPENBOT_PICKER_ROW_HEIGHT_PX: f32 = 29.0;
 pub const OPENBOT_PICKER_MAX_VISIBLE_ROWS: usize = 7;
 pub const OPENBOT_PICKER_MESSAGES_DEBOUNCE_MS: u64 = 150;
 pub const OPENBOT_PICKER_MESSAGES_MIN_QUERY: usize = 3;
-pub const OPENBOT_AT_PICKER_SECTIONS: [&str; 5] = [
-    "agents", "files", "tabs", "threads", "messages",
-];
+pub const OPENBOT_AT_PICKER_SECTIONS: [&str; 5] =
+    ["agents", "files", "tabs", "threads", "messages"];
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct OpenBotPickerPopupLayout {
@@ -75,7 +74,8 @@ impl OpenBotPickerPopupLayout {
         let scroll_enabled = total_rows > self.visible_rows;
         self.scroll_enabled = scroll_enabled;
         self.fade_top = scroll_enabled && scroll_offset > 0;
-        self.fade_bottom = scroll_enabled && scroll_offset.saturating_add(self.visible_rows) < total_rows;
+        self.fade_bottom =
+            scroll_enabled && scroll_offset.saturating_add(self.visible_rows) < total_rows;
         self
     }
 }
@@ -127,7 +127,8 @@ pub struct ComposerAddMenuLayout {
 /// Computes the OpenBot `+` add-menu entries and separator layout for a peer (`UI-F12-06`).
 /// Consumed directly by `render_composer_add_menu`.
 pub fn compute_composer_add_menu_layout(is_bot: bool, is_group: bool) -> ComposerAddMenuLayout {
-    let items = crate::views::openbot::composer::ComposerAddMenuItem::items_for_peer(is_bot, is_group);
+    let items =
+        crate::views::openbot::composer::ComposerAddMenuItem::items_for_peer(is_bot, is_group);
     let mut separator_after_indices = Vec::new();
     // Place an internal group separator between attachment/skill actions and voice/new-chat
     // only when items exist strictly on both sides (never leading or trailing).
@@ -156,9 +157,18 @@ pub fn compute_composer_add_menu_layout(is_bot: bool, is_group: bool) -> Compose
 }
 
 const EMOJI_SHORTCODES: &[(&str, &str)] = &[
-    (":thumbsup:", "👍"), (":+1:", "👍"), (":heart:", "❤️"), (":fire:", "🔥"),
-    (":joy:", "😂"), (":smile:", "😄"), (":rocket:", "🚀"), (":party:", "🎉"),
-    (":check:", "✅"), (":100:", "💯"), (":thinking:", "🤔"), (":eyes:", "👀"),
+    (":thumbsup:", "👍"),
+    (":+1:", "👍"),
+    (":heart:", "❤️"),
+    (":fire:", "🔥"),
+    (":joy:", "😂"),
+    (":smile:", "😄"),
+    (":rocket:", "🚀"),
+    (":party:", "🎉"),
+    (":check:", "✅"),
+    (":100:", "💯"),
+    (":thinking:", "🤔"),
+    (":eyes:", "👀"),
 ];
 
 pub fn render_autocomplete_popup<V: 'static>(
@@ -188,29 +198,40 @@ pub fn render_autocomplete_popup<V: 'static>(
             palette,
         )
         .with_scroll_offset(ac.mention_rows.len(), scroll_top);
-        let hbg = if is_apple { ob.hover() } else { palette.row_hover_rgba() };
+        let hbg = if is_apple {
+            ob.hover()
+        } else {
+            palette.row_hover_rgba()
+        };
         let active_bg = if is_apple {
             ob.bg_control_active()
         } else {
             palette.row_active_rgba()
         };
         let tucked_bg: Rgba = if is_apple {
-            if is_dark { rgb(0x121212).into() } else { rgb(0xF8F8FA).into() }
+            if is_dark {
+                rgb(0x121212).into()
+            } else {
+                rgb(0xF8F8FA).into()
+            }
         } else {
             rgb(palette.menu_bg).into()
         };
         let tucked_border: Rgba = if is_apple {
-            if is_dark { rgb(0x222222).into() } else { rgb(0xE6E6EA).into() }
+            if is_dark {
+                rgb(0x222222).into()
+            } else {
+                rgb(0xE6E6EA).into()
+            }
         } else {
             palette.hairline_border_rgba()
         };
         let mut box_el = div()
             .id("composer-autocomplete-popup")
             .when(is_apple, |el| {
-                el.w_full()
-                    .max_h(px(
-                        (picker_layout.max_visible_rows as f32) * picker_layout.row_height_px + 10.0,
-                    ))
+                el.w_full().max_h(px((picker_layout.max_visible_rows as f32)
+                    * picker_layout.row_height_px
+                    + 10.0))
             })
             .when(!is_apple, |el| el.w(px(360.0)).max_h(px(320.0)))
             .when(picker_layout.scroll_enabled || !is_apple, |el| {
@@ -235,9 +256,10 @@ pub fn render_autocomplete_popup<V: 'static>(
         for (idx, m) in ac.mention_rows.iter().take(12).enumerate() {
             let act = on_action.clone();
             let active = idx == sel_idx;
-            let insert = crate::views::composer::composer_event_handlers::format_mention_insertion_token(
-                m, is_apple,
-            );
+            let insert =
+                crate::views::composer::composer_event_handlers::format_mention_insertion_token(
+                    m, is_apple,
+                );
             let role_badge = ac.role_hint_for(m);
             let is_everyone = m.is_everyone();
             let hue = if is_everyone {
@@ -266,7 +288,11 @@ pub fn render_autocomplete_popup<V: 'static>(
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(openbot_stage_icon(OpenBotStageIcon::UsersRound, 11.5, ob.text_primary()))
+                    .child(openbot_stage_icon(
+                        OpenBotStageIcon::UsersRound,
+                        11.5,
+                        ob.text_primary(),
+                    ))
                     .into_any_element()
             } else if m.is_bot && is_apple {
                 let seed = m
@@ -311,7 +337,11 @@ pub fn render_autocomplete_popup<V: 'static>(
                     .text_size(px(if is_apple { 9.5 } else { 10.5 }))
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgb(0xFFFFFF))
-                    .child(if initials.is_empty() { "U".to_string() } else { initials })
+                    .child(if initials.is_empty() {
+                        "U".to_string()
+                    } else {
+                        initials
+                    })
                     .into_any_element()
             };
 
@@ -343,7 +373,11 @@ pub fn render_autocomplete_popup<V: 'static>(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            act(this, ComposerPopupAction::ChooseAutocomplete(insert.clone()), cx);
+                            act(
+                                this,
+                                ComposerPopupAction::ChooseAutocomplete(insert.clone()),
+                                cx,
+                            );
                         }),
                     )
                     .flex()
@@ -451,12 +485,20 @@ pub fn render_autocomplete_popup<V: 'static>(
             AutocompleteType::Mentions => {}
             AutocompleteType::Hashtags => {
                 for h in &ac.hashtag_rows {
-                    rows.push((format!("#{}", h.tag), "Hashtag".to_string(), format!("#{} ", h.tag)));
+                    rows.push((
+                        format!("#{}", h.tag),
+                        "Hashtag".to_string(),
+                        format!("#{} ", h.tag),
+                    ));
                 }
             }
             AutocompleteType::BotCommands => {
                 for c in &ac.bot_command_rows {
-                    rows.push((format!("/{}", c.command), c.description.clone(), format!("/{} ", c.command)));
+                    rows.push((
+                        format!("/{}", c.command),
+                        c.description.clone(),
+                        format!("/{} ", c.command),
+                    ));
                 }
             }
             AutocompleteType::Stickers => {
@@ -511,18 +553,35 @@ pub fn render_autocomplete_popup<V: 'static>(
                 .px(px(10.0))
                 .py(px(6.0))
                 .rounded(px(8.0))
-                .when(active, |el| el.bg(TdesktopThemePalette::rgba_with_alpha(palette.accent, 0.20)))
+                .when(active, |el| {
+                    el.bg(TdesktopThemePalette::rgba_with_alpha(palette.accent, 0.20))
+                })
                 .cursor_pointer()
                 .hover(move |s| s.bg(rgb(hbg)))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    act(this, ComposerPopupAction::ChooseAutocomplete(insert.clone()), cx);
+                    act(
+                        this,
+                        ComposerPopupAction::ChooseAutocomplete(insert.clone()),
+                        cx,
+                    );
                 }))
                 .flex()
                 .items_center()
                 .justify_between()
                 .gap(px(10.0))
-                .child(div().text_size(px(13.0)).font_weight(FontWeight::BOLD).text_color(rgb(palette.accent)).child(primary))
-                .child(div().text_size(px(12.0)).text_color(rgb(palette.text_secondary)).child(secondary)),
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(palette.accent))
+                        .child(primary),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(rgb(palette.text_secondary))
+                        .child(secondary),
+                ),
         );
     }
 
@@ -547,12 +606,42 @@ pub fn render_attachments_drawer_with_apps<V: 'static>(
     on_action: impl Fn(&mut V, ComposerPopupAction, &mut Context<V>) + Clone + 'static,
 ) -> AnyElement {
     let entries = [
-        (AttachmentKind::PhotoOrVideo, IconName::Camera, 0x0A84FFu32, tr_key_or(lang_id, "lng_attach_photo_video", "Photo or Video")),
-        (AttachmentKind::DocumentOrFile, IconName::FileDoc, 0x5E5CE6u32, tr_key_or(lang_id, "lng_attach_file", "File")),
-        (AttachmentKind::CreatePoll, IconName::Poll, 0xFF9F0Au32, tr_key_or(lang_id, "lng_polls_create", "Poll")),
-        (AttachmentKind::CreateTodo, IconName::SelectCheck, 0x10B981u32, tr_str(lang_id, "任务清单", "Checklist")),
-        (AttachmentKind::SendLocation, IconName::LocationPin, 0x30D158u32, tr_key_or(lang_id, "lng_attach_location", "Location")),
-        (AttachmentKind::ShareContact, IconName::ContactsUsers, 0x64D2FFu32, tr_key_or(lang_id, "lng_attach_contact", "Contact")),
+        (
+            AttachmentKind::PhotoOrVideo,
+            IconName::Camera,
+            0x0A84FFu32,
+            tr_key_or(lang_id, "lng_attach_photo_video", "Photo or Video"),
+        ),
+        (
+            AttachmentKind::DocumentOrFile,
+            IconName::FileDoc,
+            0x5E5CE6u32,
+            tr_key_or(lang_id, "lng_attach_file", "File"),
+        ),
+        (
+            AttachmentKind::CreatePoll,
+            IconName::Poll,
+            0xFF9F0Au32,
+            tr_key_or(lang_id, "lng_polls_create", "Poll"),
+        ),
+        (
+            AttachmentKind::CreateTodo,
+            IconName::SelectCheck,
+            0x10B981u32,
+            tr_str(lang_id, "任务清单", "Checklist"),
+        ),
+        (
+            AttachmentKind::SendLocation,
+            IconName::LocationPin,
+            0x30D158u32,
+            tr_key_or(lang_id, "lng_attach_location", "Location"),
+        ),
+        (
+            AttachmentKind::ShareContact,
+            IconName::ContactsUsers,
+            0x64D2FFu32,
+            tr_key_or(lang_id, "lng_attach_contact", "Contact"),
+        ),
     ];
     let hbg = palette.menu_hover_bg;
     let filtered_apps: Vec<ComposerAttachMiniApp> = attach_apps
@@ -660,17 +749,53 @@ pub fn render_attachments_drawer_with_apps<V: 'static>(
                     ),
             );
             if add_sep_after {
-                box_el = box_el.child(div().w_full().h(px(1.0)).my(px(3.0)).bg(ob.border_hairline()));
+                box_el = box_el.child(
+                    div()
+                        .w_full()
+                        .h(px(1.0))
+                        .my(px(3.0))
+                        .bg(ob.border_hairline()),
+                );
             }
         }
-        box_el = box_el.child(div().w_full().h(px(1.0)).my(px(4.0)).bg(ob.border_hairline()));
+        box_el = box_el.child(
+            div()
+                .w_full()
+                .h(px(1.0))
+                .my(px(4.0))
+                .bg(ob.border_hairline()),
+        );
         let extra_tools: [(ComposerPopupAction, &str, &str); 6] = [
-            (ComposerPopupAction::OpenBotAdd(ComposerOpenBotAddAction::EmojiPicker), "😊", tr_str(lang_id, "表情 / 贴纸", "Emoji & Stickers")),
-            (ComposerPopupAction::OpenBotAdd(ComposerOpenBotAddAction::Formatting), "Aa", tr_str(lang_id, "文字格式", "Formatting")),
-            (ComposerPopupAction::ChooseAttachment(AttachmentKind::CreatePoll), "📊", tr_key_or(lang_id, "lng_polls_create", "Poll")),
-            (ComposerPopupAction::ChooseAttachment(AttachmentKind::CreateTodo), "☑️", tr_str(lang_id, "任务清单", "Checklist")),
-            (ComposerPopupAction::ChooseAttachment(AttachmentKind::SendLocation), "📍", tr_key_or(lang_id, "lng_attach_location", "Location")),
-            (ComposerPopupAction::ChooseAttachment(AttachmentKind::ShareContact), "👤", tr_key_or(lang_id, "lng_attach_contact", "Contact")),
+            (
+                ComposerPopupAction::OpenBotAdd(ComposerOpenBotAddAction::EmojiPicker),
+                "😊",
+                tr_str(lang_id, "表情 / 贴纸", "Emoji & Stickers"),
+            ),
+            (
+                ComposerPopupAction::OpenBotAdd(ComposerOpenBotAddAction::Formatting),
+                "Aa",
+                tr_str(lang_id, "文字格式", "Formatting"),
+            ),
+            (
+                ComposerPopupAction::ChooseAttachment(AttachmentKind::CreatePoll),
+                "📊",
+                tr_key_or(lang_id, "lng_polls_create", "Poll"),
+            ),
+            (
+                ComposerPopupAction::ChooseAttachment(AttachmentKind::CreateTodo),
+                "☑️",
+                tr_str(lang_id, "任务清单", "Checklist"),
+            ),
+            (
+                ComposerPopupAction::ChooseAttachment(AttachmentKind::SendLocation),
+                "📍",
+                tr_key_or(lang_id, "lng_attach_location", "Location"),
+            ),
+            (
+                ComposerPopupAction::ChooseAttachment(AttachmentKind::ShareContact),
+                "👤",
+                tr_key_or(lang_id, "lng_attach_contact", "Contact"),
+            ),
         ];
         for (idx, (popup_act, glyph, label)) in extra_tools.into_iter().enumerate() {
             let act = on_action.clone();
@@ -714,7 +839,13 @@ pub fn render_attachments_drawer_with_apps<V: 'static>(
         }
         if !filtered_apps.is_empty() {
             box_el = box_el
-                .child(div().w_full().h(px(1.0)).my(px(4.0)).bg(ob.border_hairline()))
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(1.0))
+                        .my(px(4.0))
+                        .bg(ob.border_hairline()),
+                )
                 .child(
                     div()
                         .px(px(9.0))
@@ -729,7 +860,10 @@ pub fn render_attachments_drawer_with_apps<V: 'static>(
                 let app_owned = app.clone();
                 box_el = box_el.child(
                     div()
-                        .id(SharedString::from(format!("att-miniapp-{}", app.short_name)))
+                        .id(SharedString::from(format!(
+                            "att-miniapp-{}",
+                            app.short_name
+                        )))
                         .h(px(30.0))
                         .px(px(9.0))
                         .rounded(px(8.0))
@@ -737,7 +871,11 @@ pub fn render_attachments_drawer_with_apps<V: 'static>(
                         .hover(move |s| s.bg(hover_bg))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            act(this, ComposerPopupAction::ChooseMiniApp(app_owned.clone()), cx);
+                            act(
+                                this,
+                                ComposerPopupAction::ChooseMiniApp(app_owned.clone()),
+                                cx,
+                            );
                         }))
                         .flex()
                         .items_center()
@@ -815,23 +953,29 @@ pub fn render_attachments_drawer_with_apps<V: 'static>(
         for app in filtered_apps {
             let act = on_action.clone();
             let app_owned = app.clone();
-            let badge: String = app
-                .title
-                .chars()
-                .take(1)
-                .collect::<String>()
-                .to_uppercase();
-            let icon_col = if app.icon_color != 0 { app.icon_color } else { palette.accent };
+            let badge: String = app.title.chars().take(1).collect::<String>().to_uppercase();
+            let icon_col = if app.icon_color != 0 {
+                app.icon_color
+            } else {
+                palette.accent
+            };
             box_el = box_el.child(
                 div()
-                    .id(SharedString::from(format!("att-miniapp-{}", app.short_name)))
+                    .id(SharedString::from(format!(
+                        "att-miniapp-{}",
+                        app.short_name
+                    )))
                     .px(px(10.0))
                     .py(px(6.0))
                     .rounded(px(7.0))
                     .cursor_pointer()
                     .hover(move |s| s.bg(rgb(hbg)))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        act(this, ComposerPopupAction::ChooseMiniApp(app_owned.clone()), cx);
+                        act(
+                            this,
+                            ComposerPopupAction::ChooseMiniApp(app_owned.clone()),
+                            cx,
+                        );
                     }))
                     .flex()
                     .items_center()
@@ -848,16 +992,34 @@ pub fn render_attachments_drawer_with_apps<V: 'static>(
                             .text_size(px(10.5))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(0xFFFFFF))
-                            .child(if badge.is_empty() { "M".to_string() } else { badge }),
+                            .child(if badge.is_empty() {
+                                "M".to_string()
+                            } else {
+                                badge
+                            }),
                     )
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .overflow_hidden()
-                            .child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(rgb(palette.text_primary)).child(app.title))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(palette.text_primary))
+                                    .child(app.title),
+                            )
                             .when(!app.bot_username.is_empty(), |col| {
-                                col.child(div().text_size(px(10.5)).text_color(rgb(palette.text_secondary)).child(format!("@{}", app.bot_username.trim_start_matches('@'))))
+                                col.child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(rgb(palette.text_secondary))
+                                        .child(format!(
+                                            "@{}",
+                                            app.bot_username.trim_start_matches('@')
+                                        )),
+                                )
                             }),
                     ),
             );
@@ -920,13 +1082,21 @@ pub fn render_formatting_toolbar<V: 'static>(
                 .px(px(9.0))
                 .py(px(3.0))
                 .rounded(px(6.0))
-                .when(active, |el| el.bg(TdesktopThemePalette::rgba_with_alpha(palette.accent, 0.22)))
+                .when(active, |el| {
+                    el.bg(TdesktopThemePalette::rgba_with_alpha(palette.accent, 0.22))
+                })
                 .cursor_pointer()
                 .hover(move |s| s.bg(rgb(hbg)))
-                .on_click(cx.listener(move |this, _, _, cx| a(this, ComposerPopupAction::ApplyFormat(kind), cx)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    a(this, ComposerPopupAction::ApplyFormat(kind), cx)
+                }))
                 .text_size(px(12.0))
                 .font_weight(FontWeight::BOLD)
-                .text_color(rgb(if active { palette.accent } else { palette.text_primary }))
+                .text_color(rgb(if active {
+                    palette.accent
+                } else {
+                    palette.text_primary
+                }))
                 .child(lbl),
         );
     }
@@ -971,12 +1141,23 @@ pub fn render_send_options_popup<V: 'static>(
                 .rounded(px(if is_apple { 8.0 } else { 7.0 }))
                 .cursor_pointer()
                 .hover(move |s| s.bg(rgb(hbg)))
-                .on_click(cx.listener(move |this, _, _, cx| a_sil(this, ComposerPopupAction::SendSilent, cx)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    a_sil(this, ComposerPopupAction::SendSilent, cx)
+                }))
                 .flex()
                 .items_center()
                 .gap(px(8.0))
                 .child(tg_icon(IconName::Mute, 15.0, palette.icon_fg))
-                .child(div().text_size(px(13.0)).text_color(rgb(palette.text_primary)).child(tr_key_or(lang_id, "lng_send_silent_message", "Send Without Sound"))),
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .text_color(rgb(palette.text_primary))
+                        .child(tr_key_or(
+                            lang_id,
+                            "lng_send_silent_message",
+                            "Send Without Sound",
+                        )),
+                ),
         )
         .child(
             div()
@@ -986,12 +1167,23 @@ pub fn render_send_options_popup<V: 'static>(
                 .rounded(px(if is_apple { 8.0 } else { 7.0 }))
                 .cursor_pointer()
                 .hover(move |s| s.bg(rgb(hbg)))
-                .on_click(cx.listener(move |this, _, _, cx| a_sch(this, ComposerPopupAction::ScheduleMessage, cx)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    a_sch(this, ComposerPopupAction::ScheduleMessage, cx)
+                }))
                 .flex()
                 .items_center()
                 .gap(px(8.0))
                 .child(tg_icon(IconName::ClockSending, 15.0, palette.icon_fg))
-                .child(div().text_size(px(13.0)).text_color(rgb(palette.text_primary)).child(tr_key_or(lang_id, "lng_schedule_message", "Schedule Message"))),
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .text_color(rgb(palette.text_primary))
+                        .child(tr_key_or(
+                            lang_id,
+                            "lng_schedule_message",
+                            "Schedule Message",
+                        )),
+                ),
         );
     card = if is_apple {
         card.shadow(palette.popover_shadows())

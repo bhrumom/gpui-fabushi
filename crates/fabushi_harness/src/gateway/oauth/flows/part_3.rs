@@ -245,18 +245,6 @@ impl OAuthAttemptManager {
 
         (expired_count, evicted_count)
     }
-
-    /// Spawns a background 30-second scrubber task (`SCRUB_INTERVAL_MS`).
-    pub fn spawn_scrubber(&self) -> tokio::task::JoinHandle<()> {
-        let mgr = self.clone();
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_millis(SCRUB_INTERVAL_MS));
-            loop {
-                interval.tick().await;
-                mgr.scrub_at(Utc::now().timestamp_millis());
-            }
-        })
-    }
 }
 
 /// Normalized secret credential payload for OpenCode `auth export/import` and storage.

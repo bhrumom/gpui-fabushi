@@ -3,10 +3,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use gpui::{AsyncApp, Context, WeakEntity};
 use crate::views::app_shell::local_coding_runtime::{
-    probe_local_coding_providers, CodingHostRuntimeConfig, LocalCodingHostRuntime,
+    CodingHostRuntimeConfig, LocalCodingHostRuntime, probe_local_coding_providers,
 };
+use gpui::{AsyncApp, Context, WeakEntity};
 use gpui_telegram_proto::{CodingHostCommand, CodingHostEvent};
 
 use crate::views::shell::AppShell;
@@ -25,11 +25,21 @@ pub fn coding_command_owner_user_id(cmd: &CodingHostCommand) -> u64 {
 /// Returns the optional `target_device_id` declared by a [`CodingHostCommand`].
 pub fn coding_command_target_device_id(cmd: &CodingHostCommand) -> Option<&str> {
     match cmd {
-        CodingHostCommand::ProbeProviders { target_device_id, .. }
-        | CodingHostCommand::StartTurn { target_device_id, .. }
-        | CodingHostCommand::CancelTurn { target_device_id, .. }
-        | CodingHostCommand::ResolveApproval { target_device_id, .. }
-        | CodingHostCommand::Control { target_device_id, .. } => target_device_id.as_deref(),
+        CodingHostCommand::ProbeProviders {
+            target_device_id, ..
+        }
+        | CodingHostCommand::StartTurn {
+            target_device_id, ..
+        }
+        | CodingHostCommand::CancelTurn {
+            target_device_id, ..
+        }
+        | CodingHostCommand::ResolveApproval {
+            target_device_id, ..
+        }
+        | CodingHostCommand::Control {
+            target_device_id, ..
+        } => target_device_id.as_deref(),
     }
 }
 

@@ -132,7 +132,11 @@ impl RoutingGroup {
     }
 
     pub fn canonical_id(&self) -> String {
-        self.id.trim().strip_prefix("group/").unwrap_or(self.id.trim()).to_string()
+        self.id
+            .trim()
+            .strip_prefix("group/")
+            .unwrap_or(self.id.trim())
+            .to_string()
     }
 
     pub fn qualified_model_name(&self) -> String {
@@ -327,30 +331,6 @@ impl CircuitBreaker {
         format!("{provider_id}::{status}::{norm_err}")
     }
 
-    pub fn is_forbidden_alike(&self, provider_id: &str, status: u16, error_text: &str) -> bool {
-        let fp = Self::error_fingerprint(provider_id, status, error_text);
-        if self.known_forbidden_alike.contains(&fp) {
-            return true;
-        }
-        let err_lower = error_text.to_ascii_lowercase();
-        if status == 400 || status == 403 {
-            if err_lower.contains("safety")
-                || err_lower.contains("policy")
-                || err_lower.contains("prompt")
-                || err_lower.contains("content_filter")
-                || err_lower.contains("invalid_request")
-                || err_lower.contains("unsupported_country")
-                || err_lower.contains("context_length")
-                || err_lower.contains("maximum context")
-                || err_lower.contains("model not found")
-                || err_lower.contains("not supported")
-            {
-                return true;
-            }
-        }
-        false
-    }
-
     pub fn record_upstream_error(
         &mut self,
         seat_or_account: &str,
@@ -388,7 +368,10 @@ impl CircuitBreaker {
 
         // Multi-account error disambiguation across identical 403 / 5xx
         if status == 403 || status >= 500 {
-            let list = self.recent_error_fingerprints.entry(fp.clone()).or_default();
+            let list = self
+                .recent_error_fingerprints
+                .entry(fp.clone())
+                .or_default();
             list.retain(|(_, ts)| now_ms.saturating_sub(*ts) <= 60_000);
             list.push((seat_or_account.to_string(), now_ms));
 
@@ -418,12 +401,16 @@ impl CircuitBreaker {
             || err_lower.contains("billing")
             || err_lower.contains("balance")
         {
-            let step = self.credit_steps.entry(seat_or_account.to_string()).or_insert(0);
+            let step = self
+                .credit_steps
+                .entry(seat_or_account.to_string())
+                .or_insert(0);
             let idx = (*step).min(CREDIT_REST_LADDER_MS.len().saturating_sub(1));
             let dur = CREDIT_REST_LADDER_MS[idx];
             *step = (*step + 1).min(CREDIT_REST_LADDER_MS.len().saturating_sub(1));
             (RestKind::CreditRest, dur)
-        } else if (status == 429 && (err_lower.contains("overload") || err_lower.contains("capacity")))
+        } else if (status == 429
+            && (err_lower.contains("overload") || err_lower.contains("capacity")))
             || status == 503
             || status == 529
         {
@@ -434,7 +421,10 @@ impl CircuitBreaker {
                 .or_else(|| retry_after_secs.map(|s| (s as i64).saturating_mul(1000).max(1000)))
                 .unwrap_or(3600 * 1000);
             (RestKind::QuotaRest, dur)
-        } else if status == 429 || err_lower.contains("rate_limit") || err_lower.contains("rate limit") {
+        } else if status == 429
+            || err_lower.contains("rate_limit")
+            || err_lower.contains("rate limit")
+        {
             let current_failures = self
                 .rests
                 .get(seat_or_account)
@@ -472,7 +462,8 @@ impl CircuitBreaker {
             error: Some(error_text.to_string()),
         };
 
-        self.rests.insert(seat_or_account.to_string(), rest_state.clone());
+        self.rests
+            .insert(seat_or_account.to_string(), rest_state.clone());
         self.last_cleared_accounts.clear();
         Ok(Some(rest_state))
     }
@@ -481,20 +472,6 @@ impl CircuitBreaker {
         self.rests
             .get(seat_or_account)
             .is_some_and(|r| r.is_active(now_ms))
-    }
-
-    pub fn get_rest_state(&self, seat_or_account: &str, now_ms: i64) -> Option<&RestState> {
-        let state = self.rests.get(seat_or_account)?;
-        if state.is_active(now_ms) {
-            Some(state)
-        } else {
-            None
-        }
-    }
-
-    pub fn clear_rest(&mut self, seat_or_account: &str) {
-        self.rests.remove(seat_or_account);
-        self.last_cleared_accounts = vec![seat_or_account.to_string()];
     }
 
     pub fn record_success(&mut self, seat_or_account: &str) {
@@ -544,7 +521,13 @@ pub struct RouteRuntimeMetrics {
 const MAX_TRACE_RING: usize = 64;
 
 impl RouteRuntimeMetrics {
-    pub fn record_usage(&mut self, seat_key: &str, tokens: u64, latency_ms: Option<u64>, now_ms: i64) {
+    pub fn record_usage(
+        &mut self,
+        seat_key: &str,
+        tokens: u64,
+        latency_ms: Option<u64>,
+        now_ms: i64,
+    ) {
         self.seats
             .entry(seat_key.to_string())
             .or_default()
@@ -643,7 +626,6 @@ pub enum IntentTier {
     Standard,
     Deep,
 }
-
 
 mod part_2;
 pub use part_2::*;

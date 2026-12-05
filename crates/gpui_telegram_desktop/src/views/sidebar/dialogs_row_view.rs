@@ -4,20 +4,19 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 
 use crate::components::avatar::{
-    legacy_shape_to_bloub_shape, parse_fabushi_hex_color, render_channel_avatar_with_hover,
-    render_felt_status_badge, render_openbot_bot_plush_or_flat_interactive,
-    render_plush_bot_avatar_interactive, ChannelAgentBrief, ChannelAvatarLayout,
-    FeltStatusBadgeState,
+    ChannelAgentBrief, ChannelAvatarLayout, FeltStatusBadgeState, legacy_shape_to_bloub_shape,
+    parse_fabushi_hex_color, render_channel_avatar_with_hover, render_felt_status_badge,
+    render_openbot_bot_plush_or_flat_interactive, render_plush_bot_avatar_interactive,
 };
 use crate::components::bloub_avatar::{
-    compute_working_badge_layout, is_live_avatar_group_hovered, set_live_avatar_group_hover,
-    AvatarMotionMode, PlushCharacterId, SidebarPlushRingKind,
+    AvatarMotionMode, PlushCharacterId, SidebarPlushRingKind, compute_working_badge_layout,
+    is_live_avatar_group_hovered, set_live_avatar_group_hover,
 };
 use crate::components::grok_bot_avatar::{
-    render_grok_bot_avatar, GrokBotAvatarProps, GrokPersonaState,
+    GrokBotAvatarProps, GrokPersonaState, render_grok_bot_avatar,
 };
 use crate::i18n::tr_str;
-use crate::theme::{tg_icon, tg_icon_rgba, IconName, TdesktopThemePalette};
+use crate::theme::{IconName, TdesktopThemePalette, tg_icon, tg_icon_rgba};
 use crate::views::chat_sidebar::{
     BotGrokAvatarVisual, DialogDeliveryStatus, DialogItemModel, OPENBOT_HIDE_TIMESTAMP_WIDTH,
     ROW_HEIGHT,
@@ -123,7 +122,10 @@ fn grapheme_clusters_with_units(s: &str) -> Vec<(&str, usize)> {
                 iter.next();
                 end = next_idx + next_ch.len_utf8();
                 prev = next_ch;
-            } else if !consumed_ri_pair && is_regional_indicator(first) && is_regional_indicator(next_ch) {
+            } else if !consumed_ri_pair
+                && is_regional_indicator(first)
+                && is_regional_indicator(next_ch)
+            {
                 consumed_ri_pair = true;
                 iter.next();
                 end = next_idx + next_ch.len_utf8();
@@ -141,7 +143,13 @@ fn grapheme_clusters_with_units(s: &str) -> Vec<(&str, usize)> {
 pub fn format_sidebar_row_preview(raw: &str, sidebar_width_px: f32) -> (String, bool) {
     let single_line: String = raw
         .chars()
-        .map(|ch| if ch == '\n' || ch == '\r' || ch == '\t' { ' ' } else { ch })
+        .map(|ch| {
+            if ch == '\n' || ch == '\r' || ch == '\t' {
+                ' '
+            } else {
+                ch
+            }
+        })
         .collect();
     let trimmed = single_line.trim();
     if trimmed.is_empty() {
@@ -256,7 +264,8 @@ pub fn compute_openbot_dialog_row_layout(
         opacity: if archived_or_hidden { 0.5 } else { 1.0 },
         grayscale: archived_or_hidden,
         thread_chevron_hover: has_topics,
-        thread_subrow_height_px: crate::views::sidebar::dialogs_overlays::OPENBOT_THREAD_SUBROW_HEIGHT_PX,
+        thread_subrow_height_px:
+            crate::views::sidebar::dialogs_overlays::OPENBOT_THREAD_SUBROW_HEIGHT_PX,
         preview_displayed,
         preview_truncated,
         avatar_is_plush_3d,
@@ -401,7 +410,10 @@ pub fn resolve_dialog_preview_priority(
 
     let is_grok_blocked = meta.grok_avatar.as_ref().is_some_and(|g| {
         let s = g.execution_state.trim().to_ascii_lowercase();
-        matches!(s.as_str(), "blocked" | "awaiting_approval" | "approval" | "needs_approval")
+        matches!(
+            s.as_str(),
+            "blocked" | "awaiting_approval" | "approval" | "needs_approval"
+        )
     });
     if let Some(ref typing) = item.typing_indicator {
         if let Some(rest) = strip_known_prefix(typing, BLOCKED_PREFIXES) {
@@ -430,7 +442,12 @@ pub fn resolve_dialog_preview_priority(
         return DialogPreviewPriority::BlockedApproval(detail);
     }
 
-    if let Some(draft) = meta.draft_text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(draft) = meta
+        .draft_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         return DialogPreviewPriority::Draft(draft.to_string());
     }
 
@@ -446,7 +463,9 @@ pub fn resolve_dialog_preview_priority(
     if let Some(ref ga) = meta.grok_avatar {
         let st = ga.execution_state.trim().to_ascii_lowercase();
         let active_label = match st.as_str() {
-            "tool" | "working" | "coding" => Some(tr_str(lang_id, "正在执行工具…", "Running tools…")),
+            "tool" | "working" | "coding" => {
+                Some(tr_str(lang_id, "正在执行工具…", "Running tools…"))
+            }
             "writing" => Some(tr_str(lang_id, "正在组织回复…", "Writing reply…")),
             "thinking" | "searching" | "running" | "browsing" | "reading" | "editing"
             | "delegating" | "reviewing" | "connecting" => {
@@ -511,7 +530,8 @@ fn derive_cluster_tiles(
         .into_iter()
         .enumerate()
         .map(|(idx, glyph)| {
-            let hue = TdesktopThemePalette::bot_hue_name_for_id(seed_id.wrapping_add(idx as u64 * 3 + 1));
+            let hue =
+                TdesktopThemePalette::bot_hue_name_for_id(seed_id.wrapping_add(idx as u64 * 3 + 1));
             let (fill, _, _) = TdesktopThemePalette::bot_hue_colors(hue, is_dark);
             (glyph, fill)
         })
@@ -544,10 +564,9 @@ pub fn render_composite_group_avatar(
             (0.0, avatar_size_px - tile_d),
             (avatar_size_px - tile_d, avatar_size_px - tile_d),
         ];
-        tiles
-            .into_iter()
-            .zip(positions)
-            .fold(container, |acc, ((glyph, color), (left_px, top_px))| {
+        tiles.into_iter().zip(positions).fold(
+            container,
+            |acc, ((glyph, color), (left_px, top_px))| {
                 acc.child(
                     div()
                         .absolute()
@@ -567,7 +586,8 @@ pub fn render_composite_group_avatar(
                         .text_color(rgb(0xFFFFFF))
                         .child(glyph),
                 )
-            })
+            },
+        )
     } else {
         let tile_d = (avatar_size_px * 0.66).round();
         let font_px = (tile_d * 0.44).clamp(9.0, 14.0);
@@ -575,10 +595,9 @@ pub fn render_composite_group_avatar(
             (0.0, 0.0),
             (avatar_size_px - tile_d, avatar_size_px - tile_d),
         ];
-        tiles
-            .into_iter()
-            .zip(positions)
-            .fold(container, |acc, ((glyph, color), (left_px, top_px))| {
+        tiles.into_iter().zip(positions).fold(
+            container,
+            |acc, ((glyph, color), (left_px, top_px))| {
                 acc.child(
                     div()
                         .absolute()
@@ -598,7 +617,8 @@ pub fn render_composite_group_avatar(
                         .text_color(rgb(0xFFFFFF))
                         .child(glyph),
                 )
-            })
+            },
+        )
     }
 }
 
@@ -655,8 +675,7 @@ pub fn resolve_dialog_avatar_kind(
 
     let is_group_dialog = !meta.is_bot
         && meta.grok_avatar.is_none()
-        && (item.folder == "Groups"
-            || meta.topics.as_ref().is_some_and(|t| !t.topics.is_empty()));
+        && (item.folder == "Groups" || meta.topics.as_ref().is_some_and(|t| !t.topics.is_empty()));
     if is_group_dialog {
         return DialogAvatarKind::CompositeGroup { seed_id: item.id };
     }
@@ -706,9 +725,8 @@ pub fn resolve_dialog_avatar_kind(
         const DEFAULT_BOT_SHAPES: [&str; 6] = [
             "circle", "squircle", "hexagon", "shield", "cloud", "diamond",
         ];
-        const DEFAULT_BOT_COLORS: [&str; 6] = [
-            "blue", "cyan", "purple", "emerald", "amber", "rose",
-        ];
+        const DEFAULT_BOT_COLORS: [&str; 6] =
+            ["blue", "cyan", "purple", "emerald", "amber", "rose"];
         let idx = (item.id as usize) % DEFAULT_BOT_SHAPES.len();
         return DialogAvatarKind::GrokBot {
             source_id: format!("bot-{}", item.id),
@@ -914,7 +932,10 @@ fn render_openbot_bot_avatar(
             format!("{base_seed}:flat:0")
         };
         let auto_hex = if parsed.color_hex.is_none() && parsed.hue.is_none() {
-            Some(fabushi_ui_specs::contracts::avatar::bloub_avatar_profile(base_seed, None, None).color)
+            Some(
+                fabushi_ui_specs::contracts::avatar::bloub_avatar_profile(base_seed, None, None)
+                    .color,
+            )
         } else {
             None
         };
@@ -1002,13 +1023,8 @@ pub(crate) fn render_dialog_avatar_with_interactive_options(
     let bot_icon_px = (avatar_size_px * 0.44).clamp(17.0, 24.0);
     let is_openbot = palette.is_apple_style();
     let is_dark = palette.mode.is_dark();
-    let ring_kind = SidebarPlushRingKind::select_for_row(
-        is_hovered,
-        is_selected,
-        true,
-        !is_dark,
-        false,
-    );
+    let ring_kind =
+        SidebarPlushRingKind::select_for_row(is_hovered, is_selected, true, !is_dark, false);
     let instance_key = format!("{instance_prefix}:{}", item.id);
 
     let circle_base = |bg_hex: u32| -> Div {
@@ -1029,7 +1045,8 @@ pub(crate) fn render_dialog_avatar_with_interactive_options(
 
     let kind = resolve_dialog_avatar_kind(item, meta, palette);
     let mut avatar = if is_openbot && meta.is_group && !meta.is_bot && !meta.is_saved_messages {
-        let (members, briefs) = build_group_cluster_members(item.id, &item.peer_name, meta, is_dark);
+        let (members, briefs) =
+            build_group_cluster_members(item.id, &item.peer_name, meta, is_dark);
         render_channel_avatar_with_hover(
             &members,
             &briefs,
@@ -1083,7 +1100,10 @@ pub(crate) fn render_dialog_avatar_with_interactive_options(
                 state,
             } => {
                 if is_openbot {
-                    let exec_state = meta.grok_avatar.as_ref().map(|g| g.execution_state.as_str());
+                    let exec_state = meta
+                        .grok_avatar
+                        .as_ref()
+                        .map(|g| g.execution_state.as_str());
                     render_openbot_bot_avatar(
                         &instance_key,
                         hover_group_key,
@@ -1110,7 +1130,10 @@ pub(crate) fn render_dialog_avatar_with_interactive_options(
                 }
             }
             DialogAvatarKind::FabushiShape { shape, bg_hex } => {
-                let exec_state = meta.grok_avatar.as_ref().map(|g| g.execution_state.as_str());
+                let exec_state = meta
+                    .grok_avatar
+                    .as_ref()
+                    .map(|g| g.execution_state.as_str());
                 let persona_state = if item.typing_indicator.is_some() {
                     GrokPersonaState::Thinking
                 } else {
@@ -1281,13 +1304,9 @@ pub(crate) fn render_openbot_dialog_avatar_with_badge_interactive(
         .justify_center()
         .child(base)
         .when_some(badge_state, |el, st| {
-            el.child(
-                div()
-                    .absolute()
-                    .bottom(px(-3.0))
-                    .right(px(-5.0))
-                    .child(render_felt_status_badge(st, surface_bg_hex, is_dark, now_ms)),
-            )
+            el.child(div().absolute().bottom(px(-3.0)).right(px(-5.0)).child(
+                render_felt_status_badge(st, surface_bg_hex, is_dark, now_ms),
+            ))
         })
 }
 
@@ -1372,7 +1391,11 @@ pub fn render_dialog_row_item_with_width<V: 'static>(
     let mut row_model = DialogsRow::new(entry, index, 0);
     row_model.set_selected(is_selected);
     row_model.recount_height(if is_narrow { 1.0 } else { 0.0 });
-    let _ = (DialogsLayoutUi::AVATAR_SIZE, DialogsPillUi::HEIGHT, DialogsPillUi::PADDING);
+    let _ = (
+        DialogsLayoutUi::AVATAR_SIZE,
+        DialogsPillUi::HEIGHT,
+        DialogsPillUi::PADDING,
+    );
 
     let mut preview_ui = if let Some(ref draft) = meta.draft_text {
         DialogsMessageViewUi::as_draft(draft.clone())
@@ -1392,7 +1415,11 @@ pub fn render_dialog_row_item_with_width<V: 'static>(
         let is_dark = palette.mode.is_dark();
         let row_height = palette.scaled_px(row_layout.height_px);
         let row_hover_bg = ob.hover();
-        let row_active_bg = if is_dark { ob.bg_surface() } else { rgb(0xE8E8EB) };
+        let row_active_bg = if is_dark {
+            ob.bg_surface()
+        } else {
+            rgb(0xE8E8EB)
+        };
         let row_surface_hex = if is_selected {
             if is_dark { 0x212121 } else { 0xE8E8EB }
         } else if is_dark {
@@ -1606,11 +1633,7 @@ pub fn render_dialog_row_item_with_width<V: 'static>(
             }
         };
 
-        let mut right_aux = div()
-            .flex()
-            .items_center()
-            .gap(px(5.0))
-            .flex_shrink_0();
+        let mut right_aux = div().flex().items_center().gap(px(5.0)).flex_shrink_0();
         let mut has_aux = false;
 
         if let Some(ref open_uri) = meta.miniapp_open_uri {
@@ -2099,7 +2122,16 @@ mod boundary_tests {
     #[std::prelude::v1::test]
     fn preview_truncation_keeps_zwj_emoji_clusters_atomic_and_guards_nan() {
         let sample = "法布施工作区智能助手👩‍👩‍👧‍👦 超长单行预览文本需要优雅省略且不能出现乱码";
-        for width in [260.0_f32, 240.0, 230.0, 225.0, 220.0, 180.0, f32::NAN, f32::INFINITY] {
+        for width in [
+            260.0_f32,
+            240.0,
+            230.0,
+            225.0,
+            220.0,
+            180.0,
+            f32::NAN,
+            f32::INFINITY,
+        ] {
             let (out, trunc) = format_sidebar_row_preview(sample, width);
             assert!(trunc, "expected truncation at width {width}");
             assert!(out.ends_with('…'));

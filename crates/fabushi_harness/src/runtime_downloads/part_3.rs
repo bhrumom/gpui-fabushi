@@ -14,7 +14,11 @@ pub async fn resolve_latest_runtime_spec(
     let root: serde_json::Value = serde_json::from_str(NATIVE_RUNTIME_LOCK_JSON).ok()?;
     let pinned = resolve_managed_runtime_spec_from_value(&root, &id, target)?;
     let entry = root.get(&id)?.as_object()?;
-    let art = entry.get("artifacts")?.as_object()?.get(target.as_str())?.as_object()?;
+    let art = entry
+        .get("artifacts")?
+        .as_object()?
+        .get(target.as_str())?
+        .as_object()?;
 
     let http = crate::gateway::build_proxy_aware_http_client(
         Some(Duration::from_secs(5)),
@@ -40,7 +44,11 @@ pub async fn resolve_latest_runtime_spec(
             let registry = entry.get("registry")?.as_str()?.trim_end_matches('/');
             let sdk_url = format!("{registry}/@anthropic-ai/claude-agent-sdk/latest");
             let sdk = fetch_json_with_ua(&http, &sdk_url, None).await?;
-            let sdk_ver = sdk.get("version").and_then(|v| v.as_str())?.trim().to_string();
+            let sdk_ver = sdk
+                .get("version")
+                .and_then(|v| v.as_str())?
+                .trim()
+                .to_string();
             let cli_ver = sdk
                 .get("claudeCodeVersion")
                 .and_then(|v| v.as_str())?
@@ -56,7 +64,11 @@ pub async fn resolve_latest_runtime_spec(
             let registry = entry.get("registry")?.as_str()?.trim_end_matches('/');
             let umbrella_url = format!("{registry}/@opencode/cli/latest");
             let umbrella = fetch_json_with_ua(&http, &umbrella_url, None).await?;
-            let ver = umbrella.get("version").and_then(|v| v.as_str())?.trim().to_string();
+            let ver = umbrella
+                .get("version")
+                .and_then(|v| v.as_str())?
+                .trim()
+                .to_string();
             if !is_semver_triplet(&ver) {
                 return None;
             }
@@ -166,10 +178,17 @@ pub async fn resolve_latest_runtime_spec(
             .await
         }
         "devin" => {
-            let manifest =
-                fetch_json_with_ua(&http, "https://static.devin.ai/cli/current/manifest.json", None)
-                    .await?;
-            let ver = manifest.get("version").and_then(|v| v.as_str())?.trim().to_string();
+            let manifest = fetch_json_with_ua(
+                &http,
+                "https://static.devin.ai/cli/current/manifest.json",
+                None,
+            )
+            .await?;
+            let ver = manifest
+                .get("version")
+                .and_then(|v| v.as_str())?
+                .trim()
+                .to_string();
             if !is_semver_triplet(&ver) {
                 return None;
             }
@@ -181,8 +200,16 @@ pub async fn resolve_latest_runtime_spec(
                 RuntimeDownloadTarget::Win32X64 => "x86_64-pc-windows",
             };
             let asset = manifest.get("platforms")?.get(triple)?.as_object()?;
-            let sha256 = asset.get("sha256").and_then(|v| v.as_str())?.trim().to_ascii_lowercase();
-            let url = asset.get("url").and_then(|v| v.as_str())?.trim().to_string();
+            let sha256 = asset
+                .get("sha256")
+                .and_then(|v| v.as_str())?
+                .trim()
+                .to_ascii_lowercase();
+            let url = asset
+                .get("url")
+                .and_then(|v| v.as_str())?
+                .trim()
+                .to_string();
             if sha256.len() != 64 || !url.starts_with("https://static.devin.ai/cli/") {
                 return None;
             }
@@ -249,10 +276,12 @@ pub async fn download_and_install_provider_runtime<F>(
 where
     F: FnMut(RuntimeDownloadProgress),
 {
-    let target = RuntimeDownloadTarget::current()
-        .ok_or_else(|| "This platform/architecture is not supported for managed runtime downloads".to_string())?;
-    let pinned = resolve_managed_runtime_spec(provider_id, target)
-        .ok_or_else(|| format!("No downloadable runtime manifest entry for provider '{provider_id}'"))?;
+    let target = RuntimeDownloadTarget::current().ok_or_else(|| {
+        "This platform/architecture is not supported for managed runtime downloads".to_string()
+    })?;
+    let pinned = resolve_managed_runtime_spec(provider_id, target).ok_or_else(|| {
+        format!("No downloadable runtime manifest entry for provider '{provider_id}'")
+    })?;
     let spec = match resolve_latest_runtime_spec(provider_id, target).await {
         Some(latest) if !is_older_version(&latest.version, &pinned.version) => latest,
         _ => pinned,
@@ -342,7 +371,10 @@ where
             Err(e) => {
                 drop(out_file);
                 let _ = fs::remove_file(&part_path);
-                return Err(format!("Download interrupted for {}: {e}", spec.provider_id));
+                return Err(format!(
+                    "Download interrupted for {}: {e}",
+                    spec.provider_id
+                ));
             }
         };
         out_file
@@ -476,8 +508,7 @@ pub fn remove_downloaded_provider_runtime(
     if !dir.exists() {
         return Ok(false);
     }
-    fs::remove_dir_all(&dir)
-        .map_err(|e| format!("Failed removing managed runtime '{id}': {e}"))?;
+    fs::remove_dir_all(&dir).map_err(|e| format!("Failed removing managed runtime '{id}': {e}"))?;
     Ok(true)
 }
 

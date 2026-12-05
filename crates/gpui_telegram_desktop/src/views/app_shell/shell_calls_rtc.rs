@@ -4,12 +4,12 @@ use std::time::Duration;
 use base64::Engine as _;
 use gpui::{AppContext, AsyncApp, Context, Entity, WeakEntity};
 use gpui_telegram_agent::{TalkCoordinator, TalkSessionState};
+use gpui_telegram_client::net::RichSendMessageRequest;
 use gpui_telegram_client::net::hermes_client::{HermesCallInviteRequest, HermesTalkTurnRequest};
 use gpui_telegram_client::net::m2_dtos::{
     CreateGroupCallRequest, GroupCallStateDto, JoinGroupCallRequest,
     MuteGroupCallParticipantRequest,
 };
-use gpui_telegram_client::net::RichSendMessageRequest;
 use gpui_telegram_media::media::audio::media_audio::PlayerState;
 use gpui_telegram_media::media::audio::wav::decode_wav_pcm;
 use gpui_telegram_proto::contracts::features::{CallInviteRequest, CallSignalRequest};
@@ -17,25 +17,25 @@ use gpui_telegram_proto::message::{MessageContent as ProtoMessageContent, VoiceI
 use gpui_telegram_proto::sync::GroupCallParticipantDto;
 use gpui_telegram_webrtc::calls::group::{CallsGroupController, CallsGroupSpeakRequestsQueue};
 use gpui_telegram_webrtc::calls::{
-    compute_sdp_pair_emoji_fingerprint, parse_turn_tokens_from_json, PeerConnectionState,
-    PeerTransportConfig, TransportMode, VideoFrameData, WebRtcPeerTransport,
+    PeerConnectionState, PeerTransportConfig, TransportMode, VideoFrameData, WebRtcPeerTransport,
+    compute_sdp_pair_emoji_fingerprint, parse_turn_tokens_from_json,
 };
 use gpui_telegram_webrtc::media::{AiMediaTap, DefaultAiMediaTap};
 use gpui_telegram_webrtc::{SignalingFrame, WebRtcCallEngine};
 use serde_json::json;
 
 use crate::i18n::tr_str;
+use crate::views::CallOverlay;
 use crate::views::app_shell::shell_actions::{
     calls_to_modal_logs, peer_avatar_color, resolve_active_target_chat_id,
 };
-use crate::views::app_shell::shell_truth::{derive_initials, ClientCallFence};
+use crate::views::app_shell::shell_truth::{ClientCallFence, derive_initials};
 use crate::views::call_overlay::{GroupCallParticipantTile, TalkModeState};
 use crate::views::nav_rail::NavDestination;
 use crate::views::shell::AppShell;
 use crate::views::stage::cards::{
     DeliveryStatus, MessageContent, MessageDirection, MessageItemModel,
 };
-use crate::views::CallOverlay;
 
 enum LiveTransportEvent {
     IceCandidate {
@@ -349,21 +349,23 @@ impl AppShell {
                 if let Some(stars) = rating_opt {
                     if let Some(cid) = shell.rtc_talk.active_call_id.clone() {
                         if let Some(fence) = shell.capture_client_fence() {
-                            cx.spawn(async move |weak: WeakEntity<AppShell>, app: &mut AsyncApp| {
-                                if !fence.preflight_ui(&weak, app).await {
-                                    return;
-                                }
-                                let _ = fence
-                                    .client
-                                    .rate_call_with_feedback_with_token(
-                                        &fence.token,
-                                        fence.client_epoch,
-                                        &cid,
-                                        stars,
-                                        None,
-                                    )
-                                    .await;
-                            })
+                            cx.spawn(
+                                async move |weak: WeakEntity<AppShell>, app: &mut AsyncApp| {
+                                    if !fence.preflight_ui(&weak, app).await {
+                                        return;
+                                    }
+                                    let _ = fence
+                                        .client
+                                        .rate_call_with_feedback_with_token(
+                                            &fence.token,
+                                            fence.client_epoch,
+                                            &cid,
+                                            stars,
+                                            None,
+                                        )
+                                        .await;
+                                },
+                            )
                             .detach();
                         }
                     }
@@ -373,13 +375,17 @@ impl AppShell {
                     if let Some(cid) = shell.rtc_talk.active_call_id.clone() {
                         let peer_id = shell.rtc_talk.active_call_peer_id;
                         if let Some(fence) = shell.capture_client_fence() {
-                            cx.spawn(async move |weak: WeakEntity<AppShell>, app: &mut AsyncApp| {
-                                if !fence.preflight_ui(&weak, app).await {
-                                    return;
-                                }
-                                send_call_lifecycle_with_fallback(&fence, &cid, "hangup", peer_id)
+                            cx.spawn(
+                                async move |weak: WeakEntity<AppShell>, app: &mut AsyncApp| {
+                                    if !fence.preflight_ui(&weak, app).await {
+                                        return;
+                                    }
+                                    send_call_lifecycle_with_fallback(
+                                        &fence, &cid, "hangup", peer_id,
+                                    )
                                     .await;
-                            })
+                                },
+                            )
                             .detach();
                         }
                     }
@@ -647,15 +653,12 @@ impl AppShell {
                             let to_play = std::mem::take(&mut audio_accum);
                             let _ = weak.update(app, |shell, _| {
                                 if shell.rtc_talk.active_call_generation == call_gen {
-                                    let _ = shell
-                                        .rtc_talk
-                                        .audio_player
-                                        .play_pcm_chunk_nonblocking(
-                                            "rtc_remote_audio",
-                                            &to_play,
-                                            sample_rate,
-                                            channels,
-                                        );
+                                    let _ = shell.rtc_talk.audio_player.play_pcm_chunk_nonblocking(
+                                        "rtc_remote_audio",
+                                        &to_play,
+                                        sample_rate,
+                                        channels,
+                                    );
                                 }
                             });
                         }
@@ -976,7 +979,10 @@ impl AppShell {
                     .client
                     .runtime()
                     .spawn(async move {
-                        tx_ans.set_remote_description_live(&offer_c, true).await.ok()?;
+                        tx_ans
+                            .set_remote_description_live(&offer_c, true)
+                            .await
+                            .ok()?;
                         for (cand, mid, mline) in all_ice {
                             let _ = tx_ans.add_ice_candidate(&cand, mid, mline).await;
                         }
@@ -1490,7 +1496,8 @@ impl AppShell {
                                     let tx_c = Arc::clone(tx);
                                     let ans_c = ans.clone();
                                     shell.client.runtime().spawn(async move {
-                                        let _ = tx_c.set_remote_description_live(&ans_c, false).await;
+                                        let _ =
+                                            tx_c.set_remote_description_live(&ans_c, false).await;
                                     });
                                 }
                             }
@@ -1520,7 +1527,11 @@ impl AppShell {
                         shell.clear_ime_if_below_z5_unoccluded(cx);
                         let msg = format!(
                             "{}: {}",
-                            tr_str(shell.active_lang_id(), "群组通话加入失败", "Group call failed"),
+                            tr_str(
+                                shell.active_lang_id(),
+                                "群组通话加入失败",
+                                "Group call failed"
+                            ),
                             err
                         );
                         shell.show_chat_toast(chat_id, msg, 3200, cx);
@@ -1745,7 +1756,11 @@ impl AppShell {
                     });
                     let _ = vad_fence
                         .client
-                        .talk_barge_in_with_token(&vad_fence.token, vad_fence.client_epoch, &payload)
+                        .talk_barge_in_with_token(
+                            &vad_fence.token,
+                            vad_fence.client_epoch,
+                            &payload,
+                        )
                         .await;
                 }
             }
@@ -2268,8 +2283,7 @@ impl AppShell {
 
     pub fn toggle_voice_recording(&mut self, start: bool, cx: &mut Context<Self>) {
         if start {
-            if self.rtc_talk.talk_mode_overlay.is_some()
-                && self.rtc_talk.active_talk_session_is_ai
+            if self.rtc_talk.talk_mode_overlay.is_some() && self.rtc_talk.active_talk_session_is_ai
             {
                 self.rtc_talk.talk_coordinator.handle_barge_in();
                 self.rtc_talk.audio_player.stop();
@@ -2432,7 +2446,10 @@ impl AppShell {
                 }
                 shell.stage.update(cx, |st, scx| {
                     if let Some(m) = st.messages.iter_mut().find(|m| m.id == msg_id) {
-                        if let MessageContent::Voice { ref mut file_id, .. } = m.content {
+                        if let MessageContent::Voice {
+                            ref mut file_id, ..
+                        } = m.content
+                        {
                             *file_id = Some(uploaded_file_id.clone());
                             scx.notify();
                         }

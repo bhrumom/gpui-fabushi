@@ -2,8 +2,8 @@
 
 use crate::atproto_bridge::projector::{enrich_feed_response_value, sync_report_to_ozone};
 use crate::routes::community::{
-    ensure_post_publicly_interactable_conn, map_community_err, sanitize_post_embedded_refs_conn,
-    ActorAuth,
+    ActorAuth, ensure_post_publicly_interactable_conn, map_community_err,
+    sanitize_post_embedded_refs_conn,
 };
 use crate::server::AppState;
 use axum::extract::{Query, State};
@@ -25,7 +25,9 @@ pub async fn get_feed(
     let now_ms = Utc::now().timestamp_millis();
     match state.db.pool().with_reader(|conn| {
         let mut resp = ops::get_feed_conn(conn, &auth.actor_id, &req, now_ms)?;
-        for item in &mut resp.items { sanitize_post_embedded_refs_conn(conn, &mut item.post); }
+        for item in &mut resp.items {
+            sanitize_post_embedded_refs_conn(conn, &mut item.post);
+        }
         Ok(resp)
     }) {
         Ok(resp) => {
@@ -38,8 +40,14 @@ pub async fn get_feed(
 }
 
 pub async fn get_algo_prefs(auth: ActorAuth, State(state): State<Arc<AppState>>) -> Response {
-    match state.db.pool().with_reader(|conn| ops::get_algo_prefs_conn(conn, &auth.actor_id))
-    { Ok(prefs) => (StatusCode::OK, Json(prefs)).into_response(), Err(e) => map_community_err(e), }
+    match state
+        .db
+        .pool()
+        .with_reader(|conn| ops::get_algo_prefs_conn(conn, &auth.actor_id))
+    {
+        Ok(prefs) => (StatusCode::OK, Json(prefs)).into_response(),
+        Err(e) => map_community_err(e),
+    }
 }
 
 pub async fn put_algo_prefs(
@@ -48,8 +56,14 @@ pub async fn put_algo_prefs(
     Json(prefs): Json<AlgoPreferencesDto>,
 ) -> Response {
     let now_ms = Utc::now().timestamp_millis();
-    match state.db.pool().with_transaction(|tx| ops::put_algo_prefs_tx(tx, &auth.actor_id, &prefs, now_ms))
-    { Ok(saved) => (StatusCode::OK, Json(saved)).into_response(), Err(e) => map_community_err(e), }
+    match state
+        .db
+        .pool()
+        .with_transaction(|tx| ops::put_algo_prefs_tx(tx, &auth.actor_id, &prefs, now_ms))
+    {
+        Ok(saved) => (StatusCode::OK, Json(saved)).into_response(),
+        Err(e) => map_community_err(e),
+    }
 }
 
 pub async fn record_signal(
@@ -67,7 +81,8 @@ pub async fn record_signal(
     }) {
         Ok(resp) => {
             if req.kind == EngagementSignalKind::Report {
-                sync_report_to_ozone(&state, &auth.actor, &req.post_id, req.reason.as_deref()).await;
+                sync_report_to_ozone(&state, &auth.actor, &req.post_id, req.reason.as_deref())
+                    .await;
             }
             (StatusCode::OK, Json(resp)).into_response()
         }

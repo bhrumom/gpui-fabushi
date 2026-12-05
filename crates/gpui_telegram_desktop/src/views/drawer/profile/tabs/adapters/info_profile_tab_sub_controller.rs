@@ -3,9 +3,9 @@
 //! Upstream: `Telegram/SourceFiles/info/profile/tabs/adapters/info_profile_tab_sub_controller.h:L1-L46`
 //! Subsystem: info | Feature ID: TCG-N22 | Disposition: gpui_ui_1to1
 
-use std::collections::HashMap;
 use gpui::*;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 /// Controller managing nested scroll synchronization, header collapse offset,
 /// and tab-switch scroll position memoization for profile tab adapters.
@@ -56,7 +56,12 @@ impl InfoProfileTabSubControllerProfileTabsAdapters {
         self.is_scrolling = is_scrolling;
     }
 
-    pub fn update_scroll_state(&mut self, scroll_top: f32, viewport_height: f32, content_height: f32) {
+    pub fn update_scroll_state(
+        &mut self,
+        scroll_top: f32,
+        viewport_height: f32,
+        content_height: f32,
+    ) {
         self.current_scroll_top = scroll_top.max(0.0);
         self.viewport_height = viewport_height.max(1.0);
         self.content_height = content_height.max(self.viewport_height);
@@ -78,7 +83,8 @@ impl InfoProfileTabSubControllerProfileTabsAdapters {
     }
 
     pub fn save_tab_scroll(&mut self, tab_id: &str, scroll_top: f32) {
-        self.tab_scroll_cache.insert(tab_id.to_string(), scroll_top.max(0.0));
+        self.tab_scroll_cache
+            .insert(tab_id.to_string(), scroll_top.max(0.0));
     }
 
     pub fn restore_tab_scroll(&self, tab_id: &str) -> f32 {
@@ -114,7 +120,7 @@ impl Render for InfoProfileTabSubControllerProfileTabsAdapters {
                 div()
                     .text_xs()
                     .text_color(rgb(0x707579))
-                    .child(format!("Scroll: {:.0}px", self.current_scroll_top))
+                    .child(format!("Scroll: {:.0}px", self.current_scroll_top)),
             )
             .child(
                 div()
@@ -126,7 +132,7 @@ impl Render for InfoProfileTabSubControllerProfileTabsAdapters {
                         div()
                             .text_xs()
                             .text_color(rgb(0x2AABEE))
-                            .child(format!("Collapse: {:.0}%", ratio * 100.0))
+                            .child(format!("Collapse: {:.0}%", ratio * 100.0)),
                     )
                     .child(
                         div()
@@ -139,9 +145,9 @@ impl Render for InfoProfileTabSubControllerProfileTabsAdapters {
                                     .w(px(40.0 * ratio))
                                     .h_full()
                                     .bg(rgb(0x2AABEE))
-                                    .rounded_full()
-                            )
-                    )
+                                    .rounded_full(),
+                            ),
+                    ),
             )
     }
 }

@@ -1,4 +1,6 @@
-use super::super::{PushDeliveryReceipt, PushDispatcher, PushError, PushNotification, PushPlatform};
+use super::super::{
+    PushDeliveryReceipt, PushDispatcher, PushError, PushNotification, PushPlatform,
+};
 use async_trait::async_trait;
 use parking_lot::RwLock;
 use std::sync::Arc;
@@ -9,21 +11,33 @@ pub struct MockPushDispatcher {
 }
 
 impl MockPushDispatcher {
-    pub fn new() -> Self { Self::default() }
+    pub fn new() -> Self {
+        Self::default()
+    }
 
-
-
-    pub fn clear(&self) { self.dispatched.write().clear(); }
+    pub fn clear(&self) {
+        self.dispatched.write().clear();
+    }
 }
 
 #[async_trait]
 impl PushDispatcher for MockPushDispatcher {
-    fn platform(&self) -> PushPlatform { PushPlatform::Mock }
+    fn platform(&self) -> PushPlatform {
+        PushPlatform::Mock
+    }
 
-    async fn dispatch(&self, token: &str, notification: &PushNotification) -> Result<PushDeliveryReceipt, PushError> {
-        if token.is_empty() { return Err(PushError::InvalidToken("Empty mock token".into())); }
+    async fn dispatch(
+        &self,
+        token: &str,
+        notification: &PushNotification,
+    ) -> Result<PushDeliveryReceipt, PushError> {
+        if token.is_empty() {
+            return Err(PushError::InvalidToken("Empty mock token".into()));
+        }
 
-        self.dispatched.write().push((token.to_string(), notification.clone()));
+        self.dispatched
+            .write()
+            .push((token.to_string(), notification.clone()));
 
         Ok(PushDeliveryReceipt {
             token: token.to_string(),

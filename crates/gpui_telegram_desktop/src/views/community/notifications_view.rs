@@ -477,30 +477,788 @@ impl CommunityWorkspace {
     }
 }
 
+/// Renders the Bluesky Grouped Notifications view (`BSKY-F27`) inside the centered `600px` column.
 pub fn render_notifications_view(
     ws: &CommunityWorkspace,
-    _cx: &mut Context<CommunityWorkspace>,
+    cx: &mut Context<CommunityWorkspace>,
 ) -> AnyElement {
     let pal = ws.palette;
+    let bsky = ws.bsky_palette();
+    let lang = ws.language_id.as_str();
+    let active_cat = ws.state.notif_category;
+    let active_bsky_filter = ws.state.bsky_notif_filter.as_str();
+    let unread_only = ws.state.notif_unread_only;
+    let total_unread = ws.state.unread_notifications;
+    let refresh_pill_visible = ws.state.bsky_notif_refresh_pill_visible;
+    let all_notifs = &ws.state.notifications;
+
+    let followed_ids: std::collections::HashSet<&str> = ws
+        .state
+        .recommended_actors
+        .iter()
+        .filter(|a| a.is_following)
+        .map(|a| a.actor_id.as_str())
+        .collect();
+
+    let filtered: Vec<CommunityNotificationDto> = all_notifs
+        .iter()
+        .filter(|n| {
+            let cat_ok = active_cat.matches(n.kind);
+            let unread_ok = !unread_only || !n.is_read;
+            let bsky_ok = match active_bsky_filter {
+                "People I follow" => followed_ids.is_empty() || followed_ids.contains(n.actor_id.as_str()),
+                "Post alerts" => n.target_post_id.as_deref().is_some_and(|s| !s.trim().is_empty()),
+                _ => true,
+            };
+            cat_ok && unread_ok && bsky_ok
+        })
+        .cloned()
+        .collect();
+
+    let grouped_rows = group_bsky_notifications(&filtered);
+    let hover_bg = rgb(bsky.bg_contrast_25);
+
     div()
-        .id("community-notifications")
         .flex_1()
-        .p(px(20.0))
+        .min_w(px(0.0))
+        .h_full()
         .flex()
         .flex_col()
-        .gap(px(10.0))
+        .bg(rgb(bsky.bg))
+        // Sticky Bluesky Notifications Header + 6 Filter Tabs
         .child(
             div()
-                .text_size(px(16.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(pal.text_primary))
-                .child(tr_str(&ws.language_id, "社区通知", "Notifications")),
+                .w_full()
+                .border_b_1()
+                .border_color(rgb(bsky.border_contrast_low))
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .px(px(14.0))
+                        .py(px(10.0))
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_size(bsky.fs(18.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(bsky.text))
+                                        .child(tr_str(lang, "通知", "Notifications")),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(8.0))
+                                        .py(px(2.5))
+                                        .rounded_full()
+                                        .bg(if total_unread > 0 {
+                                            rgb(bsky.primary_500)
+                                        } else {
+                                            rgb(bsky.bg_contrast_50)
+                                        })
+                                        .text_size(bsky.fs(11.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(if total_unread > 0 {
+                                            0xFFFFFF
+                                        } else {
+                                            bsky.text_contrast_medium
+                                        }))
+                                        .child(format!(
+                                            "{} {}",
+                                            format_bsky_badge_count(total_unread),
+                                            tr_str(lang, "未读", "unread")
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .id("notifs-unread-only-toggle")
+                                        .cursor_pointer()
+                                        .px(px(9.0))
+                                        .py(px(4.5))
+                                        .rounded_full()
+                                        .bg(if unread_only {
+                                            rgb(bsky.primary_50)
+                                        } else {
+                                            rgb(bsky.bg_contrast_50)
+                                        })
+                                        .text_size(bsky.fs(11.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(if unread_only {
+                                            bsky.primary_500
+                                        } else {
+                                            bsky.text_contrast_medium
+                                        }))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.toggle_notifications_unread_only(cx);
+                                            }),
+                                        )
+                                        .child(tr_str(lang, "仅看未读", "Unread")),
+                                )
+                                .child(
+                                    div()
+                                        .id("notifs-refresh-btn")
+                                        .cursor_pointer()
+                                        .px(px(9.0))
+                                        .py(px(4.5))
+                                        .rounded_full()
+                                        .bg(rgb(bsky.bg_contrast_50))
+                                        .text_size(bsky.fs(11.5))
+                                        .text_color(rgb(bsky.text_contrast_medium))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.load_notifications(cx);
+                                            }),
+                                        )
+                                        .child(tr_str(lang, "刷新", "Refresh")),
+                                )
+                                .child(
+                                    div()
+                                        .id("notifs-mark-all-read-btn")
+                                        .cursor_pointer()
+                                        .px(px(11.0))
+                                        .py(px(4.5))
+                                        .rounded_full()
+                                        .bg(rgb(bsky.primary_50))
+                                        .text_size(bsky.fs(11.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(bsky.primary_500))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.mark_all_notifications_seen_bsky(cx);
+                                            }),
+                                        )
+                                        .child(tr_str(lang, "全部已读", "Mark All Seen")),
+                                ),
+                        ),
+                )
+                // Bluesky 6 Filter Tabs (All, People I follow, Replies, Follows, Post alerts, Bot Events)
+                .child(
+                    div()
+                        .px(px(6.0))
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(px(2.0))
+                        .children(BSKY_NOTIF_TABS.into_iter().map(|tab_lbl| {
+                            let active = active_bsky_filter == tab_lbl;
+                            div()
+                                .id(SharedString::from(format!("bsky-notif-tab-{tab_lbl}")))
+                                .cursor_pointer()
+                                .px(px(9.0))
+                                .pt(px(5.0))
+                                .pb(px(8.0))
+                                .border_b_2()
+                                .border_color(if active {
+                                    rgb(bsky.primary_500)
+                                } else {
+                                    rgb(bsky.bg)
+                                })
+                                .hover(move |s| s.bg(hover_bg))
+                                .text_size(bsky.fs(12.5))
+                                .font_weight(if active {
+                                    FontWeight::BOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(rgb(if active {
+                                    bsky.text
+                                } else {
+                                    bsky.text_contrast_medium
+                                }))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.set_bsky_notification_filter(tab_lbl.to_string(), cx);
+                                    }),
+                                )
+                                .child(localized_bsky_notif_tab(tab_lbl, lang))
+                        })),
+                ),
         )
         .child(
             div()
-                .text_size(px(13.0))
-                .text_color(rgb(pal.text_secondary))
-                .child(format!("{} items", ws.state.feed_items.len())),
+                .id("community-notifs-scroll")
+                .flex_1()
+                .min_h(px(0.0))
+                .w_full()
+                .overflow_y_scroll()
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(600.0))
+                        .mx_auto()
+                        .flex()
+                        .flex_col()
+                        // Floating RefreshPill when live notifications arrive
+                        .when(refresh_pill_visible, |col| {
+                            col.child(
+                                div()
+                                    .w_full()
+                                    .px(px(14.0))
+                                    .py(px(8.0))
+                                    .flex()
+                                    .justify_center()
+                                    .border_b_1()
+                                    .border_color(rgb(bsky.border_contrast_low))
+                                    .child(
+                                        div()
+                                            .id("bsky-notifs-refresh-pill")
+                                            .cursor_pointer()
+                                            .px(px(16.0))
+                                            .py(px(6.0))
+                                            .rounded_full()
+                                            .bg(rgb(bsky.primary_500))
+                                            .text_size(bsky.fs(12.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0xFFFFFF))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.trigger_notifications_refresh_pill(cx);
+                                                }),
+                                            )
+                                            .child(tr_str(
+                                                lang,
+                                                "有新通知 — 点击刷新",
+                                                "New notifications — Tap to refresh",
+                                            )),
+                                    ),
+                            )
+                        })
+                        // Compact 8-category breakdown pills preserving all legacy NotificationCategoryTab filters
+                        .child(
+                            div()
+                                .px(px(12.0))
+                                .py(px(8.0))
+                                .border_b_1()
+                                .border_color(rgb(bsky.border_contrast_low))
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(4.0))
+                                .children(NotificationCategoryTab::ALL_TABS.into_iter().map(
+                                    |cat| {
+                                        let active = active_cat == cat;
+                                        let unread_in_cat = all_notifs
+                                            .iter()
+                                            .filter(|n| cat.matches(n.kind) && !n.is_read)
+                                            .count()
+                                            as u32;
+                                        div()
+                                            .id(SharedString::from(format!("notif-cat-{cat:?}")))
+                                            .cursor_pointer()
+                                            .px(px(8.0))
+                                            .py(px(3.5))
+                                            .rounded_full()
+                                            .bg(if active {
+                                                rgb(bsky.primary_50)
+                                            } else {
+                                                rgb(bsky.bg_contrast_25)
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .text_size(bsky.fs(11.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(if active {
+                                                bsky.primary_500
+                                            } else {
+                                                bsky.text_contrast_medium
+                                            }))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.set_notification_category(cat, cx);
+                                                }),
+                                            )
+                                            .child(category_label(cat, lang))
+                                            .when(unread_in_cat > 0, |pill| {
+                                                pill.child(
+                                                    div()
+                                                        .px(px(4.5))
+                                                        .py(px(0.5))
+                                                        .rounded_full()
+                                                        .bg(rgb(bsky.primary_500))
+                                                        .text_size(bsky.fs(9.5))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(rgb(0xFFFFFF))
+                                                        .child(format_bsky_badge_count(
+                                                            unread_in_cat,
+                                                        )),
+                                                )
+                                            })
+                                    },
+                                )),
+                        )
+                        // Notifications Stream (Grouped & Individual rows)
+                        .when(ws.state.notifications_loading && grouped_rows.is_empty(), |col| {
+                            col.p(px(14.0)).child(render_loading_skeleton(4, &pal))
+                        })
+                        .when(!ws.state.notifications_loading && grouped_rows.is_empty(), |col| {
+                            col.p(px(14.0)).child(render_empty_state(
+                                IconName::ChannelMegaphone,
+                                tr_str(lang, "该分类暂无通知", "No notifications here"),
+                                tr_str(
+                                    lang,
+                                    "当有人类或 AI Bot 回复、@提及、点赞、转发或关注时，通知会实时聚合显示在这里。",
+                                    "Likes, reposts, follows, mentions, replies, AI Bot events, and moderation updates appear here.",
+                                ),
+                                &pal,
+                            ))
+                        })
+                        .children(grouped_rows.into_iter().enumerate().map(|(idx, row)| match row {
+                            BskyGroupedNotificationRow::Grouped {
+                                kind,
+                                subject_key,
+                                actor_names,
+                                actor_handles,
+                                actor_kinds,
+                                count,
+                                is_read,
+                                latest_at_ms,
+                                preview,
+                                post_id: _,
+                                first_notif,
+                            } => render_grouped_notification_row(
+                                idx,
+                                kind,
+                                subject_key,
+                                actor_names,
+                                actor_handles,
+                                actor_kinds,
+                                count,
+                                is_read,
+                                latest_at_ms,
+                                preview,
+                                first_notif,
+                                &ws.media_base_url,
+                                &bsky,
+                                &pal,
+                                lang,
+                                cx,
+                            ),
+                            BskyGroupedNotificationRow::Individual(n) => {
+                                render_notification_row(n, &ws.media_base_url, &bsky, &pal, lang, cx)
+                            }
+                        })),
+                ),
         )
         .into_any_element()
 }
+
+#[allow(clippy::too_many_arguments)]
+fn render_grouped_notification_row(
+    idx: usize,
+    kind: BskyNotificationGroupKind,
+    subject_key: String,
+    actor_names: Vec<String>,
+    actor_handles: Vec<String>,
+    actor_kinds: Vec<ActorKind>,
+    count: usize,
+    is_read: bool,
+    latest_at_ms: i64,
+    preview: String,
+    first_notif: CommunityNotificationDto,
+    base_url: &str,
+    bsky: &BlueskyPalette,
+    pal: &TdesktopThemePalette,
+    lang: &str,
+    cx: &mut Context<CommunityWorkspace>,
+) -> Stateful<Div> {
+    let (icon, icon_color, verb) = match kind {
+        BskyNotificationGroupKind::Like => (
+            IconName::HeartReaction,
+            bsky.like_pink,
+            tr_str(lang, "喜欢了你的帖子", "liked your post"),
+        ),
+        BskyNotificationGroupKind::Repost => (
+            IconName::Repost,
+            bsky.positive_500,
+            tr_str(lang, "转发了你的帖子", "reposted your post"),
+        ),
+        BskyNotificationGroupKind::Follow => (
+            IconName::ContactsUsers,
+            bsky.primary_500,
+            tr_str(lang, "关注了你", "followed you"),
+        ),
+    };
+    let time_str = format_relative_time(latest_at_ms, lang);
+    let summary_actors = if count <= 1 {
+        actor_names
+            .first()
+            .cloned()
+            .unwrap_or_else(|| first_notif.actor_display_name.clone())
+    } else if count == 2 {
+        let a = actor_names.first().map(String::as_str).unwrap_or("Someone");
+        let b = actor_names.get(1).map(String::as_str).unwrap_or("1 other");
+        format!("{a} and {b}")
+    } else {
+        let a = actor_names.first().map(String::as_str).unwrap_or("Someone");
+        let others = count.saturating_sub(1);
+        if lang.starts_with("zh") {
+            format!("{a} 等 {count} 人")
+        } else {
+            format!("{a} and {others} others")
+        }
+    };
+    let max_avatars = 6usize;
+    let overflow = actor_names.len().saturating_sub(max_avatars);
+    let jump_notif = first_notif.clone();
+    let mark_id = first_notif.notif_id.clone();
+    let hover_bg = rgb(bsky.bg_contrast_25);
+
+    div()
+        .id(SharedString::from(format!(
+            "notif-group-{idx}-{kind:?}-{subject_key}"
+        )))
+        .cursor_pointer()
+        .px(px(14.0))
+        .py(px(11.0))
+        .bg(if is_read {
+            rgb(bsky.bg)
+        } else {
+            rgb(bsky.primary_50)
+        })
+        .border_b_1()
+        .border_color(rgb(bsky.border_contrast_low))
+        .hover(move |s| s.bg(hover_bg))
+        .flex()
+        .items_start()
+        .gap(px(12.0))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.open_notification_target(jump_notif.clone(), cx);
+            }),
+        )
+        .child(
+            div()
+                .w(px(34.0))
+                .pt(px(2.0))
+                .flex()
+                .justify_end()
+                .child(tg_icon(icon, 20.0, icon_color)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .gap(px(5.0))
+                // Stacked 32px actor avatars + "+N" overflow badge
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .children(
+                            actor_names
+                                .iter()
+                                .take(max_avatars)
+                                .enumerate()
+                                .map(|(i, name)| {
+                                    let handle = actor_handles
+                                        .get(i)
+                                        .map(String::as_str)
+                                        .unwrap_or("actor");
+                                    let akind = actor_kinds
+                                        .get(i)
+                                        .copied()
+                                        .unwrap_or(ActorKind::Human);
+                                    render_bsky_user_avatar(
+                                        handle,
+                                        name,
+                                        akind,
+                                        BskyAvatarKind::User,
+                                        None,
+                                        if akind.is_bot_like() { "blob" } else { "classic" },
+                                        if akind.is_bot_like() { "violet" } else { "blue" },
+                                        32.0,
+                                        false,
+                                        false,
+                                        base_url,
+                                        bsky,
+                                        pal,
+                                    )
+                                }),
+                        )
+                        .when(overflow > 0, |row| {
+                            row.child(
+                                div()
+                                    .px(px(7.0))
+                                    .py(px(3.0))
+                                    .rounded_full()
+                                    .bg(rgb(bsky.bg_contrast_50))
+                                    .text_size(bsky.fs(11.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(bsky.text_contrast_medium))
+                                    .child(format!("+{overflow}")),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(5.0))
+                        .when(!is_read, |row| {
+                            row.child(
+                                div()
+                                    .w(px(7.0))
+                                    .h(px(7.0))
+                                    .rounded_full()
+                                    .bg(rgb(bsky.primary_500)),
+                            )
+                        })
+                        .child(
+                            div()
+                                .text_size(bsky.fs(13.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(bsky.text))
+                                .child(summary_actors),
+                        )
+                        .child(
+                            div()
+                                .text_size(bsky.fs(13.0))
+                                .text_color(rgb(bsky.text_contrast_medium))
+                                .child(verb),
+                        )
+                        .child(
+                            div()
+                                .text_size(bsky.fs(11.5))
+                                .text_color(rgb(bsky.text_contrast_low))
+                                .child(format!("· {time_str}")),
+                        ),
+                )
+                .when(!preview.trim().is_empty(), |col| {
+                    col.child(
+                        div()
+                            .text_size(bsky.fs(12.5))
+                            .text_color(rgb(bsky.text_contrast_medium))
+                            .child(preview),
+                    )
+                }),
+        )
+        .when(!is_read, |row| {
+            row.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "notif-group-mark-read-{}",
+                        first_notif.notif_id
+                    )))
+                    .cursor_pointer()
+                    .flex_shrink_0()
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .rounded_full()
+                    .bg(rgb(bsky.bg_contrast_50))
+                    .text_size(bsky.fs(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(bsky.primary_500))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.mark_single_notification_read(mark_id.clone(), cx);
+                        }),
+                    )
+                    .child(tr_str(lang, "已读", "Read")),
+            )
+        })
+}
+
+fn render_notification_row(
+    notif: CommunityNotificationDto,
+    base_url: &str,
+    bsky: &BlueskyPalette,
+    pal: &TdesktopThemePalette,
+    lang: &str,
+    cx: &mut Context<CommunityWorkspace>,
+) -> Stateful<Div> {
+    let (icon, icon_color, verb) = notif_kind_meta(notif.kind, bsky, lang);
+    let jump_notif = notif.clone();
+    let mark_id = notif.notif_id.clone();
+    let is_read = notif.is_read;
+    let time_str = format_relative_time(notif.created_at_ms, lang);
+    let avatar_shape = if notif.actor_kind.is_bot_like() {
+        "blob"
+    } else {
+        "classic"
+    };
+    let avatar_color = if notif.actor_kind.is_bot_like() {
+        "violet"
+    } else {
+        "blue"
+    };
+    let hover_bg = rgb(bsky.bg_contrast_25);
+
+    div()
+        .id(SharedString::from(format!("notif-row-{}", notif.notif_id)))
+        .cursor_pointer()
+        .px(px(14.0))
+        .py(px(11.0))
+        .bg(if is_read {
+            rgb(bsky.bg)
+        } else {
+            rgb(bsky.primary_50)
+        })
+        .border_b_1()
+        .border_color(rgb(bsky.border_contrast_low))
+        .hover(move |s| s.bg(hover_bg))
+        .flex()
+        .items_start()
+        .gap(px(10.0))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.open_notification_target(jump_notif.clone(), cx);
+            }),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(4.0))
+                .child(render_bsky_user_avatar(
+                    &notif.actor_id,
+                    &notif.actor_display_name,
+                    notif.actor_kind,
+                    BskyAvatarKind::User,
+                    None,
+                    avatar_shape,
+                    avatar_color,
+                    34.0,
+                    false,
+                    false,
+                    base_url,
+                    bsky,
+                    pal,
+                ))
+                .child(tg_icon(icon, 13.0, icon_color)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(5.0))
+                        .when(!is_read, |row| {
+                            row.child(
+                                div()
+                                    .w(px(7.0))
+                                    .h(px(7.0))
+                                    .rounded_full()
+                                    .bg(rgb(bsky.primary_500)),
+                            )
+                        })
+                        .child(
+                            div()
+                                .text_size(bsky.fs(13.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(bsky.text))
+                                .child(notif.actor_display_name.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(bsky.fs(12.0))
+                                .text_color(rgb(bsky.text_contrast_medium))
+                                .child(format!("@{}", notif.actor_handle)),
+                        )
+                        .child(render_bsky_profile_badges(
+                            &notif.actor_id,
+                            &notif.actor_handle,
+                            notif.actor_kind,
+                            VerifiedTier::None,
+                            false,
+                            notif.actor_kind.is_bot_like(),
+                            None,
+                            None,
+                            bsky,
+                            lang,
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .text_size(bsky.fs(12.5))
+                                .text_color(rgb(bsky.text_contrast_medium))
+                                .child(verb),
+                        )
+                        .child(
+                            div()
+                                .text_size(bsky.fs(11.5))
+                                .text_color(rgb(bsky.text_contrast_low))
+                                .child(format!("· {time_str}")),
+                        ),
+                )
+                .when(!notif.preview_text.trim().is_empty(), |col| {
+                    col.child(
+                        div()
+                            .text_size(bsky.fs(13.0))
+                            .text_color(rgb(bsky.text))
+                            .child(notif.preview_text.clone()),
+                    )
+                }),
+        )
+        .when(!is_read, |row| {
+            row.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "notif-mark-read-{}",
+                        notif.notif_id
+                    )))
+                    .cursor_pointer()
+                    .flex_shrink_0()
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .rounded_full()
+                    .bg(rgb(bsky.bg_contrast_50))
+                    .text_size(bsky.fs(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(bsky.primary_500))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.mark_single_notification_read(mark_id.clone(), cx);
+                        }),
+                    )
+                    .child(tr_str(lang, "标为已读", "Mark Read")),
+            )
+        })
+}
+

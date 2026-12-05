@@ -82,7 +82,9 @@ pub(super) fn fetch_loopback_pac_candidates_cached(pac_url: &str) -> Vec<ProxyRo
     cands
 }
 
-pub(super) fn fetch_loopback_pac_candidates_uncached(parsed: &reqwest::Url) -> Vec<ProxyRouteCandidate> {
+pub(super) fn fetch_loopback_pac_candidates_uncached(
+    parsed: &reqwest::Url,
+) -> Vec<ProxyRouteCandidate> {
     use std::io::{Read, Write};
     let Some(host) = parsed.host_str() else {
         return Vec::new();
@@ -300,10 +302,8 @@ pub(super) mod macos_cfnetwork {
         static kCFProxyTypeAutoConfigurationURL: CFStringRef;
         static kCFProxyTypeAutoConfigurationJavaScript: CFStringRef;
 
-        fn CFNetworkCopyProxiesForURL(
-            url: CFURLRef,
-            proxy_settings: CFDictionaryRef,
-        ) -> CFArrayRef;
+        fn CFNetworkCopyProxiesForURL(url: CFURLRef, proxy_settings: CFDictionaryRef)
+        -> CFArrayRef;
         fn CFNetworkExecuteProxyAutoConfigurationURL(
             proxy_auto_config_url: CFURLRef,
             target_url: CFURLRef,
@@ -503,11 +503,9 @@ pub(super) mod macos_cfnetwork {
                             }
                         }
                     }
-                } else if allow_pac
-                    && CFEqual(ptype, kCFProxyTypeAutoConfigurationJavaScript) != 0
+                } else if allow_pac && CFEqual(ptype, kCFProxyTypeAutoConfigurationJavaScript) != 0
                 {
-                    if let Some(script) =
-                        dict_string(entry, kCFProxyAutoConfigurationJavaScriptKey)
+                    if let Some(script) = dict_string(entry, kCFProxyAutoConfigurationJavaScriptKey)
                     {
                         for c in execute_pac_in_isolated_thread(
                             PacInput::Script(script),
@@ -632,13 +630,10 @@ pub(super) mod macos_cfnetwork {
     /// Resolves ordered per-URL proxy candidates using native macOS SystemConfiguration +
     /// CFNetwork (honoring global proxies, per-interface Scoped VPN proxies, `ExceptionsList`,
     /// SOCKS5, and PAC URL / JavaScript auto-configuration).
-    pub(super) fn resolve_candidates_for_url(
-        target_url: &str,
-    ) -> Option<Vec<ProxyRouteCandidate>> {
+    pub(super) fn resolve_candidates_for_url(target_url: &str) -> Option<Vec<ProxyRouteCandidate>> {
         let cf_target = create_cf_url(target_url)?;
         let settings = OwnedCf::new(unsafe { SCDynamicStoreCopyProxies(ptr::null()) })?;
-        let proxies =
-            OwnedCf::new(unsafe { CFNetworkCopyProxiesForURL(cf_target.0, settings.0) })?;
+        let proxies = OwnedCf::new(unsafe { CFNetworkCopyProxiesForURL(cf_target.0, settings.0) })?;
         let mut out = Vec::new();
         unsafe {
             collect_candidates_from_array(proxies.0, target_url, true, &mut out);
@@ -704,4 +699,3 @@ pub(super) fn read_os_system_proxy_cached() -> SystemProxyConfig {
     }
     fresh
 }
-

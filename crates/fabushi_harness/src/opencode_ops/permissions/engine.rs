@@ -107,23 +107,8 @@ impl AutoAcceptStore {
         }
     }
 
-    pub fn set_global(&mut self, enabled: bool) {
-        self.global_default = enabled;
-    }
-
     pub fn set_project(&mut self, project_id: impl Into<String>, enabled: bool) {
         self.per_project.insert(project_id.into(), enabled);
-    }
-
-    pub fn clear_project_override(&mut self, project_id: &str) -> Option<bool> {
-        self.per_project.remove(project_id)
-    }
-
-    pub fn toggle_project(&mut self, project_id: impl Into<String>) -> bool {
-        let key = project_id.into();
-        let next = !self.is_enabled(&key);
-        self.per_project.insert(key, next);
-        next
     }
 
     pub fn is_enabled(&self, project_id: &str) -> bool {
@@ -304,21 +289,6 @@ impl PermissionPolicyEngine {
         }
     }
 
-    pub fn set_agent_overrides(&mut self, rules: Vec<PermissionRule>) {
-        self.agent_overrides = rules;
-    }
-
-    pub fn add_session_override(&mut self, session_id: impl Into<String>, rule: PermissionRule) {
-        self.session_overrides
-            .entry(session_id.into())
-            .or_default()
-            .push(rule);
-    }
-
-    pub fn add_fallback_rule(&mut self, rule: PermissionRule) {
-        self.fallback_rules.push(rule);
-    }
-
     pub fn add_session_fallback(&mut self, session_id: impl Into<String>, rule: PermissionRule) {
         self.session_fallbacks
             .entry(session_id.into())
@@ -397,8 +367,7 @@ impl PermissionPolicyEngine {
                     ) && (raw_pattern.starts_with("http://")
                         || raw_pattern.starts_with("https://"))
                     {
-                        site_scoped_url_pattern(raw_pattern)
-                            .unwrap_or_else(|_| raw_pattern.clone())
+                        site_scoped_url_pattern(raw_pattern).unwrap_or_else(|_| raw_pattern.clone())
                     } else {
                         raw_pattern.clone()
                     };

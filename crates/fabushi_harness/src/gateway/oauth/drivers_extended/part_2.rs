@@ -25,7 +25,14 @@ pub async fn discover_local_runtimes(
 
     let (ollama, lmstudio, vllm) = tokio::join!(
         probe_single_local_runtime(client, "ollama", ollama_url, "/api/tags", true, timeout),
-        probe_single_local_runtime(client, "lmstudio", lmstudio_url, "/v1/models", true, timeout),
+        probe_single_local_runtime(
+            client,
+            "lmstudio",
+            lmstudio_url,
+            "/v1/models",
+            true,
+            timeout
+        ),
         probe_single_local_runtime(client, "vllm", vllm_url, "/v1/models", false, timeout),
     );
     vec![ollama, lmstudio, vllm]

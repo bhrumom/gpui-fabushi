@@ -268,7 +268,9 @@ impl DriverContext {
         };
         self.pending_approvals.lock().remove(&request_id);
         if decision == DriverApprovalDecision::AllowSession && !rule_key.is_empty() {
-            self.session_allow_rules.write().insert(rule_key.to_string());
+            self.session_allow_rules
+                .write()
+                .insert(rule_key.to_string());
         }
         decision
     }

@@ -6,7 +6,7 @@ use gpui_telegram_core::types::{ChatFlags, ChatId, MessageId, MsgId, TopicId, Us
 use gpui_telegram_proto::cards::{PollCard, TodoCard, TodoItem};
 use gpui_telegram_proto::message::MessageContent;
 use gpui_telegram_proto::sync::UpdateEvent;
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -207,7 +207,9 @@ pub fn map_message_record_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Messa
         grouped_id: row.get(17)?,
         media_spoiler: row.get::<_, i64>(18).unwrap_or(0) != 0,
         invert_caption: row.get::<_, i64>(19).unwrap_or(0) != 0,
-        ttl_seconds: row.get::<_, Option<i64>>(20)?.and_then(|v| (v > 0).then_some(v as u32)),
+        ttl_seconds: row
+            .get::<_, Option<i64>>(20)?
+            .and_then(|v| (v > 0).then_some(v as u32)),
         reply_markup_json: row.get(21)?,
         via_bot_id: row.get(22)?,
         effect_id: row.get(23)?,
@@ -371,7 +373,9 @@ fn map_scheduled_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduledMessage
         grouped_id: r.get(13)?,
         media_spoiler: r.get::<_, i64>(14)? != 0,
         invert_caption: r.get::<_, i64>(15)? != 0,
-        ttl_seconds: r.get::<_, Option<i64>>(16)?.and_then(|v| (v > 0).then_some(v as u32)),
+        ttl_seconds: r
+            .get::<_, Option<i64>>(16)?
+            .and_then(|v| (v > 0).then_some(v as u32)),
         scheduled_at_ms: r.get(17)?,
         send_when_online: r.get::<_, i64>(18)? != 0,
         schedule_repeat_period: r.get(19)?,
@@ -393,11 +397,15 @@ impl ServerDatabase {
                 "SELECT COUNT(*) FROM scheduled_messages WHERE chat_id = ?1 AND status = 'pending'",
                 params![chat_id.0],
                 |r| r.get(0),
-            ).map_db()
+            )
+            .map_db()
         })
     }
 
-    pub fn enqueue_scheduled_message(&self, msg: &NewScheduledMessage) -> Result<ScheduledMessageRecord> {
+    pub fn enqueue_scheduled_message(
+        &self,
+        msg: &NewScheduledMessage,
+    ) -> Result<ScheduledMessageRecord> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_conn(|conn| {
             conn.execute(
@@ -423,7 +431,11 @@ impl ServerDatabase {
         })
     }
 
-    pub fn list_scheduled_messages(&self, chat_id: ChatId, sender_filter: Option<UserId>) -> Result<Vec<ScheduledMessageRecord>> {
+    pub fn list_scheduled_messages(
+        &self,
+        chat_id: ChatId,
+        sender_filter: Option<UserId>,
+    ) -> Result<Vec<ScheduledMessageRecord>> {
         self.pool.with_reader(|conn| {
             let q = format!(
                 "SELECT {SCHED_COLS} FROM scheduled_messages WHERE chat_id = ?1 AND status = 'pending' AND (?2 IS NULL OR sender_id = ?2) ORDER BY scheduled_at_ms ASC, scheduled_id ASC"
@@ -435,7 +447,11 @@ impl ServerDatabase {
         })
     }
 
-    pub fn get_scheduled_message(&self, chat_id: ChatId, scheduled_id: i64) -> Result<Option<ScheduledMessageRecord>> {
+    pub fn get_scheduled_message(
+        &self,
+        chat_id: ChatId,
+        scheduled_id: i64,
+    ) -> Result<Option<ScheduledMessageRecord>> {
         self.pool.with_reader(|conn| {
             let q = format!("SELECT {SCHED_COLS} FROM scheduled_messages WHERE chat_id = ?1 AND scheduled_id = ?2");
             conn.query_row(&q, params![chat_id.0, scheduled_id], map_scheduled_row).optional().map_db()
@@ -506,7 +522,11 @@ impl ServerDatabase {
         })
     }
 
-    pub fn claim_due_scheduled_messages(&self, now_ms: i64, limit: usize) -> Result<Vec<ScheduledMessageRecord>> {
+    pub fn claim_due_scheduled_messages(
+        &self,
+        now_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<ScheduledMessageRecord>> {
         self.pool.with_transaction(|tx| {
             let q = format!(
                 "SELECT {SCHED_COLS} FROM scheduled_messages WHERE status = 'pending' AND send_when_online = 0 AND scheduled_at_ms <= ?1 ORDER BY scheduled_at_ms ASC, scheduled_id ASC LIMIT ?2"
@@ -526,7 +546,11 @@ impl ServerDatabase {
         })
     }
 
-    pub fn claim_single_scheduled_message(&self, chat_id: ChatId, scheduled_id: i64) -> Result<Option<ScheduledMessageRecord>> {
+    pub fn claim_single_scheduled_message(
+        &self,
+        chat_id: ChatId,
+        scheduled_id: i64,
+    ) -> Result<Option<ScheduledMessageRecord>> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_transaction(|tx| {
             let n = tx.execute(
@@ -539,7 +563,10 @@ impl ServerDatabase {
         })
     }
 
-    pub fn claim_send_when_online_for_recipient(&self, recipient_id: UserId) -> Result<Vec<ScheduledMessageRecord>> {
+    pub fn claim_send_when_online_for_recipient(
+        &self,
+        recipient_id: UserId,
+    ) -> Result<Vec<ScheduledMessageRecord>> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_transaction(|tx| {
             let q = format!(
@@ -565,7 +592,12 @@ impl ServerDatabase {
         })
     }
 
-    pub fn complete_scheduled_message(&self, scheduled_id: i64, delivered_message_id: i64, next_scheduled_at_ms: Option<i64>) -> Result<()> {
+    pub fn complete_scheduled_message(
+        &self,
+        scheduled_id: i64,
+        delivered_message_id: i64,
+        next_scheduled_at_ms: Option<i64>,
+    ) -> Result<()> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_conn(|conn| {
             if let Some(next_ts) = next_scheduled_at_ms {
@@ -594,7 +626,11 @@ impl ServerDatabase {
         })
     }
 
-    pub fn defer_scheduled_message(&self, scheduled_id: i64, next_scheduled_at_ms: i64) -> Result<()> {
+    pub fn defer_scheduled_message(
+        &self,
+        scheduled_id: i64,
+        next_scheduled_at_ms: i64,
+    ) -> Result<()> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_conn(|conn| {
             conn.execute(
@@ -607,7 +643,13 @@ impl ServerDatabase {
 
     // --- Area 2: Per-User Delete For Me ---
 
-    pub fn hide_messages_for_user(&self, user_id: UserId, chat_id: ChatId, message_ids: &[MsgId], now_ms: i64) -> Result<usize> {
+    pub fn hide_messages_for_user(
+        &self,
+        user_id: UserId,
+        chat_id: ChatId,
+        message_ids: &[MsgId],
+        now_ms: i64,
+    ) -> Result<usize> {
         self.pool.with_transaction(|tx| {
             let mut count = 0usize;
             for &mid in message_ids {
@@ -620,7 +662,12 @@ impl ServerDatabase {
         })
     }
 
-    pub fn is_message_hidden_for_user(&self, user_id: UserId, chat_id: ChatId, message_id: MsgId) -> Result<bool> {
+    pub fn is_message_hidden_for_user(
+        &self,
+        user_id: UserId,
+        chat_id: ChatId,
+        message_id: MsgId,
+    ) -> Result<bool> {
         self.pool.with_reader(|conn| {
             conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM message_hidden_for_user WHERE user_id = ?1 AND chat_id = ?2 AND message_id = ?3)",
@@ -634,7 +681,11 @@ impl ServerDatabase {
 impl ServerDatabase {
     // --- Area 3: Join Requests Approval Queue ---
 
-    pub fn list_chat_join_requests(&self, chat_id: ChatId, status_filter: Option<&str>) -> Result<Vec<ChatJoinRequestRecord>> {
+    pub fn list_chat_join_requests(
+        &self,
+        chat_id: ChatId,
+        status_filter: Option<&str>,
+    ) -> Result<Vec<ChatJoinRequestRecord>> {
         self.pool.with_reader(|conn| {
             let status_clean = status_filter.map(|s| s.trim().to_ascii_lowercase());
             let use_filter = status_clean.as_deref().filter(|s| !s.is_empty() && *s != "all");
@@ -667,7 +718,12 @@ impl ServerDatabase {
         })
     }
 
-    pub fn approve_chat_join_request(&self, chat_id: ChatId, user_id: UserId, decided_by: UserId) -> Result<ChatJoinRequestRecord> {
+    pub fn approve_chat_join_request(
+        &self,
+        chat_id: ChatId,
+        user_id: UserId,
+        decided_by: UserId,
+    ) -> Result<ChatJoinRequestRecord> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_transaction(|tx| {
             let req_row: Option<(i64, Option<String>, String)> = tx.query_row(
@@ -746,7 +802,12 @@ impl ServerDatabase {
         })
     }
 
-    pub fn decline_chat_join_request(&self, chat_id: ChatId, user_id: UserId, decided_by: UserId) -> Result<ChatJoinRequestRecord> {
+    pub fn decline_chat_join_request(
+        &self,
+        chat_id: ChatId,
+        user_id: UserId,
+        decided_by: UserId,
+    ) -> Result<ChatJoinRequestRecord> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_transaction(|tx| {
             let n = tx.execute(
@@ -789,7 +850,10 @@ impl ServerDatabase {
                 "SELECT COALESCE(default_banned_rights, 0) FROM chats WHERE chat_id = ?1",
                 params![chat_id.0],
                 |r| Ok(r.get::<_, i64>(0)? as u32),
-            ).optional().map_db().map(|o| o.unwrap_or(0))
+            )
+            .optional()
+            .map_db()
+            .map(|o| o.unwrap_or(0))
         })
     }
 
@@ -820,42 +884,90 @@ impl ServerDatabase {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_transaction(|tx| {
             let cur_flags: i64 = tx
-                .query_row("SELECT flags FROM chats WHERE chat_id = ?1", params![chat_id.0], |r| r.get(0)).optional()
-                .map_db()?.ok_or_else(|| TelegramError::NotFound("Chat not found".into()))?;
+                .query_row(
+                    "SELECT flags FROM chats WHERE chat_id = ?1",
+                    params![chat_id.0],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_db()?
+                .ok_or_else(|| TelegramError::NotFound("Chat not found".into()))?;
             let mut new_flags = cur_flags as u32;
             let mut flags_dirty = false;
             if let Some(nf) = no_forwards {
-                if nf { new_flags |= ChatFlags::BIT_NO_FORWARDS; } else { new_flags &= !ChatFlags::BIT_NO_FORWARDS; }
+                if nf {
+                    new_flags |= ChatFlags::BIT_NO_FORWARDS;
+                } else {
+                    new_flags &= !ChatFlags::BIT_NO_FORWARDS;
+                }
                 flags_dirty = true;
             }
             if let Some(sm) = slowmode_seconds {
-                if sm > 0 { new_flags |= ChatFlags::BIT_SLOWMODE_ENABLED; } else { new_flags &= !ChatFlags::BIT_SLOWMODE_ENABLED; }
+                if sm > 0 {
+                    new_flags |= ChatFlags::BIT_SLOWMODE_ENABLED;
+                } else {
+                    new_flags &= !ChatFlags::BIT_SLOWMODE_ENABLED;
+                }
                 flags_dirty = true;
             }
             let mut sets = vec!["updated_at_ms = ?1".to_string()];
             let mut vals: Vec<rusqlite::types::Value> = vec![now_ms.into()];
-            if let Some(t) = title { vals.push(t.to_string().into()); sets.push(format!("title = ?{}", vals.len())); }
-            if let Some(a) = about { vals.push(a.to_string().into()); sets.push(format!("about = ?{}", vals.len())); }
-            if let Some(p) = photo_file_id { vals.push(p.to_string().into()); sets.push(format!("photo_file_id = ?{}", vals.len())); }
-            if let Some(f) = is_forum { vals.push((f as i64).into()); sets.push(format!("is_forum = ?{}", vals.len())); }
-            if let Some(sm) = slowmode_seconds { vals.push((sm as i64).into()); sets.push(format!("slowmode_seconds = ?{}", vals.len())); }
+            if let Some(t) = title {
+                vals.push(t.to_string().into());
+                sets.push(format!("title = ?{}", vals.len()));
+            }
+            if let Some(a) = about {
+                vals.push(a.to_string().into());
+                sets.push(format!("about = ?{}", vals.len()));
+            }
+            if let Some(p) = photo_file_id {
+                vals.push(p.to_string().into());
+                sets.push(format!("photo_file_id = ?{}", vals.len()));
+            }
+            if let Some(f) = is_forum {
+                vals.push((f as i64).into());
+                sets.push(format!("is_forum = ?{}", vals.len()));
+            }
+            if let Some(sm) = slowmode_seconds {
+                vals.push((sm as i64).into());
+                sets.push(format!("slowmode_seconds = ?{}", vals.len()));
+            }
             if let Some(lc) = linked_chat_id {
-                vals.push(lc.map(|c| c.0.into()).unwrap_or(rusqlite::types::Value::Null));
+                vals.push(
+                    lc.map(|c| c.0.into())
+                        .unwrap_or(rusqlite::types::Value::Null),
+                );
                 sets.push(format!("linked_chat_id = ?{}", vals.len()));
             }
-            if flags_dirty { vals.push((new_flags as i64).into()); sets.push(format!("flags = ?{}", vals.len())); }
-            if let Some(dbr) = default_banned_rights { vals.push((dbr as i64).into()); sets.push(format!("default_banned_rights = ?{}", vals.len())); }
+            if flags_dirty {
+                vals.push((new_flags as i64).into());
+                sets.push(format!("flags = ?{}", vals.len()));
+            }
+            if let Some(dbr) = default_banned_rights {
+                vals.push((dbr as i64).into());
+                sets.push(format!("default_banned_rights = ?{}", vals.len()));
+            }
             vals.push(chat_id.0.into());
-            let sql = format!("UPDATE chats SET {} WHERE chat_id = ?{}", sets.join(", "), vals.len());
-            tx.execute(&sql, rusqlite::params_from_iter(vals)).map_db()?;
+            let sql = format!(
+                "UPDATE chats SET {} WHERE chat_id = ?{}",
+                sets.join(", "),
+                vals.len()
+            );
+            tx.execute(&sql, rusqlite::params_from_iter(vals))
+                .map_db()?;
             Ok(())
         })?;
-        self.get_chat(chat_id)?.ok_or_else(|| TelegramError::NotFound("Chat not found".into()))
+        self.get_chat(chat_id)?
+            .ok_or_else(|| TelegramError::NotFound("Chat not found".into()))
     }
 }
 
 impl ServerDatabase {
-    pub fn get_last_message_date_for_sender(&self, chat_id: ChatId, sender_id: UserId) -> Result<Option<i64>> {
+    pub fn get_last_message_date_for_sender(
+        &self,
+        chat_id: ChatId,
+        sender_id: UserId,
+    ) -> Result<Option<i64>> {
         self.pool.with_reader(|conn| {
             conn.query_row(
                 "SELECT MAX(date_ms) FROM messages WHERE chat_id = ?1 AND sender_id = ?2 AND deleted_at_ms IS NULL",
@@ -876,7 +988,12 @@ impl ServerDatabase {
         })
     }
 
-    pub fn transfer_chat_ownership(&self, chat_id: ChatId, old_owner: UserId, new_owner: UserId) -> Result<ChatRecord> {
+    pub fn transfer_chat_ownership(
+        &self,
+        chat_id: ChatId,
+        old_owner: UserId,
+        new_owner: UserId,
+    ) -> Result<ChatRecord> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let all_rights: i64 = 0x000F_FFFF;
         self.pool.with_transaction(|tx| {
@@ -894,7 +1011,8 @@ impl ServerDatabase {
             ).map_db()?;
             Ok(())
         })?;
-        self.get_chat(chat_id)?.ok_or_else(|| TelegramError::NotFound("Chat not found".into()))
+        self.get_chat(chat_id)?
+            .ok_or_else(|| TelegramError::NotFound("Chat not found".into()))
     }
 
     pub fn record_channel_discussion_mirror(
@@ -914,7 +1032,11 @@ impl ServerDatabase {
         })
     }
 
-    pub fn get_channel_discussion_mirror(&self, channel_chat_id: ChatId, channel_msg_id: MsgId) -> Result<Option<(ChatId, MsgId)>> {
+    pub fn get_channel_discussion_mirror(
+        &self,
+        channel_chat_id: ChatId,
+        channel_msg_id: MsgId,
+    ) -> Result<Option<(ChatId, MsgId)>> {
         self.pool.with_reader(|conn| {
             conn.query_row(
                 "SELECT discussion_chat_id, discussion_msg_id FROM channel_discussion_mirrors WHERE channel_chat_id = ?1 AND channel_msg_id = ?2",
@@ -924,7 +1046,11 @@ impl ServerDatabase {
         })
     }
 
-    pub fn count_discussion_comments(&self, discussion_chat_id: ChatId, discussion_msg_id: MsgId) -> Result<u32> {
+    pub fn count_discussion_comments(
+        &self,
+        discussion_chat_id: ChatId,
+        discussion_msg_id: MsgId,
+    ) -> Result<u32> {
         self.pool.with_reader(|conn| {
             conn.query_row(
                 "SELECT COUNT(*) FROM messages WHERE chat_id = ?1 AND reply_to_id = ?2 AND deleted_at_ms IS NULL",
@@ -1011,7 +1137,10 @@ impl ServerDatabase {
         limit: usize,
     ) -> Result<(Vec<AdminLogEntryRecord>, i64, bool)> {
         let lim = limit.clamp(1, 100);
-        let q_like = q.map(str::trim).filter(|s| !s.is_empty()).map(|s| format!("%{}%", s.to_lowercase()));
+        let q_like = q
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("%{}%", s.to_lowercase()));
         self.pool.with_reader(|conn| {
             let mut where_parts = vec!["l.chat_id = ?1".to_string()];
             let mut vals: Vec<rusqlite::types::Value> = vec![chat_id.0.into()];
@@ -1074,7 +1203,13 @@ impl ServerDatabase {
         })
     }
 
-    pub fn create_chat_boost(&self, chat_id: ChatId, user_id: UserId, slot_id: u32, duration_days: u32) -> Result<ChatBoostRecord> {
+    pub fn create_chat_boost(
+        &self,
+        chat_id: ChatId,
+        user_id: UserId,
+        slot_id: u32,
+        duration_days: u32,
+    ) -> Result<ChatBoostRecord> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let days = duration_days.clamp(1, 365) as i64;
         let expires_at_ms = now_ms + days * 86_400_000;
@@ -1097,7 +1232,11 @@ impl ServerDatabase {
         })
     }
 
-    pub fn list_active_chat_boosts(&self, chat_id: ChatId, now_ms: i64) -> Result<Vec<ChatBoostRecord>> {
+    pub fn list_active_chat_boosts(
+        &self,
+        chat_id: ChatId,
+        now_ms: i64,
+    ) -> Result<Vec<ChatBoostRecord>> {
         self.pool.with_reader(|conn| {
             let mut stmt = conn.prepare(
                     "SELECT boost_id, chat_id, user_id, slot_id, multiplier, created_at_ms, expires_at_ms
@@ -1148,12 +1287,18 @@ impl ServerDatabase {
         })
     }
 
-    pub fn set_message_via_bot_id(&self, chat_id: ChatId, message_id: MsgId, via_bot_id: i64) -> Result<()> {
+    pub fn set_message_via_bot_id(
+        &self,
+        chat_id: ChatId,
+        message_id: MsgId,
+        via_bot_id: i64,
+    ) -> Result<()> {
         self.pool.with_conn(|conn| {
             conn.execute(
                 "UPDATE messages SET via_bot_id = ?1 WHERE chat_id = ?2 AND message_id = ?3",
                 params![via_bot_id, chat_id.0, message_id.0],
-            ).map_db()?;
+            )
+            .map_db()?;
             Ok(())
         })
     }
@@ -1183,7 +1328,11 @@ impl ServerDatabase {
         })
     }
 
-    pub fn get_message_todo_meta(&self, chat_id: ChatId, message_id: MsgId) -> Result<Option<TodoMetaRecord>> {
+    pub fn get_message_todo_meta(
+        &self,
+        chat_id: ChatId,
+        message_id: MsgId,
+    ) -> Result<Option<TodoMetaRecord>> {
         self.pool.with_reader(|conn| {
             conn.query_row(
                 "SELECT chat_id, message_id, creator_id, others_can_append, others_can_complete, item_completers_json FROM message_todo_meta WHERE chat_id = ?1 AND message_id = ?2",
@@ -1281,7 +1430,9 @@ impl ServerDatabase {
         new_items: Vec<(Option<String>, String)>,
     ) -> Result<(u64, TodoCard)> {
         if new_items.is_empty() {
-            return Err(TelegramError::Validation("At least one todo item is required".into()));
+            return Err(TelegramError::Validation(
+                "At least one todo item is required".into(),
+            ));
         }
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_transaction(|tx| {
@@ -1377,7 +1528,10 @@ impl ServerDatabase {
         })
     }
 
-    pub fn close_due_polls_atomic(&self, now_ms: i64) -> Result<Vec<(ChatId, MsgId, u64, PollCard)>> {
+    pub fn close_due_polls_atomic(
+        &self,
+        now_ms: i64,
+    ) -> Result<Vec<(ChatId, MsgId, u64, PollCard)>> {
         self.pool.with_transaction(|tx| {
             let due: Vec<(i64, i64, i64, i64, String, i64, i64, i64, Option<i64>, Option<String>, Option<i64>, Option<i64>)> = {
                 let mut stmt = tx.prepare(
@@ -1418,52 +1572,108 @@ impl ServerDatabase {
                 "SELECT chat_id FROM chats WHERE chat_type = 5 AND creator_id = ?1 LIMIT 1",
                 params![user_id.0 as i64],
                 |r| r.get(0),
-            ).optional().map_db()
+            )
+            .optional()
+            .map_db()
         })?;
-        if let Some(cid) = existing { return Ok(ChatId(cid)); }
+        if let Some(cid) = existing {
+            return Ok(ChatId(cid));
+        }
         let cid = self.next_chat_id()?;
         let now_ms = chrono::Utc::now().timestamp_millis();
         let rec = ChatRecord {
-            chat_id: cid, chat_type: 5, peer_type: 1, title: "Saved Messages".into(), username: None,
-            about: None, creator_id: user_id, is_forum: false, flags: 0, photo_file_id: None,
-            slowmode_seconds: 0, linked_chat_id: None, pinned_message_id: None, pts: 0,
-            last_message_id: MsgId(0), last_message_date_ms: 0, unread_count: 0, account_generation: 1,
-            created_at_ms: now_ms, updated_at_ms: now_ms,
+            chat_id: cid,
+            chat_type: 5,
+            peer_type: 1,
+            title: "Saved Messages".into(),
+            username: None,
+            about: None,
+            creator_id: user_id,
+            is_forum: false,
+            flags: 0,
+            photo_file_id: None,
+            slowmode_seconds: 0,
+            linked_chat_id: None,
+            pinned_message_id: None,
+            pts: 0,
+            last_message_id: MsgId(0),
+            last_message_date_ms: 0,
+            unread_count: 0,
+            account_generation: 1,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
         };
         let member = crate::db::schema::ChatMemberRecord {
-            chat_id: cid, user_id, role: "owner".into(), permissions_bitmask: 0xFFFF,
-            admin_title: None, admin_rights: 0x000F_FFFF, banned_rights: 0, until_date_ms: None,
-            joined_at_ms: now_ms, invited_by: None, updated_at_ms: now_ms,
+            chat_id: cid,
+            user_id,
+            role: "owner".into(),
+            permissions_bitmask: 0xFFFF,
+            admin_title: None,
+            admin_rights: 0x000F_FFFF,
+            banned_rights: 0,
+            until_date_ms: None,
+            joined_at_ms: now_ms,
+            invited_by: None,
+            updated_at_ms: now_ms,
         };
         self.create_chat_with_members(&rec, &[member])?;
         Ok(cid)
     }
 
-    pub fn list_saved_tags(&self, user_id: UserId, tag_filter: Option<&str>) -> Result<Vec<SavedTagSummary>> {
+    pub fn list_saved_tags(
+        &self,
+        user_id: UserId,
+        tag_filter: Option<&str>,
+    ) -> Result<Vec<SavedTagSummary>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn
+                .prepare(
                     "SELECT tag, title, message_id FROM saved_message_tags
                      WHERE user_id = ?1 AND (?2 IS NULL OR tag = ?2)
                      ORDER BY created_at_ms DESC, message_id DESC",
-                ).map_db()?;
-            let rows = stmt.query_map(params![user_id.0 as i64, tag_filter], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, i64>(2)?))
-                }).map_db()?;
+                )
+                .map_db()?;
+            let rows = stmt
+                .query_map(params![user_id.0 as i64, tag_filter], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                })
+                .map_db()?;
             let mut order: Vec<String> = Vec::new();
             let mut map: HashMap<String, (Option<String>, Vec<i64>)> = HashMap::new();
             for row in rows {
                 let (tag, title, mid) = row.map_db()?;
-                if !map.contains_key(&tag) { order.push(tag.clone()); }
-                let entry = map.entry(tag).or_insert_with(|| (title.clone(), Vec::new()));
-                if entry.0.is_none() && title.is_some() { entry.0 = title; }
-                if !entry.1.contains(&mid) { entry.1.push(mid); }
+                if !map.contains_key(&tag) {
+                    order.push(tag.clone());
+                }
+                let entry = map
+                    .entry(tag)
+                    .or_insert_with(|| (title.clone(), Vec::new()));
+                if entry.0.is_none() && title.is_some() {
+                    entry.0 = title;
+                }
+                if !entry.1.contains(&mid) {
+                    entry.1.push(mid);
+                }
             }
-            Ok(order.into_iter().filter_map(|tag| {
+            Ok(order
+                .into_iter()
+                .filter_map(|tag| {
                     let (title, message_ids) = map.remove(&tag)?;
                     let count = message_ids.len();
                     let emoji = tag.clone();
-                    Some(SavedTagSummary { tag, emoji, title, count, message_ids })
-                }).collect())
+                    Some(SavedTagSummary {
+                        tag,
+                        emoji,
+                        title,
+                        count,
+                        message_ids,
+                    })
+                })
+                .collect())
         })
     }
 
@@ -1478,7 +1688,12 @@ impl ServerDatabase {
     ) -> Result<(Vec<MessageRecord>, bool)> {
         let lim = limit.clamp(1, 100) as usize;
         let query_limit = (lim + 1) as i64;
-        let cols_m = format!("m.{}", MESSAGE_SELECT_COLS.replace(", ", ", m.").replace("\n    ", "\n    m."));
+        let cols_m = format!(
+            "m.{}",
+            MESSAGE_SELECT_COLS
+                .replace(", ", ", m.")
+                .replace("\n    ", "\n    m.")
+        );
         self.pool.with_reader(|conn| {
             let mut rows_vec = if let Some(after) = after_id {
                 let sql = format!(
@@ -1524,7 +1739,9 @@ impl ServerDatabase {
         viewer_id: UserId,
         message_ids: &[MsgId],
     ) -> Result<()> {
-        if message_ids.is_empty() { return Ok(()); }
+        if message_ids.is_empty() {
+            return Ok(());
+        }
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_transaction(|tx| {
             for &mid in message_ids {
@@ -1594,7 +1811,12 @@ impl ServerDatabase {
         })
     }
 
-    pub fn set_chat_marked_unread(&self, user_id: UserId, chat_id: ChatId, marked_unread: bool) -> Result<bool> {
+    pub fn set_chat_marked_unread(
+        &self,
+        user_id: UserId,
+        chat_id: ChatId,
+        marked_unread: bool,
+    ) -> Result<bool> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_transaction(|tx| {
             tx.execute(
@@ -1694,20 +1916,58 @@ impl ServerDatabase {
         let lim = limit.clamp(1, 100);
         let norm = kind.trim().to_ascii_lowercase();
         let (join_sql, filter_sql) = match norm.as_str() {
-            "media" => ("", "(m.media_type IN ('photo', 'video', 'media') OR m.content_json LIKE '%\"type\":\"Photo\"%' OR m.content_json LIKE '%\"type\":\"Video\"%' OR m.content_json LIKE '%\"type\":\"Media\"%')"),
-            "photo" | "photos" => ("", "(m.media_type = 'photo' OR m.content_json LIKE '%\"type\":\"Photo\"%')"),
-            "video" | "videos" => ("", "(m.media_type = 'video' OR m.content_json LIKE '%\"type\":\"Video\"%')"),
-            "file" | "files" | "document" | "documents" => ("", "(m.media_type IN ('document', 'media') OR m.content_json LIKE '%\"type\":\"Document\"%' OR m.content_json LIKE '%\"type\":\"Media\"%')"),
-            "link" | "links" | "url" | "webpage" => ("", "(m.media_type = 'web_page' OR m.content_json LIKE '%\"type\":\"WebPage\"%' OR m.content_json LIKE '%http://%' OR m.content_json LIKE '%https://%')"),
-            "music" | "audio" => ("", "(m.media_type = 'audio' OR m.content_json LIKE '%\"type\":\"Audio\"%')"),
-            "voice" | "voices" => ("", "(m.media_type = 'voice' OR m.content_json LIKE '%\"type\":\"Voice\"%')"),
-            "gif" | "gifs" | "animation" | "animations" => ("", "(m.media_type = 'animation' OR m.content_json LIKE '%\"type\":\"Animation\"%')"),
-            "round_video" | "video_note" | "video_notes" => ("", "(m.media_type = 'video_note' OR m.content_json LIKE '%\"type\":\"VideoNote\"%')"),
-            "poll" | "polls" => ("", "(m.media_type = 'poll' OR m.content_json LIKE '%\"type\":\"Poll\"%')"),
-            "pinned" => ("INNER JOIN pinned_messages pm ON pm.chat_id = m.chat_id AND pm.message_id = m.message_id", "1 = 1"),
+            "media" => (
+                "",
+                "(m.media_type IN ('photo', 'video', 'media') OR m.content_json LIKE '%\"type\":\"Photo\"%' OR m.content_json LIKE '%\"type\":\"Video\"%' OR m.content_json LIKE '%\"type\":\"Media\"%')",
+            ),
+            "photo" | "photos" => (
+                "",
+                "(m.media_type = 'photo' OR m.content_json LIKE '%\"type\":\"Photo\"%')",
+            ),
+            "video" | "videos" => (
+                "",
+                "(m.media_type = 'video' OR m.content_json LIKE '%\"type\":\"Video\"%')",
+            ),
+            "file" | "files" | "document" | "documents" => (
+                "",
+                "(m.media_type IN ('document', 'media') OR m.content_json LIKE '%\"type\":\"Document\"%' OR m.content_json LIKE '%\"type\":\"Media\"%')",
+            ),
+            "link" | "links" | "url" | "webpage" => (
+                "",
+                "(m.media_type = 'web_page' OR m.content_json LIKE '%\"type\":\"WebPage\"%' OR m.content_json LIKE '%http://%' OR m.content_json LIKE '%https://%')",
+            ),
+            "music" | "audio" => (
+                "",
+                "(m.media_type = 'audio' OR m.content_json LIKE '%\"type\":\"Audio\"%')",
+            ),
+            "voice" | "voices" => (
+                "",
+                "(m.media_type = 'voice' OR m.content_json LIKE '%\"type\":\"Voice\"%')",
+            ),
+            "gif" | "gifs" | "animation" | "animations" => (
+                "",
+                "(m.media_type = 'animation' OR m.content_json LIKE '%\"type\":\"Animation\"%')",
+            ),
+            "round_video" | "video_note" | "video_notes" => (
+                "",
+                "(m.media_type = 'video_note' OR m.content_json LIKE '%\"type\":\"VideoNote\"%')",
+            ),
+            "poll" | "polls" => (
+                "",
+                "(m.media_type = 'poll' OR m.content_json LIKE '%\"type\":\"Poll\"%')",
+            ),
+            "pinned" => (
+                "INNER JOIN pinned_messages pm ON pm.chat_id = m.chat_id AND pm.message_id = m.message_id",
+                "1 = 1",
+            ),
             _ => ("", "1 = 1"),
         };
-        let cols_prefixed = format!("m.{}", MESSAGE_SELECT_COLS.replace(", ", ", m.").replace("\n    ", "\n    m."));
+        let cols_prefixed = format!(
+            "m.{}",
+            MESSAGE_SELECT_COLS
+                .replace(", ", ", m.")
+                .replace("\n    ", "\n    m.")
+        );
         self.pool.with_reader(|conn| {
             let count_sql = format!(
                 "SELECT COUNT(*) FROM messages m {join_sql}
@@ -1737,7 +1997,12 @@ impl ServerDatabase {
         })
     }
 
-    pub fn list_common_group_chats(&self, user_a: UserId, user_b: UserId, limit: usize) -> Result<Vec<ChatRecord>> {
+    pub fn list_common_group_chats(
+        &self,
+        user_a: UserId,
+        user_b: UserId,
+        limit: usize,
+    ) -> Result<Vec<ChatRecord>> {
         let lim = limit.clamp(1, 100) as i64;
         let cols_c = format!("c.{}", CHAT_SELECT_COLS.replace(", ", ", c."));
         self.pool.with_reader(|conn| {
@@ -1774,7 +2039,9 @@ impl ServerDatabase {
     pub fn search_public_users(&self, query: &str, limit: usize) -> Result<Vec<UserRecord>> {
         let lim = limit.clamp(1, 50) as i64;
         let clean = query.trim().trim_start_matches('@').to_lowercase();
-        if clean.is_empty() { return Ok(Vec::new()); }
+        if clean.is_empty() {
+            return Ok(Vec::new());
+        }
         let like = format!("%{clean}%");
         self.pool.with_reader(|conn| {
             let mut stmt = conn.prepare(
@@ -1822,9 +2089,16 @@ impl ServerDatabase {
         to_date_ms: Option<i64>,
         limit: usize,
     ) -> Result<Vec<MessageRecord>> {
-        if allowed_chats.is_empty() { return Ok(Vec::new()); }
+        if allowed_chats.is_empty() {
+            return Ok(Vec::new());
+        }
         let lim = limit.clamp(1, 100) as i64;
-        let cols_m = format!("m.{}", MESSAGE_SELECT_COLS.replace(", ", ", m.").replace("\n    ", "\n    m."));
+        let cols_m = format!(
+            "m.{}",
+            MESSAGE_SELECT_COLS
+                .replace(", ", ", m.")
+                .replace("\n    ", "\n    m.")
+        );
         self.pool.with_reader(|conn| {
             let mut vals: Vec<rusqlite::types::Value> = vec![(viewer_id.0 as i64).into()];
             let mut chat_ph = Vec::with_capacity(allowed_chats.len());
@@ -1897,7 +2171,8 @@ impl ServerDatabase {
             conn.execute(
                 "UPDATE users SET last_seen_ms = ?1 WHERE user_id = ?2",
                 params![last_seen_ms, user_id.0 as i64],
-            ).map_db()?;
+            )
+            .map_db()?;
             Ok(())
         })
     }
@@ -1908,7 +2183,10 @@ impl ServerDatabase {
                 "SELECT last_seen_ms FROM users WHERE user_id = ?1",
                 params![user_id.0 as i64],
                 |r| r.get::<_, Option<i64>>(0),
-            ).optional().map_db().map(|o| o.flatten())
+            )
+            .optional()
+            .map_db()
+            .map(|o| o.flatten())
         })
     }
 
@@ -1928,7 +2206,9 @@ impl ServerDatabase {
                 "SELECT settings_json FROM user_privacy_settings WHERE user_id = ?1",
                 params![user_id.0 as i64],
                 |r| r.get(0),
-            ).optional().map_db()
+            )
+            .optional()
+            .map_db()
         })
     }
 
@@ -1942,12 +2222,17 @@ impl ServerDatabase {
                        settings_json = excluded.settings_json,
                        updated_at_ms = excluded.updated_at_ms"#,
                 params![user_id.0 as i64, raw_json, now_ms],
-            ).map_db()?;
+            )
+            .map_db()?;
             Ok(())
         })
     }
 
-    pub fn get_story_for_reply(&self, story_id: &str, viewer: UserId) -> Result<(UserId, String, Option<String>)> {
+    pub fn get_story_for_reply(
+        &self,
+        story_id: &str,
+        viewer: UserId,
+    ) -> Result<(UserId, String, Option<String>)> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_reader(|conn| {
             let row: Option<(i64, String, Option<String>)> = conn.query_row(
@@ -1968,7 +2253,12 @@ impl ServerDatabase {
 
     pub fn cleanup_expired_stories(&self, now_ms: i64) -> Result<usize> {
         self.pool.with_conn(|conn| {
-            let n = conn.execute("DELETE FROM stories WHERE expires_at_ms <= ?1", params![now_ms]).map_db()?;
+            let n = conn
+                .execute(
+                    "DELETE FROM stories WHERE expires_at_ms <= ?1",
+                    params![now_ms],
+                )
+                .map_db()?;
             Ok(n)
         })
     }
@@ -1983,7 +2273,9 @@ impl ServerDatabase {
     ) -> Result<SecretChatRecord> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let chat_id = self.next_chat_id()?;
-        let peer_name = self.get_user(recipient)?.map(|u| u.first_name)
+        let peer_name = self
+            .get_user(recipient)?
+            .map(|u| u.first_name)
             .unwrap_or_else(|| format!("Secret Chat {}", recipient.0));
         let rec = ChatRecord {
             chat_id,
@@ -2009,18 +2301,36 @@ impl ServerDatabase {
         };
         let members = vec![
             crate::db::schema::ChatMemberRecord {
-                chat_id, user_id: initiator, role: "owner".into(), permissions_bitmask: 0xFFFF,
-                admin_title: None, admin_rights: 0x000F_FFFF, banned_rights: 0, until_date_ms: None,
-                joined_at_ms: now_ms, invited_by: None, updated_at_ms: now_ms,
+                chat_id,
+                user_id: initiator,
+                role: "owner".into(),
+                permissions_bitmask: 0xFFFF,
+                admin_title: None,
+                admin_rights: 0x000F_FFFF,
+                banned_rights: 0,
+                until_date_ms: None,
+                joined_at_ms: now_ms,
+                invited_by: None,
+                updated_at_ms: now_ms,
             },
             crate::db::schema::ChatMemberRecord {
-                chat_id, user_id: recipient, role: "member".into(), permissions_bitmask: 0xFFFF,
-                admin_title: None, admin_rights: 0, banned_rights: 0, until_date_ms: None,
-                joined_at_ms: now_ms, invited_by: Some(initiator), updated_at_ms: now_ms,
+                chat_id,
+                user_id: recipient,
+                role: "member".into(),
+                permissions_bitmask: 0xFFFF,
+                admin_title: None,
+                admin_rights: 0,
+                banned_rights: 0,
+                until_date_ms: None,
+                joined_at_ms: now_ms,
+                invited_by: Some(initiator),
+                updated_at_ms: now_ms,
             },
         ];
         self.create_chat_with_members(&rec, &members)?;
-        if ttl_seconds > 0 { let _ = self.set_chat_ttl(chat_id, ttl_seconds); }
+        if ttl_seconds > 0 {
+            let _ = self.set_chat_ttl(chat_id, ttl_seconds);
+        }
         self.pool.with_conn(|conn| {
             conn.execute(
                 r#"INSERT INTO secret_chats (
@@ -2046,7 +2356,9 @@ impl ServerDatabase {
     pub fn get_secret_chat(&self, chat_id: ChatId) -> Result<Option<SecretChatRecord>> {
         self.pool.with_reader(|conn| {
             let sql = format!("SELECT {SECRET_CHAT_COLS} FROM secret_chats WHERE chat_id = ?1");
-            conn.query_row(&sql, params![chat_id.0], map_secret_chat_row).optional().map_db()
+            conn.query_row(&sql, params![chat_id.0], map_secret_chat_row)
+                .optional()
+                .map_db()
         })
     }
 

@@ -2,9 +2,8 @@
 //! Upstream: Telegram/SourceFiles/info/global_media/info_global_media_provider.cpp
 //! Subsystem: info | Feature ID: TCG-N23 | Disposition: gpui_ui_1to1
 
-
-use gpui::*;
 use super::info_global_media_inner_widget::SharedMediaType;
+use gpui::*;
 
 pub const K_MINIMAL_IDS_LIMIT: i32 = 16;
 pub const K_PRELOADED_SCREENS_COUNT: i32 = 4;
@@ -25,7 +24,12 @@ pub struct GlobalMediaSlice {
 }
 
 impl GlobalMediaSlice {
-    pub fn new(key: GlobalMediaKey, items: Vec<u64>, full_count: Option<i32>, skipped_after: i32) -> Self {
+    pub fn new(
+        key: GlobalMediaKey,
+        items: Vec<u64>,
+        full_count: Option<i32>,
+        skipped_after: i32,
+    ) -> Self {
         Self {
             key,
             items,
@@ -43,7 +47,8 @@ impl GlobalMediaSlice {
     }
 
     pub fn skipped_before(&self) -> Option<i32> {
-        self.full_count.map(|fc| fc - self.skipped_after - (self.items.len() as i32))
+        self.full_count
+            .map(|fc| fc - self.skipped_after - (self.items.len() as i32))
     }
 
     pub fn distance(&self, a: &GlobalMediaKey, b: &GlobalMediaKey) -> Option<i32> {
@@ -85,7 +90,14 @@ impl InfoGlobalMediaProviderGlobalMedia {
             generation: 1,
             around_id: u64::MAX,
             ids_limit: K_MINIMAL_IDS_LIMIT,
-            slice: GlobalMediaSlice::new(GlobalMediaKey { around_id: u64::MAX }, Vec::new(), None, 0),
+            slice: GlobalMediaSlice::new(
+                GlobalMediaKey {
+                    around_id: u64::MAX,
+                },
+                Vec::new(),
+                None,
+                0,
+            ),
             only_forwardable: false,
         }
     }
@@ -127,13 +139,22 @@ impl InfoGlobalMediaProviderGlobalMedia {
         (preload_ids_limit_min, preload_ids_limit)
     }
 
-    pub fn check_preload_required(&self, viewport_height: i32, viewport_width: i32, item_position: u64) -> bool {
+    pub fn check_preload_required(
+        &self,
+        viewport_height: i32,
+        viewport_width: i32,
+        item_position: u64,
+    ) -> bool {
         let (min_limit, _) = self.compute_preload_limits(viewport_height, viewport_width);
         if self.ids_limit < min_limit {
             return true;
         }
-        let key_current = GlobalMediaKey { around_id: self.around_id };
-        let key_target = GlobalMediaKey { around_id: item_position };
+        let key_current = GlobalMediaKey {
+            around_id: self.around_id,
+        };
+        let key_target = GlobalMediaKey {
+            around_id: item_position,
+        };
         if let Some(delta) = self.slice.distance(&key_current, &key_target) {
             let min_height = self.min_item_height(viewport_width).max(1);
             let min_screen_delta = K_PRELOADED_SCREENS_COUNT - K_PRELOAD_IF_LESS_THAN_SCREENS;

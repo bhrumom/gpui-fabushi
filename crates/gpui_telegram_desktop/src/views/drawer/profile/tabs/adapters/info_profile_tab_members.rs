@@ -139,115 +139,175 @@ impl Render for InfoProfileTabMembersProfileTabsAdapters {
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(0x707579))
-                            .child(format!("{} members ({} online)", self.members_count, self.online_members_count))
+                            .child(format!(
+                                "{} members ({} online)",
+                                self.members_count, self.online_members_count
+                            )),
                     )
                     .children(if self.search_enabled {
-                        Some(div().text_xs().text_color(rgb(0x2AABEE)).child("🔍 Search enabled"))
+                        Some(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0x2AABEE))
+                                .child("🔍 Search enabled"),
+                        )
                     } else {
                         None
-                    })
+                    }),
             )
-            .child(
-                if is_empty {
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .h(px(140.0))
-                        .text_sm()
-                        .text_color(rgb(0x707579))
-                        .child("No members found")
-                } else {
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .children(filtered.into_iter().map(|member| {
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .p(px(6.0))
-                                .rounded_sm()
-                                .hover(|s| s.bg(rgb(0xF5F7FA)))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(10.0))
-                                        .child(
-                                            div()
-                                                .relative()
-                                                .size(px(36.0))
-                                                .rounded_full()
-                                                .bg(rgb(0x40A7E3))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .text_color(rgb(0xFFFFFF))
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_sm()
-                                                .child(member.name.chars().next().unwrap_or('?').to_string())
-                                                .children(if member.is_online {
-                                                    Some(div().absolute().bottom_0().right_0().size(px(10.0)).rounded_full().bg(rgb(0x4FAE4E)).border_2().border_color(rgb(0xFFFFFF)))
-                                                } else {
-                                                    None
-                                                })
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_col()
-                                                .child(
+            .child(if is_empty {
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .h(px(140.0))
+                    .text_sm()
+                    .text_color(rgb(0x707579))
+                    .child("No members found")
+            } else {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .children(filtered.into_iter().map(|member| {
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .p(px(6.0))
+                            .rounded_sm()
+                            .hover(|s| s.bg(rgb(0xF5F7FA)))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .size(px(36.0))
+                                            .rounded_full()
+                                            .bg(rgb(0x40A7E3))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_color(rgb(0xFFFFFF))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_sm()
+                                            .child(
+                                                member
+                                                    .name
+                                                    .chars()
+                                                    .next()
+                                                    .unwrap_or('?')
+                                                    .to_string(),
+                                            )
+                                            .children(if member.is_online {
+                                                Some(
                                                     div()
-                                                        .flex()
-                                                        .flex_row()
-                                                        .items_center()
-                                                        .gap(px(4.0))
-                                                        .child(
+                                                        .absolute()
+                                                        .bottom_0()
+                                                        .right_0()
+                                                        .size(px(10.0))
+                                                        .rounded_full()
+                                                        .bg(rgb(0x4FAE4E))
+                                                        .border_2()
+                                                        .border_color(rgb(0xFFFFFF)),
+                                                )
+                                            } else {
+                                                None
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(4.0))
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(rgb(0x222222))
+                                                            .child(member.name.clone()),
+                                                    )
+                                                    .children(if member.is_owner {
+                                                        Some(
                                                             div()
-                                                                .text_sm()
-                                                                .font_weight(FontWeight::MEDIUM)
-                                                                .text_color(rgb(0x222222))
-                                                                .child(member.name.clone())
+                                                                .px(px(4.0))
+                                                                .rounded_xs()
+                                                                .bg(rgb(0xFEF2D6))
+                                                                .text_xs()
+                                                                .text_color(rgb(0xB78103))
+                                                                .child("owner"),
                                                         )
-                                                        .children(if member.is_owner {
-                                                            Some(div().px(px(4.0)).rounded_xs().bg(rgb(0xFEF2D6)).text_xs().text_color(rgb(0xB78103)).child("owner"))
-                                                        } else if member.is_admin {
-                                                            let rank = member.rank_custom.clone().unwrap_or_else(|| "admin".to_string());
-                                                            Some(div().px(px(4.0)).rounded_xs().bg(rgb(0xEEF5FE)).text_xs().text_color(rgb(0x2AABEE)).child(rank))
-                                                        } else {
-                                                            None
-                                                        })
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(rgb(0x707579))
-                                                        .child(member.status_text.clone())
-                                                )
+                                                    } else if member.is_admin {
+                                                        let rank = member
+                                                            .rank_custom
+                                                            .clone()
+                                                            .unwrap_or_else(|| "admin".to_string());
+                                                        Some(
+                                                            div()
+                                                                .px(px(4.0))
+                                                                .rounded_xs()
+                                                                .bg(rgb(0xEEF5FE))
+                                                                .text_xs()
+                                                                .text_color(rgb(0x2AABEE))
+                                                                .child(rank),
+                                                        )
+                                                    } else {
+                                                        None
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgb(0x707579))
+                                                    .child(member.status_text.clone()),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(6.0))
+                                    .children(if member.can_promote && !member.is_admin {
+                                        Some(
+                                            div()
+                                                .px(px(8.0))
+                                                .py(px(2.0))
+                                                .rounded_xs()
+                                                .bg(rgb(0xF0F2F5))
+                                                .text_xs()
+                                                .text_color(rgb(0x2AABEE))
+                                                .child("Promote"),
                                         )
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .gap(px(6.0))
-                                        .children(if member.can_promote && !member.is_admin {
-                                            Some(div().px(px(8.0)).py(px(2.0)).rounded_xs().bg(rgb(0xF0F2F5)).text_xs().text_color(rgb(0x2AABEE)).child("Promote"))
-                                        } else {
-                                            None
-                                        })
-                                        .children(if member.can_kick {
-                                            Some(div().px(px(8.0)).py(px(2.0)).rounded_xs().bg(rgb(0xFDEAEA)).text_xs().text_color(rgb(0xE05353)).child("Remove"))
-                                        } else {
-                                            None
-                                        })
-                                )
-                        }))
-                }
-            )
+                                    } else {
+                                        None
+                                    })
+                                    .children(if member.can_kick {
+                                        Some(
+                                            div()
+                                                .px(px(8.0))
+                                                .py(px(2.0))
+                                                .rounded_xs()
+                                                .bg(rgb(0xFDEAEA))
+                                                .text_xs()
+                                                .text_color(rgb(0xE05353))
+                                                .child("Remove"),
+                                        )
+                                    } else {
+                                        None
+                                    }),
+                            )
+                    }))
+            })
     }
 }

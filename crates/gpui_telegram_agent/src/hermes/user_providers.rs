@@ -126,15 +126,6 @@ impl UserProviderRegistry {
         let _ = self.store.kv_set(KV_NAMESPACE, &uid, "");
     }
 
-    /// Evicts in-memory cache only (forces reload from encrypted SQLite on next access).
-    pub fn evict_cache(&self, user_id: &str) {
-        if let Some(uid) = Self::normalize_user_id(user_id) {
-            if let Ok(mut guard) = self.routers.write() {
-                guard.remove(&uid);
-            }
-        }
-    }
-
     fn load_or_seed_router(&self, uid: &str, platform_base: &ProviderRouter) -> ProviderRouter {
         let router = seed_from_platform_base(platform_base);
         if let Ok(Some(raw)) = self.store.kv_get(KV_NAMESPACE, uid) {
@@ -221,7 +212,9 @@ impl UserProviderRegistry {
                     aad: aad.as_bytes(),
                 },
             )
-            .map_err(|_| "AEAD authentication failed (wrong key or tampered user vault)".to_string())
+            .map_err(|_| {
+                "AEAD authentication failed (wrong key or tampered user vault)".to_string()
+            })
     }
 }
 
@@ -251,8 +244,8 @@ fn seed_from_platform_base(platform_base: &ProviderRouter) -> ProviderRouter {
             .get(&base_snap.active_provider_id)
             .is_some_and(|p| !p.is_subscription && p.enabled)
     {
-        let model_opt = (!base_snap.active_model.trim().is_empty())
-            .then_some(base_snap.active_model.as_str());
+        let model_opt =
+            (!base_snap.active_model.trim().is_empty()).then_some(base_snap.active_model.as_str());
         let _ = router.set_active(&base_snap.active_provider_id, model_opt);
     }
 

@@ -5,15 +5,15 @@
 //! account switch (`ACCOUNT_SWITCH_WIPE_SQL`), and provides genuine offline post, thread,
 //! interaction, bookmark, draft, preference, search, notification, label, and Ozone state.
 
-use super::{now_millis, LocalCommunityRuntime};
-use crate::net::api_atproto::{
-    extract_bsky_facets, GetActorLikesOutput, GetAuthorFeedOutput, GetBlocksOutput,
-    GetFollowersOutput, GetFollowsOutput, GetGroupedNotificationsOutput, GetLikesOutput,
-    GetListOutput, GetListsOutput, GetMutesOutput, GetPostThreadOutput, GetPostsOutput,
-    GetQuotesOutput, GetRelationshipsOutput, GetRepostedByOutput, GetTimelineOutput, LikeView,
-    SearchActorsOutput, SearchPostsOutput,
-};
+use super::{LocalCommunityRuntime, now_millis};
 use crate::net::AtProtoSessionState;
+use crate::net::api_atproto::{
+    GetActorLikesOutput, GetAuthorFeedOutput, GetBlocksOutput, GetFollowersOutput,
+    GetFollowsOutput, GetGroupedNotificationsOutput, GetLikesOutput, GetListOutput, GetListsOutput,
+    GetMutesOutput, GetPostThreadOutput, GetPostsOutput, GetQuotesOutput, GetRelationshipsOutput,
+    GetRepostedByOutput, GetTimelineOutput, LikeView, SearchActorsOutput, SearchPostsOutput,
+    extract_bsky_facets,
+};
 use atproto_core::cid::CidV1;
 use atproto_core::lexicon::app_bsky::actor::{
     ActorViewerState, GetPreferencesOutput, Preferences, ProfileRecord, ProfileView,
@@ -23,11 +23,13 @@ use atproto_core::lexicon::app_bsky::bookmark::{BookmarkItem, BookmarkView, GetB
 use atproto_core::lexicon::app_bsky::draft::{Draft, DraftView, GetDraftsOutput};
 use atproto_core::lexicon::app_bsky::embed::RecordEmbed;
 use atproto_core::lexicon::app_bsky::feed::{
-    FeedViewPost, PostRecord, PostViewerState, PostView, PostgateEmbeddingRule, PostgateRecord,
+    FeedViewPost, PostRecord, PostView, PostViewerState, PostgateEmbeddingRule, PostgateRecord,
     ReplyRef, ThreadViewNode, ThreadViewPost, ThreadgateAllowRule, ThreadgateRecord,
     ThreadgateView,
 };
-use atproto_core::lexicon::app_bsky::graph::{ ListItemView, ListView, Relationship, RelationshipResult, };
+use atproto_core::lexicon::app_bsky::graph::{
+    ListItemView, ListView, Relationship, RelationshipResult,
+};
 use atproto_core::lexicon::app_bsky::notification::{
     GetUnreadCountOutput, GroupedNotification, ListNotificationsOutput, Notification,
     NotificationReason,
@@ -43,11 +45,10 @@ use atproto_core::lexicon::tools_ozone::moderation::{
 use atproto_core::syntax::{AtUri, Datetime, Did, Handle, Language, Tid, TidGenerator};
 use gpui_telegram_core::error::{Result, TelegramError};
 use gpui_telegram_proto::community_contracts::{ActorKind, CommunityActorDto};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
-
 
 /// Additive 12-table `STRICT` SQLite Bluesky/ATProto schema initialized inside `community.db`.
 pub(crate) const BSKY_LOCAL_SCHEMA_SQL: &str = r#"
@@ -205,22 +206,50 @@ pub(crate) fn local_did_for_actor(actor_id: &str) -> Did {
     hasher.update(actor_id.as_bytes());
     let digest = hasher.finalize();
     let mut suffix = String::with_capacity(24);
-    for i in 0..24 { let byte = digest[i]; suffix.push(BASE32[(byte & 0x1f) as usize] as char); }
+    for i in 0..24 {
+        let byte = digest[i];
+        suffix.push(BASE32[(byte & 0x1f) as usize] as char);
+    }
     Did::parse(&format!("did:plc:{suffix}")).expect("derived PLC DID is strictly valid")
 }
 
 /// Derives a spec-valid ATProto handle for a local actor.
 pub(crate) fn local_handle_for_actor(actor_id: &str, raw_handle: Option<&str>) -> Handle {
-    let base = raw_handle.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(actor_id);
-    if base.contains('.') { if let Ok(h) = Handle::parse_normalized(base) { return h; } }
-    let mut clean: String = base.chars()
-        .map(|c| { if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' } }).collect();
-    while clean.starts_with('-') { clean.remove(0); }
-    while clean.ends_with('-') { clean.pop(); }
-    if clean.is_empty() { clean = "citizen".to_string(); }
+    let base = raw_handle
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(actor_id);
+    if base.contains('.') {
+        if let Ok(h) = Handle::parse_normalized(base) {
+            return h;
+        }
+    }
+    let mut clean: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    while clean.starts_with('-') {
+        clean.remove(0);
+    }
+    while clean.ends_with('-') {
+        clean.pop();
+    }
+    if clean.is_empty() {
+        clean = "citizen".to_string();
+    }
     clean.truncate(40);
-    while clean.ends_with('-') { clean.pop(); }
-    if clean.is_empty() { clean = "citizen".to_string(); }
+    while clean.ends_with('-') {
+        clean.pop();
+    }
+    if clean.is_empty() {
+        clean = "citizen".to_string();
+    }
     Handle::parse(&format!("{clean}.ombhrum.com")).expect("derived local handle is valid")
 }
 
@@ -287,8 +316,10 @@ pub(crate) fn detailed_to_basic(p: &ProfileViewDetailed) -> ProfileViewBasic {
     }
 }
 
-
-fn read_profile_conn(conn: &Connection, did_or_handle: &str) -> Result<Option<ProfileViewDetailed>> {
+fn read_profile_conn(
+    conn: &Connection,
+    did_or_handle: &str,
+) -> Result<Option<ProfileViewDetailed>> {
     let raw: Option<String> = conn.query_row(
             "SELECT profile_json FROM bsky_profiles WHERE did = ?1 OR lower(handle) = lower(?1) LIMIT 1",
             params![did_or_handle],
@@ -377,12 +408,17 @@ impl LocalCommunityRuntime {
                     session.pds_url,
                     session.access_jwt,
                     session.refresh_jwt,
-                    if session.active.unwrap_or(true) { 1i64 } else { 0i64 },
+                    if session.active.unwrap_or(true) {
+                        1i64
+                    } else {
+                        0i64
+                    },
                     session.last_repo_rev,
                     if session.is_app_password { 1i64 } else { 0i64 },
                     now_ms,
                 ],
-            ).map_err(|e| TelegramError::Database(format!("upsert bsky_sessions: {e}")))?;
+            )
+            .map_err(|e| TelegramError::Database(format!("upsert bsky_sessions: {e}")))?;
             Ok(())
         })
     }
@@ -396,7 +432,6 @@ impl LocalCommunityRuntime {
             Ok(())
         })
     }
-
 
     pub fn bsky_load_latest_session_local(&self) -> Result<Option<AtProtoSessionState>> {
         self.ensure_local_read_allowed()?;
@@ -438,14 +473,21 @@ impl LocalCommunityRuntime {
         ).transpose()
     }
 
-    pub(crate) fn bsky_resolve_caller_profile(&self, explicit_act_as: Option<&str>) -> Result<ProfileViewDetailed> {
+    pub(crate) fn bsky_resolve_caller_profile(
+        &self,
+        explicit_act_as: Option<&str>,
+    ) -> Result<ProfileViewDetailed> {
         let actor_id = self.resolve_caller_actor_id(explicit_act_as)?;
         let actor = self.store.get_actor(&actor_id, None)?;
         let did = local_did_for_actor(&actor_id);
         let now_ms = now_millis();
 
-        let existing = self.store.with_conn(|conn| read_profile_conn(conn, did.as_str()))?;
-        if let Some(p) = existing { return Ok(p); }
+        let existing = self
+            .store
+            .with_conn(|conn| read_profile_conn(conn, did.as_str()))?;
+        if let Some(p) = existing {
+            return Ok(p);
+        }
 
         let profile = match actor {
             Some(ref dto) => actor_to_profile_detailed(dto),
@@ -472,7 +514,9 @@ impl LocalCommunityRuntime {
                 status: None,
             },
         };
-        let is_bot = actor.as_ref().is_some_and(|a| a.actor_kind == ActorKind::Bot);
+        let is_bot = actor
+            .as_ref()
+            .is_some_and(|a| a.actor_kind == ActorKind::Bot);
         if self.ensure_local_write_allowed().is_ok() {
             let _ = self.store.with_conn(|conn| {
                 upsert_profile_conn(
@@ -490,10 +534,16 @@ impl LocalCommunityRuntime {
     }
 
     pub fn bsky_upsert_profile_local(&self, profile: &ProfileViewDetailed) -> Result<()> {
-        if self.ensure_local_write_allowed().is_err() { return Ok(()); }
-        let is_bot = profile.labels.as_ref().is_some_and(|ls| ls.iter().any(|l| l.val == "bot"));
+        if self.ensure_local_write_allowed().is_err() {
+            return Ok(());
+        }
+        let is_bot = profile
+            .labels
+            .as_ref()
+            .is_some_and(|ls| ls.iter().any(|l| l.val == "bot"));
         let now_ms = now_millis();
-        self.store.with_conn(|conn| upsert_profile_conn(conn, profile, is_bot, None, None, None, now_ms))
+        self.store
+            .with_conn(|conn| upsert_profile_conn(conn, profile, is_bot, None, None, None, now_ms))
     }
 
     /// Epoch-fenced variant of `bsky_upsert_profile_local`, synchronized under the SQLite connection lock.
@@ -503,28 +553,48 @@ impl LocalCommunityRuntime {
         session_epoch: &AtomicU64,
         expected_epoch: u64,
     ) -> Result<bool> {
-        if session_epoch.load(Ordering::SeqCst) != expected_epoch { return Ok(false); }
-        let is_bot = profile.labels.as_ref().is_some_and(|ls| ls.iter().any(|l| l.val == "bot"));
+        if session_epoch.load(Ordering::SeqCst) != expected_epoch {
+            return Ok(false);
+        }
+        let is_bot = profile
+            .labels
+            .as_ref()
+            .is_some_and(|ls| ls.iter().any(|l| l.val == "bot"));
         let now_ms = now_millis();
         self.store.with_conn(|conn| {
-            if session_epoch.load(Ordering::SeqCst) != expected_epoch { return Ok(false); }
-            if self.ensure_local_write_allowed().is_err() { return Ok(false); }
+            if session_epoch.load(Ordering::SeqCst) != expected_epoch {
+                return Ok(false);
+            }
+            if self.ensure_local_write_allowed().is_err() {
+                return Ok(false);
+            }
             upsert_profile_conn(conn, profile, is_bot, None, None, None, now_ms)?;
             Ok(true)
         })
     }
 
-    pub fn bsky_get_profile_local(&self, actor: &str, explicit_act_as: Option<&str>) -> Result<ProfileViewDetailed> {
+    pub fn bsky_get_profile_local(
+        &self,
+        actor: &str,
+        explicit_act_as: Option<&str>,
+    ) -> Result<ProfileViewDetailed> {
         self.ensure_local_read_allowed()?;
-        let viewer_did = self.bsky_resolve_caller_profile(explicit_act_as).ok().map(|p| p.did);
-        let found = self.store.with_conn(|conn| read_profile_conn(conn, actor))?;
+        let viewer_did = self
+            .bsky_resolve_caller_profile(explicit_act_as)
+            .ok()
+            .map(|p| p.did);
+        let found = self
+            .store
+            .with_conn(|conn| read_profile_conn(conn, actor))?;
         let mut profile = match found {
             Some(p) => p,
             None => {
                 if let Some(dto) = self.store.get_actor(actor, None)? {
                     actor_to_profile_detailed(&dto)
                 } else {
-                    return Err(TelegramError::NotFound(format!("Bluesky profile '{actor}' not found locally")));
+                    return Err(TelegramError::NotFound(format!(
+                        "Bluesky profile '{actor}' not found locally"
+                    )));
                 }
             }
         };
@@ -583,18 +653,33 @@ impl LocalCommunityRuntime {
         self.ensure_local_write_allowed()?;
         self.mark_guest_dirty_if_unbound();
         let mut prof = self.bsky_resolve_caller_profile(explicit_act_as)?;
-        if record.display_name.is_some() { prof.display_name = record.display_name.clone(); }
-        if record.description.is_some() { prof.description = record.description.clone(); }
-        if record.pronouns.is_some() { prof.pronouns = record.pronouns.clone(); }
-        if record.website.is_some() { prof.website = record.website.clone(); }
+        if record.display_name.is_some() {
+            prof.display_name = record.display_name.clone();
+        }
+        if record.description.is_some() {
+            prof.description = record.description.clone();
+        }
+        if record.pronouns.is_some() {
+            prof.pronouns = record.pronouns.clone();
+        }
+        if record.website.is_some() {
+            prof.website = record.website.clone();
+        }
         let now_ms = now_millis();
         self.store.with_conn(|conn| {
-            let existing_is_bot = conn.query_row(
+            let existing_is_bot = conn
+                .query_row(
                     "SELECT is_bot FROM bsky_profiles WHERE did = ?1",
                     params![prof.did.as_str()],
                     |r| r.get::<_, i64>(0),
-                ).optional().unwrap_or(None).is_some_and(|v| v != 0)
-                || prof.labels.as_ref().is_some_and(|ls| ls.iter().any(|l| l.val == "bot"));
+                )
+                .optional()
+                .unwrap_or(None)
+                .is_some_and(|v| v != 0)
+                || prof
+                    .labels
+                    .as_ref()
+                    .is_some_and(|ls| ls.iter().any(|l| l.val == "bot"));
             upsert_profile_conn(conn, &prof, existing_is_bot, None, None, None, now_ms)
         })?;
         Ok(prof)
@@ -609,32 +694,55 @@ fn extract_quote_uri_from_embed(embed: Option<&RecordEmbed>) -> Option<String> {
     }
 }
 
-fn hydrate_post_view_conn(conn: &Connection, mut post: PostView, viewer_did: Option<&Did>) -> PostView {
+fn hydrate_post_view_conn(
+    conn: &Connection,
+    mut post: PostView,
+    viewer_did: Option<&Did>,
+) -> PostView {
     let uri = post.uri.as_str();
-    let like_cnt: i64 = conn.query_row(
+    let like_cnt: i64 = conn
+        .query_row(
             "SELECT COUNT(*) FROM bsky_interactions WHERE kind = 'like' AND target_id = ?1",
             params![uri],
             |r| r.get(0),
-        ).unwrap_or(0);
-    let repost_cnt: i64 = conn.query_row(
+        )
+        .unwrap_or(0);
+    let repost_cnt: i64 = conn
+        .query_row(
             "SELECT COUNT(*) FROM bsky_interactions WHERE kind = 'repost' AND target_id = ?1",
             params![uri],
             |r| r.get(0),
-        ).unwrap_or(0);
-    let bookmark_cnt: i64 = conn.query_row(
+        )
+        .unwrap_or(0);
+    let bookmark_cnt: i64 = conn
+        .query_row(
             "SELECT COUNT(*) FROM bsky_interactions WHERE kind = 'bookmark' AND target_id = ?1",
             params![uri],
             |r| r.get(0),
-        ).unwrap_or(0);
+        )
+        .unwrap_or(0);
     let reply_cnt: i64 = conn
-        .query_row("SELECT COUNT(*) FROM bsky_posts WHERE reply_parent_uri = ?1", params![uri], |r| r.get(0),)
+        .query_row(
+            "SELECT COUNT(*) FROM bsky_posts WHERE reply_parent_uri = ?1",
+            params![uri],
+            |r| r.get(0),
+        )
         .unwrap_or(0);
     let quote_cnt: i64 = conn
-        .query_row("SELECT COUNT(*) FROM bsky_posts WHERE quote_uri = ?1", params![uri], |r| r.get(0),).unwrap_or(0);
+        .query_row(
+            "SELECT COUNT(*) FROM bsky_posts WHERE quote_uri = ?1",
+            params![uri],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
 
     post.like_count = Some(post.like_count.unwrap_or(0).max(like_cnt.max(0) as u64));
     post.repost_count = Some(post.repost_count.unwrap_or(0).max(repost_cnt.max(0) as u64));
-    post.bookmark_count = Some(post.bookmark_count.unwrap_or(0).max(bookmark_cnt.max(0) as u64));
+    post.bookmark_count = Some(
+        post.bookmark_count
+            .unwrap_or(0)
+            .max(bookmark_cnt.max(0) as u64),
+    );
     post.reply_count = Some(post.reply_count.unwrap_or(0).max(reply_cnt.max(0) as u64));
     post.quote_count = Some(post.quote_count.unwrap_or(0).max(quote_cnt.max(0) as u64));
 
@@ -657,27 +765,38 @@ fn hydrate_post_view_conn(conn: &Connection, mut post: PostView, viewer_did: Opt
                 params![vdid.as_str(), uri],
                 |r| r.get(0),
             ).unwrap_or(0);
-        if bm > 0 { vs.bookmarked = Some(true); }
+        if bm > 0 {
+            vs.bookmarked = Some(true);
+        }
         let muted: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM bsky_interactions WHERE actor_did = ?1 AND kind = 'mute_thread' AND target_id = ?2",
                 params![vdid.as_str(), uri],
                 |r| r.get(0),
             ).unwrap_or(0);
-        if muted > 0 { vs.thread_muted = Some(true); }
+        if muted > 0 {
+            vs.thread_muted = Some(true);
+        }
         post.viewer = Some(vs);
     }
 
     // Attach local labels targeting this post URI.
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT label_json FROM bsky_labels WHERE uri = ?1 AND neg = 0 ORDER BY cts ASC",
-    ) {
+    if let Ok(mut stmt) = conn
+        .prepare("SELECT label_json FROM bsky_labels WHERE uri = ?1 AND neg = 0 ORDER BY cts ASC")
+    {
         if let Ok(rows) = stmt.query_map(params![uri], |r| r.get::<_, String>(0)) {
-            let local_labels: Vec<Label> = rows.flatten().filter_map(|s| serde_json::from_str::<Label>(&s).ok())
+            let local_labels: Vec<Label> = rows
+                .flatten()
+                .filter_map(|s| serde_json::from_str::<Label>(&s).ok())
                 .collect();
             if !local_labels.is_empty() {
                 let mut existing = post.labels.take().unwrap_or_default();
                 for lbl in local_labels {
-                    if !existing.iter().any(|e| e.src == lbl.src && e.val == lbl.val) { existing.push(lbl); }
+                    if !existing
+                        .iter()
+                        .any(|e| e.src == lbl.src && e.val == lbl.val)
+                    {
+                        existing.push(lbl);
+                    }
                 }
                 post.labels = Some(existing);
             }
@@ -700,7 +819,10 @@ fn upsert_post_row_conn(
 ) -> Result<()> {
     let post_view_json = serde_json::to_string(post)
         .map_err(|e| TelegramError::Serialization(format!("encode PostView: {e}")))?;
-    let created_at = post.record.get("createdAt").and_then(|v| v.as_str())
+    let created_at = post
+        .record
+        .get("createdAt")
+        .and_then(|v| v.as_str())
         .unwrap_or_else(|| post.indexed_at.as_str());
     conn.execute(
         "INSERT INTO bsky_posts (
@@ -728,25 +850,57 @@ fn upsert_post_row_conn(
             created_at,
             indexed_at_ms,
         ],
-    ).map_err(|e| TelegramError::Database(format!("upsert bsky_posts: {e}")))?;
+    )
+    .map_err(|e| TelegramError::Database(format!("upsert bsky_posts: {e}")))?;
     Ok(())
 }
 
 fn mirror_post_conn(conn: &Connection, post: &PostView, now_ms: i64) -> Result<()> {
-    let text = post.record.get("text").and_then(|v| v.as_str()).unwrap_or_default();
-    let reply_root = post.record.get("reply").and_then(|r| r.get("root")).and_then(|r| r.get("uri"))
+    let text = post
+        .record
+        .get("text")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    let reply_root = post
+        .record
+        .get("reply")
+        .and_then(|r| r.get("root"))
+        .and_then(|r| r.get("uri"))
         .and_then(|u| u.as_str());
-    let reply_parent = post.record.get("reply").and_then(|r| r.get("parent")).and_then(|r| r.get("uri"))
+    let reply_parent = post
+        .record
+        .get("reply")
+        .and_then(|r| r.get("parent"))
+        .and_then(|r| r.get("uri"))
         .and_then(|u| u.as_str());
-    let quote_uri = post.record.get("embed").and_then(|e| {
-            e.get("record").and_then(|r| r.get("uri").or_else(|| r.get("record").and_then(|rr| rr.get("uri"))))
-        }).and_then(|u| u.as_str());
-    let tg_json = post.threadgate.as_ref().and_then(|tg| serde_json::to_string(tg).ok());
-    upsert_post_row_conn(conn, post, text, reply_root, reply_parent, quote_uri, tg_json.as_deref(), None, now_ms)
+    let quote_uri = post
+        .record
+        .get("embed")
+        .and_then(|e| {
+            e.get("record").and_then(|r| {
+                r.get("uri")
+                    .or_else(|| r.get("record").and_then(|rr| rr.get("uri")))
+            })
+        })
+        .and_then(|u| u.as_str());
+    let tg_json = post
+        .threadgate
+        .as_ref()
+        .and_then(|tg| serde_json::to_string(tg).ok());
+    upsert_post_row_conn(
+        conn,
+        post,
+        text,
+        reply_root,
+        reply_parent,
+        quote_uri,
+        tg_json.as_deref(),
+        None,
+        now_ms,
+    )
 }
 
 impl LocalCommunityRuntime {
-
     /// Epoch-fenced batch mirror of online `PostView`s into local SQLite `bsky_posts`,
     /// synchronized under the SQLite connection lock to prevent cross-account contamination.
     pub(crate) fn bsky_mirror_posts_local_if_epoch(
@@ -755,18 +909,30 @@ impl LocalCommunityRuntime {
         session_epoch: &AtomicU64,
         expected_epoch: u64,
     ) -> usize {
-        if posts.is_empty() || session_epoch.load(Ordering::SeqCst) != expected_epoch { return 0; }
+        if posts.is_empty() || session_epoch.load(Ordering::SeqCst) != expected_epoch {
+            return 0;
+        }
         let now_ms = now_millis();
-        self.store.with_conn(|conn| {
-                if session_epoch.load(Ordering::SeqCst) != expected_epoch { return Ok(0); }
-                if self.ensure_local_write_allowed().is_err() { return Ok(0); }
+        self.store
+            .with_conn(|conn| {
+                if session_epoch.load(Ordering::SeqCst) != expected_epoch {
+                    return Ok(0);
+                }
+                if self.ensure_local_write_allowed().is_err() {
+                    return Ok(0);
+                }
                 let mut written = 0usize;
                 for post in posts {
-                    if session_epoch.load(Ordering::SeqCst) != expected_epoch { break; }
-                    if mirror_post_conn(conn, post, now_ms).is_ok() { written += 1; }
+                    if session_epoch.load(Ordering::SeqCst) != expected_epoch {
+                        break;
+                    }
+                    if mirror_post_conn(conn, post, now_ms).is_ok() {
+                        written += 1;
+                    }
                 }
                 Ok(written)
-            }).unwrap_or(0)
+            })
+            .unwrap_or(0)
     }
 
     pub fn bsky_create_post_local(
@@ -779,7 +945,9 @@ impl LocalCommunityRuntime {
         self.mark_guest_dirty_if_unbound();
         let trimmed = text.trim();
         if trimmed.is_empty() && opts.embed.is_none() {
-            return Err(TelegramError::Validation("Bluesky post text or embed must not be empty".to_string(),));
+            return Err(TelegramError::Validation(
+                "Bluesky post text or embed must not be empty".to_string(),
+            ));
         }
 
         let caller_profile = self.bsky_resolve_caller_profile(explicit_act_as)?;
@@ -795,8 +963,11 @@ impl LocalCommunityRuntime {
             tags: opts.tags.clone(),
             created_at: created_at.clone(),
         };
-        record.validate().map_err(|e| TelegramError::Validation(format!("Invalid Bluesky PostRecord: {e}")))?;
-        let record_json = record.to_record_json()
+        record
+            .validate()
+            .map_err(|e| TelegramError::Validation(format!("Invalid Bluesky PostRecord: {e}")))?;
+        let record_json = record
+            .to_record_json()
             .map_err(|e| TelegramError::Serialization(format!("Serialize PostRecord: {e}")))?;
 
         let tid = next_local_tid();
@@ -804,7 +975,8 @@ impl LocalCommunityRuntime {
             "at://{}/app.bsky.feed.post/{}",
             caller_profile.did.as_str(),
             tid.as_str()
-        )).map_err(|e| TelegramError::Internal(format!("Build local post AtUri: {e}")))?;
+        ))
+        .map_err(|e| TelegramError::Internal(format!("Build local post AtUri: {e}")))?;
         let cid = local_cid_for_json(&record_json);
 
         let (threadgate_view, threadgate_json) = if let Some(ref allow) = opts.threadgate_allow {
@@ -814,14 +986,22 @@ impl LocalCommunityRuntime {
                 created_at: created_at.clone(),
                 hidden_replies: None,
             };
-            let tg_val = tg_rec.to_record_json().map_err(|e| TelegramError::Serialization(e.to_string()))?;
+            let tg_val = tg_rec
+                .to_record_json()
+                .map_err(|e| TelegramError::Serialization(e.to_string()))?;
             let tg_uri = AtUri::parse(&format!(
                 "at://{}/app.bsky.feed.threadgate/{}",
                 caller_profile.did.as_str(),
                 tid.as_str()
-            )).ok();
+            ))
+            .ok();
             let tg_cid = Some(local_cid_for_json(&tg_val));
-            let view = ThreadgateView { uri: tg_uri, cid: tg_cid, record: Some(tg_val.clone()), lists: None, };
+            let view = ThreadgateView {
+                uri: tg_uri,
+                cid: tg_cid,
+                record: Some(tg_val.clone()),
+                lists: None,
+            };
             (Some(view), serde_json::to_string(&tg_val).ok())
         } else {
             (None, None)
@@ -834,13 +1014,18 @@ impl LocalCommunityRuntime {
                 detached_embedding_uris: None,
                 embedding_rules: Some(rules.clone()),
             };
-            pg_rec.to_record_json().ok().and_then(|v| serde_json::to_string(&v).ok())
+            pg_rec
+                .to_record_json()
+                .ok()
+                .and_then(|v| serde_json::to_string(&v).ok())
         } else {
             None
         };
 
         let mut viewer = PostViewerState::default();
-        if postgate_json.is_some() { viewer.embedding_disabled = Some(true); }
+        if postgate_json.is_some() {
+            viewer.embedding_disabled = Some(true);
+        }
 
         let post_view = PostView {
             uri: post_uri.clone(),
@@ -879,14 +1064,20 @@ impl LocalCommunityRuntime {
         })?;
 
         // Enforce 5-hop BotLoopGuard on offline Bluesky thread replies/posts.
-        let thread_key = reply_root.map(str::to_string).unwrap_or_else(|| post_uri.as_str().to_string());
+        let thread_key = reply_root
+            .map(str::to_string)
+            .unwrap_or_else(|| post_uri.as_str().to_string());
         let actor_id = self.resolve_caller_actor_id(explicit_act_as)?;
-        let is_bot_caller = self.store.get_actor(&actor_id, None)?.is_some_and(|a| a.actor_kind == ActorKind::Bot);
-        if !is_bot_caller { self.bot_loop_guard.read().reset_on_human_turn(&thread_key); }
+        let is_bot_caller = self
+            .store
+            .get_actor(&actor_id, None)?
+            .is_some_and(|a| a.actor_kind == ActorKind::Bot);
+        if !is_bot_caller {
+            self.bot_loop_guard.read().reset_on_human_turn(&thread_key);
+        }
 
         Ok(post_view)
     }
-
 }
 
 impl LocalCommunityRuntime {
@@ -896,12 +1087,19 @@ impl LocalCommunityRuntime {
         explicit_act_as: Option<&str>,
     ) -> Result<GetTimelineOutput> {
         self.ensure_local_read_allowed()?;
-        let viewer_did = self.bsky_resolve_caller_profile(explicit_act_as).ok().map(|p| p.did);
+        let viewer_did = self
+            .bsky_resolve_caller_profile(explicit_act_as)
+            .ok()
+            .map(|p| p.did);
         let lim = limit.unwrap_or(50).clamp(1, 100) as i64;
         let feed = self.store.with_conn(|conn| {
-            let mut stmt = conn.prepare("SELECT post_view_json FROM bsky_posts ORDER BY indexed_at_ms DESC LIMIT ?1")
+            let mut stmt = conn
+                .prepare(
+                    "SELECT post_view_json FROM bsky_posts ORDER BY indexed_at_ms DESC LIMIT ?1",
+                )
                 .map_err(|e| TelegramError::Database(format!("query bsky_posts timeline: {e}")))?;
-            let rows = stmt.query_map(params![lim], |r| r.get::<_, String>(0))
+            let rows = stmt
+                .query_map(params![lim], |r| r.get::<_, String>(0))
                 .map_err(|e| TelegramError::Database(format!("map bsky_posts timeline: {e}")))?;
             let mut out = Vec::new();
             for row in rows {
@@ -929,17 +1127,26 @@ impl LocalCommunityRuntime {
         explicit_act_as: Option<&str>,
     ) -> Result<GetAuthorFeedOutput> {
         self.ensure_local_read_allowed()?;
-        let viewer_did = self.bsky_resolve_caller_profile(explicit_act_as).ok().map(|p| p.did);
-        let target_did = self.store.with_conn(|conn| read_profile_conn(conn, actor))?
-            .map(|p| p.did.as_str().to_string()).unwrap_or_else(|| actor.to_string());
+        let viewer_did = self
+            .bsky_resolve_caller_profile(explicit_act_as)
+            .ok()
+            .map(|p| p.did);
+        let target_did = self
+            .store
+            .with_conn(|conn| read_profile_conn(conn, actor))?
+            .map(|p| p.did.as_str().to_string())
+            .unwrap_or_else(|| actor.to_string());
         let lim = limit.unwrap_or(50).clamp(1, 100) as i64;
         let feed = self.store.with_conn(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn
+                .prepare(
                     "SELECT post_view_json FROM bsky_posts
                      WHERE author_did = ?1
                      ORDER BY indexed_at_ms DESC LIMIT ?2",
-                ).map_err(|e| TelegramError::Database(format!("query author feed: {e}")))?;
-            let rows = stmt.query_map(params![target_did, lim], |r| r.get::<_, String>(0))
+                )
+                .map_err(|e| TelegramError::Database(format!("query author feed: {e}")))?;
+            let rows = stmt
+                .query_map(params![target_did, lim], |r| r.get::<_, String>(0))
                 .map_err(|e| TelegramError::Database(format!("map author feed: {e}")))?;
             let mut out = Vec::new();
             for row in rows {
@@ -960,7 +1167,6 @@ impl LocalCommunityRuntime {
         Ok(GetAuthorFeedOutput { cursor: None, feed })
     }
 
-
     pub fn bsky_get_post_thread_local(
         &self,
         uri: &AtUri,
@@ -968,7 +1174,10 @@ impl LocalCommunityRuntime {
         explicit_act_as: Option<&str>,
     ) -> Result<GetPostThreadOutput> {
         self.ensure_local_read_allowed()?;
-        let viewer_did = self.bsky_resolve_caller_profile(explicit_act_as).ok().map(|p| p.did);
+        let viewer_did = self
+            .bsky_resolve_caller_profile(explicit_act_as)
+            .ok()
+            .map(|p| p.did);
         let max_depth = depth.unwrap_or(6).min(10);
         self.store.with_conn(|conn| {
             let anchor_raw: Option<String> = conn.query_row(
@@ -1044,7 +1253,12 @@ impl LocalCommunityRuntime {
                 "block" => "app.bsky.graph.block",
                 _ => "app.bsky.feed.like",
             };
-            format!("at://{}/{}/{}", caller.did.as_str(), collection, next_local_tid().as_str())
+            format!(
+                "at://{}/{}/{}",
+                caller.did.as_str(),
+                collection,
+                next_local_tid().as_str()
+            )
         });
         let now_ms = now_millis();
         self.store.with_conn(|conn| {
@@ -1081,100 +1295,142 @@ impl LocalCommunityRuntime {
 }
 
 impl LocalCommunityRuntime {
-
-
-
-
-    pub fn bsky_get_bookmarks_local(&self, explicit_act_as: Option<&str>) -> Result<GetBookmarksOutput> {
+    pub fn bsky_get_bookmarks_local(
+        &self,
+        explicit_act_as: Option<&str>,
+    ) -> Result<GetBookmarksOutput> {
         self.ensure_local_read_allowed()?;
         let caller = self.bsky_resolve_caller_profile(explicit_act_as)?;
         let bookmarks = self.store.with_conn(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn
+                .prepare(
                     "SELECT target_id, record_cid FROM bsky_interactions
                      WHERE actor_did = ?1 AND kind = 'bookmark'
                      ORDER BY created_at_ms DESC",
-                ).map_err(|e| TelegramError::Database(e.to_string()))?;
+                )
+                .map_err(|e| TelegramError::Database(e.to_string()))?;
             let rows: Vec<(String, Option<String>)> = stmt
                 .query_map(params![caller.did.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))
-                .map_err(|e| TelegramError::Database(e.to_string()))?.flatten().collect();
+                .map_err(|e| TelegramError::Database(e.to_string()))?
+                .flatten()
+                .collect();
             let mut out = Vec::new();
             for (target_uri, stored_cid) in rows {
-                let Ok(uri) = AtUri::parse(&target_uri) else { continue; };
-                let post_raw: Option<String> = conn.query_row(
+                let Ok(uri) = AtUri::parse(&target_uri) else {
+                    continue;
+                };
+                let post_raw: Option<String> = conn
+                    .query_row(
                         "SELECT post_view_json FROM bsky_posts WHERE uri = ?1",
                         params![target_uri],
                         |r| r.get(0),
-                    ).optional().unwrap_or(None);
-                let (cid, item) = match post_raw.as_deref().and_then(|s| serde_json::from_str::<PostView>(s).ok())
+                    )
+                    .optional()
+                    .unwrap_or(None);
+                let (cid, item) = match post_raw
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<PostView>(s).ok())
                 {
                     Some(pv) => {
                         let hydrated = hydrate_post_view_conn(conn, pv, Some(&caller.did));
                         (hydrated.cid, BookmarkItem::PostView(Box::new(hydrated)))
                     }
                     None => {
-                        let cid = stored_cid.as_deref().and_then(|s| s.parse::<CidV1>().ok())
+                        let cid = stored_cid
+                            .as_deref()
+                            .and_then(|s| s.parse::<CidV1>().ok())
                             .unwrap_or_else(|| CidV1::cid_for_dag_cbor(target_uri.as_bytes()));
                         (
                             cid,
-                            BookmarkItem::NotFoundPost(atproto_core::lexicon::app_bsky::feed::NotFoundPost {
-                                uri: uri.clone(),
-                                not_found: true,
-                            }),
+                            BookmarkItem::NotFoundPost(
+                                atproto_core::lexicon::app_bsky::feed::NotFoundPost {
+                                    uri: uri.clone(),
+                                    not_found: true,
+                                },
+                            ),
                         )
                     }
                 };
-                out.push(BookmarkView { subject: StrongRef { uri, cid }, created_at: Some(now_datetime()), item, });
+                out.push(BookmarkView {
+                    subject: StrongRef { uri, cid },
+                    created_at: Some(now_datetime()),
+                    item,
+                });
             }
             Ok(out)
         })?;
-        Ok(GetBookmarksOutput { cursor: None, bookmarks, })
+        Ok(GetBookmarksOutput {
+            cursor: None,
+            bookmarks,
+        })
     }
 
-    pub fn bsky_create_draft_local(&self, draft: &Draft, explicit_act_as: Option<&str>) -> Result<String> {
+    pub fn bsky_create_draft_local(
+        &self,
+        draft: &Draft,
+        explicit_act_as: Option<&str>,
+    ) -> Result<String> {
         self.ensure_local_write_allowed()?;
         self.mark_guest_dirty_if_unbound();
-        draft.validate().map_err(|e| TelegramError::Validation(format!("Invalid Bluesky draft: {e}")))?;
+        draft
+            .validate()
+            .map_err(|e| TelegramError::Validation(format!("Invalid Bluesky draft: {e}")))?;
         let caller = self.bsky_resolve_caller_profile(explicit_act_as)?;
         let draft_id = format!("draft-{}", next_local_tid().as_str());
-        let json = serde_json::to_string(draft).map_err(|e| TelegramError::Serialization(e.to_string()))?;
+        let json = serde_json::to_string(draft)
+            .map_err(|e| TelegramError::Serialization(e.to_string()))?;
         let now_ms = now_millis();
         self.store.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO bsky_drafts (draft_id, author_did, draft_json, updated_at_ms)
                  VALUES (?1, ?2, ?3, ?4)",
                 params![draft_id, caller.did.as_str(), json, now_ms],
-            ).map_err(|e| TelegramError::Database(format!("insert bsky_drafts: {e}")))?;
+            )
+            .map_err(|e| TelegramError::Database(format!("insert bsky_drafts: {e}")))?;
             Ok(())
         })?;
         Ok(draft_id)
     }
 
-
-
     pub fn bsky_get_drafts_local(&self, explicit_act_as: Option<&str>) -> Result<GetDraftsOutput> {
         self.ensure_local_read_allowed()?;
         let caller = self.bsky_resolve_caller_profile(explicit_act_as)?;
         let drafts = self.store.with_conn(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn
+                .prepare(
                     "SELECT draft_id, draft_json FROM bsky_drafts
                      WHERE author_did = ?1 ORDER BY updated_at_ms DESC",
-                ).map_err(|e| TelegramError::Database(e.to_string()))?;
+                )
+                .map_err(|e| TelegramError::Database(e.to_string()))?;
             let rows = stmt
-                .query_map(params![caller.did.as_str()], |r| { Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)) })
+                .query_map(params![caller.did.as_str()], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
                 .map_err(|e| TelegramError::Database(e.to_string()))?;
             let mut out = Vec::new();
             for row in rows.flatten() {
                 if let Ok(draft) = serde_json::from_str::<Draft>(&row.1) {
                     let ts = now_datetime();
-                    out.push(DraftView { id: row.0, draft, created_at: ts.clone(), updated_at: ts, });
+                    out.push(DraftView {
+                        id: row.0,
+                        draft,
+                        created_at: ts.clone(),
+                        updated_at: ts,
+                    });
                 }
             }
             Ok(out)
         })?;
-        Ok(GetDraftsOutput { cursor: None, drafts, })
+        Ok(GetDraftsOutput {
+            cursor: None,
+            drafts,
+        })
     }
 
-    pub fn bsky_get_preferences_local(&self, explicit_act_as: Option<&str>) -> Result<GetPreferencesOutput> {
+    pub fn bsky_get_preferences_local(
+        &self,
+        explicit_act_as: Option<&str>,
+    ) -> Result<GetPreferencesOutput> {
         self.ensure_local_read_allowed()?;
         let caller = self.bsky_resolve_caller_profile(explicit_act_as)?;
         let raw: Option<String> = self.store.with_conn(|conn| {
@@ -1182,7 +1438,9 @@ impl LocalCommunityRuntime {
                 "SELECT prefs_json FROM bsky_preferences WHERE did = ?1",
                 params![caller.did.as_str()],
                 |r| r.get(0),
-            ).optional().map_err(|e| TelegramError::Database(e.to_string()))
+            )
+            .optional()
+            .map_err(|e| TelegramError::Database(e.to_string()))
         })?;
         match raw {
             Some(json) => {
@@ -1211,10 +1469,12 @@ impl LocalCommunityRuntime {
         self.ensure_local_write_allowed()?;
         self.mark_guest_dirty_if_unbound();
         for pref in preferences {
-            pref.validate().map_err(|e| TelegramError::Validation(format!("Invalid preference: {e}")))?;
+            pref.validate()
+                .map_err(|e| TelegramError::Validation(format!("Invalid preference: {e}")))?;
         }
         let caller = self.bsky_resolve_caller_profile(explicit_act_as)?;
-        let json = serde_json::to_string(preferences).map_err(|e| TelegramError::Serialization(e.to_string()))?;
+        let json = serde_json::to_string(preferences)
+            .map_err(|e| TelegramError::Serialization(e.to_string()))?;
         let now_ms = now_millis();
         self.store.with_conn(|conn| {
             conn.execute(
@@ -1224,26 +1484,14 @@ impl LocalCommunityRuntime {
                     prefs_json = excluded.prefs_json,
                     updated_at_ms = excluded.updated_at_ms",
                 params![caller.did.as_str(), json, now_ms],
-            ).map_err(|e| TelegramError::Database(format!("upsert bsky_preferences: {e}")))?;
+            )
+            .map_err(|e| TelegramError::Database(format!("upsert bsky_preferences: {e}")))?;
             Ok(())
         })
     }
 }
 
 impl LocalCommunityRuntime {
-
-
-
-
-
-
-
-
-
-
-
-
-
     pub fn bsky_update_seen_local(&self, explicit_act_as: Option<&str>) -> Result<()> {
         self.ensure_local_write_allowed()?;
         let caller = self.bsky_resolve_caller_profile(explicit_act_as)?;
@@ -1251,11 +1499,11 @@ impl LocalCommunityRuntime {
             conn.execute(
                 "UPDATE bsky_notifications SET is_read = 1 WHERE recipient_did = ?1",
                 params![caller.did.as_str()],
-            ).map_err(|e| TelegramError::Database(e.to_string()))?;
+            )
+            .map_err(|e| TelegramError::Database(e.to_string()))?;
             Ok(())
         })
     }
-
 
     pub fn bsky_create_report_local(
         &self,
@@ -1315,7 +1563,10 @@ impl LocalCommunityRuntime {
                 SubjectReviewState::ReviewClosed,
                 "tools.ozone.moderation.defs#reviewClosed",
             ),
-            _ => (SubjectReviewState::ReviewOpen, "tools.ozone.moderation.defs#reviewOpen"),
+            _ => (
+                SubjectReviewState::ReviewOpen,
+                "tools.ozone.moderation.defs#reviewOpen",
+            ),
         };
         self.store.with_conn(|conn| {
             let next_id: i64 = conn
@@ -1367,8 +1618,6 @@ impl LocalCommunityRuntime {
         })
     }
 
-
-
     /// Returns total row count across all 12 additive `bsky_*` SQLite tables (for account-switch isolation verification).
     pub fn bsky_total_cached_rows(&self) -> Result<i64> {
         const TABLES: &[&str] = &[
@@ -1388,7 +1637,8 @@ impl LocalCommunityRuntime {
         self.store.with_conn(|conn| {
             let mut total = 0i64;
             for table in TABLES {
-                let cnt: i64 = conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                let cnt: i64 = conn
+                    .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
                     .map_err(|e| TelegramError::Database(format!("count {table}: {e}")))?;
                 total += cnt;
             }

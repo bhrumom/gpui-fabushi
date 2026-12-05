@@ -414,7 +414,12 @@ pub(crate) fn create_crew(rng: &mut Mulberry32, pit: CrewPit) -> Vec<CrewMember>
     crew
 }
 
-pub(crate) fn create_body(member: CrewMember, index: usize, reduced: bool, pit: CrewPit) -> CrewBody {
+pub(crate) fn create_body(
+    member: CrewMember,
+    index: usize,
+    reduced: bool,
+    pit: CrewPit,
+) -> CrewBody {
     let radius = 0.25 * (member.w + member.h) * member.size;
     let x = pit.width / 2.0 + member.drop_x;
     let y = SPAWN_Y - member.spawn_lift;
@@ -652,4 +657,3 @@ pub(crate) fn step_bodies(bodies: &mut [CrewBody], pit: CrewPit, collide: bool) 
         }
     }
 }
-

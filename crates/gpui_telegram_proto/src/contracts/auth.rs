@@ -9,7 +9,9 @@ pub struct StatusResponse {
     pub capabilities: Vec<String>,
 }
 
-fn default_auth_version_one() -> i32 { 1 }
+fn default_auth_version_one() -> i32 {
+    1
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthResponse {
@@ -214,14 +216,30 @@ pub struct BlockedUserDto {
     pub blocked_at_ms: i64,
 }
 
-fn default_ttl_months() -> u32 { 6 }
-fn default_true() -> bool { true }
-fn default_p2p_mode() -> String { "Contacts".to_string() }
-fn default_privacy_contacts() -> String { "Contacts".to_string() }
-fn default_privacy_everybody() -> String { "Everybody".to_string() }
-fn default_auto_download_max_mb() -> i64 { 10 }
-fn default_max_cache_gb() -> u64 { 16 }
-fn default_retention_weeks() -> u32 { 4 }
+fn default_ttl_months() -> u32 {
+    6
+}
+fn default_true() -> bool {
+    true
+}
+fn default_p2p_mode() -> String {
+    "Contacts".to_string()
+}
+fn default_privacy_contacts() -> String {
+    "Contacts".to_string()
+}
+fn default_privacy_everybody() -> String {
+    "Everybody".to_string()
+}
+fn default_auto_download_max_mb() -> i64 {
+    10
+}
+fn default_max_cache_gb() -> u64 {
+    16
+}
+fn default_retention_weeks() -> u32 {
+    4
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrivacyExceptionsDto {

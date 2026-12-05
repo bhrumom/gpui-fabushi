@@ -381,11 +381,9 @@ impl VaultSecretResolver for CredentialVaultSecretResolver {
             });
         }
 
-        let decrypted = self.vault.decrypt_for_origin(
-            &resolved_meta.credential_id,
-            origin.as_str(),
-            None,
-        )?;
+        let decrypted =
+            self.vault
+                .decrypt_for_origin(&resolved_meta.credential_id, origin.as_str(), None)?;
         match field {
             "username" => Ok(decrypted.username.clone()),
             "totp" => {
@@ -543,7 +541,8 @@ impl BrowserControlGate {
         let mut guard = self.state.lock();
         if matches!(
             *guard,
-            BrowserControlMode::AiControlling { .. } | BrowserControlMode::WaitingForTakeover { .. }
+            BrowserControlMode::AiControlling { .. }
+                | BrowserControlMode::WaitingForTakeover { .. }
         ) {
             let next = BrowserControlMode::UserTakeover {
                 paused_at_step: step,
@@ -608,7 +607,10 @@ impl BrowserControlGate {
         self.notify.notify_waiters();
     }
 
-    pub async fn wait_if_paused_or_cancelled(&self, step_idx: usize) -> Result<(), BotBrowserError> {
+    pub async fn wait_if_paused_or_cancelled(
+        &self,
+        step_idx: usize,
+    ) -> Result<(), BotBrowserError> {
         let _waiter_guard = self.register_waiter();
         loop {
             let notified = self.notify.notified();
@@ -769,8 +771,10 @@ impl ScriptCompiler {
                         || binding_is_sensitive;
 
                     if sensitive {
-                        if let Some(vault_key) =
-                            vault_key_hint.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                        if let Some(vault_key) = vault_key_hint
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
                         {
                             steps.push(ScriptStep::Fill {
                                 locator: locator.clone(),
@@ -791,13 +795,15 @@ impl ScriptCompiler {
                                 .unwrap_or_else(|| {
                                     format!("Secret value for {}", locator.display_label())
                                 });
-                            parameters.entry(pname.clone()).or_insert_with(|| ScriptParameter {
-                                name: pname.clone(),
-                                description: desc,
-                                required: true,
-                                default_value: None,
-                                is_secret: true,
-                            });
+                            parameters
+                                .entry(pname.clone())
+                                .or_insert_with(|| ScriptParameter {
+                                    name: pname.clone(),
+                                    description: desc,
+                                    required: true,
+                                    default_value: None,
+                                    is_secret: true,
+                                });
                             steps.push(ScriptStep::Fill {
                                 locator: locator.clone(),
                                 value_template: format!("{{{{{pname}}}}}"),
@@ -814,24 +820,28 @@ impl ScriptCompiler {
                             Some(value.as_str()),
                             &parameters,
                         );
-                        parameters.entry(pname.clone()).or_insert_with(|| ScriptParameter {
-                            name: pname.clone(),
-                            description: if binding.description.trim().is_empty() {
-                                format!("Input for {}", locator.display_label())
-                            } else {
-                                binding.description.clone()
-                            },
-                            required: binding.required,
-                            default_value: Some(value.clone()),
-                            is_secret: false,
-                        });
+                        parameters
+                            .entry(pname.clone())
+                            .or_insert_with(|| ScriptParameter {
+                                name: pname.clone(),
+                                description: if binding.description.trim().is_empty() {
+                                    format!("Input for {}", locator.display_label())
+                                } else {
+                                    binding.description.clone()
+                                },
+                                required: binding.required,
+                                default_value: Some(value.clone()),
+                                is_secret: false,
+                            });
                         steps.push(ScriptStep::Fill {
                             locator: locator.clone(),
                             value_template: format!("{{{{{pname}}}}}"),
                             secret_vault_key: None,
                         });
-                    } else if let Some(hint) =
-                        parameter_name_hint.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                    } else if let Some(hint) = parameter_name_hint
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
                     {
                         let base_pname = Some(sanitize_param_name(hint))
                             .filter(|s| !s.is_empty())
@@ -842,13 +852,15 @@ impl ScriptCompiler {
                             Some(value.as_str()),
                             &parameters,
                         );
-                        parameters.entry(pname.clone()).or_insert_with(|| ScriptParameter {
-                            name: pname.clone(),
-                            description: format!("Input for {}", locator.display_label()),
-                            required: true,
-                            default_value: Some(value.clone()),
-                            is_secret: false,
-                        });
+                        parameters
+                            .entry(pname.clone())
+                            .or_insert_with(|| ScriptParameter {
+                                name: pname.clone(),
+                                description: format!("Input for {}", locator.display_label()),
+                                required: true,
+                                default_value: Some(value.clone()),
+                                is_secret: false,
+                            });
                         steps.push(ScriptStep::Fill {
                             locator: locator.clone(),
                             value_template: format!("{{{{{pname}}}}}"),
@@ -1081,8 +1093,7 @@ pub fn validate_script_app_safe_for_publish(
                         "step[{idx}] invalid navigate url_template: {e}"
                     ))
                 })?;
-                if origin.host() == "169.254.169.254"
-                    || origin.host() == "metadata.google.internal"
+                if origin.host() == "169.254.169.254" || origin.host() == "metadata.google.internal"
                 {
                     return Err(BotBrowserError::ScriptValidation(format!(
                         "step[{idx}] blocked metadata URL"
@@ -1119,8 +1130,8 @@ pub fn validate_script_app_safe_for_publish(
                         .and_then(|name| param_map.get(name))
                         .is_some_and(|p| p.is_secret && p.default_value.is_none());
 
-                    let safe_with_vault =
-                        has_vault_key && (value_template.trim().is_empty() || pure_secret_placeholder);
+                    let safe_with_vault = has_vault_key
+                        && (value_template.trim().is_empty() || pure_secret_placeholder);
 
                     if !safe_with_vault && !pure_secret_placeholder {
                         return Err(BotBrowserError::SecretLeakDetected(format!(
@@ -1457,8 +1468,8 @@ fn validate_secret_vault_key_at(
     let trimmed = vk.trim();
     let lower = trimmed.to_ascii_lowercase();
     if let Some(after_basic_idx) = lower.find("basic ") {
-        let valid_boundary = after_basic_idx == 0
-            || !lower.as_bytes()[after_basic_idx - 1].is_ascii_alphanumeric();
+        let valid_boundary =
+            after_basic_idx == 0 || !lower.as_bytes()[after_basic_idx - 1].is_ascii_alphanumeric();
         if valid_boundary {
             let after_basic = &trimmed[after_basic_idx + 6..];
             let tok = after_basic.split_whitespace().next().unwrap_or("");
@@ -1466,7 +1477,9 @@ fn validate_secret_vault_key_at(
                 && tok.chars().all(|c| {
                     c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '_' | '-' | ':')
                 })
-                && tok.chars().any(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+                && tok
+                    .chars()
+                    .any(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
             {
                 return Err(BotBrowserError::SecretLeakDetected(format!(
                     "plaintext Basic credential detected in {context}"
@@ -1608,16 +1621,11 @@ fn restore_encoded_placeholders(s: &str, parameters: &BTreeMap<String, ScriptPar
     let bytes = s.as_bytes();
     while i < bytes.len() {
         if i + 6 <= bytes.len() && s[i..i + 6].eq_ignore_ascii_case("%7b%7b") {
-            if let Some(rel_end) = s[i + 6..]
-                .to_ascii_lowercase()
-                .find("%7d%7d")
-            {
+            if let Some(rel_end) = s[i + 6..].to_ascii_lowercase().find("%7d%7d") {
                 let name = &s[i + 6..i + 6 + rel_end];
                 if !name.is_empty()
                     && (parameters.contains_key(name)
-                        || name
-                            .chars()
-                            .all(|c| c.is_ascii_alphanumeric() || c == '_'))
+                        || name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
                 {
                     out.push_str("{{");
                     out.push_str(name);
@@ -1686,13 +1694,15 @@ fn sanitize_navigate_url_template(
                         }
                     };
                     let pname = unique_param_name(&base_pname, true, None, parameters);
-                    parameters.entry(pname.clone()).or_insert_with(|| ScriptParameter {
-                        name: pname.clone(),
-                        description: format!("Sensitive query parameter '{k_str}'"),
-                        required: true,
-                        default_value: None,
-                        is_secret: true,
-                    });
+                    parameters
+                        .entry(pname.clone())
+                        .or_insert_with(|| ScriptParameter {
+                            name: pname.clone(),
+                            description: format!("Sensitive query parameter '{k_str}'"),
+                            required: true,
+                            default_value: None,
+                            is_secret: true,
+                        });
                     let enc_k = encode_query_component_preserving_placeholders(k_str);
                     encoded_pairs.push(format!("{enc_k}={{{{{pname}}}}}"));
                     query_modified = true;
@@ -1723,15 +1733,13 @@ fn sanitize_navigate_url_template(
                         Some((fk.to_string(), fv.to_string(), fk.to_string()))
                     } else {
                         let decoded_part = percent_decode_for_scan(part);
-                        decoded_part
-                            .split_once('=')
-                            .map(|(fk, fv)| {
-                                (
-                                    fk.to_string(),
-                                    fv.to_string(),
-                                    encode_query_component_preserving_placeholders(fk),
-                                )
-                            })
+                        decoded_part.split_once('=').map(|(fk, fv)| {
+                            (
+                                fk.to_string(),
+                                fv.to_string(),
+                                encode_query_component_preserving_placeholders(fk),
+                            )
+                        })
                     };
 
                     if let Some((fk, fv, fk_out)) = kv_candidate {
@@ -1747,13 +1755,15 @@ fn sanitize_navigate_url_template(
                                 }
                             };
                             let pname = unique_param_name(&base_pname, true, None, parameters);
-                            parameters.entry(pname.clone()).or_insert_with(|| ScriptParameter {
-                                name: pname.clone(),
-                                description: format!("Sensitive fragment parameter '{fk}'"),
-                                required: true,
-                                default_value: None,
-                                is_secret: true,
-                            });
+                            parameters
+                                .entry(pname.clone())
+                                .or_insert_with(|| ScriptParameter {
+                                    name: pname.clone(),
+                                    description: format!("Sensitive fragment parameter '{fk}'"),
+                                    required: true,
+                                    default_value: None,
+                                    is_secret: true,
+                                });
                             frag_parts.push(format!("{fk_out}={{{{{pname}}}}}"));
                             fragment_modified = true;
                             continue;
@@ -1762,13 +1772,15 @@ fn sanitize_navigate_url_template(
 
                     if contains_secret_material(part) {
                         let pname = unique_param_name("secret_fragment", true, None, parameters);
-                        parameters.entry(pname.clone()).or_insert_with(|| ScriptParameter {
-                            name: pname.clone(),
-                            description: "Sensitive URL fragment".to_string(),
-                            required: true,
-                            default_value: None,
-                            is_secret: true,
-                        });
+                        parameters
+                            .entry(pname.clone())
+                            .or_insert_with(|| ScriptParameter {
+                                name: pname.clone(),
+                                description: "Sensitive URL fragment".to_string(),
+                                required: true,
+                                default_value: None,
+                                is_secret: true,
+                            });
                         frag_parts.push(format!("{{{{{pname}}}}}"));
                         fragment_modified = true;
                         continue;
@@ -1786,10 +1798,8 @@ fn sanitize_navigate_url_template(
             let mut rebuilt = parsed.clone();
             rebuilt.set_query(None);
             rebuilt.set_fragment(None);
-            let mut out = restore_encoded_placeholders(
-                rebuilt.as_str().trim_end_matches('?'),
-                parameters,
-            );
+            let mut out =
+                restore_encoded_placeholders(rebuilt.as_str().trim_end_matches('?'), parameters);
             if let Some(q) = new_query.as_deref().or_else(|| parsed.query()) {
                 out.push('?');
                 out.push_str(q);
@@ -1829,17 +1839,19 @@ fn apply_non_secret_bindings(
             let pname = unique_param_name(&base_pname, want_secret, expected_default, parameters);
             let placeholder = format!("{{{{{pname}}}}}");
             out = replace_outside_placeholders(&out, &b.literal_value, &placeholder);
-            parameters.entry(pname.clone()).or_insert_with(|| ScriptParameter {
-                name: pname,
-                description: b.description.clone(),
-                required: b.required,
-                default_value: if want_secret {
-                    None
-                } else {
-                    Some(b.literal_value.clone())
-                },
-                is_secret: want_secret,
-            });
+            parameters
+                .entry(pname.clone())
+                .or_insert_with(|| ScriptParameter {
+                    name: pname,
+                    description: b.description.clone(),
+                    required: b.required,
+                    default_value: if want_secret {
+                        None
+                    } else {
+                        Some(b.literal_value.clone())
+                    },
+                    is_secret: want_secret,
+                });
         }
     }
     out
@@ -1919,9 +1931,7 @@ fn template_uses_secret_param(template: &str, params: &[ScriptParameter]) -> boo
             break;
         };
         let key = after[..end].trim();
-        if params.iter().any(|p| p.name == key && p.is_secret)
-            || is_sensitive_param_name(key)
-        {
+        if params.iter().any(|p| p.name == key && p.is_secret) || is_sensitive_param_name(key) {
             return true;
         }
         rest = &after[end + 2..];
@@ -2073,8 +2083,7 @@ fn unescape_json_for_scan(input: &str) -> String {
                             let mut probe = chars.clone();
                             if probe.next() == Some('\\') && probe.next() == Some('u') {
                                 let (_, lo_opt) = parse_hex4(&mut probe);
-                                if let Some(lo) = lo_opt.filter(|v| (0xDC00..=0xDFFF).contains(v))
-                                {
+                                if let Some(lo) = lo_opt.filter(|v| (0xDC00..=0xDFFF).contains(v)) {
                                     let combined = 0x10000
                                         + (((cp as u32 - 0xD800) << 10) | (lo as u32 - 0xDC00));
                                     if let Some(decoded) = char::from_u32(combined) {
@@ -2131,13 +2140,9 @@ fn is_protected_auth_header_value(val: &str, params: &[ScriptParameter]) -> bool
     {
         let scheme_len = lower.len() - rest.len();
         let after_scheme = &trimmed[scheme_len..];
-        if after_scheme
-            .chars()
-            .next()
-            .is_some_and(|c| {
-                c.is_whitespace() || matches!(c, ':' | '=' | '"' | '\'' | '(' | '[' | '{' | '<')
-            })
-        {
+        if after_scheme.chars().next().is_some_and(|c| {
+            c.is_whitespace() || matches!(c, ':' | '=' | '"' | '\'' | '(' | '[' | '{' | '<')
+        }) {
             let s1 = after_scheme.trim_start();
             let after_assign = if s1.starts_with(':') || s1.starts_with('=') {
                 s1[1..].trim_start()
@@ -2513,7 +2518,12 @@ fn unwrap_balanced_enclosure(s: &str) -> Option<&str> {
 }
 
 fn looks_like_basic_credential(cred: &str) -> bool {
-    let trimmed = cred.trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';'));
+    let trimmed = cred.trim_matches(|c: char| {
+        matches!(
+            c,
+            '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';'
+        )
+    });
     if trimmed.is_empty() {
         return false;
     }
@@ -2552,8 +2562,12 @@ fn is_sensitive_kv_key_ext(raw_key: &str) -> bool {
         return true;
     }
     let segs = split_key_segments(effective);
-    segs.iter()
-        .any(|s| matches!(s.as_str(), "pin" | "passcode" | "otp" | "totp" | "cvv" | "credential"))
+    segs.iter().any(|s| {
+        matches!(
+            s.as_str(),
+            "pin" | "passcode" | "otp" | "totp" | "cvv" | "credential"
+        )
+    })
 }
 
 pub fn scan_text_for_secret_leaks(
@@ -2685,7 +2699,11 @@ fn scan_known_secret_tokens(
     ];
 
     for raw in text.split(|c: char| {
-        c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | '&' | '=' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>')
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | ',' | ';' | '&' | '=' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>'
+            )
     }) {
         let tok = raw.trim();
         if tok.len() < 12 || is_protected_placeholder(tok, params) {
@@ -2709,7 +2727,12 @@ fn scan_known_secret_tokens(
 
 /// Finds the end byte index of a value/token while stepping atomically across `{{...}}`
 /// double-brace placeholders so closing `}` inside `{{param}}` never truncates the placeholder.
-fn find_end_preserving_placeholders(s: &str, stop_ws: bool, stop_hash: bool, stop_close_group: bool) -> usize {
+fn find_end_preserving_placeholders(
+    s: &str,
+    stop_ws: bool,
+    stop_hash: bool,
+    stop_close_group: bool,
+) -> usize {
     let bytes = s.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
@@ -2784,16 +2807,23 @@ fn scan_bearer_and_basic_leaks(
         // Extract the first token on this line while preserving `{{...}}` placeholders intact.
         let tok_end = find_end_preserving_placeholders(after_sep, true, false, false);
         let first_tok_raw = &after_sep[..tok_end];
-        let first_tok = if in_json_str && first_tok_raw.ends_with('"') && !first_tok_raw.starts_with('"') {
-            &first_tok_raw[..first_tok_raw.len() - 1]
-        } else {
-            first_tok_raw
-        };
+        let first_tok =
+            if in_json_str && first_tok_raw.ends_with('"') && !first_tok_raw.starts_with('"') {
+                &first_tok_raw[..first_tok_raw.len() - 1]
+            } else {
+                first_tok_raw
+            };
         let after_first = after_sep[tok_end..].trim_start_matches([' ', '\t']);
 
         // Handle `Bearer auth: <val>` / `Bearer authentication = <val>` patterns.
-        let tok_stripped_sep = first_tok.strip_suffix(':').or_else(|| first_tok.strip_suffix('='));
-        if is_bearer && (tok_stripped_sep.is_some() || after_first.starts_with(':') || after_first.starts_with('=')) {
+        let tok_stripped_sep = first_tok
+            .strip_suffix(':')
+            .or_else(|| first_tok.strip_suffix('='));
+        if is_bearer
+            && (tok_stripped_sep.is_some()
+                || after_first.starts_with(':')
+                || after_first.starts_with('='))
+        {
             let rhs_raw = if tok_stripped_sep.is_some() {
                 after_first
             } else {
@@ -2830,9 +2860,21 @@ fn scan_bearer_and_basic_leaks(
             let clean_tok = first_tok
                 .strip_prefix('(')
                 .and_then(|s| s.strip_suffix(')'))
-                .or_else(|| first_tok.strip_prefix('[').and_then(|s| s.strip_suffix(']')))
-                .or_else(|| first_tok.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
-                .or_else(|| first_tok.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                .or_else(|| {
+                    first_tok
+                        .strip_prefix('[')
+                        .and_then(|s| s.strip_suffix(']'))
+                })
+                .or_else(|| {
+                    first_tok
+                        .strip_prefix('"')
+                        .and_then(|s| s.strip_suffix('"'))
+                })
+                .or_else(|| {
+                    first_tok
+                        .strip_prefix('\'')
+                        .and_then(|s| s.strip_suffix('\''))
+                })
                 .unwrap_or(first_tok);
             if !is_protected_placeholder(clean_tok, params) {
                 return Err(BotBrowserError::SecretLeakDetected(format!(
@@ -2878,8 +2920,20 @@ fn scan_bearer_and_basic_leaks(
                         && stripped.bytes().all(|b| b.is_ascii_lowercase())
                         && matches!(
                             stripped,
-                            "auth" | "token" | "tokens" | "header" | "flow" | "guide" | "mode"
-                                | "key" | "scheme" | "helper" | "of" | "in" | "for" | "with"
+                            "auth"
+                                | "token"
+                                | "tokens"
+                                | "header"
+                                | "flow"
+                                | "guide"
+                                | "mode"
+                                | "key"
+                                | "scheme"
+                                | "helper"
+                                | "of"
+                                | "in"
+                                | "for"
+                                | "with"
                         )));
             if !is_benign_prose {
                 return Err(BotBrowserError::SecretLeakDetected(format!(
@@ -2921,7 +2975,8 @@ fn scan_sensitive_kv_assignments(
         }
         let mut k_start = k_end;
         while k_start > 0
-            && (bytes[k_start - 1].is_ascii_alphanumeric() || matches!(bytes[k_start - 1], b'_' | b'-'))
+            && (bytes[k_start - 1].is_ascii_alphanumeric()
+                || matches!(bytes[k_start - 1], b'_' | b'-'))
         {
             k_start -= 1;
         }

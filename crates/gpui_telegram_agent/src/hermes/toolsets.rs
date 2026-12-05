@@ -1,26 +1,22 @@
 use crate::computer::{ComputerCloudProvider, ComputerLeaseBroker};
 use crate::mcp::{McpRegistry, ToolPermissionDock, ToolRiskLevel};
-use fabushi_harness::group_coord::GroupWorkspaceBridge;
 use crate::opencode::agents_config::{
     AgentMode, BlockedError, DEFAULT_PLAN_REL_DIR, check_plan_mode_action, explore_mode_rules,
 };
 use crate::opencode::mcp_bridge::{McpCall, ReverseMcpBridge};
-use crate::opencode::permissions::{
-    EvaluateOptions, PermissionEffect, evaluate_permission_policy,
-};
-use crate::opencode::tool_io::{
-    ToolInputRepair, ToolOutputSpiller, format_tool_repair_feedback,
-};
+use crate::opencode::permissions::{EvaluateOptions, PermissionEffect, evaluate_permission_policy};
+use crate::opencode::tool_io::{ToolInputRepair, ToolOutputSpiller, format_tool_repair_feedback};
 use crate::talk::TalkCoordinator;
+use fabushi_harness::group_coord::GroupWorkspaceBridge;
 use fabushi_harness::tools::catalog::{
-    FabushiToolCatalog, ToolDefinition, ToolExposureTier, ToolSource, META_TOOL_CALL,
-    META_TOOL_DESCRIBE, META_TOOL_SEARCH,
+    FabushiToolCatalog, META_TOOL_CALL, META_TOOL_DESCRIBE, META_TOOL_SEARCH, ToolDefinition,
+    ToolExposureTier, ToolSource,
 };
 use mahayana_host_runtime::agents::agent_messaging::{
     SAND_CREATE_AGENT_TOOL_NAME, SAND_SEND_TO_AGENT_TOOL_NAME, SAND_UPDATE_AGENT_TOOL_NAME,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
@@ -32,9 +28,9 @@ use std::time::Instant;
 use super::security::{
     ApprovalDecisionAction, ApprovalMode, PendingApproval, SecurityEngine, TirVerdict,
 };
-use super::tools_agentic::{execute_agentic_tool, LocalAgenticStore};
-use super::tools_file::{execute_file_tool, FileCheckpointManager, TodoStore};
-use super::tools_terminal::{execute_terminal_tool, ProcessRegistry, TerminalBackendConfig};
+use super::tools_agentic::{LocalAgenticStore, execute_agentic_tool};
+use super::tools_file::{FileCheckpointManager, TodoStore, execute_file_tool};
+use super::tools_terminal::{ProcessRegistry, TerminalBackendConfig, execute_terminal_tool};
 use super::tools_web_media::execute_web_media_tool;
 use super::watch_runtime::{
     FileWatchCondition, RegisterWatchRequest, TurnSuspendSpec, WatchRuntime, WatchTarget,
@@ -189,13 +185,19 @@ impl ToolsetId {
             Self::Core => "Toolset introspection and dynamic toolset enable/disable controls",
             Self::Web => "Web search across providers and HTML-to-Markdown page extraction",
             Self::Terminal => "Foreground & background shell execution across 6 terminal backends",
-            Self::File => "Workspace file reading, writing, fuzzy patching, regex search, and listing",
+            Self::File => {
+                "Workspace file reading, writing, fuzzy patching, regex search, and listing"
+            }
             Self::Memory => "Bounded dual-store persistent MEMORY.md and USER.md management",
-            Self::Skills => "agentskills.io SKILL.md creation, patching, listing, and security scanning",
+            Self::Skills => {
+                "agentskills.io SKILL.md creation, patching, listing, and security scanning"
+            }
             Self::Vision => "Multimodal image inspection and metadata probing",
             Self::ImageGen => "Image generation via provider APIs or deterministic local synthesis",
             Self::VideoGen => "Video generation adapter and storyboard synthesis",
-            Self::Browser => "Built-in CEF browser navigation, redacted DOM snapshot, zero-knowledge Vault login/fill, QR polling, and click captcha assist",
+            Self::Browser => {
+                "Built-in CEF browser navigation, redacted DOM snapshot, zero-knowledge Vault login/fill, QR polling, and click captcha assist"
+            }
             Self::AudioTts => "Text-to-speech synthesis with local PCM/RIFF WAVE fallback",
             Self::AudioStt => "Speech-to-text transcription and WAV audio inspection",
             Self::Cronjob => "Scheduled recurring automation jobs, history, and immediate triggers",
@@ -211,10 +213,14 @@ impl ToolsetId {
             Self::ComputerUse => "Generation-fenced Remote Computer (CUA) lease and input control",
             Self::Connections => "External integration credential connection management",
             Self::Honcho => "Dialectic user modeling, observation recording, and profile queries",
-            Self::SessionSearch => "Full-text and CJK fallback search across past conversation sessions",
+            Self::SessionSearch => {
+                "Full-text and CJK fallback search across past conversation sessions"
+            }
             Self::Workspace => "Workspace file checkpoint inspection and atomic turn rollback",
             Self::Voice => "Full-duplex Voice / Talk Mode coordinator state control",
-            Self::PlatformIm => "Native platform IM messaging, channels, topics, reactions, pins, polls, MiniApps, and Community",
+            Self::PlatformIm => {
+                "Native platform IM messaging, channels, topics, reactions, pins, polls, MiniApps, and Community"
+            }
         }
     }
 }
@@ -384,11 +390,8 @@ pub const BROWSER_SUBAGENT_ALLOWED_TOOLS: &[&str] = &[
 ];
 
 /// Tool names permanently prohibited from dynamic mutation or privilege escalation inside subagents.
-pub const SUBAGENT_MUTATION_DENIED_TOOLS: &[&str] = &[
-    "toolset_enable",
-    "toolset_disable",
-    "toolset_preset",
-];
+pub const SUBAGENT_MUTATION_DENIED_TOOLS: &[&str] =
+    &["toolset_enable", "toolset_disable", "toolset_preset"];
 
 /// Immutable upper-bound tool policy attached to a `ToolsetRegistry`.
 /// Once set, runtime toolset mutation (`toolset_enable`, `toolset_disable`, preset switching,
@@ -560,20 +563,6 @@ impl ToolsetRegistry {
         Self {
             active_preset: Some(preset),
             enabled_toolsets,
-            custom_toolsets: HashMap::new(),
-            active_custom_toolset: None,
-            disabled_tools: HashSet::new(),
-            extra_enabled_tools: HashSet::new(),
-            locked_policy: None,
-        }
-    }
-
-    pub fn from_toolsets(toolsets: impl IntoIterator<Item = ToolsetId>) -> Self {
-        let mut enabled: BTreeSet<ToolsetId> = toolsets.into_iter().collect();
-        enabled.insert(ToolsetId::Core);
-        Self {
-            active_preset: None,
-            enabled_toolsets: enabled,
             custom_toolsets: HashMap::new(),
             active_custom_toolset: None,
             disabled_tools: HashSet::new(),
@@ -761,8 +750,7 @@ impl ToolsetRegistry {
         if self.is_mutation_locked() {
             return Err("Toolset mutation is locked by immutable subagent policy".into());
         }
-        let id = ToolsetId::from_str(name)
-            .ok_or_else(|| format!("Unknown toolset '{name}'"))?;
+        let id = ToolsetId::from_str(name).ok_or_else(|| format!("Unknown toolset '{name}'"))?;
         if id == ToolsetId::Core {
             return Err("Cannot disable 'core' toolset".into());
         }
@@ -915,7 +903,10 @@ pub fn export_openai_tools(specs: &[HermesToolSpec]) -> Vec<Value> {
 }
 
 pub fn export_anthropic_tools(specs: &[HermesToolSpec]) -> Vec<Value> {
-    specs.iter().map(HermesToolSpec::to_anthropic_tool).collect()
+    specs
+        .iter()
+        .map(HermesToolSpec::to_anthropic_tool)
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1107,12 +1098,17 @@ pub trait HermesStateBridge: Send + Sync {
     ) -> BoxFuture<'a, Result<Value, String>>;
     fn honcho_op<'a>(&'a self, args: &'a Value) -> BoxFuture<'a, Result<Value, String>>;
     fn cron_op<'a>(&'a self, args: &'a Value) -> BoxFuture<'a, Result<Value, String>>;
-    fn kanban_op<'a>(&'a self, action: &'a str, args: &'a Value) -> BoxFuture<'a, Result<Value, String>>;
+    fn kanban_op<'a>(
+        &'a self,
+        action: &'a str,
+        args: &'a Value,
+    ) -> BoxFuture<'a, Result<Value, String>>;
     fn delegate_subagent<'a>(
         &'a self,
         req: SubagentDelegationRequest,
     ) -> BoxFuture<'a, Result<SubagentDelegationOutcome, String>>;
-    fn emit_ui_action<'a>(&'a self, action: HermesUiAction) -> BoxFuture<'a, Result<Value, String>>;
+    fn emit_ui_action<'a>(&'a self, action: HermesUiAction)
+    -> BoxFuture<'a, Result<Value, String>>;
     fn record_checkpoint<'a>(
         &'a self,
         _session_id: &'a str,
@@ -1122,7 +1118,10 @@ pub trait HermesStateBridge: Send + Sync {
     ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async { Ok(()) })
     }
-    fn record_approval<'a>(&'a self, _approval: PendingApproval) -> BoxFuture<'a, Result<(), String>> {
+    fn record_approval<'a>(
+        &'a self,
+        _approval: PendingApproval,
+    ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async { Ok(()) })
     }
     fn connections_op<'a>(&'a self, _args: &'a Value) -> BoxFuture<'a, Result<Value, String>> {
@@ -1149,7 +1148,8 @@ pub trait AgenticStateBackend: Send + Sync {
         scope_key: &'a str,
         args: &'a Value,
     ) -> BoxFuture<'a, Result<Value, String>>;
-    fn desktop_ui_inspect<'a>(&'a self, scope_key: &'a str) -> BoxFuture<'a, Result<Value, String>>;
+    fn desktop_ui_inspect<'a>(&'a self, scope_key: &'a str)
+    -> BoxFuture<'a, Result<Value, String>>;
     fn desktop_ui_act<'a>(
         &'a self,
         scope_key: &'a str,
@@ -1218,9 +1218,8 @@ pub trait PlatformImBridge: Send + Sync {
     ) -> BoxFuture<'a, std::result::Result<Value, String>>;
 }
 
-pub type ApprovalCallback = Arc<
-    dyn Fn(&PendingApproval) -> Option<ApprovalDecisionAction> + Send + Sync,
->;
+pub type ApprovalCallback =
+    Arc<dyn Fn(&PendingApproval) -> Option<ApprovalDecisionAction> + Send + Sync>;
 pub type UiActionCallback = Arc<dyn Fn(&HermesUiAction) + Send + Sync>;
 
 /// Callback bridge for Mahayana/Fabushi native agent-to-agent messaging & roster management tools.
@@ -1336,7 +1335,9 @@ impl HermesToolContext {
             max_depth: 3,
             max_concurrent_subagents: 4,
             security: Arc::new(RwLock::new(SecurityEngine::new(root))),
-            toolsets: Arc::new(RwLock::new(ToolsetRegistry::from_preset(ToolsetPreset::Full))),
+            toolsets: Arc::new(RwLock::new(ToolsetRegistry::from_preset(
+                ToolsetPreset::Full,
+            ))),
             checkpoints: Arc::new(Mutex::new(FileCheckpointManager::new())),
             processes: Arc::new(ProcessRegistry::new()),
             mcp_registry: Arc::new(RwLock::new(McpRegistry::new())),
@@ -1379,26 +1380,6 @@ impl HermesToolContext {
         }
     }
 
-    pub fn with_agent_mode(mut self, mode: AgentMode) -> Self {
-        self.agent_mode = mode;
-        self
-    }
-
-    pub fn with_plan_dir(mut self, plan_dir: impl Into<PathBuf>) -> Self {
-        self.plan_dir = plan_dir.into();
-        self
-    }
-
-    pub fn with_tool_output_spiller(mut self, spiller: Arc<ToolOutputSpiller>) -> Self {
-        self.tool_output_spiller = Some(spiller);
-        self
-    }
-
-    pub fn with_reverse_mcp_bridge(mut self, bridge: Arc<ReverseMcpBridge>) -> Self {
-        self.reverse_mcp_bridge = Some(bridge);
-        self
-    }
-
     pub fn with_session(mut self, session_id: impl Into<String>, turn_index: u64) -> Self {
         self.session_id = session_id.into();
         self.turn_index = turn_index;
@@ -1429,7 +1410,8 @@ impl HermesToolContext {
     pub fn with_approval_mode(self, mode: ApprovalMode) -> Self {
         if let Ok(mut sec) = self.security.write() {
             sec.approvals.default_mode = mode;
-            sec.approvals.set_session_mode(self.session_id.clone(), mode);
+            sec.approvals
+                .set_session_mode(self.session_id.clone(), mode);
         }
         self
     }
@@ -1439,56 +1421,13 @@ impl HermesToolContext {
         self
     }
 
-    pub fn with_teammate_handler(mut self, handler: Arc<dyn FabushiTeammateHandler>) -> Self {
-        self.teammate_handler = Some(handler);
-        self
-    }
-
     pub fn with_platform_im_bridge(mut self, bridge: Arc<dyn PlatformImBridge>) -> Self {
         self.platform_im_bridge = Some(bridge);
         self
     }
 
-    pub fn with_group_workspace_bridge(mut self, bridge: Arc<dyn GroupWorkspaceBridge>) -> Self {
-        self.group_workspace_bridge = Some(bridge);
-        self
-    }
-
-    pub fn with_permission_dock(mut self, dock: Arc<ToolPermissionDock>) -> Self {
-        self.permission_dock = Some(dock);
-        self
-    }
-
-    pub fn with_bound_agent_id(mut self, agent_id: impl Into<String>) -> Self {
-        self.bound_agent_id = Some(agent_id.into());
-        self
-    }
-
     pub fn with_mcp_registry(mut self, registry: Arc<RwLock<McpRegistry>>) -> Self {
         self.mcp_registry = registry;
-        self
-    }
-
-    pub fn with_ui_emitter(mut self, emitter: UiActionCallback) -> Self {
-        self.ui_action_emitter = Some(emitter);
-        self
-    }
-
-    pub fn with_approval_callback(mut self, cb: ApprovalCallback) -> Self {
-        self.approval_callback = Some(cb);
-        self
-    }
-
-    pub fn with_browser_cdp_url(mut self, url: impl Into<String>) -> Self {
-        self.browser_cdp_url = Some(url.into());
-        self
-    }
-
-    pub fn with_bot_browser(
-        mut self,
-        orchestrator: Arc<bot_browser::orchestrator::BotBrowserOrchestrator>,
-    ) -> Self {
-        self.bot_browser = Some(orchestrator);
         self
     }
 
@@ -1535,7 +1474,9 @@ impl HermesToolContext {
         child.max_depth = self.max_depth;
         child.cancellation = Arc::new(AtomicBool::new(self.is_cancelled()));
         child.parent_cancellations = self.parent_cancellations.clone();
-        child.parent_cancellations.push(Arc::clone(&self.cancellation));
+        child
+            .parent_cancellations
+            .push(Arc::clone(&self.cancellation));
         child.browser_ai_guards = None;
         child.browser_subagent_manager = None;
         child.browser_sandbox = None;
@@ -1551,7 +1492,8 @@ impl HermesToolContext {
             .read()
             .map(|sec| sec.for_delegated_subagent())
             .unwrap_or_else(|_| {
-                SecurityEngine::new(&self.workspace_root).with_mode(super::security::ApprovalMode::Strict)
+                SecurityEngine::new(&self.workspace_root)
+                    .with_mode(super::security::ApprovalMode::Strict)
             });
         child.security = Arc::new(RwLock::new(child_security));
         // Monotonically narrow toolsets against parent's effective allowed set.
@@ -2655,7 +2597,9 @@ pub fn all_builtin_tool_specs() -> Vec<HermesToolSpec> {
 }
 
 pub fn find_tool_spec(name: &str) -> Option<HermesToolSpec> {
-    all_builtin_tool_specs().into_iter().find(|s| s.name == name)
+    all_builtin_tool_specs()
+        .into_iter()
+        .find(|s| s.name == name)
 }
 
 /// Central tool dispatch engine enforcing enablement, cancellation, agent-mode Plan/Explore guards,
@@ -2732,12 +2676,10 @@ fn enforce_agent_mode_guard(
                     .map(|_| ())
                     .map_err(|blocked| blocked.to_string())
             } else {
-                Err(BlockedError::plan_mode_write_blocked(
-                    tool_name,
-                    resource,
-                    &ctx.plan_dir,
+                Err(
+                    BlockedError::plan_mode_write_blocked(tool_name, resource, &ctx.plan_dir)
+                        .to_string(),
                 )
-                .to_string())
             }
         }
         AgentMode::Explore => {
@@ -2844,7 +2786,8 @@ impl HermesToolExecutor {
                     } else {
                         ToolRiskLevel::ReadOnly
                     };
-                    let is_read_only = !bspec.requires_browser_grant && bspec.name != "open_terminal";
+                    let is_read_only =
+                        !bspec.requires_browser_grant && bspec.name != "open_terminal";
                     specs.push(HermesToolSpec::new(
                         bspec.name,
                         ToolsetId::Mcp,
@@ -2957,7 +2900,11 @@ impl HermesToolExecutor {
             }
             // Fall back to ReverseMcpBridge (desktop IDE & confined browser bridge)
             if let Some(ref bridge) = ctx.reverse_mcp_bridge {
-                if let Some(bspec) = bridge.tool_specs().into_iter().find(|s| s.name == spec_name) {
+                if let Some(bspec) = bridge
+                    .tool_specs()
+                    .into_iter()
+                    .find(|s| s.name == spec_name)
+                {
                     if !mcp_enabled {
                         return HermesToolResult::err(
                             spec_name,
@@ -2966,15 +2913,17 @@ impl HermesToolExecutor {
                         .with_duration(start.elapsed().as_millis() as u64);
                     }
                     let repairer = ToolInputRepair::new();
-                    let (repaired_args, repair_note) =
-                        match repairer.repair_tool_input(spec_name, args.clone(), &bspec.input_schema)
-                        {
-                            Ok(rep) => (rep.repaired_input, rep.feedback_note),
-                            Err(err) => {
-                                return HermesToolResult::err(spec_name, err.to_string())
-                                    .with_duration(start.elapsed().as_millis() as u64);
-                            }
-                        };
+                    let (repaired_args, repair_note) = match repairer.repair_tool_input(
+                        spec_name,
+                        args.clone(),
+                        &bspec.input_schema,
+                    ) {
+                        Ok(rep) => (rep.repaired_input, rep.feedback_note),
+                        Err(err) => {
+                            return HermesToolResult::err(spec_name, err.to_string())
+                                .with_duration(start.elapsed().as_millis() as u64);
+                        }
+                    };
                     let is_ro = !bspec.requires_browser_grant && bspec.name != "open_terminal";
                     if let Err(reason) =
                         enforce_agent_mode_guard(ctx, spec_name, is_ro, &repaired_args)
@@ -3039,16 +2988,14 @@ impl HermesToolExecutor {
                         return HermesToolResult::err(effective_name, err.to_string())
                             .with_duration(start.elapsed().as_millis() as u64);
                     }
-                    let note = alias_action.and_then(|act| {
-                        format_tool_repair_feedback(effective_name, &[act])
-                    });
+                    let note = alias_action
+                        .and_then(|act| format_tool_repair_feedback(effective_name, &[act]));
                     (args, note)
                 }
             };
 
         // Live AgentMode enforcement (`Plan` read-only outside `.opencode/plan/*`, `Explore` read-only).
-        if let Err(reason) = enforce_agent_mode_guard(ctx, effective_name, spec.read_only, &args)
-        {
+        if let Err(reason) = enforce_agent_mode_guard(ctx, effective_name, spec.read_only, &args) {
             return HermesToolResult::err(effective_name, reason)
                 .with_duration(start.elapsed().as_millis() as u64);
         }
@@ -3185,8 +3132,13 @@ async fn execute_core_toolset_tool(
                         }
                     }
                     let names: Vec<&str> = enabled.iter().map(|t| t.as_str()).collect();
-                    let payload = json!({ "enabled": names, "active_tool_count": reg.active_specs().len() });
-                    HermesToolResult::ok(name, format!("Enabled toolset(s): {}", names.join(", ")), Some(payload))
+                    let payload =
+                        json!({ "enabled": names, "active_tool_count": reg.active_specs().len() });
+                    HermesToolResult::ok(
+                        name,
+                        format!("Enabled toolset(s): {}", names.join(", ")),
+                        Some(payload),
+                    )
                 }
                 Err(e) => HermesToolResult::err(name, e),
             }
@@ -3212,7 +3164,11 @@ async fn execute_core_toolset_tool(
                         hydrated.retain(|tool_name| active_names.contains(tool_name));
                     }
                     let payload = json!({ "disabled": id.as_str(), "active_tool_count": reg.active_specs().len() });
-                    HermesToolResult::ok(name, format!("Disabled toolset '{}'", id.as_str()), Some(payload))
+                    HermesToolResult::ok(
+                        name,
+                        format!("Disabled toolset '{}'", id.as_str()),
+                        Some(payload),
+                    )
                 }
                 Err(e) => HermesToolResult::err(name, e),
             }
@@ -3256,7 +3212,9 @@ async fn execute_core_toolset_tool(
                 Ok(true) => HermesToolResult::ok(
                     name,
                     format!("Cancelled watch '{watch_id}' (kill_process={kill_process})."),
-                    Some(json!({ "watch_id": watch_id, "cancelled": true, "kill_process": kill_process })),
+                    Some(
+                        json!({ "watch_id": watch_id, "cancelled": true, "kill_process": kill_process }),
+                    ),
                 ),
                 Ok(false) => HermesToolResult::err(name, format!("Watch '{watch_id}' not found")),
                 Err(e) => HermesToolResult::err(name, e),
@@ -3504,7 +3462,10 @@ fn execute_meta_tool_search(args: Value, ctx: &HermesToolContext) -> HermesToolR
                 ToolSource::Builtin => "builtin".to_string(),
                 ToolSource::Mcp { server_id } => format!("mcp:{server_id}"),
             };
-            format!("- {} [{}] (score={:.2}): {}", h.name, src, h.score, h.short_summary)
+            format!(
+                "- {} [{}] (score={:.2}): {}",
+                h.name, src, h.score, h.short_summary
+            )
         })
         .collect();
     let output = if summary_lines.is_empty() {
@@ -3566,10 +3527,7 @@ fn execute_meta_tool_describe(args: Value, ctx: &HermesToolContext) -> HermesToo
     if details.is_empty() {
         return HermesToolResult::err(
             META_TOOL_DESCRIBE,
-            format!(
-                "No permitted tool(s) found for: {}",
-                missing.join(", ")
-            ),
+            format!("No permitted tool(s) found for: {}", missing.join(", ")),
         );
     }
 
@@ -3609,7 +3567,9 @@ async fn execute_meta_tool_call(args: Value, ctx: &HermesToolContext) -> HermesT
     ) {
         return HermesToolResult::err(
             META_TOOL_CALL,
-            format!("Meta-tool '{target_name}' cannot be invoked recursively via '{META_TOOL_CALL}'"),
+            format!(
+                "Meta-tool '{target_name}' cannot be invoked recursively via '{META_TOOL_CALL}'"
+            ),
         );
     }
     let target_args = args
@@ -3704,13 +3664,15 @@ fn parse_watch_target_obj(obj: &Value, ctx: &HermesToolContext) -> Result<WatchT
             Ok(WatchTarget::BrowserTab {
                 session_id,
                 url_hint: extract_non_empty_str(obj, &["url_hint"]).map(str::to_owned),
-                selector_present: extract_non_empty_str(obj, &["selector_present"]).map(str::to_owned),
+                selector_present: extract_non_empty_str(obj, &["selector_present"])
+                    .map(str::to_owned),
                 selector_gone: extract_non_empty_str(obj, &["selector_gone"]).map(str::to_owned),
                 text_contains: extract_non_empty_str(obj, &["text_contains"]).map(str::to_owned),
                 text_absent: extract_non_empty_str(obj, &["text_absent"]).map(str::to_owned),
                 text_stable_secs: obj.get("text_stable_secs").and_then(Value::as_u64),
                 url_contains: extract_non_empty_str(obj, &["url_contains"]).map(str::to_owned),
-                url_changed_from: extract_non_empty_str(obj, &["url_changed_from"]).map(str::to_owned),
+                url_changed_from: extract_non_empty_str(obj, &["url_changed_from"])
+                    .map(str::to_owned),
                 js_condition: extract_non_empty_str(obj, &["js_condition"]).map(str::to_owned),
                 wake_on_anomaly: obj
                     .get("wake_on_anomaly")
@@ -3940,9 +3902,9 @@ async fn execute_sleep_and_watch_tool(args: Value, ctx: &HermesToolContext) -> H
                                 && selector_gone
                                     .as_ref()
                                     .is_none_or(|_| latest_obs.selector_gone == Some(true))
-                                && text_contains
-                                    .as_ref()
-                                    .is_none_or(|_| latched_text_contains || latest_obs.text_contains == Some(true))
+                                && text_contains.as_ref().is_none_or(|_| {
+                                    latched_text_contains || latest_obs.text_contains == Some(true)
+                                })
                                 && text_absent
                                     .as_ref()
                                     .is_none_or(|_| latest_obs.text_absent == Some(true))
@@ -3979,7 +3941,10 @@ async fn execute_sleep_and_watch_tool(args: Value, ctx: &HermesToolContext) -> H
                                 if !collected_events.is_empty() {
                                     out.push_str("⚡ Transient / Alert Messages:\n");
                                     for ev in &collected_events {
-                                        out.push_str(&format!("- [{}/{}] {}\n", ev.kind, ev.level, ev.text));
+                                        out.push_str(&format!(
+                                            "- [{}/{}] {}\n",
+                                            ev.kind, ev.level, ev.text
+                                        ));
                                     }
                                 }
                                 if !latest_obs.inline_errors.is_empty() {
@@ -3989,7 +3954,10 @@ async fn execute_sleep_and_watch_tool(args: Value, ctx: &HermesToolContext) -> H
                                     }
                                 }
                                 if !latest_obs.text_tail.is_empty() {
-                                    out.push_str(&format!("\nPage text tail:\n{}", latest_obs.text_tail));
+                                    out.push_str(&format!(
+                                        "\nPage text tail:\n{}",
+                                        latest_obs.text_tail
+                                    ));
                                 }
                                 return HermesToolResult::ok(
                                     "sleep_and_watch",
@@ -4048,7 +4016,9 @@ async fn execute_sleep_and_watch_tool(args: Value, ctx: &HermesToolContext) -> H
                                         let elapsed_ms = started.elapsed().as_millis() as u64;
                                         let alert_lines = new_alert
                                             .iter()
-                                            .map(|e| format!("- ❌ [{}/{}] {}", e.kind, e.level, e.text))
+                                            .map(|e| {
+                                                format!("- ❌ [{}/{}] {}", e.kind, e.level, e.text)
+                                            })
                                             .collect::<Vec<_>>()
                                             .join("\n");
                                         let output = format!(
@@ -4268,25 +4238,22 @@ async fn execute_computer_use_tool(
             let bot_u64 = ctx.bot_id.and_then(|id| u64::try_from(id).ok());
             if let Ok(nodes) = provider.list_computers(uid, bot_u64).await {
                 if let Some(ref req_id) = resolved_target {
-                    let matched = nodes
-                        .iter()
-                        .find(|n| n.node_id == *req_id)
-                        .or_else(|| {
-                            let by_name: Vec<_> = nodes
-                                .iter()
-                                .filter(|n| {
-                                    n.display_name.eq_ignore_ascii_case(req_id)
-                                        || n.host
-                                            .as_deref()
-                                            .is_some_and(|h| h.eq_ignore_ascii_case(req_id))
-                                })
-                                .collect();
-                            if by_name.len() == 1 {
-                                Some(by_name[0])
-                            } else {
-                                None
-                            }
-                        });
+                    let matched = nodes.iter().find(|n| n.node_id == *req_id).or_else(|| {
+                        let by_name: Vec<_> = nodes
+                            .iter()
+                            .filter(|n| {
+                                n.display_name.eq_ignore_ascii_case(req_id)
+                                    || n.host
+                                        .as_deref()
+                                        .is_some_and(|h| h.eq_ignore_ascii_case(req_id))
+                            })
+                            .collect();
+                        if by_name.len() == 1 {
+                            Some(by_name[0])
+                        } else {
+                            None
+                        }
+                    });
                     if let Some(node) = matched {
                         node_authorized =
                             node.online || node.bound_to_this_bot || node.is_current_device;
@@ -4294,9 +4261,15 @@ async fn execute_computer_use_tool(
                             resolved_target = Some(node.node_id.clone());
                             if let Some(obj) = args.as_object_mut() {
                                 if matches!(spec_name, "computer_use" | "computer_lease_acquire") {
-                                    obj.insert("device_id".into(), Value::String(node.node_id.clone()));
+                                    obj.insert(
+                                        "device_id".into(),
+                                        Value::String(node.node_id.clone()),
+                                    );
                                 } else {
-                                    obj.insert("node_id".into(), Value::String(node.node_id.clone()));
+                                    obj.insert(
+                                        "node_id".into(),
+                                        Value::String(node.node_id.clone()),
+                                    );
                                 }
                             }
                         }
@@ -4390,7 +4363,8 @@ async fn execute_computer_use_tool(
     let mut res = execute_agentic_tool(spec_name, args, ctx).await;
     if let Some(lid) = auto_lease_id {
         if let Some(Value::Object(ref mut map)) = res.structured {
-            map.entry("lease_id".to_string()).or_insert_with(|| json!(lid));
+            map.entry("lease_id".to_string())
+                .or_insert_with(|| json!(lid));
             map.entry("auto_leased".to_string())
                 .or_insert_with(|| json!(true));
         }
@@ -4398,10 +4372,16 @@ async fn execute_computer_use_tool(
     res
 }
 
-fn validate_json_against_schema_type(val: &Value, prop_schema: &Value, key: &str) -> Result<(), String> {
+fn validate_json_against_schema_type(
+    val: &Value,
+    prop_schema: &Value,
+    key: &str,
+) -> Result<(), String> {
     if let Some(enum_vals) = prop_schema.get("enum").and_then(Value::as_array) {
         if !enum_vals.iter().any(|allowed| allowed == val) {
-            return Err(format!("Argument '{key}' is not one of the allowed enum values"));
+            return Err(format!(
+                "Argument '{key}' is not one of the allowed enum values"
+            ));
         }
     }
     let Some(type_spec) = prop_schema.get("type") else {
@@ -4422,7 +4402,9 @@ fn validate_json_against_schema_type(val: &Value, prop_schema: &Value, key: &str
     let type_ok = if let Some(t) = type_spec.as_str() {
         matches_type(t, val)
     } else if let Some(arr) = type_spec.as_array() {
-        arr.iter().filter_map(Value::as_str).any(|t| matches_type(t, val))
+        arr.iter()
+            .filter_map(Value::as_str)
+            .any(|t| matches_type(t, val))
     } else {
         true
     };
@@ -4434,17 +4416,21 @@ fn validate_json_against_schema_type(val: &Value, prop_schema: &Value, key: &str
         .map(i128::from)
         .or_else(|| val.as_u64().map(i128::from));
     if let Some(n) = int_val {
-        let min_bound = prop_schema
-            .get("minimum")
-            .and_then(|v| v.as_i64().map(i128::from).or_else(|| v.as_u64().map(i128::from)));
+        let min_bound = prop_schema.get("minimum").and_then(|v| {
+            v.as_i64()
+                .map(i128::from)
+                .or_else(|| v.as_u64().map(i128::from))
+        });
         if let Some(min) = min_bound {
             if n < min {
                 return Err(format!("Argument '{key}' ({n}) is below minimum {min}"));
             }
         }
-        let max_bound = prop_schema
-            .get("maximum")
-            .and_then(|v| v.as_i64().map(i128::from).or_else(|| v.as_u64().map(i128::from)));
+        let max_bound = prop_schema.get("maximum").and_then(|v| {
+            v.as_i64()
+                .map(i128::from)
+                .or_else(|| v.as_u64().map(i128::from))
+        });
         if let Some(max) = max_bound {
             if n > max {
                 return Err(format!("Argument '{key}' ({n}) exceeds maximum {max}"));
@@ -4466,17 +4452,27 @@ fn validate_platform_im_args(spec_name: &str, args: &Value) -> Result<(), String
     let Some(spec) = find_tool_spec(spec_name) else {
         return Err(format!("Unknown PlatformIm tool '{spec_name}'"));
     };
-    if let Some(required) = spec.parameters_schema.get("required").and_then(Value::as_array) {
+    if let Some(required) = spec
+        .parameters_schema
+        .get("required")
+        .and_then(Value::as_array)
+    {
         for req_key in required.iter().filter_map(Value::as_str) {
             match obj.get(req_key) {
                 None | Some(Value::Null) => {
-                    return Err(format!("Missing required argument '{req_key}' for '{spec_name}'"));
+                    return Err(format!(
+                        "Missing required argument '{req_key}' for '{spec_name}'"
+                    ));
                 }
                 _ => {}
             }
         }
     }
-    if let Some(props) = spec.parameters_schema.get("properties").and_then(Value::as_object) {
+    if let Some(props) = spec
+        .parameters_schema
+        .get("properties")
+        .and_then(Value::as_object)
+    {
         for (k, v) in obj {
             if v.is_null() {
                 continue;
@@ -4498,13 +4494,19 @@ fn validate_platform_im_args(spec_name: &str, args: &Value) -> Result<(), String
             }
         }
         "delete_message" => {
-            let has_single = obj.get("message_id").and_then(Value::as_i64).is_some_and(|id| id > 0);
+            let has_single = obj
+                .get("message_id")
+                .and_then(Value::as_i64)
+                .is_some_and(|id| id > 0);
             let has_many = obj
                 .get("message_ids")
                 .and_then(Value::as_array)
                 .is_some_and(|arr| !arr.is_empty());
             if !has_single && !has_many {
-                return Err("delete_message requires positive 'message_id' or non-empty 'message_ids'".into());
+                return Err(
+                    "delete_message requires positive 'message_id' or non-empty 'message_ids'"
+                        .into(),
+                );
             }
         }
         "webmcp_discover" | "webmcp_call_tool" | "miniapp_request_takeover" => {
@@ -4545,7 +4547,9 @@ fn validate_platform_im_args(spec_name: &str, args: &Value) -> Result<(), String
             if spec_name == "create_music" {
                 if let Some(bpm_val) = obj.get("bpm").filter(|v| !v.is_null()) {
                     let Some(bpm) = bpm_val.as_i64() else {
-                        return Err("create_music 'bpm' must be an integer between 30 and 300".into());
+                        return Err(
+                            "create_music 'bpm' must be an integer between 30 and 300".into()
+                        );
                     };
                     if !(30..=300).contains(&bpm) {
                         return Err("create_music 'bpm' must be between 30 and 300".into());
@@ -4601,8 +4605,12 @@ async fn execute_platform_im_tool(
         .map(|s| s.approvals.get_session_mode(&ctx.session_id))
         .unwrap_or(ApprovalMode::Prompt);
     if approval_mode == ApprovalMode::Deny
-        && find_tool_spec(spec_name)
-            .is_some_and(|s| matches!(s.risk_level, ToolRiskLevel::High | ToolRiskLevel::CriticalDestructive))
+        && find_tool_spec(spec_name).is_some_and(|s| {
+            matches!(
+                s.risk_level,
+                ToolRiskLevel::High | ToolRiskLevel::CriticalDestructive
+            )
+        })
     {
         return HermesToolResult::err(
             spec_name,
@@ -4681,4 +4689,3 @@ async fn execute_platform_im_tool(
         Err(err) => HermesToolResult::err(spec_name, err),
     }
 }
-

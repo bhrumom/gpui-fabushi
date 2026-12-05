@@ -49,8 +49,10 @@ impl AppShell {
     pub fn rebuild_stories_sidebar_tray(&mut self, cx: &mut Context<Self>) {
         use crate::views::sidebar::ui::dialogs_stories_list::StoryElement;
         let my_uid = self.session_sync.user_id.unwrap_or(0);
-        let mut by_user: std::collections::HashMap<u64, Vec<&gpui_telegram_proto::contracts::StoryDto>> =
-            std::collections::HashMap::new();
+        let mut by_user: std::collections::HashMap<
+            u64,
+            Vec<&gpui_telegram_proto::contracts::StoryDto>,
+        > = std::collections::HashMap::new();
         for st in &self.session_sync.active_stories {
             if st.expires_at_ms > 0 {
                 by_user.entry(st.user_id).or_default().push(st);
@@ -300,7 +302,13 @@ impl AppShell {
                 let _ = std::fs::create_dir_all(&cache_dir);
                 let safe_id: String = media_id
                     .chars()
-                    .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
                     .collect();
                 let target = cache_dir.join(format!("story_{}.{}", safe_id, ext));
                 if std::fs::write(&target, &bytes).is_ok() {
@@ -381,7 +389,14 @@ impl AppShell {
             if let Some(ref sm) = sr.settings_main {
                 sm.update(scx, |sm, _| {
                     if sm.profile.name.is_empty() && sm.profile.username.is_empty() {
-                        sm.sync_profile(uname.clone(), String::new(), uname, String::new(), false, false);
+                        sm.sync_profile(
+                            uname.clone(),
+                            String::new(),
+                            uname,
+                            String::new(),
+                            false,
+                            false,
+                        );
                     }
                 });
             }
@@ -430,10 +445,16 @@ impl AppShell {
                     self.start_ai_talk_mode_session(false, cx);
                 } else if let Some(pid) = self.current_peer_user_id(cx) {
                     self.start_webrtc_call(pid, name, false, cx);
-                } else if let Some(cid) = active_chat.filter(|&c| self.is_chat_group_or_channel(c, cx)) {
+                } else if let Some(cid) =
+                    active_chat.filter(|&c| self.is_chat_group_or_channel(c, cx))
+                {
                     self.start_or_join_group_call(cid, name, false, cx);
                 } else {
-                    let msg = tr_str(lang, "请选择私聊、群组或机器人对话", "Select a direct peer, group, or bot chat");
+                    let msg = tr_str(
+                        lang,
+                        "请选择私聊、群组或机器人对话",
+                        "Select a direct peer, group, or bot chat",
+                    );
                     if let Some(cid) = active_chat {
                         self.show_chat_toast(cid, msg, 2600, cx);
                     } else {
@@ -446,10 +467,16 @@ impl AppShell {
                     self.start_ai_talk_mode_session(true, cx);
                 } else if let Some(pid) = self.current_peer_user_id(cx) {
                     self.start_webrtc_call(pid, name, true, cx);
-                } else if let Some(cid) = active_chat.filter(|&c| self.is_chat_group_or_channel(c, cx)) {
+                } else if let Some(cid) =
+                    active_chat.filter(|&c| self.is_chat_group_or_channel(c, cx))
+                {
                     self.start_or_join_group_call(cid, name, true, cx);
                 } else {
-                    let msg = tr_str(lang, "请选择私聊、群组或机器人对话", "Select a direct peer, group, or bot chat");
+                    let msg = tr_str(
+                        lang,
+                        "请选择私聊、群组或机器人对话",
+                        "Select a direct peer, group, or bot chat",
+                    );
                     if let Some(cid) = active_chat {
                         self.show_chat_toast(cid, msg, 2600, cx);
                     } else {
@@ -457,9 +484,7 @@ impl AppShell {
                     }
                 }
             }
-            InspectorAction::CopyText(txt) => {
-                cx.write_to_clipboard(ClipboardItem::new_string(txt))
-            }
+            InspectorAction::CopyText(txt) => cx.write_to_clipboard(ClipboardItem::new_string(txt)),
             InspectorAction::ToggleNotifications(enabled) => {
                 if let (Some(cid), Some(fence)) = (active_chat, self.capture_client_fence()) {
                     cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
@@ -778,11 +803,18 @@ impl AppShell {
                 }
             }
             InspectorAction::CycleMemberRole(member_uid)
-            | InspectorAction::OpenEditMemberPermissions { user_id: member_uid } => {
+            | InspectorAction::OpenEditMemberPermissions {
+                user_id: member_uid,
+            } => {
                 if let Some(cid) = active_chat {
                     let (member_opt, is_channel, can_add_admins) = {
                         let insp = self.inspector.read(cx);
-                        let m = insp.members.members.iter().find(|m| m.id == member_uid).cloned();
+                        let m = insp
+                            .members
+                            .members
+                            .iter()
+                            .find(|m| m.id == member_uid)
+                            .cloned();
                         let can_add = insp.viewer_is_owner
                             || (insp.viewer_admin_rights
                                 & crate::views::boxes::modal_render_admin::ADMIN_RIGHTS_ADD_ADMINS)
@@ -1077,7 +1109,11 @@ impl AppShell {
                         self.blur_composer_and_cancel_ime(cx);
                     }
                 } else {
-                    let msg = tr_str(lang, "未能识别该 Bot 信息", "Unable to resolve bot identity");
+                    let msg = tr_str(
+                        lang,
+                        "未能识别该 Bot 信息",
+                        "Unable to resolve bot identity",
+                    );
                     if let Some(cid) = active_chat {
                         self.show_chat_toast(cid, msg, 2200, cx);
                     } else {
@@ -1367,9 +1403,15 @@ impl AppShell {
                                     icx.notify();
                                 });
                                 let msg = if s.active_lang_id().starts_with("zh") {
-                                    format!("助力成功！当前 Lv.{} ({}/{})", status.level, status.boost_count, status.next_level_boosts)
+                                    format!(
+                                        "助力成功！当前 Lv.{} ({}/{})",
+                                        status.level, status.boost_count, status.next_level_boosts
+                                    )
                                 } else {
-                                    format!("Boost applied! Lv.{} ({}/{})", status.level, status.boost_count, status.next_level_boosts)
+                                    format!(
+                                        "Boost applied! Lv.{} ({}/{})",
+                                        status.level, status.boost_count, status.next_level_boosts
+                                    )
                                 };
                                 s.show_chat_toast(cid, msg, 2400, cx);
                             }
@@ -1499,7 +1541,8 @@ impl AppShell {
     /// Loads persisted per-bot local OpenBot avatar overrides from SQLite `local_store`.
     pub fn load_bot_avatar_overrides(
         &self,
-    ) -> std::collections::HashMap<u64, crate::views::app_shell::shell_state::BotAvatarLocalOverride> {
+    ) -> std::collections::HashMap<u64, crate::views::app_shell::shell_state::BotAvatarLocalOverride>
+    {
         let Some(raw) = self
             .client
             .local_store
@@ -1639,7 +1682,11 @@ impl AppShell {
                 server_shape_at_save: None,
                 server_color_at_save: entry.server_color_at_save.clone(),
             };
-            Self::apply_override_fields_to_pair(&mut dummy_shape, &mut bot.avatar_color, &color_only);
+            Self::apply_override_fields_to_pair(
+                &mut dummy_shape,
+                &mut bot.avatar_color,
+                &color_only,
+            );
         }
 
         if entry.avatar_shape.is_none() && entry.avatar_color.is_none() {
@@ -1665,7 +1712,11 @@ impl AppShell {
                 continue;
             }
             if let Some(ov) = overrides.get(&bid) {
-                Self::apply_override_fields_to_pair(&mut bot.avatar_shape, &mut bot.avatar_color, ov);
+                Self::apply_override_fields_to_pair(
+                    &mut bot.avatar_shape,
+                    &mut bot.avatar_color,
+                    ov,
+                );
             }
             if let Some(inflight) = self.miniapps.in_flight_bot_avatar_patches.get(&bid) {
                 if let Some(ref sh) = inflight.avatar_shape {
@@ -1738,7 +1789,9 @@ impl AppShell {
                         .session_sync
                         .rich_chats_by_id
                         .get(&cid)
-                        .map(|rc| !rc.is_group && !rc.is_channel && !matches!(rc.chat_type, 1 | 2 | 3))
+                        .map(|rc| {
+                            !rc.is_group && !rc.is_channel && !matches!(rc.chat_type, 1 | 2 | 3)
+                        })
                         .unwrap_or(true);
                     if is_direct && !affected_cids.contains(&cid) {
                         affected_cids.push(cid);
@@ -1770,7 +1823,11 @@ impl AppShell {
                 .collect::<String>()
                 .to_uppercase();
             let avatar_initials = if init.is_empty() {
-                display_name.chars().take(2).collect::<String>().to_uppercase()
+                display_name
+                    .chars()
+                    .take(2)
+                    .collect::<String>()
+                    .to_uppercase()
             } else {
                 init
             };
@@ -1869,8 +1926,9 @@ impl AppShell {
             None
         };
 
-        let mut optimistic_bot: Option<gpui_telegram_proto::miniapp_contracts::FabushiBotSummaryDto> =
-            None;
+        let mut optimistic_bot: Option<
+            gpui_telegram_proto::miniapp_contracts::FabushiBotSummaryDto,
+        > = None;
         let has_identity_change = req.display_name.is_some()
             || req.title.is_some()
             || req.description.is_some()
@@ -2109,17 +2167,12 @@ impl AppShell {
 
     /// Shared cleanup for leaving or deleting a chat across both modal confirmation and sidebar
     /// context-menu deletion so drafts, toasts, composer state, and inspector facts never leak.
-    pub(crate) fn cleanup_deleted_or_left_chat_state(
-        &mut self,
-        cid: u64,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn cleanup_deleted_or_left_chat_state(&mut self, cid: u64, cx: &mut Context<Self>) {
         let was_active_chat = self.stage.read(cx).active_chat_id == Some(cid)
             || self.sidebar.read(cx).active_chat_id == Some(cid);
         self.session_sync.rich_chats_by_id.remove(&cid);
         self.session_sync.chat_peer_user_ids.remove(&cid);
-        self.session_sync
-            .bump_draft_op_gen_and_clear_in_flight(cid);
+        self.session_sync.bump_draft_op_gen_and_clear_in_flight(cid);
         self.session_sync.last_draft_text_by_chat.remove(&cid);
         self.session_sync.last_saved_draft_by_chat.remove(&cid);
         self.client
@@ -2470,7 +2523,8 @@ impl AppShell {
                                         sb.unread_marked_ids.insert(id);
                                     } else {
                                         sb.unread_marked_ids.remove(&id);
-                                        if let Some(d) = sb.dialogs.iter_mut().find(|d| d.id == id) {
+                                        if let Some(d) = sb.dialogs.iter_mut().find(|d| d.id == id)
+                                        {
                                             d.unread_count = resp.unread_count;
                                         }
                                     }

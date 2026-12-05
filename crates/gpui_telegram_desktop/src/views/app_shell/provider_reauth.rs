@@ -19,23 +19,23 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use gpui_telegram_client::{
-    AttemptStateDto, IntegrationsClient, StartOAuthRequest, StartOAuthResponse,
-};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use fabushi_harness::gateway::oauth::{
-    build_anthropic_oauth_authorize_url, build_google_ai_plan_authorize_url,
-    generate_oauth_state as generate_gateway_oauth_state, poll_device_token_once,
-    start_device_authorization, start_loopback_listener, verify_copilot_entitlement,
-    DeviceAuthRequest, DeviceCodeResponse, DeviceTokenPollOutcome, DpopKeyPair,
-    LoopbackBindOptions, PastedRedirectOutcome, PkceChallenge, ANTHROPIC_OAUTH_TOKEN_URL,
-    FABUSHI_CLI_CLIENT_ID, GITHUB_ACCESS_TOKEN_URL, GITHUB_API_BASE_URL, GITHUB_COPILOT_CLIENT_ID,
-    GITHUB_DEVICE_CODE_URL, GOOGLE_OAUTH_TOKEN_URL, OPENCODE_CLI_CLIENT_ID,
-    OPENCODE_CONSOLE_DEFAULT_URL, XAI_DEVICE_CODE_URL, XAI_DEVICE_SCOPE, XAI_TOKEN_URL,
+    ANTHROPIC_OAUTH_TOKEN_URL, DeviceAuthRequest, DeviceCodeResponse, DeviceTokenPollOutcome,
+    DpopKeyPair, FABUSHI_CLI_CLIENT_ID, GITHUB_ACCESS_TOKEN_URL, GITHUB_API_BASE_URL,
+    GITHUB_COPILOT_CLIENT_ID, GITHUB_DEVICE_CODE_URL, GOOGLE_OAUTH_TOKEN_URL, LoopbackBindOptions,
+    OPENCODE_CLI_CLIENT_ID, OPENCODE_CONSOLE_DEFAULT_URL, PastedRedirectOutcome, PkceChallenge,
+    XAI_DEVICE_CODE_URL, XAI_DEVICE_SCOPE, XAI_TOKEN_URL, build_anthropic_oauth_authorize_url,
+    build_google_ai_plan_authorize_url, generate_oauth_state as generate_gateway_oauth_state,
+    poll_device_token_once, start_device_authorization, start_loopback_listener,
+    verify_copilot_entitlement,
 };
 use fabushi_harness::gateway::{
-    persist_codex_auth_json, SubscriptionKind, DEFAULT_CODEX_CLIENT_ID,
+    DEFAULT_CODEX_CLIENT_ID, SubscriptionKind, persist_codex_auth_json,
+};
+use gpui_telegram_client::{
+    AttemptStateDto, IntegrationsClient, StartOAuthRequest, StartOAuthResponse,
 };
 use opencode_core::enforce_owner_only_0600;
 use sha2::{Digest, Sha256};
@@ -133,10 +133,7 @@ pub fn infer_subscription_kind(
         {
             return Some(SubscriptionKind::GeminiCodeAssist);
         }
-        if lower.contains("antigravity")
-            || lower == "google-ai-plan"
-            || lower == "google_ai_plan"
-        {
+        if lower.contains("antigravity") || lower == "google-ai-plan" || lower == "google_ai_plan" {
             return Some(SubscriptionKind::Antigravity);
         }
         if lower.contains("grok_supergrok")
@@ -343,10 +340,11 @@ pub fn validate_external_browser_url_for_os(
     if windows_cmd_strict && trimmed.chars().any(|c| matches!(c, '&' | '%')) {
         return Err("External URL contains unsafe Windows shell metacharacters".to_string());
     }
-    let parsed = reqwest::Url::parse(trimmed)
-        .map_err(|e| format!("Invalid external URL: {e}"))?;
+    let parsed = reqwest::Url::parse(trimmed).map_err(|e| format!("Invalid external URL: {e}"))?;
     if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
-        return Err("Only http:// and https:// URLs with a valid host can be opened externally".to_string());
+        return Err(
+            "Only http:// and https:// URLs with a valid host can be opened externally".to_string(),
+        );
     }
     Ok(parsed.to_string())
 }
@@ -362,7 +360,9 @@ pub fn open_external_url_in_system_browser(url: &str) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     let spawn_res = std::process::Command::new("open").arg(&validated).spawn();
     #[cfg(target_os = "linux")]
-    let spawn_res = std::process::Command::new("xdg-open").arg(&validated).spawn();
+    let spawn_res = std::process::Command::new("xdg-open")
+        .arg(&validated)
+        .spawn();
     #[cfg(target_os = "windows")]
     let spawn_res = std::process::Command::new("cmd")
         .args(["/C", "start", "", &validated])
@@ -576,11 +576,7 @@ impl std::fmt::Display for ReauthError {
     }
 }
 
-async fn send_http_html(
-    stream: &mut tokio::net::TcpStream,
-    status_line: &str,
-    body_html: &str,
-) {
+async fn send_http_html(stream: &mut tokio::net::TcpStream, status_line: &str, body_html: &str) {
     let resp = format!(
         "HTTP/1.1 {status_line}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_html}",
         body_html.len()
@@ -625,15 +621,16 @@ async fn try_cancel_existing_loopback(port: u16) {
     )
     .await
     {
-        let req = format!(
-            "GET /cancel HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
-        );
+        let req =
+            format!("GET /cancel HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
         let _ = stream.write_all(req.as_bytes()).await;
         let _ = stream.flush().await;
     }
 }
 
-async fn bind_codex_callback_listener(candidate_ports: &[u16]) -> Result<(TcpListener, u16), String> {
+async fn bind_codex_callback_listener(
+    candidate_ports: &[u16],
+) -> Result<(TcpListener, u16), String> {
     let ports: Vec<u16> = if candidate_ports.is_empty() {
         vec![CODEX_DEFAULT_CALLBACK_PORT, CODEX_FALLBACK_CALLBACK_PORT]
     } else {
@@ -691,13 +688,8 @@ pub async fn run_codex_pkce_oauth_login(
         .await
         .map_err(ReauthError::Failed)?;
     let redirect_uri = format!("http://localhost:{actual_port}/auth/callback");
-    let auth_url = build_codex_authorize_url(
-        &opts.issuer,
-        &opts.client_id,
-        &redirect_uri,
-        &pkce,
-        &state,
-    );
+    let auth_url =
+        build_codex_authorize_url(&opts.issuer, &opts.client_id, &redirect_uri, &pkce, &state);
 
     if let Some(cb) = on_authorize_url {
         cb(actual_port, auth_url.clone());
@@ -808,7 +800,9 @@ pub async fn run_codex_pkce_oauth_login(
                         ),
                     )
                     .await;
-                    return Err(ReauthError::Failed("OAuth callback missing code".to_string()));
+                    return Err(ReauthError::Failed(
+                        "OAuth callback missing code".to_string(),
+                    ));
                 };
 
                 let token_endpoint = format!("{}/oauth/token", opts.issuer.trim_end_matches('/'));
@@ -901,7 +895,9 @@ pub async fn run_codex_pkce_oauth_login(
 
 /// Maps a [`SubscriptionKind`] to its canonical OpenCode v2 `(integration_id, method_id)` pair
 /// for [`IntegrationsClient`] OAuth / Device Flow initiation.
-pub fn native_integration_for_subscription_kind(kind: SubscriptionKind) -> (&'static str, &'static str) {
+pub fn native_integration_for_subscription_kind(
+    kind: SubscriptionKind,
+) -> (&'static str, &'static str) {
     match kind {
         SubscriptionKind::CodexChatGpt => ("openai", "chatgpt-browser"),
         SubscriptionKind::ClaudeCode => ("anthropic", "claude-oauth"),
@@ -982,7 +978,9 @@ pub async fn run_integrations_client_oauth_reauth(
         let polled = client
             .poll_oauth(integration_id, &attempt_id)
             .await
-            .map_err(|e| ReauthError::Failed(format!("轮询 {integration_id} OAuth 状态失败: {e}")))?;
+            .map_err(|e| {
+                ReauthError::Failed(format!("轮询 {integration_id} OAuth 状态失败: {e}"))
+            })?;
         match polled.status {
             AttemptStateDto::Pending => continue,
             AttemptStateDto::Complete => {
@@ -995,17 +993,18 @@ pub async fn run_integrations_client_oauth_reauth(
             }
             AttemptStateDto::Expired => return Err(ReauthError::TimedOut),
             AttemptStateDto::Failed => {
-                return Err(ReauthError::Failed(
-                    polled
-                        .message
-                        .unwrap_or_else(|| format!("{} OAuth 授权失败", kind.display_name())),
-                ));
+                return Err(ReauthError::Failed(polled.message.unwrap_or_else(|| {
+                    format!("{} OAuth 授权失败", kind.display_name())
+                })));
             }
         }
     }
 }
 
-fn persist_private_oauth_json(path: &Path, payload: &serde_json::Value) -> Result<PathBuf, ReauthError> {
+fn persist_private_oauth_json(
+    path: &Path,
+    payload: &serde_json::Value,
+) -> Result<PathBuf, ReauthError> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| ReauthError::Failed(format!("创建凭据目录失败: {e}")))?;
@@ -1072,13 +1071,9 @@ pub async fn run_claude_pkce_oauth_login(
     .await
     .map_err(|e| ReauthError::Failed(format!("启动 Claude OAuth 本地回调服务失败: {e}")))?;
 
-    let auth_url = build_anthropic_oauth_authorize_url(
-        &opts.client_id,
-        &loopback.redirect_uri,
-        &pkce,
-        &state,
-    )
-    .map_err(|e| ReauthError::Failed(format!("构造 Claude OAuth 授权地址失败: {e}")))?;
+    let auth_url =
+        build_anthropic_oauth_authorize_url(&opts.client_id, &loopback.redirect_uri, &pkce, &state)
+            .map_err(|e| ReauthError::Failed(format!("构造 Claude OAuth 授权地址失败: {e}")))?;
 
     if let Some(cb) = on_authorize_url {
         cb(loopback.local_addr.port(), auth_url.clone());
@@ -1089,7 +1084,9 @@ pub async fn run_claude_pkce_oauth_login(
 
     let Some(cb_rx) = loopback.callback_rx.take() else {
         loopback.cancel();
-        return Err(ReauthError::Failed("Claude OAuth 回调通道不可用".to_string()));
+        return Err(ReauthError::Failed(
+            "Claude OAuth 回调通道不可用".to_string(),
+        ));
     };
 
     let payload = tokio::select! {
@@ -1160,7 +1157,10 @@ pub async fn run_claude_pkce_oauth_login(
         .get("refresh_token")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("");
-    let expires_in = tok.get("expires_in").and_then(serde_json::Value::as_i64).unwrap_or(3600);
+    let expires_in = tok
+        .get("expires_in")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(3600);
     let expires_at_ms = (chrono::Utc::now().timestamp() + expires_in) * 1000;
 
     let cred_path = opts.config_dir.join(".credentials.json");
@@ -1367,7 +1367,9 @@ async fn run_google_ai_plan_dpop_oauth_login(
 
     let Some(cb_rx) = loopback.callback_rx.take() else {
         loopback.cancel();
-        return Err(ReauthError::Failed("Google OAuth 回调通道不可用".to_string()));
+        return Err(ReauthError::Failed(
+            "Google OAuth 回调通道不可用".to_string(),
+        ));
     };
 
     let payload = tokio::select! {
@@ -1447,7 +1449,10 @@ async fn run_google_ai_plan_dpop_oauth_login(
         kind,
         auth_file_path: Some(saved),
         detail_zh: format!("{} 原生 OAuth + DPoP 登录成功", kind.display_name()),
-        detail_en: format!("{} native OAuth + DPoP sign-in completed", kind.display_name()),
+        detail_en: format!(
+            "{} native OAuth + DPoP sign-in completed",
+            kind.display_name()
+        ),
     })
 }
 
@@ -1480,7 +1485,9 @@ async fn run_generic_device_flow_login(
         },
     )
     .await
-    .map_err(|e| ReauthError::Failed(format!("发起 {} 设备码授权失败: {e}", kind.display_name())))?;
+    .map_err(|e| {
+        ReauthError::Failed(format!("发起 {} 设备码授权失败: {e}", kind.display_name()))
+    })?;
 
     let verify_url = device_resp
         .verification_uri_complete
@@ -1507,15 +1514,19 @@ async fn run_generic_device_flow_login(
         }
         match poll_device_token_once(&http, token_url, client_id, &device_resp.device_code)
             .await
-            .map_err(|e| ReauthError::Failed(format!("{} 设备码轮询失败: {e}", kind.display_name())))?
-        {
+            .map_err(|e| {
+                ReauthError::Failed(format!("{} 设备码轮询失败: {e}", kind.display_name()))
+            })? {
             DeviceTokenPollOutcome::Pending => continue,
             DeviceTokenPollOutcome::SlowDown { extra_secs } => {
                 poll_secs = poll_secs.saturating_add(extra_secs.max(1));
                 continue;
             }
             DeviceTokenPollOutcome::AccessDenied => {
-                return Err(ReauthError::Failed(format!("{} 授权被拒绝", kind.display_name())));
+                return Err(ReauthError::Failed(format!(
+                    "{} 授权被拒绝",
+                    kind.display_name()
+                )));
             }
             DeviceTokenPollOutcome::ExpiredToken => return Err(ReauthError::TimedOut),
             DeviceTokenPollOutcome::SsoRequired { sso_url } => {
@@ -1540,7 +1551,10 @@ async fn run_generic_device_flow_login(
                     kind,
                     auth_file_path: Some(saved),
                     detail_zh: format!("{} 原生设备码登录成功", kind.display_name()),
-                    detail_en: format!("{} native Device Flow sign-in completed", kind.display_name()),
+                    detail_en: format!(
+                        "{} native Device Flow sign-in completed",
+                        kind.display_name()
+                    ),
                 });
             }
         }
@@ -1609,7 +1623,11 @@ pub async fn run_interactive_subscription_reauth_in_dir(
             let base = gpui_telegram_client::config::DEFAULT_SERVER_URL.trim_end_matches('/');
             let save_path = isolated_dir
                 .map(|d| d.join("fabushi_oauth.json"))
-                .unwrap_or_else(|| home.join(".config").join("fabushi").join("fabushi_oauth.json"));
+                .unwrap_or_else(|| {
+                    home.join(".config")
+                        .join("fabushi")
+                        .join("fabushi_oauth.json")
+                });
             run_generic_device_flow_login(
                 SubscriptionKind::FabushiCloud,
                 &format!("{base}/oauth/device/code"),
@@ -1627,7 +1645,11 @@ pub async fn run_interactive_subscription_reauth_in_dir(
             let base = OPENCODE_CONSOLE_DEFAULT_URL.trim_end_matches('/');
             let save_path = isolated_dir
                 .map(|d| d.join("opencode_go_oauth.json"))
-                .unwrap_or_else(|| home.join(".config").join("fabushi").join("opencode_go_oauth.json"));
+                .unwrap_or_else(|| {
+                    home.join(".config")
+                        .join("fabushi")
+                        .join("opencode_go_oauth.json")
+                });
             run_generic_device_flow_login(
                 SubscriptionKind::OpenCodeGo,
                 &format!("{base}/oauth/device/code"),

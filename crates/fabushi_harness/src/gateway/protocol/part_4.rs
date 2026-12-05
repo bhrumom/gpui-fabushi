@@ -61,7 +61,11 @@ pub fn parse_chat_completions_response_json(
                 .unwrap_or("{}")
                 .to_string();
             tool_calls.push(UnifiedToolCall {
-                id: if id.is_empty() { format!("call_{idx}") } else { id },
+                id: if id.is_empty() {
+                    format!("call_{idx}")
+                } else {
+                    id
+                },
                 name,
                 arguments,
                 thought_signature: None,
@@ -71,7 +75,10 @@ pub fn parse_chat_completions_response_json(
 
     let usage = if let Some(u) = val.get("usage") {
         let input_tokens = u.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
-        let output_tokens = u.get("completion_tokens").and_then(Value::as_u64).unwrap_or(0);
+        let output_tokens = u
+            .get("completion_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
         let cache_read_tokens = u
             .get("prompt_tokens_details")
             .and_then(|d| d.get("cached_tokens"))
@@ -196,7 +203,11 @@ pub fn parse_responses_response_json(
         model: model.to_string(),
         content,
         reasoning,
-        finish_reason: if tool_calls.is_empty() { "stop".to_string() } else { "tool_calls".to_string() },
+        finish_reason: if tool_calls.is_empty() {
+            "stop".to_string()
+        } else {
+            "tool_calls".to_string()
+        },
         tool_calls,
         usage,
     })
@@ -299,9 +310,14 @@ pub fn parse_anthropic_response_json(
 }
 
 /// Parse a single OpenAI streaming SSE chunk line (e.g. `data: {"choices":[{"delta":{"content":"..."}}]}`).
-pub fn parse_openai_sse_chunk(line_or_json: &str) -> Result<Option<UnifiedStreamChunk>, ProtocolError> {
+pub fn parse_openai_sse_chunk(
+    line_or_json: &str,
+) -> Result<Option<UnifiedStreamChunk>, ProtocolError> {
     let trimmed = line_or_json.trim();
-    let data = trimmed.strip_prefix("data:").map(str::trim).unwrap_or(trimmed);
+    let data = trimmed
+        .strip_prefix("data:")
+        .map(str::trim)
+        .unwrap_or(trimmed);
     if data.is_empty() || data.starts_with(':') || data.starts_with("event:") {
         return Ok(None);
     }
@@ -325,7 +341,12 @@ pub fn parse_openai_sse_chunk(line_or_json: &str) -> Result<Option<UnifiedStream
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .or_else(|| val.get("code").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()))
+            .or_else(|| {
+                val.get("code")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
             .unwrap_or("SSE upstream error");
         return Err(ProtocolError::Upstream(msg.to_string()));
     }
@@ -378,7 +399,11 @@ pub fn parse_openai_sse_chunk(line_or_json: &str) -> Result<Option<UnifiedStream
                 .unwrap_or_default()
                 .to_string();
             tool_calls.push(UnifiedToolCall {
-                id: if id.is_empty() { format!("call_{idx}") } else { id },
+                id: if id.is_empty() {
+                    format!("call_{idx}")
+                } else {
+                    id
+                },
                 name,
                 arguments,
                 thought_signature: None,
@@ -388,7 +413,10 @@ pub fn parse_openai_sse_chunk(line_or_json: &str) -> Result<Option<UnifiedStream
 
     let usage = val.get("usage").map(|u| {
         let input_tokens = u.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
-        let output_tokens = u.get("completion_tokens").and_then(Value::as_u64).unwrap_or(0);
+        let output_tokens = u
+            .get("completion_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
         let cache_read_tokens = u
             .get("prompt_tokens_details")
             .and_then(|d| d.get("cached_tokens"))
@@ -421,7 +449,10 @@ pub fn parse_anthropic_sse_event(
     data: &str,
 ) -> Result<Option<UnifiedStreamChunk>, ProtocolError> {
     let trimmed = data.trim();
-    let json_str = trimmed.strip_prefix("data:").map(str::trim).unwrap_or(trimmed);
+    let json_str = trimmed
+        .strip_prefix("data:")
+        .map(str::trim)
+        .unwrap_or(trimmed);
     if json_str.is_empty() || json_str == "[DONE]" || json_str.starts_with(':') {
         return Ok(None);
     }
@@ -463,7 +494,10 @@ pub fn parse_anthropic_sse_event(
         "error" => unreachable!("handled above"),
         "content_block_delta" => {
             let delta = val.get("delta");
-            let dtype = delta.and_then(|d| d.get("type")).and_then(Value::as_str).unwrap_or("");
+            let dtype = delta
+                .and_then(|d| d.get("type"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
             match dtype {
                 "text_delta" => {
                     let text = delta
@@ -580,79 +614,3 @@ pub fn parse_anthropic_sse_event(
         _ => Ok(None),
     }
 }
-
-/// Parse a Gemini SSE delta line into `UnifiedStreamChunk`.
-pub fn parse_gemini_sse_chunk(
-    line_or_json: &str,
-    call_counter: usize,
-) -> Result<Option<UnifiedStreamChunk>, ProtocolError> {
-    let delta = parse_gemini_sse_data(line_or_json, call_counter)?;
-    let Some(d) = delta else {
-        return Ok(None);
-    };
-    Ok(Some(UnifiedStreamChunk {
-        text_delta: d.text_delta,
-        reasoning_delta: (!d.thinking_delta.is_empty()).then_some(d.thinking_delta),
-        tool_calls: d.tool_calls,
-        finish_reason: d.finish_reason,
-        usage: d.usage,
-    }))
-}
-
-/// Encode a `UnifiedStreamChunk` into an OpenAI-compatible `data: {...}\n\n` SSE line.
-pub fn encode_openai_chat_chunk(
-    chunk_id: &str,
-    model: &str,
-    chunk: &UnifiedStreamChunk,
-) -> String {
-    let mut delta_obj = serde_json::Map::new();
-    if !chunk.text_delta.is_empty() {
-        delta_obj.insert("content".to_string(), json!(chunk.text_delta));
-    }
-    if let Some(ref reason) = chunk.reasoning_delta {
-        delta_obj.insert("reasoning_content".to_string(), json!(reason));
-    }
-    if !chunk.tool_calls.is_empty() {
-        let tcs: Vec<Value> = chunk
-            .tool_calls
-            .iter()
-            .enumerate()
-            .map(|(idx, tc)| {
-                json!({
-                    "index": idx,
-                    "id": tc.id,
-                    "type": "function",
-                    "function": {
-                        "name": tc.name,
-                        "arguments": tc.arguments,
-                    }
-                })
-            })
-            .collect();
-        delta_obj.insert("tool_calls".to_string(), Value::Array(tcs));
-    }
-
-    let payload = json!({
-        "id": chunk_id,
-        "object": "chat.completion.chunk",
-        "model": model,
-        "choices": [{
-            "index": 0,
-            "delta": Value::Object(delta_obj),
-            "finish_reason": chunk.finish_reason,
-        }],
-        "usage": chunk.usage.as_ref().map(|u| json!({
-            "prompt_tokens": u.input_tokens,
-            "completion_tokens": u.output_tokens,
-            "total_tokens": u.total_tokens,
-        }))
-    });
-
-    format!("data: {payload}\n\n")
-}
-
-/// Standard OpenAI SSE terminal sequence.
-pub fn encode_openai_done() -> &'static str {
-    "data: [DONE]\n\n"
-}
-

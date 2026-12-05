@@ -65,8 +65,8 @@ impl CodexTokenManager {
         {
             mgr.client_id = cid;
         }
-        if let Some(url) = non_empty_str(auth.get("token_url"))
-            .or_else(|| non_empty_str(entry.get("token_url")))
+        if let Some(url) =
+            non_empty_str(auth.get("token_url")).or_else(|| non_empty_str(entry.get("token_url")))
         {
             mgr.token_url = url;
         }
@@ -231,8 +231,9 @@ impl CodexTokenManager {
             }
             Err(other) => return Err(other),
         };
-        let expires_at_ms = extract_jwt_exp_ms(&resp.access_token)
-            .unwrap_or_else(|| now_ms.saturating_add(resp.expires_in.max(60).saturating_mul(1_000)));
+        let expires_at_ms = extract_jwt_exp_ms(&resp.access_token).unwrap_or_else(|| {
+            now_ms.saturating_add(resp.expires_in.max(60).saturating_mul(1_000))
+        });
         self.set_cached_token(CachedVertexToken {
             access_token: resp.access_token.clone(),
             expires_at_ms,
@@ -262,10 +263,12 @@ impl CodexTokenManager {
                 body: redact_oauth_error_body(&body),
             });
         }
-        let val: Value = serde_json::from_str(&body)
-            .map_err(|e| TokenRefreshError::Parse(format!("{e}: {}", redact_oauth_error_body(&body))))?;
-        let access_token = non_empty_str(val.get("access_token"))
-            .ok_or_else(|| TokenRefreshError::Parse("Missing access_token in Codex refresh response".to_string()))?;
+        let val: Value = serde_json::from_str(&body).map_err(|e| {
+            TokenRefreshError::Parse(format!("{e}: {}", redact_oauth_error_body(&body)))
+        })?;
+        let access_token = non_empty_str(val.get("access_token")).ok_or_else(|| {
+            TokenRefreshError::Parse("Missing access_token in Codex refresh response".to_string())
+        })?;
         let rotated_rt = non_empty_str(val.get("refresh_token"));
         let rotated_id = non_empty_str(val.get("id_token"));
         if let Some(ref rt) = rotated_rt {
@@ -281,8 +284,12 @@ impl CodexTokenManager {
                 rotated_id.as_deref(),
             );
         }
-        let expires_in = val.get("expires_in").and_then(Value::as_i64).unwrap_or(3600);
-        let token_type = non_empty_str(val.get("token_type")).unwrap_or_else(|| "Bearer".to_string());
+        let expires_in = val
+            .get("expires_in")
+            .and_then(Value::as_i64)
+            .unwrap_or(3600);
+        let token_type =
+            non_empty_str(val.get("token_type")).unwrap_or_else(|| "Bearer".to_string());
         let scope = non_empty_str(val.get("scope"));
         Ok(GoogleOAuthTokenResponse {
             access_token,
@@ -423,7 +430,8 @@ pub fn parse_magpie_logins(raw: &str, now_ms: i64) -> Vec<SubscriptionAccount> {
                 let active = on
                     && (access_token.is_some()
                         && (expires_at_ms.is_none_or(|exp| exp > now_ms)
-                            || non_empty_str(tokens.and_then(|t| t.get("refresh_token"))).is_some()));
+                            || non_empty_str(tokens.and_then(|t| t.get("refresh_token")))
+                                .is_some()));
 
                 accounts.push(SubscriptionAccount {
                     id: format!("magpie_codex:{login_id}"),
@@ -435,13 +443,7 @@ pub fn parse_magpie_logins(raw: &str, now_ms: i64) -> Vec<SubscriptionAccount> {
                     },
                     email: email.or_else(|| {
                         if user.contains('@') {
-                            Some(
-                                user.split('·')
-                                    .next()
-                                    .unwrap_or(&user)
-                                    .trim()
-                                    .to_string(),
-                            )
+                            Some(user.split('·').next().unwrap_or(&user).trim().to_string())
                         } else {
                             None
                         }
@@ -461,8 +463,9 @@ pub fn parse_magpie_logins(raw: &str, now_ms: i64) -> Vec<SubscriptionAccount> {
             "gemini" => {
                 let access_token = non_empty_str(auth.and_then(|a| a.get("access_token")));
                 let refresh_token = non_empty_str(auth.and_then(|a| a.get("refresh_token")));
-                let expires_at_ms =
-                    auth.and_then(|a| a.get("expiry_date")).and_then(Value::as_i64);
+                let expires_at_ms = auth
+                    .and_then(|a| a.get("expiry_date"))
+                    .and_then(Value::as_i64);
                 let active = on
                     && ((access_token.is_some() && expires_at_ms.is_none_or(|exp| exp > now_ms))
                         || refresh_token.is_some());
@@ -622,4 +625,3 @@ pub(super) fn extract_codex_jwt_email(claims: &Value) -> Option<String> {
             )
         })
 }
-

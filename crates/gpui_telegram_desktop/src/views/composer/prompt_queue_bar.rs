@@ -12,7 +12,7 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 use opencode_core::{
     Attempt, Delivery, QueueEffect, QueueEvent, QueueMachine, QueueMutationOp, QueueState,
-    QueuedPrompt, WriteLane, UNDO_DOUBT_SECS,
+    QueuedPrompt, UNDO_DOUBT_SECS, WriteLane,
 };
 
 use crate::theme::TdesktopThemePalette;
@@ -139,7 +139,10 @@ impl PromptQueueBar {
 
     #[inline]
     pub fn is_editing_while_mutating(&self) -> bool {
-        matches!(self.machine.state(), QueueState::EditingWhileMutating { .. })
+        matches!(
+            self.machine.state(),
+            QueueState::EditingWhileMutating { .. }
+        )
     }
 
     #[inline]
@@ -707,7 +710,9 @@ impl PromptQueueBar {
                         .rounded(px(8.0))
                         .bg(row_bg)
                         .overflow_hidden()
-                        .when(is_row_editing, |d| d.border_1().border_color(rgb(pal.accent)))
+                        .when(is_row_editing, |d| {
+                            d.border_1().border_color(rgb(pal.accent))
+                        })
                         .flex()
                         .items_center()
                         .justify_between()
@@ -766,11 +771,7 @@ impl PromptQueueBar {
                                                 MouseButton::Left,
                                                 cx.listener(move |this, _, _, cx| {
                                                     cx.stop_propagation();
-                                                    save_row_cb(
-                                                        this,
-                                                        QueueBarAction::SaveEdit,
-                                                        cx,
-                                                    );
+                                                    save_row_cb(this, QueueBarAction::SaveEdit, cx);
                                                 }),
                                             )
                                             .child(if is_zh { "保存" } else { "Save" }),

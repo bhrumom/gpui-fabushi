@@ -2,10 +2,10 @@
 
 use std::path::Path;
 
+use crate::contracts::limits::AVATAR_IMAGE_LIMITS;
 use image::codecs::webp::WebPEncoder;
 use image::imageops::FilterType;
 use image::{ExtendedColorType, RgbaImage};
-use crate::contracts::limits::AVATAR_IMAGE_LIMITS;
 
 use super::image_normalizer_decode::*;
 
@@ -340,4 +340,3 @@ impl AvatarImageNormalizer {
         Ok(normalized)
     }
 }
-

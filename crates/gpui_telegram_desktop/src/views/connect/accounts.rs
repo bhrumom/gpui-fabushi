@@ -2,11 +2,12 @@
 //! plus Well-Known URL (`/.well-known/opencode`), `magpie://import`, and OpenCode `auth.json`
 //! parsing helpers (`OC-F28`).
 
-use gpui_telegram_client::{CredentialSummaryDto, DeleteCredentialResponse};
 use fabushi_harness::gateway::{
+    ImportedProviderSpec,
     oauth::{normalize_wellknown_origin, parse_legacy_opencode_auth_json},
-    parse_magpie_import_link, ImportedProviderSpec,
+    parse_magpie_import_link,
 };
+use gpui_telegram_client::{CredentialSummaryDto, DeleteCredentialResponse};
 use serde_json::Value;
 
 /// Pure Multi-Account Manager UI state backing the Accounts tab of `ConnectProviderModal`.
@@ -29,13 +30,21 @@ impl MultiAccountState {
     pub fn sync_credentials(&mut self, credentials: Vec<CredentialSummaryDto>) {
         self.credentials = credentials;
         if let Some(ref rid) = self.renaming_credential_id {
-            if !self.credentials.iter().any(|c| c.credential_id == *rid || c.id == *rid) {
+            if !self
+                .credentials
+                .iter()
+                .any(|c| c.credential_id == *rid || c.id == *rid)
+            {
                 self.renaming_credential_id = None;
                 self.rename_draft.clear();
             }
         }
         if let Some(ref pid) = self.pending_remove_credential_id {
-            if !self.credentials.iter().any(|c| c.credential_id == *pid || c.id == *pid) {
+            if !self
+                .credentials
+                .iter()
+                .any(|c| c.credential_id == *pid || c.id == *pid)
+            {
                 self.pending_remove_credential_id = None;
                 self.confirming_remove_is_active = false;
             }
@@ -44,7 +53,10 @@ impl MultiAccountState {
 
     /// Returns credentials filtered by optional `integration_id` (matching canonical provider
     /// family aliases like `codex` <-> `openai`/`chatgpt`), sorted with active first then newest.
-    pub fn accounts_for_integration(&self, integration_id: Option<&str>) -> Vec<&CredentialSummaryDto> {
+    pub fn accounts_for_integration(
+        &self,
+        integration_id: Option<&str>,
+    ) -> Vec<&CredentialSummaryDto> {
         let mut items: Vec<&CredentialSummaryDto> = self
             .credentials
             .iter()
@@ -207,9 +219,11 @@ impl MultiAccountState {
 
         if let Some(ref next_active) = fallback_id {
             for cred in &mut self.credentials {
-                if cred.integration_id.eq_ignore_ascii_case(&resp.integration_id) {
-                    cred.active =
-                        cred.credential_id == *next_active || cred.id == *next_active;
+                if cred
+                    .integration_id
+                    .eq_ignore_ascii_case(&resp.integration_id)
+                {
+                    cred.active = cred.credential_id == *next_active || cred.id == *next_active;
                 }
             }
         }
@@ -262,8 +276,8 @@ pub fn normalize_wellknown_url_input(raw: &str) -> Result<String, String> {
         .or_else(|| trimmed.strip_suffix("/.well-known/fabushi"))
         .unwrap_or(trimmed);
     let normalized = normalize_wellknown_origin(stripped).map_err(|e| e.to_string())?;
-    let parsed = reqwest::Url::parse(&normalized)
-        .map_err(|e| format!("Invalid organization URL: {e}"))?;
+    let parsed =
+        reqwest::Url::parse(&normalized).map_err(|e| format!("Invalid organization URL: {e}"))?;
     if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
         return Err("Only http:// and https:// organization URLs are allowed".to_string());
     }

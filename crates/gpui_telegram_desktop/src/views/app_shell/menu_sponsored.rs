@@ -11,7 +11,10 @@ pub struct MenuSponsored {
 
 impl MenuSponsored {
     pub fn new(message_id: i64, is_premium: bool) -> Self {
-        Self { message_id, is_premium }
+        Self {
+            message_id,
+            is_premium,
+        }
     }
 
     pub fn menu_actions(&self) -> Vec<&'static str> {

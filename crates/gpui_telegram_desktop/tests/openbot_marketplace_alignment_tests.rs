@@ -47,8 +47,14 @@ fn test_mcp_tools_and_schedule_entries_removed_and_content_verticals_moved_to_ma
     assert!(layout.bottom_items.marketplace_visible);
     assert!(layout.bottom_items.help_visible);
     assert!(layout.bottom_items.settings_visible);
-    assert_eq!(AppleSidebarSection::Marketplace.localized_label("zh-CN"), "市场");
-    assert_eq!(AppleSidebarSection::Marketplace.localized_label("en"), "Marketplace");
+    assert_eq!(
+        AppleSidebarSection::Marketplace.localized_label("zh-CN"),
+        "市场"
+    );
+    assert_eq!(
+        AppleSidebarSection::Marketplace.localized_label("en"),
+        "Marketplace"
+    );
 
     let tmp = tempfile::tempdir().expect("tempdir");
     std::fs::write(
@@ -117,7 +123,10 @@ fn test_marketplace_sidebar_separates_connector_apps_from_miniapps_books_and_gam
         key: "X-Key".to_string(),
         value: "val".to_string(),
     };
-    assert_eq!(ws.marketplace.stack.first().cloned(), Some(MarketplaceRoute::Browse));
+    assert_eq!(
+        ws.marketplace.stack.first().cloned(),
+        Some(MarketplaceRoute::Browse)
+    );
 }
 
 #[test]
@@ -130,7 +139,10 @@ fn test_fabushi_marketplace_catalog_exact_266_connectors_29_agents_40_skills_and
 
     let state = MarketplaceHubState::new();
     let groups = state.grouped_apps("zh-CN");
-    let counts: BTreeMap<&str, usize> = groups.iter().map(|(cat, items)| (*cat, items.len())).collect();
+    let counts: BTreeMap<&str, usize> = groups
+        .iter()
+        .map(|(cat, items)| (*cat, items.len()))
+        .collect();
     assert_eq!(counts.get("productivity").copied(), Some(84));
     assert_eq!(counts.get("documents").copied(), Some(8));
     assert_eq!(counts.get("design").copied(), Some(25));
@@ -142,12 +154,7 @@ fn test_fabushi_marketplace_catalog_exact_266_connectors_29_agents_40_skills_and
     assert_eq!(counts.values().sum::<usize>(), 266);
 
     let registry = Arc::new(RwLock::new(McpRegistry::new()));
-    let synced = sync_openbot_marketplace_into_mcp_registry(
-        &registry,
-        None,
-        &BTreeMap::new(),
-        None,
-        None,
-    );
+    let synced =
+        sync_openbot_marketplace_into_mcp_registry(&registry, None, &BTreeMap::new(), None, None);
     assert_eq!(synced, 0);
 }

@@ -21,7 +21,9 @@ use bot_browser::{
     BrowserSessionBackend, BrowserSnapshot, KeyInputEvent, NavigationResult, PointerInputEvent,
     SemanticLocator,
 };
-use gpui::{App, AppContext, Application, ClipboardItem, Entity, Image, ImageFormat as GpuiImageFormat};
+use gpui::{
+    App, AppContext, Application, ClipboardItem, Entity, Image, ImageFormat as GpuiImageFormat,
+};
 use gpui_telegram_agent::hermes::browser_session::BrowserAutomationEvent;
 use gpui_telegram_client::{ClientConfig, TelegramClient};
 use gpui_telegram_desktop::theme::TelegramAssetSource;
@@ -92,7 +94,10 @@ fn test_qr_card_terminal_expiry_and_browser_live_preview_model() {
         status_note: None,
         created_at_ms: 1_700_000_000_000,
     };
-    qr.set_status(AssistCardStatus::Expired, Some("二维码轮询已超时".to_string()));
+    qr.set_status(
+        AssistCardStatus::Expired,
+        Some("二维码轮询已超时".to_string()),
+    );
     match &qr {
         AssistCardPayload::QrLogin {
             countdown_secs,
@@ -172,7 +177,10 @@ fn test_composer_stage_attachments_enter_to_send_and_caption_coupling() {
     std::fs::write(&img2, make_test_png(12, 12, [0x44, 0x55, 0x66, 0xFF])).expect("write img2");
 
     let mut composer = CanonicalComposer::new();
-    assert_eq!(composer.stage_attachments(vec![img1.clone(), img2.clone()]), 2);
+    assert_eq!(
+        composer.stage_attachments(vec![img1.clone(), img2.clone()]),
+        2
+    );
     // Deduplicates existing staged paths
     assert_eq!(composer.stage_attachments(vec![img1.clone()]), 0);
     assert_eq!(composer.editor.attachments.len(), 2);

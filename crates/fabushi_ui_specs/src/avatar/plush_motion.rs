@@ -7,8 +7,10 @@ use crate::contracts::avatar::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::bot_engine_pose::{dot_pulse, SHAPE_MORPH_SEC};
-use super::eyefit_data::{ComposedEyeTransform, ExpressionDef, EyeSpec, GazeAngles, expression_def};
+use super::bot_engine_pose::{SHAPE_MORPH_SEC, dot_pulse};
+use super::eyefit_data::{
+    ComposedEyeTransform, ExpressionDef, EyeSpec, GazeAngles, expression_def,
+};
 use super::plush_tint::*;
 use super::silhouettes::{RAYON, Silhouette, engine_shape_radii};
 
@@ -32,8 +34,7 @@ pub fn lid_mask(
     let short = capsule_half.0.min(capsule_half.1);
     let fringe = LID_FRINGE * 2.0 * short;
     let full = fringe.max(
-        (image_extent.0 - capsule_half.0 + short)
-            .hypot(image_extent.1 - capsule_half.1 + short)
+        (image_extent.0 - capsule_half.0 + short).hypot(image_extent.1 - capsule_half.1 + short)
             - short,
     );
     let margin = fringe + s.powi(8) * (full - fringe);
@@ -94,7 +95,10 @@ pub fn eye_scale_offsets(eyes: &[([f64; 6], f64, f64)], eye_scale: f64) -> Vec<(
     let ax = mx + (max_proj - dist) * ux;
     let ay = my + (max_proj - dist) * uy;
     for (out, &(m, _, _)) in zeros.iter_mut().zip(eyes.iter()) {
-        *out = ((eye_scale - 1.0) * (m[4] - ax), (eye_scale - 1.0) * (m[5] - ay));
+        *out = (
+            (eye_scale - 1.0) * (m[4] - ax),
+            (eye_scale - 1.0) * (m[5] - ay),
+        );
     }
     zeros
 }
@@ -228,8 +232,18 @@ pub fn failed_face(base: &ExpressionDef) -> ExpressionDef {
         gaze: sad.gaze,
         split: base.split,
         eyes: [
-            EyeSpec { w: chosen.w, h, tilt: sad.eyes[0].tilt, open: 1.0 },
-            EyeSpec { w: chosen.w, h, tilt: sad.eyes[1].tilt, open: 1.0 },
+            EyeSpec {
+                w: chosen.w,
+                h,
+                tilt: sad.eyes[0].tilt,
+                open: 1.0,
+            },
+            EyeSpec {
+                w: chosen.w,
+                h,
+                tilt: sad.eyes[1].tilt,
+                open: 1.0,
+            },
         ],
     }
 }
@@ -238,8 +252,16 @@ pub fn failed_symmetric_pads(pads: [PlushPadSpec; 2], base: &ExpressionDef) -> [
     let pick = usize::from(base.eyes[1].w * base.eyes[1].h > base.eyes[0].w * base.eyes[0].h);
     let chosen = pads[pick];
     [
-        PlushPadSpec { dx: pads[0].dx, dy: pads[0].dy, ..chosen },
-        PlushPadSpec { dx: pads[1].dx, dy: pads[1].dy, ..chosen },
+        PlushPadSpec {
+            dx: pads[0].dx,
+            dy: pads[0].dy,
+            ..chosen
+        },
+        PlushPadSpec {
+            dx: pads[1].dx,
+            dy: pads[1].dy,
+            ..chosen
+        },
     ]
 }
 
@@ -253,8 +275,20 @@ pub struct DecorTrack {
 }
 
 impl DecorTrack {
-    pub const OFF: Self = Self { phase: 0.0, at: f64::NEG_INFINITY, from: 0.0, on: false, exit: 1.0 };
-    pub const SHOWN: Self = Self { phase: 0.0, at: f64::NEG_INFINITY, from: 1.0, on: true, exit: 1.0 };
+    pub const OFF: Self = Self {
+        phase: 0.0,
+        at: f64::NEG_INFINITY,
+        from: 0.0,
+        on: false,
+        exit: 1.0,
+    };
+    pub const SHOWN: Self = Self {
+        phase: 0.0,
+        at: f64::NEG_INFINITY,
+        from: 1.0,
+        on: true,
+        exit: 1.0,
+    };
 }
 
 pub fn decor_level(track: DecorTrack, now_sec: f64) -> f64 {
@@ -266,13 +300,22 @@ pub fn decor_level(track: DecorTrack, now_sec: f64) -> f64 {
     }
 }
 
-pub fn toggle_decor(track: DecorTrack, on: bool, now_sec: f64, next_state: PlushState) -> DecorTrack {
+pub fn toggle_decor(
+    track: DecorTrack,
+    on: bool,
+    now_sec: f64,
+    next_state: PlushState,
+) -> DecorTrack {
     if on == track.on {
         return track;
     }
     let level = decor_level(track, now_sec);
     DecorTrack {
-        phase: if on && level < 0.001 { now_sec } else { track.phase },
+        phase: if on && level < 0.001 {
+            now_sec
+        } else {
+            track.phase
+        },
         at: now_sec,
         from: level,
         on,
@@ -613,10 +656,11 @@ impl PadFadeState {
 
     pub(crate) fn progress(self, now_sec: f64) -> f64 {
         if self.from_pads.is_some() {
-            self.start + (1.0 - self.start) * ease_out_quint(clamp01((now_sec - self.at) / SHAPE_MORPH_SEC))
+            self.start
+                + (1.0 - self.start)
+                    * ease_out_quint(clamp01((now_sec - self.at) / SHAPE_MORPH_SEC))
         } else {
             1.0
         }
     }
 }
-

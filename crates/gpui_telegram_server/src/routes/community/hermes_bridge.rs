@@ -12,7 +12,9 @@ use crate::routes::community::bot_dispatch::{
     check_bot_comment_loop_guard_tx, dispatch_comment_bot_effects, dispatch_post_bot_effects,
     post_mention_text,
 };
-use crate::routes::community::lists_search::{ execute_community_search, parse_search_sort, parse_search_tab, };
+use crate::routes::community::lists_search::{
+    execute_community_search, parse_search_sort, parse_search_tab,
+};
 use crate::routes::community::posts::{
     ensure_comment_publicly_interactable_conn, ensure_post_mod_target_allowed_conn,
     ensure_post_publicly_interactable_conn, is_post_publicly_interactable, load_post_detail_conn,
@@ -28,11 +30,11 @@ use crate::ws::GatewayHub;
 use atproto_core::syntax::Did;
 use chrono::Utc;
 use gpui_telegram_agent::hermes::toolsets::PlatformImCaller;
+use gpui_telegram_community::CommunitySearchIndexer;
 use gpui_telegram_community::bot_runtime::BotLoopGuard;
 use gpui_telegram_community::identity::{bot_actor_id, human_actor_id, validate_act_as};
 use gpui_telegram_community::model::extract_entities;
 use gpui_telegram_community::store::ops;
-use gpui_telegram_community::CommunitySearchIndexer;
 use gpui_telegram_core::error::TelegramError;
 use gpui_telegram_core::types::UserId;
 use gpui_telegram_proto::community_contracts::{
@@ -40,8 +42,8 @@ use gpui_telegram_proto::community_contracts::{
     CreatePostRequest, FeedQueryParams, FollowActionResponse, ModActionKind, ModActionRequest,
     PostFormat, PostStatus,
 };
-use rusqlite::{params, OptionalExtension};
-use serde_json::{json, Value};
+use rusqlite::{OptionalExtension, params};
+use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::sync::{Arc, OnceLock, Weak};
 
@@ -56,8 +58,14 @@ pub struct CommunityBridgeContext<'a> {
 fn s_arg<'a>(args: &'a Value, keys: &[&str]) -> Option<&'a str> {
     let obj = args.as_object()?;
     for k in keys {
-        if let Some(s) = obj.get(*k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
-        { return Some(s); }
+        if let Some(s) = obj
+            .get(*k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s);
+        }
     }
     None
 }
@@ -66,8 +74,12 @@ fn i_arg(args: &Value, keys: &[&str]) -> Option<i64> {
     let obj = args.as_object()?;
     for k in keys {
         if let Some(v) = obj.get(*k) {
-            if let Some(n) = v.as_i64() { return Some(n); }
-            if let Some(s) = v.as_str().and_then(|s| s.trim().parse::<i64>().ok()) { return Some(s); }
+            if let Some(n) = v.as_i64() {
+                return Some(n);
+            }
+            if let Some(s) = v.as_str().and_then(|s| s.trim().parse::<i64>().ok()) {
+                return Some(s);
+            }
         }
     }
     None
@@ -75,7 +87,13 @@ fn i_arg(args: &Value, keys: &[&str]) -> Option<i64> {
 
 fn b_arg(args: &Value, keys: &[&str]) -> Option<bool> {
     let obj = args.as_object()?;
-    for k in keys { if let Some(v) = obj.get(*k) { if let Some(b) = v.as_bool() { return Some(b); } } }
+    for k in keys {
+        if let Some(v) = obj.get(*k) {
+            if let Some(b) = v.as_bool() {
+                return Some(b);
+            }
+        }
+    }
     None
 }
 
@@ -95,11 +113,14 @@ pub fn resolve_community_caller_actor(
         }
         let _ = sync_telegram_identities_for_user(db, UserId(uid), now_ms);
         if let Some(act_as) = s_arg(args, &["act_as_actor_id"]) {
-            let target = db.pool().with_reader(|conn| ops::get_actor_conn(conn, act_as, None))
+            let target = db
+                .pool()
+                .with_reader(|conn| ops::get_actor_conn(conn, act_as, None))
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| format!("Requested act_as_actor_id '{act_as}' not found"))?;
             validate_act_as(uid as i64, &target).map_err(|e| e.to_string())?;
-            if let Some(bid) = target.linked_user_id
+            if let Some(bid) = target
+                .linked_user_id
                 .filter(|_| target.actor_kind.is_bot_like() || target.actor_id.starts_with("b:"))
             {
                 if let Ok(Some(bot)) = db.get_bot_by_user_id(bid) {
@@ -111,19 +132,28 @@ pub fn resolve_community_caller_actor(
             return Ok(target);
         }
         let hid = human_actor_id(uid as i64);
-        return db.pool().with_reader(|conn| ops::get_actor_conn(conn, &hid, None)).map_err(|e| e.to_string())?
+        return db
+            .pool()
+            .with_reader(|conn| ops::get_actor_conn(conn, &hid, None))
+            .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("Human community actor '{hid}' was not synced"));
     }
 
     if let Some(bid) = caller.bot_id.filter(|&b| b > 0) {
         let cid = bot_actor_id(bid);
-        if let Some(existing) = db.pool().with_reader(|conn| ops::get_actor_conn(conn, &cid, None))
+        if let Some(existing) = db
+            .pool()
+            .with_reader(|conn| ops::get_actor_conn(conn, &cid, None))
             .map_err(|e| e.to_string())?
-        { return Ok(existing); }
+        {
+            return Ok(existing);
+        }
         if let Some(bot) = db.get_bot_by_user_id(bid).map_err(|e| e.to_string())? {
             return ensure_bot_actor_synced(db, &bot, now_ms).map_err(|e| e.to_string());
         }
-        return Err(format!("Bot caller bot_id={bid} not found in bots_registry or community_actors"));
+        return Err(format!(
+            "Bot caller bot_id={bid} not found in bots_registry or community_actors"
+        ));
     }
 
     if let Some(ref agent_id) = caller.bound_agent_id {
@@ -156,11 +186,15 @@ fn enqueue_mention_updates_fallback(
 
     if let Some(reply_actor_id) = extra_reply_target_actor_id {
         if reply_actor_id != from_actor.actor_id {
-            if let Ok(Some(target)) = db.pool().with_reader(|conn| ops::get_actor_conn(conn, reply_actor_id, None))
+            if let Ok(Some(target)) = db
+                .pool()
+                .with_reader(|conn| ops::get_actor_conn(conn, reply_actor_id, None))
             {
                 if target.actor_kind.is_bot_like() {
                     if let Some(bid) = target.linked_user_id.filter(|&id| id > 0) {
-                        if seen_bot_ids.insert(bid) { targets.push((bid, "community_comment")); }
+                        if seen_bot_ids.insert(bid) {
+                            targets.push((bid, "community_comment"));
+                        }
                     }
                 }
             }
@@ -168,11 +202,15 @@ fn enqueue_mention_updates_fallback(
     }
 
     for mention in entities.mentions {
-        if let Ok(Some(target)) = db.pool().with_reader(|conn| ops::get_actor_conn(conn, &mention, None))
+        if let Ok(Some(target)) = db
+            .pool()
+            .with_reader(|conn| ops::get_actor_conn(conn, &mention, None))
         {
             if target.actor_id != from_actor.actor_id && target.actor_kind.is_bot_like() {
                 if let Some(bid) = target.linked_user_id.filter(|&id| id > 0) {
-                    if seen_bot_ids.insert(bid) { targets.push((bid, "community_mention")); }
+                    if seen_bot_ids.insert(bid) {
+                        targets.push((bid, "community_mention"));
+                    }
                 }
             }
         }
@@ -191,29 +229,51 @@ fn enqueue_mention_updates_fallback(
                 "timestamp_ms": now_ms,
             }
         });
-        if let Ok(s) = serde_json::to_string(&payload) { let _ = db.enqueue_bot_api_update(bid, &s); }
+        if let Ok(s) = serde_json::to_string(&payload) {
+            let _ = db.enqueue_bot_api_update(bid, &s);
+        }
     }
 }
 
-fn build_post_request_from_tool_args(args: &Value, force_quote: bool) -> Result<CreatePostRequest, String> {
-    let mut obj = args.as_object().cloned().ok_or_else(|| "Tool arguments must be a JSON object".to_string())?;
+fn build_post_request_from_tool_args(
+    args: &Value,
+    force_quote: bool,
+) -> Result<CreatePostRequest, String> {
+    let mut obj = args
+        .as_object()
+        .cloned()
+        .ok_or_else(|| "Tool arguments must be a JSON object".to_string())?;
     if !obj.contains_key("community_slug") {
-        if let Some(c) = obj.get("community").cloned() { obj.insert("community_slug".to_string(), c); }
+        if let Some(c) = obj.get("community").cloned() {
+            obj.insert("community_slug".to_string(), c);
+        }
     }
     if force_quote {
         if !obj.contains_key("quoted_post_id") {
-            if let Some(pid) = obj.get("post_id").or_else(|| obj.get("at_uri")).or_else(|| obj.get("quoted_uri"))
+            if let Some(pid) = obj
+                .get("post_id")
+                .or_else(|| obj.get("at_uri"))
+                .or_else(|| obj.get("quoted_uri"))
                 .cloned()
-            { obj.insert("quoted_post_id".to_string(), pid); }
+            {
+                obj.insert("quoted_post_id".to_string(), pid);
+            }
         }
         obj.insert("format".to_string(), json!("quote"));
     }
-    let mut req: CreatePostRequest =
-        serde_json::from_value(Value::Object(obj)).map_err(|e| format!("Invalid post args: {e}"))?;
+    let mut req: CreatePostRequest = serde_json::from_value(Value::Object(obj))
+        .map_err(|e| format!("Invalid post args: {e}"))?;
     if force_quote {
         req.format = PostFormat::Quote;
-        if req.quoted_post_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_none()
-        { return Err("quoted_post_id (or post_id) is required".into()); }
+        if req
+            .quoted_post_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+        {
+            return Err("quoted_post_id (or post_id) is required".into());
+        }
     }
     Ok(req)
 }
@@ -221,14 +281,18 @@ fn build_post_request_from_tool_args(args: &Value, force_quote: bool) -> Result<
 fn resolve_at_uri_to_entity_id(db: &ServerDatabase, raw: &str) -> String {
     if raw.starts_with("at://")
         && let Ok(Some(link)) = db.get_atproto_record_link_by_uri(raw)
-    { return link.entity_id; }
+    {
+        return link.entity_id;
+    }
     raw.to_owned()
 }
 
 fn resolve_did_to_actor_id(db: &ServerDatabase, raw: &str) -> String {
     if raw.starts_with("did:")
         && let Ok(Some(link)) = db.get_atproto_actor_link_by_did(raw)
-    { return link.actor_id; }
+    {
+        return link.actor_id;
+    }
     raw.to_owned()
 }
 
@@ -259,11 +323,17 @@ pub async fn execute_community_im_tool(
                 limit: i_arg(args, &["limit"]).map(|n| n.clamp(1, 50) as usize),
             };
             let req = q.into_feed_request();
-            let resp = ctx.db.pool().with_reader(|conn| {
+            let resp = ctx
+                .db
+                .pool()
+                .with_reader(|conn| {
                     let mut out = ops::get_feed_conn(conn, &actor.actor_id, &req, now_ms)?;
-                    for item in &mut out.items { sanitize_post_embedded_refs_conn(conn, &mut item.post); }
+                    for item in &mut out.items {
+                        sanitize_post_embedded_refs_conn(conn, &mut item.post);
+                    }
                     Ok(out)
-                }).map_err(|e| e.to_string())?;
+                })
+                .map_err(|e| e.to_string())?;
             let mut val = serde_json::to_value(resp).map_err(|e| e.to_string())?;
             enrich_feed_response_value(ctx.db, &mut val);
             Ok(val)
@@ -271,8 +341,12 @@ pub async fn execute_community_im_tool(
         "community_search" => {
             let req = CommunitySearchRequestDto {
                 query: s_arg(args, &["query", "q"]).unwrap_or("").to_string(),
-                tab: s_arg(args, &["tab"]).map(parse_search_tab).unwrap_or_default(),
-                sort: s_arg(args, &["sort"]).map(parse_search_sort).unwrap_or_default(),
+                tab: s_arg(args, &["tab"])
+                    .map(parse_search_tab)
+                    .unwrap_or_default(),
+                sort: s_arg(args, &["sort"])
+                    .map(parse_search_sort)
+                    .unwrap_or_default(),
                 community_slug: s_arg(args, &["community_slug", "community"]).map(str::to_string),
                 author_handle: s_arg(args, &["author_handle", "author"]).map(str::to_string),
                 flair: s_arg(args, &["flair"]).map(str::to_string),
@@ -283,8 +357,9 @@ pub async fn execute_community_im_tool(
                 offset: i_arg(args, &["offset"]).unwrap_or(0).max(0) as usize,
             };
             let idx = ctx.community_search.upgrade();
-            let resp = execute_community_search(ctx.db, idx.as_deref(), Some(&actor.actor_id), &req)
-            .map_err(|e| e.to_string())?;
+            let resp =
+                execute_community_search(ctx.db, idx.as_deref(), Some(&actor.actor_id), &req)
+                    .map_err(|e| e.to_string())?;
             let mut val = serde_json::to_value(resp).map_err(|e| e.to_string())?;
             enrich_search_response_value(ctx.db, &mut val);
             Ok(val)
@@ -293,13 +368,27 @@ pub async fn execute_community_im_tool(
             let raw_post_id = s_arg(args, &["post_id", "at_uri"])
                 .ok_or_else(|| "post_id or at_uri is required".to_string())?;
             let post_id = resolve_at_uri_to_entity_id(ctx.db, raw_post_id);
-            let sort = s_arg(args, &["comment_sort", "sort"]).and_then(CommentSort::parse)
+            let sort = s_arg(args, &["comment_sort", "sort"])
+                .and_then(CommentSort::parse)
                 .unwrap_or(CommentSort::Best);
             let max_depth = i_arg(args, &["max_depth"]).map(|d| d.clamp(1, 32) as u32);
-            let limit = i_arg(args, &["comments_limit", "limit"]).unwrap_or(100).clamp(1, 200) as usize;
-            let resp = ctx.db.pool().with_reader(|conn| {
-                    load_post_detail_conn(conn, &post_id, Some(&actor.actor_id), sort, max_depth, limit)
-                }).map_err(|e| e.to_string())?;
+            let limit = i_arg(args, &["comments_limit", "limit"])
+                .unwrap_or(100)
+                .clamp(1, 200) as usize;
+            let resp = ctx
+                .db
+                .pool()
+                .with_reader(|conn| {
+                    load_post_detail_conn(
+                        conn,
+                        &post_id,
+                        Some(&actor.actor_id),
+                        sort,
+                        max_depth,
+                        limit,
+                    )
+                })
+                .map_err(|e| e.to_string())?;
             let mut val = serde_json::to_value(resp).map_err(|e| e.to_string())?;
             enrich_post_detail_value(ctx.db, &mut val);
             Ok(val)
@@ -319,18 +408,24 @@ pub async fn execute_community_im_tool(
             if let Err(e) = validate_community_media_access_db(ctx.db, &allowed_uids, &media_ids) {
                 return Err(format!("Forbidden: {e}"));
             }
-            let created = ctx.db.pool().with_transaction(|tx| {
+            let created = ctx
+                .db
+                .pool()
+                .with_transaction(|tx| {
                     validate_create_post_references_conn(tx, &req)?;
                     let mut created = ops::create_post_tx(tx, &actor.actor_id, &req, now_ms)?;
                     sanitize_create_post_response_conn(tx, &mut created);
                     Ok(created)
-                }).map_err(|e| e.to_string())?;
+                })
+                .map_err(|e| e.to_string())?;
 
             if created.post.status == PostStatus::Published && !created.post.is_removed {
                 if let Some(idx) = ctx.community_search.upgrade() {
                     let _ = idx.index_post(&created.post);
                     for tp in &created.thread_posts {
-                        if tp.status == PostStatus::Published && !tp.is_removed { let _ = idx.index_post(tp); }
+                        if tp.status == PostStatus::Published && !tp.is_removed {
+                            let _ = idx.index_post(tp);
+                        }
                     }
                     let _ = idx.commit();
                 }
@@ -388,8 +483,8 @@ pub async fn execute_community_im_tool(
                 .ok_or_else(|| "post_id or at_uri is required".to_string())?;
             let post_id = resolve_at_uri_to_entity_id(ctx.db, raw_post_id);
             let body = s_arg(args, &["body"]).ok_or_else(|| "body is required".to_string())?;
-            let parent_comment_id = s_arg(args, &["parent_comment_id"])
-                .map(|s| resolve_at_uri_to_entity_id(ctx.db, s));
+            let parent_comment_id =
+                s_arg(args, &["parent_comment_id"]).map(|s| resolve_at_uri_to_entity_id(ctx.db, s));
             let is_mod_distinguished = b_arg(args, &["is_mod_distinguished"]).unwrap_or(false);
 
             let req = CreateCommentRequest {
@@ -398,32 +493,52 @@ pub async fn execute_community_im_tool(
                 media: Vec::new(),
                 is_mod_distinguished,
             };
-            let (post, created, reply_target_actor_id, tx_now_ms) = ctx.db.pool().with_transaction(|tx| {
-                    let tx_now_ms = Utc::now().timestamp_millis().max(now_ms);
-                    let post = ops::get_post_conn(tx, &post_id, Some(&actor.actor_id))?
-                        .ok_or_else(|| TelegramError::NotFound(format!("Post '{post_id}' not found")))?;
-                    if !is_post_publicly_interactable(&post) {
-                        return Err(TelegramError::NotFound(format!("Post '{post_id}' not found")));
-                    }
-                    check_bot_comment_loop_guard_tx(tx, &actor, &post_id, parent_comment_id.as_deref(), false)?;
-                    let reply_target = if let Some(pid) = parent_comment_id.as_deref() {
-                        tx.query_row(
+            let (post, created, reply_target_actor_id, tx_now_ms) =
+                ctx.db
+                    .pool()
+                    .with_transaction(|tx| {
+                        let tx_now_ms = Utc::now().timestamp_millis().max(now_ms);
+                        let post = ops::get_post_conn(tx, &post_id, Some(&actor.actor_id))?
+                            .ok_or_else(|| {
+                                TelegramError::NotFound(format!("Post '{post_id}' not found"))
+                            })?;
+                        if !is_post_publicly_interactable(&post) {
+                            return Err(TelegramError::NotFound(format!(
+                                "Post '{post_id}' not found"
+                            )));
+                        }
+                        check_bot_comment_loop_guard_tx(
+                            tx,
+                            &actor,
+                            &post_id,
+                            parent_comment_id.as_deref(),
+                            false,
+                        )?;
+                        let reply_target = if let Some(pid) = parent_comment_id.as_deref() {
+                            tx.query_row(
                             "SELECT author_actor_id FROM community_comments WHERE comment_id = ?1",
                             params![pid],
                             |r| r.get::<_, String>(0),
                         ).optional().map_err(|e| TelegramError::Database(e.to_string()))?
-                    } else {
-                        Some(post.author_actor_id.clone())
-                    };
-                    let created =
-                        ops::create_comment_tx(tx, &actor.actor_id, &post_id, &req, tx_now_ms)?;
-                    Ok((post, created, reply_target, tx_now_ms))
-                }).map_err(|e| e.to_string())?;
+                        } else {
+                            Some(post.author_actor_id.clone())
+                        };
+                        let created =
+                            ops::create_comment_tx(tx, &actor.actor_id, &post_id, &req, tx_now_ms)?;
+                        Ok((post, created, reply_target, tx_now_ms))
+                    })
+                    .map_err(|e| e.to_string())?;
 
             if !actor.actor_kind.is_bot_like() {
-                if let Some(guard) = ctx.community_bot_guard.upgrade() { guard.reset_on_human_turn(&post.post_id); }
-                if let Ok(Some(plink)) = ctx.db.get_atproto_record_link_by_entity("post", &post.post_id)
-                { let _ = ctx.db.reset_atproto_bot_thread_hops(&plink.at_uri); }
+                if let Some(guard) = ctx.community_bot_guard.upgrade() {
+                    guard.reset_on_human_turn(&post.post_id);
+                }
+                if let Ok(Some(plink)) = ctx
+                    .db
+                    .get_atproto_record_link_by_entity("post", &post.post_id)
+                {
+                    let _ = ctx.db.reset_atproto_bot_thread_hops(&plink.at_uri);
+                }
             }
             if let Some(state) = ctx.state_weak.get().and_then(|w| w.upgrade()) {
                 let _ = sync_comment_to_pds(&state, &actor, &post, &created.comment).await;
@@ -470,7 +585,8 @@ pub async fn execute_community_im_tool(
             Ok(val)
         }
         "community_vote" => {
-            let dir = i_arg(args, &["direction"]).filter(|&d| (-1..=1).contains(&d))
+            let dir = i_arg(args, &["direction"])
+                .filter(|&d| (-1..=1).contains(&d))
                 .ok_or_else(|| "direction (-1, 0, or 1) is required".to_string())?;
             let (is_comment, raw_target_id) = if let Some(cid) = s_arg(args, &["comment_id"]) {
                 (true, cid)
@@ -484,7 +600,10 @@ pub async fn execute_community_im_tool(
                 return Err("post_id, comment_id, at_uri, or target_id is required".into());
             };
             let target_id = resolve_at_uri_to_entity_id(ctx.db, raw_target_id);
-            let resp = ctx.db.pool().with_transaction(|tx| {
+            let resp = ctx
+                .db
+                .pool()
+                .with_transaction(|tx| {
                     if is_comment {
                         let _ = ensure_comment_publicly_interactable_conn(tx, &target_id)?;
                         ops::vote_comment_tx(tx, &actor.actor_id, &target_id, dir as i8, now_ms)
@@ -492,12 +611,17 @@ pub async fn execute_community_im_tool(
                         let _ = ensure_post_publicly_interactable_conn(tx, &target_id)?;
                         ops::vote_post_tx(tx, &actor.actor_id, &target_id, dir as i8, now_ms)
                     }
-                }).map_err(|e| e.to_string())?;
+                })
+                .map_err(|e| e.to_string())?;
             if !is_comment {
                 if let (Some(idx), Ok(Some(refreshed))) = (
                     ctx.community_search.upgrade(),
-                    ctx.db.pool().with_reader(|conn| ops::get_post_conn(conn, &target_id, None)),
-                ) { sync_post_in_indexer(&idx, &refreshed); }
+                    ctx.db
+                        .pool()
+                        .with_reader(|conn| ops::get_post_conn(conn, &target_id, None)),
+                ) {
+                    sync_post_in_indexer(&idx, &refreshed);
+                }
             }
             if let Some(hub) = ctx.gateway_hub.upgrade() {
                 broadcast_community_event_hub(
@@ -513,10 +637,13 @@ pub async fn execute_community_im_tool(
             serde_json::to_value(resp).map_err(|e| e.to_string())
         }
         "community_mod_action" => {
-            let action = s_arg(args, &["action"]).and_then(ModActionKind::parse)
+            let action = s_arg(args, &["action"])
+                .and_then(ModActionKind::parse)
                 .ok_or_else(|| "Valid moderation action is required".to_string())?;
-            let target_kind = s_arg(args, &["target_kind"]).ok_or_else(|| "target_kind is required".to_string())?
-                .trim().to_ascii_lowercase();
+            let target_kind = s_arg(args, &["target_kind"])
+                .ok_or_else(|| "target_kind is required".to_string())?
+                .trim()
+                .to_ascii_lowercase();
             let raw_target_id = s_arg(args, &["target_id", "at_uri", "actor_did"])
                 .ok_or_else(|| "target_id, at_uri, or actor_did is required".to_string())?;
             let resolved_target_id = if target_kind == "actor" {
@@ -527,12 +654,22 @@ pub async fn execute_community_im_tool(
             let reason = s_arg(args, &["reason"]).map(str::to_string);
 
             let Some(slug) = s_arg(args, &["community_slug", "community"]) else {
-                let state = ctx.state_weak.get().and_then(|w| w.upgrade())
+                let state = ctx
+                    .state_weak
+                    .get()
+                    .and_then(|w| w.upgrade())
                     .ok_or_else(|| "community_slug is required".to_string())?;
-                let is_ozone_mod = ctx.db.get_atproto_actor_link_by_actor_id(&actor.actor_id).ok().flatten()
-                    .and_then(|l| Did::parse(&l.did).ok()).and_then(|did| check_ozone_moderator_for_did(&state, &did))
+                let is_ozone_mod = ctx
+                    .db
+                    .get_atproto_actor_link_by_actor_id(&actor.actor_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|l| Did::parse(&l.did).ok())
+                    .and_then(|did| check_ozone_moderator_for_did(&state, &did))
                     .is_some();
-                if !is_ozone_mod { return Err("Forbidden: caller lacks Ozone moderator privileges".into()); }
+                if !is_ozone_mod {
+                    return Err("Forbidden: caller lacks Ozone moderator privileges".into());
+                }
                 if target_kind == "post" && action == ModActionKind::Remove {
                     let _ = ctx.db.pool().with_transaction(|tx| {
                         tx.execute(
@@ -553,7 +690,8 @@ pub async fn execute_community_im_tool(
                     &target_kind,
                     &resolved_target_id,
                     reason.as_deref(),
-                ).await;
+                )
+                .await;
                 return Ok(json!({
                     "action": action.as_str(),
                     "target_kind": target_kind,
@@ -571,18 +709,31 @@ pub async fn execute_community_im_tool(
                 flair: s_arg(args, &["flair"]).map(str::to_string),
                 queue_item_id: s_arg(args, &["queue_item_id"]).map(str::to_string),
             };
-            let entry = ctx.db.pool().with_transaction(|tx| {
-                    if target_kind == "post" { ensure_post_mod_target_allowed_conn(tx, &req.target_id)?; }
+            let entry = ctx
+                .db
+                .pool()
+                .with_transaction(|tx| {
+                    if target_kind == "post" {
+                        ensure_post_mod_target_allowed_conn(tx, &req.target_id)?;
+                    }
                     ops::apply_mod_action_tx(tx, slug, &actor.actor_id, &req, now_ms)
-                }).map_err(|e| e.to_string())?;
+                })
+                .map_err(|e| e.to_string())?;
             if target_kind == "post" {
                 if let Some(idx) = ctx.community_search.upgrade() {
                     match req.action {
-                        ModActionKind::Remove => { let _ = idx.delete_post(&req.target_id); let _ = idx.commit(); }
+                        ModActionKind::Remove => {
+                            let _ = idx.delete_post(&req.target_id);
+                            let _ = idx.commit();
+                        }
                         ModActionKind::Approve | ModActionKind::SetPostFlair => {
-                            if let Ok(Some(post)) = ctx.db.pool()
+                            if let Ok(Some(post)) = ctx
+                                .db
+                                .pool()
                                 .with_reader(|conn| ops::get_post_conn(conn, &req.target_id, None))
-                            { sync_post_in_indexer(&idx, &post); }
+                            {
+                                sync_post_in_indexer(&idx, &post);
+                            }
                         }
                         _ => {}
                     }
@@ -596,7 +747,8 @@ pub async fn execute_community_im_tool(
                     &target_kind,
                     &req.target_id,
                     req.reason.as_deref(),
-                ).await;
+                )
+                .await;
             }
             if let Some(hub) = ctx.gateway_hub.upgrade() {
                 broadcast_community_event_hub(
@@ -617,31 +769,42 @@ pub async fn execute_community_im_tool(
             serde_json::to_value(entry).map_err(|e| e.to_string())
         }
         "community_follow" => {
-            let raw_target = s_arg(args, &["actor_id", "target_actor_id", "handle", "actor_did"])
-                .ok_or_else(|| "actor_id, target_actor_id, handle, or actor_did is required".to_string())?;
+            let raw_target = s_arg(
+                args,
+                &["actor_id", "target_actor_id", "handle", "actor_did"],
+            )
+            .ok_or_else(|| {
+                "actor_id, target_actor_id, handle, or actor_did is required".to_string()
+            })?;
             let resolved_target = resolve_did_to_actor_id(ctx.db, raw_target);
             let should_follow = match s_arg(args, &["action"]) {
                 Some(a) if a.eq_ignore_ascii_case("unfollow") => false,
                 Some(a) if a.eq_ignore_ascii_case("follow") => true,
                 _ => b_arg(args, &["follow"]).unwrap_or(true),
             };
-            let resp = ctx.db.pool().with_transaction(|tx| {
-                    let target = ops::get_actor_conn(tx, &resolved_target, None)?.ok_or_else(|| {
-                        TelegramError::NotFound(format!("Actor '{raw_target}' not found"))
-                    })?;
+            let resp = ctx
+                .db
+                .pool()
+                .with_transaction(|tx| {
+                    let target =
+                        ops::get_actor_conn(tx, &resolved_target, None)?.ok_or_else(|| {
+                            TelegramError::NotFound(format!("Actor '{raw_target}' not found"))
+                        })?;
                     if should_follow {
                         ops::follow_actor_tx(tx, &actor.actor_id, &target.actor_id, now_ms)?;
                     } else {
                         ops::unfollow_actor_tx(tx, &actor.actor_id, &target.actor_id)?;
                     }
                     let refreshed =
-                        ops::get_actor_conn(tx, &target.actor_id, Some(&actor.actor_id))?.unwrap_or(target);
+                        ops::get_actor_conn(tx, &target.actor_id, Some(&actor.actor_id))?
+                            .unwrap_or(target);
                     Ok(FollowActionResponse {
                         actor_id: refreshed.actor_id,
                         is_following: should_follow,
                         followers_count: refreshed.followers_count,
                     })
-                }).map_err(|e| e.to_string())?;
+                })
+                .map_err(|e| e.to_string())?;
             if let Some(state) = ctx.state_weak.get().and_then(|w| w.upgrade()) {
                 sync_follow_to_pds(&state, &actor, &resp.actor_id, should_follow).await;
             }

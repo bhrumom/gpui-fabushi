@@ -4,8 +4,6 @@
 //! - `packages/ui/src/components/{GlobalSearch.tsx, GlobalSearchPlush.tsx}`
 //! - `packages/ui/src/features/agents/{FirstAgentSetup.tsx, AgentSettingsPanel.tsx, agent-setting-links.ts}`
 
-use gpui::prelude::FluentBuilder;
-use gpui::*;
 use fabushi_ui_specs::contracts::agents::AgentReasoningEffort;
 use fabushi_ui_specs::contracts::avatar::{
     AVATAR_COLOR_CHOICES, AvatarColorChoice, AvatarHue, AvatarMood, AvatarStyle, BloubExpression,
@@ -13,6 +11,8 @@ use fabushi_ui_specs::contracts::avatar::{
 };
 use fabushi_ui_specs::contracts::limits::INPUT_LIMITS;
 use fabushi_ui_specs::contracts::providers::AgentProviderId;
+use gpui::prelude::FluentBuilder;
+use gpui::*;
 use serde::{Deserialize, Serialize};
 
 /// Minimal empty-state avatar controller for Global Search.
@@ -411,11 +411,7 @@ impl GlobalSearchState {
     }
 
     /// Applies remote search results only when `seq` matches the latest in-flight sequence (drops stale responses).
-    pub fn apply_remote_results(
-        &mut self,
-        seq: u64,
-        items: Vec<GlobalSearchResultItem>,
-    ) -> bool {
+    pub fn apply_remote_results(&mut self, seq: u64, items: Vec<GlobalSearchResultItem>) -> bool {
         if seq != self.remote_request_seq {
             self.remote_stale_discarded = self.remote_stale_discarded.saturating_add(1);
             return false;
@@ -535,7 +531,9 @@ impl GlobalSearchState {
     }
 
     /// Groups search results by section, enforcing `ALL_SECTION_LIMIT = 5` on `GlobalSearchTab::All`.
-    pub fn filtered_sections(&self) -> Vec<(GlobalSearchSectionKind, Vec<&GlobalSearchResultItem>)> {
+    pub fn filtered_sections(
+        &self,
+    ) -> Vec<(GlobalSearchSectionKind, Vec<&GlobalSearchResultItem>)> {
         let q = self.query.trim().to_ascii_lowercase();
         let limit = if self.active_tab == GlobalSearchTab::All {
             GLOBAL_SEARCH_ALL_SECTION_LIMIT
@@ -589,7 +587,9 @@ impl GlobalSearchState {
 
     /// Maps the current `GlobalSearchTab` onto the single unified Fabushi [`PaletteScope`].
     pub const fn palette_scope(&self) -> crate::views::openbot::command_palette::PaletteScope {
-        crate::views::openbot::command_palette::PaletteScope::from_global_search_tab(self.active_tab)
+        crate::views::openbot::command_palette::PaletteScope::from_global_search_tab(
+            self.active_tab,
+        )
     }
 
     /// Feeds this search state's live chats, agents, channels, messages, files, and actions
@@ -648,10 +648,7 @@ impl GlobalSearchState {
     /// Cycles the active filter tab forward (`Tab`) or backward (`Shift+Tab`).
     pub fn cycle_tab(&mut self, forward: bool) {
         let all = GlobalSearchTab::ALL;
-        let cur = all
-            .iter()
-            .position(|&t| t == self.active_tab)
-            .unwrap_or(0);
+        let cur = all.iter().position(|&t| t == self.active_tab).unwrap_or(0);
         let next = if forward {
             (cur + 1) % all.len()
         } else {
@@ -706,7 +703,6 @@ impl GlobalSearchState {
     }
 }
 
-
 pub const FIRST_AGENT_FACE_COUNT: usize = 12;
 /// Eye optical scale multiplier for `FirstAgentSetup` face cards (`FACE_CHOICE_EYE_SCALE = 1.25`).
 pub const FACE_CHOICE_EYE_SCALE: f64 = 1.25;
@@ -745,4 +741,3 @@ pub enum FirstAgentSetupMode {
     First,
     Additional,
 }
-

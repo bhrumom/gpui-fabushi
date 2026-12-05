@@ -779,5 +779,3 @@ impl CrewPile {
         self.bodies.iter().all(|b| b.vx.hypot(b.vy) < SETTLE_SPEED)
     }
 }
-
-

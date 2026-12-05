@@ -85,8 +85,7 @@ pub(super) fn scan_grok_dir(dir: &Path) -> Option<SubscriptionAccount> {
     let path = dir.join("session.json");
     let raw = std::fs::read_to_string(&path).ok()?;
     let val = serde_json::from_str::<Value>(&raw).ok()?;
-    let token = non_empty_str(val.get("token"))
-        .or_else(|| non_empty_str(val.get("sso")))?;
+    let token = non_empty_str(val.get("token")).or_else(|| non_empty_str(val.get("sso")))?;
     let email = non_empty_str(val.get("email"));
     Some(SubscriptionAccount {
         id: format!("grok_supergrok:{}", email.as_deref().unwrap_or("default")),
@@ -234,7 +233,10 @@ pub fn is_loopback_server_url(url: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "::1" | "0.0.0.0")
 }
 
-pub(super) fn read_vertex_adc_for_account(acc: &SubscriptionAccount, home: &Path) -> Option<VertexAdcCredentials> {
+pub(super) fn read_vertex_adc_for_account(
+    acc: &SubscriptionAccount,
+    home: &Path,
+) -> Option<VertexAdcCredentials> {
     let mut candidates = Vec::new();
     if !acc.source_path.trim().is_empty() {
         candidates.push(PathBuf::from(&acc.source_path));
@@ -355,7 +357,10 @@ pub(super) fn normalize_sync_display_label(label: &str, kind: SubscriptionKind) 
     trimmed.to_string()
 }
 
-pub(super) fn normalize_sync_plan_label(plan: Option<String>, kind: SubscriptionKind) -> Option<String> {
+pub(super) fn normalize_sync_plan_label(
+    plan: Option<String>,
+    kind: SubscriptionKind,
+) -> Option<String> {
     match plan.as_deref().map(str::trim) {
         Some("vertex_magpie") | Some("vertex_adc") => Some("Vertex ADC".to_string()),
         Some("code_assist") => Some("Code Assist".to_string()),
@@ -367,7 +372,9 @@ pub(super) fn normalize_sync_plan_label(plan: Option<String>, kind: Subscription
     }
 }
 
-pub(super) fn dedup_syncable_items(items: Vec<ClientSubscriptionSyncItem>) -> Vec<ClientSubscriptionSyncItem> {
+pub(super) fn dedup_syncable_items(
+    items: Vec<ClientSubscriptionSyncItem>,
+) -> Vec<ClientSubscriptionSyncItem> {
     let mut out: Vec<ClientSubscriptionSyncItem> = Vec::with_capacity(items.len());
 
     for item in items {
@@ -419,7 +426,9 @@ pub(super) fn dedup_syncable_items(items: Vec<ClientSubscriptionSyncItem>) -> Ve
                         || item.account.id.starts_with("claude_acct:");
                     same_id
                         || same_source
-                        || (same_email && (!both_isolated_or_cross || existing.account.account_id == item.account.account_id))
+                        || (same_email
+                            && (!both_isolated_or_cross
+                                || existing.account.account_id == item.account.account_id))
                 }
                 SubscriptionKind::GeminiCodeAssist => existing
                     .account
@@ -473,7 +482,10 @@ pub(super) fn push_unique_model(out: &mut Vec<String>, raw: &str) {
     }
 }
 
-pub(super) fn read_local_codex_cached_models(home: &Path, codex_home_override: Option<&Path>) -> Vec<String> {
+pub(super) fn read_local_codex_cached_models(
+    home: &Path,
+    codex_home_override: Option<&Path>,
+) -> Vec<String> {
     let codex_dir = codex_home_override
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".codex"));
@@ -490,7 +502,9 @@ pub(super) fn read_local_codex_cached_models(home: &Path, codex_home_override: O
                     if hidden {
                         continue;
                     }
-                    if let Some(slug) = non_empty_str(m.get("slug")).or_else(|| non_empty_str(m.get("id"))) {
+                    if let Some(slug) =
+                        non_empty_str(m.get("slug")).or_else(|| non_empty_str(m.get("id")))
+                    {
                         if !slug.contains('/') && slug != "gpt-reserve" {
                             push_unique_model(&mut out, &slug);
                         }
@@ -504,7 +518,9 @@ pub(super) fn read_local_codex_cached_models(home: &Path, codex_home_override: O
         if let Ok(val) = serde_json::from_str::<Value>(&raw) {
             if let Some(arr) = val.get("models").and_then(Value::as_array) {
                 for m in arr {
-                    if let Some(slug) = non_empty_str(m.get("slug")).or_else(|| non_empty_str(m.get("id"))) {
+                    if let Some(slug) =
+                        non_empty_str(m.get("slug")).or_else(|| non_empty_str(m.get("id")))
+                    {
                         if !slug.contains('/')
                             && slug != "gpt-reserve"
                             && (slug.starts_with("gpt-")
@@ -538,7 +554,9 @@ pub(super) fn read_local_vertex_and_gemini_cached_models(
         if let Ok(val) = serde_json::from_str::<Value>(&raw) {
             if let Some(arr) = val.get("models").and_then(Value::as_array) {
                 for m in arr {
-                    if let Some(slug) = non_empty_str(m.get("slug")).or_else(|| non_empty_str(m.get("id"))) {
+                    if let Some(slug) =
+                        non_empty_str(m.get("slug")).or_else(|| non_empty_str(m.get("id")))
+                    {
                         if let Some(rest) = slug.strip_prefix("google-vertex/") {
                             // Keep direct Google publisher Gemini models that work on
                             // `/publishers/google/models/{model}:generateContent`
@@ -703,4 +721,3 @@ pub fn is_local_proxy_model_alias(model: &str) -> bool {
     let trimmed = model.trim().to_ascii_lowercase();
     trimmed.starts_with("codex/") || trimmed.starts_with("auto/")
 }
-

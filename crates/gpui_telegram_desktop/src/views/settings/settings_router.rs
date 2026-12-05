@@ -9,6 +9,16 @@ use crate::components::ui::TextInputController;
 use crate::theme::{TdesktopThemeMode, TdesktopThemePalette};
 use crate::views::boxes::modal_types::ModalDialogKind;
 use crate::views::settings::sections::{
+    BillingCenterTab, BrowserSettingsSnapshot, SettingsActiveSessionsSections,
+    SettingsAdvancedSections, SettingsAiProvidersSections, SettingsBillingSections,
+    SettingsBlockedPeersSections, SettingsBrowserEvent, SettingsBrowserInputField,
+    SettingsBrowserSections, SettingsBusinessSections, SettingsCallsSections, SettingsChatSections,
+    SettingsComputersSections, SettingsCreditsSections, SettingsFoldersSections,
+    SettingsGlobalTtlSections, SettingsInformationSections, SettingsLocalPasscodeSections,
+    SettingsLocalStorageSections, SettingsMainSections, SettingsNotificationsReactionsSections,
+    SettingsNotificationsSections, SettingsNotificationsTypeSections, SettingsPasskeysSections,
+    SettingsPremiumSections, SettingsPrivacySecuritySections, SettingsShortcutsSections,
+    SettingsWebsitesSections,
     settings_ai_providers::{AiProviderField, SettingsAiProvidersEvent},
     settings_billing::BillingInputField,
     settings_computers::{
@@ -21,17 +31,6 @@ use crate::views::settings::sections::{
     settings_notifications::BadgeCountType,
     settings_notifications_reactions::ReactionsNotifySource,
     settings_privacy_security::SettingsVaultAction,
-    BillingCenterTab, BrowserSettingsSnapshot, SettingsActiveSessionsSections,
-    SettingsAdvancedSections, SettingsAiProvidersSections, SettingsBillingSections,
-    SettingsBlockedPeersSections, SettingsBrowserEvent, SettingsBrowserInputField,
-    SettingsBrowserSections,
-    SettingsBusinessSections, SettingsCallsSections, SettingsChatSections,
-    SettingsComputersSections, SettingsCreditsSections, SettingsFoldersSections,
-    SettingsGlobalTtlSections, SettingsInformationSections, SettingsLocalPasscodeSections,
-    SettingsLocalStorageSections, SettingsMainSections, SettingsNotificationsReactionsSections,
-    SettingsNotificationsSections, SettingsNotificationsTypeSections, SettingsPasskeysSections,
-    SettingsPremiumSections, SettingsPrivacySecuritySections, SettingsShortcutsSections,
-    SettingsWebsitesSections,
 };
 use crate::views::settings::settings_power_saving::SettingsPowerSaving;
 use crate::views::settings::settings_search::SettingsSearch;
@@ -252,7 +251,9 @@ const SETTINGS_NAV_SEARCH_CATALOG: &[SettingsNavSearchRow] = &[
         title_zh: "通用",
         desc_en: "Language, interface scale, chat folders and default AI provider",
         desc_zh: "界面语言、界面缩放、对话分组与默认服务商",
-        keywords: &["general", "overview", "main", "home", "scale", "通用", "常规", "缩放", "主页"],
+        keywords: &[
+            "general", "overview", "main", "home", "scale", "通用", "常规", "缩放", "主页",
+        ],
     },
     SettingsNavSearchRow {
         section: SettingsSectionType::Information,
@@ -260,7 +261,18 @@ const SETTINGS_NAV_SEARCH_CATALOG: &[SettingsNavSearchRow] = &[
         title_zh: "个人资料",
         desc_en: "Name, username, bio, phone number and birthday",
         desc_zh: "姓名、用户名、简介、手机号与生日",
-        keywords: &["profile", "account", "name", "username", "bio", "phone", "姓名", "昵称", "简介", "手机号"],
+        keywords: &[
+            "profile",
+            "account",
+            "name",
+            "username",
+            "bio",
+            "phone",
+            "姓名",
+            "昵称",
+            "简介",
+            "手机号",
+        ],
     },
     SettingsNavSearchRow {
         section: SettingsSectionType::Chat,
@@ -268,7 +280,23 @@ const SETTINGS_NAV_SEARCH_CATALOG: &[SettingsNavSearchRow] = &[
         title_zh: "外观与聊天",
         desc_en: "Theme, dark mode, wallpaper, bubble radius, font size and Enter send",
         desc_zh: "主题、深色模式、壁纸、气泡圆角、字号与回车发送",
-        keywords: &["theme", "dark", "light", "night", "wallpaper", "font", "bubble", "enter", "主题", "深色", "浅色", "夜间", "壁纸", "字体", "聊天"],
+        keywords: &[
+            "theme",
+            "dark",
+            "light",
+            "night",
+            "wallpaper",
+            "font",
+            "bubble",
+            "enter",
+            "主题",
+            "深色",
+            "浅色",
+            "夜间",
+            "壁纸",
+            "字体",
+            "聊天",
+        ],
     },
     SettingsNavSearchRow {
         section: SettingsSectionType::Folders,
@@ -284,7 +312,19 @@ const SETTINGS_NAV_SEARCH_CATALOG: &[SettingsNavSearchRow] = &[
         title_zh: "通知与声音",
         desc_en: "Desktop alerts, sound volume, badges and mute schedules",
         desc_zh: "桌面提醒、提示音、角标计数与免打扰设置",
-        keywords: &["notification", "sound", "alert", "badge", "mute", "quiet", "通知", "声音", "提醒", "角标", "免打扰"],
+        keywords: &[
+            "notification",
+            "sound",
+            "alert",
+            "badge",
+            "mute",
+            "quiet",
+            "通知",
+            "声音",
+            "提醒",
+            "角标",
+            "免打扰",
+        ],
     },
     SettingsNavSearchRow {
         section: SettingsSectionType::NotificationsType,
@@ -292,7 +332,9 @@ const SETTINGS_NAV_SEARCH_CATALOG: &[SettingsNavSearchRow] = &[
         title_zh: "分类通知规则",
         desc_en: "Per-type alerts for private chats, groups and channels",
         desc_zh: "私聊、群组与频道的独立通知规则",
-        keywords: &["private", "groups", "channels", "scope", "私聊", "群组", "频道", "通知"],
+        keywords: &[
+            "private", "groups", "channels", "scope", "私聊", "群组", "频道", "通知",
+        ],
     },
     SettingsNavSearchRow {
         section: SettingsSectionType::NotificationsReactions,
@@ -308,7 +350,20 @@ const SETTINGS_NAV_SEARCH_CATALOG: &[SettingsNavSearchRow] = &[
         title_zh: "音视频通话",
         desc_en: "Microphone, speakers, camera, mic test and peer-to-peer mode",
         desc_zh: "麦克风、扬声器、摄像头、试麦与点对点连接",
-        keywords: &["call", "mic", "microphone", "speaker", "camera", "audio", "video", "p2p", "通话", "麦克风", "扬声器", "摄像头"],
+        keywords: &[
+            "call",
+            "mic",
+            "microphone",
+            "speaker",
+            "camera",
+            "audio",
+            "video",
+            "p2p",
+            "通话",
+            "麦克风",
+            "扬声器",
+            "摄像头",
+        ],
     },
     SettingsNavSearchRow {
         section: SettingsSectionType::Language,
@@ -316,7 +371,19 @@ const SETTINGS_NAV_SEARCH_CATALOG: &[SettingsNavSearchRow] = &[
         title_zh: "界面语言",
         desc_en: "Switch interface display language between Chinese and English",
         desc_zh: "切换简体中文与英文界面显示语言",
-        keywords: &["language", "locale", "chinese", "english", "zh", "en", "translate", "语言", "中文", "英文", "多语言"],
+        keywords: &[
+            "language",
+            "locale",
+            "chinese",
+            "english",
+            "zh",
+            "en",
+            "translate",
+            "语言",
+            "中文",
+            "英文",
+            "多语言",
+        ],
     },
     SettingsNavSearchRow {
         section: SettingsSectionType::PrivacySecurity,
@@ -324,7 +391,18 @@ const SETTINGS_NAV_SEARCH_CATALOG: &[SettingsNavSearchRow] = &[
         title_zh: "隐私与安全",
         desc_en: "Two-step verification, cloud password, recovery key and visibility",
         desc_zh: "两步验证、云密码、恢复密钥与隐私可见范围",
-        keywords: &["privacy", "security", "2fa", "password", "cloud", "recovery", "隐私", "安全", "两步验证", "密码"],
+        keywords: &[
+            "privacy",
+            "security",
+            "2fa",
+            "password",
+            "cloud",
+            "recovery",
+            "隐私",
+            "安全",
+            "两步验证",
+            "密码",
+        ],
     },
     SettingsNavSearchRow {
         section: SettingsSectionType::ActiveSessions,
@@ -332,7 +410,15 @@ const SETTINGS_NAV_SEARCH_CATALOG: &[SettingsNavSearchRow] = &[
         title_zh: "活跃会话与设备",
         desc_en: "Inspect logged-in devices and terminate remote sessions",
         desc_zh: "查看已登录设备并远程下线异常会话",
-        keywords: &["session", "device", "login", "terminate", "设备", "会话", "登录"],
+        keywords: &[
+            "session",
+            "device",
+            "login",
+            "terminate",
+            "设备",
+            "会话",
+            "登录",
+        ],
     },
     SettingsNavSearchRow {
         section: SettingsSectionType::LocalPasscode,
@@ -340,7 +426,15 @@ const SETTINGS_NAV_SEARCH_CATALOG: &[SettingsNavSearchRow] = &[
         title_zh: "本地密码锁",
         desc_en: "Lock desktop client with passcode and idle auto-lock timeout",
         desc_zh: "为桌面端设置锁屏密码与空闲自动锁定",
-        keywords: &["passcode", "lock", "pin", "autolock", "密码锁", "锁屏", "自动锁定"],
+        keywords: &[
+            "passcode",
+            "lock",
+            "pin",
+            "autolock",
+            "密码锁",
+            "锁屏",
+            "自动锁定",
+        ],
     },
     SettingsNavSearchRow {
         section: SettingsSectionType::Passkeys,
@@ -348,7 +442,15 @@ const SETTINGS_NAV_SEARCH_CATALOG: &[SettingsNavSearchRow] = &[
         title_zh: "通行密钥",
         desc_en: "FIDO2, WebAuthn and biometric passwordless sign-in keys",
         desc_zh: "FIDO2、WebAuthn 与生物识别免密登录",
-        keywords: &["passkey", "fido", "webauthn", "biometric", "通行密钥", "生物识别", "指纹"],
+        keywords: &[
+            "passkey",
+            "fido",
+            "webauthn",
+            "biometric",
+            "通行密钥",
+            "生物识别",
+            "指纹",
+        ],
     },
     SettingsNavSearchRow {
         section: SettingsSectionType::BlockedPeers,
@@ -356,7 +458,15 @@ const SETTINGS_NAV_SEARCH_CATALOG: &[SettingsNavSearchRow] = &[
         title_zh: "黑名单",
         desc_en: "Manage blocked contacts, bots and restricted peers",
         desc_zh: "管理已屏蔽的联系人、机器人与黑名单",
-        keywords: &["block", "blocked", "blacklist", "ban", "黑名单", "屏蔽", "拉黑"],
+        keywords: &[
+            "block",
+            "blocked",
+            "blacklist",
+            "ban",
+            "黑名单",
+            "屏蔽",
+            "拉黑",
+        ],
     },
     SettingsNavSearchRow {
         section: SettingsSectionType::GlobalTtl,
@@ -364,7 +474,15 @@ const SETTINGS_NAV_SEARCH_CATALOG: &[SettingsNavSearchRow] = &[
         title_zh: "自动删除消息",
         desc_en: "Default global message self-destruct timer (TTL)",
         desc_zh: "新对话的默认全局消息定时销毁周期",
-        keywords: &["ttl", "autodelete", "auto-delete", "timer", "自动删除", "定时销毁", "阅后即焚"],
+        keywords: &[
+            "ttl",
+            "autodelete",
+            "auto-delete",
+            "timer",
+            "自动删除",
+            "定时销毁",
+            "阅后即焚",
+        ],
     },
     SettingsNavSearchRow {
         section: SettingsSectionType::Websites,
@@ -380,7 +498,25 @@ const SETTINGS_NAV_SEARCH_CATALOG: &[SettingsNavSearchRow] = &[
         title_zh: "AI 模型与供应商",
         desc_en: "Configure OpenAI, Anthropic, Gemini, DeepSeek, Kimi, Ollama & routing",
         desc_zh: "配置模型订阅、API 密钥、脱敏保护与智能路由",
-        keywords: &["ai", "provider", "model", "api", "key", "openai", "claude", "anthropic", "gemini", "deepseek", "kimi", "ollama", "magpie", "供应商", "模型", "密钥", "订阅"],
+        keywords: &[
+            "ai",
+            "provider",
+            "model",
+            "api",
+            "key",
+            "openai",
+            "claude",
+            "anthropic",
+            "gemini",
+            "deepseek",
+            "kimi",
+            "ollama",
+            "magpie",
+            "供应商",
+            "模型",
+            "密钥",
+            "订阅",
+        ],
     },
     SettingsNavSearchRow {
         section: SettingsSectionType::Computers,
@@ -388,7 +524,19 @@ const SETTINGS_NAV_SEARCH_CATALOG: &[SettingsNavSearchRow] = &[
         title_zh: "远程电脑",
         desc_en: "Cloud desktops, remote terminal nodes and remote assist codes",
         desc_zh: "云端主机、远程终端节点与远程协助连接码",
-        keywords: &["computer", "remote", "terminal", "ssh", "cloud", "desktop", "assist", "远程电脑", "云电脑", "终端", "协助"],
+        keywords: &[
+            "computer",
+            "remote",
+            "terminal",
+            "ssh",
+            "cloud",
+            "desktop",
+            "assist",
+            "远程电脑",
+            "云电脑",
+            "终端",
+            "协助",
+        ],
     },
     SettingsNavSearchRow {
         section: SettingsSectionType::Shortcuts,
@@ -396,7 +544,15 @@ const SETTINGS_NAV_SEARCH_CATALOG: &[SettingsNavSearchRow] = &[
         title_zh: "键盘快捷键",
         desc_en: "Customize global hotkeys, navigation and composer bindings",
         desc_zh: "查看与自定义全局热键、导航与输入快捷键",
-        keywords: &["shortcut", "hotkey", "keyboard", "keybind", "快捷键", "热键", "键盘"],
+        keywords: &[
+            "shortcut",
+            "hotkey",
+            "keyboard",
+            "keybind",
+            "快捷键",
+            "热键",
+            "键盘",
+        ],
     },
     SettingsNavSearchRow {
         section: SettingsSectionType::Business,
@@ -404,7 +560,15 @@ const SETTINGS_NAV_SEARCH_CATALOG: &[SettingsNavSearchRow] = &[
         title_zh: "商业版工具",
         desc_en: "Opening hours, away messages, greetings and quick replies",
         desc_zh: "营业时间、离开回复、欢迎语与快捷回复模板",
-        keywords: &["business", "hours", "greeting", "quick reply", "商业", "企业", "快捷回复"],
+        keywords: &[
+            "business",
+            "hours",
+            "greeting",
+            "quick reply",
+            "商业",
+            "企业",
+            "快捷回复",
+        ],
     },
     SettingsNavSearchRow {
         section: SettingsSectionType::Advanced,
@@ -412,7 +576,10 @@ const SETTINGS_NAV_SEARCH_CATALOG: &[SettingsNavSearchRow] = &[
         title_zh: "高级与更新",
         desc_en: "Connection proxy, downloads, data export, hardware acceleration & updates",
         desc_zh: "网络代理、下载目录、数据导出、硬件加速与版本更新",
-        keywords: &["advanced", "proxy", "socks5", "download", "export", "update", "opengl", "高级", "代理", "下载", "导出", "更新"],
+        keywords: &[
+            "advanced", "proxy", "socks5", "download", "export", "update", "opengl", "高级",
+            "代理", "下载", "导出", "更新",
+        ],
     },
     SettingsNavSearchRow {
         section: SettingsSectionType::LocalStorage,
@@ -420,7 +587,9 @@ const SETTINGS_NAV_SEARCH_CATALOG: &[SettingsNavSearchRow] = &[
         title_zh: "本地存储与缓存",
         desc_en: "Inspect disk usage, media cache limits and clear temporary files",
         desc_zh: "查看磁盘占用、媒体缓存上限并一键清理缓存",
-        keywords: &["storage", "cache", "disk", "clear", "cleanup", "存储", "缓存", "磁盘", "清理"],
+        keywords: &[
+            "storage", "cache", "disk", "clear", "cleanup", "存储", "缓存", "磁盘", "清理",
+        ],
     },
     SettingsNavSearchRow {
         section: SettingsSectionType::PowerSaving,
@@ -428,7 +597,16 @@ const SETTINGS_NAV_SEARCH_CATALOG: &[SettingsNavSearchRow] = &[
         title_zh: "省电模式",
         desc_en: "Reduce animations, autoplay videos and sticker motion on battery",
         desc_zh: "低电量时降低动画、视频自动播放与动态贴纸能耗",
-        keywords: &["power", "battery", "animation", "autoplay", "reduced motion", "省电", "电池", "动画"],
+        keywords: &[
+            "power",
+            "battery",
+            "animation",
+            "autoplay",
+            "reduced motion",
+            "省电",
+            "电池",
+            "动画",
+        ],
     },
     SettingsNavSearchRow {
         section: SettingsSectionType::Billing,
@@ -437,12 +615,44 @@ const SETTINGS_NAV_SEARCH_CATALOG: &[SettingsNavSearchRow] = &[
         desc_en: "Fabushi Go plans, prepaid credits, top-ups, invoices, API keys, budgets & redeem codes",
         desc_zh: "Fabushi Go 订阅方案、预充额度、发票收据、API 密钥、月度预算与兑换码",
         keywords: &[
-            "billing", "premium", "subscription", "plans", "go", "go plus", "go teams",
-            "credits", "balance", "wallet", "topup", "top-up", "invoice", "receipt",
-            "api key", "fb_sk", "budget", "redeem", "auto-recharge", "extra usage",
-            "stars", "stripe", "alipay", "wechat",
-            "订阅", "账单", "会员", "高级会员", "额度", "余额", "充值", "钱包",
-            "发票", "收据", "密钥", "预算", "兑换码", "星币",
+            "billing",
+            "premium",
+            "subscription",
+            "plans",
+            "go",
+            "go plus",
+            "go teams",
+            "credits",
+            "balance",
+            "wallet",
+            "topup",
+            "top-up",
+            "invoice",
+            "receipt",
+            "api key",
+            "fb_sk",
+            "budget",
+            "redeem",
+            "auto-recharge",
+            "extra usage",
+            "stars",
+            "stripe",
+            "alipay",
+            "wechat",
+            "订阅",
+            "账单",
+            "会员",
+            "高级会员",
+            "额度",
+            "余额",
+            "充值",
+            "钱包",
+            "发票",
+            "收据",
+            "密钥",
+            "预算",
+            "兑换码",
+            "星币",
         ],
     },
     SettingsNavSearchRow {
@@ -452,9 +662,27 @@ const SETTINGS_NAV_SEARCH_CATALOG: &[SettingsNavSearchRow] = &[
         desc_en: "Built-in Chromium engine, open links in app, search engine, import, site permissions and browsing data",
         desc_zh: "内置 Chromium 引擎、链接打开方式、默认搜索引擎、数据导入、站点权限与浏览数据",
         keywords: &[
-            "browser", "chromium", "cef", "engine", "cookies", "import", "history",
-            "permissions", "search", "links", "cache", "diagnostics",
-            "浏览器", "引擎", "导入", "历史", "权限", "搜索引擎", "链接", "缓存", "诊断",
+            "browser",
+            "chromium",
+            "cef",
+            "engine",
+            "cookies",
+            "import",
+            "history",
+            "permissions",
+            "search",
+            "links",
+            "cache",
+            "diagnostics",
+            "浏览器",
+            "引擎",
+            "导入",
+            "历史",
+            "权限",
+            "搜索引擎",
+            "链接",
+            "缓存",
+            "诊断",
         ],
     },
 ];
@@ -834,13 +1062,15 @@ impl SettingsRouter {
     fn hydrate_calls(prefs: &AppPreferences, sc: &mut SettingsCallsSections) {
         if !prefs.audio_input_device.is_empty() {
             if !sc.available_inputs.contains(&prefs.audio_input_device) {
-                sc.available_inputs.insert(0, prefs.audio_input_device.clone());
+                sc.available_inputs
+                    .insert(0, prefs.audio_input_device.clone());
             }
             sc.input_device = prefs.audio_input_device.clone();
         }
         if !prefs.audio_output_device.is_empty() {
             if !sc.available_outputs.contains(&prefs.audio_output_device) {
-                sc.available_outputs.insert(0, prefs.audio_output_device.clone());
+                sc.available_outputs
+                    .insert(0, prefs.audio_output_device.clone());
             }
             sc.output_device = prefs.audio_output_device.clone();
         }
@@ -892,78 +1122,206 @@ impl SettingsRouter {
 
     /// Lazily materializes `SettingsMainSections`, hydrates preferences, applies theme/locale, and attaches its observer.
     pub fn ensure_main(&mut self, cx: &mut Context<Self>) -> Entity<SettingsMainSections> {
-        lazy_section!(self, cx, settings_main, |_, _| SettingsMainSections::new_live(), Self::hydrate_main, Self::observe_main)
+        lazy_section!(
+            self,
+            cx,
+            settings_main,
+            |_, _| SettingsMainSections::new_live(),
+            Self::hydrate_main,
+            Self::observe_main
+        )
     }
 
     /// Lazily materializes `SettingsInformationSections`, applies theme/locale, and attaches its observer.
-    pub fn ensure_information(&mut self, cx: &mut Context<Self>) -> Entity<SettingsInformationSections> {
-        lazy_section!(self, cx, settings_information, |_, _| SettingsInformationSections::new_live(), Self::observe_information)
+    pub fn ensure_information(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Entity<SettingsInformationSections> {
+        lazy_section!(
+            self,
+            cx,
+            settings_information,
+            |_, _| SettingsInformationSections::new_live(),
+            Self::observe_information
+        )
     }
 
     /// Lazily materializes `SettingsNotificationsSections`, hydrates preferences, applies theme/locale, and attaches its observer.
-    pub fn ensure_notifications(&mut self, cx: &mut Context<Self>) -> Entity<SettingsNotificationsSections> {
-        lazy_section!(self, cx, settings_notifications, |_, _| SettingsNotificationsSections::new_live(), Self::hydrate_notifications, Self::observe_notifications)
+    pub fn ensure_notifications(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Entity<SettingsNotificationsSections> {
+        lazy_section!(
+            self,
+            cx,
+            settings_notifications,
+            |_, _| SettingsNotificationsSections::new_live(),
+            Self::hydrate_notifications,
+            Self::observe_notifications
+        )
     }
 
     /// Lazily materializes `SettingsNotificationsReactionsSections`, applies theme/locale, and attaches its observer.
-    pub fn ensure_notif_reactions(&mut self, cx: &mut Context<Self>) -> Entity<SettingsNotificationsReactionsSections> {
-        lazy_section!(self, cx, settings_notif_reactions, |_, _| SettingsNotificationsReactionsSections::new(), Self::hydrate_notif_reactions, Self::observe_notif_reactions)
+    pub fn ensure_notif_reactions(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Entity<SettingsNotificationsReactionsSections> {
+        lazy_section!(
+            self,
+            cx,
+            settings_notif_reactions,
+            |_, _| SettingsNotificationsReactionsSections::new(),
+            Self::hydrate_notif_reactions,
+            Self::observe_notif_reactions
+        )
     }
 
     /// Lazily materializes `SettingsNotificationsTypeSections`, applies theme/locale, and attaches its observer.
-    pub fn ensure_notif_type(&mut self, cx: &mut Context<Self>) -> Entity<SettingsNotificationsTypeSections> {
-        lazy_section!(self, cx, settings_notif_type, |_, _| SettingsNotificationsTypeSections::new("All Chats"), Self::hydrate_notif_type, Self::observe_notif_type)
+    pub fn ensure_notif_type(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Entity<SettingsNotificationsTypeSections> {
+        lazy_section!(
+            self,
+            cx,
+            settings_notif_type,
+            |_, _| SettingsNotificationsTypeSections::new("All Chats"),
+            Self::hydrate_notif_type,
+            Self::observe_notif_type
+        )
     }
 
     /// Lazily materializes `SettingsPrivacySecuritySections`, hydrates preferences, applies theme/locale, and attaches its observer.
-    pub fn ensure_privacy(&mut self, cx: &mut Context<Self>) -> Entity<SettingsPrivacySecuritySections> {
-        lazy_section!(self, cx, settings_privacy, |_, _| SettingsPrivacySecuritySections::new_live(), Self::hydrate_privacy, Self::observe_privacy)
+    pub fn ensure_privacy(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Entity<SettingsPrivacySecuritySections> {
+        lazy_section!(
+            self,
+            cx,
+            settings_privacy,
+            |_, _| SettingsPrivacySecuritySections::new_live(),
+            Self::hydrate_privacy,
+            Self::observe_privacy
+        )
     }
 
     /// Lazily materializes `SettingsBlockedPeersSections`, applies theme/locale, and attaches its observer.
-    pub fn ensure_blocked_peers(&mut self, cx: &mut Context<Self>) -> Entity<SettingsBlockedPeersSections> {
-        lazy_section!(self, cx, settings_blocked_peers, |_, _| SettingsBlockedPeersSections::new_live(), Self::observe_blocked_peers)
+    pub fn ensure_blocked_peers(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Entity<SettingsBlockedPeersSections> {
+        lazy_section!(
+            self,
+            cx,
+            settings_blocked_peers,
+            |_, _| SettingsBlockedPeersSections::new_live(),
+            Self::observe_blocked_peers
+        )
     }
 
     /// Lazily materializes `SettingsActiveSessionsSections`, applies theme/locale, and attaches its observer.
-    pub fn ensure_active_sessions(&mut self, cx: &mut Context<Self>) -> Entity<SettingsActiveSessionsSections> {
-        lazy_section!(self, cx, settings_active_sessions, |_, _| SettingsActiveSessionsSections::new_live(), Self::observe_active_sessions)
+    pub fn ensure_active_sessions(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Entity<SettingsActiveSessionsSections> {
+        lazy_section!(
+            self,
+            cx,
+            settings_active_sessions,
+            |_, _| SettingsActiveSessionsSections::new_live(),
+            Self::observe_active_sessions
+        )
     }
 
     /// Lazily materializes `SettingsLocalPasscodeSections`, hydrates preferences, applies theme/locale, and attaches its observer.
-    pub fn ensure_local_passcode(&mut self, cx: &mut Context<Self>) -> Entity<SettingsLocalPasscodeSections> {
-        lazy_section!(self, cx, settings_local_passcode, |_, _| SettingsLocalPasscodeSections::new_live(), Self::hydrate_local_passcode, Self::observe_local_passcode)
+    pub fn ensure_local_passcode(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Entity<SettingsLocalPasscodeSections> {
+        lazy_section!(
+            self,
+            cx,
+            settings_local_passcode,
+            |_, _| SettingsLocalPasscodeSections::new_live(),
+            Self::hydrate_local_passcode,
+            Self::observe_local_passcode
+        )
     }
 
     /// Lazily materializes `SettingsPasskeysSections`, applies theme/locale, and attaches its observer.
     pub fn ensure_passkeys(&mut self, cx: &mut Context<Self>) -> Entity<SettingsPasskeysSections> {
-        lazy_section!(self, cx, settings_passkeys, |_, _| SettingsPasskeysSections::new_live(), Self::hydrate_passkeys, Self::observe_passkeys)
+        lazy_section!(
+            self,
+            cx,
+            settings_passkeys,
+            |_, _| SettingsPasskeysSections::new_live(),
+            Self::hydrate_passkeys,
+            Self::observe_passkeys
+        )
     }
 
     /// Lazily materializes `SettingsGlobalTtlSections`, applies theme/locale, and attaches its observer.
-    pub fn ensure_global_ttl(&mut self, cx: &mut Context<Self>) -> Entity<SettingsGlobalTtlSections> {
-        lazy_section!(self, cx, settings_global_ttl, |_, _| SettingsGlobalTtlSections::new_live(), Self::observe_global_ttl)
+    pub fn ensure_global_ttl(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Entity<SettingsGlobalTtlSections> {
+        lazy_section!(
+            self,
+            cx,
+            settings_global_ttl,
+            |_, _| SettingsGlobalTtlSections::new_live(),
+            Self::observe_global_ttl
+        )
     }
 
     /// Lazily materializes `SettingsWebsitesSections`, applies theme/locale, and attaches its observer.
     pub fn ensure_websites(&mut self, cx: &mut Context<Self>) -> Entity<SettingsWebsitesSections> {
-        lazy_section!(self, cx, settings_websites, |_, _| SettingsWebsitesSections::new_live(), Self::hydrate_websites, Self::observe_websites)
+        lazy_section!(
+            self,
+            cx,
+            settings_websites,
+            |_, _| SettingsWebsitesSections::new_live(),
+            Self::hydrate_websites,
+            Self::observe_websites
+        )
     }
 
     /// Lazily materializes `SettingsChatSections`, hydrates preferences, applies theme/locale, and attaches its observer.
     pub fn ensure_chat(&mut self, cx: &mut Context<Self>) -> Entity<SettingsChatSections> {
-        lazy_section!(self, cx, settings_chat, |pal, lang| SettingsChatSections::new_live(pal, lang), Self::hydrate_chat, Self::observe_chat)
+        lazy_section!(
+            self,
+            cx,
+            settings_chat,
+            |pal, lang| SettingsChatSections::new_live(pal, lang),
+            Self::hydrate_chat,
+            Self::observe_chat
+        )
     }
 
     /// Lazily materializes `SettingsFoldersSections`, hydrates preferences, applies theme/locale, and attaches its observer.
     pub fn ensure_folders(&mut self, cx: &mut Context<Self>) -> Entity<SettingsFoldersSections> {
-        lazy_section!(self, cx, settings_folders, |pal, lang| SettingsFoldersSections::new_live(pal, lang), Self::hydrate_folders, Self::observe_folders)
+        lazy_section!(
+            self,
+            cx,
+            settings_folders,
+            |pal, lang| SettingsFoldersSections::new_live(pal, lang),
+            Self::hydrate_folders,
+            Self::observe_folders
+        )
     }
 
     /// Lazily materializes `SettingsAdvancedSections`, hydrates preferences, applies theme/locale, and attaches its observer.
     pub fn ensure_advanced(&mut self, cx: &mut Context<Self>) -> Entity<SettingsAdvancedSections> {
         let was_none = self.settings_advanced.is_none();
-        let ent = lazy_section!(self, cx, settings_advanced, |pal, lang| SettingsAdvancedSections::new_live(pal, lang), Self::hydrate_advanced, Self::observe_advanced);
+        let ent = lazy_section!(
+            self,
+            cx,
+            settings_advanced,
+            |pal, lang| SettingsAdvancedSections::new_live(pal, lang),
+            Self::hydrate_advanced,
+            Self::observe_advanced
+        );
         if was_none {
             if let Some(ref snap) = self.update_snapshot {
                 let snap = snap.clone();
@@ -974,13 +1332,30 @@ impl SettingsRouter {
     }
 
     /// Lazily materializes `SettingsLocalStorageSections`, hydrates preferences, applies theme/locale, and attaches its observer.
-    pub fn ensure_local_storage(&mut self, cx: &mut Context<Self>) -> Entity<SettingsLocalStorageSections> {
-        lazy_section!(self, cx, settings_local_storage, |pal, lang| SettingsLocalStorageSections::new_live(pal, lang), Self::hydrate_local_storage, Self::observe_local_storage)
+    pub fn ensure_local_storage(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Entity<SettingsLocalStorageSections> {
+        lazy_section!(
+            self,
+            cx,
+            settings_local_storage,
+            |pal, lang| SettingsLocalStorageSections::new_live(pal, lang),
+            Self::hydrate_local_storage,
+            Self::observe_local_storage
+        )
     }
 
     /// Lazily materializes `SettingsPowerSaving`, hydrates preferences, applies theme/locale, and attaches its observer.
     pub fn ensure_power_saving(&mut self, cx: &mut Context<Self>) -> Entity<SettingsPowerSaving> {
-        lazy_section!(self, cx, settings_power_saving, |pal, lang| SettingsPowerSaving::new_live(pal, lang), Self::hydrate_power_saving, Self::observe_power_saving)
+        lazy_section!(
+            self,
+            cx,
+            settings_power_saving,
+            |pal, lang| SettingsPowerSaving::new_live(pal, lang),
+            Self::hydrate_power_saving,
+            Self::observe_power_saving
+        )
     }
 
     /// Lazily materializes `SettingsCallsSections`, hydrates preferences, applies theme/locale, and attaches its observer.
@@ -1047,7 +1422,13 @@ impl SettingsRouter {
 
     /// Lazily materializes `SettingsCreditsSections`, applies theme/locale, and attaches its observer.
     pub fn ensure_credits(&mut self, cx: &mut Context<Self>) -> Entity<SettingsCreditsSections> {
-        lazy_section!(self, cx, settings_credits, |pal, lang| SettingsCreditsSections::new_live(pal, lang), Self::observe_credits)
+        lazy_section!(
+            self,
+            cx,
+            settings_credits,
+            |pal, lang| SettingsCreditsSections::new_live(pal, lang),
+            Self::observe_credits
+        )
     }
 
     /// Lazily materializes `SettingsPremiumSections`, applies theme/locale, and attaches its observer.
@@ -1060,12 +1441,28 @@ impl SettingsRouter {
                 .settings_main
                 .as_ref()
                 .is_some_and(|sm| sm.read(cx).profile.is_premium);
-        lazy_section!(self, cx, settings_premium, move |pal, lang| SettingsPremiumSections::new_live(is_premium, pal, lang), Self::observe_premium)
+        lazy_section!(
+            self,
+            cx,
+            settings_premium,
+            move |pal, lang| SettingsPremiumSections::new_live(is_premium, pal, lang),
+            Self::observe_premium
+        )
     }
 
     /// Lazily materializes `SettingsShortcutsSections`, applies theme/locale, and attaches its observer.
-    pub fn ensure_shortcuts(&mut self, cx: &mut Context<Self>) -> Entity<SettingsShortcutsSections> {
-        lazy_section!(self, cx, settings_shortcuts, |pal, lang| SettingsShortcutsSections::new_live(pal, lang), Self::hydrate_shortcuts, Self::observe_shortcuts)
+    pub fn ensure_shortcuts(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Entity<SettingsShortcutsSections> {
+        lazy_section!(
+            self,
+            cx,
+            settings_shortcuts,
+            |pal, lang| SettingsShortcutsSections::new_live(pal, lang),
+            Self::hydrate_shortcuts,
+            Self::observe_shortcuts
+        )
     }
 
     /// Lazily materializes `SettingsBusinessSections`, applies theme/locale, and attaches its observer.
@@ -1082,12 +1479,28 @@ impl SettingsRouter {
                 .settings_main
                 .as_ref()
                 .is_some_and(|sm| sm.read(cx).profile.is_premium);
-        lazy_section!(self, cx, settings_business, move |pal, lang| SettingsBusinessSections::new_live(is_business, pal, lang), Self::hydrate_business, Self::observe_business)
+        lazy_section!(
+            self,
+            cx,
+            settings_business,
+            move |pal, lang| SettingsBusinessSections::new_live(is_business, pal, lang),
+            Self::hydrate_business,
+            Self::observe_business
+        )
     }
 
     /// Lazily materializes `SettingsComputersSections`, applies theme/locale, and attaches its observer.
-    pub fn ensure_computers(&mut self, cx: &mut Context<Self>) -> Entity<SettingsComputersSections> {
-        lazy_section!(self, cx, settings_computers, |pal, lang| SettingsComputersSections::new_live(pal, lang), Self::observe_computers)
+    pub fn ensure_computers(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Entity<SettingsComputersSections> {
+        lazy_section!(
+            self,
+            cx,
+            settings_computers,
+            |pal, lang| SettingsComputersSections::new_live(pal, lang),
+            Self::observe_computers
+        )
     }
 
     /// Lazily materializes `SettingsAiProvidersSections`, applies theme/locale, and attaches its observer.
@@ -1126,7 +1539,13 @@ impl SettingsRouter {
 
     /// Lazily materializes `SettingsSearch`, applies theme/locale, and attaches its observer.
     pub fn ensure_search(&mut self, cx: &mut Context<Self>) -> Entity<SettingsSearch> {
-        lazy_section!(self, cx, settings_search, |pal, lang| SettingsSearch::new_live(pal, lang), Self::observe_search)
+        lazy_section!(
+            self,
+            cx,
+            settings_search,
+            |pal, lang| SettingsSearch::new_live(pal, lang),
+            Self::observe_search
+        )
     }
 
     /// Ranks all 25 settings destinations using OpenBot's 4-tier `rankRows` scoring
@@ -1226,7 +1645,9 @@ impl SettingsRouter {
         self.is_open = true;
         self.nav_search_focused = false;
         self.nav_search_ime_preedit = None;
-        if self.settings_section == SettingsSectionType::Calls && target != SettingsSectionType::Calls {
+        if self.settings_section == SettingsSectionType::Calls
+            && target != SettingsSectionType::Calls
+        {
             self.stop_mic_test_if_active(cx);
         }
         if target != SettingsSectionType::Computers {
@@ -1260,7 +1681,9 @@ impl SettingsRouter {
         self.is_open = true;
         self.nav_search_focused = false;
         self.nav_search_ime_preedit = None;
-        if self.settings_section == SettingsSectionType::Calls && target != SettingsSectionType::Calls {
+        if self.settings_section == SettingsSectionType::Calls
+            && target != SettingsSectionType::Calls
+        {
             self.stop_mic_test_if_active(cx);
         }
         if target != SettingsSectionType::Computers {
@@ -1289,7 +1712,9 @@ impl SettingsRouter {
             return;
         }
         self.is_open = true;
-        if self.settings_section == SettingsSectionType::Calls && target != SettingsSectionType::Calls {
+        if self.settings_section == SettingsSectionType::Calls
+            && target != SettingsSectionType::Calls
+        {
             self.stop_mic_test_if_active(cx);
         }
         if target != SettingsSectionType::Computers {
@@ -1321,7 +1746,9 @@ impl SettingsRouter {
                         vcx.notify();
                         return true;
                     }
-                    if view.page != crate::views::settings::sections::SettingsComputersPage::Overview {
+                    if view.page
+                        != crate::views::settings::sections::SettingsComputersPage::Overview
+                    {
                         view.open_overview();
                         vcx.notify();
                         return true;
@@ -1578,7 +2005,9 @@ impl SettingsRouter {
             SettingsSectionType::PrivacySecurity => self.settings_privacy.as_ref().and_then(|sp| {
                 let r = sp.read(cx);
                 if r.recovery_key_editing {
-                    Some(SettingsActiveInputKey::Privacy(PrivacyEditField::RecoveryKey))
+                    Some(SettingsActiveInputKey::Privacy(
+                        PrivacyEditField::RecoveryKey,
+                    ))
                 } else if r.two_factor_editing {
                     Some(SettingsActiveInputKey::Privacy(
                         PrivacyEditField::TwoFactorPassword,
@@ -2244,22 +2673,20 @@ impl SettingsRouter {
                     return Some(false);
                 }
                 let sas = self.ensure_active_sessions(cx);
-                sas.update(cx, |sas, sas_cx| {
-                    match key {
-                        "backspace" => {
-                            sas.qr_pair_input.pop();
-                            sas_cx.notify();
-                        }
-                        "escape" => {
-                            sas.qr_pair_input_focused = false;
-                            sas_cx.notify();
-                        }
-                        "enter" => {
-                            sas.submit_qr_pair_approval();
-                            sas_cx.notify();
-                        }
-                        _ => {}
+                sas.update(cx, |sas, sas_cx| match key {
+                    "backspace" => {
+                        sas.qr_pair_input.pop();
+                        sas_cx.notify();
                     }
+                    "escape" => {
+                        sas.qr_pair_input_focused = false;
+                        sas_cx.notify();
+                    }
+                    "enter" => {
+                        sas.submit_qr_pair_approval();
+                        sas_cx.notify();
+                    }
+                    _ => {}
                 });
                 true
             }

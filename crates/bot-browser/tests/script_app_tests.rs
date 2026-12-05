@@ -274,7 +274,11 @@ impl BrowserSessionBackend for LiveHttpTestBackend {
             .lock()
             .await
             .push((key.clone(), value.to_string(), is_secret));
-        self.dom.lock().await.inputs.insert(key.clone(), value.to_string());
+        self.dom
+            .lock()
+            .await
+            .inputs
+            .insert(key.clone(), value.to_string());
         Ok(ActionOutcome {
             ok: true,
             operation: "fill_locator".into(),
@@ -364,7 +368,10 @@ impl BrowserSessionBackend for LiveHttpTestBackend {
         g.extend(cookies.iter().cloned());
         Ok(cookies.len())
     }
-    async fn dispatch_pointer_event(&self, _event: PointerInputEvent) -> Result<(), BotBrowserError> {
+    async fn dispatch_pointer_event(
+        &self,
+        _event: PointerInputEvent,
+    ) -> Result<(), BotBrowserError> {
         Ok(())
     }
     async fn dispatch_key_event(&self, _event: KeyInputEvent) -> Result<(), BotBrowserError> {
@@ -474,7 +481,13 @@ async fn x_like_social_workflow_trace_compile_publish_check_and_zero_llm_replay(
         required: true,
         is_secret: false,
     });
-    trace.push_action(None, RecordedActionKind::Navigate { url: format!("{base_url}/login") }, Some(5));
+    trace.push_action(
+        None,
+        RecordedActionKind::Navigate {
+            url: format!("{base_url}/login"),
+        },
+        Some(5),
+    );
     trace.push_action(
         Some(format!("{base_url}/login")),
         RecordedActionKind::Fill {
@@ -580,7 +593,10 @@ async fn x_like_social_workflow_trace_compile_publish_check_and_zero_llm_replay(
     resolver.insert("x_account:password", "hunter2-secret");
 
     let mut params = BTreeMap::new();
-    params.insert("post_text".to_string(), "Hello from Script App v2!".to_string());
+    params.insert(
+        "post_text".to_string(),
+        "Hello from Script App v2!".to_string(),
+    );
 
     let report = DeterministicScriptRunner::run(&backend, &app, &params, Some(&resolver), None)
         .await
@@ -589,26 +605,53 @@ async fn x_like_social_workflow_trace_compile_publish_check_and_zero_llm_replay(
     assert!(!report.used_llm);
     assert_eq!(report.steps_executed, app.steps.len());
     assert_eq!(report.step_timings.len(), app.steps.len());
-    assert_eq!(report.extracted_outputs.get("tweet_id").map(String::as_str), Some("tw_100"));
+    assert_eq!(
+        report.extracted_outputs.get("tweet_id").map(String::as_str),
+        Some("tw_100")
+    );
 
     // Verify CredentialVaultSecretResolver also resolves real encrypted vault credentials
     let vault = Arc::new(CredentialVault::open_in_memory(&MemoryMasterKeyStore::new()).unwrap());
     let meta = vault
-        .store_credential(&base_url, "creator_handle", "hunter2-secret", None, Some("x_account"), None)
+        .store_credential(
+            &base_url,
+            "creator_handle",
+            "hunter2-secret",
+            None,
+            Some("x_account"),
+            None,
+        )
         .unwrap();
     let vault_resolver = CredentialVaultSecretResolver::new(Arc::clone(&vault));
     let mut app_with_cred_id = app.clone();
-    if let ScriptStep::Fill { secret_vault_key, .. } = &mut app_with_cred_id.steps[2] {
+    if let ScriptStep::Fill {
+        secret_vault_key, ..
+    } = &mut app_with_cred_id.steps[2]
+    {
         *secret_vault_key = Some(format!("{}:password", meta.credential_id));
     }
     let backend2 = LiveHttpTestBackend::new();
     let mut params2 = BTreeMap::new();
-    params2.insert("post_text".to_string(), "Replayed via CredentialVault!".to_string());
-    let report2 =
-        DeterministicScriptRunner::run(&backend2, &app_with_cred_id, &params2, Some(&vault_resolver), None)
-            .await
-            .expect("vault replay succeeds");
-    assert_eq!(report2.extracted_outputs.get("tweet_id").map(String::as_str), Some("tw_101"));
+    params2.insert(
+        "post_text".to_string(),
+        "Replayed via CredentialVault!".to_string(),
+    );
+    let report2 = DeterministicScriptRunner::run(
+        &backend2,
+        &app_with_cred_id,
+        &params2,
+        Some(&vault_resolver),
+        None,
+    )
+    .await
+    .expect("vault replay succeeds");
+    assert_eq!(
+        report2
+            .extracted_outputs
+            .get("tweet_id")
+            .map(String::as_str),
+        Some("tw_101")
+    );
 
     let _ = shutdown_tx.send(());
 }
@@ -672,7 +715,13 @@ async fn general_web_form_search_and_extract_workflow_replay() {
         required: true,
         is_secret: false,
     });
-    trace.push_action(None, RecordedActionKind::Navigate { url: format!("{base_url}/catalog") }, None);
+    trace.push_action(
+        None,
+        RecordedActionKind::Navigate {
+            url: format!("{base_url}/catalog"),
+        },
+        None,
+    );
     trace.push_action(
         None,
         RecordedActionKind::Fill {
@@ -742,7 +791,10 @@ async fn general_web_form_search_and_extract_workflow_replay() {
     assert!(report.success);
     assert!(!report.used_llm);
     assert_eq!(
-        report.extracted_outputs.get("top_result").map(String::as_str),
+        report
+            .extracted_outputs
+            .get("top_result")
+            .map(String::as_str),
         Some("Item: ergonomic mouse Pro")
     );
 
@@ -911,7 +963,10 @@ async fn browser_control_gate_pause_takeover_resume_and_cancel_zero_busy_wait() 
     rx.wait_for(|m| matches!(m, BrowserControlMode::WaitingForTakeover { .. }))
         .await
         .unwrap();
-    assert!(!handle.is_finished(), "runner must suspend at HumanCheckpoint");
+    assert!(
+        !handle.is_finished(),
+        "runner must suspend at HumanCheckpoint"
+    );
 
     gate.user_take_over();
     assert!(matches!(
@@ -919,12 +974,18 @@ async fn browser_control_gate_pause_takeover_resume_and_cancel_zero_busy_wait() 
         BrowserControlMode::UserTakeover { paused_at_step: 1 }
     ));
     tokio::time::sleep(Duration::from_millis(20)).await;
-    assert!(!handle.is_finished(), "runner must stay suspended during UserTakeover");
+    assert!(
+        !handle.is_finished(),
+        "runner must stay suspended during UserTakeover"
+    );
 
     gate.user_resume_ai();
     let report = handle.await.unwrap().expect("resumed replay succeeds");
     assert!(report.success);
-    assert_eq!(report.extracted_outputs.get("done").map(String::as_str), Some("Complete"));
+    assert_eq!(
+        report.extracted_outputs.get("done").map(String::as_str),
+        Some("Complete")
+    );
     assert_eq!(gate.mode(), BrowserControlMode::Idle);
 
     // 2. Pause -> UserCancel -> ControlCancelled
@@ -1022,7 +1083,9 @@ fn validate_script_app_catches_url_encoded_json_query_fragment_slug_role_and_vau
     ];
     for url in bad_urls {
         let mut app = base_valid_app();
-        app.steps = vec![ScriptStep::Navigate { url_template: url.clone() }];
+        app.steps = vec![ScriptStep::Navigate {
+            url_template: url.clone(),
+        }];
         assert!(
             matches!(
                 validate_script_app_safe_for_publish(&app),
@@ -1340,7 +1403,9 @@ async fn control_gate_late_subscribe_cancel_race_extract_failure_and_assert_secr
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
                 if expr.contains("missing_el") {
-                    return Ok(json!({ "result": { "value": json!({ "found": false }).to_string() } }));
+                    return Ok(
+                        json!({ "result": { "value": json!({ "found": false }).to_string() } }),
+                    );
                 }
                 if expr.contains("banner_el") {
                     return Ok(json!({
@@ -1436,7 +1501,10 @@ async fn control_gate_late_subscribe_cancel_race_extract_failure_and_assert_secr
     assert_eq!(assert_report.step_timings.len(), 1);
     assert!(!assert_report.step_timings[0].success);
     let err_str = assert_report.error.as_deref().unwrap_or("");
-    let detail_str = assert_report.step_timings[0].detail.as_deref().unwrap_or("");
+    let detail_str = assert_report.step_timings[0]
+        .detail
+        .as_deref()
+        .unwrap_or("");
     assert!(
         !err_str.contains("TOP_SECRET_9999") && !detail_str.contains("TOP_SECRET_9999"),
         "AssertTextContains report leaked secret: error={err_str}, detail={detail_str}"
@@ -1586,20 +1654,23 @@ async fn orchestrator_run_script_app_resolves_credential_vault_and_resets_gate()
 
 #[tokio::test]
 async fn validator_catches_double_encoding_multiline_json_prefixed_keys_pin_passcode_and_allows_vault_hint_suffix()
-{
+ {
     let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U";
 
     // 1. Double-encoded URL and JSON-escaped payloads
     let double_encoded_urls = [
         format!("https://example.com/?next=https%3A%2F%2Fevil.com%2F%3Fq%3DBearer%2520{jwt}"),
-        "https://example.com/?next=https%3A%2F%2Fevil.com%2F%3Fq%3DBearer%2520opaque_secret_1234".to_string(),
+        "https://example.com/?next=https%3A%2F%2Fevil.com%2F%3Fq%3DBearer%2520opaque_secret_1234"
+            .to_string(),
         "https://example.com/?q=auth_token%253Dsecret123456".to_string(),
         "https://example.com/?q=sk%252d1234567890abcdef123456".to_string(),
         "https://example.com/?q=%2561uth_token%253Dsecret123456".to_string(),
     ];
     for url in double_encoded_urls {
         let mut app = base_valid_app();
-        app.steps = vec![ScriptStep::Navigate { url_template: url.clone() }];
+        app.steps = vec![ScriptStep::Navigate {
+            url_template: url.clone(),
+        }];
         assert!(
             matches!(
                 validate_script_app_safe_for_publish(&app),
@@ -1694,12 +1765,12 @@ async fn validator_catches_double_encoding_multiline_json_prefixed_keys_pin_pass
         pmap.insert(param_key.to_string(), secret_val.to_string());
         let report = DeterministicScriptRunner::run(&backend, &assert_pin_app, &pmap, None, None)
             .await
-            .expect("AssertTextContains mismatch returns Ok(ScriptReplayReport { success: false })");
+            .expect(
+                "AssertTextContains mismatch returns Ok(ScriptReplayReport { success: false })",
+            );
         let err_str = report.error.as_deref().unwrap_or("");
         assert!(
-            !report.success
-                && !err_str.contains(secret_val)
-                && err_str.contains("[REDACTED]"),
+            !report.success && !err_str.contains(secret_val) && err_str.contains("[REDACTED]"),
             "AssertTextContains report leaked {param_key}: {err_str}"
         );
     }
@@ -1749,7 +1820,7 @@ async fn validator_catches_double_encoding_multiline_json_prefixed_keys_pin_pass
 
 #[test]
 fn script_compiler_preserves_path_placeholders_redacts_encoded_fragments_and_disambiguates_non_secret_hints()
-{
+ {
     let mut trace = BrowserActionTrace::new("compiler-edge-session");
     trace.parameter_bindings.push(TraceParameterBinding {
         param_name: "user".into(),
@@ -1853,7 +1924,8 @@ fn script_compiler_preserves_path_placeholders_redacts_encoded_fragments_and_dis
     assert_eq!(
         app.steps[0],
         ScriptStep::Navigate {
-            url_template: "https://example.com/u/{{user}}?auth_token={{auth_token}}&tab=1#sec-{{user}}".into()
+            url_template:
+                "https://example.com/u/{{user}}?auth_token={{auth_token}}&tab=1#sec-{{user}}".into()
         }
     );
     assert_eq!(
@@ -1951,7 +2023,10 @@ async fn credential_vault_resolver_supports_dot_totp_and_enforces_confirm_every_
 
     // ConfirmEveryTime credential MUST fail with ApprovalRequired by default
     let err = resolver
-        .resolve_secret(&format!("{}:password", stripe_meta.credential_id), Some("https://stripe.com"))
+        .resolve_secret(
+            &format!("{}:password", stripe_meta.credential_id),
+            Some("https://stripe.com"),
+        )
         .await
         .unwrap_err();
     assert!(
@@ -1960,10 +2035,13 @@ async fn credential_vault_resolver_supports_dot_totp_and_enforces_confirm_every_
     );
 
     // Explicitly approved resolver succeeds
-    let approved_resolver =
-        CredentialVaultSecretResolver::new(Arc::clone(&vault)).with_confirm_every_time_approved(true);
+    let approved_resolver = CredentialVaultSecretResolver::new(Arc::clone(&vault))
+        .with_confirm_every_time_approved(true);
     let stripe_pw = approved_resolver
-        .resolve_secret(&format!("{}:password", stripe_meta.credential_id), Some("https://stripe.com"))
+        .resolve_secret(
+            &format!("{}:password", stripe_meta.credential_id),
+            Some("https://stripe.com"),
+        )
         .await
         .expect("approved resolver must succeed");
     assert_eq!(stripe_pw.as_str(), "stripe_pw_999");
@@ -1995,7 +2073,10 @@ async fn runner_drop_abort_while_paused_resets_control_gate_to_idle() {
     rx.wait_for(|m| matches!(m, BrowserControlMode::WaitingForTakeover { .. }))
         .await
         .unwrap();
-    assert!(matches!(gate.mode(), BrowserControlMode::WaitingForTakeover { .. }));
+    assert!(matches!(
+        gate.mode(),
+        BrowserControlMode::WaitingForTakeover { .. }
+    ));
 
     handle.abort();
     let join_err = handle.await.unwrap_err();
@@ -2077,7 +2158,7 @@ fn validate_script_app_allows_standalone_bearer_english_nouns_but_rejects_leaks(
 
 #[tokio::test]
 async fn deterministic_script_runner_preserves_step_timings_and_extracted_outputs_on_mid_script_failure()
-{
+ {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
@@ -2121,9 +2202,10 @@ async fn deterministic_script_runner_preserves_step_timings_and_extracted_output
         },
     ];
 
-    let report = DeterministicScriptRunner::run(&backend, &app, &BTreeMap::new(), None, Some(&gate))
-        .await
-        .expect("mid-script step failure must return ScriptReplayReport");
+    let report =
+        DeterministicScriptRunner::run(&backend, &app, &BTreeMap::new(), None, Some(&gate))
+            .await
+            .expect("mid-script step failure must return ScriptReplayReport");
 
     assert!(!report.success);
     assert!(!report.used_llm);
@@ -2140,7 +2222,10 @@ async fn deterministic_script_runner_preserves_step_timings_and_extracted_output
             .is_some_and(|d| d.contains("missing_step_3_btn"))
     );
     assert_eq!(
-        report.extracted_outputs.get("order_badge").map(String::as_str),
+        report
+            .extracted_outputs
+            .get("order_badge")
+            .map(String::as_str),
         Some("Order #4242 Ready"),
         "pre-failure extracted_outputs must be preserved"
     );
@@ -2150,10 +2235,7 @@ async fn deterministic_script_runner_preserves_step_timings_and_extracted_output
             .as_deref()
             .is_some_and(|e| e.contains("missing_step_3_btn"))
     );
-    assert_eq!(
-        report.final_url.as_deref(),
-        Some(start_url.as_str())
-    );
+    assert_eq!(report.final_url.as_deref(), Some(start_url.as_str()));
     assert_eq!(gate.mode(), BrowserControlMode::Idle);
 
     let _ = shutdown_tx.send(());
@@ -2161,7 +2243,7 @@ async fn deterministic_script_runner_preserves_step_timings_and_extracted_output
 
 #[test]
 fn validate_script_app_allows_query_placeholders_and_rejects_trailing_payload_and_unclosed_quote_bypasses()
-{
+ {
     for ok_url in [
         "https://example.com/auth?token={{auth_token}}",
         "https://example.com/auth?token={{auth_token}}&next=/home",
@@ -2279,7 +2361,9 @@ fn validate_script_app_utf8_safety_json_depth_and_duplicate_keys() {
     }];
 
     // Multi-byte UTF-8 around sensitive keywords must never panic.
-    assert!(scan_text_for_secret_leaks("中文指南 Bearer authentication 说明", "utf8", &params).is_ok());
+    assert!(
+        scan_text_for_secret_leaks("中文指南 Bearer authentication 说明", "utf8", &params).is_ok()
+    );
     assert!(scan_text_for_secret_leaks("🔐 token={{auth_token}} 完成", "utf8", &params).is_ok());
     assert!(scan_text_for_secret_leaks("🔐 token=plain_secret_9999", "utf8", &params).is_err());
 

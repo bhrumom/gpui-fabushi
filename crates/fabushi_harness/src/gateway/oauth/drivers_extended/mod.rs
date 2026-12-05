@@ -9,10 +9,10 @@ use crate::gateway::oauth::flows::{
     IntegrationInfo, OAuthMode, PkceChallenge,
 };
 use crate::gateway::subscriptions::extract_jwt_exp_ms;
-use base64::engine::general_purpose::STANDARD as B64_STD;
 use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64_STD;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::time::Duration;
 use url::Url;
@@ -196,7 +196,9 @@ pub fn extended_builtin_integrations() -> Vec<IntegrationInfo> {
         IntegrationInfo {
             id: "xai".to_string(),
             name: "xAI SuperGrok".to_string(),
-            description: Some("Link SuperGrok subscription via RFC 8628 device flow or xAI API key".to_string()),
+            description: Some(
+                "Link SuperGrok subscription via RFC 8628 device flow or xAI API key".to_string(),
+            ),
             popular: false,
             methods: vec![
                 ConnectMethod {
@@ -238,7 +240,9 @@ pub fn extended_builtin_integrations() -> Vec<IntegrationInfo> {
         IntegrationInfo {
             id: "gitlab".to_string(),
             name: "GitLab Duo".to_string(),
-            description: Some("GitLab Duo PKCE OAuth with self-managed instance support".to_string()),
+            description: Some(
+                "GitLab Duo PKCE OAuth with self-managed instance support".to_string(),
+            ),
             popular: false,
             methods: vec![ConnectMethod {
                 id: "pkce".to_string(),
@@ -250,7 +254,9 @@ pub fn extended_builtin_integrations() -> Vec<IntegrationInfo> {
                 fields: vec![FormField {
                     id: "instanceUrl".to_string(),
                     label: "GitLab Instance URL".to_string(),
-                    description: Some("Leave default for gitlab.com or enter self-managed host".to_string()),
+                    description: Some(
+                        "Leave default for gitlab.com or enter self-managed host".to_string(),
+                    ),
                     field_type: FormFieldType::Text,
                     required: true,
                     hidden: false,
@@ -340,7 +346,9 @@ pub fn extended_builtin_integrations() -> Vec<IntegrationInfo> {
         IntegrationInfo {
             id: "digitalocean".to_string(),
             name: "DigitalOcean Gradient AI".to_string(),
-            description: Some("DigitalOcean implicit OAuth fragment bootstrap or API key".to_string()),
+            description: Some(
+                "DigitalOcean implicit OAuth fragment bootstrap or API key".to_string(),
+            ),
             popular: false,
             methods: vec![
                 ConnectMethod {
@@ -371,7 +379,9 @@ pub fn extended_builtin_integrations() -> Vec<IntegrationInfo> {
         IntegrationInfo {
             id: "snowflake-cortex".to_string(),
             name: "Snowflake Cortex".to_string(),
-            description: Some("Snowflake external browser PKCE with account & role form".to_string()),
+            description: Some(
+                "Snowflake external browser PKCE with account & role form".to_string(),
+            ),
             popular: false,
             methods: vec![ConnectMethod {
                 id: "browser".to_string(),
@@ -384,7 +394,9 @@ pub fn extended_builtin_integrations() -> Vec<IntegrationInfo> {
                     FormField {
                         id: "account".to_string(),
                         label: "Snowflake Account".to_string(),
-                        description: Some("Account identifier (e.g. xy12345.us-east-1)".to_string()),
+                        description: Some(
+                            "Account identifier (e.g. xy12345.us-east-1)".to_string(),
+                        ),
                         field_type: FormFieldType::Text,
                         required: true,
                         hidden: false,
@@ -682,7 +694,6 @@ async fn probe_single_local_runtime(
         tools_enabled_default,
     }
 }
-
 
 mod part_2;
 pub use part_2::*;

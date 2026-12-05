@@ -11,8 +11,8 @@ use crate::routes::community::bot_dispatch::{
     filter_eligible_bots_for_community_conn, generate_bot_reply_text,
 };
 use crate::routes::community::{
-    broadcast_community_event, collect_post_media_ids, delete_post_in_search, map_community_err,
-    sync_post_in_search, validate_community_media_access_for_auth, ActorAuth,
+    ActorAuth, broadcast_community_event, collect_post_media_ids, delete_post_in_search,
+    map_community_err, sync_post_in_search, validate_community_media_access_for_auth,
 };
 use crate::routes::err_resp;
 use crate::server::AppState;
@@ -26,13 +26,13 @@ use gpui_telegram_community::store::ops;
 use gpui_telegram_community::thread::ThreadAssembler;
 use gpui_telegram_core::error::TelegramError;
 use gpui_telegram_proto::community_contracts::{
-    ActorKind, AwardResponse, BookmarkRequest, BotAutonomyMode, CommentSort, CommunityActorDto,
-    CommunityMemberRole, CommunityPostDto, CommunityPollVoteRequest, CommentsQueryParams,
+    ActorKind, AwardResponse, BookmarkRequest, BotAutonomyMode, CommentSort, CommentsQueryParams,
+    CommunityActorDto, CommunityMemberRole, CommunityPollVoteRequest, CommunityPostDto,
     CreateCommentRequest, CreatePostRequest, CreatePostResponse, DeleteEntityResponse,
     GiveAwardRequest, PostDetailResponse, PostStatus, RepostRequest, SummonBotRequest,
     SummonBotResponse, UpdatePostRequest, VoteRequest,
 };
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::json;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -43,16 +43,25 @@ pub fn is_post_visible_to_viewer_conn(
     post: &CommunityPostDto,
     viewer_actor_id: Option<&str>,
 ) -> bool {
-    if post.status == PostStatus::Deleted { return false; }
+    if post.status == PostStatus::Deleted {
+        return false;
+    }
     let is_author = viewer_actor_id.is_some_and(|v| v == post.author_actor_id);
-    if matches!(post.status, PostStatus::Draft | PostStatus::Scheduled) && !is_author { return false; }
+    if matches!(post.status, PostStatus::Draft | PostStatus::Scheduled) && !is_author {
+        return false;
+    }
     if post.is_removed && !is_author {
         let is_mod = match (post.community_id.as_deref(), viewer_actor_id) {
-            (Some(cid), Some(vid)) => ops::get_community_conn(conn, cid, Some(vid)).ok().flatten()
-                .and_then(|c| c.viewer_role).is_some_and(CommunityMemberRole::is_moderator),
+            (Some(cid), Some(vid)) => ops::get_community_conn(conn, cid, Some(vid))
+                .ok()
+                .flatten()
+                .and_then(|c| c.viewer_role)
+                .is_some_and(CommunityMemberRole::is_moderator),
             _ => false,
         };
-        if !is_mod { return false; }
+        if !is_mod {
+            return false;
+        }
     }
     true
 }
@@ -69,26 +78,45 @@ pub fn ensure_post_publicly_interactable_conn(
     conn: &Connection,
     post_id: &str,
 ) -> Result<Option<String>, TelegramError> {
-    let row: Option<(String, i64, Option<String>)> = conn.query_row(
+    let row: Option<(String, i64, Option<String>)> = conn
+        .query_row(
             "SELECT status, is_removed, community_id FROM community_posts WHERE post_id = ?1",
             params![post_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        ).optional().map_err(|e| TelegramError::Database(e.to_string()))?;
+        )
+        .optional()
+        .map_err(|e| TelegramError::Database(e.to_string()))?;
     let Some((status_str, is_removed, comm_id)) = row else {
-        return Err(TelegramError::NotFound(format!("Post '{post_id}' not found")));
+        return Err(TelegramError::NotFound(format!(
+            "Post '{post_id}' not found"
+        )));
     };
     let status = PostStatus::parse(&status_str).unwrap_or(PostStatus::Deleted);
     if status != PostStatus::Published || is_removed != 0 {
-        return Err(TelegramError::NotFound(format!("Post '{post_id}' not found")));
+        return Err(TelegramError::NotFound(format!(
+            "Post '{post_id}' not found"
+        )));
     }
     Ok(comm_id)
 }
 
 /// Rejects any `quoted_post_id`, `reposted_post_id`, or `crosspost_of_id` targeting a non-public post.
-pub fn validate_create_post_references_conn(conn: &Connection, req: &CreatePostRequest) -> Result<(), TelegramError> {
-    for raw_ref in [req.quoted_post_id.as_deref(), req.reposted_post_id.as_deref(), req.crosspost_of_id.as_deref()]
-    .into_iter().flatten()
-    { if !raw_ref.trim().is_empty() { ensure_post_publicly_interactable_conn(conn, raw_ref)?; } }
+pub fn validate_create_post_references_conn(
+    conn: &Connection,
+    req: &CreatePostRequest,
+) -> Result<(), TelegramError> {
+    for raw_ref in [
+        req.quoted_post_id.as_deref(),
+        req.reposted_post_id.as_deref(),
+        req.crosspost_of_id.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !raw_ref.trim().is_empty() {
+            ensure_post_publicly_interactable_conn(conn, raw_ref)?;
+        }
+    }
     Ok(())
 }
 
@@ -98,20 +126,36 @@ pub fn ensure_comment_publicly_interactable_conn(
     conn: &Connection,
     comment_id: &str,
 ) -> Result<(String, Option<String>), TelegramError> {
-    let row: Option<(String, i64, i64, String, i64, Option<String>)> = conn.query_row(
+    let row: Option<(String, i64, i64, String, i64, Option<String>)> = conn
+        .query_row(
             "SELECT c.post_id, c.is_deleted, c.is_removed, p.status, p.is_removed, p.community_id
              FROM community_comments c
              JOIN community_posts p ON p.post_id = c.post_id
              WHERE c.comment_id = ?1",
             params![comment_id],
-            |r| { Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?,)) },
-        ).optional().map_err(|e| TelegramError::Database(e.to_string()))?;
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| TelegramError::Database(e.to_string()))?;
     let Some((post_id, c_del, c_rem, p_status_str, p_rem, comm_id)) = row else {
-        return Err(TelegramError::NotFound(format!("Comment '{comment_id}' not found")));
+        return Err(TelegramError::NotFound(format!(
+            "Comment '{comment_id}' not found"
+        )));
     };
     let p_status = PostStatus::parse(&p_status_str).unwrap_or(PostStatus::Deleted);
     if c_del != 0 || c_rem != 0 || p_status != PostStatus::Published || p_rem != 0 {
-        return Err(TelegramError::NotFound(format!("Comment '{comment_id}' not found")));
+        return Err(TelegramError::NotFound(format!(
+            "Comment '{comment_id}' not found"
+        )));
     }
     Ok((post_id, comm_id))
 }
@@ -119,40 +163,69 @@ pub fn ensure_comment_publicly_interactable_conn(
 /// Strips embedded quote/repost/crosspost summaries if the referenced post was later deleted/removed/unpublished.
 pub fn sanitize_post_embedded_refs_conn(conn: &Connection, post: &mut CommunityPostDto) {
     if post.quoted_post.is_some() {
-        let keep = post.quoted_post_id.as_deref().or_else(|| post.quoted_post.as_ref().map(|e| e.post_id.as_str()))
+        let keep = post
+            .quoted_post_id
+            .as_deref()
+            .or_else(|| post.quoted_post.as_ref().map(|e| e.post_id.as_str()))
             .is_some_and(|qid| ensure_post_publicly_interactable_conn(conn, qid).is_ok());
-        if !keep { post.quoted_post = None; }
+        if !keep {
+            post.quoted_post = None;
+        }
     }
     if post.reposted_post.is_some() {
-        let keep = post.reposted_post_id.as_deref()
+        let keep = post
+            .reposted_post_id
+            .as_deref()
             .or_else(|| post.reposted_post.as_ref().map(|e| e.post_id.as_str()))
             .is_some_and(|rid| ensure_post_publicly_interactable_conn(conn, rid).is_ok());
-        if !keep { post.reposted_post = None; }
+        if !keep {
+            post.reposted_post = None;
+        }
     }
     if post.crosspost_origin.is_some() {
-        let keep = post.crosspost_of_id.as_deref()
+        let keep = post
+            .crosspost_of_id
+            .as_deref()
             .or_else(|| post.crosspost_origin.as_ref().map(|e| e.post_id.as_str()))
             .is_some_and(|xid| ensure_post_publicly_interactable_conn(conn, xid).is_ok());
-        if !keep { post.crosspost_origin = None; }
+        if !keep {
+            post.crosspost_origin = None;
+        }
     }
 }
 
 /// Sanitizes embedded post references across a root created post and all thread parts.
 pub fn sanitize_create_post_response_conn(conn: &Connection, resp: &mut CreatePostResponse) {
     sanitize_post_embedded_refs_conn(conn, &mut resp.post);
-    for tp in &mut resp.thread_posts { sanitize_post_embedded_refs_conn(conn, tp); }
+    for tp in &mut resp.thread_posts {
+        sanitize_post_embedded_refs_conn(conn, tp);
+    }
 }
 
 /// Blocks mod actions (`Pin`, `Approve`, `SetPostFlair`, etc.) on Draft/Scheduled/Deleted posts
 /// while STILL allowing `Published` posts with `is_removed = 1` (so mods can `Approve` removed posts).
-pub fn ensure_post_mod_target_allowed_conn(conn: &Connection, post_id: &str) -> Result<(), TelegramError> {
+pub fn ensure_post_mod_target_allowed_conn(
+    conn: &Connection,
+    post_id: &str,
+) -> Result<(), TelegramError> {
     let status_str: Option<String> = conn
-        .query_row("SELECT status FROM community_posts WHERE post_id = ?1", params![post_id], |r| r.get(0),)
-        .optional().map_err(|e| TelegramError::Database(e.to_string()))?;
+        .query_row(
+            "SELECT status FROM community_posts WHERE post_id = ?1",
+            params![post_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| TelegramError::Database(e.to_string()))?;
     let Some(st) = status_str.as_deref().and_then(PostStatus::parse) else {
-        return Err(TelegramError::NotFound(format!("Post '{post_id}' not found")));
+        return Err(TelegramError::NotFound(format!(
+            "Post '{post_id}' not found"
+        )));
     };
-    if st != PostStatus::Published { return Err(TelegramError::NotFound(format!("Post '{post_id}' not found"))); }
+    if st != PostStatus::Published {
+        return Err(TelegramError::NotFound(format!(
+            "Post '{post_id}' not found"
+        )));
+    }
     Ok(())
 }
 
@@ -168,34 +241,47 @@ pub fn load_post_detail_conn(
     let mut post = ops::get_post_conn(conn, post_id, viewer_actor_id)?
         .ok_or_else(|| TelegramError::NotFound(format!("Post '{post_id}' not found")))?;
     if !is_post_visible_to_viewer_conn(conn, &post, viewer_actor_id) {
-        return Err(TelegramError::NotFound(format!("Post '{post_id}' not found")));
+        return Err(TelegramError::NotFound(format!(
+            "Post '{post_id}' not found"
+        )));
     }
     sanitize_post_embedded_refs_conn(conn, &mut post);
 
     let mut pool_ids = Vec::new();
     let root_id = post.thread_root_id.as_deref().unwrap_or(&post.post_id);
     {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn
+            .prepare(
                 "SELECT post_id FROM community_posts
                  WHERE post_id = ?1 OR thread_root_id = ?1
                  ORDER BY thread_index ASC",
-            ).map_err(|e| TelegramError::Database(e.to_string()))?;
-        let rows = stmt.query_map(params![root_id], |r| r.get::<_, String>(0))
+            )
             .map_err(|e| TelegramError::Database(e.to_string()))?;
-        for r in rows { pool_ids.push(r.map_err(|e| TelegramError::Database(e.to_string()))?); }
+        let rows = stmt
+            .query_map(params![root_id], |r| r.get::<_, String>(0))
+            .map_err(|e| TelegramError::Database(e.to_string()))?;
+        for r in rows {
+            pool_ids.push(r.map_err(|e| TelegramError::Database(e.to_string()))?);
+        }
     }
 
     let mut cur_q = post.quoted_post_id.clone();
     let mut walked = HashMap::<String, bool>::new();
     for _ in 0..8 {
         let Some(qid) = cur_q else { break };
-        if walked.insert(qid.clone(), true).is_some() { break; }
+        if walked.insert(qid.clone(), true).is_some() {
+            break;
+        }
         pool_ids.push(qid.clone());
-        cur_q = conn.query_row(
+        cur_q = conn
+            .query_row(
                 "SELECT quote_post_id FROM community_posts WHERE post_id = ?1",
                 params![qid],
                 |r| r.get::<_, Option<String>>(0),
-            ).optional().map_err(|e| TelegramError::Database(e.to_string()))?.flatten();
+            )
+            .optional()
+            .map_err(|e| TelegramError::Database(e.to_string()))?
+            .flatten();
     }
 
     let mut pool = Vec::new();
@@ -212,14 +298,24 @@ pub fn load_post_detail_conn(
     }
 
     let mut thread_chain = ThreadAssembler::build_linear_thread(&post, &pool);
-    for p in &mut thread_chain { sanitize_post_embedded_refs_conn(conn, p); }
+    for p in &mut thread_chain {
+        sanitize_post_embedded_refs_conn(conn, p);
+    }
     let mut quote_chain = ThreadAssembler::build_quote_chain(&post, &pool, 8);
-    for p in &mut quote_chain { sanitize_post_embedded_refs_conn(conn, p); }
+    for p in &mut quote_chain {
+        sanitize_post_embedded_refs_conn(conn, p);
+    }
     let comments =
         ops::list_comment_tree_conn(conn, &post.post_id, viewer_actor_id, sort, max_depth, limit)?;
     let total_comments = post.comments_count;
 
-    Ok(PostDetailResponse { post, thread_chain, quote_chain, comments, total_comments, })
+    Ok(PostDetailResponse {
+        post,
+        thread_chain,
+        quote_chain,
+        comments,
+        total_comments,
+    })
 }
 
 pub async fn create_post(
@@ -228,7 +324,9 @@ pub async fn create_post(
     Json(req): Json<CreatePostRequest>,
 ) -> Response {
     let media_ids = collect_post_media_ids(&req);
-    if let Err(resp) = validate_community_media_access_for_auth(&state, &auth, &media_ids) { return resp; }
+    if let Err(resp) = validate_community_media_access_for_auth(&state, &auth, &media_ids) {
+        return resp;
+    }
 
     let now_ms = Utc::now().timestamp_millis();
     let res = state.db.pool().with_transaction(|tx| {
@@ -252,7 +350,9 @@ pub async fn create_post(
                 let _ = state.community_search_indexer.commit();
 
                 if !auth.actor.actor_kind.is_bot_like() {
-                    state.community_bot_guard.reset_on_human_turn(&created.post.post_id);
+                    state
+                        .community_bot_guard
+                        .reset_on_human_turn(&created.post.post_id);
                 }
 
                 broadcast_community_event(
@@ -290,7 +390,14 @@ pub async fn get_post(
     let sort = query.sort.unwrap_or(CommentSort::Best);
     let limit = query.limit.unwrap_or(100).clamp(1, 500);
     match state.db.pool().with_reader(|conn| {
-        load_post_detail_conn(conn, &post_id, Some(&auth.actor_id), sort, query.max_depth, limit)
+        load_post_detail_conn(
+            conn,
+            &post_id,
+            Some(&auth.actor_id),
+            sort,
+            query.max_depth,
+            limit,
+        )
     }) {
         Ok(resp) => {
             let mut val = serde_json::to_value(resp).unwrap_or_default();
@@ -364,26 +471,37 @@ pub async fn delete_post(
 ) -> Response {
     let now_ms = Utc::now().timestamp_millis();
     match state.db.pool().with_transaction(|tx| {
-        let prior: Option<(String, i64, String, Option<String>)> = tx.query_row(
+        let prior: Option<(String, i64, String, Option<String>)> = tx
+            .query_row(
                 "SELECT status, is_removed, author_actor_id, community_id
                  FROM community_posts WHERE post_id = ?1",
                 params![&post_id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            ).optional().map_err(|e| TelegramError::Database(e.to_string()))?;
+            )
+            .optional()
+            .map_err(|e| TelegramError::Database(e.to_string()))?;
         let Some((prior_status_str, prior_removed, prior_author, community_id)) = prior else {
-            return Err(TelegramError::NotFound(format!("Post '{post_id}' not found")));
+            return Err(TelegramError::NotFound(format!(
+                "Post '{post_id}' not found"
+            )));
         };
         let prior_status = PostStatus::parse(&prior_status_str).unwrap_or(PostStatus::Deleted);
         if matches!(prior_status, PostStatus::Draft | PostStatus::Scheduled)
             && prior_author != auth.actor_id
-        { return Err(TelegramError::NotFound(format!("Post '{post_id}' not found"))); }
+        {
+            return Err(TelegramError::NotFound(format!(
+                "Post '{post_id}' not found"
+            )));
+        }
         let was_public = prior_status == PostStatus::Published && prior_removed == 0;
         let deleted = ops::delete_post_tx(tx, &post_id, &auth.actor_id, now_ms)?;
         Ok((deleted, was_public, community_id))
     }) {
         Ok((deleted, was_public, community_id)) => {
             delete_post_in_search(&state, &post_id);
-            if deleted { sync_delete_post_to_pds(&state, &post_id).await; }
+            if deleted {
+                sync_delete_post_to_pds(&state, &post_id).await;
+            }
             if deleted && was_public {
                 broadcast_community_event(
                     &state,
@@ -395,7 +513,14 @@ pub async fn delete_post(
                     &json!({ "post_id": post_id, "deleted": deleted }),
                 );
             }
-            (StatusCode::OK, Json(DeleteEntityResponse { id: post_id, deleted, })).into_response()
+            (
+                StatusCode::OK,
+                Json(DeleteEntityResponse {
+                    id: post_id,
+                    deleted,
+                }),
+            )
+                .into_response()
         }
         Err(e) => map_community_err(e),
     }
@@ -414,8 +539,13 @@ pub async fn vote_post(
         Ok((resp, comm_id))
     }) {
         Ok((resp, comm_id)) => {
-            if let Ok(Some(refreshed)) = state.db.pool().with_reader(|conn| ops::get_post_conn(conn, &post_id, None))
-            { sync_post_in_search(&state, &refreshed); }
+            if let Ok(Some(refreshed)) = state
+                .db
+                .pool()
+                .with_reader(|conn| ops::get_post_conn(conn, &post_id, None))
+            {
+                sync_post_in_search(&state, &refreshed);
+            }
             broadcast_community_event(
                 &state,
                 "vote_updated",
@@ -471,7 +601,11 @@ pub async fn repost_post(
         match serde_json::from_slice(&body) {
             Ok(v) => v,
             Err(e) => {
-                return err_resp(StatusCode::BAD_REQUEST, "invalid_json", &format!("Invalid repost payload: {e}"),)
+                return err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_json",
+                    &format!("Invalid repost payload: {e}"),
+                );
             }
         }
     };
@@ -510,7 +644,11 @@ pub async fn bookmark_post(
         match serde_json::from_slice(&body) {
             Ok(v) => v,
             Err(e) => {
-                return err_resp(StatusCode::BAD_REQUEST, "invalid_json", &format!("Invalid bookmark payload: {e}"),)
+                return err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_json",
+                    &format!("Invalid bookmark payload: {e}"),
+                );
             }
         }
     };
@@ -584,7 +722,14 @@ pub async fn award_post(
                 Some(auth.actor_id),
                 &json!({ "target_kind": "post", "target_id": post_id }),
             );
-            (StatusCode::OK, Json(AwardResponse { target_id: post_id, awards, })).into_response()
+            (
+                StatusCode::OK,
+                Json(AwardResponse {
+                    target_id: post_id,
+                    awards,
+                }),
+            )
+                .into_response()
         }
         Err(e) => map_community_err(e),
     }
@@ -602,7 +747,11 @@ pub async fn summon_bot_on_post(
         match serde_json::from_slice(&body) {
             Ok(v) => v,
             Err(e) => {
-                return err_resp(StatusCode::BAD_REQUEST, "invalid_json", &format!("Invalid summon-bot payload: {e}"),)
+                return err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_json",
+                    &format!("Invalid summon-bot payload: {e}"),
+                );
             }
         }
     };
@@ -611,17 +760,24 @@ pub async fn summon_bot_on_post(
         let post = ops::get_post_conn(conn, &post_id, Some(&auth.actor_id))?
             .ok_or_else(|| TelegramError::NotFound(format!("Post '{post_id}' not found")))?;
         if !is_post_publicly_interactable(&post) {
-            return Err(TelegramError::NotFound(format!("Post '{post_id}' not found")));
+            return Err(TelegramError::NotFound(format!(
+                "Post '{post_id}' not found"
+            )));
         }
         if post.is_locked {
-            return Err(TelegramError::PermissionDenied("Cannot summon a bot onto a locked post".into(),));
+            return Err(TelegramError::PermissionDenied(
+                "Cannot summon a bot onto a locked post".into(),
+            ));
         }
 
         let community = if let Some(cid) = post.community_id.as_deref() {
             let comm = ops::get_community_conn(conn, cid, None)?;
             if let Some(ref c) = comm {
                 if !c.allow_bots {
-                    return Err(TelegramError::PermissionDenied(format!("Bots are disabled in c/{}", c.slug)));
+                    return Err(TelegramError::PermissionDenied(format!(
+                        "Bots are disabled in c/{}",
+                        c.slug
+                    )));
                 }
             }
             comm
@@ -629,19 +785,29 @@ pub async fn summon_bot_on_post(
             None
         };
 
-        let target_bot: CommunityActorDto = if let Some(ref id_or_h) = req.bot_actor_id.as_deref()
-            .filter(|s| !s.trim().is_empty()).or_else(|| req.bot_handle.as_deref().filter(|s| !s.trim().is_empty()))
+        let target_bot: CommunityActorDto = if let Some(ref id_or_h) = req
+            .bot_actor_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| req.bot_handle.as_deref().filter(|s| !s.trim().is_empty()))
         {
             let found = ops::get_actor_conn(conn, id_or_h, None)?
                 .ok_or_else(|| TelegramError::NotFound(format!("Bot '{id_or_h}' not found")))?;
             if !found.actor_kind.is_bot_like() {
-                return Err(TelegramError::Validation(format!("Actor '{}' is not a Bot citizen", found.handle)));
+                return Err(TelegramError::Validation(format!(
+                    "Actor '{}' is not a Bot citizen",
+                    found.handle
+                )));
             }
-            let is_suspended: i64 = conn.query_row(
+            let is_suspended: i64 = conn
+                .query_row(
                     "SELECT is_suspended FROM community_actors WHERE actor_id = ?1",
                     params![&found.actor_id],
                     |r| r.get(0),
-                ).optional().map_err(|e| TelegramError::Database(e.to_string()))?.unwrap_or(0);
+                )
+                .optional()
+                .map_err(|e| TelegramError::Database(e.to_string()))?
+                .unwrap_or(0);
             if is_suspended != 0 {
                 return Err(TelegramError::PermissionDenied(format!(
                     "Bot @{} is suspended and cannot be summoned",
@@ -651,11 +817,20 @@ pub async fn summon_bot_on_post(
             found
         } else {
             let mut bots = ops::list_actors_conn(conn, Some(ActorKind::Bot), 50)?;
-            bots.extend(ops::list_actors_conn(conn, Some(ActorKind::HybridAgent), 50)?);
+            bots.extend(ops::list_actors_conn(
+                conn,
+                Some(ActorKind::HybridAgent),
+                50,
+            )?);
             let eligible = filter_eligible_bots_for_community_conn(conn, bots, community.as_ref())?;
-            eligible.into_iter()
-                .find(|b| { b.actor_id != auth.actor_id && b.bot_autonomy_mode != BotAutonomyMode::Manual })
-                .ok_or_else(|| TelegramError::NotFound("No eligible bots available to summon".into()))?
+            eligible
+                .into_iter()
+                .find(|b| {
+                    b.actor_id != auth.actor_id && b.bot_autonomy_mode != BotAutonomyMode::Manual
+                })
+                .ok_or_else(|| {
+                    TelegramError::NotFound("No eligible bots available to summon".into())
+                })?
         };
 
         if target_bot.bot_autonomy_mode == BotAutonomyMode::Manual {
@@ -666,7 +841,8 @@ pub async fn summon_bot_on_post(
         }
 
         if let Some(ref c) = community {
-            let comm_for_bot = ops::get_community_conn(conn, &c.community_id, Some(&target_bot.actor_id))?;
+            let comm_for_bot =
+                ops::get_community_conn(conn, &c.community_id, Some(&target_bot.actor_id))?;
             if matches!(
                 comm_for_bot.and_then(|cm| cm.viewer_role),
                 Some(CommunityMemberRole::Banned | CommunityMemberRole::Muted)
@@ -683,7 +859,10 @@ pub async fn summon_bot_on_post(
         Ok((post, target_bot, comments))
     });
 
-    let (post, target_bot, comments) = match prep { Ok(v) => v, Err(e) => return map_community_err(e), };
+    let (post, target_bot, comments) = match prep {
+        Ok(v) => v,
+        Err(e) => return map_community_err(e),
+    };
 
     let explicit_human_summon = !auth.actor.actor_kind.is_bot_like();
     if let Err(e) = check_bot_comment_loop_guard(
@@ -692,7 +871,9 @@ pub async fn summon_bot_on_post(
         &post.post_id,
         req.parent_comment_id.as_deref(),
         explicit_human_summon,
-    ) { return map_community_err(e); }
+    ) {
+        return map_community_err(e);
+    }
 
     if !explicit_human_summon && target_bot.actor_id == auth.actor_id {
         return (
@@ -703,10 +884,15 @@ pub async fn summon_bot_on_post(
                 reason: "Guard declined summon: SelfTriggerBlocked".into(),
                 created_comment: None,
             }),
-        ).into_response();
+        )
+            .into_response();
     }
 
-    let trigger_text = req.prompt.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    let trigger_text = req
+        .prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(|p| format!("@{} {p}", target_bot.handle))
         .unwrap_or_else(|| format!("@{} {}", target_bot.handle, post.body));
 
@@ -722,7 +908,8 @@ pub async fn summon_bot_on_post(
                 reason: "Bot reply suppressed by outbound review or duplicate-echo guard".into(),
                 created_comment: None,
             }),
-        ).into_response();
+        )
+            .into_response();
     };
 
     let comment_req = CreateCommentRequest {
@@ -738,10 +925,15 @@ pub async fn summon_bot_on_post(
         let fresh_post = ops::get_post_conn(tx, &post.post_id, Some(&auth.actor_id))?
             .ok_or_else(|| TelegramError::NotFound(format!("Post '{}' not found", post.post_id)))?;
         if !is_post_publicly_interactable(&fresh_post) {
-            return Err(TelegramError::NotFound(format!("Post '{}' not found", post.post_id)));
+            return Err(TelegramError::NotFound(format!(
+                "Post '{}' not found",
+                post.post_id
+            )));
         }
         if fresh_post.is_locked {
-            return Err(TelegramError::PermissionDenied("Cannot summon a bot onto a locked post".into(),));
+            return Err(TelegramError::PermissionDenied(
+                "Cannot summon a bot onto a locked post".into(),
+            ));
         }
         check_bot_comment_loop_guard_tx(
             tx,
@@ -750,8 +942,13 @@ pub async fn summon_bot_on_post(
             comment_req.parent_comment_id.as_deref(),
             explicit_human_summon,
         )?;
-        let created =
-            ops::create_comment_tx(tx, &target_bot.actor_id, &post.post_id, &comment_req, tx_now_ms)?;
+        let created = ops::create_comment_tx(
+            tx,
+            &target_bot.actor_id,
+            &post.post_id,
+            &comment_req,
+            tx_now_ms,
+        )?;
         if let Err(rej) = state.community_bot_guard.try_acquire_turn(
             &post.post_id,
             &target_bot.actor_id,
@@ -759,7 +956,10 @@ pub async fn summon_bot_on_post(
             auth.actor.actor_kind,
             explicit_human_summon,
             tx_now_ms,
-        ) { guard_rejection = Some(rej); return Err(TelegramError::Validation("bot_guard_declined".into())); }
+        ) {
+            guard_rejection = Some(rej);
+            return Err(TelegramError::Validation("bot_guard_declined".into()));
+        }
         Ok((created, tx_now_ms))
     });
 
@@ -772,7 +972,8 @@ pub async fn summon_bot_on_post(
                 reason: format!("Guard declined summon: {rej:?}"),
                 created_comment: None,
             }),
-        ).into_response();
+        )
+            .into_response();
     }
 
     match commit_res {
@@ -807,8 +1008,11 @@ pub async fn summon_bot_on_post(
                 triggered: true,
                 reason: "Summoned bot replied".into(),
                 created_comment: Some(created.comment),
-            }).unwrap_or_default();
-            if let Some(cmt) = val.get_mut("created_comment") { enrich_comment_value(&state.db, cmt); }
+            })
+            .unwrap_or_default();
+            if let Some(cmt) = val.get_mut("created_comment") {
+                enrich_comment_value(&state.db, cmt);
+            }
             (StatusCode::OK, Json(val)).into_response()
         }
         Err(e) => map_community_err(e),

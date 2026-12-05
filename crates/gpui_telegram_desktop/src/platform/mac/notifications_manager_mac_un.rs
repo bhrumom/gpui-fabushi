@@ -246,7 +246,8 @@ impl NotificationsManagerMacUnMac {
 
     pub fn clear_from_item(&mut self, msg_id: i64) -> Result<usize> {
         let prev = self.in_flight_requests.len();
-        self.in_flight_requests.retain(|_, r| r.parsed.msg_id != msg_id);
+        self.in_flight_requests
+            .retain(|_, r| r.parsed.msg_id != msg_id);
         Ok(prev - self.in_flight_requests.len())
     }
 

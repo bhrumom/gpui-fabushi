@@ -58,9 +58,9 @@ impl Default for WindowThemesCloudListThemes {
 
 impl Render for WindowThemesCloudListThemes {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .text_xs()
-            .text_color(rgb(0x82868A))
-            .child(format!("CloudThemes: {} items available", self.themes.len()))
+        div().text_xs().text_color(rgb(0x82868A)).child(format!(
+            "CloudThemes: {} items available",
+            self.themes.len()
+        ))
     }
 }

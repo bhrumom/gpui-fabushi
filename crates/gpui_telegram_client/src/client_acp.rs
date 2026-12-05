@@ -13,11 +13,15 @@ impl TelegramClient {
 
     pub fn list_tasks(
         &self,
-    ) -> impl std::future::Future<Output = std::result::Result<Vec<serde_json::Value>, HttpClientError>>
-           + Send
-           + '_ {
+    ) -> impl std::future::Future<
+        Output = std::result::Result<Vec<serde_json::Value>, HttpClientError>,
+    > + Send
+    + '_ {
         let pinned = self.snapshot_pinned_session();
-        async move { let (expected_epoch, token) = pinned?; self.list_tasks_with_token(&token, expected_epoch).await }
+        async move {
+            let (expected_epoch, token) = pinned?;
+            self.list_tasks_with_token(&token, expected_epoch).await
+        }
     }
 
     pub async fn create_task_with_token(
@@ -34,12 +38,13 @@ impl TelegramClient {
         &'a self,
         payload: &'a serde_json::Value,
     ) -> impl std::future::Future<Output = std::result::Result<serde_json::Value, HttpClientError>>
-           + Send
-           + 'a {
+    + Send
+    + 'a {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
-            self.create_task_with_token(&token, expected_epoch, payload).await
+            self.create_task_with_token(&token, expected_epoch, payload)
+                .await
         }
     }
 
@@ -51,7 +56,9 @@ impl TelegramClient {
         approved: bool,
     ) -> std::result::Result<serde_json::Value, HttpClientError> {
         self.ensure_pinned_session(expected_epoch, token)?;
-        self.http_client.approve_task(token, task_id, approved).await
+        self.http_client
+            .approve_task(token, task_id, approved)
+            .await
     }
 
     pub fn approve_task<'a>(
@@ -59,12 +66,13 @@ impl TelegramClient {
         task_id: &'a str,
         approved: bool,
     ) -> impl std::future::Future<Output = std::result::Result<serde_json::Value, HttpClientError>>
-           + Send
-           + 'a {
+    + Send
+    + 'a {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
-            self.approve_task_with_token(&token, expected_epoch, task_id, approved).await
+            self.approve_task_with_token(&token, expected_epoch, task_id, approved)
+                .await
         }
     }
 
@@ -79,13 +87,15 @@ impl TelegramClient {
 
     pub fn list_mcp_servers(
         &self,
-    ) -> impl std::future::Future<Output = std::result::Result<Vec<serde_json::Value>, HttpClientError>>
-           + Send
-           + '_ {
+    ) -> impl std::future::Future<
+        Output = std::result::Result<Vec<serde_json::Value>, HttpClientError>,
+    > + Send
+    + '_ {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
-            self.list_mcp_servers_with_token(&token, expected_epoch).await
+            self.list_mcp_servers_with_token(&token, expected_epoch)
+                .await
         }
     }
 
@@ -93,8 +103,8 @@ impl TelegramClient {
         &'a self,
         payload: &'a serde_json::Value,
     ) -> impl std::future::Future<Output = std::result::Result<serde_json::Value, HttpClientError>>
-           + Send
-           + 'a {
+    + Send
+    + 'a {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
@@ -112,23 +122,12 @@ impl TelegramClient {
         self.http_client.list_mcp_tools(token).await
     }
 
-
-
-
-
-
-
-
-
-
-
-
-
     pub fn list_mcp_tools(
         &self,
-    ) -> impl std::future::Future<Output = std::result::Result<Vec<serde_json::Value>, HttpClientError>>
-           + Send
-           + '_ {
+    ) -> impl std::future::Future<
+        Output = std::result::Result<Vec<serde_json::Value>, HttpClientError>,
+    > + Send
+    + '_ {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
@@ -150,12 +149,13 @@ impl TelegramClient {
         &'a self,
         payload: &'a serde_json::Value,
     ) -> impl std::future::Future<Output = std::result::Result<serde_json::Value, HttpClientError>>
-           + Send
-           + 'a {
+    + Send
+    + 'a {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
-            self.call_mcp_tool_with_token(&token, expected_epoch, payload).await
+            self.call_mcp_tool_with_token(&token, expected_epoch, payload)
+                .await
         }
     }
 
@@ -166,19 +166,22 @@ impl TelegramClient {
         payload: &serde_json::Value,
     ) -> std::result::Result<serde_json::Value, HttpClientError> {
         self.ensure_pinned_session(expected_epoch, token)?;
-        self.http_client.approve_mcp_permission(token, payload).await
+        self.http_client
+            .approve_mcp_permission(token, payload)
+            .await
     }
 
     pub fn approve_mcp_permission<'a>(
         &'a self,
         payload: &'a serde_json::Value,
     ) -> impl std::future::Future<Output = std::result::Result<serde_json::Value, HttpClientError>>
-           + Send
-           + 'a {
+    + Send
+    + 'a {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
-            self.approve_mcp_permission_with_token(&token, expected_epoch, payload).await
+            self.approve_mcp_permission_with_token(&token, expected_epoch, payload)
+                .await
         }
     }
 
@@ -186,13 +189,15 @@ impl TelegramClient {
         &'a self,
         payload: &'a serde_json::Value,
     ) -> impl std::future::Future<Output = std::result::Result<serde_json::Value, HttpClientError>>
-           + Send
-           + 'a {
+    + Send
+    + 'a {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
             self.ensure_pinned_session(expected_epoch, &token)?;
-            self.http_client.acquire_computer_lease(&token, payload).await
+            self.http_client
+                .acquire_computer_lease(&token, payload)
+                .await
         }
     }
 
@@ -200,13 +205,15 @@ impl TelegramClient {
         &'a self,
         payload: &'a serde_json::Value,
     ) -> impl std::future::Future<Output = std::result::Result<serde_json::Value, HttpClientError>>
-           + Send
-           + 'a {
+    + Send
+    + 'a {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
             self.ensure_pinned_session(expected_epoch, &token)?;
-            self.http_client.execute_computer_action(&token, payload).await
+            self.http_client
+                .execute_computer_action(&token, payload)
+                .await
         }
     }
 
@@ -214,8 +221,8 @@ impl TelegramClient {
         &'a self,
         payload: &'a serde_json::Value,
     ) -> impl std::future::Future<Output = std::result::Result<serde_json::Value, HttpClientError>>
-           + Send
-           + 'a {
+    + Send
+    + 'a {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
@@ -228,8 +235,8 @@ impl TelegramClient {
         &'a self,
         payload: &'a serde_json::Value,
     ) -> impl std::future::Future<Output = std::result::Result<serde_json::Value, HttpClientError>>
-           + Send
-           + 'a {
+    + Send
+    + 'a {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;
@@ -242,8 +249,8 @@ impl TelegramClient {
         &'a self,
         payload: &'a serde_json::Value,
     ) -> impl std::future::Future<Output = std::result::Result<serde_json::Value, HttpClientError>>
-           + Send
-           + 'a {
+    + Send
+    + 'a {
         let pinned = self.snapshot_pinned_session();
         async move {
             let (expected_epoch, token) = pinned?;

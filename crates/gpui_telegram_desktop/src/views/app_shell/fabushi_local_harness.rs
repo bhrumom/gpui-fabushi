@@ -6,13 +6,13 @@
 //! coordination for Agent, Browser, Workspace, and Coding Host subsystems.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::Utc;
 use fabushi_harness::brand::{
-    BrandConfigPaths, BrandEnvResolver, KeyringServicePolicy, ResolvedEnvVar, ResolvedPath,
-    BRAND_NAME, BRAND_SLUG,
+    BRAND_NAME, BRAND_SLUG, BrandConfigPaths, BrandEnvResolver, KeyringServicePolicy,
+    ResolvedEnvVar, ResolvedPath,
 };
 use fabushi_harness::security::approval::ApprovalLedger;
 use fabushi_harness::storage::{CrashRecoveryReport, FabushiStateDb, StorageError};
@@ -129,8 +129,8 @@ impl FabushiLocalHarness {
     ) -> Result<Self, StorageError> {
         let app_root_dir = app_root_dir.into();
         let storage_root = storage_root.into();
-        let brand_paths = BrandConfigPaths::detect()
-            .unwrap_or_else(|| BrandConfigPaths::for_home(&app_root_dir));
+        let brand_paths =
+            BrandConfigPaths::detect().unwrap_or_else(|| BrandConfigPaths::for_home(&app_root_dir));
         Self::open_for_shell_with_brand_paths(
             brand_paths,
             app_root_dir,
@@ -168,8 +168,8 @@ impl FabushiLocalHarness {
     ) -> Result<Self, StorageError> {
         let app_root_dir = app_root_dir.into();
         let storage_root = storage_root.into();
-        let brand_paths = BrandConfigPaths::detect()
-            .unwrap_or_else(|| BrandConfigPaths::for_home(&app_root_dir));
+        let brand_paths =
+            BrandConfigPaths::detect().unwrap_or_else(|| BrandConfigPaths::for_home(&app_root_dir));
         let seq = EPHEMERAL_HARNESS_SEQ.fetch_add(1, Ordering::Relaxed);
         let db_dir = std::env::temp_dir().join(format!(
             "fabushi-local-harness-{}-{}",
@@ -252,7 +252,8 @@ impl FabushiLocalHarness {
 
     /// Returns `true` if this handle is still bound to the exact storage root and account scope.
     pub fn matches_scope(&self, storage_root: &Path, account_scope_slug: Option<&str>) -> bool {
-        self.storage_root == storage_root && self.account_scope_slug.as_deref() == account_scope_slug
+        self.storage_root == storage_root
+            && self.account_scope_slug.as_deref() == account_scope_slug
     }
 
     pub fn brand_paths(&self) -> &BrandConfigPaths {
@@ -306,7 +307,10 @@ impl FabushiLocalHarness {
 
     /// Resolves an existing brand config file preferring `~/.fabushi/<rel>` with read-only legacy
     /// fallback across `~/.openbot`, `~/.hermes`, and `~/.config/gpui_telegram`.
-    pub fn resolve_brand_config_file(&self, relative_path: impl AsRef<Path>) -> Option<ResolvedPath> {
+    pub fn resolve_brand_config_file(
+        &self,
+        relative_path: impl AsRef<Path>,
+    ) -> Option<ResolvedPath> {
         self.brand_paths.resolve_existing(relative_path)
     }
 

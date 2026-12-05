@@ -8,12 +8,12 @@ use gpui_telegram_proto::semantic_tree::{
 use serde_json::json;
 use uuid::Uuid;
 
+use crate::components::ui::layers::LayerStackOption;
 use crate::views::app_shell::modal_container::ModalContainer;
 use crate::views::app_shell::shell_truth::{
     format_authoritative_timestamp, select_authoritative_dialog,
 };
 use crate::views::app_shell::window_adaptive::WindowLayout;
-use crate::components::ui::layers::LayerStackOption;
 use crate::views::nav_rail::NavDestination;
 use crate::views::shell::{ActiveWorkspacePanel, AppShell};
 use crate::views::stage::cards::{
@@ -251,7 +251,9 @@ impl AppShell {
                             avatar_initials: "ME".to_string(),
                             avatar_color: 0,
                             direction: MessageDirection::Outgoing,
-                            timestamp: format_authoritative_timestamp(Some(Utc::now().timestamp_millis())),
+                            timestamp: format_authoritative_timestamp(Some(
+                                Utc::now().timestamp_millis(),
+                            )),
                             delivery_status: DeliveryStatus::Sent,
                             reply_to: None,
                             reactions: Vec::new(),
@@ -286,13 +288,15 @@ impl AppShell {
                     )
                 } else {
                     let title = trimmed.to_string();
-                    self.modal_container.update(cx, |m: &mut ModalContainer, mcx| {
-                        let was_active = m.is_modal_active();
-                        let _ = m.show_modal(title.clone(), 420.0, 320.0, LayerStackOption::Normal);
-                        if m.is_modal_active() != was_active {
-                            mcx.notify();
-                        }
-                    });
+                    self.modal_container
+                        .update(cx, |m: &mut ModalContainer, mcx| {
+                            let was_active = m.is_modal_active();
+                            let _ =
+                                m.show_modal(title.clone(), 420.0, 320.0, LayerStackOption::Normal);
+                            if m.is_modal_active() != was_active {
+                                mcx.notify();
+                            }
+                        });
                     self.reconcile_chat_scoped_toasts(cx);
                     (
                         "OpenModal",
@@ -303,13 +307,14 @@ impl AppShell {
                 }
             }
             SemanticAction::CloseModal => {
-                self.modal_container.update(cx, |m: &mut ModalContainer, mcx| {
-                    let was_active = m.is_modal_active();
-                    m.hide_all();
-                    if m.is_modal_active() != was_active {
-                        mcx.notify();
-                    }
-                });
+                self.modal_container
+                    .update(cx, |m: &mut ModalContainer, mcx| {
+                        let was_active = m.is_modal_active();
+                        m.hide_all();
+                        if m.is_modal_active() != was_active {
+                            mcx.notify();
+                        }
+                    });
                 ("CloseModal", true, None, json!({ "open": false }))
             }
             SemanticAction::ToggleCall { peer_id, is_video } => {

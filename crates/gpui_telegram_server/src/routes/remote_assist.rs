@@ -1,13 +1,13 @@
 use crate::db::mcp_oauth_store::{random_hex, sha256_hex};
 use crate::db::remote_assist_store::{
-    is_valid_custom_assist_code, AssistVerifyOutcome, RemoteAssistDeviceRecord, RemoteSessionRecord,
+    AssistVerifyOutcome, RemoteAssistDeviceRecord, RemoteSessionRecord, is_valid_custom_assist_code,
 };
 use crate::routes::err_resp;
 use crate::server::{AppState, AuthBearer};
 use axum::{
     body::Bytes,
     extract::{Query, State},
-    http::{header, HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Json, Response},
 };
 use chrono::Utc;
@@ -61,7 +61,9 @@ pub struct RemoteSessionRegistry {
 }
 
 impl RemoteSessionRegistry {
-    pub fn new() -> Self { Self::default() }
+    pub fn new() -> Self {
+        Self::default()
+    }
 
     pub fn register_or_touch(
         &self,
@@ -74,8 +76,12 @@ impl RemoteSessionRegistry {
             let mut guard = self.sessions.write();
             if let Some(existing) = guard.get_mut(&req.session_id) {
                 existing.dto.last_activity_ms = now_ms;
-                if let Some(ref tool) = req.active_tool { existing.dto.active_tool = Some(tool.clone()); }
-                if !req.target_node_id.is_empty() { existing.dto.target_node_id = req.target_node_id.clone(); }
+                if let Some(ref tool) = req.active_tool {
+                    existing.dto.active_tool = Some(tool.clone());
+                }
+                if !req.target_node_id.is_empty() {
+                    existing.dto.target_node_id = req.target_node_id.clone();
+                }
                 let rx = existing.cancel_tx.subscribe();
                 let dto_clone = existing.dto.clone();
                 let owner_uid = existing.owner_user_id;
@@ -148,7 +154,12 @@ impl RemoteSessionRegistry {
         (dto, cancel_rx)
     }
 
-    pub fn update_active_tool(&self, state: &AppState, session_id: &str, active_tool: Option<&str>) {
+    pub fn update_active_tool(
+        &self,
+        state: &AppState,
+        session_id: &str,
+        active_tool: Option<&str>,
+    ) {
         let now_ms = Utc::now().timestamp_millis();
         let dto_opt = {
             let mut guard = self.sessions.write();
@@ -161,34 +172,62 @@ impl RemoteSessionRegistry {
             }
         };
         if let Some((owner_uid, dto)) = dto_opt {
-            let _ = state.db.update_remote_session_activity(session_id, active_tool, now_ms);
+            let _ = state
+                .db
+                .update_remote_session_activity(session_id, active_tool, now_ms);
             broadcast_control_activity(state, owner_uid, &dto, true);
         }
     }
 
-
     pub fn list_active(&self, state: &AppState, owner_user_id: u64) -> Vec<RemoteSessionDto> {
-        let mem: Vec<RemoteSessionDto> = self.sessions.read().values()
-            .filter(|e| e.owner_user_id == owner_user_id && !*e.cancel_tx.borrow()).map(|e| e.dto.clone()).collect();
+        let mem: Vec<RemoteSessionDto> = self
+            .sessions
+            .read()
+            .values()
+            .filter(|e| e.owner_user_id == owner_user_id && !*e.cancel_tx.borrow())
+            .map(|e| e.dto.clone())
+            .collect();
 
-        let db_list = state.db.list_active_remote_sessions(owner_user_id).unwrap_or_default();
+        let db_list = state
+            .db
+            .list_active_remote_sessions(owner_user_id)
+            .unwrap_or_default();
 
         let mut by_id: HashMap<String, RemoteSessionDto> = HashMap::new();
-        for rec in db_list { by_id.insert(rec.session_id.clone(), db_session_to_dto(&rec)); }
-        for dto in mem { by_id.insert(dto.session_id.clone(), dto); }
+        for rec in db_list {
+            by_id.insert(rec.session_id.clone(), db_session_to_dto(&rec));
+        }
+        for dto in mem {
+            by_id.insert(dto.session_id.clone(), dto);
+        }
         let mut out: Vec<RemoteSessionDto> = by_id.into_values().collect();
         out.sort_by(|a, b| b.started_at_ms.cmp(&a.started_at_ms));
         out
     }
 
-    pub fn disconnect_session(&self, state: &AppState, owner_user_id: u64, session_id: &str, reason: &str) -> bool {
+    pub fn disconnect_session(
+        &self,
+        state: &AppState,
+        owner_user_id: u64,
+        session_id: &str,
+        reason: &str,
+    ) -> bool {
         let now_ms = Utc::now().timestamp_millis();
         let removed = {
             let mut guard = self.sessions.write();
-            if guard.get(session_id).is_some_and(|e| e.owner_user_id == owner_user_id)
-            { guard.remove(session_id) } else { None }
+            if guard
+                .get(session_id)
+                .is_some_and(|e| e.owner_user_id == owner_user_id)
+            {
+                guard.remove(session_id)
+            } else {
+                None
+            }
         };
-        let db_ended = state.db.end_remote_session(owner_user_id, session_id, reason, now_ms).unwrap_or(false);
+        let db_ended = state
+            .db
+            .end_remote_session(owner_user_id, session_id, reason, now_ms)
+            .unwrap_or(false);
 
         state.mcp_sessions.terminate_session(session_id);
 
@@ -205,15 +244,23 @@ impl RemoteSessionRegistry {
         let now_ms = Utc::now().timestamp_millis();
         let removed: Vec<ActiveRemoteSessionEntry> = {
             let mut guard = self.sessions.write();
-            let ids: Vec<String> = guard.iter().filter(|(_, e)| e.owner_user_id == owner_user_id)
-                .map(|(k, _)| k.clone()).collect();
+            let ids: Vec<String> = guard
+                .iter()
+                .filter(|(_, e)| e.owner_user_id == owner_user_id)
+                .map(|(k, _)| k.clone())
+                .collect();
             ids.into_iter().filter_map(|id| guard.remove(&id)).collect()
         };
 
-        let db_ids = state.db.end_all_remote_sessions(owner_user_id, reason, now_ms).unwrap_or_default();
+        let db_ids = state
+            .db
+            .end_all_remote_sessions(owner_user_id, reason, now_ms)
+            .unwrap_or_default();
 
         state.mcp_sessions.terminate_all_for_user(owner_user_id);
-        let _ = state.computers.abort_user_pending_commands(owner_user_id, reason);
+        let _ = state
+            .computers
+            .abort_user_pending_commands(owner_user_id, reason);
 
         let count = removed.len().max(db_ids.len());
         for entry in removed {
@@ -234,9 +281,13 @@ impl RemoteSessionRegistry {
         let now_ms = Utc::now().timestamp_millis();
         let removed: Vec<ActiveRemoteSessionEntry> = {
             let mut guard = self.sessions.write();
-            let ids: Vec<String> = guard.iter()
-                .filter(|(_, e)| { e.owner_user_id == owner_user_id && e.family_id.as_deref() == Some(family_id) })
-                .map(|(k, _)| k.clone()).collect();
+            let ids: Vec<String> = guard
+                .iter()
+                .filter(|(_, e)| {
+                    e.owner_user_id == owner_user_id && e.family_id.as_deref() == Some(family_id)
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
             ids.into_iter().filter_map(|id| guard.remove(&id)).collect()
         };
 
@@ -246,14 +297,22 @@ impl RemoteSessionRegistry {
         for entry in removed {
             count += 1;
             let _ = entry.cancel_tx.send(true);
-            let _ = state.db.end_remote_session(owner_user_id, &entry.dto.session_id, reason, now_ms);
+            let _ =
+                state
+                    .db
+                    .end_remote_session(owner_user_id, &entry.dto.session_id, reason, now_ms);
             broadcast_control_activity(state, entry.owner_user_id, &entry.dto, false);
         }
         count
     }
 }
 
-fn broadcast_control_activity(state: &AppState, owner_user_id: u64, dto: &RemoteSessionDto, active: bool) {
+fn broadcast_control_activity(
+    state: &AppState,
+    owner_user_id: u64,
+    dto: &RemoteSessionDto,
+    active: bool,
+) {
     let label = match dto.controller_kind {
         RemoteControllerKind::AiMcp => "本机被控中 (AI MCP)",
         RemoteControllerKind::AssistGuest => "本机被控中 (远程协助)",
@@ -280,7 +339,9 @@ fn broadcast_control_activity(state: &AppState, owner_user_id: u64, dto: &Remote
         state: status_state,
         detail: Some(detail_json.to_string()),
     };
-    state.gateway_hub.broadcast_to_user(UserId(owner_user_id), WsServerFrame::Update(event));
+    state
+        .gateway_hub
+        .broadcast_to_user(UserId(owner_user_id), WsServerFrame::Update(event));
 }
 
 fn controller_kind_to_str(kind: &RemoteControllerKind) -> &'static str {
@@ -299,7 +360,11 @@ fn parse_controller_kind(raw: &str) -> RemoteControllerKind {
 }
 
 fn control_mode_to_str(mode: &RemoteControlMode) -> &'static str {
-    match mode { RemoteControlMode::Desktop => "desktop", RemoteControlMode::Terminal => "terminal", _ => "desktop", }
+    match mode {
+        RemoteControlMode::Desktop => "desktop",
+        RemoteControlMode::Terminal => "terminal",
+        _ => "desktop",
+    }
 }
 
 fn parse_control_mode(raw: &str) -> RemoteControlMode {
@@ -329,8 +394,16 @@ fn db_session_to_dto(rec: &RemoteSessionRecord) -> RemoteSessionDto {
 }
 
 fn assist_record_to_dto(rec: &RemoteAssistDeviceRecord, mask_temp: bool) -> RemoteAssistConfigDto {
-    let mode = if rec.code_mode == "custom" { AssistCodeMode::Custom } else { AssistCodeMode::Temporary };
-    let current_code = if mask_temp { None } else { rec.temp_code.clone() };
+    let mode = if rec.code_mode == "custom" {
+        AssistCodeMode::Custom
+    } else {
+        AssistCodeMode::Temporary
+    };
+    let current_code = if mask_temp {
+        None
+    } else {
+        rec.temp_code.clone()
+    };
     RemoteAssistConfigDto {
         assist_id: rec.assist_id.clone(),
         allow_assist: rec.allow_assist,
@@ -340,11 +413,25 @@ fn assist_record_to_dto(rec: &RemoteAssistDeviceRecord, mask_temp: bool) -> Remo
     }
 }
 
-fn extract_device_id(headers: &HeaderMap, query_dev: Option<&str>, body_dev: Option<&str>) -> String {
-    if let Some(d) = body_dev.map(str::trim).filter(|s| !s.is_empty()) { return d.to_string(); }
-    if let Some(d) = query_dev.map(str::trim).filter(|s| !s.is_empty()) { return d.to_string(); }
-    if let Some(d) = headers.get("x-device-id").and_then(|v| v.to_str().ok()).map(str::trim).filter(|s| !s.is_empty())
-    { return d.to_string(); }
+fn extract_device_id(
+    headers: &HeaderMap,
+    query_dev: Option<&str>,
+    body_dev: Option<&str>,
+) -> String {
+    if let Some(d) = body_dev.map(str::trim).filter(|s| !s.is_empty()) {
+        return d.to_string();
+    }
+    if let Some(d) = query_dev.map(str::trim).filter(|s| !s.is_empty()) {
+        return d.to_string();
+    }
+    if let Some(d) = headers
+        .get("x-device-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return d.to_string();
+    }
     "default".to_string()
 }
 
@@ -367,7 +454,9 @@ pub async fn assist_info(
 ) -> Response {
     let device_id = extract_device_id(&headers, q.device_id.as_deref(), None);
     let now_ms = Utc::now().timestamp_millis();
-    match state.db.get_or_init_assist_device(auth.user_id.0, &device_id, now_ms)
+    match state
+        .db
+        .get_or_init_assist_device(auth.user_id.0, &device_id, now_ms)
     {
         Ok(rec) => (StatusCode::OK, Json(assist_record_to_dto(&rec, false))).into_response(),
         Err(e) => err_resp(
@@ -389,11 +478,15 @@ pub async fn assist_reset_code(
     let parsed_dev = if body.is_empty() {
         None
     } else {
-        serde_json::from_slice::<OptionalDeviceBody>(&body).ok().and_then(|b| b.device_id)
+        serde_json::from_slice::<OptionalDeviceBody>(&body)
+            .ok()
+            .and_then(|b| b.device_id)
     };
     let device_id = extract_device_id(&headers, q.device_id.as_deref(), parsed_dev.as_deref());
     let now_ms = Utc::now().timestamp_millis();
-    match state.db.reset_assist_temp_code(auth.user_id.0, &device_id, now_ms)
+    match state
+        .db
+        .reset_assist_temp_code(auth.user_id.0, &device_id, now_ms)
     {
         Ok(rec) => (StatusCode::OK, Json(assist_record_to_dto(&rec, false))).into_response(),
         Err(e) => err_resp(
@@ -421,10 +514,16 @@ pub async fn assist_set_code(
     }
     let device_id = extract_device_id(&headers, q.device_id.as_deref(), None);
     let now_ms = Utc::now().timestamp_millis();
-    match state.db.set_assist_custom_code(auth.user_id.0, &device_id, &req.code, now_ms)
+    match state
+        .db
+        .set_assist_custom_code(auth.user_id.0, &device_id, &req.code, now_ms)
     {
         Ok(rec) => (StatusCode::OK, Json(assist_record_to_dto(&rec, true))).into_response(),
-        Err(e) => err_resp(StatusCode::BAD_REQUEST, "invalid_assist_code", &e.to_string(),),
+        Err(e) => err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid_assist_code",
+            &e.to_string(),
+        ),
     }
 }
 
@@ -438,7 +537,9 @@ pub async fn assist_allow(
 ) -> Response {
     let device_id = extract_device_id(&headers, q.device_id.as_deref(), None);
     let now_ms = Utc::now().timestamp_millis();
-    match state.db.set_assist_allow(auth.user_id.0, &device_id, req.allow_assist, now_ms)
+    match state
+        .db
+        .set_assist_allow(auth.user_id.0, &device_id, req.allow_assist, now_ms)
     {
         Ok(rec) => {
             if !req.allow_assist {
@@ -467,12 +568,22 @@ pub async fn assist_allow(
 }
 
 fn resolve_optional_user(headers: &HeaderMap, state: &AppState) -> Option<u64> {
-    let auth_header = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok())?;
+    let auth_header = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())?;
     let token = auth_header.strip_prefix("Bearer ").map(str::trim)?;
-    if token.is_empty() { return None; }
-    if let Some(sess) = state.session_manager.verify_token(token) { return Some(sess.user_id.0); }
-    if let Ok(Some(tok)) = state.db.verify_mcp_access_token(token, Utc::now().timestamp_millis())
-    { return Some(tok.user_id); }
+    if token.is_empty() {
+        return None;
+    }
+    if let Some(sess) = state.session_manager.verify_token(token) {
+        return Some(sess.user_id.0);
+    }
+    if let Ok(Some(tok)) = state
+        .db
+        .verify_mcp_access_token(token, Utc::now().timestamp_millis())
+    {
+        return Some(tok.user_id);
+    }
     None
 }
 
@@ -485,7 +596,9 @@ pub async fn assist_start(
     let now_ms = Utc::now().timestamp_millis();
     let controller_user_id = resolve_optional_user(&headers, &state);
 
-    let verified = match state.db.verify_assist_start(&req.assist_id, &req.access_code, now_ms)
+    let verified = match state
+        .db
+        .verify_assist_start(&req.assist_id, &req.access_code, now_ms)
     {
         Ok(outcome) => outcome,
         Err(e) => {
@@ -500,7 +613,11 @@ pub async fn assist_start(
     let dev = match verified {
         AssistVerifyOutcome::Authorized(dev) => dev,
         AssistVerifyOutcome::NotFound => {
-            return err_resp(StatusCode::NOT_FOUND, "assist_not_found", "Remote assist device ID not found");
+            return err_resp(
+                StatusCode::NOT_FOUND,
+                "assist_not_found",
+                "Remote assist device ID not found",
+            );
         }
         AssistVerifyOutcome::AssistDisabled => {
             return err_resp(
@@ -547,28 +664,60 @@ pub async fn assist_start(
                         "locked_until_ms": locked_until_ms,
                     }
                 })),
-            ).into_response();
+            )
+                .into_response();
         }
     };
 
-    let nodes = state.db.list_computer_nodes(dev.user_id, None, now_ms).unwrap_or_default();
-    let target_node = nodes.iter().find(|n| n.device_id.as_deref() == Some(dev.device_id.as_str()) && n.online)
-        .or_else(|| { nodes.iter().find(|n| n.device_id.as_deref() == Some(dev.device_id.as_str())) })
-        .or_else(|| nodes.iter().find(|n| n.online)).or_else(|| nodes.first());
+    let nodes = state
+        .db
+        .list_computer_nodes(dev.user_id, None, now_ms)
+        .unwrap_or_default();
+    let target_node = nodes
+        .iter()
+        .find(|n| n.device_id.as_deref() == Some(dev.device_id.as_str()) && n.online)
+        .or_else(|| {
+            nodes
+                .iter()
+                .find(|n| n.device_id.as_deref() == Some(dev.device_id.as_str()))
+        })
+        .or_else(|| nodes.iter().find(|n| n.online))
+        .or_else(|| nodes.first());
 
-    let target_node_id = target_node.map(|n| n.node_id.clone()).unwrap_or_else(|| dev.device_id.clone());
+    let target_node_id = target_node
+        .map(|n| n.node_id.clone())
+        .unwrap_or_else(|| dev.device_id.clone());
 
     let session_id = format!("rassist_{}", random_hex(16));
     let temp_relay_token = format!("fbrelay_{}", random_hex(24));
     let temp_relay_token_hash = sha256_hex(&temp_relay_token);
 
-    let controller_name = req.requester_name.as_deref().map(str::trim).filter(|s| !s.is_empty())
-        .unwrap_or("Remote Assist Guest").to_string();
-    let controller_platform = req.requester_platform.as_deref().map(str::trim).filter(|s| !s.is_empty())
-        .unwrap_or("desktop").to_string();
-    let controller_id = req.requester_device_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
-        .map(ToString::to_string).unwrap_or_else(|| {
-            if let Some(u) = controller_user_id { format!("user:{u}") } else { "guest".to_string() }
+    let controller_name = req
+        .requester_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Remote Assist Guest")
+        .to_string();
+    let controller_platform = req
+        .requester_platform
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("desktop")
+        .to_string();
+    let controller_id = req
+        .requester_device_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| {
+            if let Some(u) = controller_user_id {
+                format!("user:{u}")
+            } else {
+                "guest".to_string()
+            }
         });
 
     let _ = state.remote_sessions.register_or_touch(
@@ -604,7 +753,10 @@ pub async fn assist_start(
 }
 
 /// `GET /api/v1/remote/sessions`
-pub async fn remote_sessions_list(auth: AuthBearer, State(state): State<Arc<AppState>>,) -> Response {
+pub async fn remote_sessions_list(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+) -> Response {
     let sessions = state.remote_sessions.list_active(&state, auth.user_id.0);
     (StatusCode::OK, Json(RemoteSessionsResponse { sessions })).into_response()
 }
@@ -621,14 +773,26 @@ pub async fn remote_sessions_disconnect(
         &req.session_id,
         "disconnected_by_host",
     );
-    (StatusCode::OK, Json(json!({ "disconnected": disconnected, "session_id": req.session_id, }))).into_response()
+    (
+        StatusCode::OK,
+        Json(json!({ "disconnected": disconnected, "session_id": req.session_id, })),
+    )
+        .into_response()
 }
 
 /// `POST /api/v1/remote/sessions/disconnect-all`
-pub async fn remote_sessions_disconnect_all(auth: AuthBearer, State(state): State<Arc<AppState>>,) -> Response {
-    let count =
-        state.remote_sessions.disconnect_all(&state, auth.user_id.0, "user_kill_switch");
-    (StatusCode::OK, Json(json!({ "disconnected_count": count, "kill_switch": true, }))).into_response()
+pub async fn remote_sessions_disconnect_all(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    let count = state
+        .remote_sessions
+        .disconnect_all(&state, auth.user_id.0, "user_kill_switch");
+    (
+        StatusCode::OK,
+        Json(json!({ "disconnected_count": count, "kill_switch": true, })),
+    )
+        .into_response()
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -645,9 +809,19 @@ pub async fn remote_webrtc_signal(
     State(state): State<Arc<AppState>>,
     Json(req): Json<DeviceWebRtcSignalRequest>,
 ) -> Response {
-    let token = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer ")).map(str::trim).unwrap_or("");
-    if token.is_empty() { return err_resp(StatusCode::UNAUTHORIZED, "unauthorized", "Missing Bearer token"); }
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+        .unwrap_or("");
+    if token.is_empty() {
+        return err_resp(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "Missing Bearer token",
+        );
+    }
 
     let sender_user = if let Some(sess) = state.session_manager.verify_token(token) {
         sess.user_id
@@ -670,11 +844,22 @@ pub async fn remote_webrtc_signal(
             }
         }
     } else {
-        return err_resp(StatusCode::UNAUTHORIZED, "unauthorized", "Invalid Bearer token");
+        return err_resp(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "Invalid Bearer token",
+        );
     };
 
-    match state.signaling_hub
-        .dispatch_device_frame(sender_user, &req.sender_device_id, req.target_device_id.as_deref(), req.frame).await
+    match state
+        .signaling_hub
+        .dispatch_device_frame(
+            sender_user,
+            &req.sender_device_id,
+            req.target_device_id.as_deref(),
+            req.frame,
+        )
+        .await
     {
         Ok(()) => (StatusCode::OK, Json(json!({ "relayed": true }))).into_response(),
         Err(e) => crate::routes::map_telegram_err(e),

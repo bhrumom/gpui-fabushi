@@ -3,7 +3,6 @@
 //! ZERO `Application::headless().run(...)` calls — fast, deterministic, X11-free live state & layout execution.
 //! Covers M5 Core (`bluesky_ui_probe::m5_core`) and M6 Secondary Screens (`bluesky_ui_probe::m6_screens`).
 
-
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -11,11 +10,33 @@ use atproto_core::lexicon::app_bsky::richtext::{ByteSlice, Facet, FacetFeature};
 use atproto_core::syntax::Did;
 use gpui_telegram_desktop::theme::{TdesktopThemeMode, TdesktopThemePalette};
 use gpui_telegram_desktop::views::app_shell::openbot_shell_layout::{
-    compute_openbot_shell_frame_layout, OpenBotShellFrameInput,
+    OpenBotShellFrameInput, compute_openbot_shell_frame_layout,
 };
 use gpui_telegram_desktop::views::community::composer_modal::validate_composer_link_url;
 use gpui_telegram_desktop::views::community::shared_widgets::compute_community_hub_layout;
 use gpui_telegram_desktop::views::community::{
+    BSKY_ANCHOR_FONT_PX, BSKY_BLOCKED_USER_TOAST, BSKY_BUTTERFLY_SIZE_PX, BSKY_COMPOSE_CTA_TEXT,
+    BSKY_COMPOSE_MINIMAL_PX, BSKY_COMPOSE_PROMPT_AVI_PX, BSKY_COMPOSER_MAX_ALT_TEXT,
+    BSKY_COMPOSER_MAX_DRAFT_GRAPHEMES, BSKY_COMPOSER_MAX_GALLERY_IMAGES,
+    BSKY_COMPOSER_MAX_GRAPHEMES, BSKY_COMPOSER_OVER_300_PIE_HEX, BSKY_CONTENT_FILTER_LABELS,
+    BSKY_DELETED_ANCHOR_TOMBSTONE, BSKY_EXPLORE_SECTIONS, BSKY_INVALID_HANDLE_BADGE,
+    BSKY_LABELER_SUB_CAP, BSKY_LEFT_NAV_ITEMS_COUNT, BSKY_LINEAR_AVI_PX, BSKY_LOAD_LATEST_BTN_PX,
+    BSKY_MAX_BIO_G, BSKY_MAX_DISPLAY_NAME_G, BSKY_MAX_POST_LINES, BSKY_MAX_PRONOUNS_G,
+    BSKY_MODERATION_LABELER_CAP, BSKY_NOTIF_TABS, BSKY_POST_AVATAR_PX, BSKY_POST_MENU_ITEM_COUNT,
+    BSKY_PROFILE_CARD_AVATAR_PX, BSKY_REPLY_DISABLED_OPACITY, BSKY_REPORT_CATEGORIES_COUNT,
+    BSKY_REPORT_MAX_REASON_G, BSKY_RIGHT_NAV_TRENDING_MAX, BSKY_SAVED_FEEDS_ROW_HEIGHT_PX,
+    BSKY_SEARCH_TABS, BSKY_SELF_LABEL_VALUES, BSKY_STARTER_PACK_DEFAULT_SIZE,
+    BSKY_STARTER_PACK_MAX_SIZE, BSKY_TAB_ACTIVE_UNDERLINE_PX, BSKY_TAB_BAR_WIDTH_PX,
+    BSKY_THREAD_LINE_PX, BSKY_THREADGATE_RULE_NAMES, BSKY_TREE_AVI_PX, BSKY_TREE_INDENT_PX,
+    BlueskyBreakpoint, BlueskyFontScale, BlueskyLayoutSpec, BlueskyPalette, BlueskyThemeMode,
+    BlueskyThemeVariant, BskyAdvancedSearchFilters, BskyAtprotoAccountState, BskyBookmarkEntryView,
+    BskyCustomFeedRegistrationDraft, BskyEmbedView, BskyGroupedNotificationRow, BskyListPurpose,
+    BskyNotificationGroupKind, BskyOzoneConsoleState, BskyPostLabel, BskyProfileHeaderGeometry,
+    BskyProfileKind, BskyRecordPlaceholderKind, BskyRecordQuoteEmbed, BskyReportCategory,
+    BskyRichTextSegmentKind, BskySavedFeedRow, BskySavedFeedsEditorState,
+    BskyStarterPackWizardState, BskyStarterPackWizardStep, BskyThreadgateConfig,
+    BskyThreadgateMode, BskyUserModerationPrefsState, CommunityWorkspaceAction,
+    CommunityWorkspaceState, ComposerMediaDraft, OzoneModEventKind, OzoneQueueTab, OzoneTeamRole,
     alf_blues_legacy_audit, apply_bsky_mark_all_seen, bsky_can_toggle_adult_content,
     bsky_composer_can_act_as_bot, bsky_composer_can_add_image, bsky_composer_grapheme_count,
     bsky_composer_thread_numbering, bsky_composer_validate_publish, bsky_detect_first_link_url,
@@ -34,30 +55,7 @@ use gpui_telegram_desktop::views::community::{
     validate_bsky_report_reason, validate_ozone_label_value, validate_ozone_mod_event_for_role,
     verify_cjk_ime_preedit_cleared_on_input_switch, verify_cmd_shift_c_toggle_contract,
     verify_community_shell_bridge_methods, verify_escape_cascade_order,
-    verify_logout_workspace_teardown_contract, BlueskyBreakpoint, BlueskyFontScale,
-    BlueskyLayoutSpec, BlueskyPalette, BlueskyThemeMode, BlueskyThemeVariant,
-    BskyAdvancedSearchFilters, BskyAtprotoAccountState, BskyBookmarkEntryView,
-    BskyCustomFeedRegistrationDraft, BskyEmbedView, BskyGroupedNotificationRow, BskyListPurpose,
-    BskyNotificationGroupKind, BskyOzoneConsoleState, BskyPostLabel, BskyProfileHeaderGeometry,
-    BskyProfileKind, BskyRecordPlaceholderKind, BskyRecordQuoteEmbed, BskyReportCategory,
-    BskyRichTextSegmentKind, BskySavedFeedRow, BskySavedFeedsEditorState,
-    BskyStarterPackWizardState, BskyStarterPackWizardStep, BskyThreadgateConfig,
-    BskyThreadgateMode, BskyUserModerationPrefsState, CommunityWorkspaceAction,
-    CommunityWorkspaceState, ComposerMediaDraft, OzoneModEventKind, OzoneQueueTab, OzoneTeamRole,
-    BSKY_ANCHOR_FONT_PX, BSKY_BLOCKED_USER_TOAST, BSKY_BUTTERFLY_SIZE_PX,
-    BSKY_COMPOSE_CTA_TEXT, BSKY_COMPOSE_MINIMAL_PX, BSKY_COMPOSE_PROMPT_AVI_PX,
-    BSKY_COMPOSER_MAX_ALT_TEXT, BSKY_COMPOSER_MAX_DRAFT_GRAPHEMES,
-    BSKY_COMPOSER_MAX_GALLERY_IMAGES, BSKY_COMPOSER_MAX_GRAPHEMES, BSKY_COMPOSER_OVER_300_PIE_HEX,
-    BSKY_CONTENT_FILTER_LABELS, BSKY_DELETED_ANCHOR_TOMBSTONE, BSKY_EXPLORE_SECTIONS,
-    BSKY_INVALID_HANDLE_BADGE, BSKY_LABELER_SUB_CAP, BSKY_LEFT_NAV_ITEMS_COUNT,
-    BSKY_LINEAR_AVI_PX, BSKY_LOAD_LATEST_BTN_PX, BSKY_MAX_BIO_G, BSKY_MAX_DISPLAY_NAME_G,
-    BSKY_MAX_POST_LINES, BSKY_MAX_PRONOUNS_G, BSKY_MODERATION_LABELER_CAP, BSKY_NOTIF_TABS,
-    BSKY_POST_AVATAR_PX, BSKY_POST_MENU_ITEM_COUNT, BSKY_PROFILE_CARD_AVATAR_PX,
-    BSKY_REPLY_DISABLED_OPACITY, BSKY_REPORT_CATEGORIES_COUNT, BSKY_REPORT_MAX_REASON_G,
-    BSKY_RIGHT_NAV_TRENDING_MAX, BSKY_SAVED_FEEDS_ROW_HEIGHT_PX, BSKY_SEARCH_TABS,
-    BSKY_SELF_LABEL_VALUES, BSKY_STARTER_PACK_DEFAULT_SIZE, BSKY_STARTER_PACK_MAX_SIZE,
-    BSKY_TAB_ACTIVE_UNDERLINE_PX, BSKY_TAB_BAR_WIDTH_PX, BSKY_THREADGATE_RULE_NAMES,
-    BSKY_THREAD_LINE_PX, BSKY_TREE_AVI_PX, BSKY_TREE_INDENT_PX,
+    verify_logout_workspace_teardown_contract,
 };
 use gpui_telegram_desktop::views::shell::ActiveWorkspacePanel;
 use gpui_telegram_proto::community_contracts::{ActorKind, CommunityNotificationKind};
@@ -70,16 +68,25 @@ fn bsky_f21_alf_themes_breakpoints_and_inset_card_shell() {
     let dark = BlueskyPalette::for_mode(BlueskyThemeMode::Dark, BlueskyFontScale::Default);
 
     assert_eq!(BlueskyPalette::hex_string(light.bg), "#FFFFFF");
-    assert_eq!(BlueskyPalette::hex_string(light.border_contrast_low), "#DCE2EA");
+    assert_eq!(
+        BlueskyPalette::hex_string(light.border_contrast_low),
+        "#DCE2EA"
+    );
     assert_eq!(BlueskyPalette::hex_string(light.primary_500), "#006AFF");
 
     assert_eq!(BlueskyPalette::hex_string(dim.bg), "#151D28");
-    assert_eq!(BlueskyPalette::hex_string(dim.border_contrast_low), "#2C3A4E");
+    assert_eq!(
+        BlueskyPalette::hex_string(dim.border_contrast_low),
+        "#2C3A4E"
+    );
     assert_eq!(BlueskyPalette::hex_string(dim.primary_500), "#0F73FF");
     assert_eq!(BlueskyPalette::hex_string(dim.text_link), "#4D97FF");
 
     assert_eq!(BlueskyPalette::hex_string(dark.bg), "#000000");
-    assert_eq!(BlueskyPalette::hex_string(dark.border_contrast_low), "#232E3E");
+    assert_eq!(
+        BlueskyPalette::hex_string(dark.border_contrast_low),
+        "#232E3E"
+    );
     assert_eq!(BlueskyPalette::hex_string(dark.primary_500), "#006AFF");
     assert_eq!(BlueskyPalette::hex_string(dark.text_link), "#4291FF");
 
@@ -91,30 +98,70 @@ fn bsky_f21_alf_themes_breakpoints_and_inset_card_shell() {
     let td_dark = TdesktopThemePalette::build_openbot(TdesktopThemeMode::Night, 0x007CF7, 14, 18);
     let td_light = TdesktopThemePalette::build_openbot(TdesktopThemeMode::Day, 0x007CF7, 14, 18);
     assert_eq!(
-        BlueskyPalette::resolve(&td_dark, BlueskyThemeVariant::System, BlueskyFontScale::Default).mode,
+        BlueskyPalette::resolve(
+            &td_dark,
+            BlueskyThemeVariant::System,
+            BlueskyFontScale::Default
+        )
+        .mode,
         BlueskyThemeMode::Dim
     );
     assert_eq!(
-        BlueskyPalette::resolve(&td_light, BlueskyThemeVariant::System, BlueskyFontScale::Default).mode,
+        BlueskyPalette::resolve(
+            &td_light,
+            BlueskyThemeVariant::System,
+            BlueskyFontScale::Default
+        )
+        .mode,
         BlueskyThemeMode::Light
     );
 
     // Responsive 3/2/1 breakpoints & non-finite clamp
     let b1440 = BlueskyLayoutSpec::resolve(1440.0, 52.0);
     assert_eq!(b1440.breakpoint, BlueskyBreakpoint::FullThreeCol);
-    assert_eq!((b1440.left_nav_width_px, b1440.center_width_px, b1440.right_nav_width_px), (240.0, 600.0, 300.0));
+    assert_eq!(
+        (
+            b1440.left_nav_width_px,
+            b1440.center_width_px,
+            b1440.right_nav_width_px
+        ),
+        (240.0, 600.0, 300.0)
+    );
 
     let b1200 = BlueskyLayoutSpec::resolve(1200.0, 52.0);
     assert_eq!(b1200.breakpoint, BlueskyBreakpoint::CompactThreeColOffset);
-    assert_eq!((b1200.left_nav_width_px, b1200.center_width_px, b1200.right_nav_width_px, b1200.center_offset_x_px), (80.0, 600.0, 250.0, -105.0));
+    assert_eq!(
+        (
+            b1200.left_nav_width_px,
+            b1200.center_width_px,
+            b1200.right_nav_width_px,
+            b1200.center_offset_x_px
+        ),
+        (80.0, 600.0, 250.0, -105.0)
+    );
 
     let b900 = BlueskyLayoutSpec::resolve(900.0, 52.0);
     assert_eq!(b900.breakpoint, BlueskyBreakpoint::TwoColMinimal);
-    assert_eq!((b900.left_nav_width_px, b900.center_width_px, b900.right_nav_width_px), (80.0, 600.0, 0.0));
+    assert_eq!(
+        (
+            b900.left_nav_width_px,
+            b900.center_width_px,
+            b900.right_nav_width_px
+        ),
+        (80.0, 600.0, 0.0)
+    );
 
     let b640 = BlueskyLayoutSpec::resolve(640.0, 52.0);
     assert_eq!(b640.breakpoint, BlueskyBreakpoint::MobileOneCol);
-    assert_eq!((b640.columns, b640.left_nav_width_px, b640.right_nav_width_px, b640.horizontal_overflow_px), (1, 0.0, 0.0, 0.0));
+    assert_eq!(
+        (
+            b640.columns,
+            b640.left_nav_width_px,
+            b640.right_nav_width_px,
+            b640.horizontal_overflow_px
+        ),
+        (1, 0.0, 0.0, 0.0)
+    );
 
     let b_nan = BlueskyLayoutSpec::resolve(f32::NAN, f32::INFINITY);
     assert!(b_nan.center_width_px.is_finite() && b_nan.horizontal_overflow_px == 0.0);
@@ -179,11 +226,17 @@ fn bsky_f23_post_feed_item_10_embeds_shields_and_controls() {
     assert_eq!(BSKY_MAX_POST_LINES, 25);
     assert_eq!(BSKY_POST_MENU_ITEM_COUNT, 14);
     assert_eq!(BSKY_REPLY_DISABLED_OPACITY, 0.6);
-    assert_eq!(BSKY_BLOCKED_USER_TOAST, "Cannot interact with a blocked user");
+    assert_eq!(
+        BSKY_BLOCKED_USER_TOAST,
+        "Cannot interact with a blocked user"
+    );
     assert_eq!(BskyEmbedView::ALL_SUPPORTED_NAMES.len(), 10);
     assert_eq!([1, 2, 3, 4].map(bsky_image_grid_layout), [1, 2, 3, 4]);
     assert_eq!(bsky_repost_combined_count(12, 8), 20);
-    assert_eq!(bsky_interact_blocked_error(true), Some(BSKY_BLOCKED_USER_TOAST));
+    assert_eq!(
+        bsky_interact_blocked_error(true),
+        Some(BSKY_BLOCKED_USER_TOAST)
+    );
     assert_eq!(bsky_interact_blocked_error(false), None);
 
     // CJK + ZWJ Emoji UTF-8 byte-slice RichText facets + malformed mid-codepoint guard
@@ -211,7 +264,8 @@ fn bsky_f23_post_feed_item_10_embeds_shields_and_controls() {
         },
     ];
     let segs = bsky_slice_richtext_segments(text, &facets);
-    assert!(segs.iter().any(|s| s.text == "@alice.bsky.social" && matches!(s.kind, BskyRichTextSegmentKind::Mention { .. })));
+    assert!(segs.iter().any(|s| s.text == "@alice.bsky.social"
+        && matches!(s.kind, BskyRichTextSegmentKind::Mention { .. })));
     assert!(segs.iter().any(|s| s.text == "#rust" && matches!(s.kind, BskyRichTextSegmentKind::Hashtag { .. })));
 
     // ContentHider overridable vs noOverride
@@ -227,7 +281,8 @@ fn bsky_f23_post_feed_item_10_embeds_shields_and_controls() {
     let d1 = evaluate_bsky_content_hider(&warn, &prefs, false).unwrap();
     assert!(d1.hidden && !d1.no_override);
     assert!(st.toggle_bsky_content_hider_reveal("post_w"));
-    let d2 = evaluate_bsky_content_hider(&warn, &prefs, st.is_bsky_hider_revealed("post_w")).unwrap();
+    let d2 =
+        evaluate_bsky_content_hider(&warn, &prefs, st.is_bsky_hider_revealed("post_w")).unwrap();
     assert!(!d2.hidden && d2.revealed);
 
     let no_ov = vec![BskyPostLabel {
@@ -253,10 +308,22 @@ fn bsky_f23_post_feed_item_10_embeds_shields_and_controls() {
     assert!(!bsky_pwi_allows_embed_and_copy(&pwi, false));
     assert!(bsky_pwi_allows_embed_and_copy(&pwi, true));
     assert_eq!(bsky_post_menu_items(true, true, true, false).len(), 14);
-    assert_eq!(bsky_placeholder_label(BskyRecordPlaceholderKind::NotFound), "Deleted");
-    assert_eq!(bsky_placeholder_label(BskyRecordPlaceholderKind::Blocked), "Blocked");
-    assert_eq!(bsky_placeholder_label(BskyRecordPlaceholderKind::DetachedSelf), "Removed by you");
-    assert_eq!(bsky_placeholder_label(BskyRecordPlaceholderKind::DetachedAuthor), "Removed by author");
+    assert_eq!(
+        bsky_placeholder_label(BskyRecordPlaceholderKind::NotFound),
+        "Deleted"
+    );
+    assert_eq!(
+        bsky_placeholder_label(BskyRecordPlaceholderKind::Blocked),
+        "Blocked"
+    );
+    assert_eq!(
+        bsky_placeholder_label(BskyRecordPlaceholderKind::DetachedSelf),
+        "Removed by you"
+    );
+    assert_eq!(
+        bsky_placeholder_label(BskyRecordPlaceholderKind::DetachedAuthor),
+        "Removed by author"
+    );
 
     let q = BskyEmbedView::Record(BskyRecordQuoteEmbed {
         uri: "at://did:plc:a/app.bsky.feed.post/1".to_string(),
@@ -271,7 +338,10 @@ fn bsky_f23_post_feed_item_10_embeds_shields_and_controls() {
     });
     assert!(bsky_resolve_quote_embed_safe(&q, 0, false));
     assert!(!bsky_resolve_quote_embed_safe(&q, 1, false));
-    let lines_26 = (0..26).map(|i| format!("L{i}")).collect::<Vec<_>>().join("\n");
+    let lines_26 = (0..26)
+        .map(|i| format!("L{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(bsky_post_exceeds_max_lines(&lines_26));
 }
 

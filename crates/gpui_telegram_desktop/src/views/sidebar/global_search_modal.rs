@@ -9,19 +9,19 @@
 
 use std::ops::Range;
 
+use fabushi_ui_specs::contracts::avatar::AvatarMood;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use fabushi_ui_specs::contracts::avatar::AvatarMood;
 
 use crate::components::avatar::{render_canonical_bot_avatar, render_plush_bot_avatar};
 use crate::components::ui::{
-    sanitize_paste_text, utf16_len, utf16_offset_to_utf8, TextInputController,
+    TextInputController, sanitize_paste_text, utf16_len, utf16_offset_to_utf8,
 };
 use crate::i18n::tr_str;
-use crate::theme::{tg_icon_rgba, IconName, TdesktopThemePalette};
+use crate::theme::{IconName, TdesktopThemePalette, tg_icon_rgba};
 use crate::views::openbot::agent_studio::{
-    GlobalSearchResultItem, GlobalSearchSectionKind, GlobalSearchState, GlobalSearchTab,
-    GLOBAL_SEARCH_DEBOUNCE_MS, GLOBAL_SEARCH_RESULT_HEIGHT_PX,
+    GLOBAL_SEARCH_DEBOUNCE_MS, GLOBAL_SEARCH_RESULT_HEIGHT_PX, GlobalSearchResultItem,
+    GlobalSearchSectionKind, GlobalSearchState, GlobalSearchTab,
 };
 use crate::views::openbot::command_palette::{CommandPaletteState, PaletteScope};
 use crate::views::sidebar::sidebar_search_view::{snippet_around, split_highlight_segments};
@@ -195,7 +195,9 @@ impl GlobalSearchModal {
 
     fn activate_selected_unified(&mut self, cx: &mut Context<Self>) {
         if let Some(matched) = self.unified.selected_match() {
-            let item = self.unified.resolve_global_search_item_for_entry(&matched.entry);
+            let item = self
+                .unified
+                .resolve_global_search_item_for_entry(&matched.entry);
             self.activate_item(item, cx);
         } else if let Some(item) = self.state.selected_result().cloned() {
             self.activate_item(item, cx);
@@ -204,7 +206,9 @@ impl GlobalSearchModal {
 
     fn activate_shortcut_digit(&mut self, digit: usize, cx: &mut Context<Self>) {
         if let Some(matched) = self.unified.result_at_shortcut_digit(digit) {
-            let item = self.unified.resolve_global_search_item_for_entry(&matched.entry);
+            let item = self
+                .unified
+                .resolve_global_search_item_for_entry(&matched.entry);
             self.activate_item(item, cx);
         } else if let Some(item) = self.state.result_at_shortcut_digit(digit).cloned() {
             self.activate_item(item, cx);
@@ -474,7 +478,9 @@ impl EntityInputHandler for GlobalSearchModal {
             .ime
             .ime_preedit
             .as_deref()
-            .map_or(self.state.query.clone(), |p| format!("{}{}", self.state.query, p));
+            .map_or(self.state.query.clone(), |p| {
+                format!("{}{}", self.state.query, p)
+            });
         let start = utf16_offset_to_utf8(&full, range_utf16.start);
         let end = utf16_offset_to_utf8(&full, range_utf16.end).max(start);
         Some(full.get(start..end).unwrap_or("").to_string())
@@ -547,7 +553,8 @@ impl EntityInputHandler for GlobalSearchModal {
         if new_text.is_empty() {
             self.ime.clear_ime_state();
             let total_chars = self.state.query.chars().count();
-            self.state.set_caret_x((total_chars as f64) * 8.0, now_wall_ms());
+            self.state
+                .set_caret_x((total_chars as f64) * 8.0, now_wall_ms());
             cx.notify();
             return;
         }
@@ -561,7 +568,8 @@ impl EntityInputHandler for GlobalSearchModal {
                     .ime_preedit
                     .as_deref()
                     .map_or(0, |p| p.chars().count());
-            self.state.set_caret_x((total_chars as f64) * 8.0, now_wall_ms());
+            self.state
+                .set_caret_x((total_chars as f64) * 8.0, now_wall_ms());
             cx.notify();
         }
     }
@@ -573,15 +581,15 @@ impl EntityInputHandler for GlobalSearchModal {
         window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let container = crate::components::ui::effective_ime_container_bounds(element_bounds, window);
+        let container =
+            crate::components::ui::effective_ime_container_bounds(element_bounds, window);
         let chars = self.state.query.chars().count()
             + self
                 .ime
                 .ime_preedit
                 .as_deref()
                 .map_or(0, |p| p.chars().count());
-        let caret_x =
-            container.origin.x + px(42.0 + (chars as f32 * 8.0).min(240.0));
+        let caret_x = container.origin.x + px(42.0 + (chars as f32 * 8.0).min(240.0));
         let fallback = Bounds::new(
             point(caret_x, container.origin.y + px(14.0)),
             size(px(2.0), px(20.0)),
@@ -600,14 +608,7 @@ impl EntityInputHandler for GlobalSearchModal {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
-        Some(
-            utf16_len(&self.state.query)
-                + self
-                    .ime
-                    .ime_preedit
-                    .as_deref()
-                    .map_or(0, utf16_len),
-        )
+        Some(utf16_len(&self.state.query) + self.ime.ime_preedit.as_deref().map_or(0, utf16_len))
     }
 }
 
@@ -642,7 +643,12 @@ fn render_highlighted_text(
         .items_center()
         .text_size(px(font_size))
         .when(!pre.is_empty(), |el| {
-            el.child(div().font_weight(base_weight).text_color(base_color).child(pre))
+            el.child(
+                div()
+                    .font_weight(base_weight)
+                    .text_color(base_color)
+                    .child(pre),
+            )
         })
         .child(
             div()
@@ -756,9 +762,7 @@ impl Render for GlobalSearchModal {
         let vp_w = f32::from(vp.width);
         let vp_h = f32::from(vp.height);
         let modal_layout = crate::views::openbot::agent_studio::compute_global_search_modal_layout(
-            vp_w,
-            vp_h,
-            is_dark,
+            vp_w, vp_h, is_dark,
         );
         let (large_w, large_h) = self.unified.modal_dimensions();
         let card_w = (large_w as f32).min((vp_w - 48.0).max(320.0));
@@ -823,11 +827,7 @@ impl Render for GlobalSearchModal {
                     } else {
                         FontWeight::MEDIUM
                     })
-                    .text_color(if active {
-                        ob.text_on_light()
-                    } else {
-                        text_sec
-                    })
+                    .text_color(if active { ob.text_on_light() } else { text_sec })
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
@@ -1207,4 +1207,3 @@ impl Render for GlobalSearchModal {
             )
     }
 }
-

@@ -34,9 +34,9 @@ impl Default for MenuItemRateTranscribeSession {
 
 impl Render for MenuItemRateTranscribeSession {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .text_xs()
-            .text_color(rgb(0x82868A))
-            .child(format!("RateSession: {} feedback entries", self.rated_messages.len()))
+        div().text_xs().text_color(rgb(0x82868A)).child(format!(
+            "RateSession: {} feedback entries",
+            self.rated_messages.len()
+        ))
     }
 }

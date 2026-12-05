@@ -4,7 +4,7 @@ use gpui_telegram_core::error::{Result, TelegramError};
 use gpui_telegram_core::types::{ChatId, MessageFlags, MsgId, PeerId};
 use gpui_telegram_proto::message::{DeleteTombstone, MessageContent, MessageItem};
 use gpui_telegram_proto::sync::{PtsUpdate, UpdateEvent};
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{OptionalExtension, params};
 
 pub fn messages_equal_semantically(a: &MessageItem, b: &MessageItem) -> bool {
     a.chat_id == b.chat_id
@@ -17,19 +17,30 @@ pub fn messages_equal_semantically(a: &MessageItem, b: &MessageItem) -> bool {
 
 pub fn validate_incoming_ids(msg: &MessageItem) -> Result<()> {
     if msg.sender_id.0 == 0 || msg.sender_id.0 > i64::MAX as u64 {
-        return Err(TelegramError::Validation("Invalid sender_id out of SQLite positive range".into()));
+        return Err(TelegramError::Validation(
+            "Invalid sender_id out of SQLite positive range".into(),
+        ));
     }
     if let Some(nonce) = msg.client_nonce {
         if nonce > i64::MAX as u64 {
-            return Err(TelegramError::Validation("client_nonce exceeds signed 64-bit SQLite range".into()));
+            return Err(TelegramError::Validation(
+                "client_nonce exceeds signed 64-bit SQLite range".into(),
+            ));
         }
     }
     Ok(())
 }
 
 pub enum TxCommitOutcome {
-    Committed { item: MessageItem, update: PtsUpdate },
-    Duplicate { item: MessageItem, pts: u64, created_at_ms: i64 },
+    Committed {
+        item: MessageItem,
+        update: PtsUpdate,
+    },
+    Duplicate {
+        item: MessageItem,
+        pts: u64,
+        created_at_ms: i64,
+    },
 }
 
 pub fn commit_incoming_message_tx(
@@ -172,7 +183,12 @@ pub fn edit_message_tx(
     })
 }
 
-pub fn delete_messages_tx(db: &ServerDatabase, chat_id: ChatId, message_ids: Vec<MsgId>, for_everyone: bool) -> Result<PtsUpdate> {
+pub fn delete_messages_tx(
+    db: &ServerDatabase,
+    chat_id: ChatId,
+    message_ids: Vec<MsgId>,
+    for_everyone: bool,
+) -> Result<PtsUpdate> {
     let now_ms = chrono::Utc::now().timestamp_millis();
     db.pool().with_transaction(|tx| {
         for &id in &message_ids {

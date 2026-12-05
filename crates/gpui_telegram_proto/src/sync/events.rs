@@ -30,7 +30,12 @@ pub struct TypingEvent {
 
 impl TypingEvent {
     pub fn new(chat_id: ChatId, user_id: UserId, action: TypingAction) -> Self {
-        Self { chat_id, user_id, action, timestamp_ms: chrono::Utc::now().timestamp_millis(), }
+        Self {
+            chat_id,
+            user_id,
+            action,
+            timestamp_ms: chrono::Utc::now().timestamp_millis(),
+        }
     }
 }
 
@@ -44,7 +49,12 @@ pub struct ReadHistoryEvent {
 
 impl ReadHistoryEvent {
     pub fn new(chat_id: ChatId, max_id: MessageId, is_outbox: bool, unread_count: u32) -> Self {
-        Self { chat_id, max_id, is_outbox, unread_count, }
+        Self {
+            chat_id,
+            max_id,
+            is_outbox,
+            unread_count,
+        }
     }
 }
 
@@ -57,8 +67,18 @@ pub struct ReactionEvent {
 }
 
 impl ReactionEvent {
-    pub fn new(chat_id: ChatId, message_id: MessageId, user_id: UserId, reactions: Vec<ReactionCount>) -> Self {
-        Self { chat_id, message_id, user_id, reactions, }
+    pub fn new(
+        chat_id: ChatId,
+        message_id: MessageId,
+        user_id: UserId,
+        reactions: Vec<ReactionCount>,
+    ) -> Self {
+        Self {
+            chat_id,
+            message_id,
+            user_id,
+            reactions,
+        }
     }
 }
 
@@ -96,19 +116,59 @@ pub enum UpdateEvent {
     ReadHistory(ReadHistoryEvent),
     MessageReactions(ReactionEvent),
     ReactionUpdated(ReactionEvent),
-    UserStatusChanged { user_id: UserId, status: UserStatus },
-    PinnedMessageChanged { message_id: Option<MessageId> },
-    ReadHistoryOut { max_id: MessageId },
-    ReadHistoryIn { max_id: MessageId },
-    PollUpdated { chat_id: ChatId, message_id: MessageId, poll: PollCard, },
-    TodoUpdated { chat_id: ChatId, message_id: MessageId, todo: TodoCard, },
-    PinnedMessagesChanged { chat_id: ChatId, pinned_ids: Vec<MessageId>, },
-    DraftUpdated { chat_id: ChatId, topic_id: Option<i64>, draft: Option<DraftDto>, },
-    ForumTopicChanged { chat_id: ChatId, topic: ForumTopicDto, },
-    FolderChanged { folder: FolderDto, },
-    CallUpdated { call_id: String, state: String, signal: Option<CallSignalRequest>, },
-    StoryUpdated { story: StoryDto, },
-    AgentFloorChanged { chat_id: ChatId, current_speaker: Option<String>, queued_count: usize, loop_hops: u32, },
+    UserStatusChanged {
+        user_id: UserId,
+        status: UserStatus,
+    },
+    PinnedMessageChanged {
+        message_id: Option<MessageId>,
+    },
+    ReadHistoryOut {
+        max_id: MessageId,
+    },
+    ReadHistoryIn {
+        max_id: MessageId,
+    },
+    PollUpdated {
+        chat_id: ChatId,
+        message_id: MessageId,
+        poll: PollCard,
+    },
+    TodoUpdated {
+        chat_id: ChatId,
+        message_id: MessageId,
+        todo: TodoCard,
+    },
+    PinnedMessagesChanged {
+        chat_id: ChatId,
+        pinned_ids: Vec<MessageId>,
+    },
+    DraftUpdated {
+        chat_id: ChatId,
+        topic_id: Option<i64>,
+        draft: Option<DraftDto>,
+    },
+    ForumTopicChanged {
+        chat_id: ChatId,
+        topic: ForumTopicDto,
+    },
+    FolderChanged {
+        folder: FolderDto,
+    },
+    CallUpdated {
+        call_id: String,
+        state: String,
+        signal: Option<CallSignalRequest>,
+    },
+    StoryUpdated {
+        story: StoryDto,
+    },
+    AgentFloorChanged {
+        chat_id: ChatId,
+        current_speaker: Option<String>,
+        queued_count: usize,
+        loop_hops: u32,
+    },
     AgentWorkspaceUpdated {
         chat_id: ChatId,
         revision: u64,
@@ -116,7 +176,13 @@ pub enum UpdateEvent {
         value: serde_json::Value,
         updated_by: String,
     },
-    AgentHandoffEvent { chat_id: ChatId, from_agent: String, to_agent: String, hop: u32, max_hops: u32, },
+    AgentHandoffEvent {
+        chat_id: ChatId,
+        from_agent: String,
+        to_agent: String,
+        hop: u32,
+        max_hops: u32,
+    },
     BotActivityChanged {
         chat_id: ChatId,
         bot_user_id: UserId,
@@ -146,7 +212,11 @@ pub enum UpdateEvent {
         review_status: crate::creations::CreationReviewStatus,
         cloud_revision: i64,
     },
-    PublicCatalogChanged { creation_id: String, kind: crate::creations::CreationKind, action: String, },
+    PublicCatalogChanged {
+        creation_id: String,
+        kind: crate::creations::CreationKind,
+        action: String,
+    },
     #[serde(rename = "community_event")]
     CommunityEvent {
         event_kind: String,
@@ -193,7 +263,13 @@ pub enum UpdateEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ttl_seconds: Option<u32>,
     },
-    AdminLogEntryAdded { chat_id: ChatId, entry_id: i64, },
-    JoinRequestUpdated { chat_id: ChatId, user_id: UserId, status: String, },
+    AdminLogEntryAdded {
+        chat_id: ChatId,
+        entry_id: i64,
+    },
+    JoinRequestUpdated {
+        chat_id: ChatId,
+        user_id: UserId,
+        status: String,
+    },
 }
-

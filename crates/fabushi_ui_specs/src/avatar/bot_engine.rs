@@ -2,18 +2,16 @@
 
 use crate::contracts::{BloubExpression, BloubParametricState, BloubShape, EngineShapeId};
 
-use super::bot_engine_eval::{blend_raw_pose, eval_state_raw_pose, ExprWeight, ShapeWeight};
+use super::bot_engine_eval::{ExprWeight, ShapeWeight, blend_raw_pose, eval_state_raw_pose};
 use super::bot_engine_pose::*;
 use super::eyefit_data::{
-    blend_expression, compose_eye_transforms, expression_def, DecalageOffset, ExpressionDef,
-    GazeAngles,
+    DecalageOffset, ExpressionDef, GazeAngles, blend_expression, compose_eye_transforms,
+    expression_def,
 };
 use super::eyefit_fit::{
     decalage_for, decalage_for_custom_face, fit_eyes_zero_clipping, verify_eyes_zero_clipping,
 };
-use super::silhouettes::{
-    bloub_to_engine_shape, engine_shape_radii, silhouette_svg_path, RAYON,
-};
+use super::silhouettes::{RAYON, bloub_to_engine_shape, engine_shape_radii, silhouette_svg_path};
 
 pub struct BloubBotEngine {
     cur_shape: EngineShapeId,
@@ -348,11 +346,30 @@ impl BloubBotEngine {
         self.look_prev = None;
         self.look_cur = LookOverride {
             yaw: if look.yaw.is_finite() { look.yaw } else { 0.0 },
-            pitch: if look.pitch.is_finite() { look.pitch } else { 0.0 },
-            mix: if look.mix.is_finite() { look.mix.clamp(0.0, 1.0) } else { 0.0 },
-            spin: if look.spin.is_finite() { look.spin } else { 0.0 },
-            wander: if look.wander.is_finite() { look.wander.clamp(0.0, 1.0) } else { 0.0 },
-            blink: look.blink.filter(|b| b.is_finite()).map(|b| b.clamp(0.0, 1.0)),
+            pitch: if look.pitch.is_finite() {
+                look.pitch
+            } else {
+                0.0
+            },
+            mix: if look.mix.is_finite() {
+                look.mix.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+            spin: if look.spin.is_finite() {
+                look.spin
+            } else {
+                0.0
+            },
+            wander: if look.wander.is_finite() {
+                look.wander.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+            blink: look
+                .blink
+                .filter(|b| b.is_finite())
+                .map(|b| b.clamp(0.0, 1.0)),
         };
         self.look_at = f64::NEG_INFINITY;
     }
@@ -710,5 +727,3 @@ impl BloubBotEngine {
         }
     }
 }
-
-

@@ -268,7 +268,10 @@ mod tests {
             brand: "Fabushi".to_string(),
             engine: "fabushi-harness".to_string(),
             canonical_api_prefix: FABUSHI_CANONICAL_API_PREFIX.to_string(),
-            deprecated_prefixes: FABUSHI_DEPRECATED_API_PREFIXES.iter().map(|s| (*s).to_string()).collect(),
+            deprecated_prefixes: FABUSHI_DEPRECATED_API_PREFIXES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
             state_db_ok: true,
             state_db_schema_version: 2,
             state_db_journal_mode: "wal".to_string(),
@@ -308,7 +311,10 @@ mod tests {
                 untrusted_arg_stripping_enabled: true,
             },
             host_id: "local".to_string(),
-            capabilities: vec!["fabushi_harness".to_string(), "progressive_tools".to_string()],
+            capabilities: vec![
+                "fabushi_harness".to_string(),
+                "progressive_tools".to_string(),
+            ],
             deprecated_routes: vec![FabushiDeprecatedPrefixDto {
                 legacy_prefix: "/api/v1/orca".to_string(),
                 canonical_prefix: FABUSHI_CANONICAL_API_PREFIX.to_string(),

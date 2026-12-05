@@ -21,8 +21,14 @@ pub enum AgentReasoningEffort {
 
 impl AgentReasoningEffort {
     pub const ALL: [Self; 8] = [
-        Self::None, Self::Minimal, Self::Low, Self::Medium,
-        Self::High, Self::XHigh, Self::Max, Self::Ultra,
+        Self::None,
+        Self::Minimal,
+        Self::Low,
+        Self::Medium,
+        Self::High,
+        Self::XHigh,
+        Self::Max,
+        Self::Ultra,
     ];
 
     pub const fn as_str(self) -> &'static str {

@@ -79,8 +79,11 @@ impl CodingDriver for AcpDriver {
         let _init_resp = wait_rpc_response(&mut reader, 1, ctx.timeouts.rpc_handshake).await?;
 
         // 2. Create or resume ACP session.
-        let session_id = if let Some(existing) =
-            req.provider_session_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        let session_id = if let Some(existing) = req
+            .provider_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
         {
             existing.to_string()
         } else {
@@ -204,7 +207,13 @@ impl CodingDriver for AcpDriver {
                         .unwrap_or("tool");
                     let req_id = format!("acp_perm_{}", uuid::Uuid::new_v4().simple());
                     let decision = ctx
-                        .request_approval(req_id, kind, title, title, &format!("acp:{kind}:{title}"))
+                        .request_approval(
+                            req_id,
+                            kind,
+                            title,
+                            title,
+                            &format!("acp:{kind}:{title}"),
+                        )
                         .await;
                     let outcome = match decision {
                         DriverApprovalDecision::AllowOnce => "allow_once",
@@ -248,11 +257,12 @@ async fn wait_rpc_response<R: tokio::io::AsyncBufRead + Unpin>(
         if rem.is_zero() {
             return Err(format!("Timed out waiting for ACP RPC id={expected_id}"));
         }
-        let line = tokio::time::timeout(rem, read_ndjson_line_bounded(reader, MAX_NDJSON_LINE_BYTES))
-            .await
-            .map_err(|_| format!("Timed out waiting for ACP RPC id={expected_id}"))?
-            .map_err(|e| format!("ACP handshake read error: {e}"))?
-            .ok_or_else(|| format!("ACP process closed before answering id={expected_id}"))?;
+        let line =
+            tokio::time::timeout(rem, read_ndjson_line_bounded(reader, MAX_NDJSON_LINE_BYTES))
+                .await
+                .map_err(|_| format!("Timed out waiting for ACP RPC id={expected_id}"))?
+                .map_err(|e| format!("ACP handshake read error: {e}"))?
+                .ok_or_else(|| format!("ACP process closed before answering id={expected_id}"))?;
         let Ok(val) = serde_json::from_str::<Value>(line.trim()) else {
             continue;
         };
@@ -265,12 +275,7 @@ async fn wait_rpc_response<R: tokio::io::AsyncBufRead + Unpin>(
     }
 }
 
-fn handle_acp_update(
-    msg: &Value,
-    turn_id: &str,
-    ctx: &DriverContext,
-    out: &mut DriverTurnOutput,
-) {
+fn handle_acp_update(msg: &Value, turn_id: &str, ctx: &DriverContext, out: &mut DriverTurnOutput) {
     let Some(update) = msg.pointer("/params/update") else {
         return;
     };
@@ -301,9 +306,18 @@ fn handle_acp_update(
             }
         }
         "tool_call" | "tool_call_update" => {
-            let call_id = update.get("toolCallId").and_then(Value::as_str).unwrap_or("");
-            let title = update.get("title").and_then(Value::as_str).unwrap_or("tool");
-            let status = update.get("status").and_then(Value::as_str).unwrap_or("running");
+            let call_id = update
+                .get("toolCallId")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let title = update
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("tool");
+            let status = update
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("running");
             ctx.emit_event(DriverEvent::ToolStep {
                 turn_id: turn_id.to_string(),
                 call_id: call_id.to_string(),

@@ -36,9 +36,9 @@ impl Default for WindowThemeEditorBoxThemes {
 
 impl Render for WindowThemeEditorBoxThemes {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .text_xs()
-            .text_color(rgb(0x82868A))
-            .child(format!("ThemeEditorBox: title='{}', open={}", self.theme_title, self.is_open))
+        div().text_xs().text_color(rgb(0x82868A)).child(format!(
+            "ThemeEditorBox: title='{}', open={}",
+            self.theme_title, self.is_open
+        ))
     }
 }

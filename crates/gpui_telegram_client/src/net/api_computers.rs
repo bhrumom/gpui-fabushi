@@ -22,7 +22,9 @@ use gpui_telegram_proto::remote_control_contracts::{
     AssistStartResponse, ClipboardPayloadDto, DisplayInfoDto, McpOAuthGrantsResponse,
     RemoteAssistConfigDto, RemoteSessionDisconnectRequest, RemoteSessionsResponse,
 };
-use gpui_telegram_proto::tailnet_contracts::{ TailnetNetMap, TailnetRegisterRequest, TailnetStunResponse, };
+use gpui_telegram_proto::tailnet_contracts::{
+    TailnetNetMap, TailnetRegisterRequest, TailnetStunResponse,
+};
 use reqwest::Method;
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -53,7 +55,10 @@ pub fn shared_remote_engine() -> &'static LocalRemoteEngine {
         pty_mux: Arc::new(PtyMuxServer::new()),
         capture: Arc::new(ScreenCaptureEngine::new()),
         input: Arc::new(NativeInputEngine::new()),
-        clipboard: Arc::new(ClipboardSyncEngine::new(format!("host-{}", std::process::id()))),
+        clipboard: Arc::new(ClipboardSyncEngine::new(format!(
+            "host-{}",
+            std::process::id()
+        ))),
         display_privacy: Arc::new(DisplayPrivacyManager::new()),
         accessibility: Arc::new(AccessibilityEngine),
         audio: Arc::new(AudioPipeline::new()),
@@ -62,8 +67,12 @@ pub fn shared_remote_engine() -> &'static LocalRemoteEngine {
 
 fn sanitize_hostname_candidate(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() { return None; }
-    if trimmed.parse::<std::net::IpAddr>().is_ok() { return None; }
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.parse::<std::net::IpAddr>().is_ok() {
+        return None;
+    }
     Some(trimmed.to_string())
 }
 
@@ -81,11 +90,15 @@ pub fn detect_local_hostname() -> String {
         {
             let guard = cache.lock();
             if let Some((ts, ref cached)) = *guard {
-                if ts.elapsed() < Duration::from_secs(300) && !cached.is_empty() { return cached.clone(); }
+                if ts.elapsed() < Duration::from_secs(300) && !cached.is_empty() {
+                    return cached.clone();
+                }
             }
         }
         for key in ["ComputerName", "LocalHostName"] {
-            if let Ok(output) = std::process::Command::new("scutil").args(["--get", key]).output()
+            if let Ok(output) = std::process::Command::new("scutil")
+                .args(["--get", key])
+                .output()
             {
                 if output.status.success() {
                     if let Ok(raw) = std::str::from_utf8(&output.stdout) {
@@ -122,11 +135,15 @@ pub fn detect_local_hostname() -> String {
 
     for var in ["HOSTNAME", "COMPUTERNAME"] {
         if let Ok(val) = std::env::var(var) {
-            if let Some(clean) = sanitize_hostname_candidate(&val) { return clean; }
+            if let Some(clean) = sanitize_hostname_candidate(&val) {
+                return clean;
+            }
         }
     }
 
-    if cfg!(target_os = "macos") && saw_ip_hostname { return format!("Mac ({})", std::env::consts::ARCH); }
+    if cfg!(target_os = "macos") && saw_ip_hostname {
+        return format!("Mac ({})", std::env::consts::ARCH);
+    }
 
     "localhost".to_string()
 }
@@ -154,7 +171,10 @@ fn is_docker_bridge_172(ip: std::net::Ipv4Addr) -> bool {
     o[0] == 172 && (o[1] == 17 || o[1] == 18)
 }
 
-fn is_cgnat_100(ip: std::net::Ipv4Addr) -> bool { let o = ip.octets(); o[0] == 100 && (64..=127).contains(&o[1]) }
+fn is_cgnat_100(ip: std::net::Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 100 && (64..=127).contains(&o[1])
+}
 
 fn is_preferred_lan_rfc1918(ip: std::net::Ipv4Addr) -> bool {
     let o = ip.octets();
@@ -185,7 +205,11 @@ pub fn detect_real_lan_ips() -> Vec<String> {
     {
         struct IfAddrsGuard(*mut libc::ifaddrs);
         impl Drop for IfAddrsGuard {
-            fn drop(&mut self) { if !self.0.is_null() { unsafe { libc::freeifaddrs(self.0) }; } }
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe { libc::freeifaddrs(self.0) };
+                }
+            }
         }
 
         let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
@@ -199,19 +223,28 @@ pub fn detect_real_lan_ips() -> Vec<String> {
 
                 let is_up = (ifa.ifa_flags as u64) & (libc::IFF_UP as u64) != 0;
                 let is_loopback = (ifa.ifa_flags as u64) & (libc::IFF_LOOPBACK as u64) != 0;
-                if !is_up || is_loopback || ifa.ifa_addr.is_null() || ifa.ifa_name.is_null() { continue; }
+                if !is_up || is_loopback || ifa.ifa_addr.is_null() || ifa.ifa_name.is_null() {
+                    continue;
+                }
 
                 let if_name = unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) }
-                    .to_string_lossy().into_owned();
-                if is_ignored_interface_name(&if_name) { continue; }
+                    .to_string_lossy()
+                    .into_owned();
+                if is_ignored_interface_name(&if_name) {
+                    continue;
+                }
 
                 let sa = unsafe { std::ptr::read_unaligned(ifa.ifa_addr) };
-                if sa.sa_family as i32 != libc::AF_INET { continue; }
+                if sa.sa_family as i32 != libc::AF_INET {
+                    continue;
+                }
 
                 let sin =
                     unsafe { std::ptr::read_unaligned(ifa.ifa_addr as *const libc::sockaddr_in) };
                 let ipv4 = std::net::Ipv4Addr::from(sin.sin_addr.s_addr.to_ne_bytes());
-                if is_invalid_or_virtual_lan_ipv4(ipv4) { continue; }
+                if is_invalid_or_virtual_lan_ipv4(ipv4) {
+                    continue;
+                }
 
                 let primary_nic = is_primary_physical_iface(&if_name);
                 let tier = if primary_nic && is_preferred_lan_rfc1918(ipv4) {
@@ -235,14 +268,26 @@ pub fn detect_real_lan_ips() -> Vec<String> {
         }
     }
 
-    if candidates.iter().any(|(_, _, ip)| is_preferred_lan_rfc1918(*ip)) {
+    if candidates
+        .iter()
+        .any(|(_, _, ip)| is_preferred_lan_rfc1918(*ip))
+    {
         candidates.retain(|(_, _, ip)| !is_docker_bridge_172(*ip));
     }
 
-    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+    candidates.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
 
     let mut out = Vec::new();
-    for (_, _, ip) in candidates { let s = ip.to_string(); if !out.contains(&s) { out.push(s); } }
+    for (_, _, ip) in candidates {
+        let s = ip.to_string();
+        if !out.contains(&s) {
+            out.push(s);
+        }
+    }
 
     if out.is_empty() {
         if let Ok(addr) = std::net::UdpSocket::bind("0.0.0.0:0").and_then(|sock| {
@@ -250,7 +295,9 @@ pub fn detect_real_lan_ips() -> Vec<String> {
             sock.local_addr()
         }) {
             if let std::net::IpAddr::V4(ipv4) = addr.ip() {
-                if !is_invalid_or_virtual_lan_ipv4(ipv4) { out.push(ipv4.to_string()); }
+                if !is_invalid_or_virtual_lan_ipv4(ipv4) {
+                    out.push(ipv4.to_string());
+                }
             }
         }
     }
@@ -262,18 +309,28 @@ pub fn detect_real_lan_ips() -> Vec<String> {
 pub fn detect_local_host_info() -> (String, String, String) {
     let real_ips = detect_real_lan_ips();
     let has_non_bridge_lan = real_ips.iter().any(|ip| {
-        ip.parse::<std::net::Ipv4Addr>().map(|v4| !is_docker_bridge_172(v4) && !is_invalid_or_virtual_lan_ipv4(v4))
+        ip.parse::<std::net::Ipv4Addr>()
+            .map(|v4| !is_docker_bridge_172(v4) && !is_invalid_or_virtual_lan_ipv4(v4))
             .unwrap_or(false)
     });
     let ip = if has_non_bridge_lan {
-        real_ips.into_iter().find(|s| {
+        real_ips
+            .into_iter()
+            .find(|s| {
                 s.parse::<std::net::Ipv4Addr>()
-                    .map(|v4| !is_docker_bridge_172(v4) && !is_invalid_or_virtual_lan_ipv4(v4)).unwrap_or(false)
-            }).unwrap_or_else(|| "127.0.0.1".to_string())
+                    .map(|v4| !is_docker_bridge_172(v4) && !is_invalid_or_virtual_lan_ipv4(v4))
+                    .unwrap_or(false)
+            })
+            .unwrap_or_else(|| "127.0.0.1".to_string())
     } else {
-        real_ips.into_iter().find(|s| {
-                s.parse::<std::net::Ipv4Addr>().map(|v4| !is_invalid_or_virtual_lan_ipv4(v4)).unwrap_or(false)
-            }).unwrap_or_else(|| "127.0.0.1".to_string())
+        real_ips
+            .into_iter()
+            .find(|s| {
+                s.parse::<std::net::Ipv4Addr>()
+                    .map(|v4| !is_invalid_or_virtual_lan_ipv4(v4))
+                    .unwrap_or(false)
+            })
+            .unwrap_or_else(|| "127.0.0.1".to_string())
     };
 
     let os_pretty = match std::env::consts::OS {
@@ -284,8 +341,11 @@ pub fn detect_local_host_info() -> (String, String, String) {
     };
     let hostname = detect_local_hostname();
     let os_name = format!("{} {} ({})", os_pretty, std::env::consts::ARCH, hostname);
-    let resolution = std::env::var("GPUI_SCREEN_RESOLUTION").ok().map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty()).unwrap_or_else(|| "1440x900".to_string());
+    let resolution = std::env::var("GPUI_SCREEN_RESOLUTION")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "1440x900".to_string());
 
     (ip, os_name, resolution)
 }
@@ -293,11 +353,19 @@ pub fn detect_local_host_info() -> (String, String, String) {
 pub(crate) fn build_local_register_request(device_id: String) -> RegisterLocalComputerRequest {
     let (ip_address, os_name, resolution) = detect_local_host_info();
     let display_name = detect_local_hostname();
-    RegisterLocalComputerRequest { device_id, display_name, ip_address, os_name, resolution, }
+    RegisterLocalComputerRequest {
+        device_id,
+        display_name,
+        ip_address,
+        os_name,
+        resolution,
+    }
 }
 
 fn truncate_bytes_lossy(bytes: &[u8], max_bytes: usize) -> String {
-    if bytes.len() <= max_bytes { return String::from_utf8_lossy(bytes).into_owned(); }
+    if bytes.len() <= max_bytes {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
     let lossy = String::from_utf8_lossy(&bytes[..max_bytes]);
     format!("{}\n...[truncated]", lossy)
 }
@@ -341,7 +409,10 @@ fn crc32_ieee(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &b in data {
         crc ^= b as u32;
-        for _ in 0..8 { let mask = (crc & 1).wrapping_neg(); crc = (crc >> 1) ^ (0xEDB8_8320 & mask); }
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
     }
     !crc
 }
@@ -350,7 +421,10 @@ fn adler32(data: &[u8]) -> u32 {
     const MOD_ADLER: u32 = 65521;
     let mut a = 1u32;
     let mut b = 0u32;
-    for &byte in data { a = (a + byte as u32) % MOD_ADLER; b = (b + a) % MOD_ADLER; }
+    for &byte in data {
+        a = (a + byte as u32) % MOD_ADLER;
+        b = (b + a) % MOD_ADLER;
+    }
     (b << 16) | a
 }
 
@@ -410,7 +484,11 @@ fn generate_fallback_screen_png_bytes(width: u32, height: u32) -> Vec<u8> {
                 (30u8, 41u8, 59u8)
             } else {
                 let grad = ((y * 24) / height.max(1)) as u8;
-                (15u8.saturating_add(grad / 2), 23u8.saturating_add(grad / 2), 42u8.saturating_add(grad))
+                (
+                    15u8.saturating_add(grad / 2),
+                    23u8.saturating_add(grad / 2),
+                    42u8.saturating_add(grad),
+                )
             };
             raw.push(r);
             raw.push(g);
@@ -443,7 +521,10 @@ fn hex_sha256(bytes: &[u8]) -> String {
     let digest = hasher.finalize();
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(64);
-    for b in digest { out.push(HEX[(b >> 4) as usize] as char); out.push(HEX[(b & 0x0f) as usize] as char); }
+    for b in digest {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
     out
 }
 
@@ -466,7 +547,9 @@ fn headless_clipboard_slot() -> &'static parking_lot::RwLock<ClipboardPayloadDto
     })
 }
 
-async fn capture_screen_png_data_url(force_fallback: bool) -> (String, &'static str, Option<String>) {
+async fn capture_screen_png_data_url(
+    force_fallback: bool,
+) -> (String, &'static str, Option<String>) {
     let mut capture_error: Option<(bool, String)> = None;
     if !force_fallback
         && !is_headless_or_unit_test()
@@ -475,24 +558,38 @@ async fn capture_screen_png_data_url(force_fallback: bool) -> (String, &'static 
         let engine = shared_remote_engine();
         let display_idx = engine.display_privacy.active_display_index();
         let capture_res = tokio::task::spawn_blocking(move || {
-            engine.capture.capture_screen(display_idx, CaptureFormat::Png)
-        }).await;
+            engine
+                .capture
+                .capture_screen(display_idx, CaptureFormat::Png)
+        })
+        .await;
 
         match capture_res {
             Ok(Ok(frame))
                 if frame.data.len() > 8
                     && (frame.data.starts_with(b"\x89PNG\r\n\x1a\n")
                         || frame.data.starts_with(b"\xff\xd8\xff")) =>
-            { return (frame.to_data_url(), "fabushi_remote_engine", None); }
+            {
+                return (frame.to_data_url(), "fabushi_remote_engine", None);
+            }
             Ok(Ok(_)) => {
-                capture_error = Some((false, "screen capture returned an empty or invalid frame".to_string()));
+                capture_error = Some((
+                    false,
+                    "screen capture returned an empty or invalid frame".to_string(),
+                ));
             }
             Ok(Err(err)) => {
-                let is_perm = matches!(err, fabushi_remote_engine::RemoteEngineError::PermissionDenied(_));
+                let is_perm = matches!(
+                    err,
+                    fabushi_remote_engine::RemoteEngineError::PermissionDenied(_)
+                );
                 capture_error = Some((is_perm, err.to_string()));
             }
             Err(join_err) => {
-                capture_error = Some((false, format!("screen capture worker join error: {join_err}")));
+                capture_error = Some((
+                    false,
+                    format!("screen capture worker join error: {join_err}"),
+                ));
             }
         }
     }
@@ -512,7 +609,9 @@ pub async fn execute_local_computer_op(
     node_id: &str,
     command_id: &str,
     op: &RemoteComputerOp,
-) -> RemoteComputerCommandResult { execute_local_computer_op_inner(node_id, command_id, op, false).await }
+) -> RemoteComputerCommandResult {
+    execute_local_computer_op_inner(node_id, command_id, op, false).await
+}
 
 async fn execute_local_computer_op_inner(
     node_id: &str,
@@ -546,13 +645,17 @@ async fn execute_local_computer_op_inner(
             let shell = gpui_telegram_core::shell_env::resolve_local_exec_shell();
             let mut cmd = tokio::process::Command::new(&shell.program);
             cmd.args(shell.args_for_command(command));
-            for (k, v) in gpui_telegram_core::shell_env::launch_env_pairs(None, &[]) { cmd.env(k, v); }
+            for (k, v) in gpui_telegram_core::shell_env::launch_env_pairs(None, &[]) {
+                cmd.env(k, v);
+            }
 
             if let Some(dir) = cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 let expanded = gpui_telegram_core::shell_env::expand_leading_tilde(dir);
                 cmd.current_dir(expanded);
             } else if let Some(home) = gpui_telegram_core::shell_env::user_home_dir() {
-                if home.is_dir() { cmd.current_dir(home); }
+                if home.is_dir() {
+                    cmd.current_dir(home);
+                }
             }
             cmd.kill_on_drop(true);
 
@@ -564,19 +667,28 @@ async fn execute_local_computer_op_inner(
                     result.stdout = truncate_bytes_lossy(&output.stdout, MAX_LOCAL_OUTPUT_BYTES);
                     result.stderr = truncate_bytes_lossy(&output.stderr, MAX_LOCAL_OUTPUT_BYTES);
                 }
-                Ok(Err(err)) => { result.stderr = format!("Failed to spawn command: {}", err); }
-                Err(_) => { result.stderr = format!("Command timed out after {} ms", wait_ms); }
+                Ok(Err(err)) => {
+                    result.stderr = format!("Failed to spawn command: {}", err);
+                }
+                Err(_) => {
+                    result.stderr = format!("Command timed out after {} ms", wait_ms);
+                }
             }
         }
         RemoteComputerOp::ReadFile { path, max_bytes } => {
-            let limit = max_bytes.unwrap_or(MAX_LOCAL_OUTPUT_BYTES).clamp(1, 1024 * 1024);
+            let limit = max_bytes
+                .unwrap_or(MAX_LOCAL_OUTPUT_BYTES)
+                .clamp(1, 1024 * 1024);
             match tokio::fs::read(path).await {
                 Ok(bytes) => {
                     result.ok = true;
                     result.exit_code = 0;
                     result.stdout = truncate_bytes_lossy(&bytes, limit);
                 }
-                Err(err) => { result.exit_code = 1; result.stderr = format!("Failed to read '{}': {}", path, err); }
+                Err(err) => {
+                    result.exit_code = 1;
+                    result.stderr = format!("Failed to read '{}': {}", path, err);
+                }
             }
         }
         RemoteComputerOp::WriteFile {
@@ -589,8 +701,10 @@ async fn execute_local_computer_op_inner(
                     if !parent.as_os_str().is_empty() {
                         if let Err(err) = tokio::fs::create_dir_all(parent).await {
                             result.exit_code = 1;
-                            result.stderr =
-                                format!("Failed to create parent directories for '{}': {}", path, err);
+                            result.stderr = format!(
+                                "Failed to create parent directories for '{}': {}",
+                                path, err
+                            );
                             result.duration_ms = started.elapsed().as_millis() as u64;
                             return result;
                         }
@@ -603,7 +717,10 @@ async fn execute_local_computer_op_inner(
                     result.exit_code = 0;
                     result.stdout = format!("Wrote {} bytes to {}", content.len(), path);
                 }
-                Err(err) => { result.exit_code = 1; result.stderr = format!("Failed to write '{}': {}", path, err); }
+                Err(err) => {
+                    result.exit_code = 1;
+                    result.stderr = format!("Failed to write '{}': {}", path, err);
+                }
             }
         }
         RemoteComputerOp::ListDir { path } => match tokio::fs::read_dir(path).await {
@@ -611,7 +728,11 @@ async fn execute_local_computer_op_inner(
                 let mut entries = Vec::new();
                 while let Ok(Some(entry)) = reader.next_entry().await {
                     let name = entry.file_name().to_string_lossy().into_owned();
-                    let is_dir = entry.file_type().await.map(|ft| ft.is_dir()).unwrap_or(false);
+                    let is_dir = entry
+                        .file_type()
+                        .await
+                        .map(|ft| ft.is_dir())
+                        .unwrap_or(false);
                     let tag = if is_dir { "[dir]" } else { "[file]" };
                     entries.push(format!("{} {}", tag, name));
                 }
@@ -632,7 +753,9 @@ async fn execute_local_computer_op_inner(
             result.ok = true;
             result.exit_code = 0;
             result.stdout = format!("Captured screen frame ({})", capture_mode);
-            if let Some(err_msg) = capture_err { result.stderr = err_msg; }
+            if let Some(err_msg) = capture_err {
+                result.stderr = err_msg;
+            }
             result.frame_data_url = Some(data_url);
         }
         RemoteComputerOp::GuiInput {
@@ -643,11 +766,15 @@ async fn execute_local_computer_op_inner(
             key,
         } => {
             let action_lc = action.trim().to_ascii_lowercase();
-            let engine_res = if is_headless_or_unit_test() { Ok(None) } else if matches!(
+            let engine_res = if is_headless_or_unit_test() {
+                Ok(None)
+            } else if matches!(
                 action_lc.as_str(),
                 "click" | "move" | "double_click" | "right_click" | "down" | "up" | "scroll"
             ) {
-                engine.input.execute_mouse_action(&MouseActionParams {
+                engine
+                    .input
+                    .execute_mouse_action(&MouseActionParams {
                         action: action_lc.clone(),
                         x: *x,
                         y: *y,
@@ -658,14 +785,18 @@ async fn execute_local_computer_op_inner(
                         scroll_x: None,
                         scroll_y: None,
                         relative: false,
-                    }).map(|_| Some("fabushi_remote_engine"))
+                    })
+                    .map(|_| Some("fabushi_remote_engine"))
             } else {
-                engine.input.execute_keyboard_action(&KeyboardActionParams {
+                engine
+                    .input
+                    .execute_keyboard_action(&KeyboardActionParams {
                         action: action_lc.clone(),
                         text: text.clone(),
                         key: key.clone(),
                         modifiers: Vec::new(),
-                    }).map(|_| Some("fabushi_remote_engine"))
+                    })
+                    .map(|_| Some("fabushi_remote_engine"))
             };
 
             match engine_res {
@@ -694,7 +825,11 @@ async fn execute_local_computer_op_inner(
                         key
                     );
                 }
-                Err(err) => { result.ok = false; result.exit_code = 1; result.stderr = err.to_string(); }
+                Err(err) => {
+                    result.ok = false;
+                    result.exit_code = 1;
+                    result.stderr = err.to_string();
+                }
             }
         }
         RemoteComputerOp::MouseAction {
@@ -770,7 +905,10 @@ async fn execute_local_computer_op_inner(
                             action, key, modifiers
                         );
                     }
-                    Err(err) => { result.exit_code = 1; result.stderr = err.to_string(); }
+                    Err(err) => {
+                        result.exit_code = 1;
+                        result.stderr = err.to_string();
+                    }
                 }
             }
         }
@@ -787,7 +925,10 @@ async fn execute_local_computer_op_inner(
                         result.exit_code = 0;
                         result.stdout = serde_json::to_string(&payload).unwrap_or_default();
                     }
-                    Err(err) => { result.exit_code = 1; result.stderr = err.to_string(); }
+                    Err(err) => {
+                        result.exit_code = 1;
+                        result.stderr = err.to_string();
+                    }
                 }
             }
         }
@@ -797,7 +938,9 @@ async fn execute_local_computer_op_inner(
             mime_type,
         } => {
             let payload = ClipboardPayloadDto {
-                mime_type: mime_type.clone().unwrap_or_else(|| "text/plain".to_string()),
+                mime_type: mime_type
+                    .clone()
+                    .unwrap_or_else(|| "text/plain".to_string()),
                 text: text.clone(),
                 image_b64: image_b64.clone(),
                 origin_id: format!("remote-op:{}", command_id),
@@ -815,7 +958,10 @@ async fn execute_local_computer_op_inner(
                         result.exit_code = 0;
                         result.stdout = serde_json::json!({ "applied": applied }).to_string();
                     }
-                    Err(err) => { result.exit_code = 1; result.stderr = err.to_string(); }
+                    Err(err) => {
+                        result.exit_code = 1;
+                        result.stderr = err.to_string();
+                    }
                 }
             }
         }
@@ -826,8 +972,15 @@ async fn execute_local_computer_op_inner(
                 result.stdout = format!("headless power action acknowledged: {:?}", action);
             } else {
                 match PowerManager::execute_power_action(action) {
-                    Ok(msg) => { result.ok = true; result.exit_code = 0; result.stdout = msg; }
-                    Err(err) => { result.exit_code = 1; result.stderr = err.to_string(); }
+                    Ok(msg) => {
+                        result.ok = true;
+                        result.exit_code = 0;
+                        result.stdout = msg;
+                    }
+                    Err(err) => {
+                        result.exit_code = 1;
+                        result.stderr = err.to_string();
+                    }
                 }
             }
         }
@@ -846,8 +999,10 @@ async fn execute_local_computer_op_inner(
                 displays.extend(engine.display_privacy.virtual_displays());
                 result.ok = true;
                 result.exit_code = 0;
-                result.entries = displays.iter()
-                    .map(|d| format!("{}:{} ({}x{})", d.display_id, d.name, d.width, d.height)).collect();
+                result.entries = displays
+                    .iter()
+                    .map(|d| format!("{}:{} ({}x{})", d.display_id, d.name, d.width, d.height))
+                    .collect();
                 result.stdout = serde_json::to_string(&displays).unwrap_or_default();
             } else {
                 match engine.capture.list_displays() {
@@ -855,11 +1010,18 @@ async fn execute_local_computer_op_inner(
                         displays.extend(engine.display_privacy.virtual_displays());
                         result.ok = true;
                         result.exit_code = 0;
-                        result.entries = displays.iter()
-                            .map(|d| format!("{}:{} ({}x{})", d.display_id, d.name, d.width, d.height)).collect();
+                        result.entries = displays
+                            .iter()
+                            .map(|d| {
+                                format!("{}:{} ({}x{})", d.display_id, d.name, d.width, d.height)
+                            })
+                            .collect();
                         result.stdout = serde_json::to_string(&displays).unwrap_or_default();
                     }
-                    Err(err) => { result.exit_code = 1; result.stderr = err.to_string(); }
+                    Err(err) => {
+                        result.exit_code = 1;
+                        result.stderr = err.to_string();
+                    }
                 }
             }
         }
@@ -870,18 +1032,26 @@ async fn execute_local_computer_op_inner(
                     result.exit_code = 0;
                     result.stdout = format!("Switched active display to {idx}");
                 }
-                Err(err) => { result.exit_code = 1; result.stderr = err.to_string(); }
+                Err(err) => {
+                    result.exit_code = 1;
+                    result.stderr = err.to_string();
+                }
             }
         }
         RemoteComputerOp::PrivacyScreenToggle { enabled, message } => {
-            match engine.display_privacy.set_privacy_screen(*enabled, message.clone())
+            match engine
+                .display_privacy
+                .set_privacy_screen(*enabled, message.clone())
             {
                 Ok(state) => {
                     result.ok = true;
                     result.exit_code = 0;
                     result.stdout = format!("Privacy screen enabled={state}");
                 }
-                Err(err) => { result.exit_code = 1; result.stderr = err.to_string(); }
+                Err(err) => {
+                    result.exit_code = 1;
+                    result.stderr = err.to_string();
+                }
             }
         }
         RemoteComputerOp::TerminalOp {
@@ -922,7 +1092,10 @@ async fn execute_local_computer_op_inner(
                         result.exit_code = 0;
                         result.stdout = serde_json::to_string(&dto).unwrap_or_default();
                     }
-                    Err(err) => { result.exit_code = 1; result.stderr = err.to_string(); }
+                    Err(err) => {
+                        result.exit_code = 1;
+                        result.stderr = err.to_string();
+                    }
                 },
                 "kill" => match engine.pty_mux.kill_session(target) {
                     Ok(killed) => {
@@ -930,7 +1103,10 @@ async fn execute_local_computer_op_inner(
                         result.exit_code = if killed { 0 } else { 1 };
                         result.stdout = serde_json::json!({ "killed": killed }).to_string();
                     }
-                    Err(err) => { result.exit_code = 1; result.stderr = err.to_string(); }
+                    Err(err) => {
+                        result.exit_code = 1;
+                        result.stderr = err.to_string();
+                    }
                 },
                 "rename" => {
                     let next = new_name.as_deref().unwrap_or("");
@@ -940,7 +1116,10 @@ async fn execute_local_computer_op_inner(
                             result.exit_code = 0;
                             result.stdout = serde_json::to_string(&dto).unwrap_or_default();
                         }
-                        Err(err) => { result.exit_code = 1; result.stderr = err.to_string(); }
+                        Err(err) => {
+                            result.exit_code = 1;
+                            result.stderr = err.to_string();
+                        }
                     }
                 }
                 "resize" => match engine.pty_mux.resize_session(
@@ -950,8 +1129,15 @@ async fn execute_local_computer_op_inner(
                     true,
                     false,
                 ) {
-                    Ok(()) => { result.ok = true; result.exit_code = 0; result.stdout = "resized".to_string(); }
-                    Err(err) => { result.exit_code = 1; result.stderr = err.to_string(); }
+                    Ok(()) => {
+                        result.ok = true;
+                        result.exit_code = 0;
+                        result.stdout = "resized".to_string();
+                    }
+                    Err(err) => {
+                        result.exit_code = 1;
+                        result.stderr = err.to_string();
+                    }
                 },
                 "write" | "send" => {
                     let data = input.as_deref().unwrap_or("");
@@ -961,12 +1147,22 @@ async fn execute_local_computer_op_inner(
                             result.exit_code = 0;
                             result.stdout = format!("wrote {} bytes", data.len());
                         }
-                        Err(err) => { result.exit_code = 1; result.stderr = err.to_string(); }
+                        Err(err) => {
+                            result.exit_code = 1;
+                            result.stderr = err.to_string();
+                        }
                     }
                 }
                 "read" => match engine.pty_mux.read_scrollback(target, Some(400)) {
-                    Ok(txt) => { result.ok = true; result.exit_code = 0; result.stdout = txt; }
-                    Err(err) => { result.exit_code = 1; result.stderr = err.to_string(); }
+                    Ok(txt) => {
+                        result.ok = true;
+                        result.exit_code = 0;
+                        result.stdout = txt;
+                    }
+                    Err(err) => {
+                        result.exit_code = 1;
+                        result.stderr = err.to_string();
+                    }
                 },
                 "exec" => {
                     let cmd_str = command.as_deref().unwrap_or("");
@@ -979,13 +1175,16 @@ async fn execute_local_computer_op_inner(
                         Some(_) => false,
                     };
                     let init_res = if needs_spawn {
-                        engine.pty_mux.new_session(
+                        engine
+                            .pty_mux
+                            .new_session(
                                 Some(target),
                                 shell.as_deref(),
                                 cols.unwrap_or(100),
                                 rows.unwrap_or(28),
                                 None,
-                            ).map(|_| ())
+                            )
+                            .map(|_| ())
                     } else {
                         Ok(())
                     };
@@ -993,18 +1192,28 @@ async fn execute_local_computer_op_inner(
                         result.exit_code = 1;
                         result.stderr = err.to_string();
                     } else {
-                        match engine.pty_mux.exec_command(target, cmd_str, timeout_ms.unwrap_or(15_000)).await
+                        match engine
+                            .pty_mux
+                            .exec_command(target, cmd_str, timeout_ms.unwrap_or(15_000))
+                            .await
                         {
                             Ok(exec_res) => {
                                 result.ok = !exec_res.timed_out && exec_res.exit_code == 0;
                                 result.exit_code = exec_res.exit_code;
-                                result.stdout = serde_json::to_string(&exec_res).unwrap_or_default();
+                                result.stdout =
+                                    serde_json::to_string(&exec_res).unwrap_or_default();
                             }
-                            Err(err) => { result.exit_code = 1; result.stderr = err.to_string(); }
+                            Err(err) => {
+                                result.exit_code = 1;
+                                result.stderr = err.to_string();
+                            }
                         }
                     }
                 }
-                other => { result.exit_code = 1; result.stderr = format!("Unsupported terminal_op '{other}'"); }
+                other => {
+                    result.exit_code = 1;
+                    result.stderr = format!("Unsupported terminal_op '{other}'");
+                }
             }
         }
         RemoteComputerOp::AccessibilityTree { max_depth } => {
@@ -1036,7 +1245,10 @@ async fn execute_local_computer_op_inner(
                         result.exit_code = 0;
                         result.stdout = serde_json::to_string(&tree).unwrap_or_default();
                     }
-                    Err(err) => { result.exit_code = 1; result.stderr = err.to_string(); }
+                    Err(err) => {
+                        result.exit_code = 1;
+                        result.stderr = err.to_string();
+                    }
                 }
             }
         }
@@ -1050,14 +1262,20 @@ async fn execute_local_computer_op_inner(
                 result.exit_code = 0;
                 result.stdout = format!("semantic_action {action} on {element_id} (headless)");
             } else {
-                match engine.accessibility.perform_semantic_action(element_id, action, value.as_deref())
-                {
+                match engine.accessibility.perform_semantic_action(
+                    element_id,
+                    action,
+                    value.as_deref(),
+                ) {
                     Ok(()) => {
                         result.ok = true;
                         result.exit_code = 0;
                         result.stdout = format!("semantic_action {action} on {element_id}");
                     }
-                    Err(err) => { result.exit_code = 1; result.stderr = err.to_string(); }
+                    Err(err) => {
+                        result.exit_code = 1;
+                        result.stderr = err.to_string();
+                    }
                 }
             }
         }
@@ -1096,13 +1314,20 @@ async fn execute_local_computer_op_inner(
                                         "total_size": meta_len,
                                         "sha256": digest,
                                         "data_b64": b64,
-                                    }).to_string();
+                                    })
+                                    .to_string();
                                 }
-                                Err(err) => { result.exit_code = 1; result.stderr = err.to_string(); }
+                                Err(err) => {
+                                    result.exit_code = 1;
+                                    result.stderr = err.to_string();
+                                }
                             }
                         }
                     }
-                    Err(err) => { result.exit_code = 1; result.stderr = err.to_string(); }
+                    Err(err) => {
+                        result.exit_code = 1;
+                        result.stderr = err.to_string();
+                    }
                 }
             }
             "write_chunk" | "append" | "resume" => {
@@ -1122,9 +1347,16 @@ async fn execute_local_computer_op_inner(
                             }
                         }
                         if let Some(parent) = Path::new(path).parent() {
-                            if !parent.as_os_str().is_empty() { let _ = tokio::fs::create_dir_all(parent).await; }
+                            if !parent.as_os_str().is_empty() {
+                                let _ = tokio::fs::create_dir_all(parent).await;
+                            }
                         }
-                        match tokio::fs::OpenOptions::new().create(true).write(true).read(true).open(path).await
+                        match tokio::fs::OpenOptions::new()
+                            .create(true)
+                            .write(true)
+                            .read(true)
+                            .open(path)
+                            .await
                         {
                             Ok(mut file) => {
                                 if let Err(err) = file.seek(std::io::SeekFrom::Start(*offset)).await
@@ -1144,13 +1376,20 @@ async fn execute_local_computer_op_inner(
                                         "offset": offset,
                                         "bytes_written": bytes.len(),
                                         "sha256": actual_sha,
-                                    }).to_string();
+                                    })
+                                    .to_string();
                                 }
                             }
-                            Err(err) => { result.exit_code = 1; result.stderr = err.to_string(); }
+                            Err(err) => {
+                                result.exit_code = 1;
+                                result.stderr = err.to_string();
+                            }
                         }
                     }
-                    Err(err) => { result.exit_code = 1; result.stderr = format!("Invalid chunk base64: {err}"); }
+                    Err(err) => {
+                        result.exit_code = 1;
+                        result.stderr = format!("Invalid chunk base64: {err}");
+                    }
                 }
             }
             "stat" => match tokio::fs::metadata(path).await {
@@ -1162,11 +1401,18 @@ async fn execute_local_computer_op_inner(
                         "path": path,
                         "total_size": meta.len(),
                         "is_file": meta.is_file(),
-                    }).to_string();
+                    })
+                    .to_string();
                 }
-                Err(err) => { result.exit_code = 1; result.stderr = err.to_string(); }
+                Err(err) => {
+                    result.exit_code = 1;
+                    result.stderr = err.to_string();
+                }
             },
-            other => { result.exit_code = 1; result.stderr = format!("Unsupported file chunk_op '{other}'"); }
+            other => {
+                result.exit_code = 1;
+                result.stderr = format!("Unsupported file chunk_op '{other}'");
+            }
         },
         RemoteComputerOp::TestConnection => {
             let (ip, os, _res) = detect_local_host_info();
@@ -1181,8 +1427,12 @@ async fn execute_local_computer_op_inner(
 }
 
 impl HttpClient {
-    pub async fn list_computers(&self, token: &str) -> Result<ComputerListResponse, HttpClientError> {
-        self.request_json(Method::GET, "/api/v1/computers", Some(token), None::<&()>).await
+    pub async fn list_computers(
+        &self,
+        token: &str,
+    ) -> Result<ComputerListResponse, HttpClientError> {
+        self.request_json(Method::GET, "/api/v1/computers", Some(token), None::<&()>)
+            .await
     }
 
     pub async fn register_local_computer(
@@ -1195,7 +1445,8 @@ impl HttpClient {
             "/api/v1/computers/local/register",
             Some(token),
             Some(req),
-        ).await
+        )
+        .await
     }
 
     pub async fn poll_local_computer_commands(
@@ -1207,7 +1458,8 @@ impl HttpClient {
             "/api/v1/computers/local/poll",
             Some(token),
             &["commands", "pending_commands", "items"],
-        ).await
+        )
+        .await
     }
 
     pub async fn approve_computer_command(
@@ -1216,9 +1468,13 @@ impl HttpClient {
         command_id: &str,
         approved: bool,
     ) -> Result<PendingComputerCommandDto, HttpClientError> {
-        let path = format!("/api/v1/computers/commands/{}/approve", percent_encode_rfc3986(command_id));
+        let path = format!(
+            "/api/v1/computers/commands/{}/approve",
+            percent_encode_rfc3986(command_id)
+        );
         let body = ApproveComputerCommandRequest { approved };
-        self.request_json(Method::POST, &path, Some(token), Some(&body)).await
+        self.request_json(Method::POST, &path, Some(token), Some(&body))
+            .await
     }
 
     pub async fn complete_computer_command(
@@ -1227,8 +1483,12 @@ impl HttpClient {
         command_id: &str,
         result: &RemoteComputerCommandResult,
     ) -> Result<(), HttpClientError> {
-        let path = format!("/api/v1/computers/commands/{}/complete", percent_encode_rfc3986(command_id));
-        self.request_empty(Method::POST, &path, Some(token), Some(result)).await
+        let path = format!(
+            "/api/v1/computers/commands/{}/complete",
+            percent_encode_rfc3986(command_id)
+        );
+        self.request_empty(Method::POST, &path, Some(token), Some(result))
+            .await
     }
 
     pub async fn upsert_cloud_computer(
@@ -1236,7 +1496,13 @@ impl HttpClient {
         token: &str,
         req: &UpsertCloudComputerRequest,
     ) -> Result<ComputerNodeDto, HttpClientError> {
-        self.request_json(Method::POST, "/api/v1/computers/cloud", Some(token), Some(req)).await
+        self.request_json(
+            Method::POST,
+            "/api/v1/computers/cloud",
+            Some(token),
+            Some(req),
+        )
+        .await
     }
 
     pub async fn update_computer_policy(
@@ -1245,13 +1511,18 @@ impl HttpClient {
         node_id: &str,
         req: &UpdateComputerPolicyRequest,
     ) -> Result<ComputerNodeDto, HttpClientError> {
-        let path = format!("/api/v1/computers/{}/policy", percent_encode_rfc3986(node_id));
-        self.request_json(Method::PATCH, &path, Some(token), Some(req)).await
+        let path = format!(
+            "/api/v1/computers/{}/policy",
+            percent_encode_rfc3986(node_id)
+        );
+        self.request_json(Method::PATCH, &path, Some(token), Some(req))
+            .await
     }
 
     pub async fn delete_computer(&self, token: &str, node_id: &str) -> Result<(), HttpClientError> {
         let path = format!("/api/v1/computers/{}", percent_encode_rfc3986(node_id));
-        self.request_empty(Method::DELETE, &path, Some(token), None::<&()>).await
+        self.request_empty(Method::DELETE, &path, Some(token), None::<&()>)
+            .await
     }
 
     pub async fn test_computer_connection(
@@ -1260,7 +1531,13 @@ impl HttpClient {
         node_id: &str,
     ) -> Result<RemoteComputerCommandResult, HttpClientError> {
         let path = format!("/api/v1/computers/{}/test", percent_encode_rfc3986(node_id));
-        self.request_json(Method::POST, &path, Some(token), Some(&serde_json::json!({}))).await
+        self.request_json(
+            Method::POST,
+            &path,
+            Some(token),
+            Some(&serde_json::json!({})),
+        )
+        .await
     }
 
     pub async fn execute_remote_computer_op(
@@ -1268,7 +1545,13 @@ impl HttpClient {
         token: &str,
         req: &RemoteComputerCommandRequest,
     ) -> Result<RemoteComputerCommandResult, HttpClientError> {
-        self.request_json(Method::POST, "/api/v1/computers/exec", Some(token), Some(req)).await
+        self.request_json(
+            Method::POST,
+            "/api/v1/computers/exec",
+            Some(token),
+            Some(req),
+        )
+        .await
     }
 
     pub async fn get_bot_computer_profile(
@@ -1277,7 +1560,8 @@ impl HttpClient {
         bot_id: u64,
     ) -> Result<BotComputerProfileDto, HttpClientError> {
         let path = format!("/api/v1/bots/{}/computer", bot_id);
-        self.request_json(Method::GET, &path, Some(token), None::<&()>).await
+        self.request_json(Method::GET, &path, Some(token), None::<&()>)
+            .await
     }
 
     pub async fn update_bot_computer_profile(
@@ -1287,7 +1571,8 @@ impl HttpClient {
         req: &UpdateBotComputerRequest,
     ) -> Result<BotComputerProfileDto, HttpClientError> {
         let path = format!("/api/v1/bots/{}/computer", bot_id);
-        self.request_json(Method::PUT, &path, Some(token), Some(req)).await
+        self.request_json(Method::PUT, &path, Some(token), Some(req))
+            .await
     }
 
     pub async fn register_tailnet(
@@ -1300,19 +1585,38 @@ impl HttpClient {
             "/api/v1/tailnet/register",
             Some(token),
             Some(req),
-        ).await
+        )
+        .await
     }
 
     pub async fn get_tailnet_netmap(&self, token: &str) -> Result<TailnetNetMap, HttpClientError> {
-        self.request_json(Method::GET, "/api/v1/tailnet/netmap", Some(token), None::<&()>,).await
+        self.request_json(
+            Method::GET,
+            "/api/v1/tailnet/netmap",
+            Some(token),
+            None::<&()>,
+        )
+        .await
     }
 
-    pub async fn get_tailnet_stun(&self, token: &str) -> Result<TailnetStunResponse, HttpClientError> {
-        self.request_json(Method::GET, "/api/v1/tailnet/stun", Some(token), None::<&()>,).await
+    pub async fn get_tailnet_stun(
+        &self,
+        token: &str,
+    ) -> Result<TailnetStunResponse, HttpClientError> {
+        self.request_json(
+            Method::GET,
+            "/api/v1/tailnet/stun",
+            Some(token),
+            None::<&()>,
+        )
+        .await
     }
 
     /// Registers or refreshes the current local host machine using `self.device_id()`.
-    pub async fn register_current_host_computer(&self, token: &str) -> Result<ComputerNodeDto, HttpClientError> {
+    pub async fn register_current_host_computer(
+        &self,
+        token: &str,
+    ) -> Result<ComputerNodeDto, HttpClientError> {
         let req = build_local_register_request(self.device_id());
         self.register_local_computer(token, &req).await
     }
@@ -1326,26 +1630,42 @@ impl HttpClient {
         let pending = self.poll_local_computer_commands(token).await?;
         let mut processed = Vec::new();
         for cmd in pending {
-            if cmd.requires_user_approval && !cmd.approved { continue; }
+            if cmd.requires_user_approval && !cmd.approved {
+                continue;
+            }
             let exec_res =
                 execute_local_computer_op(&cmd.node_id, &cmd.command_id, &cmd.operation).await;
-            self.complete_computer_command(token, &cmd.command_id, &exec_res).await?;
+            self.complete_computer_command(token, &cmd.command_id, &exec_res)
+                .await?;
             processed.push(cmd);
         }
         Ok(processed)
     }
 
-    pub async fn get_remote_assist_info(&self, token: &str) -> Result<RemoteAssistConfigDto, HttpClientError> {
-        self.request_json(Method::GET, "/api/v1/remote/assist/info", Some(token), None::<&()>,).await
+    pub async fn get_remote_assist_info(
+        &self,
+        token: &str,
+    ) -> Result<RemoteAssistConfigDto, HttpClientError> {
+        self.request_json(
+            Method::GET,
+            "/api/v1/remote/assist/info",
+            Some(token),
+            None::<&()>,
+        )
+        .await
     }
 
-    pub async fn reset_remote_assist_code(&self, token: &str) -> Result<RemoteAssistConfigDto, HttpClientError> {
+    pub async fn reset_remote_assist_code(
+        &self,
+        token: &str,
+    ) -> Result<RemoteAssistConfigDto, HttpClientError> {
         self.request_json(
             Method::POST,
             "/api/v1/remote/assist/reset-code",
             Some(token),
             Some(&serde_json::json!({})),
-        ).await
+        )
+        .await
     }
 
     pub async fn set_remote_assist_code(
@@ -1353,8 +1673,16 @@ impl HttpClient {
         token: &str,
         code: &str,
     ) -> Result<RemoteAssistConfigDto, HttpClientError> {
-        let req = AssistSetCodeRequest { code: code.to_string(), };
-        self.request_json(Method::POST, "/api/v1/remote/assist/set-code", Some(token), Some(&req),).await
+        let req = AssistSetCodeRequest {
+            code: code.to_string(),
+        };
+        self.request_json(
+            Method::POST,
+            "/api/v1/remote/assist/set-code",
+            Some(token),
+            Some(&req),
+        )
+        .await
     }
 
     pub async fn set_remote_assist_allow(
@@ -1363,7 +1691,13 @@ impl HttpClient {
         allow_assist: bool,
     ) -> Result<RemoteAssistConfigDto, HttpClientError> {
         let req = AssistAllowRequest { allow_assist };
-        self.request_json(Method::POST, "/api/v1/remote/assist/allow", Some(token), Some(&req),).await
+        self.request_json(
+            Method::POST,
+            "/api/v1/remote/assist/allow",
+            Some(token),
+            Some(&req),
+        )
+        .await
     }
 
     pub async fn start_remote_assist(
@@ -1371,34 +1705,73 @@ impl HttpClient {
         token: &str,
         req: &AssistStartRequest,
     ) -> Result<AssistStartResponse, HttpClientError> {
-        self.request_json(Method::POST, "/api/v1/remote/assist/start", Some(token), Some(req),).await
+        self.request_json(
+            Method::POST,
+            "/api/v1/remote/assist/start",
+            Some(token),
+            Some(req),
+        )
+        .await
     }
 
-    pub async fn list_remote_sessions(&self, token: &str) -> Result<RemoteSessionsResponse, HttpClientError> {
-        self.request_json(Method::GET, "/api/v1/remote/sessions", Some(token), None::<&()>,).await
+    pub async fn list_remote_sessions(
+        &self,
+        token: &str,
+    ) -> Result<RemoteSessionsResponse, HttpClientError> {
+        self.request_json(
+            Method::GET,
+            "/api/v1/remote/sessions",
+            Some(token),
+            None::<&()>,
+        )
+        .await
     }
 
-    pub async fn disconnect_remote_session(&self, token: &str, session_id: &str) -> Result<(), HttpClientError> {
-        let req = RemoteSessionDisconnectRequest { session_id: session_id.to_string(), };
-        self.request_empty(Method::POST, "/api/v1/remote/sessions/disconnect", Some(token), Some(&req),).await
+    pub async fn disconnect_remote_session(
+        &self,
+        token: &str,
+        session_id: &str,
+    ) -> Result<(), HttpClientError> {
+        let req = RemoteSessionDisconnectRequest {
+            session_id: session_id.to_string(),
+        };
+        self.request_empty(
+            Method::POST,
+            "/api/v1/remote/sessions/disconnect",
+            Some(token),
+            Some(&req),
+        )
+        .await
     }
 
-    pub async fn disconnect_all_remote_sessions(&self, token: &str) -> Result<serde_json::Value, HttpClientError> {
+    pub async fn disconnect_all_remote_sessions(
+        &self,
+        token: &str,
+    ) -> Result<serde_json::Value, HttpClientError> {
         self.request_json(
             Method::POST,
             "/api/v1/remote/sessions/disconnect-all",
             Some(token),
             Some(&serde_json::json!({})),
-        ).await
+        )
+        .await
     }
 
-    pub async fn list_mcp_grants(&self, token: &str) -> Result<McpOAuthGrantsResponse, HttpClientError> {
-        self.request_json(Method::GET, "/api/v1/mcp/grants", Some(token), None::<&()>,).await
+    pub async fn list_mcp_grants(
+        &self,
+        token: &str,
+    ) -> Result<McpOAuthGrantsResponse, HttpClientError> {
+        self.request_json(Method::GET, "/api/v1/mcp/grants", Some(token), None::<&()>)
+            .await
     }
 
-    pub async fn revoke_mcp_grant(&self, token: &str, family_id: &str) -> Result<(), HttpClientError> {
+    pub async fn revoke_mcp_grant(
+        &self,
+        token: &str,
+        family_id: &str,
+    ) -> Result<(), HttpClientError> {
         let path = format!("/api/v1/mcp/grants/{}", percent_encode_rfc3986(family_id));
-        self.request_empty(Method::DELETE, &path, Some(token), None::<&()>).await
+        self.request_empty(Method::DELETE, &path, Some(token), None::<&()>)
+            .await
     }
 }
-

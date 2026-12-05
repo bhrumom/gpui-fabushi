@@ -23,13 +23,14 @@ use gpui_telegram_desktop::components::avatar::{
     OPENBOT_BLOUB_AVATAR_PRESETS, OPENBOT_PLUSH_AVATAR_PRESETS,
 };
 use gpui_telegram_desktop::components::grok_bot_avatar::{
-    render_grok_bot_avatar, GrokBotAvatarProps, GrokPersonaState,
+    GrokBotAvatarProps, GrokPersonaState, render_grok_bot_avatar,
 };
 use gpui_telegram_desktop::theme::TelegramAssetSource;
-use gpui_telegram_desktop::views::apple_sidebar::AppleSidebarSection;
 use gpui_telegram_desktop::views::app_shell::shell_bot_fusion::{
     build_starter_approval_workflow_graph, sanitize_openbot_skill_slug,
 };
+use gpui_telegram_desktop::views::apple_sidebar::AppleSidebarSection;
+use gpui_telegram_desktop::views::boxes::peers::create_managed_bot_box::BUILTIN_BOT_TEMPLATES;
 use gpui_telegram_desktop::views::boxes::peers::create_managed_bot_box::CreateManagedBotBoxPeers;
 use gpui_telegram_desktop::views::canonical_composer::CanonicalComposer;
 use gpui_telegram_desktop::views::composer::editor_state::detect_autocomplete_trigger;
@@ -40,10 +41,9 @@ use gpui_telegram_desktop::views::drawer::{
 use gpui_telegram_desktop::views::shell::AppShell;
 use gpui_telegram_desktop::views::stage::stage_bars::TopBarUiAction;
 use gpui_telegram_proto::miniapp_contracts::{
-    is_valid_openbot_avatar_shape, normalize_fabushi_avatar_shape, resolve_grok_persona_shape,
-    FabushiBotSummaryDto,
+    FabushiBotSummaryDto, is_valid_openbot_avatar_shape, normalize_fabushi_avatar_shape,
+    resolve_grok_persona_shape,
 };
-use gpui_telegram_desktop::views::boxes::peers::create_managed_bot_box::BUILTIN_BOT_TEMPLATES;
 use tempfile::TempDir;
 
 fn sample_fabushi_bot() -> FabushiBotSummaryDto {
@@ -104,7 +104,10 @@ fn test_unified_plush_and_bloub_avatar_contracts_and_renderer() {
         .iter()
         .chain(OPENBOT_BLOUB_AVATAR_PRESETS.iter())
     {
-        assert!(is_valid_openbot_avatar_shape(spec), "preset {spec} must be valid");
+        assert!(
+            is_valid_openbot_avatar_shape(spec),
+            "preset {spec} must be valid"
+        );
         let _el = render_grok_bot_avatar(
             GrokBotAvatarProps::new("test-bot", spec, "blue", 36.0)
                 .with_state(GrokPersonaState::Thinking),
@@ -196,12 +199,17 @@ fn test_apple_sidebar_stays_converged_and_workflow_graph_validates() {
         AppleSidebarSection::MyCreations,
     ];
     assert_eq!(all_sections.len(), 7);
-    assert_eq!(sanitize_openbot_skill_slug("Code Review (PR)!"), "code-review-pr");
+    assert_eq!(
+        sanitize_openbot_skill_slug("Code Review (PR)!"),
+        "code-review-pr"
+    );
 
     let graph = build_starter_approval_workflow_graph("agent-123", "Nexo");
     assert_eq!(graph.nodes.len(), 4);
     assert_eq!(graph.edges.len(), 3);
-    graph.validate().expect("starter approval workflow graph must pass OpenBot validation");
+    graph
+        .validate()
+        .expect("starter approval workflow graph must pass OpenBot validation");
 }
 
 const NATIVE_FUSION_HEADLESS_CHILD_ENV: &str = "NATIVE_BOT_FUSION_HEADLESS_CHILD";

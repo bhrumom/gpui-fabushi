@@ -129,15 +129,6 @@ impl BtwEngine {
         }
         Ok(resp)
     }
-
-    /// Lists ephemeral side-question responses recorded for a session (separate from main history).
-    pub fn recent_side_questions(&self, session_id: &str) -> Vec<BtwResponse> {
-        self.history
-            .read()
-            .ok()
-            .and_then(|g| g.get(session_id).cloned())
-            .unwrap_or_default()
-    }
 }
 
 fn synthesize_isolated_btw_answer(question: &str, snapshot: &[BtwContextMessage]) -> String {
@@ -295,27 +286,6 @@ impl GoalLoopManager {
         Some(GoalCommand::Start {
             objective: arg.to_string(),
         })
-    }
-
-    /// Hydrates a persisted [`GoalState`] from disk/storage.
-    ///
-    /// **Crash-pause guard**: if `persisted.status == GoalStatus::Running` and
-    /// `persisted.process_boot != self.process_boot`, the goal is automatically transitioned to
-    /// [`GoalStatus::Paused`] instead of auto-resuming after a server crash or restart.
-    pub fn hydrate_persisted_state(&self, mut persisted: GoalState) -> GoalState {
-        if persisted.status == GoalStatus::Running && persisted.process_boot != self.process_boot {
-            persisted.status = GoalStatus::Paused;
-            persisted.pause_reason = Some(format!(
-                "processBoot mismatch (armed by '{}', current boot '{}'); paused safely until explicit resume",
-                persisted.process_boot, self.process_boot
-            ));
-            persisted.revision = persisted.revision.saturating_add(1);
-            persisted.updated_at_ms = Utc::now().timestamp_millis();
-        }
-        if let Ok(mut guard) = self.states.write() {
-            guard.insert(persisted.session_id.clone(), persisted.clone());
-        }
-        persisted
     }
 
     /// Reads the current goal state for `session_id`, enforcing the `processBoot` crash-pause guard
@@ -477,83 +447,6 @@ impl GoalLoopManager {
                 Ok(cleared)
             }
         }
-    }
-
-    /// Applies an autonomous judge verdict using optimistic compare-and-swap (`expected_revision`).
-    ///
-    /// Rejects stale judge calls whose `expected_revision` no longer matches `state.revision`
-    /// (for example, if the user paused or cleared the goal while the judge was evaluating), and
-    /// stops cleanly upon reaching `MAX_ROUNDS` (50) or `MAX_STALLS` (3).
-    pub fn apply_judge_verdict_cas(
-        &self,
-        session_id: &str,
-        expected_revision: u64,
-        verdict: GoalJudgeVerdict,
-    ) -> Result<GoalState, GoalError> {
-        let mut guard = self
-            .states
-            .write()
-            .map_err(|_| GoalError::NotFound(session_id.to_string()))?;
-        let state = guard
-            .get_mut(session_id)
-            .ok_or_else(|| GoalError::NotFound(session_id.to_string()))?;
-
-        // CAS revision check prevents stale judge evaluations from overwriting newer user actions.
-        if state.revision != expected_revision {
-            return Err(GoalError::RevisionConflict {
-                expected: expected_revision,
-                actual: state.revision,
-            });
-        }
-        if state.status != GoalStatus::Running {
-            return Err(GoalError::InvalidTransition {
-                action: "apply_judge_verdict".to_string(),
-                status: state.status.as_str().to_string(),
-            });
-        }
-        if state.process_boot != self.process_boot {
-            state.status = GoalStatus::Paused;
-            state.pause_reason = Some("processBoot mismatch during judge evaluation".to_string());
-            state.revision = state.revision.saturating_add(1);
-            state.updated_at_ms = Utc::now().timestamp_millis();
-            return Ok(state.clone());
-        }
-
-        state.round = state.round.saturating_add(1);
-        state.last_verdict_summary = Some(verdict.summary);
-        state.revision = state.revision.saturating_add(1);
-        state.updated_at_ms = Utc::now().timestamp_millis();
-
-        if verdict.achieved {
-            state.stalls = 0;
-            state.status = GoalStatus::Completed;
-            state.pause_reason = None;
-            return Ok(state.clone());
-        }
-
-        if verdict.made_progress {
-            state.stalls = 0;
-        } else {
-            state.stalls = state.stalls.saturating_add(1);
-            if state.stalls >= state.max_stalls {
-                state.status = GoalStatus::Paused;
-                state.pause_reason = Some(format!(
-                    "stopped after {} consecutive stalled rounds (MAX_STALLS={})",
-                    state.stalls, MAX_STALLS
-                ));
-                return Ok(state.clone());
-            }
-        }
-
-        if state.round >= state.max_rounds {
-            state.status = GoalStatus::Stopped;
-            state.pause_reason = Some(format!(
-                "reached maximum autonomous judge rounds (MAX_ROUNDS={})",
-                MAX_ROUNDS
-            ));
-        }
-
-        Ok(state.clone())
     }
 }
 

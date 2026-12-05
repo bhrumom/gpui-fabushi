@@ -85,8 +85,16 @@ impl Render for WindowFiltersMenu {
                     .px(px(12.0))
                     .py(px(6.0))
                     .rounded(px(14.0))
-                    .bg(if is_active { rgb(0x2B5278) } else { rgba(0x00000000) })
-                    .text_color(if is_active { rgb(0xFFFFFF) } else { rgb(0x82868A) })
+                    .bg(if is_active {
+                        rgb(0x2B5278)
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .text_color(if is_active {
+                        rgb(0xFFFFFF)
+                    } else {
+                        rgb(0x82868A)
+                    })
                     .text_xs()
                     .child(tab.title.clone())
             }))

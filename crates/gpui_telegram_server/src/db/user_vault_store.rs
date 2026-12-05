@@ -7,7 +7,7 @@ use gpui_telegram_proto::user_vault::{
     UpsertUserVaultItemResponse, UserVaultItemDto, UserVaultKeyEnvelopeDto,
     UserVaultSyncPullResponse,
 };
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{OptionalExtension, params};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UserVaultUpsertOutcome {
@@ -54,7 +54,10 @@ pub enum DeviceSyncPollOutcome {
 }
 
 impl ServerDatabase {
-    pub fn get_user_vault_envelope(&self, user_id: UserId) -> Result<Option<UserVaultKeyEnvelopeDto>> {
+    pub fn get_user_vault_envelope(
+        &self,
+        user_id: UserId,
+    ) -> Result<Option<UserVaultKeyEnvelopeDto>> {
         let uid = user_id.0 as i64;
         self.pool.with_reader(|conn| {
             conn.query_row(
@@ -116,7 +119,8 @@ impl ServerDatabase {
                     env.recovery_wrapped_root_key_b64.as_deref().map(str::trim),
                     now_ms,
                 ],
-            ).map_db()?;
+            )
+            .map_db()?;
             Ok(UserVaultKeyEnvelopeDto {
                 key_version: env.key_version,
                 kdf_alg: env.kdf_alg.trim().to_string(),
@@ -125,7 +129,9 @@ impl ServerDatabase {
                 kdf_t_cost: env.kdf_t_cost,
                 kdf_p_cost: env.kdf_p_cost,
                 wrapped_root_key_b64: env.wrapped_root_key_b64.trim().to_string(),
-                recovery_wrapped_root_key_b64: env.recovery_wrapped_root_key_b64.as_deref()
+                recovery_wrapped_root_key_b64: env
+                    .recovery_wrapped_root_key_b64
+                    .as_deref()
                     .map(|s| s.trim().to_string()),
                 updated_at_ms: now_ms,
             })
@@ -280,22 +286,33 @@ impl ServerDatabase {
                 r#"INSERT OR IGNORE INTO hermes_kv_state (namespace, key, value, updated_at)
                    VALUES (?1, ?2, ?3, ?4)"#,
                 params![namespace, key, default_value, now_secs],
-            ).map_db()?;
+            )
+            .map_db()?;
             tx.query_row(
                 "SELECT value FROM hermes_kv_state WHERE namespace = ?1 AND key = ?2",
                 params![namespace, key],
                 |r| r.get(0),
-            ).map_db()
+            )
+            .map_db()
         })
     }
 
     fn map_split_key_auth_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<UserSplitKeyAuthRecord> {
         let default_params = Argon2KdfParamsDto::default();
-        let m_kib = r.get::<_, Option<i64>>(8)?.and_then(|v| u32::try_from(v).ok()).filter(|&v| v > 0)
+        let m_kib = r
+            .get::<_, Option<i64>>(8)?
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| v > 0)
             .unwrap_or(default_params.m_cost_kib);
-        let t_cost = r.get::<_, Option<i64>>(9)?.and_then(|v| u32::try_from(v).ok()).filter(|&v| v > 0)
+        let t_cost = r
+            .get::<_, Option<i64>>(9)?
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| v > 0)
             .unwrap_or(default_params.t_cost);
-        let p_cost = r.get::<_, Option<i64>>(10)?.and_then(|v| u32::try_from(v).ok()).filter(|&v| v > 0)
+        let p_cost = r
+            .get::<_, Option<i64>>(10)?
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| v > 0)
             .unwrap_or(default_params.p_cost);
         Ok(UserSplitKeyAuthRecord {
             user_id: UserId(r.get::<_, i64>(0)? as u64),
@@ -307,13 +324,22 @@ impl ServerDatabase {
             created_at_ms: r.get(6)?,
             auth_version: r.get::<_, i64>(7)? as i32,
             auth_salt_b64: r.get(11)?,
-            kdf_params: Argon2KdfParamsDto { m_cost_kib: m_kib, t_cost, p_cost, },
+            kdf_params: Argon2KdfParamsDto {
+                m_cost_kib: m_kib,
+                t_cost,
+                p_cost,
+            },
         })
     }
 
-    pub fn get_user_split_key_auth_by_identifier(&self, identifier: &str) -> Result<Option<UserSplitKeyAuthRecord>> {
+    pub fn get_user_split_key_auth_by_identifier(
+        &self,
+        identifier: &str,
+    ) -> Result<Option<UserSplitKeyAuthRecord>> {
         let trimmed = identifier.trim();
-        if trimmed.is_empty() { return Ok(None); }
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
         self.pool.with_reader(|conn| {
             conn.query_row(
                 r#"SELECT user_id, username, first_name, last_name, password_hash,
@@ -325,11 +351,16 @@ impl ServerDatabase {
                    LIMIT 1"#,
                 params![trimmed],
                 Self::map_split_key_auth_row,
-            ).optional().map_db()
+            )
+            .optional()
+            .map_db()
         })
     }
 
-    pub fn get_user_split_key_auth_by_id(&self, user_id: UserId) -> Result<Option<UserSplitKeyAuthRecord>> {
+    pub fn get_user_split_key_auth_by_id(
+        &self,
+        user_id: UserId,
+    ) -> Result<Option<UserSplitKeyAuthRecord>> {
         self.pool.with_reader(|conn| {
             conn.query_row(
                 r#"SELECT user_id, username, first_name, last_name, password_hash,
@@ -340,7 +371,9 @@ impl ServerDatabase {
                    LIMIT 1"#,
                 params![user_id.0 as i64],
                 Self::map_split_key_auth_row,
-            ).optional().map_db()
+            )
+            .optional()
+            .map_db()
         })
     }
 
@@ -368,7 +401,8 @@ impl ServerDatabase {
                     kdf_params.map(|p| p.p_cost as i64),
                     user_id.0 as i64,
                 ],
-            ).map_db()?;
+            )
+            .map_db()?;
             Ok(())
         })
     }
@@ -403,7 +437,8 @@ impl ServerDatabase {
                     now_ms,
                     user_id.0 as i64,
                 ],
-            ).map_db()?;
+            )
+            .map_db()?;
             Ok(())
         })
     }
@@ -435,7 +470,8 @@ impl ServerDatabase {
                     created_at,
                     expires_at,
                 ],
-            ).map_db()?;
+            )
+            .map_db()?;
             Ok(DeviceSyncRequestResponse {
                 request_id: request_id.to_string(),
                 verification_code: verification_code.to_string(),
@@ -451,14 +487,17 @@ impl ServerDatabase {
     ) -> Result<Vec<PendingDeviceSyncItem>> {
         let uid = user_id.0 as i64;
         self.pool.with_reader(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn
+                .prepare(
                     r#"SELECT request_id, device_name, device_public_key_b64,
                               verification_code, status, created_at, expires_at
                        FROM user_vault_device_sync_requests
                        WHERE user_id = ?1 AND status = 'pending' AND expires_at > ?2
                        ORDER BY created_at ASC"#,
-                ).map_db()?;
-            let rows = stmt.query_map(params![uid, now_secs], |r| {
+                )
+                .map_db()?;
+            let rows = stmt
+                .query_map(params![uid, now_secs], |r| {
                     Ok(PendingDeviceSyncItem {
                         request_id: r.get(0)?,
                         device_name: r.get(1)?,
@@ -468,7 +507,8 @@ impl ServerDatabase {
                         created_at: r.get(5)?,
                         expires_at: r.get(6)?,
                     })
-                }).map_db()?;
+                })
+                .map_db()?;
             rows.collect::<std::result::Result<Vec<_>, _>>().map_db()
         })
     }
@@ -518,7 +558,11 @@ impl ServerDatabase {
         })
     }
 
-    pub fn deny_device_sync_request(&self, user_id: UserId, request_id: &str) -> Result<DeviceSyncDenyOutcome> {
+    pub fn deny_device_sync_request(
+        &self,
+        user_id: UserId,
+        request_id: &str,
+    ) -> Result<DeviceSyncDenyOutcome> {
         let uid = user_id.0 as i64;
         self.pool.with_transaction(|tx| {
             let row: Option<(i64, String)> = tx.query_row(
@@ -550,18 +594,39 @@ impl ServerDatabase {
     ) -> Result<DeviceSyncPollOutcome> {
         let uid = user_id.0 as i64;
         self.pool.with_transaction(|tx| {
-            let row: Option<(i64, String, Option<String>, Option<String>, Option<String>, i64)> = tx.query_row(
+            let row: Option<(
+                i64,
+                String,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                i64,
+            )> = tx
+                .query_row(
                     r#"SELECT user_id, status, approver_ephemeral_pub_b64,
                               encrypted_root_key_b64, nonce_b64, expires_at
                        FROM user_vault_device_sync_requests
                        WHERE request_id = ?1"#,
                     params![request_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
-                ).optional().map_db()?;
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_db()?;
             let Some((owner_uid, status, eph_pub, enc_key, nonce, expires_at)) = row else {
                 return Ok(DeviceSyncPollOutcome::NotFound);
             };
-            if owner_uid != uid { return Ok(DeviceSyncPollOutcome::Forbidden); }
+            if owner_uid != uid {
+                return Ok(DeviceSyncPollOutcome::Forbidden);
+            }
             if expires_at <= now_secs && (status == "pending" || status == "approved") {
                 tx.execute(
                     r#"UPDATE user_vault_device_sync_requests
@@ -571,7 +636,8 @@ impl ServerDatabase {
                            nonce_b64 = NULL
                        WHERE request_id = ?1 AND user_id = ?2"#,
                     params![request_id, uid],
-                ).map_db()?;
+                )
+                .map_db()?;
                 return Ok(DeviceSyncPollOutcome::Found(DeviceSyncStatusResponse {
                     status: "expired".to_string(),
                     approver_ephemeral_pub_b64: None,
@@ -589,7 +655,8 @@ impl ServerDatabase {
                            nonce_b64 = NULL
                        WHERE request_id = ?1 AND user_id = ?2 AND status = 'approved'"#,
                     params![request_id, uid],
-                ).map_db()?;
+                )
+                .map_db()?;
                 return Ok(DeviceSyncPollOutcome::Found(DeviceSyncStatusResponse {
                     status: "approved".to_string(),
                     approver_ephemeral_pub_b64: eph_pub,

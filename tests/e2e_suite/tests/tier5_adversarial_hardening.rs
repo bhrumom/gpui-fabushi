@@ -9,7 +9,10 @@ async fn fabushi_removes_simulate_scan_and_handles_utf8_headers_safely() -> anyh
     let client = reqwest::Client::builder().no_proxy().build()?;
 
     let sim = client
-        .post(format!("{}/api/v1/auth/alipay/simulate-scan", server.base_url()))
+        .post(format!(
+            "{}/api/v1/auth/alipay/simulate-scan",
+            server.base_url()
+        ))
         .json(&serde_json::json!({ "qr_token": "fake" }))
         .send()
         .await?;

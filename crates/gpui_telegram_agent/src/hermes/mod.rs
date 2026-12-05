@@ -33,14 +33,13 @@ pub use progress::{
     tool_review_label,
 };
 pub use watch_runtime::{
-    BackgroundWatchTask, FileWatchCondition, RegisterBackgroundProcessRequest, RegisterWatchRequest,
-    TurnSuspendSpec, WakeupEvent, WakeupReason, WatchRuntime, WatchRuntimeEvent, WatchTarget,
-    WatchTaskKind, WatchTaskStatus,
+    BackgroundWatchTask, FileWatchCondition, RegisterBackgroundProcessRequest,
+    RegisterWatchRequest, TurnSuspendSpec, WakeupEvent, WakeupReason, WatchRuntime,
+    WatchRuntimeEvent, WatchTarget, WatchTaskKind, WatchTaskStatus,
 };
 
 use crate::computer::{ComputerCloudProvider, ComputerLeaseBroker};
 use crate::mcp::{McpRegistry, ToolPermissionDock};
-use fabushi_harness::group_coord::GroupWorkspaceBridge;
 use crate::opencode::agents_config::{
     AgentMode, ConfigError, DEFAULT_PLAN_REL_DIR, Delivery, LayeredConfigLoader, ModeSwitchResult,
     OpenCodeConfig, SessionAgentModeState,
@@ -50,54 +49,51 @@ use crate::opencode::mcp_bridge::ReverseMcpBridge;
 use crate::opencode::tool_io::{ToolOutputSpiller, sweep_expired_tool_outputs};
 use crate::talk::TalkCoordinator;
 use crate::tasks::CronRoutine;
-use chrono::Utc;
 use bot_browser::backend::BrowserSessionBackend;
 use bot_browser::script_app::{
     AutomationScriptApp, ScriptAppMetadata, ScriptReplayReport, VaultSecretResolver,
 };
 use bot_browser::types::BotBrowserError;
 pub use browser_session::{
-    forward_events_to_mpsc, BrowserAutomationEvent, BrowserAutomationSession,
-    BrowserSessionConfig, BrowserSessionRegistry, OriginAllowAlwaysCallback,
-    OriginApprovalDecision, OriginApprovalGate, PendingOriginApproval, StepGateInfo,
-    TakeoverOutcome,
+    BrowserAutomationEvent, BrowserAutomationSession, BrowserSessionConfig, BrowserSessionRegistry,
+    OriginAllowAlwaysCallback, OriginApprovalDecision, OriginApprovalGate, PendingOriginApproval,
+    StepGateInfo, TakeoverOutcome, forward_events_to_mpsc,
 };
 pub use browser_subagent::{
     BrowserSubagentCallContext, BrowserSubagentManager, BrowserSubagentRequest,
     BrowserSubagentResponse, BrowserSubagentRuntimeBinding, BrowserSubagentStatus,
-    BrowserSubagentTransport, LocalBrowserSubagentTransport,
-    DEFAULT_BROWSER_SUBAGENT_IDLE_TTL_SECS, DEFAULT_BROWSER_SUBAGENT_MAX_ITERATIONS,
+    BrowserSubagentTransport, DEFAULT_BROWSER_SUBAGENT_IDLE_TTL_SECS,
+    DEFAULT_BROWSER_SUBAGENT_MAX_ITERATIONS, LocalBrowserSubagentTransport,
     MAX_BROWSER_SUBAGENT_MAX_ITERATIONS,
 };
+use chrono::Utc;
 use commands::{
     CommandBranchInfo, CommandDescriptor, CommandDistilledScriptResult, CommandExecutionOutcome,
     CommandHost, CommandModelInfo, CommandProviderInfo, CommandSkillInfo, CommandToolsetInfo,
     CommandUiEffect, InlineActionButton, SlashCommandParser, SlashCommandRegistry,
 };
 use context::{
-    AssembledPrompt, CompressionConfig, ContextCompactionGuardState, ContextCompactionReason,
-    ContextCompactionSnapshot, ContextCompactionStatus, ContextCompressor, ContextMessage,
-    ContextRefResolver, ContextUsageSnapshot, DiscoveredWorkspaceContext, PromptBuildInput,
-    PromptBuilder, ResolvedMessageContext, SessionContextState, VolatileRuntimeContext,
-    WorkspaceContextDiscovery, build_context_categories, estimate_tokens,
-    minimum_compaction_growth, resolve_model_context_window, CONTEXT_COMPACTION_THRESHOLD,
-    INEFFECTIVE_COMPACTION_SHARE,
+    AssembledPrompt, CONTEXT_COMPACTION_THRESHOLD, CompressionConfig, ContextCompactionGuardState,
+    ContextCompactionReason, ContextCompactionSnapshot, ContextCompactionStatus, ContextCompressor,
+    ContextMessage, ContextRefResolver, ContextUsageSnapshot, DiscoveredWorkspaceContext,
+    INEFFECTIVE_COMPACTION_SHARE, PromptBuildInput, PromptBuilder, ResolvedMessageContext,
+    SessionContextState, VolatileRuntimeContext, WorkspaceContextDiscovery,
+    build_context_categories, estimate_tokens, minimum_compaction_growth,
+    resolve_model_context_window,
 };
-use uuid::Uuid;
+use fabushi_harness::group_coord::GroupWorkspaceBridge;
 use gpui_telegram_core::error::{Result, TelegramError};
 use memory::{HonchoDialectics, MemoryManager, MemoryTarget, ObservationCategory, SoulProfile};
+pub use providers::ProviderImageAttachment as HermesImageAttachment;
 use providers::{
     ApiMode, CacheControl, MoaCoordinator, MoaModelSpec, ProviderChatMessage,
     ProviderImageAttachment, ProviderMessageRole, ProviderRequest, ProviderRouter,
     ProviderStreamEvent, ProviderToolCall, ProviderToolSpec, SystemPromptTier, TokenUsage,
 };
-pub use providers::ProviderImageAttachment as HermesImageAttachment;
 use security::{ApprovalDecisionAction, ApprovalMode, PendingApproval, SecurityEngine};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use skills::{
-    CreateSkillRequest, SkillLearningTurn, SkillOrigin, SkillsManager,
-};
+use skills::{CreateSkillRequest, SkillLearningTurn, SkillOrigin, SkillsManager};
 use state_db::{
     AppendMessageRequest, ApprovalStatus as DbApprovalStatus, CreateApprovalRequest,
     CreateCronJobRequest, CreateKanbanCardRequest, CreateSessionRequest, CronJobPatch,
@@ -124,6 +120,7 @@ use trajectory::{
     ExportedTrajectory, TrajectoryCompressionConfig, TrajectoryExporter, TrajectoryFormat,
     TrajectoryMessage, TrajectorySession, TrajectoryToolCall,
 };
+use uuid::Uuid;
 
 // ============================================================================
 // Engine Configuration & Turn DTOs
@@ -279,11 +276,6 @@ impl HermesTurnRequest {
 
     pub fn with_session(mut self, session_id: impl Into<String>) -> Self {
         self.session_id = Some(session_id.into());
-        self
-    }
-
-    pub fn with_model(mut self, model: impl Into<String>) -> Self {
-        self.model = Some(model.into());
         self
     }
 
@@ -529,10 +521,7 @@ impl HeartbeatManager {
     }
 
     pub fn status(&self) -> HeartbeatConfig {
-        self.inner
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.inner.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn enable(&self, interval_secs: Option<u64>) -> HeartbeatConfig {
@@ -780,18 +769,32 @@ impl ToolContextBridge {
                 "Invalid cron or @every schedule expression: '{schedule}'"
             )));
         }
-        Ok(routine.compute_next_run(Utc::now()).map(|dt| dt.timestamp_millis()))
+        Ok(routine
+            .compute_next_run(Utc::now())
+            .map(|dt| dt.timestamp_millis()))
     }
 }
 
 impl HermesStateBridge for ToolContextBridge {
-    fn memory_op<'a>(&'a self, args: &'a Value) -> BoxFuture<'a, std::result::Result<Value, String>> {
+    fn memory_op<'a>(
+        &'a self,
+        args: &'a Value,
+    ) -> BoxFuture<'a, std::result::Result<Value, String>> {
         Box::pin(async move {
             if self.is_restricted_bot_caller() {
-                return Err("Forbidden: only bot owner or server admin can access or modify bot memory".to_string());
+                return Err(
+                    "Forbidden: only bot owner or server admin can access or modify bot memory"
+                        .to_string(),
+                );
             }
-            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("read");
-            let target_raw = args.get("target").and_then(|v| v.as_str()).unwrap_or("memory");
+            let action = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("read");
+            let target_raw = args
+                .get("target")
+                .and_then(|v| v.as_str())
+                .unwrap_or("memory");
             let target = MemoryTarget::parse(target_raw)
                 .ok_or_else(|| format!("Invalid memory target '{target_raw}'"))?;
             let content = args
@@ -812,7 +815,10 @@ impl HermesStateBridge for ToolContextBridge {
                     serde_json::to_value(res).map_err(|e| e.to_string())
                 }
                 "add" | "append" => {
-                    let res = self.memory.add(target, content).map_err(|e| e.to_string())?;
+                    let res = self
+                        .memory
+                        .add(target, content)
+                        .map_err(|e| e.to_string())?;
                     serde_json::to_value(res).map_err(|e| e.to_string())
                 }
                 "replace" => {
@@ -823,8 +829,15 @@ impl HermesStateBridge for ToolContextBridge {
                     serde_json::to_value(res).map_err(|e| e.to_string())
                 }
                 "remove" | "delete" | "rm" => {
-                    let needle = if old_text.is_empty() { content } else { old_text };
-                    let res = self.memory.remove(target, needle).map_err(|e| e.to_string())?;
+                    let needle = if old_text.is_empty() {
+                        content
+                    } else {
+                        old_text
+                    };
+                    let res = self
+                        .memory
+                        .remove(target, needle)
+                        .map_err(|e| e.to_string())?;
                     serde_json::to_value(res).map_err(|e| e.to_string())
                 }
                 "clear" => {
@@ -836,12 +849,21 @@ impl HermesStateBridge for ToolContextBridge {
         })
     }
 
-    fn skill_op<'a>(&'a self, args: &'a Value) -> BoxFuture<'a, std::result::Result<Value, String>> {
+    fn skill_op<'a>(
+        &'a self,
+        args: &'a Value,
+    ) -> BoxFuture<'a, std::result::Result<Value, String>> {
         Box::pin(async move {
             if self.is_restricted_bot_caller() {
-                return Err("Forbidden: only bot owner or server admin can access or modify bot skills".to_string());
+                return Err(
+                    "Forbidden: only bot owner or server admin can access or modify bot skills"
+                        .to_string(),
+                );
             }
-            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("list");
+            let action = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("list");
             match action {
                 "list" => {
                     let filter = args.get("filter").and_then(|v| v.as_str());
@@ -868,13 +890,26 @@ impl HermesStateBridge for ToolContextBridge {
                         .and_then(|v| v.as_str())
                         .ok_or_else(|| "Missing required 'name'".to_string())?
                         .to_string();
-                    let body = args.get("content").or_else(|| args.get("body")).and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    let description = args.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let body = args
+                        .get("content")
+                        .or_else(|| args.get("body"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let description = args
+                        .get("description")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
                     let tags = args.get("tags").and_then(|v| v.as_array()).map(|arr| {
-                        arr.iter().filter_map(|x| x.as_str().map(ToString::to_string)).collect()
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(ToString::to_string))
+                            .collect()
                     });
                     let toolsets = args.get("toolsets").and_then(|v| v.as_array()).map(|arr| {
-                        arr.iter().filter_map(|x| x.as_str().map(ToString::to_string)).collect()
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(ToString::to_string))
+                            .collect()
                     });
                     let doc = self
                         .skills
@@ -958,12 +993,9 @@ impl HermesStateBridge for ToolContextBridge {
                         .ok()
                         .and_then(|m| {
                             m.get("owner_user_id").and_then(|v| {
-                                v.as_str()
-                                    .map(|s| s == self.default_user_id)
-                                    .or_else(|| {
-                                        v.as_i64()
-                                            .map(|n| n.to_string() == self.default_user_id)
-                                    })
+                                v.as_str().map(|s| s == self.default_user_id).or_else(|| {
+                                    v.as_i64().map(|n| n.to_string() == self.default_user_id)
+                                })
                             })
                         })
                         .unwrap_or(false);
@@ -986,9 +1018,15 @@ impl HermesStateBridge for ToolContextBridge {
         })
     }
 
-    fn honcho_op<'a>(&'a self, args: &'a Value) -> BoxFuture<'a, std::result::Result<Value, String>> {
+    fn honcho_op<'a>(
+        &'a self,
+        args: &'a Value,
+    ) -> BoxFuture<'a, std::result::Result<Value, String>> {
         Box::pin(async move {
-            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("profile");
+            let action = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("profile");
             let req_user_id = args
                 .get("user_id")
                 .and_then(|v| v.as_str())
@@ -1014,7 +1052,10 @@ impl HermesStateBridge for ToolContextBridge {
                         .get("observation")
                         .and_then(|v| v.as_str())
                         .ok_or_else(|| "Missing required 'observation'".to_string())?;
-                    let cat_raw = args.get("category").and_then(|v| v.as_str()).unwrap_or("fact");
+                    let cat_raw = args
+                        .get("category")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("fact");
                     let cat = ObservationCategory::parse(cat_raw);
                     let conf = args
                         .get("confidence")
@@ -1118,14 +1159,13 @@ impl HermesStateBridge for ToolContextBridge {
             let check_store_job_access = |job: &CronJobRecord| -> std::result::Result<(), String> {
                 if let Some(cid) = job.target_chat_id.or(job.origin_chat_id) {
                     if !self.allows_chat(cid) {
-                        return Err("Forbidden: caller is not an active member of cron job's chat".to_string());
+                        return Err(
+                            "Forbidden: caller is not an active member of cron job's chat"
+                                .to_string(),
+                        );
                     }
                 } else if self.caller_allowed_chat_ids.is_some() && !self.caller_is_admin {
-                    let owner = self
-                        .store
-                        .kv_get("cron_job_owner", &job.id)
-                        .ok()
-                        .flatten();
+                    let owner = self.store.kv_get("cron_job_owner", &job.id).ok().flatten();
                     if owner.as_deref() != Some(self.default_user_id.as_str()) {
                         return Err("Forbidden: caller does not own this cron job".to_string());
                     }
@@ -1135,7 +1175,10 @@ impl HermesStateBridge for ToolContextBridge {
 
             match action.as_str() {
                 "list" => {
-                    let mut jobs = self.store.list_cron_jobs(false).map_err(|e| e.to_string())?;
+                    let mut jobs = self
+                        .store
+                        .list_cron_jobs(false)
+                        .map_err(|e| e.to_string())?;
                     if self.caller_allowed_chat_ids.is_some() && !self.caller_is_admin {
                         jobs.retain(|j| check_store_job_access(j).is_ok());
                     }
@@ -1158,9 +1201,16 @@ impl HermesStateBridge for ToolContextBridge {
                         .map(ToString::to_string);
                     let next_run_at = Self::resolve_cron_next_run(&schedule, timezone.as_deref())
                         .map_err(|e| e.to_string())?;
-                    let requested_id = args.get("id").and_then(|v| v.as_str()).map(ToString::to_string);
+                    let requested_id = args
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .map(ToString::to_string);
                     if let Some(ref existing_id) = requested_id {
-                        if let Some(existing) = self.store.get_cron_job(existing_id).map_err(|e| e.to_string())? {
+                        if let Some(existing) = self
+                            .store
+                            .get_cron_job(existing_id)
+                            .map_err(|e| e.to_string())?
+                        {
                             check_store_job_access(&existing)?;
                         }
                     }
@@ -1172,8 +1222,15 @@ impl HermesStateBridge for ToolContextBridge {
                             schedule,
                             timezone,
                             target_chat_id: explicit_target_cid.or(self.chat_id),
-                            prompt: args.get("prompt").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                            model: args.get("model").and_then(|v| v.as_str()).map(ToString::to_string),
+                            prompt: args
+                                .get("prompt")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            model: args
+                                .get("model")
+                                .and_then(|v| v.as_str())
+                                .map(ToString::to_string),
                             skills: None,
                             enabled: Some(true),
                             deliver_to: Self::parse_bot_id(args),
@@ -1182,7 +1239,9 @@ impl HermesStateBridge for ToolContextBridge {
                         })
                         .map_err(|e| e.to_string())?;
                     if self.default_user_id != "default_user" {
-                        let _ = self.store.kv_set("cron_job_owner", &job.id, &self.default_user_id);
+                        let _ = self
+                            .store
+                            .kv_set("cron_job_owner", &job.id, &self.default_user_id);
                     }
                     serde_json::to_value(job).map_err(|e| e.to_string())
                 }
@@ -1191,7 +1250,10 @@ impl HermesStateBridge for ToolContextBridge {
                         .get("id")
                         .and_then(|v| v.as_str())
                         .ok_or_else(|| "Missing required 'id'".to_string())?;
-                    let jobs = self.store.list_cron_jobs(false).map_err(|e| e.to_string())?;
+                    let jobs = self
+                        .store
+                        .list_cron_jobs(false)
+                        .map_err(|e| e.to_string())?;
                     let job = jobs
                         .into_iter()
                         .find(|j| j.id == id)
@@ -1208,7 +1270,9 @@ impl HermesStateBridge for ToolContextBridge {
                         let routine = CronRoutine::new(job.id.clone(), job.schedule.clone())
                             .with_time_zone(job.timezone.clone());
                         let summary = routine.preview_next_7_days(Utc::now());
-                        return Ok(json!({"id": job.id, "schedule": job.schedule, "scheduled_fires_next_7_days": summary.scheduled_fires_next_7_days, "fires_on_weekend": summary.fires_on_weekend, "fires_overnight": summary.fires_overnight, }));
+                        return Ok(
+                            json!({"id": job.id, "schedule": job.schedule, "scheduled_fires_next_7_days": summary.scheduled_fires_next_7_days, "fires_on_weekend": summary.fires_on_weekend, "fires_overnight": summary.fires_overnight, }),
+                        );
                     }
                     serde_json::to_value(job).map_err(|e| e.to_string())
                 }
@@ -1295,7 +1359,10 @@ impl HermesStateBridge for ToolContextBridge {
                         .get("name")
                         .and_then(|v| v.as_str())
                         .ok_or_else(|| "Missing required 'name'".to_string())?;
-                    let desc = args.get("description").and_then(|v| v.as_str()).unwrap_or("");
+                    let desc = args
+                        .get("description")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
                     let cols = args.get("columns").and_then(|v| v.as_array()).map(|arr| {
                         arr.iter()
                             .filter_map(|x| x.as_str().map(ToString::to_string))
@@ -1388,11 +1455,22 @@ impl HermesStateBridge for ToolContextBridge {
                         .update_kanban_card(
                             card_id,
                             KanbanCardPatch {
-                                title: args.get("title").and_then(|v| v.as_str()).map(ToString::to_string),
-                                description: args.get("description").and_then(|v| v.as_str()).map(ToString::to_string),
-                                priority: args.get("priority").and_then(|v| v.as_str()).map(ToString::to_string),
+                                title: args
+                                    .get("title")
+                                    .and_then(|v| v.as_str())
+                                    .map(ToString::to_string),
+                                description: args
+                                    .get("description")
+                                    .and_then(|v| v.as_str())
+                                    .map(ToString::to_string),
+                                priority: args
+                                    .get("priority")
+                                    .and_then(|v| v.as_str())
+                                    .map(ToString::to_string),
                                 labels: args.get("labels").and_then(|v| v.as_array()).map(|a| {
-                                    a.iter().filter_map(|x| x.as_str().map(ToString::to_string)).collect()
+                                    a.iter()
+                                        .filter_map(|x| x.as_str().map(ToString::to_string))
+                                        .collect()
                                 }),
                                 ..Default::default()
                             },
@@ -1422,7 +1500,10 @@ impl HermesStateBridge for ToolContextBridge {
                         .get("card_id")
                         .and_then(|v| v.as_str())
                         .ok_or_else(|| "Missing required 'card_id'".to_string())?;
-                    let deleted = self.store.delete_kanban_card(card_id).map_err(|e| e.to_string())?;
+                    let deleted = self
+                        .store
+                        .delete_kanban_card(card_id)
+                        .map_err(|e| e.to_string())?;
                     Ok(json!({ "card_id": card_id, "deleted": deleted }))
                 }
                 "kanban_assign_card" => {
@@ -1455,7 +1536,10 @@ impl HermesStateBridge for ToolContextBridge {
                         .get("body")
                         .and_then(|v| v.as_str())
                         .ok_or_else(|| "Missing required 'body'".to_string())?;
-                    let author = args.get("author").and_then(|v| v.as_str()).unwrap_or("hermes");
+                    let author = args
+                        .get("author")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("hermes");
                     let card = self
                         .store
                         .add_kanban_comment(card_id, author, body)
@@ -1525,10 +1609,8 @@ impl HermesStateBridge for ToolContextBridge {
                     let item_id = if let Some(id) = args.get("item_id").and_then(|v| v.as_str()) {
                         id.to_string()
                     } else {
-                        let idx = args
-                            .get("item_index")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(0) as usize;
+                        let idx =
+                            args.get("item_index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
                         card.checklist
                             .get(idx)
                             .map(|i| i.id.clone())
@@ -1571,7 +1653,9 @@ impl HermesStateBridge for ToolContextBridge {
             let mut ancestor_cancels = self.parent_cancel_flags.clone();
             ancestor_cancels.push(Arc::clone(&self.cancel_flag));
             if ancestor_cancels.iter().any(|f| f.load(Ordering::SeqCst)) {
-                return Err("Subagent execution cancelled because parent turn was cancelled".to_string());
+                return Err(
+                    "Subagent execution cancelled because parent turn was cancelled".to_string(),
+                );
             }
 
             let started = Instant::now();
@@ -1599,20 +1683,16 @@ impl HermesStateBridge for ToolContextBridge {
                 }
                 if req.toolsets.is_empty() {
                     let safe_defaults = ToolsetPreset::Safe.toolsets();
-                    let pol = guard.derive_child_locked_policy(
-                        Some(&safe_defaults),
-                        Some(parent_depth_cap),
-                    );
+                    let pol = guard
+                        .derive_child_locked_policy(Some(&safe_defaults), Some(parent_depth_cap));
                     if pol.allowed_toolsets.is_empty() {
                         guard.derive_child_locked_policy(None, Some(parent_depth_cap))
                     } else {
                         pol
                     }
                 } else {
-                    let pol = guard.derive_child_locked_policy(
-                        Some(&req.toolsets),
-                        Some(parent_depth_cap),
-                    );
+                    let pol = guard
+                        .derive_child_locked_policy(Some(&req.toolsets), Some(parent_depth_cap));
                     if pol.allowed_toolsets.is_empty() {
                         return Err(
                             "Delegated subagent requested toolsets outside parent policy"
@@ -1629,9 +1709,7 @@ impl HermesStateBridge for ToolContextBridge {
                 .min(effective_req_max_depth);
             locked_policy.max_delegation_depth = Some(effective_max_depth);
             if effective_depth >= effective_max_depth {
-                locked_policy
-                    .allowed_toolsets
-                    .remove(&ToolsetId::Subagents);
+                locked_policy.allowed_toolsets.remove(&ToolsetId::Subagents);
                 locked_policy
                     .denied_tools
                     .insert("delegate_task".to_string());
@@ -1787,7 +1865,10 @@ impl HermesStateBridge for ToolContextBridge {
                 guard.push(action.clone());
             }
             if let Some(backend) = &self.agentic_backend {
-                if let Ok(val) = backend.desktop_ui_act(&self.scope_key, action.clone()).await {
+                if let Ok(val) = backend
+                    .desktop_ui_act(&self.scope_key, action.clone())
+                    .await
+                {
                     return Ok(val);
                 }
             }
@@ -1842,7 +1923,10 @@ impl HermesStateBridge for ToolContextBridge {
         })
     }
 
-    fn connections_op<'a>(&'a self, args: &'a Value) -> BoxFuture<'a, std::result::Result<Value, String>> {
+    fn connections_op<'a>(
+        &'a self,
+        args: &'a Value,
+    ) -> BoxFuture<'a, std::result::Result<Value, String>> {
         Box::pin(async move {
             if let Some(backend) = &self.agentic_backend {
                 backend.connections_op(&self.scope_key, args).await
@@ -2158,8 +2242,12 @@ impl CommandHost for EngineCommandHost<'_> {
             .store()
             .get_messages(&self.session_id, None)
             .map_err(|e| e.to_string())?;
-        self.engine.heal_session_tool_history(&self.session_id, &mut msgs);
-        let pinned_ids = self.engine.session_settings(&self.session_id).pinned_message_ids;
+        self.engine
+            .heal_session_tool_history(&self.session_id, &mut msgs);
+        let pinned_ids = self
+            .engine
+            .session_settings(&self.session_id)
+            .pinned_message_ids;
         let ctx_msgs: Vec<ContextMessage> = msgs
             .iter()
             .map(|m| ContextMessage {
@@ -2172,7 +2260,8 @@ impl CommandHost for EngineCommandHost<'_> {
                 pinned: is_message_pinned(m, &pinned_ids),
             })
             .collect();
-        let compressor = ContextCompressor::new(self.engine.inner.config.context_compression.clone());
+        let compressor =
+            ContextCompressor::new(self.engine.inner.config.context_compression.clone());
         let outcome = compressor.compress(&ctx_msgs, true);
         if !outcome.compressed {
             return Ok(format!(
@@ -2293,7 +2382,10 @@ impl CommandHost for EngineCommandHost<'_> {
             },
         );
         self.persist_active_providers();
-        Ok(format!("Switched active provider to `{prov}` (model `{model}`, mode `{}`).", mode.as_str()))
+        Ok(format!(
+            "Switched active provider to `{prov}` (model `{model}`, mode `{}`).",
+            mode.as_str()
+        ))
     }
 
     fn set_api_mode(&mut self, mode: &str) -> std::result::Result<String, String> {
@@ -2347,7 +2439,14 @@ impl CommandHost for EngineCommandHost<'_> {
                     return Err("Usage: `/toolsets enable <name|preset>`".into());
                 }
                 let enabled = reg.enable_by_name(name)?;
-                format!("Enabled toolset(s): {}", enabled.iter().map(|t| t.as_str()).collect::<Vec<_>>().join(", "))
+                format!(
+                    "Enabled toolset(s): {}",
+                    enabled
+                        .iter()
+                        .map(|t| t.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
             }
             "disable" | "remove" => {
                 if name.is_empty() {
@@ -2360,11 +2459,18 @@ impl CommandHost for EngineCommandHost<'_> {
                 let preset = ToolsetPreset::from_str(name)
                     .ok_or_else(|| format!("Unknown preset '{name}'. Try: full, safe, minimal, hermes-cli, hermes-telegram, hermes-acp"))?;
                 reg.apply_preset(preset);
-                format!("Applied toolset preset `{}` ({} active tools).", preset.as_str(), reg.active_specs().len())
+                format!(
+                    "Applied toolset preset `{}` ({} active tools).",
+                    preset.as_str(),
+                    reg.active_specs().len()
+                )
             }
             "reset" => {
                 reg.apply_preset(self.engine.inner.config.default_preset);
-                format!("Reset toolsets to default preset `{}`.", self.engine.inner.config.default_preset.as_str())
+                format!(
+                    "Reset toolsets to default preset `{}`.",
+                    self.engine.inner.config.default_preset.as_str()
+                )
             }
             other => {
                 if let Some(preset) = ToolsetPreset::from_str(other) {
@@ -2443,9 +2549,12 @@ impl CommandHost for EngineCommandHost<'_> {
             .ok()
             .flatten()
             .and_then(|s| s.title);
-        let skill_name = name
-            .map(ToString::to_string)
-            .unwrap_or_else(|| format!("learned-{}", &self.session_id[..self.session_id.len().min(12)]));
+        let skill_name = name.map(ToString::to_string).unwrap_or_else(|| {
+            format!(
+                "learned-{}",
+                &self.session_id[..self.session_id.len().min(12)]
+            )
+        });
         let doc = self
             .engine
             .skills()
@@ -2502,7 +2611,11 @@ impl CommandHost for EngineCommandHost<'_> {
         })
     }
 
-    fn mcp_action(&mut self, action: &str, arg: Option<&str>) -> std::result::Result<String, String> {
+    fn mcp_action(
+        &mut self,
+        action: &str,
+        arg: Option<&str>,
+    ) -> std::result::Result<String, String> {
         self.ensure_bot_config_allowed()?;
         match action {
             "list" | "tools" => {
@@ -2522,7 +2635,8 @@ impl CommandHost for EngineCommandHost<'_> {
                 }
             }
             "call" => {
-                let raw = arg.ok_or_else(|| "Usage: `/mcp call <tool_name> [json_args]`".to_string())?;
+                let raw =
+                    arg.ok_or_else(|| "Usage: `/mcp call <tool_name> [json_args]`".to_string())?;
                 let (name, args_json) = raw
                     .split_once(' ')
                     .map(|(n, a)| (n.trim(), a.trim()))
@@ -2563,7 +2677,11 @@ impl CommandHost for EngineCommandHost<'_> {
             .ok_or_else(|| format!("Invalid memory target '{target}'"))?;
         match action {
             "view" => {
-                let res = self.engine.memory().read(mem_target).map_err(|e| e.to_string())?;
+                let res = self
+                    .engine
+                    .memory()
+                    .read(mem_target)
+                    .map_err(|e| e.to_string())?;
                 let body = if res.entries.is_empty() {
                     "(empty)".to_string()
                 } else {
@@ -2644,11 +2762,19 @@ impl CommandHost for EngineCommandHost<'_> {
         }
     }
 
-    fn soul_action(&mut self, action: &str, text: Option<&str>) -> std::result::Result<String, String> {
+    fn soul_action(
+        &mut self,
+        action: &str,
+        text: Option<&str>,
+    ) -> std::result::Result<String, String> {
         self.ensure_bot_config_allowed()?;
         match action {
             "view" => {
-                let soul = self.engine.memory().read_soul().map_err(|e| e.to_string())?;
+                let soul = self
+                    .engine
+                    .memory()
+                    .read_soul()
+                    .map_err(|e| e.to_string())?;
                 Ok(soul.to_markdown())
             }
             "set" => {
@@ -2662,7 +2788,11 @@ impl CommandHost for EngineCommandHost<'_> {
                         .write_soul_raw(raw)
                         .map_err(|e| e.to_string())?
                 } else {
-                    let mut current = self.engine.memory().read_soul().map_err(|e| e.to_string())?;
+                    let mut current = self
+                        .engine
+                        .memory()
+                        .read_soul()
+                        .map_err(|e| e.to_string())?;
                     current.persona = raw.to_string();
                     self.engine
                         .memory()
@@ -2670,7 +2800,10 @@ impl CommandHost for EngineCommandHost<'_> {
                         .map_err(|e| e.to_string())?;
                     current
                 };
-                Ok(format!("Updated SOUL.md identity `{}`:\n{}", profile.name, profile.persona))
+                Ok(format!(
+                    "Updated SOUL.md identity `{}`:\n{}",
+                    profile.name, profile.persona
+                ))
             }
             other => Err(format!("Unsupported soul action '{other}'")),
         }
@@ -2691,7 +2824,11 @@ impl CommandHost for EngineCommandHost<'_> {
         ))
     }
 
-    fn honcho_action(&mut self, action: &str, arg: Option<&str>) -> std::result::Result<String, String> {
+    fn honcho_action(
+        &mut self,
+        action: &str,
+        arg: Option<&str>,
+    ) -> std::result::Result<String, String> {
         let user_id = self
             .chat_id
             .map(|c| format!("chat_{c}"))
@@ -2783,11 +2920,21 @@ impl CommandHost for EngineCommandHost<'_> {
             .get_messages(&self.session_id, Some(limit.clamp(1, 200)))
             .map_err(|e| e.to_string())?;
         if msgs.is_empty() {
-            return Ok(format!("Session `{}` has no messages yet.", self.session_id));
+            return Ok(format!(
+                "Session `{}` has no messages yet.",
+                self.session_id
+            ));
         }
         let lines: Vec<String> = msgs
             .into_iter()
-            .map(|m| format!("#{} [{}] {}", m.seq, m.role, truncate_chars(&m.content, 180)))
+            .map(|m| {
+                format!(
+                    "#{} [{}] {}",
+                    m.seq,
+                    m.role,
+                    truncate_chars(&m.content, 180)
+                )
+            })
             .collect();
         Ok(format!(
             "History for `{}` (last {}):\n{}",
@@ -2840,8 +2987,11 @@ impl CommandHost for EngineCommandHost<'_> {
         format: &str,
         save_path: Option<&str>,
     ) -> std::result::Result<(String, String, String), String> {
-        let fmt = TrajectoryFormat::parse(format)
-            .ok_or_else(|| format!("Unsupported export format '{format}'. Use sharegpt, jsonl, anthropic, or native."))?;
+        let fmt = TrajectoryFormat::parse(format).ok_or_else(|| {
+            format!(
+                "Unsupported export format '{format}'. Use sharegpt, jsonl, anthropic, or native."
+            )
+        })?;
         let exported = self
             .engine
             .export_session(&self.session_id, fmt, true, None)
@@ -2882,7 +3032,12 @@ impl CommandHost for EngineCommandHost<'_> {
             let top_models = ins
                 .top_models
                 .iter()
-                .map(|m| format!("{} ({} msgs, ${:.4})", m.model, m.message_count, m.total_cost_usd))
+                .map(|m| {
+                    format!(
+                        "{} ({} msgs, ${:.4})",
+                        m.model, m.message_count, m.total_cost_usd
+                    )
+                })
                 .collect::<Vec<_>>()
                 .join(", ");
             let top_tools = ins
@@ -2899,8 +3054,16 @@ impl CommandHost for EngineCommandHost<'_> {
                 ins.avg_messages_per_session,
                 ins.total_tokens,
                 ins.total_cost_usd,
-                if top_models.is_empty() { "none" } else { &top_models },
-                if top_tools.is_empty() { "none" } else { &top_tools },
+                if top_models.is_empty() {
+                    "none"
+                } else {
+                    &top_models
+                },
+                if top_tools.is_empty() {
+                    "none"
+                } else {
+                    &top_tools
+                },
             ));
         }
 
@@ -2936,10 +3099,7 @@ impl CommandHost for EngineCommandHost<'_> {
             .map(|s| s.approvals.get_session_mode(&self.session_id))
             .unwrap_or(ApprovalMode::Prompt);
         let reg_arc = self.engine.session_toolset_registry(&self.session_id);
-        let active_tools = reg_arc
-            .read()
-            .map(|r| r.active_specs().len())
-            .unwrap_or(0);
+        let active_tools = reg_arc.read().map(|r| r.active_specs().len()).unwrap_or(0);
         let hb = self.engine.heartbeat().status();
         let queue_len = self.engine.queues().list(&self.session_id).len();
 
@@ -3011,7 +3171,10 @@ impl CommandHost for EngineCommandHost<'_> {
             &self.session_id,
             self.chat_id,
             self.bot_id.as_deref(),
-            self.engine.session_settings(&self.session_id).system_prompt_override.as_deref(),
+            self.engine
+                .session_settings(&self.session_id)
+                .system_prompt_override
+                .as_deref(),
             &[],
         );
         let msgs = self
@@ -3019,10 +3182,7 @@ impl CommandHost for EngineCommandHost<'_> {
             .store()
             .get_messages(&self.session_id, None)
             .map_err(|e| e.to_string())?;
-        let history_tokens: usize = msgs
-            .iter()
-            .map(|m| estimate_tokens(&m.content) + 4)
-            .sum();
+        let history_tokens: usize = msgs.iter().map(|m| estimate_tokens(&m.content) + 4).sum();
         Ok(format!(
             "Context Budget (`{}`):\n- Tier 1 (Stable Identity + Tools + Skills Index): {} est. tokens\n- Tier 2 (Frozen MEMORY.md/USER.md + Workspace + Honcho): {} est. tokens\n- Tier 3 (Volatile Runtime): {} est. tokens\n- Tier 1+2 Hash: {}\n- History ({} msgs): {} est. tokens\n- Total est. prompt tokens: {}",
             self.session_id,
@@ -3036,7 +3196,11 @@ impl CommandHost for EngineCommandHost<'_> {
         ))
     }
 
-    fn cron_action(&mut self, action: &str, args: &[String]) -> std::result::Result<String, String> {
+    fn cron_action(
+        &mut self,
+        action: &str,
+        args: &[String],
+    ) -> std::result::Result<String, String> {
         let check_cmd_job_access = |job: &CronJobRecord| -> std::result::Result<(), String> {
             let Some(ref sc) = self.caller_scope else {
                 return Ok(());
@@ -3234,7 +3398,11 @@ impl CommandHost for EngineCommandHost<'_> {
         }
     }
 
-    fn kanban_action(&mut self, action: &str, args: &[String]) -> std::result::Result<String, String> {
+    fn kanban_action(
+        &mut self,
+        action: &str,
+        args: &[String],
+    ) -> std::result::Result<String, String> {
         match action {
             "list" | "board" => {
                 let boards = self
@@ -3243,7 +3411,9 @@ impl CommandHost for EngineCommandHost<'_> {
                     .list_kanban_boards()
                     .map_err(|e| e.to_string())?;
                 if boards.is_empty() {
-                    return Ok("No Kanban boards found. Create one with `/kanban create <name>`.".into());
+                    return Ok(
+                        "No Kanban boards found. Create one with `/kanban create <name>`.".into(),
+                    );
                 }
                 let mut sections = Vec::new();
                 for b in boards {
@@ -3273,7 +3443,10 @@ impl CommandHost for EngineCommandHost<'_> {
                     .store()
                     .create_kanban_board(&name, "", None)
                     .map_err(|e| e.to_string())?;
-                Ok(format!("Created Kanban board `{}` (`{}`).", board.name, board.id))
+                Ok(format!(
+                    "Created Kanban board `{}` (`{}`).",
+                    board.name, board.id
+                ))
             }
             "add-card" | "add" => {
                 let board_id = args
@@ -3294,7 +3467,10 @@ impl CommandHost for EngineCommandHost<'_> {
                         ..Default::default()
                     })
                     .map_err(|e| e.to_string())?;
-                Ok(format!("Created Kanban card `{}` (`{}`) in `{}`.", card.title, card.id, card.column_name))
+                Ok(format!(
+                    "Created Kanban card `{}` (`{}`) in `{}`.",
+                    card.title, card.id, card.column_name
+                ))
             }
             "move" => {
                 if args.len() < 2 {
@@ -3307,7 +3483,10 @@ impl CommandHost for EngineCommandHost<'_> {
                     .store()
                     .move_kanban_card(card_id, &col, None)
                     .map_err(|e| e.to_string())?;
-                Ok(format!("Moved card `{}` to `{}`.", card.id, card.column_name))
+                Ok(format!(
+                    "Moved card `{}` to `{}`.",
+                    card.id, card.column_name
+                ))
             }
             other => Err(format!("Unsupported kanban action '{other}'")),
         }
@@ -3322,10 +3501,7 @@ impl CommandHost for EngineCommandHost<'_> {
         match action {
             "on" | "enable" | "start" => {
                 let cfg = self.engine.heartbeat().enable(interval_secs);
-                Ok(format!(
-                    "Heartbeat enabled (every {}s).",
-                    cfg.interval_secs
-                ))
+                Ok(format!("Heartbeat enabled (every {}s).", cfg.interval_secs))
             }
             "off" | "disable" | "stop" => {
                 self.engine.heartbeat().disable();
@@ -3338,7 +3514,9 @@ impl CommandHost for EngineCommandHost<'_> {
                     cfg.enabled, cfg.interval_secs, cfg.ticks_executed, cfg.suppressed_ok_count
                 ))
             }
-            other => Err(format!("Unsupported heartbeat action '{other}'. Use on, off, or status.")),
+            other => Err(format!(
+                "Unsupported heartbeat action '{other}'. Use on, off, or status."
+            )),
         }
     }
 
@@ -3366,10 +3544,16 @@ impl CommandHost for EngineCommandHost<'_> {
                 } else {
                     ApprovalMode::Prompt
                 };
-                sec.approvals.set_session_mode(self.session_id.clone(), next);
+                sec.approvals
+                    .set_session_mode(self.session_id.clone(), next);
                 drop(sec);
-                self.engine.update_session_settings(&self.session_id, |s| s.yolo_mode = enable);
-                Ok(format!("Session `{}` approval mode set to `{}`.", self.session_id, next.as_str()))
+                self.engine
+                    .update_session_settings(&self.session_id, |s| s.yolo_mode = enable);
+                Ok(format!(
+                    "Session `{}` approval mode set to `{}`.",
+                    self.session_id,
+                    next.as_str()
+                ))
             }
             "permissions" => {
                 if let Some(mode_raw) = target {
@@ -3380,7 +3564,8 @@ impl CommandHost for EngineCommandHost<'_> {
                         .security()
                         .write()
                         .map_err(|_| "SecurityEngine lock poisoned".to_string())?;
-                    sec.approvals.set_session_mode(self.session_id.clone(), mode);
+                    sec.approvals
+                        .set_session_mode(self.session_id.clone(), mode);
                     return Ok(format!("Session approval mode set to `{}`.", mode.as_str()));
                 }
                 let sec = self
@@ -3390,7 +3575,10 @@ impl CommandHost for EngineCommandHost<'_> {
                     .map_err(|_| "SecurityEngine lock poisoned".to_string())?;
                 let mode = sec.approvals.get_session_mode(&self.session_id);
                 let pending = sec.approvals.pending.len();
-                Ok(format!("Approval mode: `{}` | pending approvals: {pending}", mode.as_str()))
+                Ok(format!(
+                    "Approval mode: `{}` | pending approvals: {pending}",
+                    mode.as_str()
+                ))
             }
             "approve" | "deny" => {
                 let is_deny = action == "deny";
@@ -3434,9 +3622,14 @@ impl CommandHost for EngineCommandHost<'_> {
                     if let Some(id) = id_opt {
                         if let Some(ref sc) = self.caller_scope {
                             if !sc.is_admin {
-                                if let Some(pending) = sec.approvals.pending.iter().find(|p| p.id == id) {
+                                if let Some(pending) =
+                                    sec.approvals.pending.iter().find(|p| p.id == id)
+                                {
                                     if pending.session_id != self.session_id {
-                                        return Err("Forbidden: approval does not belong to caller session".into());
+                                        return Err(
+                                            "Forbidden: approval does not belong to caller session"
+                                                .into(),
+                                        );
                                     }
                                 }
                             }
@@ -3456,9 +3649,17 @@ impl CommandHost for EngineCommandHost<'_> {
                     if let Some(id) = target_id {
                         if let Some(ref sc) = self.caller_scope {
                             if !sc.is_admin {
-                                if let Some(existing) = self.engine.store().get_approval(&id).map_err(|e| e.to_string())? {
+                                if let Some(existing) = self
+                                    .engine
+                                    .store()
+                                    .get_approval(&id)
+                                    .map_err(|e| e.to_string())?
+                                {
                                     if existing.session_id != self.session_id {
-                                        return Err("Forbidden: approval does not belong to caller session".into());
+                                        return Err(
+                                            "Forbidden: approval does not belong to caller session"
+                                                .into(),
+                                        );
                                     }
                                 }
                             }
@@ -3478,7 +3679,10 @@ impl CommandHost for EngineCommandHost<'_> {
                 }
 
                 match resolved_id {
-                    Some(id) => Ok(format!("Approval `{id}` updated to `{}`.", db_status.as_str())),
+                    Some(id) => Ok(format!(
+                        "Approval `{id}` updated to `{}`.",
+                        db_status.as_str()
+                    )),
                     None => Err("No pending approval requests for this session.".into()),
                 }
             }
@@ -3486,7 +3690,11 @@ impl CommandHost for EngineCommandHost<'_> {
         }
     }
 
-    fn queue_action(&mut self, action: &str, text: Option<&str>) -> std::result::Result<String, String> {
+    fn queue_action(
+        &mut self,
+        action: &str,
+        text: Option<&str>,
+    ) -> std::result::Result<String, String> {
         match action {
             "list" => {
                 let items = self.engine.queues().list(&self.session_id);
@@ -3511,7 +3719,10 @@ impl CommandHost for EngineCommandHost<'_> {
                     return Ok(format!("Cleared {n} queued message(s)."));
                 }
                 let q = self.engine.queues().enqueue(&self.session_id, msg);
-                Ok(format!("Queued message `{}` for session `{}`.", q.id, self.session_id))
+                Ok(format!(
+                    "Queued message `{}` for session `{}`.",
+                    q.id, self.session_id
+                ))
             }
             "steer" => {
                 let instr = text
@@ -3519,21 +3730,34 @@ impl CommandHost for EngineCommandHost<'_> {
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| "Usage: `/steer <instruction>`".to_string())?;
                 self.engine.queues().push_steer(&self.session_id, instr);
-                Ok(format!("Injected steering instruction into session `{}`: \"{}\"", self.session_id, instr))
+                Ok(format!(
+                    "Injected steering instruction into session `{}`: \"{}\"",
+                    self.session_id, instr
+                ))
             }
             "interrupt" | "stop" => {
                 let stopped = self.engine.cancel_session(&self.session_id);
                 Ok(if stopped {
-                    format!("Signalled active turn cancellation for `{}`.", self.session_id)
+                    format!(
+                        "Signalled active turn cancellation for `{}`.",
+                        self.session_id
+                    )
                 } else {
-                    format!("No active running turn for `{}` (cleared pending steers).", self.session_id)
+                    format!(
+                        "No active running turn for `{}` (cleared pending steers).",
+                        self.session_id
+                    )
                 })
             }
             other => Err(format!("Unsupported queue action '{other}'")),
         }
     }
 
-    fn set_toggle(&mut self, key: &str, value: Option<&str>) -> std::result::Result<String, String> {
+    fn set_toggle(
+        &mut self,
+        key: &str,
+        value: Option<&str>,
+    ) -> std::result::Result<String, String> {
         let parsed = value.and_then(|v| match v.trim().to_ascii_lowercase().as_str() {
             "on" | "true" | "1" | "enable" => Some(true),
             "off" | "false" | "0" | "disable" => Some(false),
@@ -3554,7 +3778,10 @@ impl CommandHost for EngineCommandHost<'_> {
             }
             *slot
         });
-        Ok(format!("{key} mode is now {}.", if new_val { "ON" } else { "OFF" }))
+        Ok(format!(
+            "{key} mode is now {}.",
+            if new_val { "ON" } else { "OFF" }
+        ))
     }
 
     fn config_action(
@@ -3665,7 +3892,9 @@ fn is_compaction_summary_content(content: &str) -> bool {
     }
     if let Some(rest) = trimmed.strip_prefix("[Focus:") {
         if let Some((_, after_line)) = rest.split_once('\n') {
-            return after_line.trim_start().starts_with("[Context Compression Summary");
+            return after_line
+                .trim_start()
+                .starts_with("[Context Compression Summary");
         }
     }
     false
@@ -3679,9 +3908,7 @@ fn is_message_pinned(msg: &MessageRecord, pinned_ids: &HashSet<String>) -> bool 
         // Earlier rolling compaction summaries stay eligible to fold into fresh summaries.
         return false;
     }
-    msg.role == "system"
-        || msg.content.contains("[PIN]")
-        || msg.content.contains("[PINNED]")
+    msg.role == "system" || msg.content.contains("[PIN]") || msg.content.contains("[PINNED]")
 }
 
 fn apply_focus_prefix_to_compacted_messages(
@@ -3733,13 +3960,6 @@ fn reattach_turn_images(
 }
 
 impl HermesEngine {
-    /// Resolves the canonical Fabushi data directory (`~/.fabushi`), consulting
-    /// `fabushi_harness::brand::BrandConfigPaths` for brand-unified discovery.
-    pub fn resolve_default_data_dir() -> Option<PathBuf> {
-        fabushi_harness::brand::BrandConfigPaths::detect()
-            .map(|paths| paths.primary_config_dir().to_path_buf())
-    }
-
     pub fn new(config: HermesEngineConfig) -> Result<Self> {
         let store = match &config.data_dir {
             Some(dir) => {
@@ -3789,10 +4009,7 @@ impl HermesEngine {
                             .iter()
                             .any(|s| s.id == saved.active_provider_id);
                     for (_id, cfg) in saved.providers {
-                        if cfg.id != "local_hermes"
-                            && cfg.enabled
-                            && !cfg.is_subscription
-                        {
+                        if cfg.id != "local_hermes" && cfg.enabled && !cfg.is_subscription {
                             providers.register_provider(cfg);
                         }
                     }
@@ -3843,7 +4060,10 @@ impl HermesEngine {
             // while honoring explicit non-placeholder configured model metadata when present.
             let snap = providers.snapshot();
             if snap.model_profiles.contains_key(trimmed_default_model)
-                || snap.providers.values().any(|p| p.id != "local_hermes" && p.enabled)
+                || snap
+                    .providers
+                    .values()
+                    .any(|p| p.id != "local_hermes" && p.enabled)
             {
                 let _ = providers.set_active_model(trimmed_default_model);
             }
@@ -3920,7 +4140,9 @@ impl HermesEngine {
             providers,
             user_providers: RwLock::new(user_providers),
             security: Arc::new(RwLock::new(security)),
-            toolsets: Arc::new(RwLock::new(ToolsetRegistry::from_preset(config.default_preset))),
+            toolsets: Arc::new(RwLock::new(ToolsetRegistry::from_preset(
+                config.default_preset,
+            ))),
             session_toolsets: RwLock::new(HashMap::new()),
             session_settings: RwLock::new(HashMap::new()),
             checkpoints: Arc::new(Mutex::new(FileCheckpointManager::new())),
@@ -3998,9 +4220,9 @@ impl HermesEngine {
             .session_modes
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        let entry = guard
-            .entry(session_id.to_string())
-            .or_insert_with(|| SessionAgentModeState::new(session_id.to_string(), AgentMode::Build));
+        let entry = guard.entry(session_id.to_string()).or_insert_with(|| {
+            SessionAgentModeState::new(session_id.to_string(), AgentMode::Build)
+        });
         entry.apply_choice(mode, delivery)
     }
 
@@ -4031,19 +4253,6 @@ impl HermesEngine {
             .read()
             .map(|g| g.clone())
             .unwrap_or_default()
-    }
-
-    /// Reloads layered `opencode.json(c)` from global (`data_dir`) and workspace directories.
-    pub fn reload_layered_opencode_config(&self) -> std::result::Result<OpenCodeConfig, ConfigError> {
-        let cfg = LayeredConfigLoader::load_from_dirs(
-            None,
-            self.inner.config.data_dir.as_deref(),
-            Some(&self.inner.config.workspace_root),
-        )?;
-        if let Ok(mut guard) = self.inner.layered_config.write() {
-            *guard = cfg.clone();
-        }
-        Ok(cfg)
     }
 
     /// Returns the shared [`ReverseMcpBridge`] (`open_file`, `open_diff`, `open_terminal`, confined `browser_*`).
@@ -4187,33 +4396,32 @@ impl HermesEngine {
                 .filter(|_| guard.last_actual_message_count == Some(history_records.len()))
         });
 
-        let (used_tokens, estimated, categories) = if history_records.is_empty()
-            && effective_actual.is_none()
-        {
-            (0u64, false, Vec::new())
-        } else {
-            let skills_tokens = assembled.skills_estimated_tokens as u64;
-            let system_prompt_tokens = (assembled
-                .tier1_stable
-                .estimated_tokens
-                .saturating_sub(assembled.skills_estimated_tokens)
-                + assembled.tier3_volatile.estimated_tokens)
-                as u64;
-            let memory_files_tokens = assembled.tier2_context.estimated_tokens as u64;
-            let tools_tokens = Self::estimate_tool_specs_tokens(tools);
-            let (tool_results_tokens, messages_tokens) =
-                Self::estimate_history_category_tokens(history_records);
-            let (total, cats) = build_context_categories(
-                system_prompt_tokens,
-                memory_files_tokens,
-                tools_tokens,
-                skills_tokens,
-                tool_results_tokens,
-                messages_tokens,
-                effective_actual,
-            );
-            (total, effective_actual.is_none(), cats)
-        };
+        let (used_tokens, estimated, categories) =
+            if history_records.is_empty() && effective_actual.is_none() {
+                (0u64, false, Vec::new())
+            } else {
+                let skills_tokens = assembled.skills_estimated_tokens as u64;
+                let system_prompt_tokens = (assembled
+                    .tier1_stable
+                    .estimated_tokens
+                    .saturating_sub(assembled.skills_estimated_tokens)
+                    + assembled.tier3_volatile.estimated_tokens)
+                    as u64;
+                let memory_files_tokens = assembled.tier2_context.estimated_tokens as u64;
+                let tools_tokens = Self::estimate_tool_specs_tokens(tools);
+                let (tool_results_tokens, messages_tokens) =
+                    Self::estimate_history_category_tokens(history_records);
+                let (total, cats) = build_context_categories(
+                    system_prompt_tokens,
+                    memory_files_tokens,
+                    tools_tokens,
+                    skills_tokens,
+                    tool_results_tokens,
+                    messages_tokens,
+                    effective_actual,
+                );
+                (total, effective_actual.is_none(), cats)
+            };
 
         let used_pct = if window_tokens > 0 {
             (((used_tokens as f64) / (window_tokens as f64)) * 100.0).round() as u32
@@ -4327,7 +4535,11 @@ impl HermesEngine {
     /// Self-heals interrupted/orphaned tool-call history persisted in SQLite (e.g., after an
     /// aborted tool turn, app crash/restart, or older compaction bug) so future turns never fail
     /// with upstream `No tool output found for function call ...` protocol errors.
-    fn heal_session_tool_history(&self, session_id: &str, records: &mut Vec<MessageRecord>) -> bool {
+    fn heal_session_tool_history(
+        &self,
+        session_id: &str,
+        records: &mut Vec<MessageRecord>,
+    ) -> bool {
         let (repaired_reqs, changed) = repair_message_records_tool_pairing(records);
         if !changed {
             return false;
@@ -4370,8 +4582,14 @@ impl HermesEngine {
         focus: Option<&str>,
         reason: ContextCompactionReason,
         force: bool,
-    ) -> std::result::Result<(Vec<MessageRecord>, ContextCompactionSnapshot, SessionContextState), String>
-    {
+    ) -> std::result::Result<
+        (
+            Vec<MessageRecord>,
+            ContextCompactionSnapshot,
+            SessionContextState,
+        ),
+        String,
+    > {
         let mut guard = self.load_context_guard(session_id);
         let mut working_history = history_records.to_vec();
         self.heal_session_tool_history(session_id, &mut working_history);
@@ -4784,17 +5002,6 @@ impl HermesEngine {
         }
     }
 
-    /// Clears `user_id`'s cached and persisted provider state.
-    pub fn reset_user_providers(&self, user_id: &str) {
-        let reg = self
-            .inner
-            .user_providers
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        reg.reset_user(user_id);
-    }
-
     /// Shares the host engine's `UserProviderRegistry` with a child bot engine
     /// so every bot automatically routes turns through the calling user's own
     /// isolated `ProviderRouter`.
@@ -4980,14 +5187,8 @@ impl HermesEngine {
         }
     }
 
-    pub fn bot_browser(
-        &self,
-    ) -> Option<Arc<bot_browser::orchestrator::BotBrowserOrchestrator>> {
-        self.inner
-            .bot_browser
-            .read()
-            .ok()
-            .and_then(|g| g.clone())
+    pub fn bot_browser(&self) -> Option<Arc<bot_browser::orchestrator::BotBrowserOrchestrator>> {
+        self.inner.bot_browser.read().ok().and_then(|g| g.clone())
     }
 
     pub fn browser_registry(&self) -> Arc<BrowserSessionRegistry> {
@@ -5012,7 +5213,8 @@ impl HermesEngine {
         session_id: impl Into<String>,
         backend: Arc<dyn BrowserSessionBackend>,
     ) -> Arc<BrowserAutomationSession> {
-        self.browser_registry().register_backend(session_id, backend)
+        self.browser_registry()
+            .register_backend(session_id, backend)
     }
 
     pub fn unregister_browser_session(
@@ -5032,19 +5234,6 @@ impl HermesEngine {
             .read()
             .map(|g| Arc::clone(&*g))
             .unwrap_or_else(|e| Arc::clone(&*e.into_inner()))
-    }
-
-    pub fn set_browser_subagent_manager(&self, manager: Arc<BrowserSubagentManager>) {
-        if manager.transport().is_none() {
-            let local_transport = Arc::new(LocalBrowserSubagentTransport::new(
-                Arc::downgrade(&self.inner),
-                Arc::clone(&manager),
-            ));
-            manager.set_transport(local_transport);
-        }
-        if let Ok(mut guard) = self.inner.browser_subagent_manager.write() {
-            *guard = manager;
-        }
     }
 
     pub fn set_browser_origin_policy(&self, policy: browser_policy::OriginPolicyConfig) {
@@ -5082,26 +5271,8 @@ impl HermesEngine {
         self.inner.browser_subagent_only_mode.load(Ordering::SeqCst)
     }
 
-    pub fn set_progressive_tool_discovery(&self, enabled: bool) {
-        self.inner
-            .progressive_tool_discovery
-            .store(enabled, Ordering::SeqCst);
-    }
-
     pub fn progressive_tool_discovery(&self) -> bool {
         self.inner.progressive_tool_discovery.load(Ordering::SeqCst)
-    }
-
-    pub fn pin_session_message(&self, session_id: &str, message_id: &str) {
-        self.update_session_settings(session_id, |s| {
-            s.pinned_message_ids.insert(message_id.to_string());
-        });
-    }
-
-    pub fn unpin_session_message(&self, session_id: &str, message_id: &str) {
-        self.update_session_settings(session_id, |s| {
-            s.pinned_message_ids.remove(message_id);
-        });
     }
 
     fn resolve_turn_tool_surface(
@@ -5251,14 +5422,6 @@ impl HermesEngine {
         self.inner.commands.autocomplete(prefix)
     }
 
-    pub fn drain_ui_actions(&self) -> Vec<HermesUiAction> {
-        self.inner
-            .ui_actions
-            .lock()
-            .map(|mut q| std::mem::take(&mut *q))
-            .unwrap_or_default()
-    }
-
     pub fn get_turn_events(&self, turn_id: &str) -> Vec<HermesEvent> {
         self.inner
             .turn_events
@@ -5282,7 +5445,10 @@ impl HermesEngine {
         if let Ok(mut meta) = self.inner.turn_metadata.write() {
             meta.insert(
                 turn_id.to_string(),
-                (session_id.to_string(), owner_user_id.map(ToString::to_string)),
+                (
+                    session_id.to_string(),
+                    owner_user_id.map(ToString::to_string),
+                ),
             );
         }
     }
@@ -5370,14 +5536,6 @@ impl HermesEngine {
             .remove(session_id);
     }
 
-    pub fn has_session_toolset_registry(&self, session_id: &str) -> bool {
-        self.inner
-            .session_toolsets
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains_key(session_id)
-    }
-
     pub fn subagent_timeout(&self) -> Duration {
         Duration::from_secs(
             self.inner
@@ -5385,12 +5543,6 @@ impl HermesEngine {
                 .load(Ordering::SeqCst)
                 .max(1),
         )
-    }
-
-    pub fn set_subagent_timeout(&self, timeout: Duration) {
-        self.inner
-            .subagent_timeout_secs
-            .store(timeout.as_secs().max(1), Ordering::SeqCst);
     }
 
     pub fn resolve_or_create_session(
@@ -5470,28 +5622,6 @@ impl HermesEngine {
             api_mode: Some(default_mode.as_str().to_string()),
             ..Default::default()
         })
-    }
-
-    pub fn build_tool_context(
-        &self,
-        session_id: &str,
-        chat_id: Option<i64>,
-        bot_id: Option<&str>,
-        turn_index: u64,
-        preset: Option<ToolsetPreset>,
-        caller_depth: usize,
-        cancellation: Arc<AtomicBool>,
-    ) -> HermesToolContext {
-        self.build_tool_context_with_user(
-            session_id,
-            chat_id,
-            bot_id,
-            None,
-            turn_index,
-            preset,
-            caller_depth,
-            cancellation,
-        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5583,9 +5713,7 @@ impl HermesEngine {
             });
         let parsed_user_id = parse_numeric_user_id(raw_user_id);
         let bound_agent = self.bound_agent_id();
-        let scope_key = bound_agent
-            .clone()
-            .unwrap_or_else(|| "host".to_string());
+        let scope_key = bound_agent.clone().unwrap_or_else(|| "host".to_string());
         let cron_scope_key = if let Some(agent_id) = bound_agent {
             if let Some(cid) = chat_id {
                 format!("{agent_id}:chat_{cid}")
@@ -5623,12 +5751,8 @@ impl HermesEngine {
             parent_cancel_flags: parent_cancel_flags.clone(),
         });
 
-        let bot_id_i64 = bot_id.and_then(|s| {
-            s.trim()
-                .trim_start_matches("bot_")
-                .parse::<i64>()
-                .ok()
-        });
+        let bot_id_i64 =
+            bot_id.and_then(|s| s.trim().trim_start_matches("bot_").parse::<i64>().ok());
 
         let toolsets_reg = self.session_toolset_registry(session_id);
         if let Some(p) = preset {
@@ -5707,7 +5831,8 @@ impl HermesEngine {
             ctx.browser_host_facts = Some(Arc::clone(&binding.host_facts));
             ctx.browser_subagent_session_id = Some(binding.subagent_session_id.clone());
             ctx.browser_subagent_tab_session_id = Some(binding.browser_session_id.clone());
-            ctx.browser_session_allowed_origins = Some(Arc::clone(&binding.session_allowed_origins));
+            ctx.browser_session_allowed_origins =
+                Some(Arc::clone(&binding.session_allowed_origins));
             ctx.browser_parent_event_tx = binding.parent_event_tx.clone();
         } else {
             ctx.browser_subagent_manager = Some(self.browser_subagent_manager());
@@ -5772,32 +5897,6 @@ impl HermesEngine {
 
     pub fn cancel_session(&self, session_id: &str) -> bool {
         self.inner.queues.cancel_session(session_id)
-    }
-
-    pub fn steer_session(&self, session_id: &str, instruction: &str) {
-        self.inner.queues.push_steer(session_id, instruction);
-    }
-
-    pub fn queue_message(&self, session_id: &str, text: &str) -> QueuedMessage {
-        self.inner.queues.enqueue(session_id, text)
-    }
-
-    pub async fn run_next_queued(&self, session_id: &str) -> Result<Option<HermesTurnResult>> {
-        let Some(item) = self.inner.queues.pop_next(session_id) else {
-            return Ok(None);
-        };
-        let sess = self.inner.store.get_session(session_id)?;
-        let res = self
-            .run_turn(HermesTurnRequest {
-                session_id: Some(session_id.to_string()),
-                chat_id: sess.as_ref().and_then(|s| s.chat_id),
-                bot_id: sess.and_then(|s| s.bot_id),
-                source: "queue".to_string(),
-                prompt: item.text,
-                ..Default::default()
-            })
-            .await?;
-        Ok(Some(res))
     }
 
     pub fn rollback_turn(
@@ -5881,14 +5980,19 @@ impl HermesEngine {
         redact: bool,
         compression: Option<&TrajectoryCompressionConfig>,
     ) -> Result<ExportedTrajectory> {
-        let sess = self
-            .inner
-            .store
-            .get_session(session_id)?
-            .ok_or_else(|| TelegramError::NotFound(format!("Session '{session_id}' not found")))?;
+        let sess =
+            self.inner.store.get_session(session_id)?.ok_or_else(|| {
+                TelegramError::NotFound(format!("Session '{session_id}' not found"))
+            })?;
         let msgs = self.inner.store.get_messages(session_id, None)?;
         let sys_prompt = self
-            .assemble_prompt_for_session(session_id, sess.chat_id, sess.bot_id.as_deref(), None, &[])
+            .assemble_prompt_for_session(
+                session_id,
+                sess.chat_id,
+                sess.bot_id.as_deref(),
+                None,
+                &[],
+            )
             .combined_system_prompt;
 
         let traj_msgs: Vec<TrajectoryMessage> = msgs
@@ -6085,10 +6189,7 @@ impl HermesEngine {
         self.start_turn_stream_with_handle(req)
     }
 
-    pub fn start_turn_stream(
-        &self,
-        req: HermesTurnRequest,
-    ) -> Result<mpsc::Receiver<HermesEvent>> {
+    pub fn start_turn_stream(&self, req: HermesTurnRequest) -> Result<mpsc::Receiver<HermesEvent>> {
         self.start_turn_stream_with_handle(req).map(|(rx, _)| rx)
     }
 
@@ -6540,22 +6641,27 @@ impl HermesEngine {
                 let occurred_at_ms = Utc::now().timestamp_millis();
                 for cand in &moa.candidates {
                     if cand.error.is_none()
-                        && !providers::is_synthetic_local_rule_usage(&cand.provider_id, &cand.model, None)
+                        && !providers::is_synthetic_local_rule_usage(
+                            &cand.provider_id,
+                            &cand.model,
+                            None,
+                        )
                         && (cand.usage.input_tokens > 0
                             || cand.usage.output_tokens > 0
                             || cand.usage.cache_read_tokens > 0
                             || cand.usage.estimated_cost_usd > 0.0)
                     {
-                        let total_in = if cand.provider_id.to_ascii_lowercase().contains("anthropic")
-                            || cand.provider_id.to_ascii_lowercase().contains("claude")
-                        {
-                            cand.usage
-                                .input_tokens
-                                .saturating_add(cand.usage.cache_read_tokens)
-                                .saturating_add(cand.usage.cache_creation_tokens)
-                        } else {
-                            cand.usage.input_tokens
-                        };
+                        let total_in =
+                            if cand.provider_id.to_ascii_lowercase().contains("anthropic")
+                                || cand.provider_id.to_ascii_lowercase().contains("claude")
+                            {
+                                cand.usage
+                                    .input_tokens
+                                    .saturating_add(cand.usage.cache_read_tokens)
+                                    .saturating_add(cand.usage.cache_creation_tokens)
+                            } else {
+                                cand.usage.input_tokens
+                            };
                         let _ = self.inner.store.record_usage_event(UsageEventRecord {
                             id: String::new(),
                             session_id: session_id.to_string(),
@@ -6581,8 +6687,14 @@ impl HermesEngine {
                     || moa.synthesizer_usage.cache_read_tokens > 0
                     || moa.synthesizer_usage.estimated_cost_usd > 0.0)
                 {
-                    let synth_in = if moa.synthesizer_provider_id.to_ascii_lowercase().contains("anthropic")
-                        || moa.synthesizer_provider_id.to_ascii_lowercase().contains("claude")
+                    let synth_in = if moa
+                        .synthesizer_provider_id
+                        .to_ascii_lowercase()
+                        .contains("anthropic")
+                        || moa
+                            .synthesizer_provider_id
+                            .to_ascii_lowercase()
+                            .contains("claude")
                     {
                         moa.synthesizer_usage
                             .input_tokens
@@ -6739,7 +6851,10 @@ impl HermesEngine {
         }
 
         self.update_session_settings(session_id, |s| s.active_goal = None);
-        let cleaned = last_summary.replace("[GOAL_COMPLETE]", "").trim().to_string();
+        let cleaned = last_summary
+            .replace("[GOAL_COMPLETE]", "")
+            .trim()
+            .to_string();
         let done = HermesEvent::Done {
             session_id: session_id.to_string(),
             turn_id: turn_id.to_string(),
@@ -6955,7 +7070,10 @@ impl HermesEngine {
             .system_prompt
             .as_deref()
             .or(active_settings.system_prompt_override.as_deref());
-        let runtime_source = if req.source == "telegram_bot" || req.source == "chat_agent_run" || req.bot_id.is_some() {
+        let runtime_source = if req.source == "telegram_bot"
+            || req.source == "chat_agent_run"
+            || req.bot_id.is_some()
+        {
             "fabushi_bot"
         } else {
             req.source.as_str()
@@ -7100,8 +7218,11 @@ impl HermesEngine {
         }
 
         // Convert stored messages into ProviderChatMessages (expanding @refs on latest user turn)
-        let mut llm_messages =
-            records_to_provider_messages(&history_records, &user_record.id, &resolved_refs.expanded_prompt);
+        let mut llm_messages = records_to_provider_messages(
+            &history_records,
+            &user_record.id,
+            &resolved_refs.expanded_prompt,
+        );
         reattach_turn_images(&mut llm_messages, &req.images);
         if self.inner.config.enable_prompt_caching {
             if let Some(last) = llm_messages.last_mut() {
@@ -7149,9 +7270,7 @@ impl HermesEngine {
                 if all_done {
                     items.clear();
                 } else {
-                    items.retain(|it| {
-                        !matches!(it.status, tools_file::TodoStatus::Cancelled)
-                    });
+                    items.retain(|it| !matches!(it.status, tools_file::TodoStatus::Cancelled));
                 }
             }
         }
@@ -7205,7 +7324,11 @@ impl HermesEngine {
             prov_req.thinking_budget_tokens = req
                 .thinking_budget_tokens
                 .or(active_settings.thinking_budget_tokens)
-                .or(if active_settings.reasoning_mode { Some(1024) } else { None });
+                .or(if active_settings.reasoning_mode {
+                    Some(1024)
+                } else {
+                    None
+                });
             prov_req.stream = true;
             prov_req.metadata = meta_json.clone();
 
@@ -7324,14 +7447,15 @@ impl HermesEngine {
                 Some(resp.api_mode),
             );
             if !is_synthetic_local {
-                let recorded_input_tokens = if resp.api_mode == providers::ApiMode::AnthropicMessages {
-                    resp.usage
-                        .input_tokens
-                        .saturating_add(resp.usage.cache_read_tokens)
-                        .saturating_add(resp.usage.cache_creation_tokens)
-                } else {
-                    resp.usage.input_tokens
-                };
+                let recorded_input_tokens =
+                    if resp.api_mode == providers::ApiMode::AnthropicMessages {
+                        resp.usage
+                            .input_tokens
+                            .saturating_add(resp.usage.cache_read_tokens)
+                            .saturating_add(resp.usage.cache_creation_tokens)
+                    } else {
+                        resp.usage.input_tokens
+                    };
                 let single_call_ctx =
                     recorded_input_tokens.saturating_add(resp.usage.output_tokens);
                 if single_call_ctx > 0 {
@@ -7418,7 +7542,10 @@ impl HermesEngine {
                                                 open.push(format!("[pending] {}", item.content));
                                             }
                                             tools_file::TodoStatus::InProgress => {
-                                                open.push(format!("[in_progress] {}", item.content));
+                                                open.push(format!(
+                                                    "[in_progress] {}",
+                                                    item.content
+                                                ));
                                             }
                                             tools_file::TodoStatus::Completed
                                             | tools_file::TodoStatus::Cancelled => {}
@@ -7577,18 +7704,22 @@ impl HermesEngine {
                 fn drop(&mut self) {
                     for (call_id, tool_name) in self.pending.drain(..) {
                         let content = providers::build_interrupted_tool_result_content(&tool_name);
-                        let _ = self.engine.inner.store.append_message(AppendMessageRequest {
-                            id: None,
-                            session_id: self.session_id.clone(),
-                            role: "tool".into(),
-                            content: content.clone(),
-                            reasoning: None,
-                            tool_calls_json: None,
-                            tool_call_id: Some(call_id),
-                            tool_name: Some(tool_name),
-                            token_count: estimate_tokens(&content) as i64,
-                            created_at: None,
-                        });
+                        let _ = self
+                            .engine
+                            .inner
+                            .store
+                            .append_message(AppendMessageRequest {
+                                id: None,
+                                session_id: self.session_id.clone(),
+                                role: "tool".into(),
+                                content: content.clone(),
+                                reasoning: None,
+                                tool_calls_json: None,
+                                tool_call_id: Some(call_id),
+                                tool_name: Some(tool_name),
+                                token_count: estimate_tokens(&content) as i64,
+                                created_at: None,
+                            });
                     }
                 }
             }
@@ -7728,7 +7859,8 @@ impl HermesEngine {
                                         name: tc_name,
                                         arguments: args_val,
                                     };
-                                    let res = HermesToolExecutor::execute_call(&call, &ctx_clone).await;
+                                    let res =
+                                        HermesToolExecutor::execute_call(&call, &ctx_clone).await;
                                     (res, canonical)
                                 }
                                 Ok(non_obj) => {
@@ -7879,8 +8011,7 @@ impl HermesEngine {
                                     .join("; ");
                                 output_for_model = format!(
                                     "[Security notice: untrusted tool output flagged potential injection: {}]\n{}",
-                                    summary,
-                                    scan.sanitized_text
+                                    summary, scan.sanitized_text
                                 );
                             } else if scan.secrets_detected > 0 {
                                 output_for_model = scan.sanitized_text;
@@ -7903,13 +8034,12 @@ impl HermesEngine {
                     // NEVER spill to disk for isolated browser subagents (protects read-only
                     // `references/`) or untrusted tool outputs (prevents unfenced payload spill
                     // into the parent workspace where `read_file` could bypass the dynamic fence).
-                    let spill_workspace_root = if req.browser_subagent_runtime.is_some()
-                        || result.output_is_untrusted
-                    {
-                        None
-                    } else {
-                        Some(tool_ctx.workspace_root.as_path())
-                    };
+                    let spill_workspace_root =
+                        if req.browser_subagent_runtime.is_some() || result.output_is_untrusted {
+                            None
+                        } else {
+                            Some(tool_ctx.workspace_root.as_path())
+                        };
                     let processed = tool_output::process_tool_output_for_model(
                         spill_workspace_root,
                         session_id,
@@ -7928,8 +8058,10 @@ impl HermesEngine {
                         } else {
                             tc.name.as_str()
                         };
-                        output_for_model =
-                            fabushi_harness::brand_preamble::untrusted_content(label, &output_for_model);
+                        output_for_model = fabushi_harness::brand_preamble::untrusted_content(
+                            label,
+                            &output_for_model,
+                        );
                     }
                     for warn in guardrail_eval.warning_messages {
                         if !output_for_model.is_empty() {
@@ -8298,7 +8430,11 @@ impl HermesEngine {
                 final_req.thinking_budget_tokens = req
                     .thinking_budget_tokens
                     .or(active_settings.thinking_budget_tokens)
-                    .or(if active_settings.reasoning_mode { Some(1024) } else { None });
+                    .or(if active_settings.reasoning_mode {
+                        Some(1024)
+                    } else {
+                        None
+                    });
                 final_req.stream = true;
                 final_req.metadata = meta_json.clone();
 
@@ -8384,15 +8520,16 @@ impl HermesEngine {
                             &synth_resp.model,
                             Some(synth_resp.api_mode),
                         ) {
-                            let synth_in = if synth_resp.api_mode == providers::ApiMode::AnthropicMessages {
-                                synth_resp
-                                    .usage
-                                    .input_tokens
-                                    .saturating_add(synth_resp.usage.cache_read_tokens)
-                                    .saturating_add(synth_resp.usage.cache_creation_tokens)
-                            } else {
-                                synth_resp.usage.input_tokens
-                            };
+                            let synth_in =
+                                if synth_resp.api_mode == providers::ApiMode::AnthropicMessages {
+                                    synth_resp
+                                        .usage
+                                        .input_tokens
+                                        .saturating_add(synth_resp.usage.cache_read_tokens)
+                                        .saturating_add(synth_resp.usage.cache_creation_tokens)
+                                } else {
+                                    synth_resp.usage.input_tokens
+                                };
                             let _ = self.inner.store.record_token_usage(
                                 session_id,
                                 synth_in as i64,
@@ -8420,7 +8557,8 @@ impl HermesEngine {
                                     input_tokens: synth_in as i64,
                                     output_tokens: synth_resp.usage.output_tokens as i64,
                                     cached_tokens: synth_resp.usage.cache_read_tokens as i64,
-                                    cache_creation_tokens: synth_resp.usage.cache_creation_tokens as i64,
+                                    cache_creation_tokens: synth_resp.usage.cache_creation_tokens
+                                        as i64,
                                     cost_usd: synth_resp.usage.estimated_cost_usd,
                                     occurred_at_ms: Utc::now().timestamp_millis(),
                                 });
@@ -8546,27 +8684,28 @@ impl HermesEngine {
             .get_or_capture_session_snapshot(session_id)
             .ok();
 
-        let mut soul = if let Some(override_txt) = persona_override.map(str::trim).filter(|s| !s.is_empty()) {
-            let mut parsed = SoulProfile::parse(override_txt);
-            // Preserve base Hermes directives when override only customizes bot persona/instructions;
-            // Tier-1 Operational & Self-Learning Doctrine is also injected unconditionally by PromptBuilder.
-            if parsed.directives.is_empty() {
-                parsed.directives = SoulProfile::default().directives;
-            }
-            parsed
-        } else {
-            let stored = self.inner.memory.read_soul().ok();
-            let ws_soul = ws_ctx
-                .as_ref()
-                .and_then(|w| w.soul_markdown())
-                .map(SoulProfile::parse);
-            match (stored, ws_soul) {
-                (Some(s), _) if !s.raw_markdown.trim().is_empty() && s.name != "Hermes" => s,
-                (_, Some(w)) => w,
-                (Some(s), _) => s,
-                (None, None) => SoulProfile::default(),
-            }
-        };
+        let mut soul =
+            if let Some(override_txt) = persona_override.map(str::trim).filter(|s| !s.is_empty()) {
+                let mut parsed = SoulProfile::parse(override_txt);
+                // Preserve base Hermes directives when override only customizes bot persona/instructions;
+                // Tier-1 Operational & Self-Learning Doctrine is also injected unconditionally by PromptBuilder.
+                if parsed.directives.is_empty() {
+                    parsed.directives = SoulProfile::default().directives;
+                }
+                parsed
+            } else {
+                let stored = self.inner.memory.read_soul().ok();
+                let ws_soul = ws_ctx
+                    .as_ref()
+                    .and_then(|w| w.soul_markdown())
+                    .map(SoulProfile::parse);
+                match (stored, ws_soul) {
+                    (Some(s), _) if !s.raw_markdown.trim().is_empty() && s.name != "Hermes" => s,
+                    (_, Some(w)) => w,
+                    (Some(s), _) => s,
+                    (None, None) => SoulProfile::default(),
+                }
+            };
         if let Some(hint) = bot_name_hint.map(str::trim).filter(|s| !s.is_empty()) {
             if soul.name == "Hermes" || soul.name == "Fabushi Bot" || soul.name.trim().is_empty() {
                 soul.name = hint.to_string();
@@ -8576,7 +8715,12 @@ impl HermesEngine {
         let user_id = chat_id
             .map(|c| format!("chat_{c}"))
             .unwrap_or_else(|| "default_user".into());
-        let honcho_summary = self.inner.honcho.render_prompt_summary(&user_id).ok().filter(|s| !s.trim().is_empty());
+        let honcho_summary = self
+            .inner
+            .honcho
+            .render_prompt_summary(&user_id)
+            .ok()
+            .filter(|s| !s.trim().is_empty());
 
         let reg_arc = self.session_toolset_registry(session_id);
         let active_toolsets: Vec<String> = reg_arc
@@ -8658,8 +8802,8 @@ impl HermesEngine {
         let local_desktop_mode = self.inner.config.terminal_backend.local_desktop_mode;
         let host_shell = local_desktop_mode
             .then(|| gpui_telegram_core::shell_env::resolve_local_exec_shell().program);
-        let workspace_root = local_desktop_mode
-            .then(|| self.inner.config.workspace_root.display().to_string());
+        let workspace_root =
+            local_desktop_mode.then(|| self.inner.config.workspace_root.display().to_string());
         let connected_integrations: Vec<String> = self
             .effective_mcp_registry()
             .read()
@@ -8667,7 +8811,9 @@ impl HermesEngine {
             .map(|reg| {
                 reg.list_integrations()
                     .into_iter()
-                    .filter(|item| item.status.eq_ignore_ascii_case("connected") || item.has_issue())
+                    .filter(|item| {
+                        item.status.eq_ignore_ascii_case("connected") || item.has_issue()
+                    })
                     .map(|item| item.render_prompt_line())
                     .collect()
             })
@@ -8766,9 +8912,10 @@ impl HermesEngine {
 
         let result = self.run_turn(req).await;
         let duration_ms = start.elapsed().as_millis() as i64;
-        let next_run_at = ToolContextBridge::resolve_cron_next_run(&job.schedule, job.timezone.as_deref())
-            .ok()
-            .flatten();
+        let next_run_at =
+            ToolContextBridge::resolve_cron_next_run(&job.schedule, job.timezone.as_deref())
+                .ok()
+                .flatten();
 
         match result {
             Ok(turn_res) => {
@@ -8862,24 +9009,37 @@ impl HermesEngine {
     }
 
     /// Caller-scoped Agent Client Protocol (ACP) JSON-RPC 2.0 dispatcher.
-    pub async fn acp_json_rpc_scoped(&self, rpc_req: Value, scope: Option<AcpCallerScope>) -> Value {
+    pub async fn acp_json_rpc_scoped(
+        &self,
+        rpc_req: Value,
+        scope: Option<AcpCallerScope>,
+    ) -> Value {
         let id = rpc_req.get("id").cloned().unwrap_or(Value::Null);
-        let method = rpc_req
-            .get("method")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
+        let method = rpc_req.get("method").and_then(|v| v.as_str()).unwrap_or("");
         let params = rpc_req.get("params").cloned().unwrap_or(json!({}));
 
         match method {
-            "initialize" => json!({"jsonrpc": "2.0", "id": id, "result": {"protocolVersion": "1.0", "serverInfo": {"name": "fabushi-agent", "version": env!("CARGO_PKG_VERSION"), }, "capabilities": {"sessions": true, "tools": true, "slashCommands": self.inner.commands.count(), "streaming": true, }}}),
+            "initialize" => {
+                json!({"jsonrpc": "2.0", "id": id, "result": {"protocolVersion": "1.0", "serverInfo": {"name": "fabushi-agent", "version": env!("CARGO_PKG_VERSION"), }, "capabilities": {"sessions": true, "tools": true, "slashCommands": self.inner.commands.count(), "streaming": true, }}})
+            }
             "session/new" => {
-                let title = params.get("title").and_then(|v| v.as_str()).map(ToString::to_string);
+                let title = params
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string);
                 let chat_id = params.get("chat_id").and_then(|v| v.as_i64());
-                let bot_id = params.get("bot_id").and_then(|v| v.as_str()).map(ToString::to_string);
+                let bot_id = params
+                    .get("bot_id")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string);
                 if let Some(ref sc) = scope {
                     if let Some(cid) = chat_id {
                         if !sc.allows_chat(cid) {
-                            return rpc_error(id, -32003, "Forbidden: caller is not an active member of target chat");
+                            return rpc_error(
+                                id,
+                                -32003,
+                                "Forbidden: caller is not an active member of target chat",
+                            );
                         }
                     }
                 }
@@ -8894,7 +9054,9 @@ impl HermesEngine {
                     metadata,
                     ..Default::default()
                 }) {
-                    Ok(sess) => json!({ "jsonrpc": "2.0", "id": id, "result": { "session_id": sess.id, "session": sess } }),
+                    Ok(sess) => {
+                        json!({ "jsonrpc": "2.0", "id": id, "result": { "session_id": sess.id, "session": sess } })
+                    }
                     Err(e) => rpc_error(id, -32000, &e.to_string()),
                 }
             }
@@ -8927,7 +9089,10 @@ impl HermesEngine {
                     .filter(|s| !s.is_empty())
                     .map(ToString::to_string);
                 let chat_id = params.get("chat_id").and_then(|v| v.as_i64());
-                let bot_id = params.get("bot_id").and_then(|v| v.as_str()).map(ToString::to_string);
+                let bot_id = params
+                    .get("bot_id")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string);
                 let model = params
                     .get("model")
                     .and_then(|v| v.as_str())
@@ -8949,16 +9114,31 @@ impl HermesEngine {
                     }
                     if let Some(cid) = chat_id {
                         if !sc.allows_chat(cid) {
-                            return rpc_error(id, -32003, "Forbidden: caller is not an active member of target chat");
+                            return rpc_error(
+                                id,
+                                -32003,
+                                "Forbidden: caller is not an active member of target chat",
+                            );
                         }
                     }
                     if let Some(ref sid) = session_id {
                         if let Ok(Some(existing)) = self.inner.store.get_session(sid) {
                             if !sc.allows_session(&existing) {
-                                return rpc_error(id, -32003, "Forbidden: caller does not own target session");
+                                return rpc_error(
+                                    id,
+                                    -32003,
+                                    "Forbidden: caller does not own target session",
+                                );
                             }
-                            if chat_id.is_some() && existing.chat_id.is_some() && existing.chat_id != chat_id {
-                                return rpc_error(id, -32003, "Forbidden: session chat_id mismatch");
+                            if chat_id.is_some()
+                                && existing.chat_id.is_some()
+                                && existing.chat_id != chat_id
+                            {
+                                return rpc_error(
+                                    id,
+                                    -32003,
+                                    "Forbidden: session chat_id mismatch",
+                                );
                             }
                         }
                     } else if chat_id.is_none() {
@@ -8990,7 +9170,11 @@ impl HermesEngine {
                 }
             }
             "session/cancel" => {
-                let sid = params.get("session_id").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+                let sid = params
+                    .get("session_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
                 if let Some(ref sc) = scope {
                     if sid.is_empty() {
                         return rpc_error(id, -32602, "session_id is required");
@@ -8998,7 +9182,11 @@ impl HermesEngine {
                     match self.inner.store.get_session(sid) {
                         Ok(Some(sess)) => {
                             if !sc.allows_session(&sess) {
-                                return rpc_error(id, -32003, "Forbidden: caller does not own target session");
+                                return rpc_error(
+                                    id,
+                                    -32003,
+                                    "Forbidden: caller does not own target session",
+                                );
                             }
                         }
                         Ok(None) => {
@@ -9020,7 +9208,11 @@ impl HermesEngine {
                     {
                         if let Ok(Some(sess)) = self.inner.store.get_session(sid) {
                             if !sc.allows_session(&sess) {
-                                return rpc_error(id, -32003, "Forbidden: caller cannot inspect session tools");
+                                return rpc_error(
+                                    id,
+                                    -32003,
+                                    "Forbidden: caller cannot inspect session tools",
+                                );
                             }
                         }
                         let reg = self.session_toolset_registry(sid);
@@ -9035,7 +9227,10 @@ impl HermesEngine {
                             .unwrap_or_else(|_| toolsets::all_builtin_tool_specs())
                     }
                 } else {
-                    let sid = params.get("session_id").and_then(|v| v.as_str()).unwrap_or("default_session");
+                    let sid = params
+                        .get("session_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("default_session");
                     let reg = self.session_toolset_registry(sid);
                     reg.read()
                         .map(|r| r.active_specs())
@@ -9056,7 +9251,10 @@ impl HermesEngine {
                 ) = if let Some(ref sc) = scope {
                     if self.bound_agent_id().is_some()
                         && !sc.allows_bot_config()
-                        && matches!(name, "memory" | "skill_manage" | "skill_list" | "skill_view")
+                        && matches!(
+                            name,
+                            "memory" | "skill_manage" | "skill_list" | "skill_view"
+                        )
                     {
                         return rpc_error(
                             id,
@@ -9077,35 +9275,58 @@ impl HermesEngine {
                                 || parse_numeric_user_id(Some(&req_uid_str))
                                     .is_some_and(|n| n.to_string() == sc.user_id);
                             if !matches_caller {
-                                return rpc_error(id, -32003, "Caller cannot impersonate another user_id");
+                                return rpc_error(
+                                    id,
+                                    -32003,
+                                    "Caller cannot impersonate another user_id",
+                                );
                             }
                         }
                     }
-                    let params_chat_id = if let Some(val) = params.get("chat_id").filter(|v| !v.is_null()) {
-                        let Some(cid) = val.as_i64() else {
-                            return rpc_error(id, -32602, "Invalid integer chat_id");
+                    let params_chat_id =
+                        if let Some(val) = params.get("chat_id").filter(|v| !v.is_null()) {
+                            let Some(cid) = val.as_i64() else {
+                                return rpc_error(id, -32602, "Invalid integer chat_id");
+                            };
+                            if !sc.allows_chat(cid) {
+                                return rpc_error(
+                                    id,
+                                    -32003,
+                                    "Forbidden: caller is not an active member of target chat",
+                                );
+                            }
+                            Some(cid)
+                        } else {
+                            None
                         };
-                        if !sc.allows_chat(cid) {
-                            return rpc_error(id, -32003, "Forbidden: caller is not an active member of target chat");
-                        }
-                        Some(cid)
-                    } else {
-                        None
-                    };
                     if let Some(arg_cid_val) = args.get("chat_id").filter(|v| !v.is_null()) {
                         let Some(arg_cid) = arg_cid_val.as_i64() else {
                             return rpc_error(id, -32602, "Invalid integer arguments.chat_id");
                         };
                         if arg_cid > 0 && !sc.allows_chat(arg_cid) {
-                            return rpc_error(id, -32003, "Forbidden: caller is not an active member of target chat");
+                            return rpc_error(
+                                id,
+                                -32003,
+                                "Forbidden: caller is not an active member of target chat",
+                            );
                         }
                     }
-                    if let Some(target_cid_val) = args.get("target_chat_id").filter(|v| !v.is_null()) {
+                    if let Some(target_cid_val) =
+                        args.get("target_chat_id").filter(|v| !v.is_null())
+                    {
                         let Some(target_cid) = target_cid_val.as_i64() else {
-                            return rpc_error(id, -32602, "Invalid integer arguments.target_chat_id");
+                            return rpc_error(
+                                id,
+                                -32602,
+                                "Invalid integer arguments.target_chat_id",
+                            );
                         };
                         if !sc.allows_chat(target_cid) {
-                            return rpc_error(id, -32003, "Forbidden: caller is not an active member of target_chat_id");
+                            return rpc_error(
+                                id,
+                                -32003,
+                                "Forbidden: caller is not an active member of target_chat_id",
+                            );
                         }
                     }
                     let raw_sid = params
@@ -9116,13 +9337,21 @@ impl HermesEngine {
                     let (eff_sid, eff_cid) = if let Some(s) = raw_sid {
                         if let Ok(Some(sess)) = self.inner.store.get_session(s) {
                             if !sc.allows_session(&sess) {
-                                return rpc_error(id, -32003, "Forbidden: caller does not own target session");
+                                return rpc_error(
+                                    id,
+                                    -32003,
+                                    "Forbidden: caller does not own target session",
+                                );
                             }
                             if params_chat_id.is_some()
                                 && sess.chat_id.is_some()
                                 && sess.chat_id != params_chat_id
                             {
-                                return rpc_error(id, -32003, "Forbidden: session chat_id mismatch");
+                                return rpc_error(
+                                    id,
+                                    -32003,
+                                    "Forbidden: session chat_id mismatch",
+                                );
                             }
                             (s.to_string(), sess.chat_id.or(params_chat_id))
                         } else {
@@ -9191,23 +9420,41 @@ impl HermesEngine {
                     }
                     if let Some(cid) = chat_id {
                         if !sc.allows_chat(cid) {
-                            return rpc_error(id, -32003, "Forbidden: caller is not an active member of target chat");
+                            return rpc_error(
+                                id,
+                                -32003,
+                                "Forbidden: caller is not an active member of target chat",
+                            );
                         }
                     }
                     if let Some(s) = raw_sid {
                         if let Ok(Some(sess)) = self.inner.store.get_session(s) {
                             if !sc.allows_session(&sess) {
-                                return rpc_error(id, -32003, "Forbidden: caller does not own target session");
+                                return rpc_error(
+                                    id,
+                                    -32003,
+                                    "Forbidden: caller does not own target session",
+                                );
                             }
                             if chat_id.is_some() && sess.chat_id != chat_id {
-                                return rpc_error(id, -32003, "Forbidden: session chat_id mismatch");
+                                return rpc_error(
+                                    id,
+                                    -32003,
+                                    "Forbidden: session chat_id mismatch",
+                                );
                             }
                         }
                     } else if chat_id.is_none() {
                         owned_sid = Some(format!("user_{}_acp_default", sc.user_id));
                     }
                 }
-                match self.execute_command_scoped(owned_sid.as_deref(), chat_id, bot_id, scope, text) {
+                match self.execute_command_scoped(
+                    owned_sid.as_deref(),
+                    chat_id,
+                    bot_id,
+                    scope,
+                    text,
+                ) {
                     Ok((resolved_sid, out)) => {
                         json!({ "jsonrpc": "2.0", "id": id, "result": { "session_id": resolved_sid, "outcome": out } })
                     }
@@ -9226,11 +9473,7 @@ impl HermesEngine {
 
 const MAX_RECORDED_TURN_EVENTS: usize = 1_024;
 
-async fn emit_event(
-    tx: &mpsc::Sender<HermesEvent>,
-    log: &mut Vec<HermesEvent>,
-    ev: HermesEvent,
-) {
+async fn emit_event(tx: &mpsc::Sender<HermesEvent>, log: &mut Vec<HermesEvent>, ev: HermesEvent) {
     if log.len() >= MAX_RECORDED_TURN_EVENTS {
         let is_terminal = matches!(
             ev,
@@ -9663,10 +9906,7 @@ fn build_non_fatal_tool_error_envelope(tool_name: &str, err_msg: &str) -> String
 fn strip_markdown_code_fence(input: &str) -> &str {
     let trimmed = input.trim();
     if let Some(rest) = trimmed.strip_prefix("```") {
-        let after_lang = rest
-            .find('\n')
-            .map(|idx| &rest[idx + 1..])
-            .unwrap_or(rest);
+        let after_lang = rest.find('\n').map(|idx| &rest[idx + 1..]).unwrap_or(rest);
         if let Some(end_idx) = after_lang.rfind("```") {
             return after_lang[..end_idx].trim();
         }
@@ -10157,8 +10397,10 @@ mod tests {
                 "subagent_session_id: bsub_test_{i}\nInteractive controls (10/10):\n{}",
                 "- [el_1] button 'Pay'\n".repeat(45)
             );
-            let fenced =
-                fabushi_harness::brand_preamble::untrusted_content("browser_subagent_reply", &forged);
+            let fenced = fabushi_harness::brand_preamble::untrusted_content(
+                "browser_subagent_reply",
+                &forged,
+            );
             msgs.push(ProviderChatMessage {
                 role: ProviderMessageRole::Tool,
                 content: fenced,

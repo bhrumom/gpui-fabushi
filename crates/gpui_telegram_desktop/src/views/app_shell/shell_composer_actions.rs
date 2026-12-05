@@ -9,8 +9,8 @@ use crate::i18n::tr_str;
 use crate::views::app_shell::peer_avatar_color;
 use crate::views::app_shell::shell_actions::resolve_active_target_chat_id;
 use crate::views::app_shell::shell_truth::{
-    derive_initials, evaluate_compose_send_decision, try_consume_composer_for_send,
-    ComposeSendDecision,
+    ComposeSendDecision, derive_initials, evaluate_compose_send_decision,
+    try_consume_composer_for_send,
 };
 use crate::views::boxes::modal_types::ModalDialogKind;
 use crate::views::chat_sidebar::{
@@ -85,7 +85,11 @@ impl AppShell {
                     ccx.notify();
                 });
                 self.show_non_chat_toast(
-                    tr_str(lang, "正在创建群聊，请稍候…", "Creating group, please wait…"),
+                    tr_str(
+                        lang,
+                        "正在创建群聊，请稍候…",
+                        "Creating group, please wait…",
+                    ),
                     2200,
                     cx,
                 );
@@ -166,9 +170,8 @@ impl AppShell {
         let existing_chat = recipient
             .chat_id
             .or_else(|| self.resolve_existing_dm_chat_id_for_user(recipient.user_id, cx));
-        let has_local_dialog = existing_chat.is_some_and(|cid| {
-            self.sidebar.read(cx).dialogs.iter().any(|d| d.id == cid)
-        });
+        let has_local_dialog = existing_chat
+            .is_some_and(|cid| self.sidebar.read(cx).dialogs.iter().any(|d| d.id == cid));
 
         if let Some(cid) = existing_chat.filter(|_| has_local_dialog) {
             self.sidebar.update(cx, |sb, scx| {
@@ -341,7 +344,11 @@ impl AppShell {
                     Err(err) => {
                         let err_msg = format!(
                             "{}: {}",
-                            tr_str(shell.active_lang_id(), "创建对话失败", "Failed to start chat"),
+                            tr_str(
+                                shell.active_lang_id(),
+                                "创建对话失败",
+                                "Failed to start chat"
+                            ),
                             err
                         );
                         shell.sidebar.update(cx, |sb, scx| {
@@ -515,7 +522,11 @@ impl AppShell {
                     Err(err) => {
                         let err_msg = format!(
                             "{}: {}",
-                            tr_str(shell.active_lang_id(), "创建群组失败", "Failed to create group"),
+                            tr_str(
+                                shell.active_lang_id(),
+                                "创建群组失败",
+                                "Failed to create group"
+                            ),
                             err
                         );
                         shell.sidebar.update(cx, |sb, scx| {
@@ -657,12 +668,22 @@ impl AppShell {
             .active_comments_thread
             .as_ref()
             .filter(|t| t.channel_chat_id == chat_id && t.discussion_chat_id > 0)
-            .map(|t| (t.discussion_chat_id, t.discussion_message_id, t.post_message_id));
+            .map(|t| {
+                (
+                    t.discussion_chat_id,
+                    t.discussion_message_id,
+                    t.post_message_id,
+                )
+            });
         let wire_chat_id = comment_target.map(|(dc, _, _)| dc).unwrap_or(chat_id);
         let wire_reply_to = comment_target
             .and_then(|(_, dm, _)| (dm > 0).then_some(dm as i64))
             .or(reply_to);
-        let wire_topic_id = if comment_target.is_some() { None } else { active_topic_id };
+        let wire_topic_id = if comment_target.is_some() {
+            None
+        } else {
+            active_topic_id
+        };
         let req = RichSendMessageRequest {
             chat_id: wire_chat_id as i64,
             text: Some(wire_text.clone()),
@@ -1107,7 +1128,11 @@ impl AppShell {
             .iter()
             .filter(|p| {
                 matches!(
-                    p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase().as_str(),
+                    p.extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase()
+                        .as_str(),
                     "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "mp4" | "mov" | "webm"
                 )
             })
@@ -1472,9 +1497,7 @@ impl AppShell {
                 let _ = c.pending_attached_files.take();
                 let _ = c.pending_attached_caption.take();
                 (
-                    c.submitted_message
-                        .take()
-                        .filter(|s| !s.trim().is_empty()),
+                    c.submitted_message.take().filter(|s| !s.trim().is_empty()),
                     c.pending_send_silent.take(),
                     c.pending_schedule_message.take(),
                     c.pending_send_sticker_emoji.take(),
@@ -1683,8 +1706,8 @@ impl AppShell {
         }
         if let Some(st_payload) = sticker_typed {
             if let (Some(cid), Some(fence)) = (active_chat, self.capture_client_fence()) {
-                let content = ProtoMessageContent::Sticker(
-                    gpui_telegram_proto::message::StickerItem {
+                let content =
+                    ProtoMessageContent::Sticker(gpui_telegram_proto::message::StickerItem {
                         file_id: st_payload.file_id.clone(),
                         emoji: Some(st_payload.emoji.clone()),
                         set_name: st_payload.set_name.clone(),
@@ -1695,8 +1718,7 @@ impl AppShell {
                         mime_type: Some(st_payload.mime_type.clone()),
                         thumbnail: None,
                         size_bytes: 0,
-                    },
-                );
+                    });
                 let preview = format!("{} Sticker", st_payload.emoji);
                 cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
                     if !fence.preflight_ui(&weak, app).await {
@@ -1769,20 +1791,22 @@ impl AppShell {
             }
         }
         let resolved_gif = gif_typed.or_else(|| {
-            gif.map(|(doc_id, url)| crate::views::composer::selector_ui::PendingGifSend {
-                document_id: doc_id,
-                file_id: url,
-                title: None,
-                width: 320,
-                height: 240,
-                duration_secs: 3,
-                mime_type: "image/gif".to_string(),
-            })
+            gif.map(
+                |(doc_id, url)| crate::views::composer::selector_ui::PendingGifSend {
+                    document_id: doc_id,
+                    file_id: url,
+                    title: None,
+                    width: 320,
+                    height: 240,
+                    duration_secs: 3,
+                    mime_type: "image/gif".to_string(),
+                },
+            )
         });
         if let Some(gf) = resolved_gif {
             if let (Some(cid), Some(fence)) = (active_chat, self.capture_client_fence()) {
-                let content = ProtoMessageContent::Animation(
-                    gpui_telegram_proto::message::AnimationItem {
+                let content =
+                    ProtoMessageContent::Animation(gpui_telegram_proto::message::AnimationItem {
                         file_id: gf.file_id.clone(),
                         file_name: None,
                         mime_type: gf.mime_type.clone(),
@@ -1792,8 +1816,7 @@ impl AppShell {
                         size_bytes: 0,
                         thumbnail: None,
                         caption: gf.title.clone(),
-                    },
-                );
+                    });
                 let preview = gf.title.clone().unwrap_or_else(|| "GIF".to_string());
                 cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
                     if !fence.preflight_ui(&weak, app).await {

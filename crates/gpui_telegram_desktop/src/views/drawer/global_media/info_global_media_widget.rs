@@ -2,11 +2,10 @@
 //! Upstream: Telegram/SourceFiles/info/global_media/info_global_media_widget.cpp
 //! Subsystem: info | Feature ID: TCG-N23 | Disposition: gpui_ui_1to1
 
-
-use gpui::*;
 use super::info_global_media_inner_widget::{
     InfoGlobalMediaInnerWidgetGlobalMedia, SelectionAction, SharedMediaType,
 };
+use gpui::*;
 
 #[derive(Debug, Clone)]
 pub struct GlobalMediaMemento {
@@ -69,7 +68,8 @@ impl InfoGlobalMediaWidgetGlobalMedia {
 
     pub fn restore_from_memento(&mut self, memento: &GlobalMediaMemento) {
         self.inner.media_type = memento.media_type;
-        self.inner.restore_state((memento.scroll_top, memento.selected_ids.clone()));
+        self.inner
+            .restore_state((memento.scroll_top, memento.selected_ids.clone()));
     }
 }
 
@@ -95,12 +95,7 @@ impl Render for InfoGlobalMediaWidgetGlobalMedia {
                 .p(px(16.0))
                 .border_b_1()
                 .border_color(rgb(0x242f3d))
-                .child(
-                    div()
-                        .font_weight(FontWeight::BOLD)
-                        .text_base()
-                        .child(title),
-                )
+                .child(div().font_weight(FontWeight::BOLD).text_base().child(title))
                 .child(
                     div()
                         .text_xs()
@@ -117,7 +112,11 @@ impl Render for InfoGlobalMediaWidgetGlobalMedia {
                     .bg(rgb(0x281c1c))
                     .rounded(px(6.0))
                     .m(px(12.0))
-                    .child(div().text_sm().child("Are you sure you want to delete all cached files?"))
+                    .child(
+                        div()
+                            .text_sm()
+                            .child("Are you sure you want to delete all cached files?"),
+                    )
                     .child(
                         div()
                             .flex()
@@ -143,16 +142,12 @@ impl Render for InfoGlobalMediaWidgetGlobalMedia {
         }
 
         root = root.child(
-            div()
-                .flex_1()
-                .overflow_hidden()
-                .p(px(12.0))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(0x707579))
-                        .child(format!("{} items loaded", self.inner.items.len())),
-                ),
+            div().flex_1().overflow_hidden().p(px(12.0)).child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x707579))
+                    .child(format!("{} items loaded", self.inner.items.len())),
+            ),
         );
 
         root

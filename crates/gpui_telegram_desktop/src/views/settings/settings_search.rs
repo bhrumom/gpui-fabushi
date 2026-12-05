@@ -1,12 +1,12 @@
-use gpui::*;
-use gpui::prelude::FluentBuilder;
 use crate::i18n::tr_str;
-use crate::theme::assets::{tg_icon_rgba, IconName};
+use crate::theme::assets::{IconName, tg_icon_rgba};
 use crate::theme::palette::{TdesktopThemeMode, TdesktopThemePalette};
 use crate::views::settings::settings_theme_ui::{
     settings_card, settings_container, settings_empty_state,
 };
 use crate::views::settings::settings_type::SettingsSectionType;
+use gpui::prelude::FluentBuilder;
+use gpui::*;
 
 /// Duration of the Settings rail search highlight reveal flash in milliseconds.
 pub const SETTINGS_REVEAL_FLASH_MS: u64 = 1_800;
@@ -22,11 +22,7 @@ pub struct SettingsRevealFlash {
 
 impl SettingsRevealFlash {
     /// Creates a reveal flash window lasting `SETTINGS_REVEAL_FLASH_MS` (`1_800` ms).
-    pub fn new(
-        entry_id: impl Into<String>,
-        section: SettingsSectionType,
-        now_ms: u64,
-    ) -> Self {
+    pub fn new(entry_id: impl Into<String>, section: SettingsSectionType, now_ms: u64) -> Self {
         Self {
             entry_id: entry_id.into(),
             section,
@@ -119,12 +115,7 @@ pub fn render_settings_server_unavailable<V: 'static>(
                             "Settings Server Unavailable",
                         )),
                 )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(ob.text_muted())
-                        .child(reason),
-                )
+                .child(div().text_xs().text_color(ob.text_muted()).child(reason))
                 .when(!state.endpoint.trim().is_empty(), |el| {
                     el.child(
                         div()
@@ -134,33 +125,29 @@ pub fn render_settings_server_unavailable<V: 'static>(
                     )
                 })
                 .child(
-                    div()
-                        .pt(px(4.0))
-                        .flex()
-                        .items_center()
-                        .child(
-                            div()
-                                .id("settings-server-unavailable-retry-btn")
-                                .cursor_pointer()
-                                .px(px(12.0))
-                                .py(px(6.0))
-                                .rounded(px(8.0))
-                                .bg(ob.surface_light())
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(ob.text_on_light())
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        on_retry(this, cx);
-                                    }),
-                                )
-                                .child(if state.is_retrying {
-                                    tr_str(lang, "正在重试...", "Retrying...")
-                                } else {
-                                    tr_str(lang, "重试", "Retry")
+                    div().pt(px(4.0)).flex().items_center().child(
+                        div()
+                            .id("settings-server-unavailable-retry-btn")
+                            .cursor_pointer()
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .rounded(px(8.0))
+                            .bg(ob.surface_light())
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ob.text_on_light())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    on_retry(this, cx);
                                 }),
-                        ),
+                            )
+                            .child(if state.is_retrying {
+                                tr_str(lang, "正在重试...", "Retrying...")
+                            } else {
+                                tr_str(lang, "重试", "Retry")
+                            }),
+                    ),
                 ),
         )
         .into_any_element()
@@ -222,10 +209,18 @@ impl SettingsSearch {
         inst
     }
 
-    pub fn set_palette(&mut self, palette: TdesktopThemePalette) { self.palette = palette; }
-    pub fn set_language(&mut self, language_id: impl Into<String>) { self.language_id = language_id.into(); }
-    pub fn take_selected_section(&mut self) -> Option<SettingsSectionType> { self.pending_selected_section.take() }
-    pub fn search_query(&self) -> &str { self.query.as_str() }
+    pub fn set_palette(&mut self, palette: TdesktopThemePalette) {
+        self.palette = palette;
+    }
+    pub fn set_language(&mut self, language_id: impl Into<String>) {
+        self.language_id = language_id.into();
+    }
+    pub fn take_selected_section(&mut self) -> Option<SettingsSectionType> {
+        self.pending_selected_section.take()
+    }
+    pub fn search_query(&self) -> &str {
+        self.query.as_str()
+    }
 
     /// Filters settings by `query`, clearing any stale reveal flash when no entries match.
     pub fn filter_settings(&mut self, query: &str) -> &[SearchResultItem] {
@@ -292,37 +287,422 @@ impl SettingsSearch {
 
     pub fn init_search_index(&mut self) {
         let rows: [(&str, &str, SettingsSectionType, &str, &[&str]); 23] = [
-            ("ai_providers_magpie", "Providers", SettingsSectionType::AiProviders, "Settings > Providers", &["ai", "magpie", "provider", "providers", "subscription", "model", "api", "key", "deepseek", "kimi", "moonshot", "zhipu", "glm", "qwen", "openai", "chatgpt", "anthropic", "claude", "gemini", "grok", "opencode", "cursor", "cline", "ollama", "codex", "masking", "routing", "服务商", "供应商", "模型", "订阅", "密钥", "脱敏", "路由"]),
-            ("browser_settings", "Browser", SettingsSectionType::Browser, "Settings > Browser", &["browser", "chromium", "cef", "engine", "cookies", "import", "history", "permissions", "search", "links", "浏览器", "引擎", "导入", "历史", "权限", "搜索引擎", "链接"]),
-            ("account_name", "Edit Name", SettingsSectionType::Information, "Account > Edit Profile", &["first", "last", "name", "profile", "编辑资料", "姓名", "昵称", "个人资料", "手机号", "phone"]),
-            ("account_username", "Username", SettingsSectionType::Information, "Account > Edit Profile", &["username", "handle", "用户名", "账号"]),
-            ("account_bio", "Bio", SettingsSectionType::Information, "Account > Edit Profile", &["bio", "about", "status", "简介", "签名", "个人简介"]),
-            ("notif_sounds", "Notifications & Sounds", SettingsSectionType::Notifications, "Settings > Notifications", &["sound", "alert", "ringtone", "quiet", "badge", "通知", "声音", "消息提醒", "免打扰", "角标"]),
-            ("privacy_2fa", "Two-Step Verification", SettingsSectionType::PrivacySecurity, "Settings > Privacy", &["password", "2fa", "security", "cloud", "privacy", "隐私", "安全", "两步验证", "云密码"]),
-            ("privacy_blocked", "Blocked Users", SettingsSectionType::BlockedPeers, "Settings > Privacy > Blocked", &["block", "blocked", "blacklist", "ban", "黑名单", "已屏蔽", "屏蔽", "拉黑"]),
-            ("privacy_sessions", "Active Sessions & Devices", SettingsSectionType::ActiveSessions, "Settings > Privacy > Devices", &["session", "device", "terminate", "login", "活跃会话", "设备", "在线设备", "登录"]),
-            ("privacy_passcode", "Local Passcode Lock", SettingsSectionType::LocalPasscode, "Settings > Privacy", &["lock", "passcode", "pin", "autolock", "本地密码", "锁屏", "密码锁", "自动锁定"]),
-            ("privacy_ttl", "Auto-Delete Messages (Global TTL)", SettingsSectionType::GlobalTtl, "Settings > Privacy > Auto-Delete", &["ttl", "autodelete", "auto-delete", "timer", "自动删除", "定时销毁", "阅后即焚"]),
-            ("privacy_passkeys", "Passkeys", SettingsSectionType::Passkeys, "Settings > Privacy", &["fido", "webauthn", "biometric", "passkey", "通行密钥", "生物识别", "指纹"]),
-            ("privacy_websites", "Connected Websites", SettingsSectionType::Websites, "Settings > Privacy > Websites", &["website", "bot", "oauth", "connected", "授权网站", "网站登录"]),
-            ("chat_theme", "Chat Appearance & Theme", SettingsSectionType::Chat, "Settings > Chat Settings", &["theme", "dark", "night", "font", "wallpaper", "enter", "聊天设置", "主题", "深色", "夜间", "字体", "壁纸", "回车发送"]),
-            ("folders_manage", "Chat Folders", SettingsSectionType::Folders, "Settings > Folders", &["folder", "filter", "tab", "聊天文件夹", "分组", "标签"]),
-            ("advanced_main", "Advanced & Connection", SettingsSectionType::Advanced, "Settings > Advanced", &["advanced", "proxy", "socks5", "download", "export", "opengl", "高级设置", "代理", "连接", "下载", "导出", "硬件加速"]),
-            ("storage_cache", "Local Storage & Cache", SettingsSectionType::LocalStorage, "Settings > Advanced > Storage", &["cache", "storage", "disk", "clear", "本地存储", "缓存", "清理", "磁盘空间"]),
-            ("power_saving", "Power Saving & Battery", SettingsSectionType::PowerSaving, "Settings > Advanced > Power Saving", &["power", "battery", "autoplay", "animation", "省电", "电池", "自动播放", "动画"]),
-            ("shortcuts_keys", "Keyboard Shortcuts", SettingsSectionType::Shortcuts, "Settings > Shortcuts", &["shortcut", "hotkey", "keyboard", "快捷键", "热键", "键盘"]),
-            ("fabushi_billing", "Subscription & Billing", SettingsSectionType::Billing, "Account > Subscription & Billing", &["billing", "premium", "subscription", "plans", "go", "go plus", "go teams", "credits", "balance", "topup", "wallet", "invoice", "receipt", "api key", "fb_sk", "budget", "redeem", "auto-recharge", "extra usage", "stars", "订阅", "账单", "会员", "高级会员", "额度", "余额", "充值", "钱包", "发票", "密钥", "预算", "兑换码", "星币"]),
-            ("calls_device", "Call Audio & Video Settings", SettingsSectionType::Calls, "Settings > Calls", &["microphone", "mic", "speakers", "camera", "volume", "p2p", "通话", "音视频", "麦克风", "扬声器", "摄像头"]),
-            ("business_tools", "Business Tools", SettingsSectionType::Business, "Settings > Business", &["business", "hours", "greeting", "quick reply", "商业", "企业", "快捷回复", "营业时间"]),
-            ("lang_picker", "Language", SettingsSectionType::Language, "Settings > Language", &["language", "english", "chinese", "locale", "语言", "中文", "英文", "多语言"]),
+            (
+                "ai_providers_magpie",
+                "Providers",
+                SettingsSectionType::AiProviders,
+                "Settings > Providers",
+                &[
+                    "ai",
+                    "magpie",
+                    "provider",
+                    "providers",
+                    "subscription",
+                    "model",
+                    "api",
+                    "key",
+                    "deepseek",
+                    "kimi",
+                    "moonshot",
+                    "zhipu",
+                    "glm",
+                    "qwen",
+                    "openai",
+                    "chatgpt",
+                    "anthropic",
+                    "claude",
+                    "gemini",
+                    "grok",
+                    "opencode",
+                    "cursor",
+                    "cline",
+                    "ollama",
+                    "codex",
+                    "masking",
+                    "routing",
+                    "服务商",
+                    "供应商",
+                    "模型",
+                    "订阅",
+                    "密钥",
+                    "脱敏",
+                    "路由",
+                ],
+            ),
+            (
+                "browser_settings",
+                "Browser",
+                SettingsSectionType::Browser,
+                "Settings > Browser",
+                &[
+                    "browser",
+                    "chromium",
+                    "cef",
+                    "engine",
+                    "cookies",
+                    "import",
+                    "history",
+                    "permissions",
+                    "search",
+                    "links",
+                    "浏览器",
+                    "引擎",
+                    "导入",
+                    "历史",
+                    "权限",
+                    "搜索引擎",
+                    "链接",
+                ],
+            ),
+            (
+                "account_name",
+                "Edit Name",
+                SettingsSectionType::Information,
+                "Account > Edit Profile",
+                &[
+                    "first",
+                    "last",
+                    "name",
+                    "profile",
+                    "编辑资料",
+                    "姓名",
+                    "昵称",
+                    "个人资料",
+                    "手机号",
+                    "phone",
+                ],
+            ),
+            (
+                "account_username",
+                "Username",
+                SettingsSectionType::Information,
+                "Account > Edit Profile",
+                &["username", "handle", "用户名", "账号"],
+            ),
+            (
+                "account_bio",
+                "Bio",
+                SettingsSectionType::Information,
+                "Account > Edit Profile",
+                &["bio", "about", "status", "简介", "签名", "个人简介"],
+            ),
+            (
+                "notif_sounds",
+                "Notifications & Sounds",
+                SettingsSectionType::Notifications,
+                "Settings > Notifications",
+                &[
+                    "sound",
+                    "alert",
+                    "ringtone",
+                    "quiet",
+                    "badge",
+                    "通知",
+                    "声音",
+                    "消息提醒",
+                    "免打扰",
+                    "角标",
+                ],
+            ),
+            (
+                "privacy_2fa",
+                "Two-Step Verification",
+                SettingsSectionType::PrivacySecurity,
+                "Settings > Privacy",
+                &[
+                    "password",
+                    "2fa",
+                    "security",
+                    "cloud",
+                    "privacy",
+                    "隐私",
+                    "安全",
+                    "两步验证",
+                    "云密码",
+                ],
+            ),
+            (
+                "privacy_blocked",
+                "Blocked Users",
+                SettingsSectionType::BlockedPeers,
+                "Settings > Privacy > Blocked",
+                &[
+                    "block",
+                    "blocked",
+                    "blacklist",
+                    "ban",
+                    "黑名单",
+                    "已屏蔽",
+                    "屏蔽",
+                    "拉黑",
+                ],
+            ),
+            (
+                "privacy_sessions",
+                "Active Sessions & Devices",
+                SettingsSectionType::ActiveSessions,
+                "Settings > Privacy > Devices",
+                &[
+                    "session",
+                    "device",
+                    "terminate",
+                    "login",
+                    "活跃会话",
+                    "设备",
+                    "在线设备",
+                    "登录",
+                ],
+            ),
+            (
+                "privacy_passcode",
+                "Local Passcode Lock",
+                SettingsSectionType::LocalPasscode,
+                "Settings > Privacy",
+                &[
+                    "lock",
+                    "passcode",
+                    "pin",
+                    "autolock",
+                    "本地密码",
+                    "锁屏",
+                    "密码锁",
+                    "自动锁定",
+                ],
+            ),
+            (
+                "privacy_ttl",
+                "Auto-Delete Messages (Global TTL)",
+                SettingsSectionType::GlobalTtl,
+                "Settings > Privacy > Auto-Delete",
+                &[
+                    "ttl",
+                    "autodelete",
+                    "auto-delete",
+                    "timer",
+                    "自动删除",
+                    "定时销毁",
+                    "阅后即焚",
+                ],
+            ),
+            (
+                "privacy_passkeys",
+                "Passkeys",
+                SettingsSectionType::Passkeys,
+                "Settings > Privacy",
+                &[
+                    "fido",
+                    "webauthn",
+                    "biometric",
+                    "passkey",
+                    "通行密钥",
+                    "生物识别",
+                    "指纹",
+                ],
+            ),
+            (
+                "privacy_websites",
+                "Connected Websites",
+                SettingsSectionType::Websites,
+                "Settings > Privacy > Websites",
+                &[
+                    "website",
+                    "bot",
+                    "oauth",
+                    "connected",
+                    "授权网站",
+                    "网站登录",
+                ],
+            ),
+            (
+                "chat_theme",
+                "Chat Appearance & Theme",
+                SettingsSectionType::Chat,
+                "Settings > Chat Settings",
+                &[
+                    "theme",
+                    "dark",
+                    "night",
+                    "font",
+                    "wallpaper",
+                    "enter",
+                    "聊天设置",
+                    "主题",
+                    "深色",
+                    "夜间",
+                    "字体",
+                    "壁纸",
+                    "回车发送",
+                ],
+            ),
+            (
+                "folders_manage",
+                "Chat Folders",
+                SettingsSectionType::Folders,
+                "Settings > Folders",
+                &["folder", "filter", "tab", "聊天文件夹", "分组", "标签"],
+            ),
+            (
+                "advanced_main",
+                "Advanced & Connection",
+                SettingsSectionType::Advanced,
+                "Settings > Advanced",
+                &[
+                    "advanced",
+                    "proxy",
+                    "socks5",
+                    "download",
+                    "export",
+                    "opengl",
+                    "高级设置",
+                    "代理",
+                    "连接",
+                    "下载",
+                    "导出",
+                    "硬件加速",
+                ],
+            ),
+            (
+                "storage_cache",
+                "Local Storage & Cache",
+                SettingsSectionType::LocalStorage,
+                "Settings > Advanced > Storage",
+                &[
+                    "cache",
+                    "storage",
+                    "disk",
+                    "clear",
+                    "本地存储",
+                    "缓存",
+                    "清理",
+                    "磁盘空间",
+                ],
+            ),
+            (
+                "power_saving",
+                "Power Saving & Battery",
+                SettingsSectionType::PowerSaving,
+                "Settings > Advanced > Power Saving",
+                &[
+                    "power",
+                    "battery",
+                    "autoplay",
+                    "animation",
+                    "省电",
+                    "电池",
+                    "自动播放",
+                    "动画",
+                ],
+            ),
+            (
+                "shortcuts_keys",
+                "Keyboard Shortcuts",
+                SettingsSectionType::Shortcuts,
+                "Settings > Shortcuts",
+                &["shortcut", "hotkey", "keyboard", "快捷键", "热键", "键盘"],
+            ),
+            (
+                "fabushi_billing",
+                "Subscription & Billing",
+                SettingsSectionType::Billing,
+                "Account > Subscription & Billing",
+                &[
+                    "billing",
+                    "premium",
+                    "subscription",
+                    "plans",
+                    "go",
+                    "go plus",
+                    "go teams",
+                    "credits",
+                    "balance",
+                    "topup",
+                    "wallet",
+                    "invoice",
+                    "receipt",
+                    "api key",
+                    "fb_sk",
+                    "budget",
+                    "redeem",
+                    "auto-recharge",
+                    "extra usage",
+                    "stars",
+                    "订阅",
+                    "账单",
+                    "会员",
+                    "高级会员",
+                    "额度",
+                    "余额",
+                    "充值",
+                    "钱包",
+                    "发票",
+                    "密钥",
+                    "预算",
+                    "兑换码",
+                    "星币",
+                ],
+            ),
+            (
+                "calls_device",
+                "Call Audio & Video Settings",
+                SettingsSectionType::Calls,
+                "Settings > Calls",
+                &[
+                    "microphone",
+                    "mic",
+                    "speakers",
+                    "camera",
+                    "volume",
+                    "p2p",
+                    "通话",
+                    "音视频",
+                    "麦克风",
+                    "扬声器",
+                    "摄像头",
+                ],
+            ),
+            (
+                "business_tools",
+                "Business Tools",
+                SettingsSectionType::Business,
+                "Settings > Business",
+                &[
+                    "business",
+                    "hours",
+                    "greeting",
+                    "quick reply",
+                    "商业",
+                    "企业",
+                    "快捷回复",
+                    "营业时间",
+                ],
+            ),
+            (
+                "lang_picker",
+                "Language",
+                SettingsSectionType::Language,
+                "Settings > Language",
+                &[
+                    "language",
+                    "english",
+                    "chinese",
+                    "locale",
+                    "语言",
+                    "中文",
+                    "英文",
+                    "多语言",
+                ],
+            ),
         ];
-        self.all_entries = rows.into_iter().map(|(id, title, section, subtitle, kw)| SearchResultItem {
-            id: id.into(),
-            title: title.into(),
-            section,
-            subtitle: subtitle.into(),
-            keywords: kw.iter().map(|s| (*s).to_string()).collect(),
-        }).collect();
+        self.all_entries = rows
+            .into_iter()
+            .map(|(id, title, section, subtitle, kw)| SearchResultItem {
+                id: id.into(),
+                title: title.into(),
+                section,
+                subtitle: subtitle.into(),
+                keywords: kw.iter().map(|s| (*s).to_string()).collect(),
+            })
+            .collect();
     }
 
     fn localized_labels<'a>(item: &'a SearchResultItem, lang: &str) -> (&'a str, &'a str) {
@@ -357,31 +737,58 @@ impl SettingsSearch {
         }
     }
 
-    pub fn index_item(&mut self, id: impl Into<String>, title: impl Into<String>, subtitle: impl Into<String>, section: SettingsSectionType) {
+    pub fn index_item(
+        &mut self,
+        id: impl Into<String>,
+        title: impl Into<String>,
+        subtitle: impl Into<String>,
+        section: SettingsSectionType,
+    ) {
         let title_str = title.into();
-        let keywords: Vec<String> = title_str.split_whitespace().map(|w| w.to_lowercase()).collect();
-        self.all_entries.push(SearchResultItem { id: id.into(), title: title_str, section, subtitle: subtitle.into(), keywords });
+        let keywords: Vec<String> = title_str
+            .split_whitespace()
+            .map(|w| w.to_lowercase())
+            .collect();
+        self.all_entries.push(SearchResultItem {
+            id: id.into(),
+            title: title_str,
+            section,
+            subtitle: subtitle.into(),
+            keywords,
+        });
     }
 
-    pub fn search(&mut self, query: &str) -> Vec<SearchResultItem> { self.set_query(query); self.results.clone() }
-    pub fn set_query(&mut self, query: impl Into<String>) { self.query = query.into(); self.rebuild_results(); }
+    pub fn search(&mut self, query: &str) -> Vec<SearchResultItem> {
+        self.set_query(query);
+        self.results.clone()
+    }
+    pub fn set_query(&mut self, query: impl Into<String>) {
+        self.query = query.into();
+        self.rebuild_results();
+    }
 
     pub fn handle_key_input(&mut self, key: &str) {
-        if key == "backspace" { self.query.pop(); }
-        else if key == "escape" {
+        if key == "backspace" {
+            self.query.pop();
+        } else if key == "escape" {
             self.query.clear();
             self.reveal_flash = None;
-        }
-        else if key == "down" { self.select_next(); return; }
-        else if key == "up" { self.select_prev(); return; }
-        else if key == "enter" {
+        } else if key == "down" {
+            self.select_next();
+            return;
+        } else if key == "up" {
+            self.select_prev();
+            return;
+        } else if key == "enter" {
             if let Some(sel) = self.selected_entry().cloned() {
                 self.pending_selected_section = Some(sel.section);
                 self.bump_recent_entry(&sel.id);
                 self.trigger_reveal_flash(sel.id, sel.section, 0);
             }
             return;
-        } else if key.chars().count() == 1 { self.query.push_str(key); }
+        } else if key.chars().count() == 1 {
+            self.query.push_str(key);
+        }
         self.rebuild_results();
     }
 
@@ -429,24 +836,44 @@ impl SettingsSearch {
     pub fn bump_recent_entry(&mut self, entry_id: &str) {
         self.recent_entry_ids.retain(|id| id != entry_id);
         self.recent_entry_ids.insert(0, entry_id.to_string());
-        if self.recent_entry_ids.len() > 10 { self.recent_entry_ids.truncate(10); }
+        if self.recent_entry_ids.len() > 10 {
+            self.recent_entry_ids.truncate(10);
+        }
     }
 
-    pub fn select_next(&mut self) { if !self.results.is_empty() { self.selected_index = (self.selected_index + 1) % self.results.len(); } }
-    pub fn select_prev(&mut self) {
-        if !self.results.is_empty() { self.selected_index = if self.selected_index == 0 { self.results.len() - 1 } else { self.selected_index - 1 }; }
+    pub fn select_next(&mut self) {
+        if !self.results.is_empty() {
+            self.selected_index = (self.selected_index + 1) % self.results.len();
+        }
     }
-    pub fn selected_entry(&self) -> Option<&SearchResultItem> { self.results.get(self.selected_index) }
-    pub fn toggle_visibility(&mut self) { self.is_visible = !self.is_visible; }
+    pub fn select_prev(&mut self) {
+        if !self.results.is_empty() {
+            self.selected_index = if self.selected_index == 0 {
+                self.results.len() - 1
+            } else {
+                self.selected_index - 1
+            };
+        }
+    }
+    pub fn selected_entry(&self) -> Option<&SearchResultItem> {
+        self.results.get(self.selected_index)
+    }
+    pub fn toggle_visibility(&mut self) {
+        self.is_visible = !self.is_visible;
+    }
 }
 
 impl Default for SettingsSearch {
-    fn default() -> Self { Self::new() }
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Render for SettingsSearch {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.is_visible { return div().into_any_element(); }
+        if !self.is_visible {
+            return div().into_any_element();
+        }
         let pal = self.palette;
         let ob = pal.openbot_palette();
         let lang = self.language_id.clone();
@@ -525,69 +952,54 @@ impl Render for SettingsSearch {
                     }),
             )
             .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .gap(px(6.0))
-                    .children(
-                        [
-                            ("", tr_str(&lang, "全部", "All")),
-                            ("privacy", tr_str(&lang, "隐私", "privacy")),
-                            ("theme", tr_str(&lang, "主题", "theme")),
-                            ("storage", tr_str(&lang, "存储", "storage")),
-                            ("billing", tr_str(&lang, "订阅与账单", "billing")),
-                            ("mic", tr_str(&lang, "通话", "mic")),
-                            ("language", tr_str(&lang, "语言", "language")),
-                        ]
-                        .into_iter()
-                        .map(|(q, lbl)| {
-                            let active = self.query == q;
-                            let active_bg = ob.surface_light();
-                            div()
-                                .px(px(10.0))
-                                .py(px(5.0))
-                                .rounded_full()
-                                .bg(if active {
-                                    active_bg
-                                } else {
-                                    ob.bg_surface()
-                                })
-                                .border_1()
-                                .border_color(if active {
-                                    active_bg
-                                } else {
-                                    ob.frame_card_border()
-                                })
-                                .hover(move |s| {
-                                    s.bg(if active {
-                                        active_bg
-                                    } else {
-                                        hover_chip
-                                    })
-                                })
-                                .text_xs()
-                                .font_weight(if active {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::MEDIUM
-                                })
-                                .text_color(if active {
-                                    ob.text_on_light()
-                                } else {
-                                    ob.text_secondary()
-                                })
-                                .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.set_query(q);
-                                        cx.notify();
-                                    }),
-                                )
-                                .child(lbl.to_string())
-                        }),
-                    ),
+                div().flex().flex_row().flex_wrap().gap(px(6.0)).children(
+                    [
+                        ("", tr_str(&lang, "全部", "All")),
+                        ("privacy", tr_str(&lang, "隐私", "privacy")),
+                        ("theme", tr_str(&lang, "主题", "theme")),
+                        ("storage", tr_str(&lang, "存储", "storage")),
+                        ("billing", tr_str(&lang, "订阅与账单", "billing")),
+                        ("mic", tr_str(&lang, "通话", "mic")),
+                        ("language", tr_str(&lang, "语言", "language")),
+                    ]
+                    .into_iter()
+                    .map(|(q, lbl)| {
+                        let active = self.query == q;
+                        let active_bg = ob.surface_light();
+                        div()
+                            .px(px(10.0))
+                            .py(px(5.0))
+                            .rounded_full()
+                            .bg(if active { active_bg } else { ob.bg_surface() })
+                            .border_1()
+                            .border_color(if active {
+                                active_bg
+                            } else {
+                                ob.frame_card_border()
+                            })
+                            .hover(move |s| s.bg(if active { active_bg } else { hover_chip }))
+                            .text_xs()
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if active {
+                                ob.text_on_light()
+                            } else {
+                                ob.text_secondary()
+                            })
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.set_query(q);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(lbl.to_string())
+                    }),
+                ),
             )
             .child(if self.results.is_empty() {
                 settings_empty_state(
@@ -615,8 +1027,7 @@ impl Render for SettingsSearch {
                             .when(is_flashing, |el| {
                                 el.border_1()
                                     .border_color(TdesktopThemePalette::rgba_with_alpha(
-                                        pal.accent,
-                                        0.75,
+                                        pal.accent, 0.75,
                                     ))
                                     .bg(TdesktopThemePalette::rgba_with_alpha(pal.accent, 0.14))
                             })

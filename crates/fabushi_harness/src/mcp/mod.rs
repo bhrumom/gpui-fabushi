@@ -171,9 +171,9 @@ impl FabushiMcpHub {
         tool_name: &str,
         raw_args: &Value,
     ) -> Result<Value, McpHubError> {
-        let auth = self
-            .registry
-            .authorize_tool_call(&self.approvals, session_id, tool_name, raw_args);
+        let auth =
+            self.registry
+                .authorize_tool_call(&self.approvals, session_id, tool_name, raw_args);
         let clean_args = match auth {
             McpAuthorizationOutcome::UnknownTool => {
                 return Err(McpHubError::UnknownTool {
@@ -238,13 +238,17 @@ mod tests {
         assert_eq!(added, 1);
 
         let payload = catalog.build_prompt_payload(&[], &std::collections::HashSet::new());
-        assert!(payload
-            .deferred_directory
-            .iter()
-            .any(|d| d.name == "github_create_pr"));
-        assert!(!payload
-            .direct_schemas
-            .iter()
-            .any(|s| s.name == "github_create_pr"));
+        assert!(
+            payload
+                .deferred_directory
+                .iter()
+                .any(|d| d.name == "github_create_pr")
+        );
+        assert!(
+            !payload
+                .direct_schemas
+                .iter()
+                .any(|s| s.name == "github_create_pr")
+        );
     }
 }

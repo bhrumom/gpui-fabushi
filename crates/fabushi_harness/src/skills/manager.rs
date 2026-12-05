@@ -133,7 +133,10 @@ impl SkillProgressiveIndex {
         let mut lines = Vec::with_capacity(self.entries.len() + 3);
         lines.push("Available skills (load full instructions on demand by slug):".to_string());
         for item in &self.entries {
-            lines.push(format!("- {}: {} — {}", item.slug, item.title, item.short_summary));
+            lines.push(format!(
+                "- {}: {} — {}",
+                item.slug, item.title, item.short_summary
+            ));
         }
         if self.omitted_count > 0 {
             lines.push(format!(
@@ -176,9 +179,7 @@ pub fn validate_skill_slug(slug: &str) -> Result<String, SkillsError> {
     let ok = !trimmed.is_empty()
         && trimmed.len() <= 64
         && trimmed.as_bytes()[0].is_ascii_lowercase()
-        || (!trimmed.is_empty()
-            && trimmed.len() <= 64
-            && trimmed.as_bytes()[0].is_ascii_digit());
+        || (!trimmed.is_empty() && trimmed.len() <= 64 && trimmed.as_bytes()[0].is_ascii_digit());
     let chars_ok = trimmed
         .bytes()
         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
@@ -259,7 +260,9 @@ pub fn scan_skill_content(content: &str) -> SkillScanReport {
         let hit = if b.is_empty() {
             lower.contains(a)
         } else {
-            lower.lines().any(|line| line.contains(a) && line.contains(b))
+            lower
+                .lines()
+                .any(|line| line.contains(a) && line.contains(b))
         };
         if hit {
             findings.push(SkillScanFinding {
@@ -304,8 +307,7 @@ pub fn scan_skill_content(content: &str) -> SkillScanReport {
         findings.push(SkillScanFinding {
             rule_id: "SKILL-WARN-01".into(),
             severity: SkillScanSeverity::Warning,
-            message: "references elevated privileges or dynamic evaluation (`sudo`/`eval`)"
-                .into(),
+            message: "references elevated privileges or dynamic evaluation (`sudo`/`eval`)".into(),
         });
     }
 
@@ -695,7 +697,11 @@ mod tests {
         // Seed 1 legacy skill + 10 primary skills.
         let legacy_dir = home.path().join(".openbot/skills/legacy-one");
         fs::create_dir_all(&legacy_dir).expect("mkdir legacy");
-        fs::write(legacy_dir.join("SKILL.md"), "# Legacy One\nLegacy helper skill.").expect("write legacy");
+        fs::write(
+            legacy_dir.join("SKILL.md"),
+            "# Legacy One\nLegacy helper skill.",
+        )
+        .expect("write legacy");
 
         for i in 0..10 {
             let prop = mgr
@@ -739,7 +745,12 @@ mod tests {
         let mgr = FabushiSkillsManager::new(BrandConfigPaths::for_home(home.path()));
 
         let v1 = mgr
-            .propose_skill_write("deploy-check", "# Deploy v1\nOriginal safe content.", "user", "v1")
+            .propose_skill_write(
+                "deploy-check",
+                "# Deploy v1\nOriginal safe content.",
+                "user",
+                "v1",
+            )
             .expect("propose v1");
         let path = mgr
             .approve_and_install(&v1.proposal_id, "admin")
@@ -750,14 +761,22 @@ mod tests {
         );
 
         let v2 = mgr
-            .propose_skill_write("deploy-check", "# Deploy v2\nUpdated content.", "agent", "v2")
+            .propose_skill_write(
+                "deploy-check",
+                "# Deploy v2\nUpdated content.",
+                "agent",
+                "v2",
+            )
             .expect("propose v2");
         let err = mgr
             .approve_and_install_with_verifier(&v2.proposal_id, "admin", |_| {
                 Err("checksum verification failed".to_string())
             })
             .expect_err("must rollback");
-        assert!(matches!(err, SkillsError::PostInstallVerificationFailed { .. }));
+        assert!(matches!(
+            err,
+            SkillsError::PostInstallVerificationFailed { .. }
+        ));
 
         // Original v1 content must be completely intact after rollback!
         assert_eq!(

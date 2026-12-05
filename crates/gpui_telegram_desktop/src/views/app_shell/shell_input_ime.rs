@@ -3,8 +3,8 @@
 use std::ops::Range;
 
 use gpui::{
-    point, px, size, App, Bounds, Context, Entity, EntityInputHandler, KeyDownEvent, Keystroke,
-    Modifiers, Pixels, Point, UTF16Selection, Window,
+    App, Bounds, Context, Entity, EntityInputHandler, KeyDownEvent, Keystroke, Modifiers, Pixels,
+    Point, UTF16Selection, Window, point, px, size,
 };
 
 use crate::components::ui::{
@@ -18,7 +18,11 @@ use crate::views::shell::{ActiveWorkspacePanel, AppShell};
 use crate::views::stage::cards::BotAssistCardAction;
 
 fn backspace_string(target: &mut String, is_alt: bool) -> bool {
-    if is_alt { delete_prev_word(target) } else { pop_last_char(target) }
+    if is_alt {
+        delete_prev_word(target)
+    } else {
+        pop_last_char(target)
+    }
 }
 
 /// Single authoritative top-to-bottom visual Z-order input/IME target resolver matching
@@ -36,7 +40,9 @@ pub(crate) enum ShellInputTarget {
     SettingsInput,
     CreationModal,
     ContactsModal,
-    CreateBotBox(Entity<crate::views::boxes::peers::create_managed_bot_box::CreateManagedBotBoxPeers>),
+    CreateBotBox(
+        Entity<crate::views::boxes::peers::create_managed_bot_box::CreateManagedBotBoxPeers>,
+    ),
     MiniAppInput(Entity<crate::components::bots::bot_attach_web_view::BotAttachWebView>),
     AppleCompose,
     InspectorBot,
@@ -444,7 +450,10 @@ impl AppShell {
 
     /// Returns `true` when the `ComputerWorkbench` overlay's Remote Terminal or interactive PTY is focused.
     pub fn is_computer_workbench_input_active(&self, cx: &App) -> bool {
-        matches!(self.resolve_input_target(cx), ShellInputTarget::ComputerTerminal(_))
+        matches!(
+            self.resolve_input_target(cx),
+            ShellInputTarget::ComputerTerminal(_)
+        )
     }
 
     /// Returns `true` when `ContextInspector` is showing `BotConfigEditor` with an active input field.
@@ -691,7 +700,9 @@ impl AppShell {
         match target {
             ShellInputTarget::Absorbed | ShellInputTarget::OrcaSecurityModal => false,
             ShellInputTarget::PublishReviewModal => self.is_publish_review_modal_input_active(cx),
-            ShellInputTarget::ModalContainer => self.modal_container.read(cx).dialog.has_text_input(),
+            ShellInputTarget::ModalContainer => {
+                self.modal_container.read(cx).dialog.has_text_input()
+            }
             _ => true,
         }
     }
@@ -710,7 +721,10 @@ impl AppShell {
             };
         }
         let (committed, preedit) = self.active_text_and_preedit(cx);
-        match preedit { Some(p) => format!("{committed}{p}"), None => committed }
+        match preedit {
+            Some(p) => format!("{committed}{p}"),
+            None => committed,
+        }
     }
 
     fn active_utf16_len(&self, cx: &App) -> usize {
@@ -774,7 +788,10 @@ impl AppShell {
                 }
             }
             ShellInputTarget::InspectorBot => {
-                let (committed, bot_pre) = self.inspector.read(cx).active_bot_input_text_and_preedit(cx);
+                let (committed, bot_pre) = self
+                    .inspector
+                    .read(cx)
+                    .active_bot_input_text_and_preedit(cx);
                 (committed, bot_pre.or_else(pre))
             }
             ShellInputTarget::BotAssistCard => {
@@ -818,18 +835,14 @@ impl AppShell {
                     .unwrap_or_default();
                 (txt, pre())
             }
-            ShellInputTarget::SidebarSearch => {
-                (self.sidebar.read(cx).search_query.clone(), pre())
-            }
+            ShellInputTarget::SidebarSearch => (self.sidebar.read(cx).search_query.clone(), pre()),
             ShellInputTarget::StageSearch => (self.stage.read(cx).search_query.clone(), pre()),
-            ShellInputTarget::StageModelPickerSearch => (
-                self.stage.read(cx).model_picker.search_query.clone(),
-                pre(),
-            ),
-            ShellInputTarget::StageSideChatsSearch => (
-                self.stage.read(cx).side_chats_search_query.clone(),
-                pre(),
-            ),
+            ShellInputTarget::StageModelPickerSearch => {
+                (self.stage.read(cx).model_picker.search_query.clone(), pre())
+            }
+            ShellInputTarget::StageSideChatsSearch => {
+                (self.stage.read(cx).side_chats_search_query.clone(), pre())
+            }
             ShellInputTarget::SidePanelTerminal => {
                 let term_pre = self
                     .active_focused_side_terminal_id(cx)
@@ -837,10 +850,9 @@ impl AppShell {
                     .and_then(|h| h.view.read(cx).ime_preedit.clone());
                 (String::new(), term_pre.or_else(pre))
             }
-            ShellInputTarget::SidePanelBrowserAddress => (
-                self.bot_fusion.side_panel.browser_url_draft.clone(),
-                pre(),
-            ),
+            ShellInputTarget::SidePanelBrowserAddress => {
+                (self.bot_fusion.side_panel.browser_url_draft.clone(), pre())
+            }
             ShellInputTarget::SidePanelNewTabSearch => (
                 self.bot_fusion.side_panel.new_tab_search_query.clone(),
                 pre(),
@@ -880,7 +892,9 @@ impl AppShell {
 
     /// Returns `true` when the currently active field has an uncommitted IME composition string.
     pub fn has_active_ime_preedit(&self, cx: &App) -> bool {
-        self.active_text_and_preedit(cx).1.is_some_and(|p| !p.is_empty())
+        self.active_text_and_preedit(cx)
+            .1
+            .is_some_and(|p| !p.is_empty())
     }
 
     /// Clears all text in the currently focused input field.
@@ -892,7 +906,8 @@ impl AppShell {
         self.clear_all_ime_preedits(cx);
         match target {
             ShellInputTarget::AuthWizard => {
-                self.auth_wizard.update(cx, |w, wcx| w.clear_active_field(wcx));
+                self.auth_wizard
+                    .update(cx, |w, wcx| w.clear_active_field(wcx));
             }
             ShellInputTarget::PasscodeLock => {
                 self.overlays.passcode_unlock_input.clear();
@@ -1090,7 +1105,8 @@ impl AppShell {
         match target {
             ShellInputTarget::AuthWizard => {
                 if !clean.is_empty() {
-                    self.auth_wizard.update(cx, |w, wcx| w.insert_committed_text(&clean, wcx));
+                    self.auth_wizard
+                        .update(cx, |w, wcx| w.insert_committed_text(&clean, wcx));
                 }
             }
             ShellInputTarget::PasscodeLock => {
@@ -1305,12 +1321,18 @@ impl AppShell {
             }
             ShellInputTarget::SidePanelBrowserAddress => {
                 if !clean.is_empty() {
-                    self.bot_fusion.side_panel.browser_url_draft.push_str(&clean);
+                    self.bot_fusion
+                        .side_panel
+                        .browser_url_draft
+                        .push_str(&clean);
                 }
             }
             ShellInputTarget::SidePanelNewTabSearch => {
                 if !clean.is_empty() {
-                    self.bot_fusion.side_panel.new_tab_search_query.push_str(&clean);
+                    self.bot_fusion
+                        .side_panel
+                        .new_tab_search_query
+                        .push_str(&clean);
                     self.bot_fusion.side_panel.new_tab_selected_suggestion_idx = 0;
                 }
             }
@@ -1729,8 +1751,9 @@ impl AppShell {
             });
             if self.is_browser_workspace_input_active(cx) || design_picker_active {
                 if let Some(bw) = self.browser_workspace.clone() {
-                    let handled =
-                        bw.update(cx, |w, wcx| w.handle_non_char_key_input("escape", false, wcx));
+                    let handled = bw.update(cx, |w, wcx| {
+                        w.handle_non_char_key_input("escape", false, wcx)
+                    });
                     if handled {
                         return true;
                     }
@@ -1758,7 +1781,10 @@ impl AppShell {
         if matches!(self.active_panel, ActiveWorkspacePanel::ContentHub(_)) {
             let closed_game_state = self.content_hub.update(cx, |h, hcx| {
                 if let Some(session) = h.active_game.take() {
-                    let st = (session.creation_id.clone(), session.to_upsert_state_request());
+                    let st = (
+                        session.creation_id.clone(),
+                        session.to_upsert_state_request(),
+                    );
                     hcx.notify();
                     Some(st)
                 } else {
@@ -2048,7 +2074,12 @@ impl AppShell {
     }
 
     /// Handles non-character navigation and editing keys (`escape`, `enter`, `backspace`, `tab`, arrows).
-    pub fn handle_non_char_key(&mut self, key: &str, is_shift: bool, cx: &mut Context<Self>) -> bool {
+    pub fn handle_non_char_key(
+        &mut self,
+        key: &str,
+        is_shift: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         self.handle_non_char_key_with_alt(key, is_shift, false, cx)
     }
 
@@ -2073,9 +2104,9 @@ impl AppShell {
         }
         match target {
             ShellInputTarget::AuthWizard => {
-                let handled = self
-                    .auth_wizard
-                    .update(cx, |w, wcx| w.handle_non_char_key(key, is_shift, is_alt, wcx));
+                let handled = self.auth_wizard.update(cx, |w, wcx| {
+                    w.handle_non_char_key(key, is_shift, is_alt, wcx)
+                });
                 if handled {
                     cx.notify();
                 }
@@ -2114,8 +2145,7 @@ impl AppShell {
                 false
             }
             ShellInputTarget::ComputerTerminal(ov) => {
-                if key == "backspace"
-                    && (self.ime.has_preedit() || self.has_active_ime_preedit(cx))
+                if key == "backspace" && (self.ime.has_preedit() || self.has_active_ime_preedit(cx))
                 {
                     self.clear_all_ime_preedits(cx);
                     cx.notify();
@@ -2135,8 +2165,7 @@ impl AppShell {
                 handled
             }
             ShellInputTarget::PublishReviewModal => {
-                if key == "backspace"
-                    && (self.ime.has_preedit() || self.has_active_ime_preedit(cx))
+                if key == "backspace" && (self.ime.has_preedit() || self.has_active_ime_preedit(cx))
                 {
                     self.clear_all_ime_preedits(cx);
                     cx.notify();
@@ -2213,8 +2242,7 @@ impl AppShell {
                 handled
             }
             ShellInputTarget::SettingsInput => {
-                if key == "backspace"
-                    && (self.ime.has_preedit() || self.has_active_ime_preedit(cx))
+                if key == "backspace" && (self.ime.has_preedit() || self.has_active_ime_preedit(cx))
                 {
                     self.clear_all_ime_preedits(cx);
                     cx.notify();
@@ -2516,8 +2544,7 @@ impl AppShell {
                 }
             }
             ShellInputTarget::InspectorBot => {
-                if key == "backspace"
-                    && (self.ime.has_preedit() || self.has_active_ime_preedit(cx))
+                if key == "backspace" && (self.ime.has_preedit() || self.has_active_ime_preedit(cx))
                 {
                     self.clear_all_ime_preedits(cx);
                     cx.notify();
@@ -2584,8 +2611,7 @@ impl AppShell {
                 true
             }
             ShellInputTarget::ContentHubInput => {
-                if key == "backspace"
-                    && (self.ime.has_preedit() || self.has_active_ime_preedit(cx))
+                if key == "backspace" && (self.ime.has_preedit() || self.has_active_ime_preedit(cx))
                 {
                     self.clear_all_ime_preedits(cx);
                     cx.notify();
@@ -2652,8 +2678,7 @@ impl AppShell {
                 key == "tab"
             }
             ShellInputTarget::CommunityInput => {
-                if key == "backspace"
-                    && (self.ime.has_preedit() || self.has_active_ime_preedit(cx))
+                if key == "backspace" && (self.ime.has_preedit() || self.has_active_ime_preedit(cx))
                 {
                     self.clear_all_ime_preedits(cx);
                     cx.notify();
@@ -2892,7 +2917,9 @@ impl AppShell {
                             if let Some((tid, _)) = st
                                 .thread_tabs
                                 .iter()
-                                .find(|(_, lbl)| q.is_empty() || lbl.to_ascii_lowercase().contains(&q))
+                                .find(|(_, lbl)| {
+                                    q.is_empty() || lbl.to_ascii_lowercase().contains(&q)
+                                })
                                 .cloned()
                             {
                                 st.select_thread_with_messages(Some(tid));
@@ -2907,8 +2934,7 @@ impl AppShell {
                 _ => false,
             },
             ShellInputTarget::SidePanelTerminal => {
-                if key == "backspace"
-                    && (self.ime.has_preedit() || self.has_active_ime_preedit(cx))
+                if key == "backspace" && (self.ime.has_preedit() || self.has_active_ime_preedit(cx))
                 {
                     self.clear_all_ime_preedits(cx);
                     cx.notify();
@@ -2953,15 +2979,8 @@ impl AppShell {
                 if !is_pty_non_char {
                     return false;
                 }
-                let handled = self.handle_side_terminal_key_stroke(
-                    key,
-                    is_shift,
-                    false,
-                    is_alt,
-                    false,
-                    None,
-                    cx,
-                );
+                let handled = self
+                    .handle_side_terminal_key_stroke(key, is_shift, false, is_alt, false, None, cx);
                 if handled {
                     cx.notify();
                 }
@@ -2991,7 +3010,10 @@ impl AppShell {
             ShellInputTarget::SidePanelNewTabSearch => match key {
                 "backspace" => {
                     if self.ime.ime_preedit.take().is_none() {
-                        backspace_string(&mut self.bot_fusion.side_panel.new_tab_search_query, is_alt);
+                        backspace_string(
+                            &mut self.bot_fusion.side_panel.new_tab_search_query,
+                            is_alt,
+                        );
                         self.bot_fusion.side_panel.new_tab_selected_suggestion_idx = 0;
                     }
                     cx.notify();
@@ -3044,7 +3066,11 @@ impl AppShell {
                 }
                 "enter" => {
                     if !(self.take_ime_preedit_commit(cx) || self.ime.take_just_committed()) {
-                        let kind = self.bot_fusion.side_panel.active_custom_tab().map(|t| t.kind);
+                        let kind = self
+                            .bot_fusion
+                            .side_panel
+                            .active_custom_tab()
+                            .map(|t| t.kind);
                         match kind {
                             Some(crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Terminal) => {}
                             Some(crate::views::app_shell::shell_bot_fusion::WorkspaceCustomTabKind::Page) => {
@@ -3284,7 +3310,8 @@ impl AppShell {
             });
             if let Some(p) = pending {
                 self.insert_committed_text(&p, cx);
-                self.auth_wizard.update(cx, |w, _| w.ime.mark_ime_committed());
+                self.auth_wizard
+                    .update(cx, |w, _| w.ime.mark_ime_committed());
                 return;
             }
             cx.notify();
@@ -3352,7 +3379,11 @@ impl AppShell {
         }
         let anchor_key = self.anchor_key_for_target(&target, cx);
         if target != ShellInputTarget::PublishReviewModal
-            && self.content_hub.read(cx).publish_modal.pending_close_ime_clear
+            && self
+                .content_hub
+                .read(cx)
+                .publish_modal
+                .pending_close_ime_clear
         {
             self.content_hub.update(cx, |h, _| {
                 h.publish_modal.pending_close_ime_clear = false;
@@ -3549,21 +3580,33 @@ impl AppShell {
             if self.is_authenticated {
                 self.ime.mark_ime_committed();
             } else {
-                self.auth_wizard.update(cx, |w, _| w.ime.mark_ime_committed());
+                self.auth_wizard
+                    .update(cx, |w, _| w.ime.mark_ime_committed());
             }
         }
     }
 }
 
 impl EntityInputHandler for AppShell {
-    fn text_for_range(&mut self, range_utf16: Range<usize>, _: &mut Option<Range<usize>>, _: &mut Window, cx: &mut Context<Self>) -> Option<String> {
+    fn text_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        _: &mut Option<Range<usize>>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
         let full = self.combined_active_text(cx);
         let start = utf16_offset_to_utf8(&full, range_utf16.start);
         let end = utf16_offset_to_utf8(&full, range_utf16.end).max(start);
         Some(full.get(start..end).unwrap_or("").to_string())
     }
 
-    fn selected_text_range(&mut self, _: bool, _: &mut Window, cx: &mut Context<Self>) -> Option<UTF16Selection> {
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
         if self.resolve_input_target(cx) == ShellInputTarget::Composer {
             let c = self.composer.read(cx);
             let text = c.text();
@@ -3599,7 +3642,10 @@ impl EntityInputHandler for AppShell {
             });
         }
         let total = self.active_utf16_len(cx);
-        Some(UTF16Selection { range: total..total, reversed: false })
+        Some(UTF16Selection {
+            range: total..total,
+            reversed: false,
+        })
     }
 
     fn marked_text_range(&self, _: &mut Window, cx: &mut Context<Self>) -> Option<Range<usize>> {
@@ -3625,7 +3671,13 @@ impl EntityInputHandler for AppShell {
         self.commit_ime_unmark_text(cx);
     }
 
-    fn replace_text_in_range(&mut self, _: Option<Range<usize>>, text: &str, _: &mut Window, cx: &mut Context<Self>) {
+    fn replace_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        text: &str,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.commit_replace_text_in_range(text, cx);
     }
 
@@ -3640,9 +3692,16 @@ impl EntityInputHandler for AppShell {
         self.update_ime_marked_text(new_text, cx);
     }
 
-    fn bounds_for_range(&mut self, _: Range<usize>, element_bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) -> Option<Bounds<Pixels>> {
+    fn bounds_for_range(
+        &mut self,
+        _: Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
         let target = self.resolve_input_target(cx);
-        let container = crate::components::ui::effective_ime_container_bounds(element_bounds, window);
+        let container =
+            crate::components::ui::effective_ime_container_bounds(element_bounds, window);
         let full_text = self.combined_active_text(cx);
         let char_count = full_text.chars().count();
         let fallback = match target {
@@ -3685,9 +3744,12 @@ impl EntityInputHandler for AppShell {
                 };
                 let apple_w = self.apple_sidebar.read(cx).effective_width();
                 let caret_x = container.origin.x
-                    + px(apple_w + sb_width + 82.0 + chip_offset + (char_count as f32 * 8.0).min(260.0));
-                let caret_y =
-                    container.origin.y + px(if title_focused { 66.0 } else { 22.0 });
+                    + px(apple_w
+                        + sb_width
+                        + 82.0
+                        + chip_offset
+                        + (char_count as f32 * 8.0).min(260.0));
+                let caret_y = container.origin.y + px(if title_focused { 66.0 } else { 22.0 });
                 Bounds::new(point(caret_x, caret_y), size(px(2.0), px(18.0)))
             }
             ShellInputTarget::InspectorBot => {
@@ -3700,7 +3762,8 @@ impl EntityInputHandler for AppShell {
             ShellInputTarget::BotAssistCard => {
                 let apple_w = self.apple_sidebar.read(cx).effective_width();
                 let sb_w = self.sidebar.read(cx).effective_width();
-                let caret_x = (container.origin.x + px(apple_w + sb_w + 60.0)
+                let caret_x = (container.origin.x
+                    + px(apple_w + sb_w + 60.0)
                     + px((char_count as f32 * 7.5).min(240.0)))
                 .min(container.origin.x + container.size.width - px(80.0));
                 let caret_y = (container.origin.y + container.size.height - px(220.0))
@@ -3728,8 +3791,8 @@ impl EntityInputHandler for AppShell {
             | ShellInputTarget::OrcaBotsInput
             | ShellInputTarget::OrcaIdeInput => {
                 let apple_w = self.apple_sidebar.read(cx).effective_width();
-                let caret_x = container.origin.x
-                    + px(apple_w + 260.0 + (char_count as f32 * 8.0).min(420.0));
+                let caret_x =
+                    container.origin.x + px(apple_w + 260.0 + (char_count as f32 * 8.0).min(420.0));
                 Bounds::new(
                     point(caret_x, container.origin.y + px(140.0)),
                     size(px(2.0), px(18.0)),
@@ -3801,7 +3864,12 @@ impl EntityInputHandler for AppShell {
         ))
     }
 
-    fn character_index_for_point(&mut self, _: Point<Pixels>, _: &mut Window, cx: &mut Context<Self>) -> Option<usize> {
+    fn character_index_for_point(
+        &mut self,
+        _: Point<Pixels>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<usize> {
         if self.resolve_input_target(cx) == ShellInputTarget::Composer {
             let c = self.composer.read(cx);
             let text = c.text();

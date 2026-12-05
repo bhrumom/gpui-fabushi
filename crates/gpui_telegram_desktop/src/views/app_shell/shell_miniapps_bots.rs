@@ -2,9 +2,9 @@
 
 use gpui::{AppContext, AsyncApp, ClipboardItem, Context, Entity, WeakEntity};
 use gpui_telegram_proto::miniapp_contracts::{
-    derive_safe_agent_id, normalize_fabushi_avatar_color, normalize_fabushi_avatar_shape,
-    parse_miniapp_uri, AllowSendMessageRequest, BotRegistryEntry, CreateBotRequest,
-    FabushiBotSummaryDto, MiniAppControlMode, MiniAppLaunchMode, MiniAppTakeoverEvent,
+    AllowSendMessageRequest, BotRegistryEntry, CreateBotRequest, FabushiBotSummaryDto,
+    MiniAppControlMode, MiniAppLaunchMode, MiniAppTakeoverEvent, derive_safe_agent_id,
+    normalize_fabushi_avatar_color, normalize_fabushi_avatar_shape, parse_miniapp_uri,
 };
 
 use crate::components::bots::bot_attach_web_view::{
@@ -12,7 +12,7 @@ use crate::components::bots::bot_attach_web_view::{
 };
 use crate::i18n::tr_str;
 use crate::views::app_shell::shell_actions::resolve_active_target_chat_id;
-use crate::views::app_shell::shell_truth::{is_safe_inline_external_url, ClientCallFence};
+use crate::views::app_shell::shell_truth::{ClientCallFence, is_safe_inline_external_url};
 use crate::views::boxes::modal_types::ModalDialogKind;
 use crate::views::boxes::peers::bot_profile_box::{BotProfileBox, BotProfileBoxAction};
 use crate::views::boxes::peers::create_managed_bot_box::CreateManagedBotBoxPeers;
@@ -125,70 +125,72 @@ fn spawn_cloud_storage_op(
     cx: &mut Context<AppShell>,
 ) {
     let ov_weak = overlay.downgrade();
-    cx.spawn(async move |weak: WeakEntity<AppShell>, app: &mut AsyncApp| {
-        if !fence.preflight_ui(&weak, app).await {
-            return;
-        }
-        let toast_after: Option<&'static str> = match op {
-            CloudStorageOp::Refresh => None,
-            CloudStorageOp::Set { key, value } => {
-                let _ = fence
-                    .client
-                    .set_cloud_storage_item_with_token(
-                        &fence.token,
-                        fence.client_epoch,
-                        &bot_username,
-                        &short_name,
-                        &key,
-                        &value,
-                    )
-                    .await;
-                if !fence.preflight_ui(&weak, app).await {
-                    return;
-                }
-                Some("CloudStorage Saved")
-            }
-            CloudStorageOp::Delete { key } => {
-                let _ = fence
-                    .client
-                    .delete_cloud_storage_item_with_token(
-                        &fence.token,
-                        fence.client_epoch,
-                        &bot_username,
-                        &short_name,
-                        &key,
-                    )
-                    .await;
-                if !fence.preflight_ui(&weak, app).await {
-                    return;
-                }
-                Some("CloudStorage Deleted")
-            }
-        };
-        let res = fence
-            .client
-            .get_cloud_storage_with_token(
-                &fence.token,
-                fence.client_epoch,
-                &bot_username,
-                &short_name,
-            )
-            .await;
-        let _ = weak.update(app, |shell, cx| {
-            if !fence.is_valid(shell) {
+    cx.spawn(
+        async move |weak: WeakEntity<AppShell>, app: &mut AsyncApp| {
+            if !fence.preflight_ui(&weak, app).await {
                 return;
             }
-            if let Ok(items) = res {
-                let _ = ov_weak.update(cx, |w, w_cx| {
-                    w.apply_cloud_storage(items);
-                    if let Some(msg) = toast_after {
-                        w.status_toast = Some(msg.to_string());
+            let toast_after: Option<&'static str> = match op {
+                CloudStorageOp::Refresh => None,
+                CloudStorageOp::Set { key, value } => {
+                    let _ = fence
+                        .client
+                        .set_cloud_storage_item_with_token(
+                            &fence.token,
+                            fence.client_epoch,
+                            &bot_username,
+                            &short_name,
+                            &key,
+                            &value,
+                        )
+                        .await;
+                    if !fence.preflight_ui(&weak, app).await {
+                        return;
                     }
-                    w_cx.notify();
-                });
-            }
-        });
-    })
+                    Some("CloudStorage Saved")
+                }
+                CloudStorageOp::Delete { key } => {
+                    let _ = fence
+                        .client
+                        .delete_cloud_storage_item_with_token(
+                            &fence.token,
+                            fence.client_epoch,
+                            &bot_username,
+                            &short_name,
+                            &key,
+                        )
+                        .await;
+                    if !fence.preflight_ui(&weak, app).await {
+                        return;
+                    }
+                    Some("CloudStorage Deleted")
+                }
+            };
+            let res = fence
+                .client
+                .get_cloud_storage_with_token(
+                    &fence.token,
+                    fence.client_epoch,
+                    &bot_username,
+                    &short_name,
+                )
+                .await;
+            let _ = weak.update(app, |shell, cx| {
+                if !fence.is_valid(shell) {
+                    return;
+                }
+                if let Ok(items) = res {
+                    let _ = ov_weak.update(cx, |w, w_cx| {
+                        w.apply_cloud_storage(items);
+                        if let Some(msg) = toast_after {
+                            w.status_toast = Some(msg.to_string());
+                        }
+                        w_cx.notify();
+                    });
+                }
+            });
+        },
+    )
     .detach();
 }
 
@@ -216,24 +218,29 @@ impl AppShell {
         });
         let mut prev_miniapp_input: Option<BotWebViewInputTarget> = None;
         let mut prev_miniapp_visible = false;
-        cx.observe(&ent, move |shell: &mut AppShell, ov: Entity<BotAttachWebView>, cx: &mut Context<AppShell>| {
-            let (cur_visible, cur_input) = {
-                let w = ov.read(cx);
-                (
-                    w.is_open && !shell.miniapps.is_miniapp_minimized,
-                    w.focused_input.clone(),
-                )
-            };
-            if prev_miniapp_visible
-                && prev_miniapp_input.is_some()
-                && (cur_input != prev_miniapp_input || !cur_visible)
-            {
-                shell.clear_ime_if_miniapp_unoccluded(cx);
-            }
-            prev_miniapp_visible = cur_visible;
-            prev_miniapp_input = cur_input;
-            shell.drain_miniapp_overlay_actions(&ov, cx);
-        })
+        cx.observe(
+            &ent,
+            move |shell: &mut AppShell,
+                  ov: Entity<BotAttachWebView>,
+                  cx: &mut Context<AppShell>| {
+                let (cur_visible, cur_input) = {
+                    let w = ov.read(cx);
+                    (
+                        w.is_open && !shell.miniapps.is_miniapp_minimized,
+                        w.focused_input.clone(),
+                    )
+                };
+                if prev_miniapp_visible
+                    && prev_miniapp_input.is_some()
+                    && (cur_input != prev_miniapp_input || !cur_visible)
+                {
+                    shell.clear_ime_if_miniapp_unoccluded(cx);
+                }
+                prev_miniapp_visible = cur_visible;
+                prev_miniapp_input = cur_input;
+                shell.drain_miniapp_overlay_actions(&ov, cx);
+            },
+        )
         .detach();
         self.miniapps.miniapp_overlay = Some(ent.clone());
         ent
@@ -254,9 +261,9 @@ impl AppShell {
         }
         let cached_magpie = self.magpie_local.latest_state.clone();
         let cached_server_subs = self.magpie_local.server_subscriptions.clone();
-        let cached_local_subs = self.magpie_local.cached_dtos(
-            cached_magpie.as_ref().map(|s| s.active_provider.as_str()),
-        );
+        let cached_local_subs = self
+            .magpie_local
+            .cached_dtos(cached_magpie.as_ref().map(|s| s.active_provider.as_str()));
         let vis_snap = self.magpie_local.model_visibility.clone();
         let prefs_snap = self.magpie_local.provider_prefs.clone();
         if let Some(ref existing) = self.miniapps.create_bot_box {
@@ -289,7 +296,9 @@ impl AppShell {
         let mut prev_state = (false, false, false, false, 0u8);
         cx.observe(
             &ent,
-            move |shell: &mut AppShell, box_ent: Entity<CreateManagedBotBoxPeers>, cx: &mut Context<AppShell>| {
+            move |shell: &mut AppShell,
+                  box_ent: Entity<CreateManagedBotBoxPeers>,
+                  cx: &mut Context<AppShell>| {
                 let cur_state = {
                     let b = box_ent.read(cx);
                     (
@@ -503,11 +512,10 @@ impl AppShell {
                     if !fence.is_valid(shell) {
                         return;
                     }
-                    let modal_still_open = shell
-                        .miniapps
-                        .create_bot_box
-                        .as_ref()
-                        .is_some_and(|b| b.entity_id() == origin_box_id && b.read(cx).is_visible);
+                    let modal_still_open =
+                        shell.miniapps.create_bot_box.as_ref().is_some_and(|b| {
+                            b.entity_id() == origin_box_id && b.read(cx).is_visible
+                        });
                     match res {
                         Ok(mut created) => {
                             shell.reconcile_bot_avatar_after_save(
@@ -588,16 +596,16 @@ impl AppShell {
                     if !fence.is_valid(shell) {
                         return;
                     }
-                    let modal_still_open = shell
-                        .miniapps
-                        .create_bot_box
-                        .as_ref()
-                        .is_some_and(|b| b.entity_id() == origin_box_id && b.read(cx).is_visible);
+                    let modal_still_open =
+                        shell.miniapps.create_bot_box.as_ref().is_some_and(|b| {
+                            b.entity_id() == origin_box_id && b.read(cx).is_visible
+                        });
                     match res {
                         Ok(created) => {
                             let summary = fabushi_summary_from_bot_registry(
                                 &created.bot,
-                                (created.companion_chat_id > 0).then_some(created.companion_chat_id),
+                                (created.companion_chat_id > 0)
+                                    .then_some(created.companion_chat_id),
                                 av_shape.as_deref(),
                                 av_color.as_deref(),
                             );
@@ -688,11 +696,10 @@ impl AppShell {
                     if !fence.is_valid(shell) {
                         return;
                     }
-                    let modal_still_open = shell
-                        .miniapps
-                        .create_bot_box
-                        .as_ref()
-                        .is_some_and(|b| b.entity_id() == origin_box_id && b.read(cx).is_visible);
+                    let modal_still_open =
+                        shell.miniapps.create_bot_box.as_ref().is_some_and(|b| {
+                            b.entity_id() == origin_box_id && b.read(cx).is_visible
+                        });
                     match res {
                         Ok(created) => {
                             let summary = fabushi_summary_from_bot_registry(
@@ -731,7 +738,8 @@ impl AppShell {
                                         cx,
                                     );
                                     shell.sync_fabushi_bots_to_views(cx);
-                                    shell.finish_compose_isolation_for_switched_chat(cid as u64, cx);
+                                    shell
+                                        .finish_compose_isolation_for_switched_chat(cid as u64, cx);
                                     shell.show_chat_toast(cid as u64, toast_msg, 2600, cx);
                                 } else {
                                     shell.show_non_chat_toast(toast_msg, 2600, cx);
@@ -835,7 +843,11 @@ impl AppShell {
                                     shell.show_non_chat_toast(toast, 2200, cx);
                                 } else {
                                     shell.show_non_chat_toast(
-                                        tr_str(&lang_c, "已授权并添加到附件菜单", "Authorized and added to attach menu"),
+                                        tr_str(
+                                            &lang_c,
+                                            "已授权并添加到附件菜单",
+                                            "Authorized and added to attach menu",
+                                        ),
                                         2200,
                                         cx,
                                     );
@@ -862,7 +874,12 @@ impl AppShell {
                     } else {
                         self.miniapps
                             .bot_profiles_cache
-                            .get(&bot_username.trim().trim_start_matches('@').to_ascii_lowercase())
+                            .get(
+                                &bot_username
+                                    .trim()
+                                    .trim_start_matches('@')
+                                    .to_ascii_lowercase(),
+                            )
                             .map(|p| p.bot.bot_user_id.max(0) as u64)
                             .unwrap_or(0)
                     };
@@ -897,7 +914,11 @@ impl AppShell {
                                     w_cx.notify();
                                 });
                                 shell.show_non_chat_toast(
-                                    tr_str(&lang_c, "无法解析机器人 ID", "Unable to resolve bot id"),
+                                    tr_str(
+                                        &lang_c,
+                                        "无法解析机器人 ID",
+                                        "Unable to resolve bot id",
+                                    ),
                                     2200,
                                     cx,
                                 );
@@ -932,7 +953,8 @@ impl AppShell {
                                         .trim()
                                         .trim_start_matches('@')
                                         .to_ascii_lowercase();
-                                    if let Some(prof) = shell.miniapps.bot_profiles_cache.get_mut(&k)
+                                    if let Some(prof) =
+                                        shell.miniapps.bot_profiles_cache.get_mut(&k)
                                     {
                                         prof.allows_write_to_pm = true;
                                         prof.bot.allows_write_to_pm = true;
@@ -1087,9 +1109,15 @@ impl AppShell {
                     #[cfg(target_os = "macos")]
                     let _ = std::process::Command::new("open").arg(&full_url).spawn();
                     #[cfg(target_os = "linux")]
-                    let _ = std::process::Command::new("xdg-open").arg(&full_url).spawn();
+                    let _ = std::process::Command::new("xdg-open")
+                        .arg(&full_url)
+                        .spawn();
                     self.show_toast(
-                        format!("{}: {}", tr_str(&lang, "已在浏览器打开/复制链接", "Opened / Copied URL"), full_url),
+                        format!(
+                            "{}: {}",
+                            tr_str(&lang, "已在浏览器打开/复制链接", "Opened / Copied URL"),
+                            full_url
+                        ),
                         2600,
                         cx,
                     );
@@ -1129,13 +1157,18 @@ impl AppShell {
                             match res {
                                 Ok(r) => {
                                     let msg = r.toast.unwrap_or_else(|| {
-                                        tr_str(&lang_c, "已移除小程序", "Removed Mini App").to_string()
+                                        tr_str(&lang_c, "已移除小程序", "Removed Mini App")
+                                            .to_string()
                                     });
                                     shell.show_non_chat_toast(msg, 2200, cx);
                                     shell.refresh_miniapps_catalog(None, cx);
                                 }
                                 Err(e) => {
-                                    shell.show_non_chat_toast(format!("Remove error: {}", e), 2400, cx);
+                                    shell.show_non_chat_toast(
+                                        format!("Remove error: {}", e),
+                                        2400,
+                                        cx,
+                                    );
                                 }
                             }
                             cx.notify();
@@ -1328,15 +1361,16 @@ impl AppShell {
                             active_tool: None,
                         });
                     if !bot_username.is_empty() && !short_name.is_empty() {
-                        self.client.send_miniapp_takeover_state(MiniAppTakeoverEvent {
-                            bot_username,
-                            short_name,
-                            chat_id,
-                            bot_user_id,
-                            mode: MiniAppControlMode::UserTakeover,
-                            user_note: None,
-                            state_snapshot: None,
-                        });
+                        self.client
+                            .send_miniapp_takeover_state(MiniAppTakeoverEvent {
+                                bot_username,
+                                short_name,
+                                chat_id,
+                                bot_user_id,
+                                mode: MiniAppControlMode::UserTakeover,
+                                user_note: None,
+                                state_snapshot: None,
+                            });
                     }
                     self.reconcile_chat_scoped_toasts(cx);
                     cx.notify();
@@ -1368,15 +1402,16 @@ impl AppShell {
                             active_tool: None,
                         });
                     if !bot_username.is_empty() && !short_name.is_empty() {
-                        self.client.send_miniapp_takeover_state(MiniAppTakeoverEvent {
-                            bot_username,
-                            short_name,
-                            chat_id,
-                            bot_user_id,
-                            mode: MiniAppControlMode::Idle,
-                            user_note,
-                            state_snapshot: state_snapshot.or(cached_snap),
-                        });
+                        self.client
+                            .send_miniapp_takeover_state(MiniAppTakeoverEvent {
+                                bot_username,
+                                short_name,
+                                chat_id,
+                                bot_user_id,
+                                mode: MiniAppControlMode::Idle,
+                                user_note,
+                                state_snapshot: state_snapshot.or(cached_snap),
+                            });
                     }
                     cx.notify();
                 }
@@ -1454,7 +1489,11 @@ impl AppShell {
                 ) {
                     cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
                     self.show_toast(
-                        format!("{}: {}", tr_str(lang, "已复制应用链接", "Copied WebApp URL"), url),
+                        format!(
+                            "{}: {}",
+                            tr_str(lang, "已复制应用链接", "Copied WebApp URL"),
+                            url
+                        ),
                         2400,
                         cx,
                     );
@@ -1679,11 +1718,7 @@ impl AppShell {
         let lang = self.active_lang_id();
         let trimmed = url.trim();
         if trimmed.is_empty() {
-            self.show_toast(
-                tr_str(lang, "暂无可用链接", "No URL available"),
-                2000,
-                cx,
-            );
+            self.show_toast(tr_str(lang, "暂无可用链接", "No URL available"), 2000, cx);
             return;
         }
         if !is_safe_inline_external_url(trimmed) {
@@ -1706,7 +1741,11 @@ impl AppShell {
                     cx.write_to_clipboard(ClipboardItem::new_string(validated.clone()));
                     let _ = crate::views::app_shell::provider_reauth::open_external_url_in_system_browser(&validated);
                     self.show_toast(
-                        format!("{}: {}", tr_str(lang, "已打开链接", "Opened URL"), validated),
+                        format!(
+                            "{}: {}",
+                            tr_str(lang, "已打开链接", "Opened URL"),
+                            validated
+                        ),
                         2400,
                         cx,
                     );
@@ -1795,15 +1834,15 @@ impl AppShell {
         let captured_panel = self.active_panel;
         let captured_plus_open = self.sidebar.read(cx).is_plus_menu_open;
         let origin_chat = active_chat.filter(|&cid| {
-            let is_group_or_channel = self
-                .session_sync
-                .rich_chats_by_id
-                .get(&cid)
-                .is_some_and(|rc| {
-                    rc.is_group || rc.is_channel || matches!(rc.chat_type, 1 | 2 | 3)
-                })
-                || self.sidebar.read(cx).group_chat_ids.contains(&cid)
-                || self.sidebar.read(cx).channel_chat_ids.contains(&cid);
+            let is_group_or_channel =
+                self.session_sync
+                    .rich_chats_by_id
+                    .get(&cid)
+                    .is_some_and(|rc| {
+                        rc.is_group || rc.is_channel || matches!(rc.chat_type, 1 | 2 | 3)
+                    })
+                    || self.sidebar.read(cx).group_chat_ids.contains(&cid)
+                    || self.sidebar.read(cx).channel_chat_ids.contains(&cid);
             if is_group_or_channel {
                 return false;
             }
@@ -1986,8 +2025,16 @@ impl AppShell {
                             .detach();
                         }
                         self.enqueue_localized_toast(
-                            if next_muted { "已静音此机器人" } else { "已开启机器人通知" },
-                            if next_muted { "Bot notifications muted" } else { "Bot notifications enabled" },
+                            if next_muted {
+                                "已静音此机器人"
+                            } else {
+                                "已开启机器人通知"
+                            },
+                            if next_muted {
+                                "Bot notifications muted"
+                            } else {
+                                "Bot notifications enabled"
+                            },
                             1800,
                             cx,
                         );

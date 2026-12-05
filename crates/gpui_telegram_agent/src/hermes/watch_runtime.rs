@@ -17,7 +17,7 @@ use bot_browser::backend::BrowserHealthState;
 use bot_browser::script_app::BrowserControlMode;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::{broadcast, oneshot};
 
 use super::browser_session::BrowserSessionRegistry;
@@ -115,10 +115,7 @@ impl WakeupReason {
     }
 
     pub fn is_anomaly_or_timeout(self) -> bool {
-        matches!(
-            self,
-            Self::BrowserAnomaly | Self::Stalled | Self::TimedOut
-        )
+        matches!(self, Self::BrowserAnomaly | Self::Stalled | Self::TimedOut)
     }
 }
 
@@ -583,10 +580,12 @@ impl WatchRuntime {
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| derive_command_title(&req.command));
-        let resume_goal = req
-            .resume_goal
-            .clone()
-            .unwrap_or_else(|| format!("Inspect result of `{}` and continue", truncate_str(&req.command, 60)));
+        let resume_goal = req.resume_goal.clone().unwrap_or_else(|| {
+            format!(
+                "Inspect result of `{}` and continue",
+                truncate_str(&req.command, 60)
+            )
+        });
 
         let task = BackgroundWatchTask {
             watch_id: watch_id.clone(),
@@ -607,7 +606,11 @@ impl WatchRuntime {
             browser_session_id: None,
             browser_url: None,
             resume_goal,
-            target_summary: format!("terminal:{} · {}", req.process_id, truncate_str(&req.command, 60)),
+            target_summary: format!(
+                "terminal:{} · {}",
+                req.process_id,
+                truncate_str(&req.command, 60)
+            ),
             auto_wake: req.auto_wake,
             started_at_ms: now_ms,
             updated_at_ms: now_ms,
@@ -734,9 +737,8 @@ impl WatchRuntime {
             }
         }
 
-        let watch_id = reuse_watch_id.unwrap_or_else(|| {
-            format!("watch_{}", self.next_id.fetch_add(1, Ordering::SeqCst))
-        });
+        let watch_id = reuse_watch_id
+            .unwrap_or_else(|| format!("watch_{}", self.next_id.fetch_add(1, Ordering::SeqCst)));
 
         let kind = if req.targets.len() == 1 {
             req.targets[0].kind()
@@ -909,10 +911,7 @@ impl WatchRuntime {
 
         let user_message = format!(
             "已进入后台智能监听：**{}**\n- 监听条件：`{}`\n- 超时保护：{}s\n- 唤醒后继续：{}\n\n完成后（或检测到异常/卡死时）会自动唤醒继续执行，无需手动回复「继续」。",
-            title,
-            targets_summary,
-            timeout_secs,
-            req.resume_goal
+            title, targets_summary, timeout_secs, req.resume_goal
         );
         let suspend_spec = TurnSuspendSpec {
             watch_id,
@@ -1592,7 +1591,9 @@ async fn observe_browser_target(
                     summary: format!("Browser session '{session_id}' no longer exists"),
                     payload: json!({ "session_id": session_id }),
                     exit_code: None,
-                    suggested_next_action: Some("Re-open the target page with browser_navigate".to_owned()),
+                    suggested_next_action: Some(
+                        "Re-open the target page with browser_navigate".to_owned(),
+                    ),
                 })
                 .await;
             return;
@@ -1712,10 +1713,7 @@ async fn observe_browser_target(
                     last_text_len = obs.text_len;
                     last_change_at = Instant::now();
                     let sign = if delta >= 0 { "+" } else { "" };
-                    let note = format!(
-                        "页面更新中 (DOM {} 字符, {sign}{delta})",
-                        obs.text_len
-                    );
+                    let note = format!("页面更新中 (DOM {} 字符, {sign}{delta})", obs.text_len);
                     rt.append_output_lines(
                         &watch_id,
                         vec![format!(
@@ -1836,7 +1834,10 @@ async fn observe_browser_target(
                     );
                     rt.append_output_lines(
                         &watch_id,
-                        vec![format!("[{}s] 触发唤醒: {summary}", started.elapsed().as_secs())],
+                        vec![format!(
+                            "[{}s] 触发唤醒: {summary}",
+                            started.elapsed().as_secs()
+                        )],
                         Some(summary.clone()),
                     );
                     let _ = fire_tx
@@ -1866,7 +1867,10 @@ async fn observe_browser_target(
                     );
                     rt.append_output_lines(
                         &watch_id,
-                        vec![format!("[{}s] ⚡ 瞬时提示唤醒: {summary}", started.elapsed().as_secs())],
+                        vec![format!(
+                            "[{}s] ⚡ 瞬时提示唤醒: {summary}",
+                            started.elapsed().as_secs()
+                        )],
                         Some(format!("捕获提示: {}", truncate_str(&alert_text, 64))),
                     );
                     let _ = fire_tx
@@ -1898,7 +1902,10 @@ async fn observe_browser_target(
                     );
                     rt.append_output_lines(
                         &watch_id,
-                        vec![format!("[{}s] 疑似卡死告警: {summary}", started.elapsed().as_secs())],
+                        vec![format!(
+                            "[{}s] 疑似卡死告警: {summary}",
+                            started.elapsed().as_secs()
+                        )],
                         Some("疑似页面卡死，正在唤醒 AI 诊断...".to_owned()),
                     );
                     let _ = fire_tx
@@ -2008,7 +2015,11 @@ async fn observe_file_target(
                 match &condition {
                     FileWatchCondition::Exists => {
                         let summary = format!("File exists: {path_str} ({cur_size} bytes)");
-                        rt.append_output_lines(&watch_id, vec![summary.clone()], Some(summary.clone()));
+                        rt.append_output_lines(
+                            &watch_id,
+                            vec![summary.clone()],
+                            Some(summary.clone()),
+                        );
                         let _ = fire_tx
                             .send(TargetTrigger {
                                 reason: WakeupReason::FileChanged,
@@ -2023,7 +2034,11 @@ async fn observe_file_target(
                     FileWatchCondition::Modified => {
                         if cur_mtime != initial_mtime || Some(cur_size) != initial_size {
                             let summary = format!("File modified: {path_str} ({cur_size} bytes)");
-                            rt.append_output_lines(&watch_id, vec![summary.clone()], Some(summary.clone()));
+                            rt.append_output_lines(
+                                &watch_id,
+                                vec![summary.clone()],
+                                Some(summary.clone()),
+                            );
                             let _ = fire_tx
                                 .send(TargetTrigger {
                                     reason: WakeupReason::FileChanged,
@@ -2047,7 +2062,11 @@ async fn observe_file_target(
                             let summary = format!(
                                 "File stabilized: {path_str} ({cur_size} bytes for {stable_secs}s)"
                             );
-                            rt.append_output_lines(&watch_id, vec![summary.clone()], Some(summary.clone()));
+                            rt.append_output_lines(
+                                &watch_id,
+                                vec![summary.clone()],
+                                Some(summary.clone()),
+                            );
                             let _ = fire_tx
                                 .send(TargetTrigger {
                                     reason: WakeupReason::FileChanged,
@@ -2066,8 +2085,13 @@ async fn observe_file_target(
                             if let Ok(content) = tokio::fs::read_to_string(&path).await {
                                 last_read_sig = Some(sig);
                                 if content.contains(needle) {
-                                    let summary = format!("File '{path_str}' now contains '{needle}'");
-                                    rt.append_output_lines(&watch_id, vec![summary.clone()], Some(summary.clone()));
+                                    let summary =
+                                        format!("File '{path_str}' now contains '{needle}'");
+                                    rt.append_output_lines(
+                                        &watch_id,
+                                        vec![summary.clone()],
+                                        Some(summary.clone()),
+                                    );
                                     let _ = fire_tx
                                         .send(TargetTrigger {
                                             reason: WakeupReason::FileChanged,
@@ -2176,7 +2200,8 @@ async fn observe_http_target(
             Err(err) => {
                 consecutive_errs = consecutive_errs.saturating_add(1);
                 if wake_on_error && consecutive_errs >= 3 {
-                    let summary = format!("HTTP endpoint error ({consecutive_errs}x): {url} — {err}");
+                    let summary =
+                        format!("HTTP endpoint error ({consecutive_errs}x): {url} — {err}");
                     rt.append_output_lines(&watch_id, vec![summary.clone()], Some(summary.clone()));
                     let _ = fire_tx
                         .send(TargetTrigger {

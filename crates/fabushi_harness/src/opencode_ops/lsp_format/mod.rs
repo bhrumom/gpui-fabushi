@@ -14,14 +14,14 @@
 //!   binary is missing or exits non-zero.
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncBufRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
@@ -106,7 +106,9 @@ pub struct LspServerSpec {
 impl LspServerSpec {
     pub fn matches_extension(&self, ext: &str) -> bool {
         let lower = ext.trim_start_matches('.').to_ascii_lowercase();
-        self.extensions.iter().any(|e| e.eq_ignore_ascii_case(&lower))
+        self.extensions
+            .iter()
+            .any(|e| e.eq_ignore_ascii_case(&lower))
     }
 
     pub fn resolve_binary(&self) -> Option<PathBuf> {
@@ -293,12 +295,18 @@ pub async fn read_lsp_frame<R: AsyncBufRead + Unpin>(reader: &mut R) -> io::Resu
     }
 
     let len = content_length.ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidData, "Missing LSP Content-Length header")
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Missing LSP Content-Length header",
+        )
     })?;
     let mut body = vec![0u8; len];
     reader.read_exact(&mut body).await?;
     let val: Value = serde_json::from_slice(&body).map_err(|e| {
-        io::Error::new(io::ErrorKind::InvalidData, format!("Invalid LSP JSON body: {e}"))
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Invalid LSP JSON body: {e}"),
+        )
     })?;
     Ok(Some(val))
 }
@@ -485,7 +493,8 @@ impl LspClient {
         content: &str,
         max_diagnostics: usize,
     ) -> io::Result<Vec<LspDiagnostic>> {
-        let canonical_file = fs::canonicalize(file_path).unwrap_or_else(|_| file_path.to_path_buf());
+        let canonical_file =
+            fs::canonicalize(file_path).unwrap_or_else(|_| file_path.to_path_buf());
         if !canonical_file.starts_with(&self.workspace_root) {
             return Ok(Vec::new());
         }

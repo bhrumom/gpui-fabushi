@@ -68,8 +68,8 @@ pub fn collapse_single_line(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len().min(256));
     let mut prev_space = true;
     for ch in raw.chars() {
-        let is_break_or_ws = matches!(ch, '\n' | '\r' | '\t' | '\u{2028}' | '\u{2029}')
-            || ch.is_whitespace();
+        let is_break_or_ws =
+            matches!(ch, '\n' | '\r' | '\t' | '\u{2028}' | '\u{2029}') || ch.is_whitespace();
         if is_break_or_ws {
             if !prev_space {
                 out.push(' ');
@@ -87,10 +87,7 @@ pub fn collapse_single_line(raw: &str) -> String {
 }
 
 /// Parses a `BotFusionQueueItem` into a structured, single-line-safe [`PresentedQueueItem`].
-pub fn present_bot_fusion_queue_item(
-    item: &BotFusionQueueItem,
-    is_zh: bool,
-) -> PresentedQueueItem {
+pub fn present_bot_fusion_queue_item(item: &BotFusionQueueItem, is_zh: bool) -> PresentedQueueItem {
     let status = parse_status_kind(&item.status);
     present_queue_payload(
         &item.text,
@@ -119,14 +116,11 @@ pub fn present_queue_payload(
         .max(usize::from(!trimmed.is_empty()));
 
     if let Some(wf) = parse_workflow_step_envelope(trimmed) {
-        let title = wf
-            .workflow_title
-            .filter(|t| !t.is_empty())
-            .or_else(|| {
-                source_name
-                    .map(collapse_single_line)
-                    .filter(|s| !s.is_empty())
-            });
+        let title = wf.workflow_title.filter(|t| !t.is_empty()).or_else(|| {
+            source_name
+                .map(collapse_single_line)
+                .filter(|s| !s.is_empty())
+        });
         let detail_body = if wf.instruction.trim().is_empty() {
             if is_zh {
                 "执行当前工作流步骤".to_string()
@@ -148,12 +142,13 @@ pub fn present_queue_payload(
             (None, None) => None,
         };
         let badge_label = Some(match status {
-            QueueItemStatusKind::Running | QueueItemStatusKind::Starting => {
-                if is_zh { "工作流 · 运行中" } else { "Workflow · Running" }.to_string()
+            QueueItemStatusKind::Running | QueueItemStatusKind::Starting => if is_zh {
+                "工作流 · 运行中"
+            } else {
+                "Workflow · Running"
             }
-            QueueItemStatusKind::Queued => {
-                if is_zh { "工作流" } else { "Workflow" }.to_string()
-            }
+            .to_string(),
+            QueueItemStatusKind::Queued => if is_zh { "工作流" } else { "Workflow" }.to_string(),
         });
         let editable_text = if wf.instruction.trim().is_empty() {
             trimmed.to_string()
@@ -184,9 +179,7 @@ pub fn present_queue_payload(
 
     match sender_kind {
         BotFusionQueueSenderKind::Workflow => {
-            let badge_label = Some(
-                if is_zh { "工作流" } else { "Workflow" }.to_string(),
-            );
+            let badge_label = Some(if is_zh { "工作流" } else { "Workflow" }.to_string());
             PresentedQueueItem {
                 origin: QueueItemOriginKind::Workflow,
                 status,
@@ -203,9 +196,7 @@ pub fn present_queue_payload(
             }
         }
         BotFusionQueueSenderKind::Routine => {
-            let badge_label = Some(
-                if is_zh { "定时任务" } else { "Routine" }.to_string(),
-            );
+            let badge_label = Some(if is_zh { "定时任务" } else { "Routine" }.to_string());
             let subtitle_line = match (&clean_source, line_count > 1) {
                 (Some(src), true) => Some(if is_zh {
                     format!("{src} · {line_count} 行")
@@ -236,9 +227,7 @@ pub fn present_queue_payload(
             }
         }
         BotFusionQueueSenderKind::Agent => {
-            let badge_label = Some(
-                if is_zh { "子代理" } else { "Agent" }.to_string(),
-            );
+            let badge_label = Some(if is_zh { "子代理" } else { "Agent" }.to_string());
             PresentedQueueItem {
                 origin: QueueItemOriginKind::Agent,
                 status,

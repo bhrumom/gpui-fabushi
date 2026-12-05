@@ -710,13 +710,11 @@ impl HermesStateStore {
 
         if current_version < 1 {
             conn.execute_batch("BEGIN IMMEDIATE;").map_err(db_err)?;
-            let apply_res = conn
-                .execute_batch(SCHEMA_SQL)
-                .and_then(|_| {
-                    conn.execute_batch(&format!(
-                        "PRAGMA user_version = {HERMES_STATE_SCHEMA_VERSION};"
-                    ))
-                });
+            let apply_res = conn.execute_batch(SCHEMA_SQL).and_then(|_| {
+                conn.execute_batch(&format!(
+                    "PRAGMA user_version = {HERMES_STATE_SCHEMA_VERSION};"
+                ))
+            });
             match apply_res {
                 Ok(()) => conn.execute_batch("COMMIT;").map_err(db_err)?,
                 Err(err) => {
@@ -764,8 +762,7 @@ impl HermesStateStore {
         let model = req.model.unwrap_or_else(|| "local-hermes".into());
         let api_mode = req.api_mode.unwrap_or_else(|| "local_hermes".into());
         let started_at = now_ms();
-        let active_toolsets_json =
-            serde_json::to_string(&req.active_toolsets.unwrap_or_default())?;
+        let active_toolsets_json = serde_json::to_string(&req.active_toolsets.unwrap_or_default())?;
         let metadata_json = match req.metadata {
             Some(v) => serde_json::to_string(&v)?,
             None => "{}".into(),
@@ -843,9 +840,18 @@ impl HermesStateStore {
         if defaults.id.is_none() {
             let safe_bot: String = bot_id
                 .chars()
-                .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
                 .collect();
-            defaults.id = Some(format!("chat_{chat_id}_{safe_bot}_{}", uuid::Uuid::new_v4().simple()));
+            defaults.id = Some(format!(
+                "chat_{chat_id}_{safe_bot}_{}",
+                uuid::Uuid::new_v4().simple()
+            ));
         }
         self.create_session(defaults)
     }
@@ -882,7 +888,8 @@ impl HermesStateStore {
         let rows = stmt
             .query_map(params_from_iter(params_vec), Self::row_to_session)
             .map_err(db_err)?;
-        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(db_err)
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(db_err)
     }
 
     pub fn update_session(&self, session_id: &str, patch: SessionPatch) -> Result<SessionRecord> {
@@ -960,12 +967,21 @@ impl HermesStateStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_err)?;
         // Delete messages explicitly so FTS5 delete triggers fire cleanly.
-        tx.execute("DELETE FROM messages WHERE session_id = ?1", params![session_id])
-            .map_err(db_err)?;
-        tx.execute("DELETE FROM checkpoints WHERE session_id = ?1", params![session_id])
-            .map_err(db_err)?;
-        tx.execute("DELETE FROM approvals WHERE session_id = ?1", params![session_id])
-            .map_err(db_err)?;
+        tx.execute(
+            "DELETE FROM messages WHERE session_id = ?1",
+            params![session_id],
+        )
+        .map_err(db_err)?;
+        tx.execute(
+            "DELETE FROM checkpoints WHERE session_id = ?1",
+            params![session_id],
+        )
+        .map_err(db_err)?;
+        tx.execute(
+            "DELETE FROM approvals WHERE session_id = ?1",
+            params![session_id],
+        )
+        .map_err(db_err)?;
         let affected = tx
             .execute("DELETE FROM sessions WHERE id = ?1", params![session_id])
             .map_err(db_err)?;
@@ -990,7 +1006,12 @@ impl HermesStateStore {
                     total_cost_usd = total_cost_usd + ?3
                 WHERE id = ?4
                 "#,
-                params![input_tokens.max(0), output_tokens.max(0), cost_usd.max(0.0), session_id],
+                params![
+                    input_tokens.max(0),
+                    output_tokens.max(0),
+                    cost_usd.max(0.0),
+                    session_id
+                ],
             )
             .map_err(db_err)?;
         if affected == 0 {
@@ -1253,7 +1274,11 @@ impl HermesStateStore {
         Ok(record)
     }
 
-    pub fn get_messages(&self, session_id: &str, limit: Option<usize>) -> Result<Vec<MessageRecord>> {
+    pub fn get_messages(
+        &self,
+        session_id: &str,
+        limit: Option<usize>,
+    ) -> Result<Vec<MessageRecord>> {
         let conn = self.conn.lock();
         if let Some(lim) = limit {
             let mut stmt = conn
@@ -1276,7 +1301,8 @@ impl HermesStateStore {
             let rows = stmt
                 .query_map(params![session_id, lim as i64], Self::row_to_message)
                 .map_err(db_err)?;
-            rows.collect::<std::result::Result<Vec<_>, _>>().map_err(db_err)
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(db_err)
         } else {
             let mut stmt = conn
                 .prepare(
@@ -1292,7 +1318,8 @@ impl HermesStateStore {
             let rows = stmt
                 .query_map(params![session_id], Self::row_to_message)
                 .map_err(db_err)?;
-            rows.collect::<std::result::Result<Vec<_>, _>>().map_err(db_err)
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(db_err)
         }
     }
 
@@ -1317,7 +1344,8 @@ impl HermesStateStore {
         let rows = stmt
             .query_map(params![session_id, from_seq, to_seq], Self::row_to_message)
             .map_err(db_err)?;
-        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(db_err)
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(db_err)
     }
 
     /// Atomically replaces all messages in a session (e.g., after `/compress` compaction).
@@ -1344,8 +1372,11 @@ impl HermesStateStore {
             )));
         }
 
-        tx.execute("DELETE FROM messages WHERE session_id = ?1", params![session_id])
-            .map_err(db_err)?;
+        tx.execute(
+            "DELETE FROM messages WHERE session_id = ?1",
+            params![session_id],
+        )
+        .map_err(db_err)?;
 
         let mut inserted = Vec::with_capacity(messages.len());
         for (idx, req) in messages.into_iter().enumerate() {
@@ -1526,8 +1557,8 @@ impl HermesStateStore {
     /// Lists direct child branches and sibling branches related to `session_id`.
     pub fn list_branches(&self, session_id: &str) -> Result<Vec<SessionRecord>> {
         let conn = self.conn.lock();
-        let parent_id = Self::get_session_conn(&conn, session_id)?
-            .and_then(|s| s.parent_session_id);
+        let parent_id =
+            Self::get_session_conn(&conn, session_id)?.and_then(|s| s.parent_session_id);
         let root_id = parent_id.unwrap_or_else(|| session_id.to_string());
         let mut stmt = conn
             .prepare(
@@ -1545,7 +1576,8 @@ impl HermesStateStore {
         let rows = stmt
             .query_map(params![root_id, session_id], Self::row_to_session)
             .map_err(db_err)?;
-        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(db_err)
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(db_err)
     }
 
     /// Implements `/undo`: rolls back the last user message and every trailing assistant/tool message.
@@ -1740,7 +1772,8 @@ impl HermesStateStore {
                 })
             })
             .map_err(db_err)?;
-        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(db_err)
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(db_err)
     }
 
     fn run_like_fallback_search(
@@ -1785,7 +1818,8 @@ impl HermesStateStore {
                 })
             })
             .map_err(db_err)?;
-        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(db_err)
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(db_err)
     }
 
     // =========================================================================
@@ -1888,7 +1922,13 @@ impl HermesStateStore {
             f64,
         ) = conn
             .query_row(&summary_sql, params_from_iter(params_vec.clone()), |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
             })
             .map_err(db_err)?;
 
@@ -1953,9 +1993,8 @@ impl HermesStateStore {
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(db_err)?;
 
-        let recent_sql = format!(
-            "SELECT id FROM sessions {where_clause} ORDER BY started_at DESC LIMIT 10"
-        );
+        let recent_sql =
+            format!("SELECT id FROM sessions {where_clause} ORDER BY started_at DESC LIMIT 10");
         let mut recent_stmt = conn.prepare(&recent_sql).map_err(db_err)?;
         let recent_session_ids = recent_stmt
             .query_map(params_from_iter(params_vec), |row| row.get(0))
@@ -1989,10 +2028,14 @@ impl HermesStateStore {
 
     pub fn create_cron_job(&self, req: CreateCronJobRequest) -> Result<CronJobRecord> {
         if req.name.trim().is_empty() {
-            return Err(TelegramError::Validation("Cron job name cannot be empty".into()));
+            return Err(TelegramError::Validation(
+                "Cron job name cannot be empty".into(),
+            ));
         }
         if req.schedule.trim().is_empty() {
-            return Err(TelegramError::Validation("Cron job schedule cannot be empty".into()));
+            return Err(TelegramError::Validation(
+                "Cron job schedule cannot be empty".into(),
+            ));
         }
         let id = req
             .id
@@ -2047,7 +2090,8 @@ impl HermesStateStore {
         };
         let mut stmt = conn.prepare(sql).map_err(db_err)?;
         let rows = stmt.query_map([], Self::row_to_cron_job).map_err(db_err)?;
-        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(db_err)
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(db_err)
     }
 
     pub fn update_cron_job(&self, job_id: &str, patch: CronJobPatch) -> Result<CronJobRecord> {
@@ -2125,8 +2169,11 @@ impl HermesStateStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_err)?;
-        tx.execute("DELETE FROM cron_history WHERE job_id = ?1", params![job_id])
-            .map_err(db_err)?;
+        tx.execute(
+            "DELETE FROM cron_history WHERE job_id = ?1",
+            params![job_id],
+        )
+        .map_err(db_err)?;
         let affected = tx
             .execute("DELETE FROM cron_jobs WHERE id = ?1", params![job_id])
             .map_err(db_err)?;
@@ -2151,7 +2198,8 @@ impl HermesStateStore {
         let rows = stmt
             .query_map(params![current_ms], Self::row_to_cron_job)
             .map_err(db_err)?;
-        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(db_err)
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(db_err)
     }
 
     pub fn record_cron_run(&self, req: RecordCronRunRequest) -> Result<CronHistoryRecord> {
@@ -2238,7 +2286,8 @@ impl HermesStateStore {
                 })
             })
             .map_err(db_err)?;
-        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(db_err)
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(db_err)
     }
 
     fn get_cron_job_conn(conn: &Connection, job_id: &str) -> Result<Option<CronJobRecord>> {
@@ -2356,7 +2405,8 @@ impl HermesStateStore {
         let rows = stmt
             .query_map(params_from_iter(params_vec), Self::row_to_approval)
             .map_err(db_err)?;
-        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(db_err)
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(db_err)
     }
 
     pub fn decide_approval(
@@ -2483,7 +2533,8 @@ impl HermesStateStore {
             let rows = stmt
                 .query_map(params![session_id, turn], Self::row_to_checkpoint)
                 .map_err(db_err)?;
-            rows.collect::<std::result::Result<Vec<_>, _>>().map_err(db_err)
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(db_err)
         } else {
             let mut stmt = conn
                 .prepare(
@@ -2498,7 +2549,8 @@ impl HermesStateStore {
             let rows = stmt
                 .query_map(params![session_id], Self::row_to_checkpoint)
                 .map_err(db_err)?;
-            rows.collect::<std::result::Result<Vec<_>, _>>().map_err(db_err)
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(db_err)
         }
     }
 
@@ -2543,7 +2595,9 @@ impl HermesStateStore {
         columns: Option<Vec<String>>,
     ) -> Result<KanbanBoardRecord> {
         if name.trim().is_empty() {
-            return Err(TelegramError::Validation("Board name cannot be empty".into()));
+            return Err(TelegramError::Validation(
+                "Board name cannot be empty".into(),
+            ));
         }
         let cols = columns.unwrap_or_else(|| {
             vec![
@@ -2596,12 +2650,15 @@ impl HermesStateStore {
         let rows = stmt
             .query_map([], Self::row_to_kanban_board)
             .map_err(db_err)?;
-        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(db_err)
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(db_err)
     }
 
     pub fn create_kanban_card(&self, req: CreateKanbanCardRequest) -> Result<KanbanCardRecord> {
         if req.title.trim().is_empty() {
-            return Err(TelegramError::Validation("Card title cannot be empty".into()));
+            return Err(TelegramError::Validation(
+                "Card title cannot be empty".into(),
+            ));
         }
         let mut conn = self.conn.lock();
         let tx = conn
@@ -2786,9 +2843,9 @@ impl HermesStateStore {
         let next_pos = match position {
             Some(p) => p,
             None => {
-                let card = self
-                    .get_kanban_card(card_id)?
-                    .ok_or_else(|| TelegramError::NotFound(format!("Kanban card '{card_id}' not found")))?;
+                let card = self.get_kanban_card(card_id)?.ok_or_else(|| {
+                    TelegramError::NotFound(format!("Kanban card '{card_id}' not found"))
+                })?;
                 let conn = self.conn.lock();
                 conn.query_row(
                     "SELECT COALESCE(MAX(position), -1) + 1 FROM kanban_cards WHERE board_id = ?1 AND column_name = ?2",
@@ -2840,11 +2897,7 @@ impl HermesStateStore {
         )
     }
 
-    pub fn add_kanban_checklist_item(
-        &self,
-        card_id: &str,
-        text: &str,
-    ) -> Result<KanbanCardRecord> {
+    pub fn add_kanban_checklist_item(&self, card_id: &str, text: &str) -> Result<KanbanCardRecord> {
         let mut card = self
             .get_kanban_card(card_id)?
             .ok_or_else(|| TelegramError::NotFound(format!("Kanban card '{card_id}' not found")))?;
@@ -2906,7 +2959,8 @@ impl HermesStateStore {
             let rows = stmt
                 .query_map(params![board_id, col], Self::row_to_kanban_card)
                 .map_err(db_err)?;
-            rows.collect::<std::result::Result<Vec<_>, _>>().map_err(db_err)
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(db_err)
         } else {
             let mut stmt = conn
                 .prepare(
@@ -2922,7 +2976,8 @@ impl HermesStateStore {
             let rows = stmt
                 .query_map(params![board_id], Self::row_to_kanban_card)
                 .map_err(db_err)?;
-            rows.collect::<std::result::Result<Vec<_>, _>>().map_err(db_err)
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(db_err)
         }
     }
 
@@ -2959,7 +3014,8 @@ impl HermesStateStore {
         let rows = stmt
             .query_map(params_from_iter(params_vec), Self::row_to_kanban_card)
             .map_err(db_err)?;
-        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(db_err)
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(db_err)
     }
 
     fn get_kanban_card_conn(conn: &Connection, card_id: &str) -> Result<Option<KanbanCardRecord>> {
@@ -3058,11 +3114,8 @@ impl HermesStateStore {
         let rows = stmt
             .query_map(params![namespace], |row| Ok((row.get(0)?, row.get(1)?)))
             .map_err(db_err)?;
-        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(db_err)
-    }
-
-    pub fn kv_map(&self, namespace: &str) -> Result<HashMap<String, String>> {
-        Ok(self.kv_list(namespace)?.into_iter().collect())
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(db_err)
     }
 }
 
@@ -3124,9 +3177,9 @@ pub(crate) fn build_highlighted_snippet(content: &str, query: &str, max_chars: u
     let lower_content = content.to_lowercase();
     let lower_query = trimmed_q.to_lowercase();
 
-    let match_char_idx = lower_content.find(&lower_query).map(|byte_idx| {
-        lower_content[..byte_idx].chars().count()
-    });
+    let match_char_idx = lower_content
+        .find(&lower_query)
+        .map(|byte_idx| lower_content[..byte_idx].chars().count());
 
     let q_char_len = trimmed_q.chars().count();
     let center = match_char_idx.unwrap_or(0);
@@ -3151,7 +3204,8 @@ pub(crate) fn build_highlighted_snippet(content: &str, query: &str, max_chars: u
     if lower_excerpt.len() == excerpt.len() && lower_query.len() == trimmed_q.len() {
         if let Some(pos) = lower_excerpt.find(&lower_query) {
             let end_byte = pos + trimmed_q.len();
-            if excerpt.is_char_boundary(pos) && excerpt.is_char_boundary(end_byte) && q_char_len > 0 {
+            if excerpt.is_char_boundary(pos) && excerpt.is_char_boundary(end_byte) && q_char_len > 0
+            {
                 let mut highlighted = String::with_capacity(excerpt.len() + 4);
                 highlighted.push_str(&excerpt[..pos]);
                 highlighted.push_str("**");

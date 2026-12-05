@@ -12,10 +12,10 @@
 //! - 1-click **"Switch model"** recommendation CTA picking the healthiest available model.
 
 use crate::i18n::tr_str;
-use crate::theme::assets::{tg_icon_rgba, IconName};
+use crate::theme::assets::{IconName, tg_icon_rgba};
 use crate::theme::palette::{TdesktopThemeMode, TdesktopThemePalette};
 use crate::views::app_shell::provider_usage_poller::parse_opencode_go_usage_json;
-use crate::views::openbot::shell_state::{format_usage_reset_in, UsageRingMetric, UsageTone};
+use crate::views::openbot::shell_state::{UsageRingMetric, UsageTone, format_usage_reset_in};
 use crate::views::settings::sections::settings_billing::format_usd_micros;
 use fabushi_subscription::catalog::model_catalog;
 use gpui::*;
@@ -146,11 +146,7 @@ impl UsageDialogView {
         self.language_id = language_id.into();
     }
 
-    pub fn set_active_model(
-        &mut self,
-        provider_id: Option<String>,
-        model_id: Option<String>,
-    ) {
+    pub fn set_active_model(&mut self, provider_id: Option<String>, model_id: Option<String>) {
         self.active_provider_id = provider_id;
         self.active_model_id = model_id;
     }
@@ -244,10 +240,7 @@ impl UsageDialogView {
     pub fn all_models_exhausted(&self) -> bool {
         let has_go = self.limits.as_ref().and_then(|l| l.go.as_ref()).is_some();
         let has_rings = !self.provider_rings.is_empty();
-        let has_budgets = self
-            .limits
-            .as_ref()
-            .is_some_and(|l| !l.budgets.is_empty());
+        let has_budgets = self.limits.as_ref().is_some_and(|l| !l.budgets.is_empty());
 
         if !has_go && !has_rings && !has_budgets {
             return false;
@@ -434,7 +427,12 @@ impl UsageDialogView {
                 } else {
                     format!("Resets in {countdown}")
                 };
-                self.render_progress_track(label, &reset_sub, win.percent, is_go_window_exhausted(win))
+                self.render_progress_track(
+                    label,
+                    &reset_sub,
+                    win.percent,
+                    is_go_window_exhausted(win),
+                )
             }))
             .into_any_element()
     }
@@ -510,24 +508,28 @@ impl UsageDialogView {
                     Some(acct) => format!("{} ({acct})", ring.label),
                     None => ring.label.clone(),
                 };
-                let windows_el = div().flex().flex_col().gap(px(6.0)).children(
-                    ring.windows.iter().map(|w| {
-                        let win_label = if is_zh { &w.label_zh } else { &w.label_en };
-                        let reset = w
-                            .resets_at_unix_sec
-                            .and_then(|ts| format_usage_reset_in(ts, now_unix_sec, is_zh))
-                            .unwrap_or_else(|| {
-                                tr_str(&self.language_id, "实时", "Live").to_string()
-                            });
-                        let exhausted = w.used_percent >= 100.0 || w.tone() == UsageTone::Critical && w.remaining_percent <= 0.0;
-                        self.render_progress_track(
-                            &format!("{header} · {win_label}"),
-                            &reset,
-                            f64::from(w.used_percent),
-                            exhausted,
-                        )
-                    }),
-                );
+                let windows_el =
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .children(ring.windows.iter().map(|w| {
+                            let win_label = if is_zh { &w.label_zh } else { &w.label_en };
+                            let reset = w
+                                .resets_at_unix_sec
+                                .and_then(|ts| format_usage_reset_in(ts, now_unix_sec, is_zh))
+                                .unwrap_or_else(|| {
+                                    tr_str(&self.language_id, "实时", "Live").to_string()
+                                });
+                            let exhausted = w.used_percent >= 100.0
+                                || w.tone() == UsageTone::Critical && w.remaining_percent <= 0.0;
+                            self.render_progress_track(
+                                &format!("{header} · {win_label}"),
+                                &reset,
+                                f64::from(w.used_percent),
+                                exhausted,
+                            )
+                        }));
                 windows_el
             }))
             .into_any_element()

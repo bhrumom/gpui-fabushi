@@ -13,13 +13,13 @@ use crate::theme::palette::{TdesktopThemeMode, TdesktopThemePalette};
 use crate::views::openbot::agent_studio::{
     GlobalSearchResultItem, GlobalSearchSectionKind, GlobalSearchState, GlobalSearchTab,
 };
-use serde::{Deserialize, Serialize};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use opencode_core::{
     CommandEntry, CommandMatch, CommandRegistry, CompiledOverlayStack, DialogSize, EscapeBand,
     HostOs, KeyBand, KeyBind, Keymap, OverlaySpec, OverlayStack, VisualLayer, fuzzy_score,
 };
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Delay in milliseconds before holding `Mod` (`Cmd` / `Ctrl`) reveals `1..=9` tab hints.
@@ -241,13 +241,27 @@ impl ModHoldTabHintState {
 /// Action emitted when the user activates an entry or closes [`UnifiedCommandPalette`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommandPaletteAction {
-    ExecuteCommand { id: String, slash_alias: Option<String> },
-    OpenSession { session_id: String, archived: bool },
-    QuickOpenFile { path: String },
-    OpenProviderConnect { provider_id: Option<String> },
-    OpenBilling { target: String },
+    ExecuteCommand {
+        id: String,
+        slash_alias: Option<String>,
+    },
+    OpenSession {
+        session_id: String,
+        archived: bool,
+    },
+    QuickOpenFile {
+        path: String,
+    },
+    OpenProviderConnect {
+        provider_id: Option<String>,
+    },
+    OpenBilling {
+        target: String,
+    },
     OpenUsageDialog,
-    OpenSettings { query: Option<String> },
+    OpenSettings {
+        query: Option<String>,
+    },
     ToggleAutoAccept,
     Close,
 }
@@ -346,7 +360,15 @@ impl CommandPaletteState {
     pub fn new(host_os: HostOs) -> Self {
         let keymap = Keymap::for_os(host_os);
         let mut registry = CommandRegistry::new();
-        let builtins: [(&str, &str, Option<&str>, &str, i32, Option<KeyBind>, &[&str]); 12] = [
+        let builtins: [(
+            &str,
+            &str,
+            Option<&str>,
+            &str,
+            i32,
+            Option<KeyBind>,
+            &[&str],
+        ); 12] = [
             (
                 "cmd:new_session",
                 "New Fabushi Session",
@@ -408,7 +430,15 @@ impl CommandPaletteState {
                 "providers",
                 1000,
                 Some(KeyBind::ConnectProvider),
-                &["provider", "fabushi", "claude", "chatgpt", "copilot", "oauth", "服务商"],
+                &[
+                    "provider",
+                    "fabushi",
+                    "claude",
+                    "chatgpt",
+                    "copilot",
+                    "oauth",
+                    "服务商",
+                ],
             ),
             (
                 "provider:fabushi_cloud",
@@ -426,7 +456,9 @@ impl CommandPaletteState {
                 "billing",
                 2000,
                 None,
-                &["billing", "plan", "credits", "invoices", "topup", "账单", "订阅", "充值"],
+                &[
+                    "billing", "plan", "credits", "invoices", "topup", "账单", "订阅", "充值",
+                ],
             ),
             (
                 "billing:usage",
@@ -610,7 +642,10 @@ impl CommandPaletteState {
 
     /// Resolves any unified palette entry back into a [`GlobalSearchResultItem`] for root
     /// `AppShell` navigation (preserving original synced chat/message/file payloads losslessly).
-    pub fn resolve_global_search_item_for_entry(&self, entry: &CommandEntry) -> GlobalSearchResultItem {
+    pub fn resolve_global_search_item_for_entry(
+        &self,
+        entry: &CommandEntry,
+    ) -> GlobalSearchResultItem {
         if let Some(orig) = self.global_items_by_id.get(&entry.id) {
             return orig.clone();
         }
@@ -628,21 +663,32 @@ impl CommandPaletteState {
             }
         }
         let (mapped_id, section) = match entry.id.as_str() {
-            "cmd:new_session" => ("action:new_agent".to_string(), GlobalSearchSectionKind::Actions),
-            "cmd:settings" => ("setting:main".to_string(), GlobalSearchSectionKind::Settings),
-            "provider:connect" | "provider:fabushi_cloud" => {
-                ("setting:ai_providers".to_string(), GlobalSearchSectionKind::Settings)
-            }
-            id if id.starts_with("billing:") => {
-                ("setting:main".to_string(), GlobalSearchSectionKind::Settings)
-            }
+            "cmd:new_session" => (
+                "action:new_agent".to_string(),
+                GlobalSearchSectionKind::Actions,
+            ),
+            "cmd:settings" => (
+                "setting:main".to_string(),
+                GlobalSearchSectionKind::Settings,
+            ),
+            "provider:connect" | "provider:fabushi_cloud" => (
+                "setting:ai_providers".to_string(),
+                GlobalSearchSectionKind::Settings,
+            ),
+            id if id.starts_with("billing:") => (
+                "setting:main".to_string(),
+                GlobalSearchSectionKind::Settings,
+            ),
             other => (other.to_string(), GlobalSearchSectionKind::Actions),
         };
         GlobalSearchResultItem {
             id: mapped_id,
             section,
             title: entry.title.clone(),
-            subtitle: entry.slash_alias.clone().unwrap_or_else(|| entry.category.clone()),
+            subtitle: entry
+                .slash_alias
+                .clone()
+                .unwrap_or_else(|| entry.category.clone()),
             badge: None,
             avatar_seed: None,
             shortcut_hint: entry.shortcut_hint.clone(),
@@ -984,12 +1030,7 @@ impl UnifiedCommandPalette {
         cx.notify();
     }
 
-    pub fn handle_palette_key(
-        &mut self,
-        key: &str,
-        shift: bool,
-        cx: &mut Context<Self>,
-    ) -> bool {
+    pub fn handle_palette_key(&mut self, key: &str, shift: bool, cx: &mut Context<Self>) -> bool {
         if let Some(action) = self.state.handle_key_input(key, shift) {
             cx.emit(action);
             cx.notify();

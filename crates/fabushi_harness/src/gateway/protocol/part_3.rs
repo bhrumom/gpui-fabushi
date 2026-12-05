@@ -54,7 +54,9 @@ pub struct UnifiedStreamChunk {
 }
 
 /// Extracts inline base64 images from OpenAI Chat / Responses `content` arrays (`image_url` / `input_image`).
-pub(super) fn extract_images_from_content_value(content: Option<&Value>) -> Vec<UnifiedImageAttachment> {
+pub(super) fn extract_images_from_content_value(
+    content: Option<&Value>,
+) -> Vec<UnifiedImageAttachment> {
     let mut out = Vec::new();
     let Some(arr) = content.and_then(Value::as_array) else {
         return out;
@@ -185,11 +187,7 @@ pub fn sanitize_unified_messages(messages: &[UnifiedMessage]) -> Vec<UnifiedMess
                             .as_deref()
                             .map(str::trim)
                             .unwrap_or("");
-                        let tname = messages[j]
-                            .name
-                            .as_deref()
-                            .map(str::trim)
-                            .unwrap_or("");
+                        let tname = messages[j].name.as_deref().map(str::trim).unwrap_or("");
                         let matched_slot = if !tid.is_empty() {
                             slots.iter().position(|s| {
                                 s.matched_idx.is_none()
@@ -243,9 +241,10 @@ pub fn sanitize_unified_messages(messages: &[UnifiedMessage]) -> Vec<UnifiedMess
                                     .map(str::trim)
                                     .unwrap_or("");
                                 if !tid.is_empty() && !shadowed_ids.contains(tid) {
-                                    if let Some(slot_idx) = slots.iter().position(|s| {
-                                        s.matched_idx.is_none() && s.orig_id == tid
-                                    }) {
+                                    if let Some(slot_idx) = slots
+                                        .iter()
+                                        .position(|s| s.matched_idx.is_none() && s.orig_id == tid)
+                                    {
                                         slots[slot_idx].matched_idx = Some(k);
                                         consumed_tool_indices.insert(k);
                                     }
@@ -645,4 +644,3 @@ pub fn unified_to_anthropic_request_json(req: &UnifiedRequest) -> Value {
     }
     body
 }
-

@@ -112,94 +112,96 @@ impl Render for InfoProfileTabPollsProfileTabsAdapters {
             .bg(rgb(0xF5F7FA))
             .p(px(12.0))
             .gap(px(12.0))
-            .child(
-                if is_empty {
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .h(px(160.0))
-                        .text_sm()
-                        .text_color(rgb(0x707579))
-                        .child("No polls found in this channel")
-                } else {
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(10.0))
-                        .children(self.polls.iter().map(|poll| {
-                            div()
-                                .flex()
-                                .flex_col()
-                                .bg(rgb(0xFFFFFF))
-                                .rounded_md()
-                                .p(px(12.0))
-                                .gap(px(8.0))
-                                .border_1()
-                                .border_color(rgb(0xE6E8EB))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(
-                                            div()
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_sm()
-                                                .text_color(rgb(0x222222))
-                                                .child(poll.question.clone())
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(if poll.is_closed { rgb(0xE05353) } else { rgb(0x2AABEE) })
-                                                .child(if poll.is_closed { "Closed" } else { "Open" })
-                                        )
-                                )
-                                .child(
+            .child(if is_empty {
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .h(px(160.0))
+                    .text_sm()
+                    .text_color(rgb(0x707579))
+                    .child("No polls found in this channel")
+            } else {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .children(self.polls.iter().map(|poll| {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .bg(rgb(0xFFFFFF))
+                            .rounded_md()
+                            .p(px(12.0))
+                            .gap(px(8.0))
+                            .border_1()
+                            .border_color(rgb(0xE6E8EB))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_sm()
+                                            .text_color(rgb(0x222222))
+                                            .child(poll.question.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(if poll.is_closed {
+                                                rgb(0xE05353)
+                                            } else {
+                                                rgb(0x2AABEE)
+                                            })
+                                            .child(if poll.is_closed { "Closed" } else { "Open" }),
+                                    ),
+                            )
+                            .child(div().flex().flex_col().gap(px(6.0)).children(
+                                poll.options.iter().map(|opt| {
                                     div()
                                         .flex()
                                         .flex_col()
-                                        .gap(px(6.0))
-                                        .children(poll.options.iter().map(|opt| {
+                                        .gap(px(2.0))
+                                        .child(
                                             div()
                                                 .flex()
-                                                .flex_col()
-                                                .gap(px(2.0))
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .flex_row()
-                                                        .justify_between()
-                                                        .text_xs()
-                                                        .text_color(rgb(0x333333))
-                                                        .child(opt.text.clone())
-                                                        .child(format!("{:.1}%", opt.vote_percentage))
-                                                )
-                                                .child(
-                                                    div()
-                                                        .w_full()
-                                                        .h(px(4.0))
-                                                        .rounded_full()
-                                                        .bg(rgb(0xE6E8EB))
-                                                        .child(
-                                                            div()
-                                                                .h_full()
-                                                                .rounded_full()
-                                                                .bg(if opt.is_chosen { rgb(0x2AABEE) } else { rgb(0x708499) })
-                                                        )
-                                                )
-                                        }))
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(rgb(0x707579))
-                                        .child(format!("{} votes • {}", poll.total_votes, if poll.is_anonymous { "Anonymous" } else { "Public" }))
-                                )
-                        }))
-                }
-            )
+                                                .flex_row()
+                                                .justify_between()
+                                                .text_xs()
+                                                .text_color(rgb(0x333333))
+                                                .child(opt.text.clone())
+                                                .child(format!("{:.1}%", opt.vote_percentage)),
+                                        )
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .h(px(4.0))
+                                                .rounded_full()
+                                                .bg(rgb(0xE6E8EB))
+                                                .child(div().h_full().rounded_full().bg(
+                                                    if opt.is_chosen {
+                                                        rgb(0x2AABEE)
+                                                    } else {
+                                                        rgb(0x708499)
+                                                    },
+                                                )),
+                                        )
+                                }),
+                            ))
+                            .child(div().text_xs().text_color(rgb(0x707579)).child(format!(
+                                "{} votes • {}",
+                                poll.total_votes,
+                                if poll.is_anonymous {
+                                    "Anonymous"
+                                } else {
+                                    "Public"
+                                }
+                            )))
+                    }))
+            })
     }
 }

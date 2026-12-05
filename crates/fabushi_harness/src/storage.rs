@@ -20,8 +20,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-pub use crate::atomic_io::write_file_atomic;
 use crate::atomic_io::harden_sqlite_permissions;
+pub use crate::atomic_io::write_file_atomic;
 use crate::storage_pool::{
     WalReaderPool, configure_connection, prefix_range_upper_bound, run_migrations,
 };
@@ -217,7 +217,13 @@ impl FabushiStateDb {
                payload_json = excluded.payload_json,
                updated_at = excluded.updated_at",
         )?;
-        stmt.execute(params![task_id, session_id, status.as_str(), payload_json, now])?;
+        stmt.execute(params![
+            task_id,
+            session_id,
+            status.as_str(),
+            payload_json,
+            now
+        ])?;
         Ok(())
     }
 
@@ -272,9 +278,11 @@ impl FabushiStateDb {
                 "SELECT response_json FROM idempotency_receipts
                  WHERE caller_scope = ?1 AND request_id = ?2 AND status = 'committed'",
             )?;
-            stmt.query_row(params![scope, req_id], |row| row.get::<_, Option<String>>(0))
-                .optional()?
-                .flatten()
+            stmt.query_row(params![scope, req_id], |row| {
+                row.get::<_, Option<String>>(0)
+            })
+            .optional()?
+            .flatten()
         };
         if let Some(cached_json) = cached_opt {
             let value: T = serde_json::from_str(&cached_json)?;
@@ -351,9 +359,11 @@ impl FabushiStateDb {
                     "SELECT response_json FROM idempotency_receipts
                      WHERE caller_scope = ?1 AND request_id = ?2 AND status = 'committed'",
                 )?;
-                stmt.query_row(params![scope, req_id], |row| row.get::<_, Option<String>>(0))
-                    .optional()?
-                    .flatten()
+                stmt.query_row(params![scope, req_id], |row| {
+                    row.get::<_, Option<String>>(0)
+                })
+                .optional()?
+                .flatten()
             };
             if let Some(cached_json) = cached_opt {
                 let value: T = serde_json::from_str(&cached_json)?;
@@ -566,8 +576,8 @@ fn harden_permissions(db_path: &Path) -> Result<(), StorageError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Barrier;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn opens_with_wal_versioned_schema_and_0600_permissions() {
@@ -575,7 +585,10 @@ mod tests {
         let db_path = dir.path().join("fabushi_state.db");
         let db = FabushiStateDb::open(&db_path).expect("open db");
 
-        assert_eq!(db.schema_version().expect("version"), CURRENT_SCHEMA_VERSION);
+        assert_eq!(
+            db.schema_version().expect("version"),
+            CURRENT_SCHEMA_VERSION
+        );
         assert_eq!(
             db.journal_mode().expect("journal").to_ascii_lowercase(),
             "wal"
@@ -618,11 +631,17 @@ mod tests {
         assert_eq!(report.recovered_task_ids, vec!["task-1".to_string()]);
         assert_eq!(report.cleared_in_flight_receipts, 1);
 
-        let t1 = reopened.get_task("task-1").expect("get t1").expect("exists");
+        let t1 = reopened
+            .get_task("task-1")
+            .expect("get t1")
+            .expect("exists");
         assert_eq!(t1.status, TaskStatus::InterruptedRecovered);
         assert!(t1.recovery_note.is_some());
 
-        let t2 = reopened.get_task("task-2").expect("get t2").expect("exists");
+        let t2 = reopened
+            .get_task("task-2")
+            .expect("get t2")
+            .expect("exists");
         assert_eq!(t2.status, TaskStatus::Completed);
     }
 
@@ -683,9 +702,16 @@ mod tests {
         });
         assert!(fail.is_err());
         let ok = db
-            .execute_idempotent_tx("caller-1", "req-retry", |_| Ok("ok-after-retry".to_string()))
+            .execute_idempotent_tx(
+                "caller-1",
+                "req-retry",
+                |_| Ok("ok-after-retry".to_string()),
+            )
             .expect("retry succeeds");
-        assert_eq!(ok, IdempotentOutcome::Executed("ok-after-retry".to_string()));
+        assert_eq!(
+            ok,
+            IdempotentOutcome::Executed("ok-after-retry".to_string())
+        );
 
         // 3. Gated external op also executes strictly once across 8 concurrent threads.
         let gated_runs = Arc::new(AtomicUsize::new(0));

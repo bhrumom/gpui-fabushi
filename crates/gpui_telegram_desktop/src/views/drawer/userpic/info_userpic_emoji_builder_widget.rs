@@ -2,13 +2,12 @@
 //! Upstream: Telegram/SourceFiles/info/userpic/info_userpic_emoji_builder_widget.cpp
 //! Subsystem: info | Feature ID: TCG-N34 | Disposition: gpui_ui_1to1
 
-
-use gpui::*;
 use super::info_userpic_bubble_wrap::InfoUserpicBubbleWrapUserpic;
 use super::info_userpic_color_circle_button::InfoUserpicColorCircleButtonUserpic;
 use super::info_userpic_colors_editor::InfoUserpicColorsEditorUserpic;
 use super::info_userpic_emoji_builder_common::{EmojiBuilderResult, EmojiBuilderStartData};
 use super::info_userpic_emoji_builder_preview::InfoUserpicEmojiBuilderPreviewUserpic;
+use gpui::*;
 
 pub const K_PRESET_COLORS_COUNT: usize = 7;
 pub const K_TOTAL_PALETTE_BUTTONS: usize = 8; // 7 presets + 1 custom/special
@@ -136,20 +135,25 @@ impl Render for InfoUserpicEmojiBuilderWidgetUserpic {
             .p(px(16.0))
             .gap(px(12.0))
             .child(
-                div()
-                    .flex()
-                    .justify_center()
-                    .child(
-                        div()
-                            .w(px(100.0))
-                            .h(px(100.0))
-                            .rounded(radius)
-                            .bg(rgba(preview_color))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(div().text_xl().child(if self.preview.document_id.is_some() { "🎭" } else { "😀" })),
-                    ),
+                div().flex().justify_center().child(
+                    div()
+                        .w(px(100.0))
+                        .h(px(100.0))
+                        .rounded(radius)
+                        .bg(rgba(preview_color))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .text_xl()
+                                .child(if self.preview.document_id.is_some() {
+                                    "🎭"
+                                } else {
+                                    "😀"
+                                }),
+                        ),
+                ),
             )
             .child(
                 div()
@@ -186,14 +190,22 @@ impl Render for InfoUserpicEmojiBuilderWidgetUserpic {
                         div()
                             .text_xs()
                             .cursor_pointer()
-                            .text_color(if tab == SelectorTab::Emoji { rgb(0x5288c1) } else { rgb(0x707579) })
+                            .text_color(if tab == SelectorTab::Emoji {
+                                rgb(0x5288c1)
+                            } else {
+                                rgb(0x707579)
+                            })
                             .child("Emojis"),
                     )
                     .child(
                         div()
                             .text_xs()
                             .cursor_pointer()
-                            .text_color(if tab == SelectorTab::Stickers { rgb(0x5288c1) } else { rgb(0x707579) })
+                            .text_color(if tab == SelectorTab::Stickers {
+                                rgb(0x5288c1)
+                            } else {
+                                rgb(0x707579)
+                            })
                             .child("Stickers"),
                     ),
             )

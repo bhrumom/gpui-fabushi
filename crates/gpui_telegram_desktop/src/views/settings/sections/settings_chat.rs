@@ -1,5 +1,3 @@
-use gpui::*;
-use gpui::prelude::FluentBuilder;
 use crate::i18n::tr_str;
 use crate::theme::assets::IconName;
 use crate::theme::palette::{
@@ -10,6 +8,8 @@ use crate::views::settings::settings_theme_ui::{
     settings_static_row, settings_toggle_row,
 };
 use crate::views::theme::{ThemePresetMeta, ThemeRegistry, global_theme_registry};
+use gpui::prelude::FluentBuilder;
+use gpui::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChatThemePreset {
@@ -119,9 +119,19 @@ impl SettingsChatSections {
         self.palette = palette;
     }
 
-    pub fn set_language(&mut self, language_id: impl Into<String>) { self.language_id = language_id.into(); }
-    pub fn set_font_size(&mut self, size: u32) { self.font_size = size.clamp(12, 30); self.rebuild_palette(); self.chat_prefs_dirty = true; }
-    pub fn set_bubble_radius(&mut self, radius: u32) { self.bubble_radius = radius.clamp(2, 18); self.rebuild_palette(); self.chat_prefs_dirty = true; }
+    pub fn set_language(&mut self, language_id: impl Into<String>) {
+        self.language_id = language_id.into();
+    }
+    pub fn set_font_size(&mut self, size: u32) {
+        self.font_size = size.clamp(12, 30);
+        self.rebuild_palette();
+        self.chat_prefs_dirty = true;
+    }
+    pub fn set_bubble_radius(&mut self, radius: u32) {
+        self.bubble_radius = radius.clamp(2, 18);
+        self.rebuild_palette();
+        self.chat_prefs_dirty = true;
+    }
     pub fn set_theme_preset(&mut self, preset: ChatThemePreset) {
         self.theme_preset = preset;
         self.active_theme_preset_id =
@@ -138,7 +148,10 @@ impl SettingsChatSections {
         let preset = global_theme_registry().get_or_default(preset_id, prefer_dark);
         let ui_scale_pct = self.palette.ui_scale_pct;
         let pal = preset
-            .to_tdesktop_palette(self.font_size.clamp(12, 20), self.bubble_radius.clamp(2, 18))
+            .to_tdesktop_palette(
+                self.font_size.clamp(12, 20),
+                self.bubble_radius.clamp(2, 18),
+            )
             .with_wallpaper(&self.wallpaper_name)
             .with_ui_scale(ui_scale_pct)
             .with_blur_wallpaper(self.blur_wallpaper);
@@ -154,11 +167,29 @@ impl SettingsChatSections {
         global_theme_registry().list_builtin_meta()
     }
 
-    pub fn set_accent_color(&mut self, color: u32) { self.accent_color = color; self.rebuild_palette(); self.theme_dirty = true; }
-    pub fn set_wallpaper(&mut self, id: &str) { self.wallpaper_name = id.to_string(); self.palette = self.palette.clone().with_wallpaper(id); self.theme_dirty = true; }
-    pub fn toggle_send_on_enter(&mut self) { self.send_on_enter = !self.send_on_enter; self.chat_prefs_dirty = true; }
-    pub fn toggle_loop_animated_stickers(&mut self) { self.loop_animated_stickers = !self.loop_animated_stickers; self.chat_prefs_dirty = true; }
-    pub fn toggle_blur_wallpaper(&mut self) { self.blur_wallpaper = !self.blur_wallpaper; self.rebuild_palette(); self.chat_prefs_dirty = true; }
+    pub fn set_accent_color(&mut self, color: u32) {
+        self.accent_color = color;
+        self.rebuild_palette();
+        self.theme_dirty = true;
+    }
+    pub fn set_wallpaper(&mut self, id: &str) {
+        self.wallpaper_name = id.to_string();
+        self.palette = self.palette.clone().with_wallpaper(id);
+        self.theme_dirty = true;
+    }
+    pub fn toggle_send_on_enter(&mut self) {
+        self.send_on_enter = !self.send_on_enter;
+        self.chat_prefs_dirty = true;
+    }
+    pub fn toggle_loop_animated_stickers(&mut self) {
+        self.loop_animated_stickers = !self.loop_animated_stickers;
+        self.chat_prefs_dirty = true;
+    }
+    pub fn toggle_blur_wallpaper(&mut self) {
+        self.blur_wallpaper = !self.blur_wallpaper;
+        self.rebuild_palette();
+        self.chat_prefs_dirty = true;
+    }
 
     fn rebuild_palette(&mut self) {
         let ui_scale_pct = self.palette.ui_scale_pct;
@@ -177,7 +208,16 @@ impl SettingsChatSections {
     }
 
     pub fn take_theme_change(&mut self) -> Option<(TdesktopThemeMode, u32, String)> {
-        if self.theme_dirty { self.theme_dirty = false; Some((self.theme_preset.to_mode(), self.accent_color, self.wallpaper_name.clone())) } else { None }
+        if self.theme_dirty {
+            self.theme_dirty = false;
+            Some((
+                self.theme_preset.to_mode(),
+                self.accent_color,
+                self.wallpaper_name.clone(),
+            ))
+        } else {
+            None
+        }
     }
 
     pub fn take_chat_prefs_change(&mut self) -> Option<(u32, u32, bool, bool, bool, bool)> {
@@ -196,7 +236,9 @@ impl SettingsChatSections {
         }
     }
 
-    pub fn theme_name(&self) -> &'static str { self.theme_preset.to_mode().as_name() }
+    pub fn theme_name(&self) -> &'static str {
+        self.theme_preset.to_mode().as_name()
+    }
     pub fn theme_name_localized(&self, lang: &str) -> &'static str {
         match self.theme_preset {
             ChatThemePreset::Night => tr_str(lang, "夜间", "Night"),
@@ -208,7 +250,9 @@ impl SettingsChatSections {
 }
 
 impl Default for SettingsChatSections {
-    fn default() -> Self { Self::new() }
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 fn wallpaper_label_ink(bg_hex: u32) -> u32 {
@@ -220,14 +264,9 @@ fn wallpaper_label_ink(bg_hex: u32) -> u32 {
             ((s + 0.055) / 1.055).powf(2.4)
         }
     };
-    let lum = 0.2126 * linear(bg_hex >> 16)
-        + 0.7152 * linear(bg_hex >> 8)
-        + 0.0722 * linear(bg_hex);
-    if lum > 0.179 {
-        0x18222D
-    } else {
-        0xFFFFFF
-    }
+    let lum =
+        0.2126 * linear(bg_hex >> 16) + 0.7152 * linear(bg_hex >> 8) + 0.0722 * linear(bg_hex);
+    if lum > 0.179 { 0x18222D } else { 0xFFFFFF }
 }
 
 impl Render for SettingsChatSections {
@@ -237,7 +276,12 @@ impl Render for SettingsChatSections {
         let lang = self.language_id.clone();
         let rad = self.bubble_radius as f32;
         let hover_ctrl = ob.bg_control_hover();
-        let presets = [ChatThemePreset::Night, ChatThemePreset::Tinted, ChatThemePreset::Day, ChatThemePreset::Classic];
+        let presets = [
+            ChatThemePreset::Night,
+            ChatThemePreset::Tinted,
+            ChatThemePreset::Day,
+            ChatThemePreset::Classic,
+        ];
 
         let preview_box = div()
             .w_full()
@@ -258,7 +302,11 @@ impl Render for SettingsChatSections {
                         .bg(rgb(pal.msg_in_bg))
                         .text_color(rgb(pal.text_primary))
                         .text_size(px(pal.scaled_px(self.font_size as f32)))
-                        .child(tr_str(&lang, "早上好！新版界面简洁清爽了许多。", "Good morning! The new layout feels super clean.")),
+                        .child(tr_str(
+                            &lang,
+                            "早上好！新版界面简洁清爽了许多。",
+                            "Good morning! The new layout feels super clean.",
+                        )),
                 ),
             )
             .child(
@@ -270,7 +318,11 @@ impl Render for SettingsChatSections {
                         .bg(rgb(pal.msg_out_bg))
                         .text_color(rgb(pal.text_primary))
                         .text_size(px(pal.scaled_px(self.font_size as f32)))
-                        .child(tr_str(&lang, "原生丝滑，任何主题下都清晰易读。", "Native, crisp, and readable in every theme.")),
+                        .child(tr_str(
+                            &lang,
+                            "原生丝滑，任何主题下都清晰易读。",
+                            "Native, crisp, and readable in every theme.",
+                        )),
                 ),
             );
 
@@ -301,8 +353,16 @@ impl Render for SettingsChatSections {
                     .flex()
                     .items_center()
                     .text_size(px(12.0))
-                    .font_weight(if active { FontWeight::MEDIUM } else { FontWeight::NORMAL })
-                    .text_color(if active { ob.text_on_light() } else { ob.text_secondary() })
+                    .font_weight(if active {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if active {
+                        ob.text_on_light()
+                    } else {
+                        ob.text_secondary()
+                    })
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
@@ -325,7 +385,11 @@ impl Render for SettingsChatSections {
                     .rounded_full()
                     .bg(rgb(sw.hex))
                     .border_2()
-                    .border_color(if sel { ob.text_primary() } else { ob.border_hairline() })
+                    .border_color(if sel {
+                        ob.text_primary()
+                    } else {
+                        ob.border_hairline()
+                    })
                     .cursor_pointer()
                     .on_mouse_down(
                         MouseButton::Left,
@@ -339,41 +403,44 @@ impl Render for SettingsChatSections {
                     )
             }));
 
-        let wallpaper_strip = settings_card(pal)
-            .py(px(12.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .gap(px(6.0))
-                    .children(WALLPAPER_PRESETS.iter().map(|wp| {
-                        let sel = wp.id == self.wallpaper_name || wp.name == self.wallpaper_name;
-                        let label_ink = wallpaper_label_ink(wp.top_hex);
-                        div()
-                            .px(px(10.0))
-                            .py(px(6.0))
-                            .rounded(px(7.0))
-                            .bg(rgb(wp.top_hex))
-                            .border_1()
-                            .border_color(if sel { ob.text_primary() } else { ob.border_hairline() })
-                            .text_size(px(12.0))
-                            .font_weight(if sel { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-                            .text_color(rgb(label_ink))
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener({
-                                    let id = wp.id;
-                                    move |this, _, _, cx| {
-                                        this.set_wallpaper(id);
-                                        cx.notify();
-                                    }
-                                }),
-                            )
-                            .child(wp.name)
-                    })),
-            );
+        let wallpaper_strip = settings_card(pal).py(px(12.0)).child(
+            div().flex().flex_row().flex_wrap().gap(px(6.0)).children(
+                WALLPAPER_PRESETS.iter().map(|wp| {
+                    let sel = wp.id == self.wallpaper_name || wp.name == self.wallpaper_name;
+                    let label_ink = wallpaper_label_ink(wp.top_hex);
+                    div()
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(7.0))
+                        .bg(rgb(wp.top_hex))
+                        .border_1()
+                        .border_color(if sel {
+                            ob.text_primary()
+                        } else {
+                            ob.border_hairline()
+                        })
+                        .text_size(px(12.0))
+                        .font_weight(if sel {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(rgb(label_ink))
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener({
+                                let id = wp.id;
+                                move |this, _, _, cx| {
+                                    this.set_wallpaper(id);
+                                    cx.notify();
+                                }
+                            }),
+                        )
+                        .child(wp.name)
+                }),
+            ),
+        );
 
         let font_stepper = div()
             .flex()
@@ -503,105 +570,100 @@ impl Render for SettingsChatSections {
 
         let is_zh = lang.starts_with("zh");
         let active_preset_id = self.active_theme_preset_id.clone();
-        let registry_theme_strip = settings_card(pal)
-            .py(px(12.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .child(
+        let registry_theme_strip = settings_card(pal).py(px(12.0)).child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ob.text_primary())
+                                .child(tr_str(
+                                    &lang,
+                                    "发布士主题预设与高对比度",
+                                    "Fabushi Theme Presets & High Contrast",
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(ob.text_muted())
+                                .child(tr_str(&lang, "按需加载", "Lazy Registry")),
+                        ),
+                )
+                .child(div().flex().flex_row().flex_wrap().gap(px(6.0)).children(
+                    self.available_theme_presets().into_iter().map(|meta| {
+                        let sel = meta.id.eq_ignore_ascii_case(&active_preset_id);
+                        let preset_id = meta.id;
+                        let label = if is_zh { meta.name_zh } else { meta.name };
                         div()
+                            .id(SharedString::from(format!(
+                                "settings-theme-preset-{preset_id}"
+                            )))
+                            .cursor_pointer()
+                            .px(px(9.0))
+                            .py(px(5.0))
+                            .rounded(px(7.0))
+                            .bg(if sel {
+                                ob.surface_light()
+                            } else {
+                                ob.bg_control()
+                            })
+                            .border_1()
+                            .border_color(if sel {
+                                ob.text_primary()
+                            } else {
+                                ob.border_hairline()
+                            })
+                            .when(!sel, |el| el.hover(move |s| s.bg(hover_ctrl)))
                             .flex()
                             .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(ob.text_primary())
-                                    .child(tr_str(
-                                        &lang,
-                                        "发布士主题预设与高对比度",
-                                        "Fabushi Theme Presets & High Contrast",
-                                    )),
+                            .gap(px(5.0))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.set_registry_theme_preset(preset_id);
+                                    cx.notify();
+                                }),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.0))
-                                    .text_color(ob.text_muted())
-                                    .child(tr_str(&lang, "按需加载", "Lazy Registry")),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .gap(px(6.0))
-                            .children(self.available_theme_presets().into_iter().map(|meta| {
-                                let sel = meta.id.eq_ignore_ascii_case(&active_preset_id);
-                                let preset_id = meta.id;
-                                let label = if is_zh { meta.name_zh } else { meta.name };
-                                div()
-                                    .id(SharedString::from(format!("settings-theme-preset-{preset_id}")))
-                                    .cursor_pointer()
-                                    .px(px(9.0))
-                                    .py(px(5.0))
-                                    .rounded(px(7.0))
-                                    .bg(if sel {
-                                        ob.surface_light()
+                                    .text_size(px(11.5))
+                                    .font_weight(if sel {
+                                        FontWeight::SEMIBOLD
                                     } else {
-                                        ob.bg_control()
+                                        FontWeight::MEDIUM
                                     })
-                                    .border_1()
-                                    .border_color(if sel {
-                                        ob.text_primary()
+                                    .text_color(if sel {
+                                        ob.text_on_light()
                                     } else {
-                                        ob.border_hairline()
+                                        ob.text_secondary()
                                     })
-                                    .when(!sel, |el| el.hover(move |s| s.bg(hover_ctrl)))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.set_registry_theme_preset(preset_id);
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.5))
-                                            .font_weight(if sel {
-                                                FontWeight::SEMIBOLD
-                                            } else {
-                                                FontWeight::MEDIUM
-                                            })
-                                            .text_color(if sel {
-                                                ob.text_on_light()
-                                            } else {
-                                                ob.text_secondary()
-                                            })
-                                            .child(label),
-                                    )
-                                    .when(meta.high_contrast, |el| {
-                                        el.child(
-                                            div()
-                                                .px(px(4.0))
-                                                .py(px(1.0))
-                                                .rounded(px(4.0))
-                                                .bg(ob.bg_control_hover())
-                                                .text_size(px(9.5))
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(ob.text_primary())
-                                                .child("AAA"),
-                                        )
-                                    })
-                            })),
-                    ),
-            );
+                                    .child(label),
+                            )
+                            .when(meta.high_contrast, |el| {
+                                el.child(
+                                    div()
+                                        .px(px(4.0))
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .bg(ob.bg_control_hover())
+                                        .text_size(px(9.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(ob.text_primary())
+                                        .child("AAA"),
+                                )
+                            })
+                    }),
+                )),
+        );
 
         settings_container(pal)
             .child(preview_box)
@@ -618,13 +680,21 @@ impl Render for SettingsChatSections {
                         vec![
                             settings_static_row(
                                 tr_str(&lang, "主题", "Theme"),
-                                Some(tr_str(&lang, "选择浅色或深色配色方案。", "Choose light or dark color scheme.")),
+                                Some(tr_str(
+                                    &lang,
+                                    "选择浅色或深色配色方案。",
+                                    "Choose light or dark color scheme.",
+                                )),
                                 theme_segmented,
                                 pal,
                             ),
                             settings_static_row(
                                 tr_str(&lang, "强调色", "Accent color"),
-                                Some(tr_str(&lang, "用于聊天链接、气泡与高亮元素。", "Used for links, bubbles, and highlights.")),
+                                Some(tr_str(
+                                    &lang,
+                                    "用于聊天链接、气泡与高亮元素。",
+                                    "Used for links, bubbles, and highlights.",
+                                )),
                                 accent_row,
                                 pal,
                             ),
@@ -646,7 +716,11 @@ impl Render for SettingsChatSections {
                         vec![settings_toggle_row(
                             IconName::SunDay,
                             tr_str(&lang, "模糊背景", "Blur wallpaper"),
-                            Some(tr_str(&lang, "对聊天背景应用柔和毛玻璃模糊。", "Apply a subtle blur to the chat background.")),
+                            Some(tr_str(
+                                &lang,
+                                "对聊天背景应用柔和毛玻璃模糊。",
+                                "Apply a subtle blur to the chat background.",
+                            )),
                             self.blur_wallpaper,
                             pal,
                             |this| this.toggle_blur_wallpaper(),
@@ -676,7 +750,11 @@ impl Render for SettingsChatSections {
                         settings_toggle_row(
                             IconName::SendPlane,
                             tr_str(&lang, "按 Enter 发送消息", "Send with Enter"),
-                            Some(tr_str(&lang, "关闭后使用 ⌘Enter / Ctrl+Enter 发送。", "When off, use Cmd/Ctrl+Enter to send.")),
+                            Some(tr_str(
+                                &lang,
+                                "关闭后使用 ⌘Enter / Ctrl+Enter 发送。",
+                                "When off, use Cmd/Ctrl+Enter to send.",
+                            )),
                             self.send_on_enter,
                             pal,
                             |this| this.toggle_send_on_enter(),

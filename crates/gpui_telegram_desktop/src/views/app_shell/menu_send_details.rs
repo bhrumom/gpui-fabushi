@@ -262,13 +262,13 @@ impl Render for MenuSendDetails {
                     .font_weight(FontWeight::BOLD)
                     .text_sm()
                     .text_color(rgb(0xFFFFFF))
-                    .child("Send Options")
+                    .child("Send Options"),
             )
             .child(
                 div()
                     .text_xs()
                     .text_color(rgb(0x82868A))
-                    .child(format!("Mode: {}", send_type_desc))
+                    .child(format!("Mode: {}", send_type_desc)),
             )
             .children(self.details.scheduled_at.map(|ts| {
                 div()

@@ -2,7 +2,6 @@
 //! Upstream: Telegram/SourceFiles/info/userpic/info_userpic_emoji_builder_preview.cpp
 //! Subsystem: info | Feature ID: TCG-N34 | Disposition: gpui_ui_1to1
 
-
 use gpui::*;
 use std::f32::consts::SQRT_2;
 
@@ -91,7 +90,11 @@ impl Render for InfoUserpicEmojiBuilderPreviewUserpic {
         let frame = self.compute_frame_geometry();
         let primary_color = *self.colors.first().unwrap_or(&0x20e2cdff);
         let secondary_color = *self.colors.last().unwrap_or(&0x4d8dffff);
-        let radius = if self.is_forum { px(self.size * 0.28) } else { px(self.size / 2.0) };
+        let radius = if self.is_forum {
+            px(self.size * 0.28)
+        } else {
+            px(self.size / 2.0)
+        };
 
         div()
             .w(px(self.size))
@@ -109,12 +112,13 @@ impl Render for InfoUserpicEmojiBuilderPreviewUserpic {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(
-                        div()
-                            .text_xl()
-                            .text_color(rgb(0xffffff))
-                            .child(if self.document_id.is_some() { "🎭" } else { "😀" }),
-                    ),
+                    .child(div().text_xl().text_color(rgb(0xffffff)).child(
+                        if self.document_id.is_some() {
+                            "🎭"
+                        } else {
+                            "😀"
+                        },
+                    )),
             )
     }
 }

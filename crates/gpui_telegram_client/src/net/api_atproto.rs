@@ -8,15 +8,18 @@
 //! `ExpiredToken` session refresh.
 
 use crate::config::{ClientConfig, DEFAULT_SERVER_URL};
-use crate::net::api_community::{validate_and_normalize_actor_id, HEADER_COMMUNITY_ACTOR_ID};
+use crate::net::api_community::{HEADER_COMMUNITY_ACTOR_ID, validate_and_normalize_actor_id};
 use crate::net::http_client::{HttpClient, HttpClientError};
 use crate::net::http_helpers::percent_encode_rfc3986;
 use crate::net::proxy::open_tunneled_tcp;
 use atproto_core::cid::CidV1;
+use atproto_core::lexicon::XrpcErrorBody;
 use atproto_core::lexicon::app_bsky::actor::{
     GetPreferencesOutput, ProfileView, ProfileViewBasic, ProfileViewDetailed, PutPreferencesInput,
 };
-use atproto_core::lexicon::app_bsky::bookmark::{ CreateBookmarkInput, DeleteBookmarkInput, GetBookmarksOutput, };
+use atproto_core::lexicon::app_bsky::bookmark::{
+    CreateBookmarkInput, DeleteBookmarkInput, GetBookmarksOutput,
+};
 use atproto_core::lexicon::app_bsky::draft::{Draft, GetDraftsOutput};
 use atproto_core::lexicon::app_bsky::feed::{
     DescribeFeedGeneratorOutput, FeedViewPost, GeneratorView, GetFeedSkeletonOutput, PostView,
@@ -52,8 +55,8 @@ use atproto_core::lexicon::com_atproto::server::{
 };
 use atproto_core::lexicon::com_atproto::sync::{
     GetLatestCommitOutput, GetRepoStatusOutput, HostInfo, JetstreamEvent, JetstreamOptionsUpdate,
-    ListBlobsOutput, ListHostsOutput, ListReposOutput, RequestCrawlInput,
-    MAX_JETSTREAM_WANTED_COLLECTIONS, MAX_JETSTREAM_WANTED_DIDS,
+    ListBlobsOutput, ListHostsOutput, ListReposOutput, MAX_JETSTREAM_WANTED_COLLECTIONS,
+    MAX_JETSTREAM_WANTED_DIDS, RequestCrawlInput,
 };
 use atproto_core::lexicon::fabushi_bot::BotDeclaration;
 use atproto_core::lexicon::tools_ozone::moderation::{
@@ -64,7 +67,6 @@ use atproto_core::lexicon::tools_ozone::server::GetCapabilitiesOutput;
 use atproto_core::lexicon::tools_ozone::team::{
     AddMemberInput, DeleteMemberInput, ListMembersOutput, TeamMember, UpdateMemberInput,
 };
-use atproto_core::lexicon::XrpcErrorBody;
 use atproto_core::syntax::{
     AtIdentifier, AtUri, Datetime, Did, DidDocument, Handle, Nsid, NsidPattern, RecordKey, Tid,
 };
@@ -72,17 +74,19 @@ use base64::Engine as _;
 use futures::{SinkExt, StreamExt};
 use gpui_telegram_core::error::TelegramError;
 use parking_lot::RwLock;
-use reqwest::header::{HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use reqwest::Method;
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderName, HeaderValue};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::io::Read as _;
 use std::sync::Arc;
 use thiserror::Error;
 use tokio::net::TcpStream;
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
-use tokio_tungstenite::{client_async_tls_with_config, connect_async, MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream, client_async_tls_with_config, connect_async,
+};
 
 /// Default ATProto / Bluesky base URL, inheriting `DEFAULT_SERVER_URL` (`https://connect.ombhrum.com`).
 pub const DEFAULT_ATPROTO_BASE_URL: &str = DEFAULT_SERVER_URL;
@@ -108,13 +112,21 @@ pub const MAX_XRPC_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 pub enum AtProtoApiError {
     /// TCP connect refused, closed port, DNS failure, timeout, reset, TLS, or body read failure.
     #[error("ATProto transport error: {message}")]
-    Transport { message: String, is_timeout: bool, is_connect: bool, },
+    Transport {
+        message: String,
+        is_timeout: bool,
+        is_connect: bool,
+    },
     /// Legacy server lacking `/xrpc/*` routes (empty/HTML/non-ATProto 404).
     #[error("ATProto XRPC route not mounted on server (HTTP {status}): {message}")]
     UnmountedXrpcFallback { status: u16, message: String },
     /// Structured ATProto XRPC error (`{"error": "...", "message": "..."}`) or non-fallback HTTP error.
     #[error("ATProto XRPC error (HTTP {status} {error}): {message}")]
-    Xrpc { status: u16, error: String, message: String, },
+    Xrpc {
+        status: u16,
+        error: String,
+        message: String,
+    },
     /// Fail-closed proxy configuration error (MUST NOT fall back locally).
     #[error("ATProto proxy error: {0}")]
     Proxy(String),
@@ -134,7 +146,10 @@ impl AtProtoApiError {
     /// ALL structured XRPC errors (`400`/`401`/`403`/domain-`404`/`409`/`413`/`422`/`429`/`5xx`),
     /// proxy errors, validation rejections, serialization errors, and WS errors return `false`.
     pub fn should_fallback_to_local(&self) -> bool {
-        matches!(self, Self::Transport { .. } | Self::UnmountedXrpcFallback { .. })
+        matches!(
+            self,
+            Self::Transport { .. } | Self::UnmountedXrpcFallback { .. }
+        )
     }
 
     pub fn http_status(&self) -> Option<u16> {
@@ -145,10 +160,21 @@ impl AtProtoApiError {
         }
     }
 
-    pub fn is_timeout(&self) -> bool { matches!(self, Self::Transport { is_timeout: true, .. }) }
+    pub fn is_timeout(&self) -> bool {
+        matches!(
+            self,
+            Self::Transport {
+                is_timeout: true,
+                ..
+            }
+        )
+    }
 
     pub fn xrpc_error_code(&self) -> Option<&str> {
-        match self { Self::Xrpc { error, .. } => Some(error.as_str()), _ => None, }
+        match self {
+            Self::Xrpc { error, .. } => Some(error.as_str()),
+            _ => None,
+        }
     }
 
     pub fn is_expired_token(&self) -> bool {
@@ -171,8 +197,12 @@ impl From<AtProtoApiError> for TelegramError {
         match err {
             AtProtoApiError::Transport { message, .. } => TelegramError::Network(message),
             AtProtoApiError::Proxy(m) => TelegramError::Network(format!("Proxy error: {m}")),
-            AtProtoApiError::WebSocket(m) => TelegramError::Network(format!("WebSocket error: {m}")),
-            AtProtoApiError::UnmountedXrpcFallback { message, .. } => { TelegramError::NotFound(message) }
+            AtProtoApiError::WebSocket(m) => {
+                TelegramError::Network(format!("WebSocket error: {m}"))
+            }
+            AtProtoApiError::UnmountedXrpcFallback { message, .. } => {
+                TelegramError::NotFound(message)
+            }
             AtProtoApiError::Xrpc {
                 status: 401,
                 error,
@@ -214,23 +244,39 @@ pub struct AcceptLabelerSpec {
 }
 
 impl AcceptLabelerSpec {
-    pub fn new(did: Did, redact: bool) -> Self { Self { did, redact } }
+    pub fn new(did: Did, redact: bool) -> Self {
+        Self { did, redact }
+    }
 }
 
 /// Resolves the active ATProto base URL (explicit override -> server URL -> `DEFAULT_ATPROTO_BASE_URL`).
 pub fn resolve_atproto_base_url(override_url: Option<&str>, server_url: &str) -> String {
-    let raw = override_url.map(str::trim).filter(|s| !s.is_empty())
-        .or_else(|| { let trimmed = server_url.trim(); (!trimmed.is_empty()).then_some(trimmed) })
+    let raw = override_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let trimmed = server_url.trim();
+            (!trimmed.is_empty()).then_some(trimmed)
+        })
         .unwrap_or(DEFAULT_ATPROTO_BASE_URL);
     ClientConfig::normalize_url(raw)
 }
 
 /// Builds a validated ATProto image proxy URL: `{base_url}/img/{preset}/{did}/{cid}`.
-pub fn image_proxy_url(base_url: &str, preset: &str, did: &Did, cid: &CidV1) -> Result<String, AtProtoApiError> {
+pub fn image_proxy_url(
+    base_url: &str,
+    preset: &str,
+    did: &Did,
+    cid: &CidV1,
+) -> Result<String, AtProtoApiError> {
     if !matches!(
         preset,
         "avatar" | "avatar_thumbnail" | "banner" | "feed_thumbnail" | "feed_fullsize"
-    ) { return Err(AtProtoApiError::InvalidInput(format!("Unsupported image proxy preset '{preset}'"))); }
+    ) {
+        return Err(AtProtoApiError::InvalidInput(format!(
+            "Unsupported image proxy preset '{preset}'"
+        )));
+    }
     let normalized = resolve_atproto_base_url(None, base_url);
     Ok(format!(
         "{normalized}/img/{preset}/{}/{}",
@@ -240,10 +286,14 @@ pub fn image_proxy_url(base_url: &str, preset: &str, did: &Did, cid: &CidV1) -> 
 }
 
 /// Counts Unicode UAX #29 extended grapheme clusters in Bluesky post/profile text.
-pub fn count_bsky_graphemes(text: &str) -> usize { atproto_core::richtext::grapheme_len(text) }
+pub fn count_bsky_graphemes(text: &str) -> usize {
+    atproto_core::richtext::grapheme_len(text)
+}
 
 /// Extracts UTF-8 byte-offset Bluesky RichText facets (links, tags, resolved DID mentions).
-pub fn extract_bsky_facets(text: &str) -> Vec<Facet> { atproto_core::richtext::extract_facets(text) }
+pub fn extract_bsky_facets(text: &str) -> Vec<Facet> {
+    atproto_core::richtext::extract_facets(text)
+}
 
 /// Strictly validates an XRPC NSID client-side BEFORE issuing any HTTP request.
 /// Rejects path traversal (`..`), slashes, query/fragment delimiters, percent encoding,
@@ -251,9 +301,16 @@ pub fn extract_bsky_facets(text: &str) -> Vec<Facet> { atproto_core::richtext::e
 pub fn validate_xrpc_nsid(nsid: &str) -> Result<Nsid, AtProtoApiError> {
     if nsid.is_empty()
         || nsid.contains("..")
-        || nsid.bytes().any(|b| { b < 0x21 || b >= 0x7f || matches!(b, b'/' | b'\\' | b'?' | b'#' | b'%') })
-    { return Err(AtProtoApiError::InvalidInput(format!("Rejected unsafe or malformed XRPC NSID '{nsid}'"))); }
-    Nsid::parse(nsid).map_err(|e| AtProtoApiError::InvalidInput(format!("Invalid XRPC NSID '{nsid}': {e}")))
+        || nsid
+            .bytes()
+            .any(|b| b < 0x21 || b >= 0x7f || matches!(b, b'/' | b'\\' | b'?' | b'#' | b'%'))
+    {
+        return Err(AtProtoApiError::InvalidInput(format!(
+            "Rejected unsafe or malformed XRPC NSID '{nsid}'"
+        )));
+    }
+    Nsid::parse(nsid)
+        .map_err(|e| AtProtoApiError::InvalidInput(format!("Invalid XRPC NSID '{nsid}': {e}")))
 }
 
 /// Strictly validates an HTTP header value client-side, rejecting CRLF (`\r`/`\n`), NUL,
@@ -265,28 +322,43 @@ pub fn validate_xrpc_header_value(name: &str, raw: &str) -> Result<HeaderValue, 
         )));
     }
     let trimmed = raw.trim_matches(' ');
-    if trimmed.is_empty() { return Err(AtProtoApiError::InvalidInput(format!("Header '{name}' must not be empty"))); }
-    HeaderValue::from_str(trimmed).map_err(|e| {
-        AtProtoApiError::InvalidInput(format!("Invalid HTTP header '{name}': {e}"))
-    })
+    if trimmed.is_empty() {
+        return Err(AtProtoApiError::InvalidInput(format!(
+            "Header '{name}' must not be empty"
+        )));
+    }
+    HeaderValue::from_str(trimmed)
+        .map_err(|e| AtProtoApiError::InvalidInput(format!("Invalid HTTP header '{name}': {e}")))
 }
 
 /// Validates an `atproto-proxy` header (`<did>#<serviceId>`).
 pub fn validate_atproto_proxy(raw: &str) -> Result<String, AtProtoApiError> {
     let hv = validate_xrpc_header_value(HEADER_ATPROTO_PROXY, raw)?;
-    let s = hv.to_str().map_err(|_| AtProtoApiError::InvalidInput("Invalid atproto-proxy UTF-8".to_string()))?;
+    let s = hv
+        .to_str()
+        .map_err(|_| AtProtoApiError::InvalidInput("Invalid atproto-proxy UTF-8".to_string()))?;
     if s.bytes().any(|b| b.is_ascii_whitespace()) {
-        return Err(AtProtoApiError::InvalidInput("atproto-proxy must not contain whitespace".to_string(),));
+        return Err(AtProtoApiError::InvalidInput(
+            "atproto-proxy must not contain whitespace".to_string(),
+        ));
     }
     let (did_part, service_id) = s.split_once('#').ok_or_else(|| {
-        AtProtoApiError::InvalidInput("atproto-proxy must have format '<did>#<serviceId>'".to_string(),)
+        AtProtoApiError::InvalidInput(
+            "atproto-proxy must have format '<did>#<serviceId>'".to_string(),
+        )
     })?;
     Did::parse(did_part).map_err(|e| {
         AtProtoApiError::InvalidInput(format!("Invalid atproto-proxy DID '{did_part}': {e}"))
     })?;
     if service_id.is_empty()
-        || !service_id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-    { return Err(AtProtoApiError::InvalidInput(format!("Invalid atproto-proxy service fragment '{service_id}'"))); }
+        || !service_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return Err(AtProtoApiError::InvalidInput(format!(
+            "Invalid atproto-proxy service fragment '{service_id}'"
+        )));
+    }
     Ok(s.to_string())
 }
 
@@ -310,9 +382,15 @@ pub fn format_accept_labelers(labelers: &[AcceptLabelerSpec]) -> Result<String, 
 }
 
 /// Deterministic classifier separating legacy unmounted 404 routes from live ATProto XRPC errors.
-pub(crate) fn classify_xrpc_non_success(status: u16, content_type: Option<&str>, body: &str) -> AtProtoApiError {
+pub(crate) fn classify_xrpc_non_success(
+    status: u16,
+    content_type: Option<&str>,
+    body: &str,
+) -> AtProtoApiError {
     let trimmed = body.trim();
-    let is_html = content_type.map(|ct| ct.to_ascii_lowercase().starts_with("text/html")).unwrap_or(false)
+    let is_html = content_type
+        .map(|ct| ct.to_ascii_lowercase().starts_with("text/html"))
+        .unwrap_or(false)
         || trimmed.starts_with("<!DOCTYPE")
         || trimmed.starts_with("<html")
         || trimmed.starts_with("<HTML");
@@ -333,7 +411,9 @@ pub(crate) fn classify_xrpc_non_success(status: u16, content_type: Option<&str>,
             if code.is_empty() {
                 return AtProtoApiError::UnmountedXrpcFallback {
                     status: 404,
-                    message: xrpc_err.message.unwrap_or_else(|| "HTTP 404 empty error code".to_string()),
+                    message: xrpc_err
+                        .message
+                        .unwrap_or_else(|| "HTTP 404 empty error code".to_string()),
                 };
             }
             if matches!(
@@ -351,13 +431,24 @@ pub(crate) fn classify_xrpc_non_success(status: u16, content_type: Option<&str>,
                 message: xrpc_err.message.unwrap_or_else(|| code.to_string()),
             };
         }
-        return AtProtoApiError::UnmountedXrpcFallback { status: 404, message: trimmed.to_string(), };
+        return AtProtoApiError::UnmountedXrpcFallback {
+            status: 404,
+            message: trimmed.to_string(),
+        };
     }
 
     if let Ok(xrpc_err) = serde_json::from_str::<XrpcErrorBody>(trimmed) {
-        let code = if xrpc_err.error.trim().is_empty() { format!("HTTP_{status}") } else { xrpc_err.error };
+        let code = if xrpc_err.error.trim().is_empty() {
+            format!("HTTP_{status}")
+        } else {
+            xrpc_err.error
+        };
         let message = xrpc_err.message.unwrap_or_else(|| code.clone());
-        return AtProtoApiError::Xrpc { status, error: code, message, };
+        return AtProtoApiError::Xrpc {
+            status,
+            error: code,
+            message,
+        };
     }
 
     let fallback_msg = if trimmed.is_empty() {
@@ -367,7 +458,11 @@ pub(crate) fn classify_xrpc_non_success(status: u16, content_type: Option<&str>,
     } else {
         trimmed.chars().take(256).collect()
     };
-    AtProtoApiError::Xrpc { status, error: format!("HTTP_{status}"), message: fallback_msg, }
+    AtProtoApiError::Xrpc {
+        status,
+        error: format!("HTTP_{status}"),
+        message: fallback_msg,
+    }
 }
 
 /// Decoded XRPC response paired with ATProto response headers (`Atproto-Repo-Rev` & `atproto-content-labelers`).
@@ -397,13 +492,22 @@ pub enum AtProtoAuth {
     /// ES256K / ES256 Service Auth JWT (from `com.atproto.server.getServiceAuth`).
     ServiceAuthJwt(String),
     /// Admin HTTP Basic Auth (`admin:<password>`) for PDS / Ozone admin routes.
-    AdminBasic { username: String, password: String },
+    AdminBasic {
+        username: String,
+        password: String,
+    },
     /// Mode 1: Human Bearer token transparently bridged by unified server `/xrpc/*` middleware.
     HumanBearer(String),
     /// Mode 2: Human Bearer token + `X-Community-Actor-Id: <bot_actor_id>` for owned AI Bots.
-    ActAsOwnedActor { human_token: String, actor_id: String, },
+    ActAsOwnedActor {
+        human_token: String,
+        actor_id: String,
+    },
     /// Mode 3: Direct `Authorization: Bot <bot_token>` (+ optional validated `X-Community-Actor-Id`).
-    DirectBotToken { bot_token: String, actor_id: Option<String>, },
+    DirectBotToken {
+        bot_token: String,
+        actor_id: Option<String>,
+    },
 }
 
 /// Managed ATProto PDS session state with refreshable JWT pair and Read-After-Write rev tracking.
@@ -1035,10 +1139,14 @@ pub struct AtProtoClient {
 }
 
 impl AtProtoClient {
-    pub fn new(http_client: HttpClient) -> Self { Self::with_base_url(http_client, None) }
+    pub fn new(http_client: HttpClient) -> Self {
+        Self::with_base_url(http_client, None)
+    }
 
     pub fn with_base_url(http_client: HttpClient, base_url_override: Option<String>) -> Self {
-        let normalized_override = base_url_override.map(|u| u.trim().to_string()).filter(|u| !u.is_empty())
+        let normalized_override = base_url_override
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty())
             .map(|u| ClientConfig::normalize_url(&u));
         Self {
             http_client,
@@ -1056,7 +1164,9 @@ impl AtProtoClient {
         refresh_lock: Arc<tokio::sync::Mutex<()>>,
         default_options: AtProtoRequestOptions,
     ) -> Self {
-        let normalized_override = base_url_override.map(|u| u.trim().to_string()).filter(|u| !u.is_empty())
+        let normalized_override = base_url_override
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty())
             .map(|u| ClientConfig::normalize_url(&u));
         Self {
             http_client,
@@ -1068,33 +1178,54 @@ impl AtProtoClient {
     }
 
     pub fn base_url(&self) -> String {
-        resolve_atproto_base_url(self.base_url_override.as_deref(), &self.http_client.base_url)
+        resolve_atproto_base_url(
+            self.base_url_override.as_deref(),
+            &self.http_client.base_url,
+        )
     }
 
-    pub fn http_client(&self) -> &HttpClient { &self.http_client }
+    pub fn http_client(&self) -> &HttpClient {
+        &self.http_client
+    }
 
-    pub fn session(&self) -> Option<AtProtoSessionState> { self.session.read().clone() }
+    pub fn session(&self) -> Option<AtProtoSessionState> {
+        self.session.read().clone()
+    }
 
-    pub fn set_session(&self, session: Option<AtProtoSessionState>) { *self.session.write() = session; }
+    pub fn set_session(&self, session: Option<AtProtoSessionState>) {
+        *self.session.write() = session;
+    }
 
     pub fn last_repo_rev(&self) -> Option<String> {
-        self.session.read().as_ref().and_then(|s| s.last_repo_rev.clone())
+        self.session
+            .read()
+            .as_ref()
+            .and_then(|s| s.last_repo_rev.clone())
     }
 
-    pub fn default_options(&self) -> AtProtoRequestOptions { self.default_options.read().clone() }
-
+    pub fn default_options(&self) -> AtProtoRequestOptions {
+        self.default_options.read().clone()
+    }
 
     fn record_repo_rev(&self, rev: Option<&str>) {
-        let Some(rev_str) = rev.map(str::trim).filter(|s| !s.is_empty()) else { return; };
-        if let Some(sess) = self.session.write().as_mut() { sess.last_repo_rev = Some(rev_str.to_string()); }
+        let Some(rev_str) = rev.map(str::trim).filter(|s| !s.is_empty()) else {
+            return;
+        };
+        if let Some(sess) = self.session.write().as_mut() {
+            sess.last_repo_rev = Some(rev_str.to_string());
+        }
     }
 }
 
 fn build_query_string(params: &[(String, String)]) -> String {
-    if params.is_empty() { return String::new(); }
+    if params.is_empty() {
+        return String::new();
+    }
     let mut out = String::from("?");
     for (idx, (k, v)) in params.iter().enumerate() {
-        if idx > 0 { out.push('&'); }
+        if idx > 0 {
+            out.push('&');
+        }
         out.push_str(&percent_encode_rfc3986(k));
         out.push('=');
         out.push_str(&percent_encode_rfc3986(v));
@@ -1103,7 +1234,9 @@ fn build_query_string(params: &[(String, String)]) -> String {
 }
 
 fn push_opt_param(params: &mut Vec<(String, String)>, key: &str, val: Option<&str>) {
-    if let Some(v) = val.map(str::trim).filter(|s| !s.is_empty()) { params.push((key.to_string(), v.to_string())); }
+    if let Some(v) = val.map(str::trim).filter(|s| !s.is_empty()) {
+        params.push((key.to_string(), v.to_string()));
+    }
 }
 
 fn build_auth_and_option_headers(
@@ -1125,7 +1258,8 @@ fn build_auth_and_option_headers(
                 clean.to_str().map_err(|_| {
                     AtProtoApiError::InvalidInput("Invalid Authorization token UTF-8".to_string())
                 })?
-            )).map_err(|e| AtProtoApiError::InvalidInput(format!("Invalid Bearer header: {e}")))?;
+            ))
+            .map_err(|e| AtProtoApiError::InvalidInput(format!("Invalid Bearer header: {e}")))?;
             headers.push((AUTHORIZATION, bearer));
         }
         AtProtoAuth::AdminBasic { username, password } => {
@@ -1147,7 +1281,8 @@ fn build_auth_and_option_headers(
                 clean.to_str().map_err(|_| {
                     AtProtoApiError::InvalidInput("Invalid Authorization token UTF-8".to_string())
                 })?
-            )).map_err(|e| AtProtoApiError::InvalidInput(format!("Invalid Bearer header: {e}")))?;
+            ))
+            .map_err(|e| AtProtoApiError::InvalidInput(format!("Invalid Bearer header: {e}")))?;
             headers.push((AUTHORIZATION, bearer));
             actor_id_from_auth = Some(actor_id.as_str());
         }
@@ -1158,8 +1293,11 @@ fn build_auth_and_option_headers(
             let clean = validate_xrpc_header_value("Authorization", bot_token)?;
             let bot_hdr = HeaderValue::from_str(&format!(
                 "Bot {}",
-                clean.to_str().map_err(|_| { AtProtoApiError::InvalidInput("Invalid Bot token UTF-8".to_string()) })?
-            )).map_err(|e| AtProtoApiError::InvalidInput(format!("Invalid Bot header: {e}")))?;
+                clean.to_str().map_err(|_| {
+                    AtProtoApiError::InvalidInput("Invalid Bot token UTF-8".to_string())
+                })?
+            ))
+            .map_err(|e| AtProtoApiError::InvalidInput(format!("Invalid Bot header: {e}")))?;
             headers.push((AUTHORIZATION, bot_hdr));
             actor_id_from_auth = actor_id.as_deref();
         }
@@ -1193,11 +1331,18 @@ fn build_auth_and_option_headers(
 }
 
 impl AtProtoClient {
-    fn resolve_effective_auth(&self, explicit: Option<&AtProtoAuth>) -> (AtProtoAuth, bool, Option<Did>) {
+    fn resolve_effective_auth(
+        &self,
+        explicit: Option<&AtProtoAuth>,
+    ) -> (AtProtoAuth, bool, Option<Did>) {
         if let Some(a) = explicit {
             let managed_did = match a {
-                AtProtoAuth::AccessJwt(tok) => self.session.read().as_ref()
-                    .filter(|s| !s.refresh_jwt.is_empty() && s.access_jwt == *tok).map(|s| s.did.clone()),
+                AtProtoAuth::AccessJwt(tok) => self
+                    .session
+                    .read()
+                    .as_ref()
+                    .filter(|s| !s.refresh_jwt.is_empty() && s.access_jwt == *tok)
+                    .map(|s| s.did.clone()),
                 _ => None,
             };
             let uses_managed = managed_did.is_some();
@@ -1214,7 +1359,10 @@ impl AtProtoClient {
         (AtProtoAuth::Anonymous, false, None)
     }
 
-    fn resolve_effective_options(&self, explicit: Option<&AtProtoRequestOptions>) -> AtProtoRequestOptions {
+    fn resolve_effective_options(
+        &self,
+        explicit: Option<&AtProtoRequestOptions>,
+    ) -> AtProtoRequestOptions {
         let defaults = self.default_options.read().clone();
         match explicit {
             None => defaults,
@@ -1237,19 +1385,41 @@ impl AtProtoClient {
         let client = self.http_client.client.clone();
         let fut = async move {
             let mut req = client.request(method, &url);
-            for (k, v) in headers { req = req.header(k, v); }
-            if let Some(ct) = content_type { req = req.header(CONTENT_TYPE, ct); }
-            if let Some(bytes) = body_bytes { req = req.body(bytes); }
+            for (k, v) in headers {
+                req = req.header(k, v);
+            }
+            if let Some(ct) = content_type {
+                req = req.header(CONTENT_TYPE, ct);
+            }
+            if let Some(bytes) = body_bytes {
+                req = req.body(bytes);
+            }
             match req.send().await {
                 Ok(mut resp) => {
                     let status = resp.status().as_u16();
-                    let ct = resp.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(|s| s.to_string());
-                    let repo_rev = resp.headers().get(HEADER_ATPROTO_REPO_REV).and_then(|v| v.to_str().ok())
-                        .map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-                    let content_labelers = resp.headers().get_all(HEADER_ATPROTO_CONTENT_LABELERS).iter()
-                        .filter_map(|v| v.to_str().ok()).flat_map(|s| s.split(',')).map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty()).collect();
-                    if resp.content_length().is_some_and(|len| len > MAX_XRPC_RESPONSE_BYTES as u64)
+                    let ct = resp
+                        .headers()
+                        .get(CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .map(|s| s.to_string());
+                    let repo_rev = resp
+                        .headers()
+                        .get(HEADER_ATPROTO_REPO_REV)
+                        .and_then(|v| v.to_str().ok())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    let content_labelers = resp
+                        .headers()
+                        .get_all(HEADER_ATPROTO_CONTENT_LABELERS)
+                        .iter()
+                        .filter_map(|v| v.to_str().ok())
+                        .flat_map(|s| s.split(','))
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if resp
+                        .content_length()
+                        .is_some_and(|len| len > MAX_XRPC_RESPONSE_BYTES as u64)
                     {
                         return Ok(Err(AtProtoApiError::Serialization(format!(
                             "XRPC response body exceeds maximum {MAX_XRPC_RESPONSE_BYTES} bytes"
@@ -1277,7 +1447,13 @@ impl AtProtoClient {
                             }
                         }
                     }
-                    Ok(Ok(RawXrpcHttpResponse { status, content_type: ct, repo_rev, content_labelers, body, }))
+                    Ok(Ok(RawXrpcHttpResponse {
+                        status,
+                        content_type: ct,
+                        repo_rev,
+                        content_labelers,
+                        body,
+                    }))
                 }
                 Err(e) => Ok(Err(AtProtoApiError::Transport {
                     message: e.to_string(),
@@ -1342,10 +1518,16 @@ impl AtProtoClient {
             &AtProtoAuth::RefreshJwt(original_refresh_jwt.clone()),
             &AtProtoRequestOptions::default(),
         )?;
-        let raw = self.send_raw_once(Method::POST, url, headers, None, None).await?;
+        let raw = self
+            .send_raw_once(Method::POST, url, headers, None, None)
+            .await?;
         if !(200..300).contains(&raw.status) {
             let body_text = String::from_utf8_lossy(&raw.body);
-            return Err(classify_xrpc_non_success(raw.status, raw.content_type.as_deref(), &body_text));
+            return Err(classify_xrpc_non_success(
+                raw.status,
+                raw.content_type.as_deref(),
+                &body_text,
+            ));
         }
         let refreshed: RefreshSessionOutput = serde_json::from_slice(&raw.body).map_err(|e| {
             AtProtoApiError::Serialization(format!("Invalid refreshSession JSON response: {e}"))
@@ -1370,8 +1552,12 @@ impl AtProtoClient {
                 sess.refresh_jwt = refreshed.refresh_jwt;
                 sess.handle = refreshed.handle;
                 sess.did = refreshed.did;
-                if refreshed.active.is_some() { sess.active = refreshed.active; }
-                if refreshed.status.is_some() { sess.status = refreshed.status; }
+                if refreshed.active.is_some() {
+                    sess.active = refreshed.active;
+                }
+                if refreshed.status.is_some() {
+                    sess.status = refreshed.status;
+                }
             }
         }
         Ok(new_access)
@@ -1388,16 +1574,30 @@ impl AtProtoClient {
         opts: Option<&AtProtoRequestOptions>,
     ) -> Result<RawXrpcHttpResponse, AtProtoApiError> {
         let valid_nsid = validate_xrpc_nsid(nsid)?;
-        let url = format!("{}/xrpc/{}{}", self.base_url(), valid_nsid.as_str(), build_query_string(params));
+        let url = format!(
+            "{}/xrpc/{}{}",
+            self.base_url(),
+            valid_nsid.as_str(),
+            build_query_string(params)
+        );
         let (effective_auth, uses_managed_session, managed_did) = self.resolve_effective_auth(auth);
         let effective_opts = self.resolve_effective_options(opts);
         let headers = build_auth_and_option_headers(&effective_auth, &effective_opts)?;
 
-        let raw = self.send_raw_once(method.clone(), url.clone(), headers, content_type.clone(), body_bytes.clone(),)
+        let raw = self
+            .send_raw_once(
+                method.clone(),
+                url.clone(),
+                headers,
+                content_type.clone(),
+                body_bytes.clone(),
+            )
             .await?;
 
         if (200..300).contains(&raw.status) {
-            if let Some(rev) = raw.repo_rev.as_deref() { self.record_repo_rev(Some(rev)); }
+            if let Some(rev) = raw.repo_rev.as_deref() {
+                self.record_repo_rev(Some(rev));
+            }
             return Ok(raw);
         }
 
@@ -1412,14 +1612,20 @@ impl AtProtoClient {
             && valid_nsid.as_str() != "com.atproto.server.deleteSession"
         {
             if let AtProtoAuth::AccessJwt(failed_tok) = effective_auth {
-                let new_access = self.refresh_managed_session_once(&failed_tok, managed_did.as_ref()).await?;
+                let new_access = self
+                    .refresh_managed_session_once(&failed_tok, managed_did.as_ref())
+                    .await?;
                 let retry_headers = build_auth_and_option_headers(
                     &AtProtoAuth::AccessJwt(new_access),
                     &effective_opts,
                 )?;
-                let retry_raw = self.send_raw_once(method, url, retry_headers, content_type, body_bytes).await?;
+                let retry_raw = self
+                    .send_raw_once(method, url, retry_headers, content_type, body_bytes)
+                    .await?;
                 if (200..300).contains(&retry_raw.status) {
-                    if let Some(rev) = retry_raw.repo_rev.as_deref() { self.record_repo_rev(Some(rev)); }
+                    if let Some(rev) = retry_raw.repo_rev.as_deref() {
+                        self.record_repo_rev(Some(rev));
+                    }
                     return Ok(retry_raw);
                 }
                 let retry_body = String::from_utf8_lossy(&retry_raw.body);
@@ -1441,11 +1647,17 @@ impl AtProtoClient {
         auth: Option<&AtProtoAuth>,
         opts: Option<&AtProtoRequestOptions>,
     ) -> Result<XrpcResponse<R>, AtProtoApiError> {
-        let raw = self.send_xrpc_raw(Method::GET, nsid, params, None, None, auth, opts).await?;
+        let raw = self
+            .send_xrpc_raw(Method::GET, nsid, params, None, None, auth, opts)
+            .await?;
         let data: R = serde_json::from_slice(&raw.body).map_err(|e| {
             AtProtoApiError::Serialization(format!("Invalid JSON response for {nsid}: {e}"))
         })?;
-        Ok(XrpcResponse { data, repo_rev: raw.repo_rev, content_labelers: raw.content_labelers, })
+        Ok(XrpcResponse {
+            data,
+            repo_rev: raw.repo_rev,
+            content_labelers: raw.content_labelers,
+        })
     }
 
     pub async fn xrpc_procedure<B: Serialize + ?Sized, R: DeserializeOwned + Send + 'static>(
@@ -1460,15 +1672,24 @@ impl AtProtoClient {
                 let serialized = serde_json::to_vec(b).map_err(|e| {
                     AtProtoApiError::Serialization(format!("Serialize request {nsid}: {e}"))
                 })?;
-                (Some(HeaderValue::from_static("application/json")), Some(serialized))
+                (
+                    Some(HeaderValue::from_static("application/json")),
+                    Some(serialized),
+                )
             }
             None => (None, None),
         };
-        let raw = self.send_xrpc_raw(Method::POST, nsid, &[], ct, bytes, auth, opts).await?;
+        let raw = self
+            .send_xrpc_raw(Method::POST, nsid, &[], ct, bytes, auth, opts)
+            .await?;
         let data: R = serde_json::from_slice(&raw.body).map_err(|e| {
             AtProtoApiError::Serialization(format!("Invalid JSON response for {nsid}: {e}"))
         })?;
-        Ok(XrpcResponse { data, repo_rev: raw.repo_rev, content_labelers: raw.content_labelers, })
+        Ok(XrpcResponse {
+            data,
+            repo_rev: raw.repo_rev,
+            content_labelers: raw.content_labelers,
+        })
     }
 
     pub async fn xrpc_procedure_empty<B: Serialize + ?Sized>(
@@ -1483,12 +1704,21 @@ impl AtProtoClient {
                 let serialized = serde_json::to_vec(b).map_err(|e| {
                     AtProtoApiError::Serialization(format!("Serialize request {nsid}: {e}"))
                 })?;
-                (Some(HeaderValue::from_static("application/json")), Some(serialized))
+                (
+                    Some(HeaderValue::from_static("application/json")),
+                    Some(serialized),
+                )
             }
             None => (None, None),
         };
-        let raw = self.send_xrpc_raw(Method::POST, nsid, &[], ct, bytes, auth, opts).await?;
-        Ok(XrpcResponse { data: (), repo_rev: raw.repo_rev, content_labelers: raw.content_labelers, })
+        let raw = self
+            .send_xrpc_raw(Method::POST, nsid, &[], ct, bytes, auth, opts)
+            .await?;
+        Ok(XrpcResponse {
+            data: (),
+            repo_rev: raw.repo_rev,
+            content_labelers: raw.content_labelers,
+        })
     }
 
     pub async fn xrpc_query_bytes(
@@ -1498,9 +1728,17 @@ impl AtProtoClient {
         auth: Option<&AtProtoAuth>,
         opts: Option<&AtProtoRequestOptions>,
     ) -> Result<XrpcResponse<(String, Vec<u8>)>, AtProtoApiError> {
-        let raw = self.send_xrpc_raw(Method::GET, nsid, params, None, None, auth, opts).await?;
-        let mime = raw.content_type.unwrap_or_else(|| "application/octet-stream".to_string());
-        Ok(XrpcResponse { data: (mime, raw.body), repo_rev: raw.repo_rev, content_labelers: raw.content_labelers, })
+        let raw = self
+            .send_xrpc_raw(Method::GET, nsid, params, None, None, auth, opts)
+            .await?;
+        let mime = raw
+            .content_type
+            .unwrap_or_else(|| "application/octet-stream".to_string());
+        Ok(XrpcResponse {
+            data: (mime, raw.body),
+            repo_rev: raw.repo_rev,
+            content_labelers: raw.content_labelers,
+        })
     }
 
     pub async fn xrpc_procedure_bytes<R: DeserializeOwned + Send + 'static>(
@@ -1512,11 +1750,17 @@ impl AtProtoClient {
         opts: Option<&AtProtoRequestOptions>,
     ) -> Result<XrpcResponse<R>, AtProtoApiError> {
         let ct = validate_xrpc_header_value("Content-Type", content_type)?;
-        let raw = self.send_xrpc_raw(Method::POST, nsid, &[], Some(ct), Some(bytes), auth, opts).await?;
+        let raw = self
+            .send_xrpc_raw(Method::POST, nsid, &[], Some(ct), Some(bytes), auth, opts)
+            .await?;
         let data: R = serde_json::from_slice(&raw.body).map_err(|e| {
             AtProtoApiError::Serialization(format!("Invalid JSON response for {nsid}: {e}"))
         })?;
-        Ok(XrpcResponse { data, repo_rev: raw.repo_rev, content_labelers: raw.content_labelers, })
+        Ok(XrpcResponse {
+            data,
+            repo_rev: raw.repo_rev,
+            content_labelers: raw.content_labelers,
+        })
     }
 
     pub async fn xrpc_procedure_bytes_empty(
@@ -1528,8 +1772,14 @@ impl AtProtoClient {
         opts: Option<&AtProtoRequestOptions>,
     ) -> Result<XrpcResponse<()>, AtProtoApiError> {
         let ct = validate_xrpc_header_value("Content-Type", content_type)?;
-        let raw = self.send_xrpc_raw(Method::POST, nsid, &[], Some(ct), Some(bytes), auth, opts).await?;
-        Ok(XrpcResponse { data: (), repo_rev: raw.repo_rev, content_labelers: raw.content_labelers, })
+        let raw = self
+            .send_xrpc_raw(Method::POST, nsid, &[], Some(ct), Some(bytes), auth, opts)
+            .await?;
+        Ok(XrpcResponse {
+            data: (),
+            repo_rev: raw.repo_rev,
+            content_labelers: raw.content_labelers,
+        })
     }
 }
 
@@ -1540,17 +1790,20 @@ impl AtProtoClient {
 impl AtProtoClient {
     async fn get_plain_path(&self, path: &str) -> Result<RawXrpcHttpResponse, AtProtoApiError> {
         let url = format!("{}{}", self.base_url(), path);
-        let raw = self.send_raw_once(Method::GET, url, Vec::new(), None, None).await?;
+        let raw = self
+            .send_raw_once(Method::GET, url, Vec::new(), None, None)
+            .await?;
         if (200..300).contains(&raw.status) {
             Ok(raw)
         } else {
             let body_text = String::from_utf8_lossy(&raw.body);
-            Err(classify_xrpc_non_success(raw.status, raw.content_type.as_deref(), &body_text))
+            Err(classify_xrpc_non_success(
+                raw.status,
+                raw.content_type.as_deref(),
+                &body_text,
+            ))
         }
     }
-
-
-
 
     pub async fn health(&self) -> Result<XrpcHealthOutput, AtProtoApiError> {
         let raw = self.get_plain_path("/xrpc/_health").await?;
@@ -1558,13 +1811,16 @@ impl AtProtoClient {
             .map_err(|e| AtProtoApiError::Serialization(format!("Invalid /xrpc/_health JSON: {e}")))
     }
 
-    pub async fn describe_server(&self) -> Result<XrpcResponse<DescribeServerOutput>, AtProtoApiError> {
+    pub async fn describe_server(
+        &self,
+    ) -> Result<XrpcResponse<DescribeServerOutput>, AtProtoApiError> {
         self.xrpc_query(
             "com.atproto.server.describeServer",
             &[],
             Some(&AtProtoAuth::Anonymous),
             None,
-        ).await
+        )
+        .await
     }
 
     /// Executes `com.atproto.server.createAccount` without mutating `self.session`.
@@ -1573,7 +1829,12 @@ impl AtProtoClient {
         input: &CreateAccountInput,
     ) -> Result<(XrpcResponse<CreateAccountOutput>, AtProtoSessionState), AtProtoApiError> {
         let resp: XrpcResponse<CreateAccountOutput> = self
-            .xrpc_procedure("com.atproto.server.createAccount", Some(input), Some(&AtProtoAuth::Anonymous), None)
+            .xrpc_procedure(
+                "com.atproto.server.createAccount",
+                Some(input),
+                Some(&AtProtoAuth::Anonymous),
+                None,
+            )
             .await?;
         let sess = AtProtoSessionState {
             did: resp.data.did.clone(),
@@ -1604,7 +1865,12 @@ impl AtProtoClient {
         input: &CreateSessionInput,
     ) -> Result<(XrpcResponse<CreateSessionOutput>, AtProtoSessionState), AtProtoApiError> {
         let resp: XrpcResponse<CreateSessionOutput> = self
-            .xrpc_procedure("com.atproto.server.createSession", Some(input), Some(&AtProtoAuth::Anonymous), None)
+            .xrpc_procedure(
+                "com.atproto.server.createSession",
+                Some(input),
+                Some(&AtProtoAuth::Anonymous),
+                None,
+            )
             .await?;
         let is_app_pass = input.password.len() == 19
             && input.password.as_bytes().get(4) == Some(&b'-')
@@ -1637,15 +1903,21 @@ impl AtProtoClient {
         &self,
         refresh_jwt: &str,
     ) -> Result<XrpcResponse<RefreshSessionOutput>, AtProtoApiError> {
-        let original_did = self.session.read().as_ref().filter(|s| s.refresh_jwt == refresh_jwt)
+        let original_did = self
+            .session
+            .read()
+            .as_ref()
+            .filter(|s| s.refresh_jwt == refresh_jwt)
             .map(|s| s.did.clone());
         let auth = AtProtoAuth::RefreshJwt(refresh_jwt.to_string());
-        let resp: XrpcResponse<RefreshSessionOutput> = self.xrpc_procedure::<serde_json::Value, RefreshSessionOutput>(
+        let resp: XrpcResponse<RefreshSessionOutput> = self
+            .xrpc_procedure::<serde_json::Value, RefreshSessionOutput>(
                 "com.atproto.server.refreshSession",
                 None,
                 Some(&auth),
                 None,
-            ).await?;
+            )
+            .await?;
         if let Some(sess) = self.session.write().as_mut() {
             let matches_origin = sess.refresh_jwt == refresh_jwt
                 && original_did.as_ref().is_some_and(|did| &sess.did == did);
@@ -1654,8 +1926,12 @@ impl AtProtoClient {
                 sess.refresh_jwt = resp.data.refresh_jwt.clone();
                 sess.handle = resp.data.handle.clone();
                 sess.did = resp.data.did.clone();
-                if resp.data.active.is_some() { sess.active = resp.data.active; }
-                if resp.data.status.is_some() { sess.status = resp.data.status; }
+                if resp.data.active.is_some() {
+                    sess.active = resp.data.active;
+                }
+                if resp.data.status.is_some() {
+                    sess.status = resp.data.status;
+                }
             }
         }
         Ok(resp)
@@ -1665,15 +1941,28 @@ impl AtProtoClient {
         &self,
         auth: Option<&AtProtoAuth>,
     ) -> Result<XrpcResponse<GetSessionOutput>, AtProtoApiError> {
-        self.xrpc_query("com.atproto.server.getSession", &[], auth, None).await
+        self.xrpc_query("com.atproto.server.getSession", &[], auth, None)
+            .await
     }
 
-    pub async fn delete_session(&self, refresh_jwt: &str) -> Result<XrpcResponse<()>, AtProtoApiError> {
-        let original_did = self.session.read().as_ref().filter(|s| s.refresh_jwt == refresh_jwt)
+    pub async fn delete_session(
+        &self,
+        refresh_jwt: &str,
+    ) -> Result<XrpcResponse<()>, AtProtoApiError> {
+        let original_did = self
+            .session
+            .read()
+            .as_ref()
+            .filter(|s| s.refresh_jwt == refresh_jwt)
             .map(|s| s.did.clone());
         let auth = AtProtoAuth::RefreshJwt(refresh_jwt.to_string());
         let resp = self
-            .xrpc_procedure_empty::<serde_json::Value>("com.atproto.server.deleteSession", None, Some(&auth), None)
+            .xrpc_procedure_empty::<serde_json::Value>(
+                "com.atproto.server.deleteSession",
+                None,
+                Some(&auth),
+                None,
+            )
             .await?;
         let mut guard = self.session.write();
         if guard.as_ref().is_some_and(|s| {
@@ -1689,14 +1978,21 @@ impl AtProtoClient {
         input: &CreateAppPasswordInput,
         auth: Option<&AtProtoAuth>,
     ) -> Result<XrpcResponse<AppPassword>, AtProtoApiError> {
-        self.xrpc_procedure("com.atproto.server.createAppPassword", Some(input), auth, None).await
+        self.xrpc_procedure(
+            "com.atproto.server.createAppPassword",
+            Some(input),
+            auth,
+            None,
+        )
+        .await
     }
 
     pub async fn list_app_passwords(
         &self,
         auth: Option<&AtProtoAuth>,
     ) -> Result<XrpcResponse<ListAppPasswordsOutput>, AtProtoApiError> {
-        self.xrpc_query("com.atproto.server.listAppPasswords", &[], auth, None).await
+        self.xrpc_query("com.atproto.server.listAppPasswords", &[], auth, None)
+            .await
     }
 
     pub async fn revoke_app_password(
@@ -1704,7 +2000,13 @@ impl AtProtoClient {
         input: &RevokeAppPasswordInput,
         auth: Option<&AtProtoAuth>,
     ) -> Result<XrpcResponse<()>, AtProtoApiError> {
-        self.xrpc_procedure_empty("com.atproto.server.revokeAppPassword", Some(input), auth, None).await
+        self.xrpc_procedure_empty(
+            "com.atproto.server.revokeAppPassword",
+            Some(input),
+            auth,
+            None,
+        )
+        .await
     }
 
     pub async fn get_service_auth(
@@ -1715,27 +2017,49 @@ impl AtProtoClient {
         auth: Option<&AtProtoAuth>,
     ) -> Result<XrpcResponse<GetServiceAuthOutput>, AtProtoApiError> {
         let mut params = vec![("aud".to_string(), aud.as_str().to_string())];
-        if let Some(e) = exp { params.push(("exp".to_string(), e.to_string())); }
+        if let Some(e) = exp {
+            params.push(("exp".to_string(), e.to_string()));
+        }
         if let Some(method_nsid) = lxm {
             let valid = validate_xrpc_nsid(method_nsid)?;
             params.push(("lxm".to_string(), valid.as_str().to_string()));
         }
-        self.xrpc_query("com.atproto.server.getServiceAuth", &params, auth, None).await
+        self.xrpc_query("com.atproto.server.getServiceAuth", &params, auth, None)
+            .await
     }
 
     pub async fn check_account_status(
         &self,
         auth: Option<&AtProtoAuth>,
     ) -> Result<XrpcResponse<CheckAccountStatusOutput>, AtProtoApiError> {
-        self.xrpc_query("com.atproto.server.checkAccountStatus", &[], auth, None).await
+        self.xrpc_query("com.atproto.server.checkAccountStatus", &[], auth, None)
+            .await
     }
 
-    pub async fn activate_account(&self, auth: Option<&AtProtoAuth>) -> Result<XrpcResponse<()>, AtProtoApiError> {
-        self.xrpc_procedure_empty::<serde_json::Value>("com.atproto.server.activateAccount", None, auth, None).await
+    pub async fn activate_account(
+        &self,
+        auth: Option<&AtProtoAuth>,
+    ) -> Result<XrpcResponse<()>, AtProtoApiError> {
+        self.xrpc_procedure_empty::<serde_json::Value>(
+            "com.atproto.server.activateAccount",
+            None,
+            auth,
+            None,
+        )
+        .await
     }
 
-    pub async fn deactivate_account(&self, auth: Option<&AtProtoAuth>) -> Result<XrpcResponse<()>, AtProtoApiError> {
-        self.xrpc_procedure_empty::<serde_json::Value>("com.atproto.server.deactivateAccount", None, auth, None).await
+    pub async fn deactivate_account(
+        &self,
+        auth: Option<&AtProtoAuth>,
+    ) -> Result<XrpcResponse<()>, AtProtoApiError> {
+        self.xrpc_procedure_empty::<serde_json::Value>(
+            "com.atproto.server.deactivateAccount",
+            None,
+            auth,
+            None,
+        )
+        .await
     }
 
     pub async fn delete_account(
@@ -1743,7 +2067,8 @@ impl AtProtoClient {
         input: &ServerDeleteAccountInput,
         auth: Option<&AtProtoAuth>,
     ) -> Result<XrpcResponse<()>, AtProtoApiError> {
-        self.xrpc_procedure_empty("com.atproto.server.deleteAccount", Some(input), auth, None).await
+        self.xrpc_procedure_empty("com.atproto.server.deleteAccount", Some(input), auth, None)
+            .await
     }
 
     pub async fn create_invite_code(
@@ -1751,7 +2076,13 @@ impl AtProtoClient {
         input: &CreateInviteCodeInput,
         auth: &AtProtoAuth,
     ) -> Result<XrpcResponse<CreateInviteCodeOutput>, AtProtoApiError> {
-        self.xrpc_procedure("com.atproto.server.createInviteCode", Some(input), Some(auth), None).await
+        self.xrpc_procedure(
+            "com.atproto.server.createInviteCode",
+            Some(input),
+            Some(auth),
+            None,
+        )
+        .await
     }
 
     pub async fn get_account_invite_codes(
@@ -1761,9 +2092,19 @@ impl AtProtoClient {
         auth: Option<&AtProtoAuth>,
     ) -> Result<XrpcResponse<GetAccountInviteCodesOutput>, AtProtoApiError> {
         let mut params = Vec::new();
-        if let Some(v) = include_used { params.push(("includeUsed".to_string(), v.to_string())); }
-        if let Some(v) = create_available { params.push(("createAvailable".to_string(), v.to_string())); }
-        self.xrpc_query("com.atproto.server.getAccountInviteCodes", &params, auth, None).await
+        if let Some(v) = include_used {
+            params.push(("includeUsed".to_string(), v.to_string()));
+        }
+        if let Some(v) = create_available {
+            params.push(("createAvailable".to_string(), v.to_string()));
+        }
+        self.xrpc_query(
+            "com.atproto.server.getAccountInviteCodes",
+            &params,
+            auth,
+            None,
+        )
+        .await
     }
 
     pub async fn reserve_signing_key(
@@ -1771,7 +2112,13 @@ impl AtProtoClient {
         input: &ReserveSigningKeyInput,
         auth: Option<&AtProtoAuth>,
     ) -> Result<XrpcResponse<ReserveSigningKeyOutput>, AtProtoApiError> {
-        self.xrpc_procedure("com.atproto.server.reserveSigningKey", Some(input), auth, None).await
+        self.xrpc_procedure(
+            "com.atproto.server.reserveSigningKey",
+            Some(input),
+            auth,
+            None,
+        )
+        .await
     }
 }
 
@@ -1785,7 +2132,13 @@ impl AtProtoClient {
         repo: &AtIdentifier,
     ) -> Result<XrpcResponse<DescribeRepoOutput>, AtProtoApiError> {
         let params = vec![("repo".to_string(), repo.to_string())];
-        self.xrpc_query("com.atproto.repo.describeRepo", &params, Some(&AtProtoAuth::Anonymous), None).await
+        self.xrpc_query(
+            "com.atproto.repo.describeRepo",
+            &params,
+            Some(&AtProtoAuth::Anonymous),
+            None,
+        )
+        .await
     }
 
     pub async fn create_record(
@@ -1794,8 +2147,11 @@ impl AtProtoClient {
         auth: Option<&AtProtoAuth>,
     ) -> Result<XrpcResponse<CreateRecordOutput>, AtProtoApiError> {
         let resp: XrpcResponse<CreateRecordOutput> = self
-            .xrpc_procedure("com.atproto.repo.createRecord", Some(input), auth, None).await?;
-        if let Some(ref commit) = resp.data.commit { self.record_repo_rev(Some(commit.rev.as_str())); }
+            .xrpc_procedure("com.atproto.repo.createRecord", Some(input), auth, None)
+            .await?;
+        if let Some(ref commit) = resp.data.commit {
+            self.record_repo_rev(Some(commit.rev.as_str()));
+        }
         Ok(resp)
     }
 
@@ -1805,8 +2161,11 @@ impl AtProtoClient {
         auth: Option<&AtProtoAuth>,
     ) -> Result<XrpcResponse<PutRecordOutput>, AtProtoApiError> {
         let resp: XrpcResponse<PutRecordOutput> = self
-            .xrpc_procedure("com.atproto.repo.putRecord", Some(input), auth, None).await?;
-        if let Some(ref commit) = resp.data.commit { self.record_repo_rev(Some(commit.rev.as_str())); }
+            .xrpc_procedure("com.atproto.repo.putRecord", Some(input), auth, None)
+            .await?;
+        if let Some(ref commit) = resp.data.commit {
+            self.record_repo_rev(Some(commit.rev.as_str()));
+        }
         Ok(resp)
     }
 
@@ -1816,8 +2175,11 @@ impl AtProtoClient {
         auth: Option<&AtProtoAuth>,
     ) -> Result<XrpcResponse<DeleteRecordOutput>, AtProtoApiError> {
         let resp: XrpcResponse<DeleteRecordOutput> = self
-            .xrpc_procedure("com.atproto.repo.deleteRecord", Some(input), auth, None).await?;
-        if let Some(ref commit) = resp.data.commit { self.record_repo_rev(Some(commit.rev.as_str())); }
+            .xrpc_procedure("com.atproto.repo.deleteRecord", Some(input), auth, None)
+            .await?;
+        if let Some(ref commit) = resp.data.commit {
+            self.record_repo_rev(Some(commit.rev.as_str()));
+        }
         Ok(resp)
     }
 
@@ -1827,8 +2189,11 @@ impl AtProtoClient {
         auth: Option<&AtProtoAuth>,
     ) -> Result<XrpcResponse<ApplyWritesOutput>, AtProtoApiError> {
         let resp: XrpcResponse<ApplyWritesOutput> = self
-            .xrpc_procedure("com.atproto.repo.applyWrites", Some(input), auth, None).await?;
-        if let Some(ref commit) = resp.data.commit { self.record_repo_rev(Some(commit.rev.as_str())); }
+            .xrpc_procedure("com.atproto.repo.applyWrites", Some(input), auth, None)
+            .await?;
+        if let Some(ref commit) = resp.data.commit {
+            self.record_repo_rev(Some(commit.rev.as_str()));
+        }
         Ok(resp)
     }
 
@@ -1844,8 +2209,16 @@ impl AtProtoClient {
             ("collection".to_string(), collection.as_str().to_string()),
             ("rkey".to_string(), rkey.as_str().to_string()),
         ];
-        if let Some(c) = cid { params.push(("cid".to_string(), c.to_string())); }
-        self.xrpc_query("com.atproto.repo.getRecord", &params, Some(&AtProtoAuth::Anonymous), None).await
+        if let Some(c) = cid {
+            params.push(("cid".to_string(), c.to_string()));
+        }
+        self.xrpc_query(
+            "com.atproto.repo.getRecord",
+            &params,
+            Some(&AtProtoAuth::Anonymous),
+            None,
+        )
+        .await
     }
 
     pub async fn list_records(
@@ -1860,10 +2233,20 @@ impl AtProtoClient {
             ("repo".to_string(), repo.to_string()),
             ("collection".to_string(), collection.as_str().to_string()),
         ];
-        if let Some(l) = limit { params.push(("limit".to_string(), l.to_string())); }
+        if let Some(l) = limit {
+            params.push(("limit".to_string(), l.to_string()));
+        }
         push_opt_param(&mut params, "cursor", cursor);
-        if let Some(r) = reverse { params.push(("reverse".to_string(), r.to_string())); }
-        self.xrpc_query("com.atproto.repo.listRecords", &params, Some(&AtProtoAuth::Anonymous), None).await
+        if let Some(r) = reverse {
+            params.push(("reverse".to_string(), r.to_string()));
+        }
+        self.xrpc_query(
+            "com.atproto.repo.listRecords",
+            &params,
+            Some(&AtProtoAuth::Anonymous),
+            None,
+        )
+        .await
     }
 
     pub async fn import_repo(
@@ -1877,7 +2260,8 @@ impl AtProtoClient {
             car_bytes,
             auth,
             None,
-        ).await
+        )
+        .await
     }
 
     pub async fn upload_blob(
@@ -1886,7 +2270,8 @@ impl AtProtoClient {
         bytes: Vec<u8>,
         auth: Option<&AtProtoAuth>,
     ) -> Result<XrpcResponse<UploadBlobOutput>, AtProtoApiError> {
-        self.xrpc_procedure_bytes("com.atproto.repo.uploadBlob", mime_type, bytes, auth, None).await
+        self.xrpc_procedure_bytes("com.atproto.repo.uploadBlob", mime_type, bytes, auth, None)
+            .await
     }
 
     pub async fn list_missing_blobs(
@@ -1896,9 +2281,12 @@ impl AtProtoClient {
         auth: Option<&AtProtoAuth>,
     ) -> Result<XrpcResponse<ListMissingBlobsOutput>, AtProtoApiError> {
         let mut params = Vec::new();
-        if let Some(l) = limit { params.push(("limit".to_string(), l.to_string())); }
+        if let Some(l) = limit {
+            params.push(("limit".to_string(), l.to_string()));
+        }
         push_opt_param(&mut params, "cursor", cursor);
-        self.xrpc_query("com.atproto.repo.listMissingBlobs", &params, auth, None).await
+        self.xrpc_query("com.atproto.repo.listMissingBlobs", &params, auth, None)
+            .await
     }
 
     pub async fn sync_get_repo(
@@ -1907,18 +2295,46 @@ impl AtProtoClient {
         since: Option<&Tid>,
     ) -> Result<XrpcResponse<Vec<u8>>, AtProtoApiError> {
         let mut params = vec![("did".to_string(), did.as_str().to_string())];
-        if let Some(s) = since { params.push(("since".to_string(), s.as_str().to_string())); }
-        let resp = self.xrpc_query_bytes("com.atproto.sync.getRepo", &params, Some(&AtProtoAuth::Anonymous), None)
+        if let Some(s) = since {
+            params.push(("since".to_string(), s.as_str().to_string()));
+        }
+        let resp = self
+            .xrpc_query_bytes(
+                "com.atproto.sync.getRepo",
+                &params,
+                Some(&AtProtoAuth::Anonymous),
+                None,
+            )
             .await?;
-        Ok(XrpcResponse { data: resp.data.1, repo_rev: resp.repo_rev, content_labelers: resp.content_labelers, })
+        Ok(XrpcResponse {
+            data: resp.data.1,
+            repo_rev: resp.repo_rev,
+            content_labelers: resp.content_labelers,
+        })
     }
 
-    pub async fn sync_get_blocks(&self, did: &Did, cids: &[CidV1]) -> Result<XrpcResponse<Vec<u8>>, AtProtoApiError> {
+    pub async fn sync_get_blocks(
+        &self,
+        did: &Did,
+        cids: &[CidV1],
+    ) -> Result<XrpcResponse<Vec<u8>>, AtProtoApiError> {
         let mut params = vec![("did".to_string(), did.as_str().to_string())];
-        for cid in cids { params.push(("cids".to_string(), cid.to_string())); }
-        let resp = self.xrpc_query_bytes("com.atproto.sync.getBlocks", &params, Some(&AtProtoAuth::Anonymous), None)
+        for cid in cids {
+            params.push(("cids".to_string(), cid.to_string()));
+        }
+        let resp = self
+            .xrpc_query_bytes(
+                "com.atproto.sync.getBlocks",
+                &params,
+                Some(&AtProtoAuth::Anonymous),
+                None,
+            )
             .await?;
-        Ok(XrpcResponse { data: resp.data.1, repo_rev: resp.repo_rev, content_labelers: resp.content_labelers, })
+        Ok(XrpcResponse {
+            data: resp.data.1,
+            repo_rev: resp.repo_rev,
+            content_labelers: resp.content_labelers,
+        })
     }
 
     pub async fn sync_get_record(
@@ -1932,9 +2348,19 @@ impl AtProtoClient {
             ("collection".to_string(), collection.as_str().to_string()),
             ("rkey".to_string(), rkey.as_str().to_string()),
         ];
-        let resp = self.xrpc_query_bytes("com.atproto.sync.getRecord", &params, Some(&AtProtoAuth::Anonymous), None)
+        let resp = self
+            .xrpc_query_bytes(
+                "com.atproto.sync.getRecord",
+                &params,
+                Some(&AtProtoAuth::Anonymous),
+                None,
+            )
             .await?;
-        Ok(XrpcResponse { data: resp.data.1, repo_rev: resp.repo_rev, content_labelers: resp.content_labelers, })
+        Ok(XrpcResponse {
+            data: resp.data.1,
+            repo_rev: resp.repo_rev,
+            content_labelers: resp.content_labelers,
+        })
     }
 
     pub async fn sync_get_blob(
@@ -1942,8 +2368,17 @@ impl AtProtoClient {
         did: &Did,
         cid: &CidV1,
     ) -> Result<XrpcResponse<(String, Vec<u8>)>, AtProtoApiError> {
-        let params = vec![("did".to_string(), did.as_str().to_string()), ("cid".to_string(), cid.to_string())];
-        self.xrpc_query_bytes("com.atproto.sync.getBlob", &params, Some(&AtProtoAuth::Anonymous), None).await
+        let params = vec![
+            ("did".to_string(), did.as_str().to_string()),
+            ("cid".to_string(), cid.to_string()),
+        ];
+        self.xrpc_query_bytes(
+            "com.atproto.sync.getBlob",
+            &params,
+            Some(&AtProtoAuth::Anonymous),
+            None,
+        )
+        .await
     }
 
     pub async fn sync_get_latest_commit(
@@ -1951,7 +2386,13 @@ impl AtProtoClient {
         did: &Did,
     ) -> Result<XrpcResponse<GetLatestCommitOutput>, AtProtoApiError> {
         let params = vec![("did".to_string(), did.as_str().to_string())];
-        self.xrpc_query("com.atproto.sync.getLatestCommit", &params, Some(&AtProtoAuth::Anonymous), None).await
+        self.xrpc_query(
+            "com.atproto.sync.getLatestCommit",
+            &params,
+            Some(&AtProtoAuth::Anonymous),
+            None,
+        )
+        .await
     }
 
     pub async fn sync_get_repo_status(
@@ -1959,7 +2400,13 @@ impl AtProtoClient {
         did: &Did,
     ) -> Result<XrpcResponse<GetRepoStatusOutput>, AtProtoApiError> {
         let params = vec![("did".to_string(), did.as_str().to_string())];
-        self.xrpc_query("com.atproto.sync.getRepoStatus", &params, Some(&AtProtoAuth::Anonymous), None).await
+        self.xrpc_query(
+            "com.atproto.sync.getRepoStatus",
+            &params,
+            Some(&AtProtoAuth::Anonymous),
+            None,
+        )
+        .await
     }
 
     pub async fn sync_list_repos(
@@ -1968,9 +2415,17 @@ impl AtProtoClient {
         cursor: Option<&str>,
     ) -> Result<XrpcResponse<ListReposOutput>, AtProtoApiError> {
         let mut params = Vec::new();
-        if let Some(l) = limit { params.push(("limit".to_string(), l.to_string())); }
+        if let Some(l) = limit {
+            params.push(("limit".to_string(), l.to_string()));
+        }
         push_opt_param(&mut params, "cursor", cursor);
-        self.xrpc_query("com.atproto.sync.listRepos", &params, Some(&AtProtoAuth::Anonymous), None).await
+        self.xrpc_query(
+            "com.atproto.sync.listRepos",
+            &params,
+            Some(&AtProtoAuth::Anonymous),
+            None,
+        )
+        .await
     }
 
     pub async fn sync_list_blobs(
@@ -1981,21 +2436,34 @@ impl AtProtoClient {
         cursor: Option<&str>,
     ) -> Result<XrpcResponse<ListBlobsOutput>, AtProtoApiError> {
         let mut params = vec![("did".to_string(), did.as_str().to_string())];
-        if let Some(s) = since { params.push(("since".to_string(), s.as_str().to_string())); }
-        if let Some(l) = limit { params.push(("limit".to_string(), l.to_string())); }
+        if let Some(s) = since {
+            params.push(("since".to_string(), s.as_str().to_string()));
+        }
+        if let Some(l) = limit {
+            params.push(("limit".to_string(), l.to_string()));
+        }
         push_opt_param(&mut params, "cursor", cursor);
-        self.xrpc_query("com.atproto.sync.listBlobs", &params, Some(&AtProtoAuth::Anonymous), None).await
+        self.xrpc_query(
+            "com.atproto.sync.listBlobs",
+            &params,
+            Some(&AtProtoAuth::Anonymous),
+            None,
+        )
+        .await
     }
-
-
-
 
     pub async fn resolve_handle(
         &self,
         handle: &Handle,
     ) -> Result<XrpcResponse<ResolveHandleOutput>, AtProtoApiError> {
         let params = vec![("handle".to_string(), handle.as_str().to_string())];
-        self.xrpc_query("com.atproto.identity.resolveHandle", &params, Some(&AtProtoAuth::Anonymous), None).await
+        self.xrpc_query(
+            "com.atproto.identity.resolveHandle",
+            &params,
+            Some(&AtProtoAuth::Anonymous),
+            None,
+        )
+        .await
     }
 
     pub async fn update_handle(
@@ -2003,21 +2471,29 @@ impl AtProtoClient {
         input: &UpdateHandleInput,
         auth: Option<&AtProtoAuth>,
     ) -> Result<XrpcResponse<()>, AtProtoApiError> {
-        self.xrpc_procedure_empty("com.atproto.identity.updateHandle", Some(input), auth, None).await
+        self.xrpc_procedure_empty("com.atproto.identity.updateHandle", Some(input), auth, None)
+            .await
     }
 
     pub async fn get_recommended_did_credentials(
         &self,
         auth: Option<&AtProtoAuth>,
     ) -> Result<XrpcResponse<GetRecommendedDidCredentialsOutput>, AtProtoApiError> {
-        self.xrpc_query("com.atproto.identity.getRecommendedDidCredentials", &[], auth, None).await
+        self.xrpc_query(
+            "com.atproto.identity.getRecommendedDidCredentials",
+            &[],
+            auth,
+            None,
+        )
+        .await
     }
 
     pub async fn get_preferences(
         &self,
         auth: Option<&AtProtoAuth>,
     ) -> Result<XrpcResponse<GetPreferencesOutput>, AtProtoApiError> {
-        self.xrpc_query("app.bsky.actor.getPreferences", &[], auth, None).await
+        self.xrpc_query("app.bsky.actor.getPreferences", &[], auth, None)
+            .await
     }
 
     pub async fn put_preferences(
@@ -2025,7 +2501,8 @@ impl AtProtoClient {
         input: &PutPreferencesInput,
         auth: Option<&AtProtoAuth>,
     ) -> Result<XrpcResponse<()>, AtProtoApiError> {
-        self.xrpc_procedure_empty("app.bsky.actor.putPreferences", Some(input), auth, None).await
+        self.xrpc_procedure_empty("app.bsky.actor.putPreferences", Some(input), auth, None)
+            .await
     }
 
     pub async fn create_report(
@@ -2034,7 +2511,13 @@ impl AtProtoClient {
         auth: Option<&AtProtoAuth>,
         opts: Option<&AtProtoRequestOptions>,
     ) -> Result<XrpcResponse<CreateReportOutput>, AtProtoApiError> {
-        self.xrpc_procedure("com.atproto.moderation.createReport", Some(input), auth, opts).await
+        self.xrpc_procedure(
+            "com.atproto.moderation.createReport",
+            Some(input),
+            auth,
+            opts,
+        )
+        .await
     }
 
     pub async fn query_labels(
@@ -2045,11 +2528,23 @@ impl AtProtoClient {
         cursor: Option<&str>,
     ) -> Result<XrpcResponse<QueryLabelsOutput>, AtProtoApiError> {
         let mut params = Vec::new();
-        for pat in uri_patterns { params.push(("uriPatterns".to_string(), pat.clone())); }
-        for src in sources { params.push(("sources".to_string(), src.as_str().to_string())); }
-        if let Some(l) = limit { params.push(("limit".to_string(), l.to_string())); }
+        for pat in uri_patterns {
+            params.push(("uriPatterns".to_string(), pat.clone()));
+        }
+        for src in sources {
+            params.push(("sources".to_string(), src.as_str().to_string()));
+        }
+        if let Some(l) = limit {
+            params.push(("limit".to_string(), l.to_string()));
+        }
         push_opt_param(&mut params, "cursor", cursor);
-        self.xrpc_query("com.atproto.label.queryLabels", &params, Some(&AtProtoAuth::Anonymous), None).await
+        self.xrpc_query(
+            "com.atproto.label.queryLabels",
+            &params,
+            Some(&AtProtoAuth::Anonymous),
+            None,
+        )
+        .await
     }
 }
 
@@ -2068,9 +2563,12 @@ impl AtProtoClient {
     ) -> Result<XrpcResponse<GetTimelineOutput>, AtProtoApiError> {
         let mut params = Vec::new();
         push_opt_param(&mut params, "algorithm", algorithm);
-        if let Some(l) = limit { params.push(("limit".to_string(), l.to_string())); }
+        if let Some(l) = limit {
+            params.push(("limit".to_string(), l.to_string()));
+        }
         push_opt_param(&mut params, "cursor", cursor);
-        self.xrpc_query("app.bsky.feed.getTimeline", &params, auth, opts).await
+        self.xrpc_query("app.bsky.feed.getTimeline", &params, auth, opts)
+            .await
     }
 
     pub async fn get_author_feed(
@@ -2084,11 +2582,16 @@ impl AtProtoClient {
         opts: Option<&AtProtoRequestOptions>,
     ) -> Result<XrpcResponse<GetAuthorFeedOutput>, AtProtoApiError> {
         let mut params = vec![("actor".to_string(), actor.to_string())];
-        if let Some(l) = limit { params.push(("limit".to_string(), l.to_string())); }
+        if let Some(l) = limit {
+            params.push(("limit".to_string(), l.to_string()));
+        }
         push_opt_param(&mut params, "cursor", cursor);
         push_opt_param(&mut params, "filter", filter);
-        if let Some(p) = include_pins { params.push(("includePins".to_string(), p.to_string())); }
-        self.xrpc_query("app.bsky.feed.getAuthorFeed", &params, auth, opts).await
+        if let Some(p) = include_pins {
+            params.push(("includePins".to_string(), p.to_string()));
+        }
+        self.xrpc_query("app.bsky.feed.getAuthorFeed", &params, auth, opts)
+            .await
     }
 
     pub async fn get_post_thread(
@@ -2100,9 +2603,14 @@ impl AtProtoClient {
         opts: Option<&AtProtoRequestOptions>,
     ) -> Result<XrpcResponse<GetPostThreadOutput>, AtProtoApiError> {
         let mut params = vec![("uri".to_string(), uri.as_str().to_string())];
-        if let Some(d) = depth { params.push(("depth".to_string(), d.to_string())); }
-        if let Some(ph) = parent_height { params.push(("parentHeight".to_string(), ph.to_string())); }
-        self.xrpc_query("app.bsky.feed.getPostThread", &params, auth, opts).await
+        if let Some(d) = depth {
+            params.push(("depth".to_string(), d.to_string()));
+        }
+        if let Some(ph) = parent_height {
+            params.push(("parentHeight".to_string(), ph.to_string()));
+        }
+        self.xrpc_query("app.bsky.feed.getPostThread", &params, auth, opts)
+            .await
     }
 
     pub async fn get_posts(
@@ -2111,9 +2619,12 @@ impl AtProtoClient {
         auth: Option<&AtProtoAuth>,
         opts: Option<&AtProtoRequestOptions>,
     ) -> Result<XrpcResponse<GetPostsOutput>, AtProtoApiError> {
-        let params: Vec<(String, String)> = uris.iter().map(|u| ("uris".to_string(), u.as_str().to_string()))
+        let params: Vec<(String, String)> = uris
+            .iter()
+            .map(|u| ("uris".to_string(), u.as_str().to_string()))
             .collect();
-        self.xrpc_query("app.bsky.feed.getPosts", &params, auth, opts).await
+        self.xrpc_query("app.bsky.feed.getPosts", &params, auth, opts)
+            .await
     }
 
     pub async fn get_likes(
@@ -2126,10 +2637,15 @@ impl AtProtoClient {
         opts: Option<&AtProtoRequestOptions>,
     ) -> Result<XrpcResponse<GetLikesOutput>, AtProtoApiError> {
         let mut params = vec![("uri".to_string(), uri.as_str().to_string())];
-        if let Some(c) = cid { params.push(("cid".to_string(), c.to_string())); }
-        if let Some(l) = limit { params.push(("limit".to_string(), l.to_string())); }
+        if let Some(c) = cid {
+            params.push(("cid".to_string(), c.to_string()));
+        }
+        if let Some(l) = limit {
+            params.push(("limit".to_string(), l.to_string()));
+        }
         push_opt_param(&mut params, "cursor", cursor);
-        self.xrpc_query("app.bsky.feed.getLikes", &params, auth, opts).await
+        self.xrpc_query("app.bsky.feed.getLikes", &params, auth, opts)
+            .await
     }
 
     pub async fn get_reposted_by(
@@ -2142,10 +2658,15 @@ impl AtProtoClient {
         opts: Option<&AtProtoRequestOptions>,
     ) -> Result<XrpcResponse<GetRepostedByOutput>, AtProtoApiError> {
         let mut params = vec![("uri".to_string(), uri.as_str().to_string())];
-        if let Some(c) = cid { params.push(("cid".to_string(), c.to_string())); }
-        if let Some(l) = limit { params.push(("limit".to_string(), l.to_string())); }
+        if let Some(c) = cid {
+            params.push(("cid".to_string(), c.to_string()));
+        }
+        if let Some(l) = limit {
+            params.push(("limit".to_string(), l.to_string()));
+        }
         push_opt_param(&mut params, "cursor", cursor);
-        self.xrpc_query("app.bsky.feed.getRepostedBy", &params, auth, opts).await
+        self.xrpc_query("app.bsky.feed.getRepostedBy", &params, auth, opts)
+            .await
     }
 
     pub async fn get_quotes(
@@ -2158,10 +2679,15 @@ impl AtProtoClient {
         opts: Option<&AtProtoRequestOptions>,
     ) -> Result<XrpcResponse<GetQuotesOutput>, AtProtoApiError> {
         let mut params = vec![("uri".to_string(), uri.as_str().to_string())];
-        if let Some(c) = cid { params.push(("cid".to_string(), c.to_string())); }
-        if let Some(l) = limit { params.push(("limit".to_string(), l.to_string())); }
+        if let Some(c) = cid {
+            params.push(("cid".to_string(), c.to_string()));
+        }
+        if let Some(l) = limit {
+            params.push(("limit".to_string(), l.to_string()));
+        }
         push_opt_param(&mut params, "cursor", cursor);
-        self.xrpc_query("app.bsky.feed.getQuotes", &params, auth, opts).await
+        self.xrpc_query("app.bsky.feed.getQuotes", &params, auth, opts)
+            .await
     }
 
     pub async fn get_actor_likes(
@@ -2173,9 +2699,12 @@ impl AtProtoClient {
         opts: Option<&AtProtoRequestOptions>,
     ) -> Result<XrpcResponse<GetActorLikesOutput>, AtProtoApiError> {
         let mut params = vec![("actor".to_string(), actor.to_string())];
-        if let Some(l) = limit { params.push(("limit".to_string(), l.to_string())); }
+        if let Some(l) = limit {
+            params.push(("limit".to_string(), l.to_string()));
+        }
         push_opt_param(&mut params, "cursor", cursor);
-        self.xrpc_query("app.bsky.feed.getActorLikes", &params, auth, opts).await
+        self.xrpc_query("app.bsky.feed.getActorLikes", &params, auth, opts)
+            .await
     }
 
     pub async fn search_posts(
@@ -2193,10 +2722,15 @@ impl AtProtoClient {
         push_opt_param(&mut params, "lang", query.lang.as_deref());
         push_opt_param(&mut params, "domain", query.domain.as_deref());
         push_opt_param(&mut params, "url", query.url.as_deref());
-        for tag in &query.tags { params.push(("tag".to_string(), tag.clone())); }
-        if let Some(l) = query.limit { params.push(("limit".to_string(), l.to_string())); }
+        for tag in &query.tags {
+            params.push(("tag".to_string(), tag.clone()));
+        }
+        if let Some(l) = query.limit {
+            params.push(("limit".to_string(), l.to_string()));
+        }
         push_opt_param(&mut params, "cursor", query.cursor.as_deref());
-        self.xrpc_query("app.bsky.feed.searchPosts", &params, auth, opts).await
+        self.xrpc_query("app.bsky.feed.searchPosts", &params, auth, opts)
+            .await
     }
 
     pub async fn get_feed(
@@ -2208,9 +2742,12 @@ impl AtProtoClient {
         opts: Option<&AtProtoRequestOptions>,
     ) -> Result<XrpcResponse<GetFeedOutput>, AtProtoApiError> {
         let mut params = vec![("feed".to_string(), feed.as_str().to_string())];
-        if let Some(l) = limit { params.push(("limit".to_string(), l.to_string())); }
+        if let Some(l) = limit {
+            params.push(("limit".to_string(), l.to_string()));
+        }
         push_opt_param(&mut params, "cursor", cursor);
-        self.xrpc_query("app.bsky.feed.getFeed", &params, auth, opts).await
+        self.xrpc_query("app.bsky.feed.getFeed", &params, auth, opts)
+            .await
     }
 
     pub async fn get_feed_generator(
@@ -2230,9 +2767,12 @@ impl AtProtoClient {
         auth: Option<&AtProtoAuth>,
         opts: Option<&AtProtoRequestOptions>,
     ) -> Result<XrpcResponse<GetFeedGeneratorsOutput>, AtProtoApiError> {
-        let params: Vec<(String, String)> = feeds.iter().map(|u| ("feeds".to_string(), u.as_str().to_string()))
+        let params: Vec<(String, String)> = feeds
+            .iter()
+            .map(|u| ("feeds".to_string(), u.as_str().to_string()))
             .collect();
-        self.xrpc_query("app.bsky.feed.getFeedGenerators", &params, auth, opts).await
+        self.xrpc_query("app.bsky.feed.getFeedGenerators", &params, auth, opts)
+            .await
     }
 
     pub async fn get_actor_feeds(
@@ -2244,9 +2784,12 @@ impl AtProtoClient {
         opts: Option<&AtProtoRequestOptions>,
     ) -> Result<XrpcResponse<GetActorFeedsOutput>, AtProtoApiError> {
         let mut params = vec![("actor".to_string(), actor.to_string())];
-        if let Some(l) = limit { params.push(("limit".to_string(), l.to_string())); }
+        if let Some(l) = limit {
+            params.push(("limit".to_string(), l.to_string()));
+        }
         push_opt_param(&mut params, "cursor", cursor);
-        self.xrpc_query("app.bsky.feed.getActorFeeds", &params, auth, opts).await
+        self.xrpc_query("app.bsky.feed.getActorFeeds", &params, auth, opts)
+            .await
     }
 
     pub async fn get_suggested_feeds(
@@ -2257,9 +2800,12 @@ impl AtProtoClient {
         opts: Option<&AtProtoRequestOptions>,
     ) -> Result<XrpcResponse<GetSuggestedFeedsOutput>, AtProtoApiError> {
         let mut params = Vec::new();
-        if let Some(l) = limit { params.push(("limit".to_string(), l.to_string())); }
+        if let Some(l) = limit {
+            params.push(("limit".to_string(), l.to_string()));
+        }
         push_opt_param(&mut params, "cursor", cursor);
-        self.xrpc_query("app.bsky.feed.getSuggestedFeeds", &params, auth, opts).await
+        self.xrpc_query("app.bsky.feed.getSuggestedFeeds", &params, auth, opts)
+            .await
     }
 
     pub async fn get_list_feed(
@@ -2271,9 +2817,12 @@ impl AtProtoClient {
         opts: Option<&AtProtoRequestOptions>,
     ) -> Result<XrpcResponse<GetListFeedOutput>, AtProtoApiError> {
         let mut params = vec![("list".to_string(), list.as_str().to_string())];
-        if let Some(l) = limit { params.push(("limit".to_string(), l.to_string())); }
+        if let Some(l) = limit {
+            params.push(("limit".to_string(), l.to_string()));
+        }
         push_opt_param(&mut params, "cursor", cursor);
-        self.xrpc_query("app.bsky.feed.getListFeed", &params, auth, opts).await
+        self.xrpc_query("app.bsky.feed.getListFeed", &params, auth, opts)
+            .await
     }
 
     pub async fn send_interactions(
@@ -2282,7 +2831,8 @@ impl AtProtoClient {
         auth: Option<&AtProtoAuth>,
         opts: Option<&AtProtoRequestOptions>,
     ) -> Result<XrpcResponse<()>, AtProtoApiError> {
-        self.xrpc_procedure_empty("app.bsky.feed.sendInteractions", Some(input), auth, opts).await
+        self.xrpc_procedure_empty("app.bsky.feed.sendInteractions", Some(input), auth, opts)
+            .await
     }
 
     pub async fn describe_feed_generator(
@@ -2294,7 +2844,8 @@ impl AtProtoClient {
             &[],
             Some(&AtProtoAuth::Anonymous),
             opts,
-        ).await
+        )
+        .await
     }
 
     pub async fn get_feed_skeleton(
@@ -2306,9 +2857,12 @@ impl AtProtoClient {
         opts: Option<&AtProtoRequestOptions>,
     ) -> Result<XrpcResponse<GetFeedSkeletonOutput>, AtProtoApiError> {
         let mut params = vec![("feed".to_string(), feed.as_str().to_string())];
-        if let Some(l) = limit { params.push(("limit".to_string(), l.to_string())); }
+        if let Some(l) = limit {
+            params.push(("limit".to_string(), l.to_string()));
+        }
         push_opt_param(&mut params, "cursor", cursor);
-        self.xrpc_query("app.bsky.feed.getFeedSkeleton", &params, auth, opts).await
+        self.xrpc_query("app.bsky.feed.getFeedSkeleton", &params, auth, opts)
+            .await
     }
 
     pub async fn get_profile(
@@ -2318,7 +2872,8 @@ impl AtProtoClient {
         opts: Option<&AtProtoRequestOptions>,
     ) -> Result<XrpcResponse<ProfileViewDetailed>, AtProtoApiError> {
         let params = vec![("actor".to_string(), actor.to_string())];
-        self.xrpc_query("app.bsky.actor.getProfile", &params, auth, opts).await
+        self.xrpc_query("app.bsky.actor.getProfile", &params, auth, opts)
+            .await
     }
 
     pub async fn get_profiles(
@@ -2327,8 +2882,12 @@ impl AtProtoClient {
         auth: Option<&AtProtoAuth>,
         opts: Option<&AtProtoRequestOptions>,
     ) -> Result<XrpcResponse<GetProfilesOutput>, AtProtoApiError> {
-        let params: Vec<(String, String)> = actors.iter().map(|a| ("actors".to_string(), a.clone())).collect();
-        self.xrpc_query("app.bsky.actor.getProfiles", &params, auth, opts).await
+        let params: Vec<(String, String)> = actors
+            .iter()
+            .map(|a| ("actors".to_string(), a.clone()))
+            .collect();
+        self.xrpc_query("app.bsky.actor.getProfiles", &params, auth, opts)
+            .await
     }
 
     pub async fn search_actors(
@@ -2340,9 +2899,12 @@ impl AtProtoClient {
         opts: Option<&AtProtoRequestOptions>,
     ) -> Result<XrpcResponse<SearchActorsOutput>, AtProtoApiError> {
         let mut params = vec![("q".to_string(), q.to_string())];
-        if let Some(l) = limit { params.push(("limit".to_string(), l.to_string())); }
+        if let Some(l) = limit {
+            params.push(("limit".to_string(), l.to_string()));
+        }
         push_opt_param(&mut params, "cursor", cursor);
-        self.xrpc_query("app.bsky.actor.searchActors", &params, auth, opts).await
+        self.xrpc_query("app.bsky.actor.searchActors", &params, auth, opts)
+            .await
     }
 
     pub async fn search_actors_typeahead(
@@ -2353,8 +2915,11 @@ impl AtProtoClient {
         opts: Option<&AtProtoRequestOptions>,
     ) -> Result<XrpcResponse<SearchActorsTypeaheadOutput>, AtProtoApiError> {
         let mut params = vec![("q".to_string(), q.to_string())];
-        if let Some(l) = limit { params.push(("limit".to_string(), l.to_string())); }
-        self.xrpc_query("app.bsky.actor.searchActorsTypeahead", &params, auth, opts).await
+        if let Some(l) = limit {
+            params.push(("limit".to_string(), l.to_string()));
+        }
+        self.xrpc_query("app.bsky.actor.searchActorsTypeahead", &params, auth, opts)
+            .await
     }
 
     pub async fn get_suggestions(
@@ -2365,9 +2930,12 @@ impl AtProtoClient {
         opts: Option<&AtProtoRequestOptions>,
     ) -> Result<XrpcResponse<GetSuggestionsOutput>, AtProtoApiError> {
         let mut params = Vec::new();
-        if let Some(l) = limit { params.push(("limit".to_string(), l.to_string())); }
+        if let Some(l) = limit {
+            params.push(("limit".to_string(), l.to_string()));
+        }
         push_opt_param(&mut params, "cursor", cursor);
-        self.xrpc_query("app.bsky.actor.getSuggestions", &params, auth, opts).await
+        self.xrpc_query("app.bsky.actor.getSuggestions", &params, auth, opts)
+            .await
     }
 
     pub async fn get_bot_declaration(
@@ -2377,7 +2945,8 @@ impl AtProtoClient {
         opts: Option<&AtProtoRequestOptions>,
     ) -> Result<XrpcResponse<GetBotDeclarationOutput>, AtProtoApiError> {
         let params = vec![("actor".to_string(), actor.to_string())];
-        self.xrpc_query("app.fabushi.bot.getDeclaration", &params, auth, opts).await
+        self.xrpc_query("app.fabushi.bot.getDeclaration", &params, auth, opts)
+            .await
     }
 }
 
@@ -2395,9 +2964,12 @@ impl AtProtoClient {
         opts: Option<&AtProtoRequestOptions>,
     ) -> Result<XrpcResponse<GetFollowersOutput>, AtProtoApiError> {
         let mut params = vec![("actor".to_string(), actor.to_string())];
-        if let Some(l) = limit { params.push(("limit".to_string(), l.to_string())); }
+        if let Some(l) = limit {
+            params.push(("limit".to_string(), l.to_string()));
+        }
         push_opt_param(&mut params, "cursor", cursor);
-        self.xrpc_query("app.bsky.graph.getFollowers", &params, auth, opts).await
+        self.xrpc_query("app.bsky.graph.getFollowers", &params, auth, opts)
+            .await
     }
 
     pub async fn get_follows(
@@ -2409,9 +2981,12 @@ impl AtProtoClient {
         opts: Option<&AtProtoRequestOptions>,
     ) -> Result<XrpcResponse<GetFollowsOutput>, AtProtoApiError> {
         let mut params = vec![("actor".to_string(), actor.to_string())];
-        if let Some(l) = limit { params.push(("limit".to_string(), l.to_string())); }
+        if let Some(l) = limit {
+            params.push(("limit".to_string(), l.to_string()));
+        }
         push_opt_param(&mut params, "cursor", cursor);
-        self.xrpc_query("app.bsky.graph.getFollows", &params, auth, opts).await
+        self.xrpc_query("app.bsky.graph.getFollows", &params, auth, opts)
+            .await
     }
 
     pub async fn get_known_followers(
@@ -2423,9 +2998,12 @@ impl AtProtoClient {
         opts: Option<&AtProtoRequestOptions>,
     ) -> Result<XrpcResponse<GetKnownFollowersOutput>, AtProtoApiError> {
         let mut params = vec![("actor".to_string(), actor.to_string())];
-        if let Some(l) = limit { params.push(("limit".to_string(), l.to_string())); }
+        if let Some(l) = limit {
+            params.push(("limit".to_string(), l.to_string()));
+        }
         push_opt_param(&mut params, "cursor", cursor);
-        self.xrpc_query("app.bsky.graph.getKnownFollowers", &params, auth, opts).await
+        self.xrpc_query("app.bsky.graph.getKnownFollowers", &params, auth, opts)
+            .await
     }
 
     pub async fn get_relationships(
@@ -2436,8 +3014,11 @@ impl AtProtoClient {
         opts: Option<&AtProtoRequestOptions>,
     ) -> Result<XrpcResponse<GetRelationshipsOutput>, AtProtoApiError> {
         let mut params = vec![("actor".to_string(), actor.to_string())];
-        for o in others { params.push(("others".to_string(), o.clone())); }
-        self.xrpc_query("app.bsky.graph.getRelationships", &params, auth, opts).await
+        for o in others {
+            params.push(("others".to_string(), o.clone()));
+        }
+        self.xrpc_query("app.bsky.graph.getRelationships", &params, auth, opts)
+            .await
     }
 
     pub async fn get_lists(
@@ -2449,9 +3030,12 @@ impl AtProtoClient {
         opts: Option<&AtProtoRequestOptions>,
     ) -> Result<XrpcResponse<GetListsOutput>, AtProtoApiError> {
         let mut params = vec![("actor".to_string(), actor.to_string())];
-        if let Some(l) = limit { params.push(("limit".to_string(), l.to_string())); }
+        if let Some(l) = limit {
+            params.push(("limit".to_string(), l.to_string()));
+        }
         push_opt_param(&mut params, "cursor", cursor);
-        self.xrpc_query("app.bsky.graph.getLists", &params, auth, opts).await
+        self.xrpc_query("app.bsky.graph.getLists", &params, auth, opts)
+            .await
     }
 
     pub async fn get_list(
@@ -2463,9 +3047,12 @@ impl AtProtoClient {
         opts: Option<&AtProtoRequestOptions>,
     ) -> Result<XrpcResponse<GetListOutput>, AtProtoApiError> {
         let mut params = vec![("list".to_string(), list.as_str().to_string())];
-        if let Some(l) = limit { params.push(("limit".to_string(), l.to_string())); }
+        if let Some(l) = limit {
+            params.push(("limit".to_string(), l.to_string()));
+        }
         push_opt_param(&mut params, "cursor", cursor);
-        self.xrpc_query("app.bsky.graph.getList", &params, auth, opts).await
+        self.xrpc_query("app.bsky.graph.getList", &params, auth, opts)
+            .await
     }
 
     pub async fn get_blocks(
@@ -2476,9 +3063,12 @@ impl AtProtoClient {
         opts: Option<&AtProtoRequestOptions>,
     ) -> Result<XrpcResponse<GetBlocksOutput>, AtProtoApiError> {
         let mut params = Vec::new();
-        if let Some(l) = limit { params.push(("limit".to_string(), l.to_string())); }
+        if let Some(l) = limit {
+            params.push(("limit".to_string(), l.to_string()));
+        }
         push_opt_param(&mut params, "cursor", cursor);
-        self.xrpc_query("app.bsky.graph.getBlocks", &params, auth, opts).await
+        self.xrpc_query("app.bsky.graph.getBlocks", &params, auth, opts)
+            .await
     }
 
     pub async fn get_list_blocks(
@@ -2489,9 +3079,12 @@ impl AtProtoClient {
         opts: Option<&AtProtoRequestOptions>,
     ) -> Result<XrpcResponse<GetListBlocksOutput>, AtProtoApiError> {
         let mut params = Vec::new();
-        if let Some(l) = limit { params.push(("limit".to_string(), l.to_string())); }
+        if let Some(l) = limit {
+            params.push(("limit".to_string(), l.to_string()));
+        }
         push_opt_param(&mut params, "cursor", cursor);
-        self.xrpc_query("app.bsky.graph.getListBlocks", &params, auth, opts).await
+        self.xrpc_query("app.bsky.graph.getListBlocks", &params, auth, opts)
+            .await
     }
 
     pub async fn get_mutes(
@@ -2502,9 +3095,12 @@ impl AtProtoClient {
         opts: Option<&AtProtoRequestOptions>,
     ) -> Result<XrpcResponse<GetMutesOutput>, AtProtoApiError> {
         let mut params = Vec::new();
-        if let Some(l) = limit { params.push(("limit".to_string(), l.to_string())); }
+        if let Some(l) = limit {
+            params.push(("limit".to_string(), l.to_string()));
+        }
         push_opt_param(&mut params, "cursor", cursor);
-        self.xrpc_query("app.bsky.graph.getMutes", &params, auth, opts).await
+        self.xrpc_query("app.bsky.graph.getMutes", &params, auth, opts)
+            .await
     }
 
     pub async fn get_list_mutes(
@@ -2515,9 +3111,12 @@ impl AtProtoClient {
         opts: Option<&AtProtoRequestOptions>,
     ) -> Result<XrpcResponse<GetListMutesOutput>, AtProtoApiError> {
         let mut params = Vec::new();
-        if let Some(l) = limit { params.push(("limit".to_string(), l.to_string())); }
+        if let Some(l) = limit {
+            params.push(("limit".to_string(), l.to_string()));
+        }
         push_opt_param(&mut params, "cursor", cursor);
-        self.xrpc_query("app.bsky.graph.getListMutes", &params, auth, opts).await
+        self.xrpc_query("app.bsky.graph.getListMutes", &params, auth, opts)
+            .await
     }
 
     pub async fn get_starter_pack(
@@ -2527,7 +3126,8 @@ impl AtProtoClient {
         opts: Option<&AtProtoRequestOptions>,
     ) -> Result<XrpcResponse<GetStarterPackOutput>, AtProtoApiError> {
         let params = vec![("starterPack".to_string(), starter_pack.as_str().to_string())];
-        self.xrpc_query("app.bsky.graph.getStarterPack", &params, auth, opts).await
+        self.xrpc_query("app.bsky.graph.getStarterPack", &params, auth, opts)
+            .await
     }
 
     pub async fn get_starter_packs(
@@ -2536,9 +3136,12 @@ impl AtProtoClient {
         auth: Option<&AtProtoAuth>,
         opts: Option<&AtProtoRequestOptions>,
     ) -> Result<XrpcResponse<GetStarterPacksOutput>, AtProtoApiError> {
-        let params: Vec<(String, String)> = uris.iter().map(|u| ("uris".to_string(), u.as_str().to_string()))
+        let params: Vec<(String, String)> = uris
+            .iter()
+            .map(|u| ("uris".to_string(), u.as_str().to_string()))
             .collect();
-        self.xrpc_query("app.bsky.graph.getStarterPacks", &params, auth, opts).await
+        self.xrpc_query("app.bsky.graph.getStarterPacks", &params, auth, opts)
+            .await
     }
 
     pub async fn get_actor_starter_packs(
@@ -2550,9 +3153,12 @@ impl AtProtoClient {
         opts: Option<&AtProtoRequestOptions>,
     ) -> Result<XrpcResponse<GetActorStarterPacksOutput>, AtProtoApiError> {
         let mut params = vec![("actor".to_string(), actor.to_string())];
-        if let Some(l) = limit { params.push(("limit".to_string(), l.to_string())); }
+        if let Some(l) = limit {
+            params.push(("limit".to_string(), l.to_string()));
+        }
         push_opt_param(&mut params, "cursor", cursor);
-        self.xrpc_query("app.bsky.graph.getActorStarterPacks", &params, auth, opts).await
+        self.xrpc_query("app.bsky.graph.getActorStarterPacks", &params, auth, opts)
+            .await
     }
 
     pub async fn search_starter_packs(
@@ -2564,9 +3170,12 @@ impl AtProtoClient {
         opts: Option<&AtProtoRequestOptions>,
     ) -> Result<XrpcResponse<SearchStarterPacksOutput>, AtProtoApiError> {
         let mut params = vec![("q".to_string(), q.to_string())];
-        if let Some(l) = limit { params.push(("limit".to_string(), l.to_string())); }
+        if let Some(l) = limit {
+            params.push(("limit".to_string(), l.to_string()));
+        }
         push_opt_param(&mut params, "cursor", cursor);
-        self.xrpc_query("app.bsky.graph.searchStarterPacks", &params, auth, opts).await
+        self.xrpc_query("app.bsky.graph.searchStarterPacks", &params, auth, opts)
+            .await
     }
 
     pub async fn get_suggested_follows_by_actor(
@@ -2581,7 +3190,8 @@ impl AtProtoClient {
             &params,
             auth,
             opts,
-        ).await
+        )
+        .await
     }
 
     pub async fn mute_actor(
@@ -2607,7 +3217,8 @@ impl AtProtoClient {
         input: &MuteActorListInput,
         auth: Option<&AtProtoAuth>,
     ) -> Result<XrpcResponse<()>, AtProtoApiError> {
-        self.xrpc_procedure_empty("app.bsky.graph.muteActorList", Some(input), auth, None).await
+        self.xrpc_procedure_empty("app.bsky.graph.muteActorList", Some(input), auth, None)
+            .await
     }
 
     pub async fn unmute_actor_list(
@@ -2615,7 +3226,8 @@ impl AtProtoClient {
         input: &MuteActorListInput,
         auth: Option<&AtProtoAuth>,
     ) -> Result<XrpcResponse<()>, AtProtoApiError> {
-        self.xrpc_procedure_empty("app.bsky.graph.unmuteActorList", Some(input), auth, None).await
+        self.xrpc_procedure_empty("app.bsky.graph.unmuteActorList", Some(input), auth, None)
+            .await
     }
 
     pub async fn mute_thread(
@@ -2623,7 +3235,8 @@ impl AtProtoClient {
         input: &MuteThreadInput,
         auth: Option<&AtProtoAuth>,
     ) -> Result<XrpcResponse<()>, AtProtoApiError> {
-        self.xrpc_procedure_empty("app.bsky.graph.muteThread", Some(input), auth, None).await
+        self.xrpc_procedure_empty("app.bsky.graph.muteThread", Some(input), auth, None)
+            .await
     }
 
     pub async fn unmute_thread(
@@ -2631,7 +3244,8 @@ impl AtProtoClient {
         input: &MuteThreadInput,
         auth: Option<&AtProtoAuth>,
     ) -> Result<XrpcResponse<()>, AtProtoApiError> {
-        self.xrpc_procedure_empty("app.bsky.graph.unmuteThread", Some(input), auth, None).await
+        self.xrpc_procedure_empty("app.bsky.graph.unmuteThread", Some(input), auth, None)
+            .await
     }
 }
 
@@ -2650,10 +3264,20 @@ impl AtProtoClient {
         opts: Option<&AtProtoRequestOptions>,
     ) -> Result<XrpcResponse<ListNotificationsOutput>, AtProtoApiError> {
         let mut params = Vec::new();
-        for r in reasons { params.push(("reasons".to_string(), r.clone())); }
-        if let Some(l) = limit { params.push(("limit".to_string(), l.to_string())); }
+        for r in reasons {
+            params.push(("reasons".to_string(), r.clone()));
+        }
+        if let Some(l) = limit {
+            params.push(("limit".to_string(), l.to_string()));
+        }
         push_opt_param(&mut params, "cursor", cursor);
-        self.xrpc_query("app.bsky.notification.listNotifications", &params, auth, opts).await
+        self.xrpc_query(
+            "app.bsky.notification.listNotifications",
+            &params,
+            auth,
+            opts,
+        )
+        .await
     }
 
     pub async fn get_grouped_notifications(
@@ -2665,10 +3289,20 @@ impl AtProtoClient {
         opts: Option<&AtProtoRequestOptions>,
     ) -> Result<XrpcResponse<GetGroupedNotificationsOutput>, AtProtoApiError> {
         let mut params = Vec::new();
-        for r in reasons { params.push(("reasons".to_string(), r.clone())); }
-        if let Some(l) = limit { params.push(("limit".to_string(), l.to_string())); }
+        for r in reasons {
+            params.push(("reasons".to_string(), r.clone()));
+        }
+        if let Some(l) = limit {
+            params.push(("limit".to_string(), l.to_string()));
+        }
         push_opt_param(&mut params, "cursor", cursor);
-        self.xrpc_query("app.bsky.notification.getGroupedNotifications", &params, auth, opts).await
+        self.xrpc_query(
+            "app.bsky.notification.getGroupedNotifications",
+            &params,
+            auth,
+            opts,
+        )
+        .await
     }
 
     pub async fn get_unread_count(
@@ -2678,7 +3312,8 @@ impl AtProtoClient {
     ) -> Result<XrpcResponse<GetUnreadCountOutput>, AtProtoApiError> {
         let mut params = Vec::new();
         push_opt_param(&mut params, "seenAt", seen_at);
-        self.xrpc_query("app.bsky.notification.getUnreadCount", &params, auth, None).await
+        self.xrpc_query("app.bsky.notification.getUnreadCount", &params, auth, None)
+            .await
     }
 
     pub async fn update_seen(
@@ -2686,7 +3321,8 @@ impl AtProtoClient {
         input: &UpdateSeenInput,
         auth: Option<&AtProtoAuth>,
     ) -> Result<XrpcResponse<()>, AtProtoApiError> {
-        self.xrpc_procedure_empty("app.bsky.notification.updateSeen", Some(input), auth, None).await
+        self.xrpc_procedure_empty("app.bsky.notification.updateSeen", Some(input), auth, None)
+            .await
     }
 
     pub async fn create_bookmark(
@@ -2694,7 +3330,8 @@ impl AtProtoClient {
         input: &CreateBookmarkInput,
         auth: Option<&AtProtoAuth>,
     ) -> Result<XrpcResponse<()>, AtProtoApiError> {
-        self.xrpc_procedure_empty("app.bsky.bookmark.createBookmark", Some(input), auth, None).await
+        self.xrpc_procedure_empty("app.bsky.bookmark.createBookmark", Some(input), auth, None)
+            .await
     }
 
     pub async fn delete_bookmark(
@@ -2702,7 +3339,8 @@ impl AtProtoClient {
         input: &DeleteBookmarkInput,
         auth: Option<&AtProtoAuth>,
     ) -> Result<XrpcResponse<()>, AtProtoApiError> {
-        self.xrpc_procedure_empty("app.bsky.bookmark.deleteBookmark", Some(input), auth, None).await
+        self.xrpc_procedure_empty("app.bsky.bookmark.deleteBookmark", Some(input), auth, None)
+            .await
     }
 
     pub async fn get_bookmarks(
@@ -2713,9 +3351,12 @@ impl AtProtoClient {
         opts: Option<&AtProtoRequestOptions>,
     ) -> Result<XrpcResponse<GetBookmarksOutput>, AtProtoApiError> {
         let mut params = Vec::new();
-        if let Some(l) = limit { params.push(("limit".to_string(), l.to_string())); }
+        if let Some(l) = limit {
+            params.push(("limit".to_string(), l.to_string()));
+        }
         push_opt_param(&mut params, "cursor", cursor);
-        self.xrpc_query("app.bsky.bookmark.getBookmarks", &params, auth, opts).await
+        self.xrpc_query("app.bsky.bookmark.getBookmarks", &params, auth, opts)
+            .await
     }
 
     pub async fn create_draft(
@@ -2723,7 +3364,8 @@ impl AtProtoClient {
         input: &CreateDraftInput,
         auth: Option<&AtProtoAuth>,
     ) -> Result<XrpcResponse<CreateDraftOutput>, AtProtoApiError> {
-        self.xrpc_procedure("app.bsky.draft.createDraft", Some(input), auth, None).await
+        self.xrpc_procedure("app.bsky.draft.createDraft", Some(input), auth, None)
+            .await
     }
 
     pub async fn update_draft(
@@ -2731,7 +3373,8 @@ impl AtProtoClient {
         input: &UpdateDraftInput,
         auth: Option<&AtProtoAuth>,
     ) -> Result<XrpcResponse<()>, AtProtoApiError> {
-        self.xrpc_procedure_empty("app.bsky.draft.updateDraft", Some(input), auth, None).await
+        self.xrpc_procedure_empty("app.bsky.draft.updateDraft", Some(input), auth, None)
+            .await
     }
 
     pub async fn delete_draft(
@@ -2739,7 +3382,8 @@ impl AtProtoClient {
         input: &DeleteDraftInput,
         auth: Option<&AtProtoAuth>,
     ) -> Result<XrpcResponse<()>, AtProtoApiError> {
-        self.xrpc_procedure_empty("app.bsky.draft.deleteDraft", Some(input), auth, None).await
+        self.xrpc_procedure_empty("app.bsky.draft.deleteDraft", Some(input), auth, None)
+            .await
     }
 
     pub async fn get_drafts(
@@ -2749,9 +3393,12 @@ impl AtProtoClient {
         auth: Option<&AtProtoAuth>,
     ) -> Result<XrpcResponse<GetDraftsOutput>, AtProtoApiError> {
         let mut params = Vec::new();
-        if let Some(l) = limit { params.push(("limit".to_string(), l.to_string())); }
+        if let Some(l) = limit {
+            params.push(("limit".to_string(), l.to_string()));
+        }
         push_opt_param(&mut params, "cursor", cursor);
-        self.xrpc_query("app.bsky.draft.getDrafts", &params, auth, None).await
+        self.xrpc_query("app.bsky.draft.getDrafts", &params, auth, None)
+            .await
     }
 
     pub async fn get_labeler_services(
@@ -2761,10 +3408,15 @@ impl AtProtoClient {
         auth: Option<&AtProtoAuth>,
         opts: Option<&AtProtoRequestOptions>,
     ) -> Result<XrpcResponse<GetLabelerServicesOutput>, AtProtoApiError> {
-        let mut params: Vec<(String, String)> = dids.iter().map(|d| ("dids".to_string(), d.as_str().to_string()))
+        let mut params: Vec<(String, String)> = dids
+            .iter()
+            .map(|d| ("dids".to_string(), d.as_str().to_string()))
             .collect();
-        if let Some(det) = detailed { params.push(("detailed".to_string(), det.to_string())); }
-        self.xrpc_query("app.bsky.labeler.getServices", &params, auth, opts).await
+        if let Some(det) = detailed {
+            params.push(("detailed".to_string(), det.to_string()));
+        }
+        self.xrpc_query("app.bsky.labeler.getServices", &params, auth, opts)
+            .await
     }
 
     pub async fn get_trending_topics(
@@ -2772,8 +3424,16 @@ impl AtProtoClient {
         limit: Option<u32>,
     ) -> Result<XrpcResponse<GetTrendingTopicsOutput>, AtProtoApiError> {
         let mut params = Vec::new();
-        if let Some(l) = limit { params.push(("limit".to_string(), l.to_string())); }
-        self.xrpc_query("app.bsky.unspecced.getTrendingTopics", &params, Some(&AtProtoAuth::Anonymous), None).await
+        if let Some(l) = limit {
+            params.push(("limit".to_string(), l.to_string()));
+        }
+        self.xrpc_query(
+            "app.bsky.unspecced.getTrendingTopics",
+            &params,
+            Some(&AtProtoAuth::Anonymous),
+            None,
+        )
+        .await
     }
 
     pub async fn get_trends(
@@ -2783,8 +3443,11 @@ impl AtProtoClient {
         opts: Option<&AtProtoRequestOptions>,
     ) -> Result<XrpcResponse<GetTrendsOutput>, AtProtoApiError> {
         let mut params = Vec::new();
-        if let Some(l) = limit { params.push(("limit".to_string(), l.to_string())); }
-        self.xrpc_query("app.bsky.unspecced.getTrends", &params, auth, opts).await
+        if let Some(l) = limit {
+            params.push(("limit".to_string(), l.to_string()));
+        }
+        self.xrpc_query("app.bsky.unspecced.getTrends", &params, auth, opts)
+            .await
     }
 
     pub async fn get_popular_feed_generators(
@@ -2797,15 +3460,30 @@ impl AtProtoClient {
     ) -> Result<XrpcResponse<GetPopularFeedGeneratorsOutput>, AtProtoApiError> {
         let mut params = Vec::new();
         push_opt_param(&mut params, "query", query);
-        if let Some(l) = limit { params.push(("limit".to_string(), l.to_string())); }
+        if let Some(l) = limit {
+            params.push(("limit".to_string(), l.to_string()));
+        }
         push_opt_param(&mut params, "cursor", cursor);
-        self.xrpc_query("app.bsky.unspecced.getPopularFeedGenerators", &params, auth, opts).await
+        self.xrpc_query(
+            "app.bsky.unspecced.getPopularFeedGenerators",
+            &params,
+            auth,
+            opts,
+        )
+        .await
     }
 
-    pub async fn get_tagged_suggestions(&self,) -> Result<XrpcResponse<GetTaggedSuggestionsOutput>, AtProtoApiError> {
-        self.xrpc_query("app.bsky.unspecced.getTaggedSuggestions", &[], Some(&AtProtoAuth::Anonymous), None).await
+    pub async fn get_tagged_suggestions(
+        &self,
+    ) -> Result<XrpcResponse<GetTaggedSuggestionsOutput>, AtProtoApiError> {
+        self.xrpc_query(
+            "app.bsky.unspecced.getTaggedSuggestions",
+            &[],
+            Some(&AtProtoAuth::Anonymous),
+            None,
+        )
+        .await
     }
-
 
     pub async fn upload_video(
         &self,
@@ -2813,7 +3491,8 @@ impl AtProtoClient {
         bytes: Vec<u8>,
         auth: Option<&AtProtoAuth>,
     ) -> Result<XrpcResponse<JobStatus>, AtProtoApiError> {
-        self.xrpc_procedure_bytes("app.bsky.video.uploadVideo", mime_type, bytes, auth, None).await
+        self.xrpc_procedure_bytes("app.bsky.video.uploadVideo", mime_type, bytes, auth, None)
+            .await
     }
 
     pub async fn get_video_job_status(
@@ -2821,14 +3500,21 @@ impl AtProtoClient {
         job_id: &str,
     ) -> Result<XrpcResponse<GetJobStatusOutput>, AtProtoApiError> {
         let params = vec![("jobId".to_string(), job_id.to_string())];
-        self.xrpc_query("app.bsky.video.getJobStatus", &params, Some(&AtProtoAuth::Anonymous), None).await
+        self.xrpc_query(
+            "app.bsky.video.getJobStatus",
+            &params,
+            Some(&AtProtoAuth::Anonymous),
+            None,
+        )
+        .await
     }
 
     pub async fn get_video_upload_limits(
         &self,
         auth: Option<&AtProtoAuth>,
     ) -> Result<XrpcResponse<UploadLimits>, AtProtoApiError> {
-        self.xrpc_query("app.bsky.video.getUploadLimits", &[], auth, None).await
+        self.xrpc_query("app.bsky.video.getUploadLimits", &[], auth, None)
+            .await
     }
 }
 
@@ -2836,28 +3522,16 @@ impl AtProtoClient {
 // Ozone Moderation & Team Endpoints (13 methods)
 // ---------------------------------------------------------------------------
 
-
 impl AtProtoClient {
-
-
-
-
-
-
     pub async fn ozone_emit_event(
         &self,
         input: &EmitEventInput,
         auth: Option<&AtProtoAuth>,
         opts: Option<&AtProtoRequestOptions>,
     ) -> Result<XrpcResponse<ModEventView>, AtProtoApiError> {
-        self.xrpc_procedure("tools.ozone.moderation.emitEvent", Some(input), auth, opts).await
+        self.xrpc_procedure("tools.ozone.moderation.emitEvent", Some(input), auth, opts)
+            .await
     }
-
-
-
-
-
-
 }
 
 // ---------------------------------------------------------------------------
@@ -2908,18 +3582,30 @@ pub fn format_jetstream_ws_url(
     };
 
     let mut params: Vec<(String, String)> = Vec::new();
-    for pat in &opts.wanted_collections { params.push(("wantedCollections".to_string(), pat.to_string())); }
-    for did in &opts.wanted_dids { params.push(("wantedDids".to_string(), did.as_str().to_string())); }
+    for pat in &opts.wanted_collections {
+        params.push(("wantedCollections".to_string(), pat.to_string()));
+    }
+    for did in &opts.wanted_dids {
+        params.push(("wantedDids".to_string(), did.as_str().to_string()));
+    }
     if let Some(c) = opts.cursor {
         params.push(("cursor".to_string(), c.to_string()));
     }
-    if opts.compress { params.push(("compress".to_string(), "true".to_string())); }
+    if opts.compress {
+        params.push(("compress".to_string(), "true".to_string()));
+    }
     if let Some(max_bytes) = opts.max_message_size_bytes {
         params.push(("maxMessageSizeBytes".to_string(), max_bytes.to_string()));
     }
-    if opts.require_hello { params.push(("requireHello".to_string(), "true".to_string())); }
+    if opts.require_hello {
+        params.push(("requireHello".to_string(), "true".to_string()));
+    }
 
-    Ok(format!("{}/subscribe{}", ws_base.trim_end_matches('/'), build_query_string(&params)))
+    Ok(format!(
+        "{}/subscribe{}",
+        ws_base.trim_end_matches('/'),
+        build_query_string(&params)
+    ))
 }
 
 /// Decompresses a zstd-encoded Jetstream binary frame with a hard `16 MiB` upper bound.
@@ -2931,18 +3617,21 @@ pub fn decompress_jetstream_payload(
     let mut out = Vec::new();
     match dictionary {
         Some(dict) if !dict.is_empty() => {
-            let decoder = zstd::stream::Decoder::with_dictionary(compressed, dict).map_err(|e| {
-                AtProtoApiError::Serialization(format!("Jetstream zstd dict decoder init: {e}"))
+            let decoder =
+                zstd::stream::Decoder::with_dictionary(compressed, dict).map_err(|e| {
+                    AtProtoApiError::Serialization(format!("Jetstream zstd dict decoder init: {e}"))
+                })?;
+            decoder.take(cap).read_to_end(&mut out).map_err(|e| {
+                AtProtoApiError::Serialization(format!("Jetstream zstd decode: {e}"))
             })?;
-            decoder.take(cap).read_to_end(&mut out)
-                .map_err(|e| AtProtoApiError::Serialization(format!("Jetstream zstd decode: {e}")))?;
         }
         _ => {
             let decoder = zstd::stream::Decoder::new(compressed).map_err(|e| {
                 AtProtoApiError::Serialization(format!("Jetstream zstd decoder init: {e}"))
             })?;
-            decoder.take(cap).read_to_end(&mut out)
-                .map_err(|e| AtProtoApiError::Serialization(format!("Jetstream zstd decode: {e}")))?;
+            decoder.take(cap).read_to_end(&mut out).map_err(|e| {
+                AtProtoApiError::Serialization(format!("Jetstream zstd decode: {e}"))
+            })?;
         }
     }
     if out.len() > MAX_JETSTREAM_DECOMPRESSED_BYTES {
@@ -2962,23 +3651,39 @@ pub struct JetstreamClient {
 
 impl JetstreamClient {
     pub fn new(http_client: HttpClient, base_url_override: Option<String>) -> Self {
-        let base_url = resolve_atproto_base_url(base_url_override.as_deref(), &http_client.base_url);
-        Self { base_url, http_client, }
+        let base_url =
+            resolve_atproto_base_url(base_url_override.as_deref(), &http_client.base_url);
+        Self {
+            base_url,
+            http_client,
+        }
     }
 
-    pub fn base_url(&self) -> &str { &self.base_url }
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
 
-    pub async fn connect(&self, opts: &JetstreamSubscribeOptions) -> Result<JetstreamStream, AtProtoApiError> {
+    pub async fn connect(
+        &self,
+        opts: &JetstreamSubscribeOptions,
+    ) -> Result<JetstreamStream, AtProtoApiError> {
         let ws_url = format_jetstream_ws_url(&self.base_url, opts)?;
         let compress = opts.compress;
         let dict = opts.zstd_dictionary.clone();
         let proxy = self.http_client.proxy();
 
-        let ws_stream = self.http_client.run_on_tokio(async move {
+        let ws_stream = self
+            .http_client
+            .run_on_tokio(async move {
                 crate::ensure_rustls_crypto_provider();
-                let mut req = ws_url.as_str().into_client_request().map_err(|e| {
-                    HttpClientError::Api { status: 400, message: format!("Invalid Jetstream WS request: {e}"), }
-                })?;
+                let mut req =
+                    ws_url
+                        .as_str()
+                        .into_client_request()
+                        .map_err(|e| HttpClientError::Api {
+                            status: 400,
+                            message: format!("Invalid Jetstream WS request: {e}"),
+                        })?;
                 if compress {
                     req.headers_mut().insert(
                         HeaderName::from_static("socket-encoding"),
@@ -2991,15 +3696,24 @@ impl JetstreamClient {
                         let parsed = reqwest::Url::parse(&ws_url).map_err(|e| {
                             HttpClientError::Proxy(format!("Invalid Jetstream WS URL: {e}"))
                         })?;
-                        let host = parsed.host_str()
-                            .ok_or_else(|| { HttpClientError::Proxy("Jetstream WS URL missing host".into()) })?
-                            .trim_matches(|c| c == '[' || c == ']').to_string();
+                        let host = parsed
+                            .host_str()
+                            .ok_or_else(|| {
+                                HttpClientError::Proxy("Jetstream WS URL missing host".into())
+                            })?
+                            .trim_matches(|c| c == '[' || c == ']')
+                            .to_string();
                         let port = parsed.port_or_known_default().unwrap_or_else(|| {
-                            if parsed.scheme().eq_ignore_ascii_case("wss") { 443 } else { 80 }
+                            if parsed.scheme().eq_ignore_ascii_case("wss") {
+                                443
+                            } else {
+                                80
+                            }
                         });
                         match open_tunneled_tcp(&host, port, cfg).await {
                             Ok(tcp) => {
-                                let (ws, _) = client_async_tls_with_config(req, tcp, None, None).await
+                                let (ws, _) = client_async_tls_with_config(req, tcp, None, None)
+                                    .await
                                     .map_err(|e| HttpClientError::Api {
                                         status: 502,
                                         message: format!("Jetstream proxied WS handshake: {e}"),
@@ -3007,32 +3721,37 @@ impl JetstreamClient {
                                 ws
                             }
                             Err(HttpClientError::Proxy(_)) if cfg.fallback_to_direct => {
-                                let (ws, _) = connect_async(req).await.map_err(|e| {
-                                    HttpClientError::Api {
+                                let (ws, _) =
+                                    connect_async(req).await.map_err(|e| HttpClientError::Api {
                                         status: 502,
                                         message: format!("Jetstream WS connect: {e}"),
-                                    }
-                                })?;
+                                    })?;
                                 ws
                             }
                             Err(e) => return Err(e),
                         }
                     }
                     _ => {
-                        let (ws, _) = connect_async(req).await.map_err(|e| HttpClientError::Api {
-                            status: 502,
-                            message: format!("Jetstream WS connect: {e}"),
-                        })?;
+                        let (ws, _) =
+                            connect_async(req).await.map_err(|e| HttpClientError::Api {
+                                status: 502,
+                                message: format!("Jetstream WS connect: {e}"),
+                            })?;
                         ws
                     }
                 };
                 Ok(stream)
-            }).await.map_err(|e| match e {
+            })
+            .await
+            .map_err(|e| match e {
                 HttpClientError::Proxy(m) => AtProtoApiError::Proxy(m),
                 other => AtProtoApiError::WebSocket(other.to_string()),
             })?;
 
-        Ok(JetstreamStream { ws: ws_stream, zstd_dictionary: dict, })
+        Ok(JetstreamStream {
+            ws: ws_stream,
+            zstd_dictionary: dict,
+        })
     }
 }
 
@@ -3060,32 +3779,42 @@ impl JetstreamStream {
                     return Some(parsed);
                 }
                 Ok(WsMessage::Binary(bin)) => {
-                    let json_bytes = match decompress_jetstream_payload(&bin, self.zstd_dictionary.as_deref(),) {
-                        Ok(b) => b,
-                        Err(e) => return Some(Err(e)),
-                    };
+                    let json_bytes =
+                        match decompress_jetstream_payload(&bin, self.zstd_dictionary.as_deref()) {
+                            Ok(b) => b,
+                            Err(e) => return Some(Err(e)),
+                        };
                     let parsed =
                         serde_json::from_slice::<JetstreamEvent>(&json_bytes).map_err(|e| {
-                            AtProtoApiError::Serialization(format!("Invalid Jetstream zstd JSON frame: {e}"))
+                            AtProtoApiError::Serialization(format!(
+                                "Invalid Jetstream zstd JSON frame: {e}"
+                            ))
                         });
                     return Some(parsed);
                 }
                 Ok(WsMessage::Ping(payload)) => {
                     if let Err(e) = self.ws.send(WsMessage::Pong(payload)).await {
-                        return Some(Err(AtProtoApiError::WebSocket(format!("Jetstream pong send error: {e}"))));
+                        return Some(Err(AtProtoApiError::WebSocket(format!(
+                            "Jetstream pong send error: {e}"
+                        ))));
                     }
                 }
                 Ok(WsMessage::Pong(_)) | Ok(WsMessage::Frame(_)) => continue,
                 Ok(WsMessage::Close(_)) => return None,
-                Err(e) => { return Some(Err(AtProtoApiError::WebSocket(format!("Jetstream read error: {e}")))); }
+                Err(e) => {
+                    return Some(Err(AtProtoApiError::WebSocket(format!(
+                        "Jetstream read error: {e}"
+                    ))));
+                }
             }
         }
     }
 
-
     /// Gracefully closes the Jetstream WebSocket connection.
     pub async fn close(&mut self) -> Result<(), AtProtoApiError> {
-        self.ws.close(None).await.map_err(|e| AtProtoApiError::WebSocket(format!("Jetstream close: {e}")))
+        self.ws
+            .close(None)
+            .await
+            .map_err(|e| AtProtoApiError::WebSocket(format!("Jetstream close: {e}")))
     }
 }
-

@@ -58,39 +58,89 @@ struct PinMessageBody {
 }
 
 impl HttpClient {
-    pub async fn create_chat(&self, token: &str, req: &CreateChatRequest) -> Result<ChatDetailDto, HttpClientError> {
-        self.request_json(Method::POST, "/api/v1/chats/create", Some(token), Some(req)).await
+    pub async fn create_chat(
+        &self,
+        token: &str,
+        req: &CreateChatRequest,
+    ) -> Result<ChatDetailDto, HttpClientError> {
+        self.request_json(Method::POST, "/api/v1/chats/create", Some(token), Some(req))
+            .await
     }
 
-    pub async fn provision_welcome_chat(&self, token: &str) -> Result<ChatDetailDto, HttpClientError> {
-        self.request_json(Method::POST, "/api/v1/chats/welcome", Some(token), None::<&()>).await
+    pub async fn provision_welcome_chat(
+        &self,
+        token: &str,
+    ) -> Result<ChatDetailDto, HttpClientError> {
+        self.request_json(
+            Method::POST,
+            "/api/v1/chats/welcome",
+            Some(token),
+            None::<&()>,
+        )
+        .await
     }
 
     pub async fn delete_chat(&self, token: &str, chat_id: i64) -> Result<(), HttpClientError> {
         let path = format!("/api/v1/chats/{}", chat_id);
-        self.request_empty(Method::DELETE, &path, Some(token), None::<&()>).await
+        self.request_empty(Method::DELETE, &path, Some(token), None::<&()>)
+            .await
     }
 
-    pub async fn clear_chat_history(&self, token: &str, chat_id: i64) -> Result<(), HttpClientError> {
+    pub async fn clear_chat_history(
+        &self,
+        token: &str,
+        chat_id: i64,
+    ) -> Result<(), HttpClientError> {
         let path = format!("/api/v1/chats/{}/clear", chat_id);
-        self.request_empty(Method::POST, &path, Some(token), Some(&serde_json::json!({}))).await
+        self.request_empty(
+            Method::POST,
+            &path,
+            Some(token),
+            Some(&serde_json::json!({})),
+        )
+        .await
     }
 
-    pub async fn leave_or_delete_chat(&self, token: &str, chat_id: i64) -> Result<(), HttpClientError> {
+    pub async fn leave_or_delete_chat(
+        &self,
+        token: &str,
+        chat_id: i64,
+    ) -> Result<(), HttpClientError> {
         let path = format!("/api/v1/chats/{}/leave", chat_id);
-        self.request_empty(Method::POST, &path, Some(token), Some(&serde_json::json!({}))).await
+        self.request_empty(
+            Method::POST,
+            &path,
+            Some(token),
+            Some(&serde_json::json!({})),
+        )
+        .await
     }
 
-    pub async fn set_chat_ttl(&self, token: &str, chat_id: i64, ttl_seconds: u32) -> Result<u32, HttpClientError> {
+    pub async fn set_chat_ttl(
+        &self,
+        token: &str,
+        chat_id: i64,
+        ttl_seconds: u32,
+    ) -> Result<u32, HttpClientError> {
         let path = format!("/api/v1/chats/{}/ttl", chat_id);
         let body = serde_json::json!({ "ttl_seconds": ttl_seconds });
-        let resp: serde_json::Value = self.request_json(Method::POST, &path, Some(token), Some(&body)).await?;
-        Ok(resp.get("ttl_seconds").and_then(|v| v.as_u64()).unwrap_or(ttl_seconds as u64) as u32)
+        let resp: serde_json::Value = self
+            .request_json(Method::POST, &path, Some(token), Some(&body))
+            .await?;
+        Ok(resp
+            .get("ttl_seconds")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(ttl_seconds as u64) as u32)
     }
 
-    pub async fn list_invites(&self, token: &str, chat_id: i64) -> Result<Vec<InviteLinkDto>, HttpClientError> {
+    pub async fn list_invites(
+        &self,
+        token: &str,
+        chat_id: i64,
+    ) -> Result<Vec<InviteLinkDto>, HttpClientError> {
         let path = format!("/api/v1/chats/{}/invites", chat_id);
-        self.request_vec_or_field(Method::GET, &path, Some(token), &["invites", "items"]).await
+        self.request_vec_or_field(Method::GET, &path, Some(token), &["invites", "items"])
+            .await
     }
 
     pub async fn create_invite(
@@ -103,18 +153,44 @@ impl HttpClient {
         request_needed: bool,
     ) -> Result<InviteLinkDto, HttpClientError> {
         let path = format!("/api/v1/chats/{}/invites", chat_id);
-        let body = CreateInviteBody { title, usage_limit, expire_date_ms, request_needed };
-        self.request_json(Method::POST, &path, Some(token), Some(&body)).await
+        let body = CreateInviteBody {
+            title,
+            usage_limit,
+            expire_date_ms,
+            request_needed,
+        };
+        self.request_json(Method::POST, &path, Some(token), Some(&body))
+            .await
     }
 
-    pub async fn revoke_invite(&self, token: &str, chat_id: i64, invite_id: &str) -> Result<(), HttpClientError> {
-        let path = format!("/api/v1/chats/{}/invites/{}", chat_id, percent_encode_rfc3986(invite_id));
-        self.request_empty(Method::DELETE, &path, Some(token), None::<&()>).await
+    pub async fn revoke_invite(
+        &self,
+        token: &str,
+        chat_id: i64,
+        invite_id: &str,
+    ) -> Result<(), HttpClientError> {
+        let path = format!(
+            "/api/v1/chats/{}/invites/{}",
+            chat_id,
+            percent_encode_rfc3986(invite_id)
+        );
+        self.request_empty(Method::DELETE, &path, Some(token), None::<&()>)
+            .await
     }
 
-    pub async fn join_invite(&self, token: &str, code: &str) -> Result<ChatDetailDto, HttpClientError> {
+    pub async fn join_invite(
+        &self,
+        token: &str,
+        code: &str,
+    ) -> Result<ChatDetailDto, HttpClientError> {
         let body = JoinInviteBody { code };
-        self.request_json(Method::POST, "/api/v1/invites/join", Some(token), Some(&body)).await
+        self.request_json(
+            Method::POST,
+            "/api/v1/invites/join",
+            Some(token),
+            Some(&body),
+        )
+        .await
     }
 
     /// Joins an invite link and distinguishes `200 OK` (`Joined`) from `202 Accepted` (`PendingApproval`).
@@ -128,30 +204,57 @@ impl HttpClient {
         let bearer = token.to_string();
         let json_body = serde_json::json!({ "code": code });
         self.run_on_tokio(async move {
-            let resp = client.request(Method::POST, &url).bearer_auth(&bearer).json(&json_body).send().await?;
+            let resp = client
+                .request(Method::POST, &url)
+                .bearer_auth(&bearer)
+                .json(&json_body)
+                .send()
+                .await?;
             let status = resp.status();
             let text = resp.text().await?;
-            if !status.is_success() { return Err(extract_api_error(status, &text)); }
-            JoinInviteOutcomeDto::from_status_and_body(status.as_u16(), &text).map_err(HttpClientError::from)
-        }).await
+            if !status.is_success() {
+                return Err(extract_api_error(status, &text));
+            }
+            JoinInviteOutcomeDto::from_status_and_body(status.as_u16(), &text)
+                .map_err(HttpClientError::from)
+        })
+        .await
     }
 
     pub async fn list_folders(&self, token: &str) -> Result<Vec<ChatFolderDto>, HttpClientError> {
-        self.request_vec_or_field(Method::GET, "/api/v1/folders", Some(token), &["folders", "items"]).await
+        self.request_vec_or_field(
+            Method::GET,
+            "/api/v1/folders",
+            Some(token),
+            &["folders", "items"],
+        )
+        .await
     }
 
-    pub async fn save_folder(&self, token: &str, folder: &ChatFolderDto) -> Result<ChatFolderDto, HttpClientError> {
-        self.request_json(Method::POST, "/api/v1/folders", Some(token), Some(folder)).await
+    pub async fn save_folder(
+        &self,
+        token: &str,
+        folder: &ChatFolderDto,
+    ) -> Result<ChatFolderDto, HttpClientError> {
+        self.request_json(Method::POST, "/api/v1/folders", Some(token), Some(folder))
+            .await
     }
 
-    pub async fn update_folder(&self, token: &str, folder_id: i64, folder: &ChatFolderDto) -> Result<ChatFolderDto, HttpClientError> {
+    pub async fn update_folder(
+        &self,
+        token: &str,
+        folder_id: i64,
+        folder: &ChatFolderDto,
+    ) -> Result<ChatFolderDto, HttpClientError> {
         let path = format!("/api/v1/folders/{}", folder_id);
-        self.request_json(Method::PUT, &path, Some(token), Some(folder)).await
+        self.request_json(Method::PUT, &path, Some(token), Some(folder))
+            .await
     }
 
     pub async fn delete_folder(&self, token: &str, folder_id: i64) -> Result<(), HttpClientError> {
         let path = format!("/api/v1/folders/{}", folder_id);
-        self.request_empty(Method::DELETE, &path, Some(token), None::<&()>).await
+        self.request_empty(Method::DELETE, &path, Some(token), None::<&()>)
+            .await
     }
 
     pub async fn list_folder_links(
@@ -160,7 +263,8 @@ impl HttpClient {
         folder_id: i64,
     ) -> Result<Vec<FolderShareLinkDto>, HttpClientError> {
         let path = format!("/api/v1/folders/{}/links", folder_id);
-        self.request_vec_or_field(Method::GET, &path, Some(token), &["links", "items"]).await
+        self.request_vec_or_field(Method::GET, &path, Some(token), &["links", "items"])
+            .await
     }
 
     pub async fn create_folder_link(
@@ -172,62 +276,151 @@ impl HttpClient {
     ) -> Result<FolderShareLinkDto, HttpClientError> {
         let path = format!("/api/v1/folders/{}/links", folder_id);
         let mut body = serde_json::Map::new();
-        if let Some(t) = title { body.insert("title".to_string(), serde_json::json!(t)); }
-        if let Some(ids) = chat_ids { body.insert("chat_ids".to_string(), serde_json::json!(ids)); }
+        if let Some(t) = title {
+            body.insert("title".to_string(), serde_json::json!(t));
+        }
+        if let Some(ids) = chat_ids {
+            body.insert("chat_ids".to_string(), serde_json::json!(ids));
+        }
         let val = serde_json::Value::Object(body);
-        self.request_json(Method::POST, &path, Some(token), Some(&val)).await
+        self.request_json(Method::POST, &path, Some(token), Some(&val))
+            .await
     }
 
-    pub async fn delete_folder_link(&self, token: &str, folder_id: i64, slug: &str) -> Result<(), HttpClientError> {
-        let path = format!("/api/v1/folders/{}/links/{}", folder_id, percent_encode_rfc3986(slug));
-        self.request_empty(Method::DELETE, &path, Some(token), None::<&()>).await
+    pub async fn delete_folder_link(
+        &self,
+        token: &str,
+        folder_id: i64,
+        slug: &str,
+    ) -> Result<(), HttpClientError> {
+        let path = format!(
+            "/api/v1/folders/{}/links/{}",
+            folder_id,
+            percent_encode_rfc3986(slug)
+        );
+        self.request_empty(Method::DELETE, &path, Some(token), None::<&()>)
+            .await
     }
 
-
-    pub async fn import_folder_link(&self, token: &str, slug: &str) -> Result<ChatFolderDto, HttpClientError> {
-        let clean = slug.trim().rsplit("/addlist/").next().unwrap_or(slug.trim()).split(['?', '#']).next()
+    pub async fn import_folder_link(
+        &self,
+        token: &str,
+        slug: &str,
+    ) -> Result<ChatFolderDto, HttpClientError> {
+        let clean = slug
+            .trim()
+            .rsplit("/addlist/")
+            .next()
+            .unwrap_or(slug.trim())
+            .split(['?', '#'])
+            .next()
             .unwrap_or(slug.trim());
-        let path = format!("/api/v1/folders/links/{}/join", percent_encode_rfc3986(clean));
-        let val: serde_json::Value = self.request_json(Method::POST, &path, Some(token), None::<&()>).await?;
+        let path = format!(
+            "/api/v1/folders/links/{}/join",
+            percent_encode_rfc3986(clean)
+        );
+        let val: serde_json::Value = self
+            .request_json(Method::POST, &path, Some(token), None::<&()>)
+            .await?;
         let target = val.get("folder").cloned().unwrap_or(val);
         Ok(serde_json::from_value(target)?)
     }
 
-    pub async fn set_chat_archived(&self, token: &str, chat_id: i64, archived: bool) -> Result<(), HttpClientError> {
+    pub async fn set_chat_archived(
+        &self,
+        token: &str,
+        chat_id: i64,
+        archived: bool,
+    ) -> Result<(), HttpClientError> {
         let path = format!("/api/v1/chats/{}/archive", chat_id);
-        let body = BoolFlagBody { archived: Some(archived), pinned: None, muted: None, mute_until_ms: None };
-        self.request_empty(Method::POST, &path, Some(token), Some(&body)).await
+        let body = BoolFlagBody {
+            archived: Some(archived),
+            pinned: None,
+            muted: None,
+            mute_until_ms: None,
+        };
+        self.request_empty(Method::POST, &path, Some(token), Some(&body))
+            .await
     }
 
-    pub async fn set_chat_pinned(&self, token: &str, chat_id: i64, pinned: bool) -> Result<(), HttpClientError> {
+    pub async fn set_chat_pinned(
+        &self,
+        token: &str,
+        chat_id: i64,
+        pinned: bool,
+    ) -> Result<(), HttpClientError> {
         let path = format!("/api/v1/chats/{}/pin", chat_id);
-        let body = BoolFlagBody { archived: None, pinned: Some(pinned), muted: None, mute_until_ms: None };
-        self.request_empty(Method::POST, &path, Some(token), Some(&body)).await
+        let body = BoolFlagBody {
+            archived: None,
+            pinned: Some(pinned),
+            muted: None,
+            mute_until_ms: None,
+        };
+        self.request_empty(Method::POST, &path, Some(token), Some(&body))
+            .await
     }
 
-    pub async fn set_chat_muted(&self, token: &str, chat_id: i64, muted: bool, mute_until_ms: Option<i64>) -> Result<(), HttpClientError> {
+    pub async fn set_chat_muted(
+        &self,
+        token: &str,
+        chat_id: i64,
+        muted: bool,
+        mute_until_ms: Option<i64>,
+    ) -> Result<(), HttpClientError> {
         let path = format!("/api/v1/chats/{}/mute", chat_id);
-        let body = BoolFlagBody { archived: None, pinned: None, muted: Some(muted), mute_until_ms };
-        self.request_empty(Method::POST, &path, Some(token), Some(&body)).await
+        let body = BoolFlagBody {
+            archived: None,
+            pinned: None,
+            muted: Some(muted),
+            mute_until_ms,
+        };
+        self.request_empty(Method::POST, &path, Some(token), Some(&body))
+            .await
     }
 
-    pub async fn list_pinned_messages(&self, token: &str, chat_id: i64) -> Result<Vec<PinnedMessageDto>, HttpClientError> {
+    pub async fn list_pinned_messages(
+        &self,
+        token: &str,
+        chat_id: i64,
+    ) -> Result<Vec<PinnedMessageDto>, HttpClientError> {
         let path = format!("/api/v1/chats/{}/pins", chat_id);
-        self.request_vec_or_field(Method::GET, &path, Some(token), &["pins", "pinned_messages", "items"]).await
+        self.request_vec_or_field(
+            Method::GET,
+            &path,
+            Some(token),
+            &["pins", "pinned_messages", "items"],
+        )
+        .await
     }
 
-    pub async fn pin_message(&self, token: &str, chat_id: i64, message_id: i64) -> Result<PinnedMessageDto, HttpClientError> {
+    pub async fn pin_message(
+        &self,
+        token: &str,
+        chat_id: i64,
+        message_id: i64,
+    ) -> Result<PinnedMessageDto, HttpClientError> {
         let path = format!("/api/v1/chats/{}/pins", chat_id);
         let body = PinMessageBody { message_id };
-        self.request_json(Method::POST, &path, Some(token), Some(&body)).await
+        self.request_json(Method::POST, &path, Some(token), Some(&body))
+            .await
     }
 
-    pub async fn unpin_message(&self, token: &str, chat_id: i64, message_id: i64) -> Result<(), HttpClientError> {
+    pub async fn unpin_message(
+        &self,
+        token: &str,
+        chat_id: i64,
+        message_id: i64,
+    ) -> Result<(), HttpClientError> {
         let path = format!("/api/v1/chats/{}/pins/{}", chat_id, message_id);
-        self.request_empty(Method::DELETE, &path, Some(token), None::<&()>).await
+        self.request_empty(Method::DELETE, &path, Some(token), None::<&()>)
+            .await
     }
 
-    pub async fn get_draft(&self, token: &str, chat_id: i64) -> Result<Option<DraftDto>, HttpClientError> {
+    pub async fn get_draft(
+        &self,
+        token: &str,
+        chat_id: i64,
+    ) -> Result<Option<DraftDto>, HttpClientError> {
         self.get_draft_in_topic(token, chat_id, None).await
     }
 
@@ -241,22 +434,42 @@ impl HttpClient {
             Some(tid) => format!("/api/v1/chats/{}/draft?topic_id={}", chat_id, tid),
             None => format!("/api/v1/chats/{}/draft", chat_id),
         };
-        let val: serde_json::Value = self.request_json(Method::GET, &path, Some(token), None::<&()>).await?;
-        if val.is_null() { return Ok(None); }
-        if let Some(inner) = val.get("draft") { return Ok(serde_json::from_value(inner.clone())?); }
+        let val: serde_json::Value = self
+            .request_json(Method::GET, &path, Some(token), None::<&()>)
+            .await?;
+        if val.is_null() {
+            return Ok(None);
+        }
+        if let Some(inner) = val.get("draft") {
+            return Ok(serde_json::from_value(inner.clone())?);
+        }
         Ok(Some(serde_json::from_value(val)?))
     }
 
-    pub async fn save_draft(&self, token: &str, chat_id: i64, draft: &DraftDto) -> Result<DraftDto, HttpClientError> {
+    pub async fn save_draft(
+        &self,
+        token: &str,
+        chat_id: i64,
+        draft: &DraftDto,
+    ) -> Result<DraftDto, HttpClientError> {
         let path = format!("/api/v1/chats/{}/draft", chat_id);
-        let val: serde_json::Value = self.request_json(Method::PUT, &path, Some(token), Some(draft)).await?;
-        if let Some(inner) = val.get("draft") { return Ok(serde_json::from_value(inner.clone())?); }
+        let val: serde_json::Value = self
+            .request_json(Method::PUT, &path, Some(token), Some(draft))
+            .await?;
+        if let Some(inner) = val.get("draft") {
+            return Ok(serde_json::from_value(inner.clone())?);
+        }
         Ok(serde_json::from_value(val)?)
     }
 
-    pub async fn get_send_as_peers(&self, token: &str, chat_id: i64) -> Result<Vec<SendAsPeerDto>, HttpClientError> {
+    pub async fn get_send_as_peers(
+        &self,
+        token: &str,
+        chat_id: i64,
+    ) -> Result<Vec<SendAsPeerDto>, HttpClientError> {
         let path = format!("/api/v1/chats/{}/send_as", chat_id);
-        self.request_vec_or_field(Method::GET, &path, Some(token), &["peers", "items"]).await
+        self.request_vec_or_field(Method::GET, &path, Some(token), &["peers", "items"])
+            .await
     }
 
     pub async fn clear_draft(&self, token: &str, chat_id: i64) -> Result<(), HttpClientError> {
@@ -273,26 +486,66 @@ impl HttpClient {
             Some(tid) => format!("/api/v1/chats/{}/draft?topic_id={}", chat_id, tid),
             None => format!("/api/v1/chats/{}/draft", chat_id),
         };
-        self.request_empty(Method::DELETE, &path, Some(token), None::<&()>).await
+        self.request_empty(Method::DELETE, &path, Some(token), None::<&()>)
+            .await
     }
 
-    pub async fn send_message_rich(&self, token: &str, req: &ProtoSendMessageHttpRequest) -> Result<ProtoSendMessageHttpResponse, HttpClientError> {
-        self.request_json(Method::POST, "/api/v1/messages/send", Some(token), Some(req)).await
+    pub async fn send_message_rich(
+        &self,
+        token: &str,
+        req: &ProtoSendMessageHttpRequest,
+    ) -> Result<ProtoSendMessageHttpResponse, HttpClientError> {
+        self.request_json(
+            Method::POST,
+            "/api/v1/messages/send",
+            Some(token),
+            Some(req),
+        )
+        .await
     }
 
-    pub async fn edit_message(&self, token: &str, chat_id: i64, message_id: i64, req: &EditMessageHttpRequest) -> Result<(), HttpClientError> {
+    pub async fn edit_message(
+        &self,
+        token: &str,
+        chat_id: i64,
+        message_id: i64,
+        req: &EditMessageHttpRequest,
+    ) -> Result<(), HttpClientError> {
         let path = format!("/api/v1/chats/{}/messages/{}", chat_id, message_id);
-        self.request_empty(Method::PUT, &path, Some(token), Some(req)).await
+        self.request_empty(Method::PUT, &path, Some(token), Some(req))
+            .await
     }
 
-    pub async fn delete_message(&self, token: &str, chat_id: i64, message_id: i64, revoke: bool) -> Result<(), HttpClientError> {
-        let path = format!("/api/v1/chats/{}/messages/{}?revoke={}", chat_id, message_id, revoke);
-        self.request_empty(Method::DELETE, &path, Some(token), None::<&()>).await
+    pub async fn delete_message(
+        &self,
+        token: &str,
+        chat_id: i64,
+        message_id: i64,
+        revoke: bool,
+    ) -> Result<(), HttpClientError> {
+        let path = format!(
+            "/api/v1/chats/{}/messages/{}?revoke={}",
+            chat_id, message_id, revoke
+        );
+        self.request_empty(Method::DELETE, &path, Some(token), None::<&()>)
+            .await
     }
 
-    pub async fn react_to_message(&self, token: &str, chat_id: i64, message_id: i64, req: &ReactionHttpRequest) -> Result<ReactionHttpResponse, HttpClientError> {
-        let path = format!("/api/v1/chats/{}/messages/{}/reactions", chat_id, message_id);
-        match self.request_json(Method::POST, &path, Some(token), Some(req)).await {
+    pub async fn react_to_message(
+        &self,
+        token: &str,
+        chat_id: i64,
+        message_id: i64,
+        req: &ReactionHttpRequest,
+    ) -> Result<ReactionHttpResponse, HttpClientError> {
+        let path = format!(
+            "/api/v1/chats/{}/messages/{}/reactions",
+            chat_id, message_id
+        );
+        match self
+            .request_json(Method::POST, &path, Some(token), Some(req))
+            .await
+        {
             Err(HttpClientError::Api { status, .. }) if status == 404 || status == 405 => {
                 #[derive(Serialize)]
                 struct LegacyReactionBody<'a> {
@@ -308,31 +561,59 @@ impl HttpClient {
                     emoji: &req.emoji,
                     action: req.action.as_deref(),
                 };
-                self.request_json(Method::POST, "/api/v1/messages/reaction", Some(token), Some(&legacy)).await
+                self.request_json(
+                    Method::POST,
+                    "/api/v1/messages/reaction",
+                    Some(token),
+                    Some(&legacy),
+                )
+                .await
             }
             other => other,
         }
     }
 
-    pub async fn create_poll(&self, token: &str, chat_id: i64, req: &CreatePollHttpRequest) -> Result<PollHttpResponse, HttpClientError> {
+    pub async fn create_poll(
+        &self,
+        token: &str,
+        chat_id: i64,
+        req: &CreatePollHttpRequest,
+    ) -> Result<PollHttpResponse, HttpClientError> {
         let path = format!("/api/v1/chats/{}/polls", chat_id);
-        self.request_json(Method::POST, &path, Some(token), Some(req)).await
+        self.request_json(Method::POST, &path, Some(token), Some(req))
+            .await
     }
 
-    pub async fn vote_poll(&self, token: &str, poll_id: u64, option_ids: Vec<u8>) -> Result<PollHttpResponse, HttpClientError> {
+    pub async fn vote_poll(
+        &self,
+        token: &str,
+        poll_id: u64,
+        option_ids: Vec<u8>,
+    ) -> Result<PollHttpResponse, HttpClientError> {
         let path = format!("/api/v1/polls/{}/vote", poll_id);
         let body = VotePollHttpRequest { option_ids };
-        self.request_json(Method::POST, &path, Some(token), Some(&body)).await
+        self.request_json(Method::POST, &path, Some(token), Some(&body))
+            .await
     }
 
-    pub async fn close_poll(&self, token: &str, poll_id: u64) -> Result<PollHttpResponse, HttpClientError> {
+    pub async fn close_poll(
+        &self,
+        token: &str,
+        poll_id: u64,
+    ) -> Result<PollHttpResponse, HttpClientError> {
         let path = format!("/api/v1/polls/{}/close", poll_id);
-        self.request_json(Method::POST, &path, Some(token), None::<&()>).await
+        self.request_json(Method::POST, &path, Some(token), None::<&()>)
+            .await
     }
 
-    pub async fn mark_chat_read(&self, token: &str, chat_id: i64, req: &ReadChatHttpRequest) -> Result<ReadChatHttpResponse, HttpClientError> {
+    pub async fn mark_chat_read(
+        &self,
+        token: &str,
+        chat_id: i64,
+        req: &ReadChatHttpRequest,
+    ) -> Result<ReadChatHttpResponse, HttpClientError> {
         let path = format!("/api/v1/chats/{}/read", chat_id);
-        self.request_json(Method::POST, &path, Some(token), Some(req)).await
+        self.request_json(Method::POST, &path, Some(token), Some(req))
+            .await
     }
-
 }

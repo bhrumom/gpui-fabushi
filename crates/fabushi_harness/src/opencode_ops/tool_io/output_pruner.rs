@@ -118,11 +118,6 @@ impl ToolOutputSpiller {
         self
     }
 
-    pub fn with_retention(mut self, retention: Duration) -> Self {
-        self.retention = retention;
-        self
-    }
-
     pub fn spill_dir(&self) -> PathBuf {
         self.data_dir.join(TOOL_OUTPUT_SUBDIR)
     }
@@ -152,7 +147,9 @@ impl ToolOutputSpiller {
         let file_name = format!("tool_{}.txt", sanitize_tool_id(tool_id));
         let target_path = spill_dir.join(file_name);
 
-        match fs::create_dir_all(&spill_dir).and_then(|_| fs::write(&target_path, raw_output.as_bytes())) {
+        match fs::create_dir_all(&spill_dir)
+            .and_then(|_| fs::write(&target_path, raw_output.as_bytes()))
+        {
             Ok(()) => {
                 let text_for_model = format!(
                     "{preview}\n\n[Tool output truncated at {} lines / {} bytes; full output ({original_lines} lines, {original_bytes} bytes) spilled to {}]",
@@ -191,11 +188,6 @@ impl ToolOutputSpiller {
                 }
             }
         }
-    }
-
-    /// Removes `<data>/tool-output/tool_*` spill files older than `self.retention` (7 days default).
-    pub fn sweep_expired(&self, now: SystemTime) -> ToolOutputSweepReport {
-        sweep_expired_tool_outputs(&self.data_dir, now, self.retention)
     }
 }
 

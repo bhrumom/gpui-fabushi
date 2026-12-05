@@ -85,7 +85,9 @@ impl CodingProviderKind {
     }
 
     /// Whether the provider speaks Agent Client Protocol (ACP) directly.
-    pub fn supports_acp(&self) -> bool { matches!(self, Self::OpenCode | Self::CursorCli | Self::AcpCustom) }
+    pub fn supports_acp(&self) -> bool {
+        matches!(self, Self::OpenCode | Self::CursorCli | Self::AcpCustom)
+    }
 
     /// Parses a provider kind from canonical names or common CLI aliases.
     pub fn parse(raw: &str) -> Option<Self> {
@@ -96,7 +98,9 @@ impl CodingProviderKind {
             "cursor_cli" | "cursorcli" | "cursor-cli" | "cursor" | "cursor-agent"
             | "cursor_agent" => Some(Self::CursorCli),
             "antigravity" | "agy" => Some(Self::Antigravity),
-            "acp_custom" | "acpcustom" | "acp-custom" | "acp" | "custom_acp" => { Some(Self::AcpCustom) }
+            "acp_custom" | "acpcustom" | "acp-custom" | "acp" | "custom_acp" => {
+                Some(Self::AcpCustom)
+            }
             _ => None,
         }
     }
@@ -115,17 +119,29 @@ pub enum CodingPermissionMode {
 impl CodingPermissionMode {
     /// Canonical snake_case identifier matching serde serialization.
     pub fn as_str(&self) -> &'static str {
-        match self { Self::Ask => "ask", Self::AutoEdit => "auto_edit", Self::FullAccess => "full_access", }
+        match self {
+            Self::Ask => "ask",
+            Self::AutoEdit => "auto_edit",
+            Self::FullAccess => "full_access",
+        }
     }
 
     /// Localized Chinese label for desktop/miniapp UI.
     pub fn label_zh(&self) -> &'static str {
-        match self { Self::Ask => "每次询问", Self::AutoEdit => "自动编辑", Self::FullAccess => "完全访问", }
+        match self {
+            Self::Ask => "每次询问",
+            Self::AutoEdit => "自动编辑",
+            Self::FullAccess => "完全访问",
+        }
     }
 
     /// Localized English label for desktop/miniapp UI.
     pub fn label_en(&self) -> &'static str {
-        match self { Self::Ask => "Ask", Self::AutoEdit => "Auto Edit", Self::FullAccess => "Full Access", }
+        match self {
+            Self::Ask => "Ask",
+            Self::AutoEdit => "Auto Edit",
+            Self::FullAccess => "Full Access",
+        }
     }
 
     /// Parses a permission mode from canonical strings or aliases.
@@ -133,7 +149,9 @@ impl CodingPermissionMode {
         match raw.trim().to_ascii_lowercase().as_str() {
             "ask" | "prompt" => Some(Self::Ask),
             "auto_edit" | "autoedit" | "auto-edit" => Some(Self::AutoEdit),
-            "full_access" | "fullaccess" | "full-access" | "full" | "autonomous" => { Some(Self::FullAccess) }
+            "full_access" | "fullaccess" | "full-access" | "full" | "autonomous" => {
+                Some(Self::FullAccess)
+            }
             _ => None,
         }
     }
@@ -208,7 +226,9 @@ pub struct CodingTokenUsage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum CodingControlAction {
-    SetWorkspace { path: String, },
+    SetWorkspace {
+        path: String,
+    },
     WorktreeOp {
         op: String,
         #[serde(default)]
@@ -223,8 +243,12 @@ pub enum CodingControlAction {
         turn_idx: Option<u64>,
     },
     ListModels,
-    SetModel { model: String, },
-    SetPermissionMode { mode: CodingPermissionMode, },
+    SetModel {
+        model: String,
+    },
+    SetPermissionMode {
+        mode: CodingPermissionMode,
+    },
     CommitAndPr {
         #[serde(default)]
         message: Option<String>,
@@ -234,7 +258,9 @@ pub enum CodingControlAction {
     GetStatus,
     CheckLogin,
     ResetSession,
-    BuildHandoffSummary { target_bot_username: String, },
+    BuildHandoffSummary {
+        target_bot_username: String,
+    },
 }
 
 /// Commands pushed from server to desktop/host runtime (`UpdateEvent::CodingHostCommand`).
@@ -301,7 +327,11 @@ pub enum CodingHostEvent {
         os_name: String,
         providers: Vec<DetectedCodingProvider>,
     },
-    ProbeResult { req_id: String, device_id: String, providers: Vec<DetectedCodingProvider>, },
+    ProbeResult {
+        req_id: String,
+        device_id: String,
+        providers: Vec<DetectedCodingProvider>,
+    },
     TurnStarted {
         turn_id: String,
         #[serde(default)]
@@ -319,8 +349,14 @@ pub enum CodingHostEvent {
         #[serde(default)]
         detail: Option<String>,
     },
-    TurnThinkingDelta { turn_id: String, delta: String, },
-    TurnTextDelta { turn_id: String, delta: String, },
+    TurnThinkingDelta {
+        turn_id: String,
+        delta: String,
+    },
+    TurnTextDelta {
+        turn_id: String,
+        delta: String,
+    },
     TurnToolStep {
         turn_id: String,
         call_id: String,
@@ -368,4 +404,3 @@ pub enum CodingHostEvent {
         handoff_summary: Option<String>,
     },
 }
-

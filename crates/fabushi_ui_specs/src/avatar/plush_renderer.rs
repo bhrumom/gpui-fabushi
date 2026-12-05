@@ -109,12 +109,7 @@ impl PlushFeltRenderer {
 
     pub fn for_character(character: PlushCharacterId, state: PlushState) -> Self {
         let spec = character.spec();
-        let mut renderer = Self::new(
-            spec.engine_shape,
-            spec.ink,
-            BloubExpression::Neutre,
-            state,
-        );
+        let mut renderer = Self::new(spec.engine_shape, spec.ink, BloubExpression::Neutre, state);
         renderer.character = Some(character);
         let target = BodyTarget::from_config(Some(character), spec.engine_shape, spec.ink);
         renderer.ink_hex = target.ink_hex.clone();
@@ -543,7 +538,11 @@ impl PlushFeltRenderer {
         let rim_offsets = eye_scale_offsets(&scale_inputs, self.eye_scale);
 
         let z_level = if reduced_motion {
-            if self.state == PlushState::Asleep { 1.0 } else { 0.0 }
+            if self.state == PlushState::Asleep {
+                1.0
+            } else {
+                0.0
+            }
         } else {
             decor_level(self.zs_track, sample_t)
         };
@@ -556,8 +555,7 @@ impl PlushFeltRenderer {
         let eyes: [PlushEyeLayer; 2] = std::array::from_fn(|idx| {
             let tr = raw_eyes[idx];
             let pad = active_pads[idx];
-            let (cap_w, cap_h) =
-                rest_capsule(&tr.matrix, tr.open_squash, tr.rest_open, tr.w, tr.h);
+            let (cap_w, cap_h) = rest_capsule(&tr.matrix, tr.open_squash, tr.rest_open, tr.w, tr.h);
             let pieces = pad_pieces(&pad, cap_w, cap_h);
             let (fade_from_pad, fade_from_pieces) = match self.pad_fade.from_pads {
                 Some(prev) if pad_fade < 1.0 && prev[idx].file_x != pad.file_x => {
@@ -631,7 +629,13 @@ impl PlushFeltRenderer {
             };
             let r = 0.15 * over;
             let ang = (-42.0_f64).to_radians();
-            Some(ball_box(ang.cos() * 1.003, ang.sin() * 1.003, r, 1.0, RAYON))
+            Some(ball_box(
+                ang.cos() * 1.003,
+                ang.sin() * 1.003,
+                r,
+                1.0,
+                RAYON,
+            ))
         } else {
             None
         };
@@ -671,4 +675,3 @@ impl PlushFeltRenderer {
         }
     }
 }
-

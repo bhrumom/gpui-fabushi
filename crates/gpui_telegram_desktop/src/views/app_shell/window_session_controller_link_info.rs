@@ -278,9 +278,8 @@ impl WindowSessionControllerLinkInfo {
                     None => (rest, None),
                 };
                 let mut segments = clean_path.split('/').filter(|s| !s.is_empty());
-                let is_known_short_host = host == "connect.ombhrum.com"
-                    || host == "t.me"
-                    || host == "telegram.me";
+                let is_known_short_host =
+                    host == "connect.ombhrum.com" || host == "t.me" || host == "telegram.me";
                 if let Some(first) = segments.next() {
                     if let Some(code) = first.strip_prefix('+').filter(|c| !c.is_empty()) {
                         let mut info = PeerByLinkInfo::new();
@@ -288,7 +287,8 @@ impl WindowSessionControllerLinkInfo {
                         info.join_channel = true;
                         return LinkInfoType::Peer(info);
                     }
-                    if first.eq_ignore_ascii_case("joinchat") || first.eq_ignore_ascii_case("join") {
+                    if first.eq_ignore_ascii_case("joinchat") || first.eq_ignore_ascii_case("join")
+                    {
                         if let Some(code) = segments.next().filter(|c| !c.is_empty()) {
                             let mut info = PeerByLinkInfo::new();
                             info.chat_link_slug = Some(code.to_string());
@@ -299,7 +299,9 @@ impl WindowSessionControllerLinkInfo {
                     if is_known_short_host {
                         if first == "u" {
                             if let Some(uid_or_uname) = segments.next() {
-                                return LinkInfoType::Peer(PeerByLinkInfo::for_username(uid_or_uname));
+                                return LinkInfoType::Peer(PeerByLinkInfo::for_username(
+                                    uid_or_uname,
+                                ));
                             }
                         }
                         let mut info = PeerByLinkInfo::for_username(first);
@@ -334,7 +336,10 @@ impl WindowSessionControllerLinkInfo {
             return LinkInfoType::Url(trimmed.to_string());
         }
 
-        if let Some(uname) = trimmed.strip_prefix('@').filter(|u| !u.is_empty() && !u.contains(' ')) {
+        if let Some(uname) = trimmed
+            .strip_prefix('@')
+            .filter(|u| !u.is_empty() && !u.contains(' '))
+        {
             return LinkInfoType::Peer(PeerByLinkInfo::for_username(uname));
         }
 
@@ -393,13 +398,12 @@ impl Render for WindowSessionControllerLinkInfo {
                     .font_weight(FontWeight::BOLD)
                     .text_sm()
                     .text_color(rgb(0xFFFFFF))
-                    .child("Deep Link Resolver")
+                    .child("Deep Link Resolver"),
             )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(0x82868A))
-                    .child(format!("Status: {}, History: {}", status, self.history.len()))
-            )
+            .child(div().text_xs().text_color(rgb(0x82868A)).child(format!(
+                "Status: {}, History: {}",
+                status,
+                self.history.len()
+            )))
     }
 }

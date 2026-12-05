@@ -1,5 +1,7 @@
 use crate::atproto_bridge::auth_bridge::verify_legacy_human_session;
-use crate::atproto_bridge::creations_bridge::{ on_creation_approved, on_creation_unpublished_or_deleted, };
+use crate::atproto_bridge::creations_bridge::{
+    on_creation_approved, on_creation_unpublished_or_deleted,
+};
 use crate::db::CreationOpError;
 use crate::routes::creator_bot::{
     build_default_book_payload, build_default_game_payload, build_default_music_payload,
@@ -65,10 +67,18 @@ fn map_creation_err(err: CreationOpError) -> Response {
 
 fn parse_required_json<T: DeserializeOwned>(body: &Bytes) -> Result<T, Response> {
     if body.is_empty() {
-        return Err(err_resp(StatusCode::BAD_REQUEST, "empty_body", "Request body cannot be empty"));
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            "empty_body",
+            "Request body cannot be empty",
+        ));
     }
     serde_json::from_slice(body).map_err(|e| {
-        err_resp(StatusCode::BAD_REQUEST, "invalid_json", &format!("Malformed JSON payload: {e}"),)
+        err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid_json",
+            &format!("Malformed JSON payload: {e}"),
+        )
     })
 }
 
@@ -76,17 +86,31 @@ fn parse_required_json<T: DeserializeOwned>(body: &Bytes) -> Result<T, Response>
 struct EmptyActionBody {}
 
 fn parse_optional_json<T: DeserializeOwned + Default>(body: &Bytes) -> Result<T, Response> {
-    if body.iter().all(|b| b.is_ascii_whitespace()) { return Ok(T::default()); }
+    if body.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(T::default());
+    }
     serde_json::from_slice(body).map_err(|e| {
-        err_resp(StatusCode::BAD_REQUEST, "invalid_json", &format!("Malformed JSON payload: {e}"),)
+        err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid_json",
+            &format!("Malformed JSON payload: {e}"),
+        )
     })
 }
 
 fn parse_optional_kind(params: &HashMap<String, String>) -> Result<Option<CreationKind>, Response> {
-    let Some(raw) = params.get("kind").map(|s| s.trim()) else { return Ok(None); };
-    if raw.is_empty() || raw.eq_ignore_ascii_case("all") { return Ok(None); }
+    let Some(raw) = params.get("kind").map(|s| s.trim()) else {
+        return Ok(None);
+    };
+    if raw.is_empty() || raw.eq_ignore_ascii_case("all") {
+        return Ok(None);
+    }
     CreationKind::parse(raw).map(Some).ok_or_else(|| {
-        err_resp(StatusCode::BAD_REQUEST, "invalid_kind", &format!("Unknown creation kind '{raw}'"),)
+        err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid_kind",
+            &format!("Unknown creation kind '{raw}'"),
+        )
     })
 }
 
@@ -94,19 +118,37 @@ fn parse_optional_status(
     params: &HashMap<String, String>,
     default_status: Option<CreationReviewStatus>,
 ) -> Result<Option<CreationReviewStatus>, Response> {
-    let Some(raw) = params.get("status").map(|s| s.trim()) else { return Ok(default_status); };
-    if raw.is_empty() { return Ok(default_status); }
-    if raw.eq_ignore_ascii_case("all") { return Ok(None); }
+    let Some(raw) = params.get("status").map(|s| s.trim()) else {
+        return Ok(default_status);
+    };
+    if raw.is_empty() {
+        return Ok(default_status);
+    }
+    if raw.eq_ignore_ascii_case("all") {
+        return Ok(None);
+    }
     CreationReviewStatus::parse(raw).map(Some).ok_or_else(|| {
-        err_resp(StatusCode::BAD_REQUEST, "invalid_status", &format!("Unknown review status '{raw}'"),)
+        err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid_status",
+            &format!("Unknown review status '{raw}'"),
+        )
     })
 }
 
 fn parse_sort_mode(params: &HashMap<String, String>) -> Result<CatalogSortMode, Response> {
-    let Some(raw) = params.get("sort").map(|s| s.trim()) else { return Ok(CatalogSortMode::Featured); };
-    if raw.is_empty() { return Ok(CatalogSortMode::Featured); }
+    let Some(raw) = params.get("sort").map(|s| s.trim()) else {
+        return Ok(CatalogSortMode::Featured);
+    };
+    if raw.is_empty() {
+        return Ok(CatalogSortMode::Featured);
+    }
     CatalogSortMode::parse(raw).ok_or_else(|| {
-        err_resp(StatusCode::BAD_REQUEST, "invalid_sort", &format!("Unknown catalog sort mode '{raw}'"),)
+        err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid_sort",
+            &format!("Unknown catalog sort mode '{raw}'"),
+        )
     })
 }
 
@@ -115,8 +157,12 @@ fn parse_clamped_limit(
     default_limit: usize,
     max_limit: usize,
 ) -> Result<usize, Response> {
-    let Some(raw) = params.get("limit").map(|s| s.trim()) else { return Ok(default_limit); };
-    if raw.is_empty() { return Ok(default_limit); }
+    let Some(raw) = params.get("limit").map(|s| s.trim()) else {
+        return Ok(default_limit);
+    };
+    if raw.is_empty() {
+        return Ok(default_limit);
+    }
     let parsed: i64 = raw.parse().map_err(|_| {
         err_resp(
             StatusCode::BAD_REQUEST,
@@ -124,12 +170,20 @@ fn parse_clamped_limit(
             "limit must be an integer",
         )
     })?;
-    if parsed <= 0 { Ok(0) } else { Ok((parsed as usize).min(max_limit)) }
+    if parsed <= 0 {
+        Ok(0)
+    } else {
+        Ok((parsed as usize).min(max_limit))
+    }
 }
 
 fn parse_clamped_offset(params: &HashMap<String, String>) -> Result<usize, Response> {
-    let Some(raw) = params.get("offset").map(|s| s.trim()) else { return Ok(0); };
-    if raw.is_empty() { return Ok(0); }
+    let Some(raw) = params.get("offset").map(|s| s.trim()) else {
+        return Ok(0);
+    };
+    if raw.is_empty() {
+        return Ok(0);
+    }
     let parsed: i64 = raw.parse().map_err(|_| {
         err_resp(
             StatusCode::BAD_REQUEST,
@@ -148,7 +202,10 @@ fn emit_user_creation_changed(state: &AppState, dto: &UserCreationDto) {
         review_status: dto.review_status,
         cloud_revision: dto.cloud_revision,
     };
-    state.gateway_hub.broadcast_to_user(UserId(dto.owner_user_id as u64), WsServerFrame::Update(event),);
+    state.gateway_hub.broadcast_to_user(
+        UserId(dto.owner_user_id as u64),
+        WsServerFrame::Update(event),
+    );
 }
 
 fn emit_public_catalog_changed(
@@ -163,7 +220,9 @@ fn emit_public_catalog_changed(
             kind,
             action: act.to_string(),
         };
-        state.gateway_hub.broadcast_to_all(WsServerFrame::Update(event));
+        state
+            .gateway_hub
+            .broadcast_to_all(WsServerFrame::Update(event));
     }
 }
 
@@ -199,22 +258,52 @@ fn parse_create_creation_request(
     body: &Bytes,
 ) -> Result<CreateCreationRequest, Response> {
     if body.is_empty() {
-        return Err(err_resp(StatusCode::BAD_REQUEST, "empty_body", "Request body cannot be empty"));
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            "empty_body",
+            "Request body cannot be empty",
+        ));
     }
-    if let Ok(canonical) = serde_json::from_slice::<CreateCreationRequest>(body) { return Ok(canonical); }
+    if let Ok(canonical) = serde_json::from_slice::<CreateCreationRequest>(body) {
+        return Ok(canonical);
+    }
     let sh: ShorthandCreateCreationRequest = serde_json::from_slice(body).map_err(|e| {
-        err_resp(StatusCode::BAD_REQUEST, "invalid_json", &format!("Malformed JSON payload: {e}"),)
+        err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid_json",
+            &format!("Malformed JSON payload: {e}"),
+        )
     })?;
     let title = sh.title.trim().to_owned();
-    let summary = if sh.summary.trim().is_empty() { title.clone() } else { sh.summary.trim().to_owned() };
-    let author_display_name = sh.author_display_name.as_deref().map(str::trim).filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned).unwrap_or_else(|| resolve_owner_display_name(&state.db, user_id));
-    let language = sh.language.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("en").to_owned();
-    let content_md = sh.content_markdown.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let summary = if sh.summary.trim().is_empty() {
+        title.clone()
+    } else {
+        sh.summary.trim().to_owned()
+    };
+    let author_display_name = sh
+        .author_display_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| resolve_owner_display_name(&state.db, user_id));
+    let language = sh
+        .language
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("en")
+        .to_owned();
+    let content_md = sh
+        .content_markdown
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
     let payload = match sh.kind {
         CreationKind::Book => {
-            let mut book = build_default_book_payload(&title, &summary, &author_display_name, &language);
+            let mut book =
+                build_default_book_payload(&title, &summary, &author_display_name, &language);
             if let Some(md) = content_md
                 && let Some(ch1) = book.chapters.first_mut()
                 && let Some(p1) = ch1.pages.first_mut()
@@ -222,14 +311,23 @@ fn parse_create_creation_request(
                 let mut blocks = Vec::new();
                 for line in md.lines() {
                     let trimmed = line.trim();
-                    if trimmed.is_empty() { continue; }
+                    if trimmed.is_empty() {
+                        continue;
+                    }
                     if let Some(h) = trimmed.strip_prefix("# ") {
-                        blocks.push(BookRichBlock::Heading { level: 1, text: h.trim().to_owned(), });
+                        blocks.push(BookRichBlock::Heading {
+                            level: 1,
+                            text: h.trim().to_owned(),
+                        });
                     } else {
-                        blocks.push(BookRichBlock::Paragraph { text: trimmed.to_owned(), });
+                        blocks.push(BookRichBlock::Paragraph {
+                            text: trimmed.to_owned(),
+                        });
                     }
                 }
-                if !blocks.is_empty() { p1.blocks = blocks; }
+                if !blocks.is_empty() {
+                    p1.blocks = blocks;
+                }
             }
             CreationPayload::Book(book)
         }
@@ -255,7 +353,11 @@ fn parse_create_creation_request(
             developer_name: author_display_name.clone(),
             version_string: "1.0.0".to_owned(),
             release_notes: "Initial release".to_owned(),
-            category: sh.genres.first().cloned().unwrap_or_else(|| "Utilities".to_owned()),
+            category: sh
+                .genres
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "Utilities".to_owned()),
             long_description: content_md.unwrap_or(&summary).to_owned(),
             screenshots: Vec::new(),
             size_label: "1.2 MB".to_owned(),
@@ -284,9 +386,16 @@ fn parse_create_creation_request(
     })
 }
 
-fn authenticate_creation_reviewer(state: &AppState, headers: &HeaderMap) -> Result<UserId, Response> {
-    let raw = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).map(str::trim)
-        .filter(|s| !s.is_empty()).ok_or_else(|| {
+fn authenticate_creation_reviewer(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<UserId, Response> {
+    let raw = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
             err_resp(
                 StatusCode::UNAUTHORIZED,
                 "missing_authorization",
@@ -300,13 +409,23 @@ fn authenticate_creation_reviewer(state: &AppState, headers: &HeaderMap) -> Resu
         let pds_pwd = &state.atproto.pds.config().admin_password;
         if verify_admin_basic_auth(Some(raw), ozone_pwd).is_ok()
             || verify_admin_basic_auth(Some(raw), pds_pwd).is_ok()
-        { return Ok(UserId(1)); }
-        return Err(err_resp(StatusCode::UNAUTHORIZED, "invalid_credentials", "Invalid admin Basic credentials"));
+        {
+            return Ok(UserId(1));
+        }
+        return Err(err_resp(
+            StatusCode::UNAUTHORIZED,
+            "invalid_credentials",
+            "Invalid admin Basic credentials",
+        ));
     }
 
     // Path (a) & (c): Bearer token (legacy human admin OR Ozone moderator/admin JWT)
-    let token = raw.strip_prefix("Bearer ").or_else(|| raw.strip_prefix("bearer ")).map(str::trim)
-        .filter(|s| !s.is_empty()).ok_or_else(|| {
+    let token = raw
+        .strip_prefix("Bearer ")
+        .or_else(|| raw.strip_prefix("bearer "))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
             err_resp(
                 StatusCode::UNAUTHORIZED,
                 "invalid_authorization",
@@ -314,36 +433,73 @@ fn authenticate_creation_reviewer(state: &AppState, headers: &HeaderMap) -> Resu
             )
         })?;
 
-    if let Some(uid) = verify_legacy_human_session(&state.session_store, &state.session_manager, token)
+    if let Some(uid) =
+        verify_legacy_human_session(&state.session_store, &state.session_manager, token)
     {
-        if caller_is_admin(state, uid) { return Ok(uid); }
-        return Err(err_resp(StatusCode::FORBIDDEN, "forbidden", "Admin reviewer privilege required"));
+        if caller_is_admin(state, uid) {
+            return Ok(uid);
+        }
+        return Err(err_resp(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Admin reviewer privilege required",
+        ));
     }
 
-    match state.atproto.ozone.authenticate_header(Some(raw), Some("tools.ozone.moderation.emitEvent"))
+    match state
+        .atproto
+        .ozone
+        .authenticate_header(Some(raw), Some("tools.ozone.moderation.emitEvent"))
     {
         Ok(caller) => {
-            if matches!(caller.role, Some(TeamRole::RoleAdmin | TeamRole::RoleModerator)) {
-                let mapped_uid = state.db.get_atproto_actor_link_by_did(caller.did.as_str()).ok().flatten()
-                    .and_then(|l| l.user_id).filter(|&id| id > 0).map(|id| UserId(id as u64)).unwrap_or(UserId(1));
+            if matches!(
+                caller.role,
+                Some(TeamRole::RoleAdmin | TeamRole::RoleModerator)
+            ) {
+                let mapped_uid = state
+                    .db
+                    .get_atproto_actor_link_by_did(caller.did.as_str())
+                    .ok()
+                    .flatten()
+                    .and_then(|l| l.user_id)
+                    .filter(|&id| id > 0)
+                    .map(|id| UserId(id as u64))
+                    .unwrap_or(UserId(1));
                 Ok(mapped_uid)
             } else {
-                Err(err_resp(StatusCode::FORBIDDEN, "forbidden", "Ozone moderator or admin privilege required"))
+                Err(err_resp(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    "Ozone moderator or admin privilege required",
+                ))
             }
         }
-        Err(bsky_ozone::OzoneError::Forbidden(msg)) => Err(err_resp(StatusCode::FORBIDDEN, "forbidden", &msg)),
-        Err(_) => Err(err_resp(StatusCode::UNAUTHORIZED, "invalid_token", "Invalid or expired authorization token")),
+        Err(bsky_ozone::OzoneError::Forbidden(msg)) => {
+            Err(err_resp(StatusCode::FORBIDDEN, "forbidden", &msg))
+        }
+        Err(_) => Err(err_resp(
+            StatusCode::UNAUTHORIZED,
+            "invalid_token",
+            "Invalid or expired authorization token",
+        )),
     }
 }
 
-pub async fn creations_create(auth: AuthBearer, State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+pub async fn creations_create(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    body: Bytes,
+) -> Response {
     let req = match parse_create_creation_request(&state, auth.user_id, &body) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
     let now_ms = Utc::now().timestamp_millis();
     match state.db.create_user_creation(auth.user_id, &req, now_ms) {
-        Ok(dto) => { emit_user_creation_changed(&state, &dto); (StatusCode::CREATED, Json(dto)).into_response() }
+        Ok(dto) => {
+            emit_user_creation_changed(&state, &dto);
+            (StatusCode::CREATED, Json(dto)).into_response()
+        }
         Err(err) => map_creation_err(err),
     }
 }
@@ -353,8 +509,14 @@ pub async fn creations_list_my(
     State(state): State<Arc<AppState>>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    let kind = match parse_optional_kind(&params) { Ok(k) => k, Err(resp) => return resp, };
-    let status = match parse_optional_status(&params, None) { Ok(s) => s, Err(resp) => return resp, };
+    let kind = match parse_optional_kind(&params) {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    let status = match parse_optional_status(&params, None) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
     let q = params.get("q").map(String::as_str);
     match state.db.list_my_creations(auth.user_id, kind, status, q) {
         Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
@@ -392,12 +554,17 @@ pub async fn creations_review_queue(
     State(state): State<Arc<AppState>>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    if let Err(resp) = authenticate_creation_reviewer(&state, &headers) { return resp; }
+    if let Err(resp) = authenticate_creation_reviewer(&state, &headers) {
+        return resp;
+    }
     let status = match parse_optional_status(&params, Some(CreationReviewStatus::PendingReview)) {
         Ok(s) => s,
         Err(resp) => return resp,
     };
-    let kind = match parse_optional_kind(&params) { Ok(k) => k, Err(resp) => return resp, };
+    let kind = match parse_optional_kind(&params) {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
     match state.db.list_creation_review_queue(status, kind) {
         Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
         Err(err) => map_telegram_err(err),
@@ -410,8 +577,13 @@ pub async fn creations_get(
     Path(creation_id): Path<String>,
 ) -> Response {
     let is_admin = caller_is_admin(&state, auth.user_id);
-    match state.db.get_creation_for_caller(&creation_id, auth.user_id, is_admin)
-    { Ok(dto) => (StatusCode::OK, Json(dto)).into_response(), Err(err) => map_creation_err(err), }
+    match state
+        .db
+        .get_creation_for_caller(&creation_id, auth.user_id, is_admin)
+    {
+        Ok(dto) => (StatusCode::OK, Json(dto)).into_response(),
+        Err(err) => map_creation_err(err),
+    }
 }
 
 pub async fn creations_update(
@@ -420,11 +592,19 @@ pub async fn creations_update(
     Path(creation_id): Path<String>,
     body: Bytes,
 ) -> Response {
-    let req: UpdateCreationRequest = match parse_required_json(&body) { Ok(r) => r, Err(resp) => return resp, };
+    let req: UpdateCreationRequest = match parse_required_json(&body) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
     let now_ms = Utc::now().timestamp_millis();
-    match state.db.update_user_creation(&creation_id, auth.user_id, &req, now_ms)
+    match state
+        .db
+        .update_user_creation(&creation_id, auth.user_id, &req, now_ms)
     {
-        Ok(dto) => { emit_user_creation_changed(&state, &dto); (StatusCode::OK, Json(dto)).into_response() }
+        Ok(dto) => {
+            emit_user_creation_changed(&state, &dto);
+            (StatusCode::OK, Json(dto)).into_response()
+        }
         Err(err) => map_creation_err(err),
     }
 }
@@ -435,12 +615,19 @@ pub async fn creations_delete(
     Path(creation_id): Path<String>,
 ) -> Response {
     let now_ms = Utc::now().timestamp_millis();
-    match state.db.soft_delete_creation(&creation_id, auth.user_id, now_ms)
+    match state
+        .db
+        .soft_delete_creation(&creation_id, auth.user_id, now_ms)
     {
         Ok(res) => {
             on_creation_unpublished_or_deleted(&state, &creation_id).await;
             emit_user_creation_changed(&state, &res.creation);
-            emit_public_catalog_changed(&state, &res.creation.creation_id, res.creation.kind, res.catalog_ws_action);
+            emit_public_catalog_changed(
+                &state,
+                &res.creation.creation_id,
+                res.creation.kind,
+                res.catalog_ws_action,
+            );
             (StatusCode::OK, Json(res.creation)).into_response()
         }
         Err(err) => map_creation_err(err),
@@ -453,13 +640,25 @@ pub async fn creations_submit_review(
     Path(creation_id): Path<String>,
     body: Bytes,
 ) -> Response {
-    let req: SubmitReviewRequest = match parse_optional_json(&body) { Ok(r) => r, Err(resp) => return resp, };
+    let req: SubmitReviewRequest = match parse_optional_json(&body) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
     let now_ms = Utc::now().timestamp_millis();
-    match state.db.submit_creation_for_review(&creation_id, auth.user_id, &req, now_ms)
+    match state
+        .db
+        .submit_creation_for_review(&creation_id, auth.user_id, &req, now_ms)
     {
         Ok(creation) => {
             emit_user_creation_changed(&state, &creation);
-            (StatusCode::OK, Json(SubmitReviewResponse { creation, validation_errors: Vec::new(), })).into_response()
+            (
+                StatusCode::OK,
+                Json(SubmitReviewResponse {
+                    creation,
+                    validation_errors: Vec::new(),
+                }),
+            )
+                .into_response()
         }
         Err(err) => map_creation_err(err),
     }
@@ -471,11 +670,19 @@ pub async fn creations_withdraw_review(
     Path(creation_id): Path<String>,
     body: Bytes,
 ) -> Response {
-    let _req: EmptyActionBody = match parse_optional_json(&body) { Ok(r) => r, Err(resp) => return resp, };
+    let _req: EmptyActionBody = match parse_optional_json(&body) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
     let now_ms = Utc::now().timestamp_millis();
-    match state.db.withdraw_creation_review(&creation_id, auth.user_id, now_ms)
+    match state
+        .db
+        .withdraw_creation_review(&creation_id, auth.user_id, now_ms)
     {
-        Ok(dto) => { emit_user_creation_changed(&state, &dto); (StatusCode::OK, Json(dto)).into_response() }
+        Ok(dto) => {
+            emit_user_creation_changed(&state, &dto);
+            (StatusCode::OK, Json(dto)).into_response()
+        }
         Err(err) => map_creation_err(err),
     }
 }
@@ -486,15 +693,25 @@ pub async fn creations_unpublish(
     Path(creation_id): Path<String>,
     body: Bytes,
 ) -> Response {
-    let _req: EmptyActionBody = match parse_optional_json(&body) { Ok(r) => r, Err(resp) => return resp, };
+    let _req: EmptyActionBody = match parse_optional_json(&body) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
     let is_admin = caller_is_admin(&state, auth.user_id);
     let now_ms = Utc::now().timestamp_millis();
-    match state.db.unpublish_creation(&creation_id, auth.user_id, is_admin, now_ms)
+    match state
+        .db
+        .unpublish_creation(&creation_id, auth.user_id, is_admin, now_ms)
     {
         Ok(res) => {
             on_creation_unpublished_or_deleted(&state, &creation_id).await;
             emit_user_creation_changed(&state, &res.creation);
-            emit_public_catalog_changed(&state, &res.creation.creation_id, res.creation.kind, res.catalog_ws_action);
+            emit_public_catalog_changed(
+                &state,
+                &res.creation.creation_id,
+                res.creation.kind,
+                res.catalog_ws_action,
+            );
             (StatusCode::OK, Json(res.creation)).into_response()
         }
         Err(err) => map_creation_err(err),
@@ -507,8 +724,13 @@ pub async fn creations_audit_list(
     Path(creation_id): Path<String>,
 ) -> Response {
     let is_admin = caller_is_admin(&state, auth.user_id);
-    match state.db.list_creation_audit(&creation_id, auth.user_id, is_admin)
-    { Ok(resp) => (StatusCode::OK, Json(resp)).into_response(), Err(err) => map_creation_err(err), }
+    match state
+        .db
+        .list_creation_audit(&creation_id, auth.user_id, is_admin)
+    {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(err) => map_creation_err(err),
+    }
 }
 
 pub async fn creations_review_decide(
@@ -521,11 +743,16 @@ pub async fn creations_review_decide(
         Ok(uid) => uid,
         Err(resp) => return resp,
     };
-    let mut raw_val: Value = match parse_required_json(&body) { Ok(v) => v, Err(resp) => return resp, };
+    let mut raw_val: Value = match parse_required_json(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
     if let Some(obj) = raw_val.as_object_mut()
         && !obj.contains_key("notes")
         && let Some(note_val) = obj.get("note").cloned()
-    { obj.insert("notes".to_owned(), note_val); }
+    {
+        obj.insert("notes".to_owned(), note_val);
+    }
     let req: ReviewDecisionRequest = match serde_json::from_value(raw_val) {
         Ok(r) => r,
         Err(e) => {
@@ -537,7 +764,9 @@ pub async fn creations_review_decide(
         }
     };
     let now_ms = Utc::now().timestamp_millis();
-    match state.db.review_creation_decision(&creation_id, reviewer_uid, &req, now_ms)
+    match state
+        .db
+        .review_creation_decision(&creation_id, reviewer_uid, &req, now_ms)
     {
         Ok(res) => {
             if res.creation.review_status == CreationReviewStatus::Published
@@ -554,7 +783,12 @@ pub async fn creations_review_decide(
                 on_creation_unpublished_or_deleted(&state, &creation_id).await;
             }
             emit_user_creation_changed(&state, &res.creation);
-            emit_public_catalog_changed(&state, &res.creation.creation_id, res.creation.kind, res.catalog_ws_action);
+            emit_public_catalog_changed(
+                &state,
+                &res.creation.creation_id,
+                res.creation.kind,
+                res.catalog_ws_action,
+            );
             (StatusCode::OK, Json(res.creation)).into_response()
         }
         Err(err) => map_creation_err(err),
@@ -572,11 +806,23 @@ fn run_catalog_query(
 ) -> Response {
     let kind = match forced_kind {
         Some(k) => Some(k),
-        None => match parse_optional_kind(params) { Ok(k) => k, Err(resp) => return resp, },
+        None => match parse_optional_kind(params) {
+            Ok(k) => k,
+            Err(resp) => return resp,
+        },
     };
-    let sort = match parse_sort_mode(params) { Ok(s) => s, Err(resp) => return resp, };
-    let limit = match parse_clamped_limit(params, 24, 100) { Ok(l) => l, Err(resp) => return resp, };
-    let offset = match parse_clamped_offset(params) { Ok(o) => o, Err(resp) => return resp, };
+    let sort = match parse_sort_mode(params) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let limit = match parse_clamped_limit(params, 24, 100) {
+        Ok(l) => l,
+        Err(resp) => return resp,
+    };
+    let offset = match parse_clamped_offset(params) {
+        Ok(o) => o,
+        Err(resp) => return resp,
+    };
     let q = params.get("q").map(String::as_str);
     let genre = params.get("genre").map(String::as_str);
     let svc = PublicCatalogSearchService::new(state.db.clone());
@@ -590,34 +836,51 @@ pub async fn catalog_search(
     _auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Query(params): Query<HashMap<String, String>>,
-) -> Response { run_catalog_query(&state, None, &params) }
+) -> Response {
+    run_catalog_query(&state, None, &params)
+}
 
 pub async fn catalog_books(
     _auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Query(params): Query<HashMap<String, String>>,
-) -> Response { run_catalog_query(&state, Some(CreationKind::Book), &params) }
+) -> Response {
+    run_catalog_query(&state, Some(CreationKind::Book), &params)
+}
 
 pub async fn catalog_music(
     _auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Query(params): Query<HashMap<String, String>>,
-) -> Response { run_catalog_query(&state, Some(CreationKind::Music), &params) }
+) -> Response {
+    run_catalog_query(&state, Some(CreationKind::Music), &params)
+}
 
 pub async fn catalog_games(
     _auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Query(params): Query<HashMap<String, String>>,
-) -> Response { run_catalog_query(&state, Some(CreationKind::Game), &params) }
+) -> Response {
+    run_catalog_query(&state, Some(CreationKind::Game), &params)
+}
 
 pub async fn catalog_appstore(
     _auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    let sort = match parse_sort_mode(&params) { Ok(s) => s, Err(resp) => return resp, };
-    let limit = match parse_clamped_limit(&params, 24, 100) { Ok(l) => l, Err(resp) => return resp, };
-    let offset = match parse_clamped_offset(&params) { Ok(o) => o, Err(resp) => return resp, };
+    let sort = match parse_sort_mode(&params) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let limit = match parse_clamped_limit(&params, 24, 100) {
+        Ok(l) => l,
+        Err(resp) => return resp,
+    };
+    let offset = match parse_clamped_offset(&params) {
+        Ok(o) => o,
+        Err(resp) => return resp,
+    };
     let q = params.get("q").map(String::as_str);
     let genre = params.get("genre").map(String::as_str);
 
@@ -638,9 +901,15 @@ pub async fn catalog_appstore(
             Err(err) => return map_telegram_err(err),
         }
     };
-    let mini_apps: Vec<AppStoreMiniAppEntry> = mini_apps_raw.into_iter()
-        .filter(|rec| rec.category != ADHOC_WEBAPP_CATEGORY).take(limit).map(|rec| AppStoreMiniAppEntry {
-            deep_link: format!("tg://resolve?domain={}&appname={}", rec.bot_username, rec.short_name),
+    let mini_apps: Vec<AppStoreMiniAppEntry> = mini_apps_raw
+        .into_iter()
+        .filter(|rec| rec.category != ADHOC_WEBAPP_CATEGORY)
+        .take(limit)
+        .map(|rec| AppStoreMiniAppEntry {
+            deep_link: format!(
+                "tg://resolve?domain={}&appname={}",
+                rec.bot_username, rec.short_name
+            ),
             bot_user_id: rec.bot_user_id,
             bot_username: rec.bot_username,
             short_name: rec.short_name,
@@ -648,18 +917,30 @@ pub async fn catalog_appstore(
             description: rec.description,
             web_url: rec.web_url,
             icon_url: None,
-        }).collect();
+        })
+        .collect();
 
     let mut seen_featured = HashSet::new();
     let mut featured: Vec<PublicCatalogItemDto> = Vec::new();
     for item in apps.iter().chain(cross_vertical.iter()) {
         if seen_featured.insert(item.creation_id.clone()) {
             featured.push(item.clone());
-            if featured.len() >= 10 { break; }
+            if featured.len() >= 10 {
+                break;
+            }
         }
     }
 
-    (StatusCode::OK, Json(AppStoreCatalogResponse { featured, apps, mini_apps, cross_vertical, })).into_response()
+    (
+        StatusCode::OK,
+        Json(AppStoreCatalogResponse {
+            featured,
+            apps,
+            mini_apps,
+            cross_vertical,
+        }),
+    )
+        .into_response()
 }
 
 pub async fn catalog_recommend(
@@ -667,8 +948,14 @@ pub async fn catalog_recommend(
     State(state): State<Arc<AppState>>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    let kind = match parse_optional_kind(&params) { Ok(k) => k, Err(resp) => return resp, };
-    let limit = match parse_clamped_limit(&params, 10, 50) { Ok(l) => l, Err(resp) => return resp, };
+    let kind = match parse_optional_kind(&params) {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    let limit = match parse_clamped_limit(&params, 10, 50) {
+        Ok(l) => l,
+        Err(resp) => return resp,
+    };
     let q = params.get("q").map(String::as_str);
     let genre = params.get("genre").map(String::as_str);
     let svc = PublicCatalogSearchService::new(state.db.clone());
@@ -683,7 +970,10 @@ pub async fn catalog_my_states(
     State(state): State<Arc<AppState>>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    let kind = match parse_optional_kind(&params) { Ok(k) => k, Err(resp) => return resp, };
+    let kind = match parse_optional_kind(&params) {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
     match state.db.list_user_creation_states(auth.user_id, kind) {
         Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
         Err(err) => map_telegram_err(err),
@@ -696,10 +986,18 @@ pub async fn catalog_upsert_state(
     Path(creation_id): Path<String>,
     body: Bytes,
 ) -> Response {
-    let req: UpsertCreationStateRequest = match parse_required_json(&body) { Ok(r) => r, Err(resp) => return resp, };
+    let req: UpsertCreationStateRequest = match parse_required_json(&body) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
     let now_ms = Utc::now().timestamp_millis();
-    match state.db.upsert_user_creation_state(&creation_id, auth.user_id, &req, now_ms)
-    { Ok(dto) => (StatusCode::OK, Json(dto)).into_response(), Err(err) => map_creation_err(err), }
+    match state
+        .db
+        .upsert_user_creation_state(&creation_id, auth.user_id, &req, now_ms)
+    {
+        Ok(dto) => (StatusCode::OK, Json(dto)).into_response(),
+        Err(err) => map_creation_err(err),
+    }
 }
 
 pub async fn catalog_upsert_review(
@@ -708,10 +1006,18 @@ pub async fn catalog_upsert_review(
     Path(creation_id): Path<String>,
     body: Bytes,
 ) -> Response {
-    let req: CreateCreationReviewRequest = match parse_required_json(&body) { Ok(r) => r, Err(resp) => return resp, };
+    let req: CreateCreationReviewRequest = match parse_required_json(&body) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
     let now_ms = Utc::now().timestamp_millis();
-    match state.db.upsert_creation_review(&creation_id, auth.user_id, &req, now_ms)
-    { Ok(dto) => (StatusCode::CREATED, Json(dto)).into_response(), Err(err) => map_creation_err(err), }
+    match state
+        .db
+        .upsert_creation_review(&creation_id, auth.user_id, &req, now_ms)
+    {
+        Ok(dto) => (StatusCode::CREATED, Json(dto)).into_response(),
+        Err(err) => map_creation_err(err),
+    }
 }
 
 pub async fn catalog_list_reviews(
@@ -720,8 +1026,14 @@ pub async fn catalog_list_reviews(
     Path(creation_id): Path<String>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    let limit = match parse_clamped_limit(&params, 50, 200) { Ok(l) => l, Err(resp) => return resp, };
-    let offset = match parse_clamped_offset(&params) { Ok(o) => o, Err(resp) => return resp, };
+    let limit = match parse_clamped_limit(&params, 50, 200) {
+        Ok(l) => l,
+        Err(resp) => return resp,
+    };
+    let offset = match parse_clamped_offset(&params) {
+        Ok(o) => o,
+        Err(resp) => return resp,
+    };
     match state.db.list_creation_reviews(&creation_id, limit, offset) {
         Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
         Err(err) => map_creation_err(err),
@@ -734,10 +1046,18 @@ pub async fn catalog_submit_score(
     Path(creation_id): Path<String>,
     body: Bytes,
 ) -> Response {
-    let req: SubmitGameScoreRequest = match parse_required_json(&body) { Ok(r) => r, Err(resp) => return resp, };
+    let req: SubmitGameScoreRequest = match parse_required_json(&body) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
     let now_ms = Utc::now().timestamp_millis();
-    match state.db.submit_creation_game_score(&creation_id, auth.user_id, &req, now_ms)
-    { Ok(dto) => (StatusCode::OK, Json(dto)).into_response(), Err(err) => map_creation_err(err), }
+    match state
+        .db
+        .submit_creation_game_score(&creation_id, auth.user_id, &req, now_ms)
+    {
+        Ok(dto) => (StatusCode::OK, Json(dto)).into_response(),
+        Err(err) => map_creation_err(err),
+    }
 }
 
 pub async fn catalog_leaderboard(
@@ -746,7 +1066,10 @@ pub async fn catalog_leaderboard(
     Path(creation_id): Path<String>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    let limit = match parse_clamped_limit(&params, 50, 200) { Ok(l) => l, Err(resp) => return resp, };
+    let limit = match parse_clamped_limit(&params, 50, 200) {
+        Ok(l) => l,
+        Err(resp) => return resp,
+    };
     match state.db.get_creation_game_leaderboard(&creation_id, limit) {
         Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
         Err(err) => map_creation_err(err),

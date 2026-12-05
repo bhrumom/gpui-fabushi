@@ -1,10 +1,10 @@
+use crate::theme::TelegramAssetSource;
+use crate::views::AppShell;
+use crate::views::app_shell::account_isolation::AccountStorageLayout;
 use gpui::*;
 use gpui_telegram_client::{
     AccountScopeKey, ClientConfig, TelegramClient, ensure_rustls_crypto_provider,
 };
-use crate::theme::TelegramAssetSource;
-use crate::views::app_shell::account_isolation::AccountStorageLayout;
-use crate::views::AppShell;
 use std::sync::Arc;
 
 /// Launches the Fabushi GPUI desktop application (including desktop `--version`, `--help`,
@@ -32,7 +32,10 @@ pub fn run_desktop_gui() {
         );
         std::process::exit(0);
     }
-    if args.iter().any(|a| a == "--version" || a == "-V" || a == "-v") {
+    if args
+        .iter()
+        .any(|a| a == "--version" || a == "-V" || a == "-v")
+    {
         println!("Fabushi Desktop v{}", env!("CARGO_PKG_VERSION"));
         println!("gpui_telegram_desktop {}", env!("CARGO_PKG_VERSION"));
         std::process::exit(0);
@@ -61,17 +64,17 @@ pub fn run_desktop_gui() {
 
     let app_root_dir = ClientConfig::get_app_dir();
     let storage_layout = AccountStorageLayout::new(&app_root_dir);
-    let client = if let Some(active_session) = storage_layout.load_active_session(&config.server_url)
-    {
-        let scope = AccountScopeKey::new(&config.server_url, active_session.user_id);
-        let account_dir = storage_layout.prepare_account_dir(&scope);
-        Arc::new(
-            TelegramClient::open_with_dir(config.clone(), account_dir)
-                .unwrap_or_else(|_| TelegramClient::new(config)),
-        )
-    } else {
-        Arc::new(TelegramClient::new(config))
-    };
+    let client =
+        if let Some(active_session) = storage_layout.load_active_session(&config.server_url) {
+            let scope = AccountScopeKey::new(&config.server_url, active_session.user_id);
+            let account_dir = storage_layout.prepare_account_dir(&scope);
+            Arc::new(
+                TelegramClient::open_with_dir(config.clone(), account_dir)
+                    .unwrap_or_else(|_| TelegramClient::new(config)),
+            )
+        } else {
+            Arc::new(TelegramClient::new(config))
+        };
     let _tokio_guard = client.runtime().enter();
 
     Application::new()

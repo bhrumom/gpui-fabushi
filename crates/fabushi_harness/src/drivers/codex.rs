@@ -26,10 +26,8 @@ impl CodingDriver for CodexDriver {
         req: &DriverTurnRequest,
         ctx: &mut DriverContext,
     ) -> Result<DriverTurnOutput, String> {
-        let program = resolve_driver_program(
-            CodingDriverKind::Codex,
-            req.executable_override.as_deref(),
-        )?;
+        let program =
+            resolve_driver_program(CodingDriverKind::Codex, req.executable_override.as_deref())?;
         let mut cmd = build_driver_command(&program, &req.cwd);
         cmd.arg("exec");
         if let Some(ref sid) = req.provider_session_id {
@@ -146,12 +144,7 @@ impl CodingDriver for CodexDriver {
     }
 }
 
-fn handle_codex_event(
-    val: &Value,
-    turn_id: &str,
-    ctx: &DriverContext,
-    out: &mut DriverTurnOutput,
-) {
+fn handle_codex_event(val: &Value, turn_id: &str, ctx: &DriverContext, out: &mut DriverTurnOutput) {
     let ev_type = val.get("type").and_then(Value::as_str).unwrap_or("");
     if let Some(tid) = val.get("thread_id").and_then(Value::as_str) {
         if !tid.trim().is_empty() {
@@ -217,7 +210,10 @@ fn handle_codex_event(
         "turn.completed" => {
             if let Some(usage) = val.get("usage") {
                 out.token_usage = Some(DriverTokenUsage {
-                    input_tokens: usage.get("input_tokens").and_then(Value::as_u64).unwrap_or(0),
+                    input_tokens: usage
+                        .get("input_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
                     output_tokens: usage
                         .get("output_tokens")
                         .and_then(Value::as_u64)

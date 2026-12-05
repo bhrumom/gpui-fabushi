@@ -66,8 +66,7 @@ pub fn is_cross_device_syncable_subscription(item: &ClientSubscriptionSyncItem) 
                 .or(acc.access_token.as_deref())
                 .map(str::trim)
                 .unwrap_or("");
-            acc.expires_at_ms.is_none()
-                && (tok.starts_with("fb_sk_") || tok.starts_with("oc_sk_"))
+            acc.expires_at_ms.is_none() && (tok.starts_with("fb_sk_") || tok.starts_with("oc_sk_"))
         }
         SubscriptionKind::CodexChatGpt
         | SubscriptionKind::GeminiCodeAssist
@@ -111,7 +110,9 @@ pub fn discover_syncable_subscriptions_in_home(
         match acc.kind {
             SubscriptionKind::GoogleVertex => {
                 vertex_adc = read_vertex_adc_for_account(&acc, home);
-                region_id = vertex_location.clone().or_else(|| Some("global".to_string()));
+                region_id = vertex_location
+                    .clone()
+                    .or_else(|| Some("global".to_string()));
                 if let Some(ref adc) = vertex_adc {
                     if acc.account_id.is_none() {
                         acc.account_id = adc.quota_project_id.clone();
@@ -205,7 +206,15 @@ pub(super) fn scan_isolated_provider_accounts(
             let mut slot_accs = Vec::new();
             // When `CLAUDE_CONFIG_DIR=<slot_dir>`, Claude writes `.credentials.json` / `.claude.json`
             // / `settings.json` directly into `<slot_dir>` (and macOS Keychain suffixed with sha256(dir)[..8]).
-            scan_claude_config_dir(&dir, true, &dir, slot, Some(&acct_id), now_ms, &mut slot_accs);
+            scan_claude_config_dir(
+                &dir,
+                true,
+                &dir,
+                slot,
+                Some(&acct_id),
+                now_ms,
+                &mut slot_accs,
+            );
             if slot_accs.is_empty() && dir.join(".claude").is_dir() {
                 scan_claude_config_dir(
                     &dir.join(".claude"),

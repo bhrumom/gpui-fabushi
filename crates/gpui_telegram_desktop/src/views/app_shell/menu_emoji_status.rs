@@ -36,9 +36,9 @@ impl Default for MenuEmojiStatus {
 
 impl Render for MenuEmojiStatus {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .text_xs()
-            .text_color(rgb(0x82868A))
-            .child(format!("EmojiStatusAction: doc={:?}", self.selected_document_id))
+        div().text_xs().text_color(rgb(0x82868A)).child(format!(
+            "EmojiStatusAction: doc={:?}",
+            self.selected_document_id
+        ))
     }
 }

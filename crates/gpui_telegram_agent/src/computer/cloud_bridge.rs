@@ -151,43 +151,34 @@ pub fn parse_cloud_credentials_from_prompt(prompt: &str) -> Option<AgentCloudSer
     )
     .map(|v| trim_trailing_punct(&v).to_string());
 
-    let mut parsed_port = extract_keyed_value_matching(
-        &scrubbed_prompt,
-        &["port", "端口"],
-        |v| {
+    let mut parsed_port =
+        extract_keyed_value_matching(&scrubbed_prompt, &["port", "端口"], |v| {
             let digits = v.trim_matches(|c: char| !c.is_ascii_digit());
             !digits.is_empty() && digits.parse::<u16>().is_ok()
-        },
-    )
-    .and_then(|v| v.trim_matches(|c: char| !c.is_ascii_digit()).parse::<u16>().ok());
+        })
+        .and_then(|v| {
+            v.trim_matches(|c: char| !c.is_ascii_digit())
+                .parse::<u16>()
+                .ok()
+        });
 
-    let mut username = extract_keyed_value(
-        &scrubbed_prompt,
-        &["username", "user", "用户名", "用户"],
-    )
-    .map(|v| trim_trailing_punct(&v).to_string());
+    let mut username =
+        extract_keyed_value(&scrubbed_prompt, &["username", "user", "用户名", "用户"])
+            .map(|v| trim_trailing_punct(&v).to_string());
 
     let password = extract_keyed_value(
         &scrubbed_prompt,
         &["password", "passwd", "pwd", "pass", "密码"],
     );
 
-    let token = extract_keyed_value(
-        &scrubbed_prompt,
-        &["agent_token", "access_token", "token"],
-    );
+    let token = extract_keyed_value(&scrubbed_prompt, &["agent_token", "access_token", "token"]);
 
-    let display_name = extract_keyed_value(
-        &scrubbed_prompt,
-        &["display_name", "name", "名称", "别名"],
-    )
-    .map(|v| trim_trailing_punct(&v).to_string());
+    let display_name =
+        extract_keyed_value(&scrubbed_prompt, &["display_name", "name", "名称", "别名"])
+            .map(|v| trim_trailing_punct(&v).to_string());
 
-    let workdir = extract_keyed_value(
-        &scrubbed_prompt,
-        &["workdir", "工作目录", "目录", "cwd"],
-    )
-    .map(|v| trim_trailing_punct(&v).to_string());
+    let workdir = extract_keyed_value(&scrubbed_prompt, &["workdir", "工作目录", "目录", "cwd"])
+        .map(|v| trim_trailing_punct(&v).to_string());
 
     // Handle user@host[:port] syntax if present.
     if let Some((u, h, p)) = extract_user_at_host(&scrubbed_prompt) {
@@ -251,12 +242,7 @@ pub fn parse_cloud_credentials_from_prompt(prompt: &str) -> Option<AgentCloudSer
         || prompt_contains_ci(&scrubbed_prompt, "agent");
 
     let (auth_method, secret, default_port, final_agent_url) = if let Some(pem) = pem_key {
-        (
-            "ssh_private_key".to_string(),
-            pem,
-            22u16,
-            agent_url,
-        )
+        ("ssh_private_key".to_string(), pem, 22u16, agent_url)
     } else if let Some(tok) = token.filter(|t| !is_empty_or_placeholder_secret(t)) {
         if agent_url.is_some() || has_agent_intent {
             let port_for_url = parsed_port.or(url_port).unwrap_or(8080);
@@ -395,7 +381,11 @@ fn extract_http_urls(input: &str) -> Vec<String> {
             let rest = &input[start..];
             let end = rest
                 .find(|c: char| {
-                    c.is_whitespace() || matches!(c, ',' | ';' | '"' | '\'' | ')' | ']' | '>' | '，' | '；' | '。')
+                    c.is_whitespace()
+                        || matches!(
+                            c,
+                            ',' | ';' | '"' | '\'' | ')' | ']' | '>' | '，' | '；' | '。'
+                        )
                 })
                 .unwrap_or(rest.len());
             let candidate = trim_trailing_punct(&rest[..end]);
@@ -494,7 +484,11 @@ fn has_left_key_boundary(text: &str, byte_idx: usize) -> bool {
     let Some(prev) = text[..byte_idx].chars().next_back() else {
         return true;
     };
-    if text[byte_idx..].chars().next().is_some_and(|c| !c.is_ascii()) {
+    if text[byte_idx..]
+        .chars()
+        .next()
+        .is_some_and(|c| !c.is_ascii())
+    {
         // CJK keywords ("密码", "服务器", "地址", "端口", "用户名", "目录") frequently appear immediately
         // after punctuation or spaces or other Chinese characters like "我的服务器 1.2.3.4".
         return !prev.is_ascii_alphanumeric() && prev != '_';
@@ -555,7 +549,10 @@ fn parse_value_after_key(after_key: &str) -> Option<String> {
         if matches!(ch, ',' | ';') {
             // Treat comma/semicolon as a field separator unless we're inside a URL? No, URLs don't contain `,` or `;` normally.
             let after = &s[idx + ch.len_utf8()..];
-            if after.is_empty() || after.starts_with(char::is_whitespace) || looks_like_next_kv(after) {
+            if after.is_empty()
+                || after.starts_with(char::is_whitespace)
+                || looks_like_next_kv(after)
+            {
                 end = idx;
                 break;
             }
@@ -572,24 +569,8 @@ fn parse_value_after_key(after_key: &str) -> Option<String> {
 fn looks_like_next_kv(s: &str) -> bool {
     let lower = s.trim_start().to_lowercase();
     [
-        "host",
-        "ip",
-        "port",
-        "user",
-        "username",
-        "pass",
-        "pwd",
-        "password",
-        "token",
-        "name",
-        "workdir",
-        "cwd",
-        "agent",
-        "端口",
-        "用户",
-        "密码",
-        "名称",
-        "目录",
+        "host", "ip", "port", "user", "username", "pass", "pwd", "password", "token", "name",
+        "workdir", "cwd", "agent", "端口", "用户", "密码", "名称", "目录",
     ]
     .iter()
     .any(|kw| lower.starts_with(kw))
@@ -597,7 +578,10 @@ fn looks_like_next_kv(s: &str) -> bool {
 
 fn trim_trailing_punct(s: &str) -> &str {
     s.trim_matches(|c: char| {
-        matches!(c, ',' | ';' | '"' | '\'' | ')' | ']' | '，' | '；' | '。' | '`')
+        matches!(
+            c,
+            ',' | ';' | '"' | '\'' | ')' | ']' | '，' | '；' | '。' | '`'
+        )
     })
 }
 
@@ -630,7 +614,11 @@ fn extract_user_at_host(input: &str) -> Option<(String, String, Option<u16>)> {
 
 fn extract_first_ipv4(input: &str) -> Option<(String, Option<u16>)> {
     for raw_tok in input.split(|c: char| {
-        c.is_whitespace() || matches!(c, ',' | ';' | '"' | '\'' | '(' | ')' | '[' | ']' | '，' | '；' | '。' | '`')
+        c.is_whitespace()
+            || matches!(
+                c,
+                ',' | ';' | '"' | '\'' | '(' | ')' | '[' | ']' | '，' | '；' | '。' | '`'
+            )
     }) {
         if raw_tok.is_empty() {
             continue;
@@ -833,20 +821,25 @@ fn redact_inline_secret_values(text: &str) -> String {
             }
 
             // Find end of value token (quoted or unquoted).
-            let val_len = if let Some(q) = val_slice.chars().next().filter(|c| *c == '"' || *c == '\'') {
-                let inner = &val_slice[1..];
-                if let Some(close) = inner.find(q) {
-                    1 + close + 1
+            let val_len =
+                if let Some(q) = val_slice.chars().next().filter(|c| *c == '"' || *c == '\'') {
+                    let inner = &val_slice[1..];
+                    if let Some(close) = inner.find(q) {
+                        1 + close + 1
+                    } else {
+                        val_slice
+                            .find(|c: char| {
+                                c.is_whitespace() || matches!(c, ',' | ';' | '，' | '；' | '。')
+                            })
+                            .unwrap_or(val_slice.len())
+                    }
                 } else {
                     val_slice
-                        .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '，' | '；' | '。'))
+                        .find(|c: char| {
+                            c.is_whitespace() || matches!(c, ',' | ';' | '，' | '；' | '。')
+                        })
                         .unwrap_or(val_slice.len())
-                }
-            } else {
-                val_slice
-                    .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '，' | '；' | '。'))
-                    .unwrap_or(val_slice.len())
-            };
+                };
 
             let val_raw = &val_slice[..val_len];
             let trimmed_val = val_raw.trim_matches(|c| c == '"' || c == '\'');

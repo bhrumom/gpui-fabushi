@@ -1,15 +1,15 @@
 use gpui::{Context, Entity, WindowAppearance};
 
 use crate::app::preferences::{AppPreferences, ThemeMode};
-use crate::theme::{OpenBotColorScheme, TdesktopThemeMode, TdesktopThemePalette};
 use crate::components::bots::bot_attach_web_view::BotAttachWebView;
+use crate::theme::{OpenBotColorScheme, TdesktopThemeMode, TdesktopThemePalette};
 use crate::views::app_shell::ModalContainer;
 use crate::views::auth::AuthWizardView;
 use crate::views::boxes::peers::create_managed_bot_box::CreateManagedBotBoxPeers;
-use crate::views::settings::SettingsRouter;
-use crate::views::tdesktop_theme::resolve_desktop_palette;
 use crate::views::openbot::channel_editor::ChannelCreateDialogModal;
+use crate::views::settings::SettingsRouter;
 use crate::views::sidebar::global_search_modal::GlobalSearchModal;
+use crate::views::tdesktop_theme::resolve_desktop_palette;
 use crate::views::{
     AppleAppSidebar, BrowserWorkspace, CallOverlay, CanonicalComposer, ChatSidebar,
     CommunityWorkspace, ComputerWorkbench, ContentHubWorkspace, ContextInspector,
@@ -58,14 +58,20 @@ pub fn resolve_mode_from_preferences_with_appearance(
     let preset_mode = TdesktopThemeMode::from_name(&prefs.appearance.chat_preset);
     match prefs.theme_mode {
         ThemeMode::Light => {
-            if matches!(preset_mode, TdesktopThemeMode::Day | TdesktopThemeMode::Classic) {
+            if matches!(
+                preset_mode,
+                TdesktopThemeMode::Day | TdesktopThemeMode::Classic
+            ) {
                 preset_mode
             } else {
                 TdesktopThemeMode::Day
             }
         }
         ThemeMode::Dark => {
-            if matches!(preset_mode, TdesktopThemeMode::Night | TdesktopThemeMode::Tinted) {
+            if matches!(
+                preset_mode,
+                TdesktopThemeMode::Night | TdesktopThemeMode::Tinted
+            ) {
                 preset_mode
             } else {
                 TdesktopThemeMode::Night
@@ -74,7 +80,10 @@ pub fn resolve_mode_from_preferences_with_appearance(
         ThemeMode::System => match appearance {
             Some(app) => tdesktop_mode_for_window_appearance(app),
             None => {
-                if matches!(preset_mode, TdesktopThemeMode::Night | TdesktopThemeMode::Tinted) {
+                if matches!(
+                    preset_mode,
+                    TdesktopThemeMode::Night | TdesktopThemeMode::Tinted
+                ) {
                     preset_mode
                 } else {
                     TdesktopThemeMode::Night
@@ -176,9 +185,9 @@ pub fn propagate_theme_and_locale<V: 'static>(
         w.apply_theme_and_locale(palette.clone(), is_zh);
         wcx.notify();
     });
-    targets
-        .settings_router
-        .update(cx, |sr, scx| sr.apply_theme_and_locale(palette.clone(), is_zh, scx));
+    targets.settings_router.update(cx, |sr, scx| {
+        sr.apply_theme_and_locale(palette.clone(), is_zh, scx)
+    });
 
     targets.stage.update(cx, |s, scx| {
         s.apply_theme(palette.clone(), lang_id);

@@ -1,7 +1,7 @@
 //! Authoritative panel state and theme-driven UI builders for Calls, ACP Task Center, and MCP Tools.
 
 use crate::i18n::tr_str;
-use crate::theme::{tg_icon, IconName, TdesktopThemePalette};
+use crate::theme::{IconName, TdesktopThemePalette, tg_icon};
 use gpui::*;
 use gpui_telegram_proto::contracts::features::CallRecordDto;
 

@@ -7,9 +7,9 @@ use crate::contracts::{BloubParametricState, EngineShapeId};
 use super::bot_engine_pose::*;
 use super::eyefit_data::{ComposedEyeTransform, ExpressionDef, EyeSpec, GazeAngles};
 use super::silhouettes::{
-    alert_bar_silhouette, exclaim_bar_silhouette, lerp_silhouette, play_triangle_silhouette,
-    Silhouette, ALERT_DROP_PATH, COMET_DOT, DOT_PEAK, DOT_R, DOT_X, PROFILE_EGG, PROFILE_HEXAGON,
-    VIEW_BOX,
+    ALERT_DROP_PATH, COMET_DOT, DOT_PEAK, DOT_R, DOT_X, PROFILE_EGG, PROFILE_HEXAGON, Silhouette,
+    VIEW_BOX, alert_bar_silhouette, exclaim_bar_silhouette, lerp_silhouette,
+    play_triangle_silhouette,
 };
 
 pub(crate) fn eval_state_raw_pose(state: BloubParametricState, elapsed: f64) -> RawPose {
@@ -429,4 +429,3 @@ pub(crate) struct ShapeWeight {
     pub(crate) shape: EngineShapeId,
     pub(crate) poids: f64,
 }
-

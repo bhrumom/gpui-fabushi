@@ -49,7 +49,12 @@ impl SupportAutocomplete {
             .collect()
     }
 
-    pub fn add_macro(&mut self, tag: impl Into<String>, title: impl Into<String>, text: impl Into<String>) {
+    pub fn add_macro(
+        &mut self,
+        tag: impl Into<String>,
+        title: impl Into<String>,
+        text: impl Into<String>,
+    ) {
         self.macros.push(SupportMacro {
             tag: tag.into(),
             title: title.into(),
@@ -66,9 +71,9 @@ impl Default for SupportAutocomplete {
 
 impl Render for SupportAutocomplete {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .text_xs()
-            .text_color(rgb(0x82868A))
-            .child(format!("SupportAutocomplete: {} macros loaded", self.macros.len()))
+        div().text_xs().text_color(rgb(0x82868A)).child(format!(
+            "SupportAutocomplete: {} macros loaded",
+            self.macros.len()
+        ))
     }
 }

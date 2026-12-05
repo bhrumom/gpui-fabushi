@@ -1,9 +1,9 @@
 //! Authentic Telegram Desktop Chat Wallpaper & Empty-State Rendering.
 
-use gpui::*;
-use gpui::prelude::FluentBuilder;
 use crate::i18n::tr_key_or;
-use crate::theme::{tg_icon, IconName, TdesktopThemePalette};
+use crate::theme::{IconName, TdesktopThemePalette, tg_icon};
+use gpui::prelude::FluentBuilder;
+use gpui::*;
 
 pub fn render_themed_wallpaper(palette: &TdesktopThemePalette) -> AnyElement {
     let is_apple = palette.is_apple_style();
@@ -63,16 +63,22 @@ pub fn render_themed_wallpaper(palette: &TdesktopThemePalette) -> AnyElement {
                                     .border_1()
                                     .border_color(pattern_rgba),
                             )
-                            .child(tg_icon(IconName::HeartReaction, 16.0, palette.wallpaper_pattern))
-                            .child(tg_icon(IconName::SmileEmoji, 18.0, palette.wallpaper_pattern))
-                            .child(
-                                div()
-                                    .w(px(8.0))
-                                    .h(px(8.0))
-                                    .rounded_full()
-                                    .bg(pattern_rgba),
-                            )
-                            .child(tg_icon(IconName::PremiumStar, 14.0, palette.wallpaper_pattern))
+                            .child(tg_icon(
+                                IconName::HeartReaction,
+                                16.0,
+                                palette.wallpaper_pattern,
+                            ))
+                            .child(tg_icon(
+                                IconName::SmileEmoji,
+                                18.0,
+                                palette.wallpaper_pattern,
+                            ))
+                            .child(div().w(px(8.0)).h(px(8.0)).rounded_full().bg(pattern_rgba))
+                            .child(tg_icon(
+                                IconName::PremiumStar,
+                                14.0,
+                                palette.wallpaper_pattern,
+                            ))
                     })),
             )
         })
@@ -108,7 +114,10 @@ pub fn render_empty_no_chat_pill(palette: &TdesktopThemePalette, lang_id: &str) 
                     .w(px(48.0))
                     .h(px(48.0))
                     .rounded_full()
-                    .bg(TdesktopThemePalette::rgba_with_alpha(palette.text_secondary, 0.10))
+                    .bg(TdesktopThemePalette::rgba_with_alpha(
+                        palette.text_secondary,
+                        0.10,
+                    ))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -222,7 +231,11 @@ pub fn render_empty_history_placeholder(
                         .text_size(px(14.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.service_pill_fg))
-                        .child(tr_key_or(lang_id, "lng_empty_history_title", "No messages here yet...")),
+                        .child(tr_key_or(
+                            lang_id,
+                            "lng_empty_history_title",
+                            "No messages here yet...",
+                        )),
                 )
                 .child(
                     div()
@@ -312,13 +325,15 @@ pub fn render_syncing_workspace_placeholder(
         .flex()
         .items_center()
         .justify_center()
-        .child(pill.with_animation(
-            "stage-syncing-workspace-pulse",
-            Animation::new(std::time::Duration::from_millis(1200))
-                .repeat()
-                .with_easing(pulsating_between(0.50, 1.0)),
-            |el, delta| el.opacity(delta),
-        ))
+        .child(
+            pill.with_animation(
+                "stage-syncing-workspace-pulse",
+                Animation::new(std::time::Duration::from_millis(1200))
+                    .repeat()
+                    .with_easing(pulsating_between(0.50, 1.0)),
+                |el, delta| el.opacity(delta),
+            ),
+        )
         .into_any_element()
 }
 
@@ -341,19 +356,15 @@ pub fn render_loading_history_skeleton(
     } else {
         TdesktopThemePalette::rgba_with_alpha(0x000000, 0.065)
     };
-    let outgoing_bg = TdesktopThemePalette::rgba_with_alpha(
-        palette.accent,
-        if is_dark { 0.22 } else { 0.14 },
-    );
+    let outgoing_bg =
+        TdesktopThemePalette::rgba_with_alpha(palette.accent, if is_dark { 0.22 } else { 0.14 });
     let line_in = if is_dark {
         TdesktopThemePalette::rgba_with_alpha(0xFFFFFF, 0.13)
     } else {
         TdesktopThemePalette::rgba_with_alpha(0x000000, 0.09)
     };
-    let line_out = TdesktopThemePalette::rgba_with_alpha(
-        palette.accent,
-        if is_dark { 0.34 } else { 0.22 },
-    );
+    let line_out =
+        TdesktopThemePalette::rgba_with_alpha(palette.accent, if is_dark { 0.34 } else { 0.22 });
 
     // (is_outgoing, bubble_width, line1_width, optional line2_width, fade)
     let bubbles: [(bool, f32, f32, Option<f32>, f32); 6] = [
@@ -394,13 +405,7 @@ pub fn render_loading_history_skeleton(
                         .flex()
                         .flex_col()
                         .gap(px(7.0))
-                        .child(
-                            div()
-                                .w(px(l1))
-                                .h(px(10.0))
-                                .rounded_full()
-                                .bg(line_col),
-                        )
+                        .child(div().w(px(l1)).h(px(10.0)).rounded_full().bg(line_col))
                         .when_some(l2, |col, w2| {
                             col.child(
                                 div()
@@ -522,7 +527,8 @@ pub fn render_openbot_agent_empty_state(
             if is_zh {
                 "在下方输入任务、使用 $ 技能或 @ 引用上下文开始协作。".to_string()
             } else {
-                "Send a prompt below, trigger a $ skill, or @ reference context to begin.".to_string()
+                "Send a prompt below, trigger a $ skill, or @ reference context to begin."
+                    .to_string()
             }
         });
     let sample_prompt = if is_zh {
@@ -609,9 +615,15 @@ pub fn render_openbot_channel_empty_state(
             "Add agents in channel settings to start collaborating.".to_string()
         }
     } else if is_zh {
-        format!("共 {} 位成员 · 直接发言由主理人智能调度，也可 @助手 指定或 @everyone 全员回复", member_count)
+        format!(
+            "共 {} 位成员 · 直接发言由主理人智能调度，也可 @助手 指定或 @everyone 全员回复",
+            member_count
+        )
     } else {
-        format!("{} members · Send a message for Lead routing, @agent to assign, or @everyone", member_count)
+        format!(
+            "{} members · Send a message for Lead routing, @agent to assign, or @everyone",
+            member_count
+        )
     };
     let clean_sub = subtitle.trim();
 

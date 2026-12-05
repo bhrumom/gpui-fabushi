@@ -159,7 +159,10 @@ impl FabushiMemoryService {
         let l1_dir = l1_dir.into();
         let search_cache_path = search_cache_path.into();
         fs::create_dir_all(&l1_dir)?;
-        if let Some(parent) = search_cache_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Some(parent) = search_cache_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+        {
             fs::create_dir_all(parent)?;
         }
 
@@ -233,7 +236,13 @@ impl FabushiMemoryService {
         tags: Vec<String>,
         user_override: bool,
     ) -> Result<MemoryAddOutcome, MemoryError> {
-        self.add_memory_fact_at(scope, content, tags, user_override, Utc::now().timestamp_millis())
+        self.add_memory_fact_at(
+            scope,
+            content,
+            tags,
+            user_override,
+            Utc::now().timestamp_millis(),
+        )
     }
 
     /// Timestamp-explicit variant of [`Self::add_memory_fact`] for deterministic expiration checks.
@@ -278,7 +287,8 @@ impl FabushiMemoryService {
         };
         let key = format!("{KV_FACT_PREFIX}{fact_id}");
         let hash_idx_key = format!("{KV_HASH_INDEX_PREFIX}{norm_hash}:{fact_id}");
-        self.state_db.kv_set(&key, &serde_json::to_string(&record)?)?;
+        self.state_db
+            .kv_set(&key, &serde_json::to_string(&record)?)?;
         self.state_db
             .kv_set(&hash_idx_key, &serde_json::to_string(&fact_id)?)?;
 
@@ -300,7 +310,11 @@ impl FabushiMemoryService {
     }
 
     /// Timestamp-explicit variant of [`Self::forget_memory_fact`].
-    pub fn forget_memory_fact_at(&self, fact_text: &str, now_ms: i64) -> Result<usize, MemoryError> {
+    pub fn forget_memory_fact_at(
+        &self,
+        fact_text: &str,
+        now_ms: i64,
+    ) -> Result<usize, MemoryError> {
         let trimmed = fact_text.trim();
         if trimmed.is_empty() {
             return Err(MemoryError::EmptyContent);
@@ -329,7 +343,11 @@ impl FabushiMemoryService {
                     .to_string()
             });
             self.state_db.kv_delete(&idx_key)?;
-            if !fact_id.is_empty() && self.state_db.kv_delete(&format!("{KV_FACT_PREFIX}{fact_id}"))? {
+            if !fact_id.is_empty()
+                && self
+                    .state_db
+                    .kv_delete(&format!("{KV_FACT_PREFIX}{fact_id}"))?
+            {
                 matched_fact_ids.push(fact_id);
             }
         }
@@ -577,11 +595,14 @@ mod tests {
         .expect("open memory");
 
         assert!(svc.write_l1_memory("1\n2\n3\n4\n5\n6").is_err());
-        svc.write_l1_memory("Project uses Fabushi Harness.").expect("write mem");
-        svc.write_l1_user("User prefers Chinese responses.").expect("write user");
+        svc.write_l1_memory("Project uses Fabushi Harness.")
+            .expect("write mem");
+        svc.write_l1_user("User prefers Chinese responses.")
+            .expect("write user");
 
         let frozen = svc.capture_frozen_snapshot().expect("snapshot");
-        svc.write_l1_memory("Mutated mid-turn content.").expect("mutate");
+        svc.write_l1_memory("Mutated mid-turn content.")
+            .expect("mutate");
         // Frozen snapshot remains unchanged for prompt cache stability.
         assert_eq!(frozen.memory_md, "Project uses Fabushi Harness.");
         let next = svc.capture_frozen_snapshot().expect("next snapshot");
@@ -623,9 +644,18 @@ mod tests {
             .lock()
             .execute("DELETE FROM memory_fts", [])
             .expect("wipe fts");
-        assert!(svc.search_memory("数据库迁移", None, 5).expect("empty").is_empty());
+        assert!(
+            svc.search_memory("数据库迁移", None, 5)
+                .expect("empty")
+                .is_empty()
+        );
         assert_eq!(svc.rebuild_search_cache().expect("rebuild"), 1);
-        assert_eq!(svc.search_memory("数据库迁移", None, 5).expect("restored").len(), 1);
+        assert_eq!(
+            svc.search_memory("数据库迁移", None, 5)
+                .expect("restored")
+                .len(),
+            1
+        );
 
         // Forget installs 14-day Re-Add Guard blocking silent re-addition within 14 days.
         assert_eq!(
@@ -642,7 +672,10 @@ mod tests {
                 t0 + ChronoDuration::days(5).num_milliseconds(),
             )
             .expect("blocked check");
-        assert!(matches!(blocked, MemoryAddOutcome::BlockedByReaddGuard { .. }));
+        assert!(matches!(
+            blocked,
+            MemoryAddOutcome::BlockedByReaddGuard { .. }
+        ));
 
         // After 14 days (or with explicit user_override) re-add is permitted.
         let allowed_after = svc
@@ -669,8 +702,14 @@ mod tests {
         )
         .expect("open memory");
 
-        svc.index_transcript_turn("sess-old", 1, "user", "如何排查 Seatbelt 沙盒写权限拒绝", 100)
-            .expect("index old");
+        svc.index_transcript_turn(
+            "sess-old",
+            1,
+            "user",
+            "如何排查 Seatbelt 沙盒写权限拒绝",
+            100,
+        )
+        .expect("index old");
         svc.index_transcript_turn("sess-cur", 1, "user", "Seatbelt 沙盒当前会话讨论", 200)
             .expect("index cur");
 

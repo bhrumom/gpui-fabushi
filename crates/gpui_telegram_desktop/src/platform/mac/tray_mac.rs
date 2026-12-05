@@ -282,7 +282,9 @@ impl TrayMacMac {
     pub fn action_notify() -> std::sync::Arc<tokio::sync::Notify> {
         static NOTIFY: std::sync::OnceLock<std::sync::Arc<tokio::sync::Notify>> =
             std::sync::OnceLock::new();
-        std::sync::Arc::clone(NOTIFY.get_or_init(|| std::sync::Arc::new(tokio::sync::Notify::new())))
+        std::sync::Arc::clone(
+            NOTIFY.get_or_init(|| std::sync::Arc::new(tokio::sync::Notify::new())),
+        )
     }
 
     /// Updates online/controlled/assist telemetry and refreshes native macOS status bar item + menu
@@ -348,7 +350,10 @@ impl TrayMacMac {
 
         let tooltip = if self.controlled_count > 0 {
             if is_zh {
-                format!("Fabushi - 本机正在被 {} 个远程会话控制", self.controlled_count)
+                format!(
+                    "Fabushi - 本机正在被 {} 个远程会话控制",
+                    self.controlled_count
+                )
             } else {
                 format!(
                     "Fabushi - Controlled by {} active session(s)",
@@ -374,7 +379,12 @@ impl TrayMacMac {
     pub fn formatted_assist_clipboard_text(&self) -> String {
         let id = format_assist_id_display(&self.assist_id);
         let is_zh = self.language_id.starts_with("zh");
-        match self.assist_code.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        match self
+            .assist_code
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             Some(code) => {
                 if is_zh {
                     format!("Fabushi 远程协助 ID: {id}\n验证码: {code}")
@@ -408,12 +418,7 @@ impl TrayMacMac {
         #[cfg(target_os = "macos")]
         {
             let (title, tooltip) = self.status_bar_title_and_tooltip();
-            mac_native::sync_status_item(
-                &mut self.native_slot_id,
-                &title,
-                &tooltip,
-                &self.actions,
-            );
+            mac_native::sync_status_item(&mut self.native_slot_id, &title, &tooltip, &self.actions);
         }
     }
 }
@@ -430,13 +435,13 @@ mod mac_native {
     use super::MacTrayAction;
     use objc::declare::ClassDecl;
     use objc::rc::autoreleasepool;
-    use objc::runtime::{Class, Object, Sel, BOOL, NO, YES};
+    use objc::runtime::{BOOL, Class, NO, Object, Sel, YES};
     use objc::{msg_send, sel, sel_impl};
     use parking_lot::Mutex;
     use std::collections::{HashMap, VecDeque};
     use std::ffi::c_void;
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Once;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     #[link(name = "AppKit", kind = "framework")]
     unsafe extern "C" {}
@@ -504,8 +509,7 @@ mod mac_native {
             return std::ptr::null_mut();
         }
         let bytes = s.as_ptr() as *const c_void;
-        let obj: *mut Object =
-            msg_send![alloc, initWithBytes:bytes length:s.len() encoding:4usize];
+        let obj: *mut Object = msg_send![alloc, initWithBytes:bytes length:s.len() encoding:4usize];
         let _: *mut Object = msg_send![obj, autorelease];
         obj
     }
@@ -554,8 +558,7 @@ mod mac_native {
                         if let Some(&ptr) = map.get(slot_id) {
                             ptr as *mut Object
                         } else {
-                            let item: *mut Object =
-                                msg_send![bar, statusItemWithLength: -1.0f64];
+                            let item: *mut Object = msg_send![bar, statusItemWithLength: -1.0f64];
                             if item.is_null() {
                                 return;
                             }

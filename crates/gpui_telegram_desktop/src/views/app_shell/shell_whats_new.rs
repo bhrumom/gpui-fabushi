@@ -11,14 +11,14 @@ use std::path::Path;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 
-use crate::app::updater::{normalize_version_string, UpdaterNetworkOptions, CURRENT_APP_VERSION};
+use crate::app::updater::{CURRENT_APP_VERSION, UpdaterNetworkOptions, normalize_version_string};
 use crate::app::whats_new::{
-    claim_whats_new_version, evaluate_whats_new_startup, format_whats_new_version_line,
-    load_whats_new_releases_with_options, split_whats_new_entry, summarize_whats_new,
-    PendingUpdateHandoff, WhatsNewGroupType, WhatsNewNotes, WhatsNewRelease,
-    WhatsNewStartupDecision, DEFAULT_CHANGELOG_URL, OPEN_FIX_LIMIT,
+    DEFAULT_CHANGELOG_URL, OPEN_FIX_LIMIT, PendingUpdateHandoff, WhatsNewGroupType, WhatsNewNotes,
+    WhatsNewRelease, WhatsNewStartupDecision, claim_whats_new_version, evaluate_whats_new_startup,
+    format_whats_new_version_line, load_whats_new_releases_with_options, split_whats_new_entry,
+    summarize_whats_new,
 };
-use crate::theme::assets::{tg_icon_rgba, IconName};
+use crate::theme::assets::{IconName, tg_icon_rgba};
 use crate::views::app_shell::provider_reauth::open_external_url_in_system_browser;
 use crate::views::shell::AppShell;
 
@@ -127,12 +127,7 @@ fn render_triangle_alert_icon(size_px: f32, color: Rgba) -> impl IntoElement {
                 bounds.origin,
                 scale,
                 stroke,
-                &[
-                    (12.0, 3.2),
-                    (21.4, 19.6),
-                    (2.6, 19.6),
-                    (12.0, 3.2),
-                ],
+                &[(12.0, 3.2), (21.4, 19.6), (2.6, 19.6), (12.0, 3.2)],
                 color,
             );
             stroke_lucide_poly(
@@ -326,8 +321,7 @@ impl AppShell {
     /// Re-fetches localized release notes if the user toggles Chinese/English while the modal is open.
     pub(crate) fn refresh_whats_new_for_locale_change(&mut self, cx: &mut Context<Self>) {
         let is_zh = self.theme_state.is_chinese_locale;
-        if !self.overlays.whats_new.open
-            || self.overlays.whats_new.loaded_is_chinese == Some(is_zh)
+        if !self.overlays.whats_new.open || self.overlays.whats_new.loaded_is_chinese == Some(is_zh)
         {
             return;
         }
@@ -380,52 +374,53 @@ impl AppShell {
         };
         let runtime = self.client.runtime().clone();
 
-        cx.spawn(async move |weak_shell: WeakEntity<Self>, app: &mut AsyncApp| {
-            let version_task = version.clone();
-            let previous_task = previous.clone();
-            let res = runtime
-                .spawn(async move {
-                    load_whats_new_releases_with_options(
-                        None,
-                        &version_task,
-                        previous_task.as_deref(),
-                        is_zh,
-                        handoff_fallback.as_ref(),
-                        &net_opts,
-                    )
+        cx.spawn(
+            async move |weak_shell: WeakEntity<Self>, app: &mut AsyncApp| {
+                let version_task = version.clone();
+                let previous_task = previous.clone();
+                let res = runtime
+                    .spawn(async move {
+                        load_whats_new_releases_with_options(
+                            None,
+                            &version_task,
+                            previous_task.as_deref(),
+                            is_zh,
+                            handoff_fallback.as_ref(),
+                            &net_opts,
+                        )
+                        .await
+                    })
                     .await
-                })
-                .await
-                .unwrap_or_else(|e| Err(format!("What's New task panicked: {e}")));
+                    .unwrap_or_else(|e| Err(format!("What's New task panicked: {e}")));
 
-            let _ = weak_shell.update(app, |shell, cx| {
-                if shell.overlays.whats_new.request_gen != req_id {
-                    return;
-                }
-                let force_preview = std::env::var("FABUSHI_FORCE_WHATS_NEW")
-                    .ok()
-                    .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-                let wn_dir = shell.whats_new_storage_dir();
-                if automatic && !force_preview && !claim_whats_new_version(&wn_dir, &version)
-                {
-                    return;
-                }
-                let notes = match res {
-                    Ok(releases) => WhatsNewNotes::Ready(releases),
-                    Err(_) => WhatsNewNotes::Failed,
-                };
-                let should_auto_open = match &notes {
-                    WhatsNewNotes::Ready(releases) => !summarize_whats_new(releases).is_empty(),
-                    WhatsNewNotes::Failed => true,
-                    WhatsNewNotes::Loading => false,
-                };
-                shell.overlays.whats_new.notes = notes;
-                if automatic {
-                    shell.overlays.whats_new.open = should_auto_open;
-                }
-                cx.notify();
-            });
-        })
+                let _ = weak_shell.update(app, |shell, cx| {
+                    if shell.overlays.whats_new.request_gen != req_id {
+                        return;
+                    }
+                    let force_preview = std::env::var("FABUSHI_FORCE_WHATS_NEW")
+                        .ok()
+                        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+                    let wn_dir = shell.whats_new_storage_dir();
+                    if automatic && !force_preview && !claim_whats_new_version(&wn_dir, &version) {
+                        return;
+                    }
+                    let notes = match res {
+                        Ok(releases) => WhatsNewNotes::Ready(releases),
+                        Err(_) => WhatsNewNotes::Failed,
+                    };
+                    let should_auto_open = match &notes {
+                        WhatsNewNotes::Ready(releases) => !summarize_whats_new(releases).is_empty(),
+                        WhatsNewNotes::Failed => true,
+                        WhatsNewNotes::Loading => false,
+                    };
+                    shell.overlays.whats_new.notes = notes;
+                    if automatic {
+                        shell.overlays.whats_new.open = should_auto_open;
+                    }
+                    cx.notify();
+                });
+            },
+        )
         .detach();
     }
 

@@ -26,9 +26,12 @@ impl ComputerNodeKind {
         }
     }
 
-
     pub fn default_tier_badge(&self) -> &'static str {
-        match self { Self::LocalDevice => "本地", Self::CloudServer => "云电脑", Self::CloudSandbox => "免费", }
+        match self {
+            Self::LocalDevice => "本地",
+            Self::CloudServer => "云电脑",
+            Self::CloudSandbox => "免费",
+        }
     }
 }
 
@@ -47,7 +50,9 @@ impl ComputerRunPolicy {
     pub fn default_for_kind(kind: ComputerNodeKind) -> Self {
         match kind {
             ComputerNodeKind::LocalDevice => Self::AskEveryTime,
-            ComputerNodeKind::CloudServer | ComputerNodeKind::CloudSandbox => { Self::AlwaysAllowAuthorized }
+            ComputerNodeKind::CloudServer | ComputerNodeKind::CloudSandbox => {
+                Self::AlwaysAllowAuthorized
+            }
         }
     }
 
@@ -260,7 +265,9 @@ pub enum RemoteComputerOp {
         #[serde(default)]
         create_dirs: bool,
     },
-    ListDir { path: String, },
+    ListDir {
+        path: String,
+    },
     CaptureScreen,
     GuiInput {
         action: String,
@@ -312,9 +319,13 @@ pub enum RemoteComputerOp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mime_type: Option<String>,
     },
-    PowerAction { action: PowerActionKind, },
+    PowerAction {
+        action: PowerActionKind,
+    },
     DisplayList,
-    DisplaySwitch { display_index: u32, },
+    DisplaySwitch {
+        display_index: u32,
+    },
     PrivacyScreenToggle {
         enabled: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -446,4 +457,3 @@ pub struct ComputerListResponse {
     pub computers: Vec<ComputerNodeDto>,
     pub pending_approvals: Vec<PendingComputerCommandDto>,
 }
-

@@ -51,9 +51,8 @@ pub(crate) fn open_search_cache_conn(path: &Path) -> Result<Connection, MemoryEr
 /// Deletes a single fact from `memory_fts` in `O(log N)` via indexed `memory_fact_rowids`.
 pub(crate) fn delete_fact_from_fts(conn: &Connection, fact_id: &str) -> Result<(), MemoryError> {
     let existing_rowid: Option<i64> = {
-        let mut stmt = conn.prepare_cached(
-            "SELECT fts_rowid FROM memory_fact_rowids WHERE fact_id = ?1",
-        )?;
+        let mut stmt =
+            conn.prepare_cached("SELECT fts_rowid FROM memory_fact_rowids WHERE fact_id = ?1")?;
         stmt.query_row(params![fact_id], |r| r.get(0)).optional()?
     };
     if let Some(rowid) = existing_rowid {

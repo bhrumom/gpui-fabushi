@@ -11,13 +11,15 @@ use std::time::{Duration, Instant};
 
 use futures::FutureExt;
 use gpui::{
-    bounds, point, px, size, App, AppContext, Application, AsyncApp, Entity, Keystroke,
-    WindowBounds, WindowOptions,
+    App, AppContext, Application, AsyncApp, Entity, Keystroke, WindowBounds, WindowOptions, bounds,
+    point, px, size,
 };
 use gpui_telegram_client::{AuthResponse, ClientConfig, ClientDomainEvent, TelegramClient};
 use gpui_telegram_core::types::ChatId;
 use gpui_telegram_desktop::theme::{IconName, TelegramAssetSource};
+use gpui_telegram_desktop::views::apple_sidebar::AppleSidebarSection;
 use gpui_telegram_desktop::views::boxes::modal_types::{ModalActionOutcome, ModalDialogKind};
+use gpui_telegram_desktop::views::canonical_composer::BotSlashCommandItem;
 use gpui_telegram_desktop::views::chat_sidebar::{
     AddContactKind, DialogDeliveryStatus, DialogItemModel,
 };
@@ -26,19 +28,17 @@ use gpui_telegram_desktop::views::community::shared_widgets::{
     format_badge_count, linkify_community_slugs,
 };
 use gpui_telegram_desktop::views::community::{
-    sanitize_algo_prefs, sanitize_unit_f64, ActiveCommunityInput, CommunityLayoutMode,
-    CommunityPopover, CommunityRoute, CommunityWorkspaceAction, CommunityWorkspaceState,
-    FeedDensity, PollBreakdownMode,
+    ActiveCommunityInput, CommunityLayoutMode, CommunityPopover, CommunityRoute,
+    CommunityWorkspaceAction, CommunityWorkspaceState, FeedDensity, PollBreakdownMode,
+    sanitize_algo_prefs, sanitize_unit_f64,
 };
-use gpui_telegram_desktop::views::canonical_composer::BotSlashCommandItem;
+use gpui_telegram_desktop::views::content_hub::{ContentHubInputTarget, ContentHubSection};
 use gpui_telegram_desktop::views::nav_rail::{NavDestination, NavFolderItem, NavRail};
 use gpui_telegram_desktop::views::shell::{
-    nav_destination_for_shortcut_digit, ActiveWorkspacePanel, AppShell,
+    ActiveWorkspacePanel, AppShell, nav_destination_for_shortcut_digit,
 };
 use gpui_telegram_desktop::views::sidebar::gemini_unified_sidebar::UnifiedSidebarAction;
 use gpui_telegram_desktop::views::stage::entities_render::RichTextAction;
-use gpui_telegram_desktop::views::apple_sidebar::AppleSidebarSection;
-use gpui_telegram_desktop::views::content_hub::{ContentHubInputTarget, ContentHubSection};
 use gpui_telegram_desktop::views::{MainMenuCommand, TdesktopThemeMode};
 use gpui_telegram_proto::community_contracts::{
     ActorFilter, ActorKind, ActorProfileResponse, AlgoPreferencesDto, AlgoPreset,
@@ -456,7 +456,10 @@ fn test_nav_rail_community_entry_badges_and_shortcut_digits() {
         .find(|i| i.destination == NavDestination::Community)
         .expect("NavDestination::Community item present");
     assert_eq!(comm_item.unread_badge, 0);
-    assert_eq!(NavDestination::Community.icon_name(), IconName::CommunityGlobe);
+    assert_eq!(
+        NavDestination::Community.icon_name(),
+        IconName::CommunityGlobe
+    );
     assert_eq!(NavDestination::Community.localized_label("zh-CN"), "社区");
     assert_eq!(NavDestination::Community.localized_label("en"), "Community");
 
@@ -479,21 +482,57 @@ fn test_nav_rail_community_entry_badges_and_shortcut_digits() {
     assert_eq!(rail.unread_total(), u32::MAX);
 
     // Cmd+1..9 and "0" => None MUST remain intact!
-    assert_eq!(nav_destination_for_shortcut_digit("1"), Some(NavDestination::Chats));
-    assert_eq!(nav_destination_for_shortcut_digit("9"), Some(NavDestination::Browser));
+    assert_eq!(
+        nav_destination_for_shortcut_digit("1"),
+        Some(NavDestination::Chats)
+    );
+    assert_eq!(
+        nav_destination_for_shortcut_digit("9"),
+        Some(NavDestination::Browser)
+    );
     assert_eq!(nav_destination_for_shortcut_digit("0"), None);
 
     // Responsive layout resolution across all 10 AppShell & standalone breakpoints (C2-D5)
-    assert_eq!(CommunityLayoutMode::resolve(1440.0, 288.0), CommunityLayoutMode::ThreeColumn);
-    assert_eq!(CommunityLayoutMode::resolve(1440.0, 64.0), CommunityLayoutMode::ThreeColumn);
-    assert_eq!(CommunityLayoutMode::resolve(1040.0, 288.0), CommunityLayoutMode::TwoColumn);
-    assert_eq!(CommunityLayoutMode::resolve(1040.0, 64.0), CommunityLayoutMode::TwoColumn);
-    assert_eq!(CommunityLayoutMode::resolve(820.0, 288.0), CommunityLayoutMode::OneColumn);
-    assert_eq!(CommunityLayoutMode::resolve(820.0, 64.0), CommunityLayoutMode::OneColumn);
-    assert_eq!(CommunityLayoutMode::resolve(640.0, 288.0), CommunityLayoutMode::OneColumn);
-    assert_eq!(CommunityLayoutMode::resolve(1080.0, 0.0), CommunityLayoutMode::ThreeColumn);
-    assert_eq!(CommunityLayoutMode::resolve(780.0, 0.0), CommunityLayoutMode::TwoColumn);
-    assert_eq!(CommunityLayoutMode::resolve(779.0, 0.0), CommunityLayoutMode::OneColumn);
+    assert_eq!(
+        CommunityLayoutMode::resolve(1440.0, 288.0),
+        CommunityLayoutMode::ThreeColumn
+    );
+    assert_eq!(
+        CommunityLayoutMode::resolve(1440.0, 64.0),
+        CommunityLayoutMode::ThreeColumn
+    );
+    assert_eq!(
+        CommunityLayoutMode::resolve(1040.0, 288.0),
+        CommunityLayoutMode::TwoColumn
+    );
+    assert_eq!(
+        CommunityLayoutMode::resolve(1040.0, 64.0),
+        CommunityLayoutMode::TwoColumn
+    );
+    assert_eq!(
+        CommunityLayoutMode::resolve(820.0, 288.0),
+        CommunityLayoutMode::OneColumn
+    );
+    assert_eq!(
+        CommunityLayoutMode::resolve(820.0, 64.0),
+        CommunityLayoutMode::OneColumn
+    );
+    assert_eq!(
+        CommunityLayoutMode::resolve(640.0, 288.0),
+        CommunityLayoutMode::OneColumn
+    );
+    assert_eq!(
+        CommunityLayoutMode::resolve(1080.0, 0.0),
+        CommunityLayoutMode::ThreeColumn
+    );
+    assert_eq!(
+        CommunityLayoutMode::resolve(780.0, 0.0),
+        CommunityLayoutMode::TwoColumn
+    );
+    assert_eq!(
+        CommunityLayoutMode::resolve(779.0, 0.0),
+        CommunityLayoutMode::OneColumn
+    );
 
     // c/<slug> linkifier ignores inline/fenced code spans
     let linked = linkify_community_slugs("Visit c/rust_dev and `c/raw_code` plus c/ai-agents!");
@@ -526,7 +565,9 @@ fn test_community_linkify_slugs_commonmark_urls_and_boundaries() {
         "[community](https://example.com/?sub=c/rust)"
     );
     assert_eq!(
-        linkify_community_slugs("See https://example.com/?q=c/rust and https://example.com/#c/rust"),
+        linkify_community_slugs(
+            "See https://example.com/?q=c/rust and https://example.com/#c/rust"
+        ),
         "See https://example.com/?q=c/rust and https://example.com/#c/rust"
     );
     assert_eq!(
@@ -556,7 +597,10 @@ fn test_community_linkify_slugs_commonmark_urls_and_boundaries() {
     }
 
     // Positive boundaries: start, parens, comma, CJK, emoji, trailing punctuation
-    assert_eq!(linkify_community_slugs("(c/rust)"), "([c/rust](tg://community/rust))");
+    assert_eq!(
+        linkify_community_slugs("(c/rust)"),
+        "([c/rust](tg://community/rust))"
+    );
     assert_eq!(
         linkify_community_slugs("看c/rust_lang社区"),
         "看[c/rust_lang](tg://community/rust_lang)社区"
@@ -581,7 +625,11 @@ fn test_community_linkify_r2_c2_d1_stray_backtick_and_crlf_regressions() {
     let p1 = "Don`t worry about it.\n\nVisit c/rust and also ` c/python ` in code.";
     let p1_exp = "Don`t worry about it.\n\nVisit [c/rust](tg://community/rust) and also ` c/python ` in code.";
     assert_eq!(linkify_community_slugs(p1), p1_exp);
-    assert_eq!(linkify_community_slugs(p1_exp), p1_exp, "idempotent after linkify");
+    assert_eq!(
+        linkify_community_slugs(p1_exp),
+        p1_exp,
+        "idempotent after linkify"
+    );
 
     // 2. Stray single backtick before line-start fenced code block MUST NOT bypass ``` fence opener
     let p2 = "It`s a typo\n```rust\nlet s = \"` c/rust `\";\n```";
@@ -722,9 +770,14 @@ fn test_community_state_six_caches_vote_machine_compact_veil_and_algo_sanitize()
     // Rollback on search-only post
     let (_, snap_s) = state.apply_optimistic_vote("p_only_search", 1);
     assert_eq!(state.find_post("p_only_search").unwrap().score, 5);
-    state.rollback_vote("p_only_search", snap_s.expect("search post rollback snapshot"));
+    state.rollback_vote(
+        "p_only_search",
+        snap_s.expect("search post rollback snapshot"),
+    );
     assert_eq!(state.find_post("p_only_search").unwrap().score, 4);
-    let like_snap = state.apply_optimistic_like("p_only_search").expect("search like snap");
+    let like_snap = state
+        .apply_optimistic_like("p_only_search")
+        .expect("search like snap");
     assert!(state.find_post("p_only_search").unwrap().viewer_liked);
     state.rollback_like("p_only_search", like_snap);
     assert!(!state.find_post("p_only_search").unwrap().viewer_liked);

@@ -159,17 +159,12 @@ impl Render for SupportPreload {
                     .font_weight(FontWeight::BOLD)
                     .text_sm()
                     .text_color(rgb(0xFFFFFF))
-                    .child("Support Preload Cache")
+                    .child("Support Preload Cache"),
             )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(0x82868A))
-                    .child(format!(
-                        "Cached Snippets: {}, Preloaded Peers: {}",
-                        self.cached_snippets.len(),
-                        self.preloaded_peers.len()
-                    ))
-            )
+            .child(div().text_xs().text_color(rgb(0x82868A)).child(format!(
+                "Cached Snippets: {}, Preloaded Peers: {}",
+                self.cached_snippets.len(),
+                self.preloaded_peers.len()
+            )))
     }
 }

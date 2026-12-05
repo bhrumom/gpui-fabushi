@@ -72,7 +72,11 @@ pub enum TailnetEndpointKind {
 
 impl TailnetEndpointKind {
     pub fn as_str(&self) -> &'static str {
-        match self { Self::Lan => "lan", Self::StunReflexive => "stun_reflexive", Self::Loopback => "loopback", }
+        match self {
+            Self::Lan => "lan",
+            Self::StunReflexive => "stun_reflexive",
+            Self::Loopback => "loopback",
+        }
     }
 }
 
@@ -177,33 +181,65 @@ pub enum DerpClientFrame {
         #[serde(default)]
         endpoints: Vec<TailnetEndpoint>,
     },
-    SendPacket { dst_node_key: String, packet_b64: String, },
+    SendPacket {
+        dst_node_key: String,
+        packet_b64: String,
+    },
     KeepAlive {
         client_time_ms: i64,
         #[serde(default)]
         endpoints: Vec<TailnetEndpoint>,
     },
-    CommandResult { command_id: String, result: RemoteComputerCommandResult, },
+    CommandResult {
+        command_id: String,
+        result: RemoteComputerCommandResult,
+    },
 }
 
 /// Server-to-client WebSocket frames delivered over `/api/v1/tailnet/derp`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DerpServerFrame {
-    Welcome { derp_region: String, server_time_ms: i64, netmap: TailnetNetMap, },
-    RecvPacket { src_node_key: String, packet_b64: String, },
-    NetMapUpdate { netmap: TailnetNetMap, },
-    KeepAliveAck { client_time_ms: i64, server_time_ms: i64, },
-    ServerCommandDispatch { command: PendingComputerCommandDto, },
-    Error { code: String, message: String, },
+    Welcome {
+        derp_region: String,
+        server_time_ms: i64,
+        netmap: TailnetNetMap,
+    },
+    RecvPacket {
+        src_node_key: String,
+        packet_b64: String,
+    },
+    NetMapUpdate {
+        netmap: TailnetNetMap,
+    },
+    KeepAliveAck {
+        client_time_ms: i64,
+        server_time_ms: i64,
+    },
+    ServerCommandDispatch {
+        command: PendingComputerCommandDto,
+    },
+    Error {
+        code: String,
+        message: String,
+    },
 }
 
 /// End-to-end encrypted NAT discovery and path-probing frames (`TSDC`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "disco", rename_all = "snake_case")]
 pub enum DiscoPayload {
-    Ping { tx_id: String, sent_at_ms: i64, src_node_key: String, },
-    Pong { tx_id: String, sent_at_ms: i64, observed_addr: String, src_node_key: String, },
+    Ping {
+        tx_id: String,
+        sent_at_ms: i64,
+        src_node_key: String,
+    },
+    Pong {
+        tx_id: String,
+        sent_at_ms: i64,
+        observed_addr: String,
+        src_node_key: String,
+    },
     CallMeMaybe {
         src_node_key: String,
         #[serde(default)]
@@ -222,8 +258,15 @@ pub enum PeerApiFrame {
         caller_label: String,
         operation: RemoteComputerOp,
     },
-    ExecResponse { request_id: String, result: RemoteComputerCommandResult, },
-    ApprovalPending { request_id: String, command_id: String, message: String, },
+    ExecResponse {
+        request_id: String,
+        result: RemoteComputerCommandResult,
+    },
+    ApprovalPending {
+        request_id: String,
+        command_id: String,
+        message: String,
+    },
 }
 
 /// Live link-level telemetry for a single remote peer in the local Tailnet engine.
@@ -260,4 +303,3 @@ pub struct TailnetNodeStatus {
     pub netmap_seq: u64,
     pub peers: Vec<TailnetPeerLiveState>,
 }
-

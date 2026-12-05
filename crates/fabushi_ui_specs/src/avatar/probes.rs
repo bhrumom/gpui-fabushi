@@ -29,7 +29,11 @@ pub fn probe_crew_pile_physics(
     room: Option<CrewRoom>,
     seed: Option<u32>,
 ) -> CrewPilePhysicsProbeReport {
-    let mut pile = CrewPile::new(seed.unwrap_or(0xC0FF_EE42), false, room.unwrap_or(DEFAULT_ROOM));
+    let mut pile = CrewPile::new(
+        seed.unwrap_or(0xC0FF_EE42),
+        false,
+        room.unwrap_or(DEFAULT_ROOM),
+    );
     pile.step(0.6);
     let mut seen_chars: Vec<String> = CHARACTERS.iter().map(|c| c.slug.to_string()).collect();
     for member in &pile.crew {
@@ -62,7 +66,11 @@ pub fn probe_crew_pile_reduced_motion_and_broken_url(
     room: Option<CrewRoom>,
     seed: Option<u32>,
 ) -> CrewPileReducedMotionProbeReport {
-    let pile = CrewPile::new(seed.unwrap_or(0xC0FF_EE42), true, room.unwrap_or(DEFAULT_ROOM));
+    let pile = CrewPile::new(
+        seed.unwrap_or(0xC0FF_EE42),
+        true,
+        room.unwrap_or(DEFAULT_ROOM),
+    );
     let summary = pile.reduced_motion_summary();
 
     let broken_url = "file:///nonexistent/openbot_corrupt_avatar.webp";
@@ -212,7 +220,8 @@ pub fn probe_avatar_mid_morph() -> AvatarMidMorphProbeReport {
 
     let mut max_jump = 0.0_f64;
     for idx in 0..64 {
-        let r_diff_0 = (at_switch.silhouette.radii[idx] - before_switch.silhouette.radii[idx]).abs();
+        let r_diff_0 =
+            (at_switch.silhouette.radii[idx] - before_switch.silhouette.radii[idx]).abs();
         let r_diff_1 =
             (shortly_after.silhouette.radii[idx] - at_switch.silhouette.radii[idx]).abs();
         max_jump = max_jump.max(r_diff_0).max(r_diff_1);

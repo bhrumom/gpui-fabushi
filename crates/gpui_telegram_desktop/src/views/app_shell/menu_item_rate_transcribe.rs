@@ -30,9 +30,9 @@ impl Default for MenuItemRateTranscribe {
 
 impl Render for MenuItemRateTranscribe {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .text_xs()
-            .text_color(rgb(0x82868A))
-            .child(format!("RateTranscribe: msg={}, rating={:?}", self.message_id, self.is_positive))
+        div().text_xs().text_color(rgb(0x82868A)).child(format!(
+            "RateTranscribe: msg={}, rating={:?}",
+            self.message_id, self.is_positive
+        ))
     }
 }

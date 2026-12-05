@@ -185,7 +185,10 @@ impl AppShell {
                 if clean.is_empty() {
                     continue;
                 }
-                if seen.insert((clean.to_ascii_lowercase(), bot_username.to_ascii_lowercase())) {
+                if seen.insert((
+                    clean.to_ascii_lowercase(),
+                    bot_username.to_ascii_lowercase(),
+                )) {
                     out.push(BotSlashCommandItem {
                         command: clean,
                         description: desc,
@@ -450,10 +453,8 @@ impl AppShell {
             self.stage.read(cx).active_chat_id,
             self.sidebar.read(cx).active_chat_id,
         );
-        self.session_sync.inline_query_debounce_gen = self
-            .session_sync
-            .inline_query_debounce_gen
-            .wrapping_add(1);
+        self.session_sync.inline_query_debounce_gen =
+            self.session_sync.inline_query_debounce_gen.wrapping_add(1);
         let debounce_gen = self.session_sync.inline_query_debounce_gen;
         let append = offset.is_some();
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
@@ -592,7 +593,11 @@ impl AppShell {
             id: nonce,
             sender_id: my_uid,
             sender_name: my_name,
-            avatar_initials: if my_initials.is_empty() { "ME".into() } else { my_initials },
+            avatar_initials: if my_initials.is_empty() {
+                "ME".into()
+            } else {
+                my_initials
+            },
             avatar_color: my_color,
             direction: MessageDirection::Outgoing,
             timestamp: now_ts,
@@ -622,7 +627,11 @@ impl AppShell {
                 Some(id) => Some(id),
                 None => fence
                     .client
-                    .get_bot_public_profile_with_token(&fence.token, fence.client_epoch, &bot_uname_for_task)
+                    .get_bot_public_profile_with_token(
+                        &fence.token,
+                        fence.client_epoch,
+                        &bot_uname_for_task,
+                    )
                     .await
                     .ok()
                     .map(|p| p.bot.bot_user_id)
@@ -674,14 +683,18 @@ impl AppShell {
                             if sid > 0 {
                                 let prev_meta = st.message_meta.remove(&nonce).unwrap_or_default();
                                 let entry = st.message_meta.entry(sid).or_insert(prev_meta);
-                                entry.via_bot_id = ack.via_bot_id.or(via_bot_id).or(entry.via_bot_id);
+                                entry.via_bot_id =
+                                    ack.via_bot_id.or(via_bot_id).or(entry.via_bot_id);
                                 entry.via_bot_username = Some(bot_uname_for_task.clone());
                             }
                             st_cx.notify();
                         });
                         if sid > 0 {
                             shell.session_sync.pending_outgoing_nonces.remove(&nonce);
-                            shell.session_sync.resolved_outgoing_nonces.insert(nonce, sid);
+                            shell
+                                .session_sync
+                                .resolved_outgoing_nonces
+                                .insert(nonce, sid);
                         }
                     }
                     Err(err) => {
@@ -691,7 +704,12 @@ impl AppShell {
                             }
                             st_cx.notify();
                         });
-                        shell.show_chat_toast(cid, format!("Inline send failed: {}", err), 2600, cx);
+                        shell.show_chat_toast(
+                            cid,
+                            format!("Inline send failed: {}", err),
+                            2600,
+                            cx,
+                        );
                     }
                 }
                 cx.notify();
@@ -804,7 +822,9 @@ impl AppShell {
                 (
                     c.user_id,
                     if name.is_empty() {
-                        c.username.clone().unwrap_or_else(|| format!("User #{}", c.user_id))
+                        c.username
+                            .clone()
+                            .unwrap_or_else(|| format!("User #{}", c.user_id))
                     } else {
                         name
                     },
@@ -893,7 +913,8 @@ impl AppShell {
                             if let Some(entry) = target_entry {
                                 m.dialog.primary_input = entry.name.unwrap_or_default();
                                 m.dialog.secondary_input = entry.description.unwrap_or_default();
-                                m.dialog.tertiary_input = entry.short_description.unwrap_or_default();
+                                m.dialog.tertiary_input =
+                                    entry.short_description.unwrap_or_default();
                             }
                         }
                         mcx.notify();
@@ -1080,7 +1101,11 @@ impl AppShell {
                             }
                             m.dialog.bot_dev_status = Some(format!(
                                 "Saved localized profile for '{}'",
-                                if language_code.is_empty() { "default" } else { &language_code }
+                                if language_code.is_empty() {
+                                    "default"
+                                } else {
+                                    &language_code
+                                }
                             ));
                             m.dialog.validation_error = None;
                         }
@@ -1121,7 +1146,10 @@ impl AppShell {
             if !fence.preflight_ui(&weak, app).await {
                 return;
             }
-            let res = fence.client.add_bot_media_preview(bot_id as i64, &req).await;
+            let res = fence
+                .client
+                .add_bot_media_preview(bot_id as i64, &req)
+                .await;
             let _ = weak.update(app, |shell, cx| {
                 if !fence.is_valid(shell) {
                     return;
@@ -1223,7 +1251,11 @@ impl AppShell {
                         let lang = shell.active_lang_id();
                         let msg = format!(
                             "{} #{}",
-                            tr_str(lang, "已将机器人所有权转让给用户", "Bot ownership transferred to user"),
+                            tr_str(
+                                lang,
+                                "已将机器人所有权转让给用户",
+                                "Bot ownership transferred to user"
+                            ),
                             resp.new_owner_id
                         );
                         shell.show_non_chat_toast(msg, 3000, cx);

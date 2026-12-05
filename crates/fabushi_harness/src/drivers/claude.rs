@@ -31,7 +31,13 @@ impl CodingDriver for ClaudeDriver {
             req.executable_override.as_deref(),
         )?;
         let mut cmd = build_driver_command(&program, &req.cwd);
-        cmd.args(["-p", &req.prompt, "--output-format", "stream-json", "--verbose"]);
+        cmd.args([
+            "-p",
+            &req.prompt,
+            "--output-format",
+            "stream-json",
+            "--verbose",
+        ]);
         match req.permission_mode {
             DriverPermissionMode::Ask => {
                 cmd.args(["--permission-mode", "default"]);
@@ -160,10 +166,7 @@ fn handle_claude_event(
     }
     match val.get("type").and_then(Value::as_str).unwrap_or("") {
         "assistant" => {
-            if let Some(blocks) = val
-                .pointer("/message/content")
-                .and_then(Value::as_array)
-            {
+            if let Some(blocks) = val.pointer("/message/content").and_then(Value::as_array) {
                 for blk in blocks {
                     match blk.get("type").and_then(Value::as_str).unwrap_or("") {
                         "text" => {
@@ -219,7 +222,10 @@ fn handle_claude_event(
             }
             if let Some(usage) = val.get("usage") {
                 out.token_usage = Some(DriverTokenUsage {
-                    input_tokens: usage.get("input_tokens").and_then(Value::as_u64).unwrap_or(0),
+                    input_tokens: usage
+                        .get("input_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
                     output_tokens: usage
                         .get("output_tokens")
                         .and_then(Value::as_u64)

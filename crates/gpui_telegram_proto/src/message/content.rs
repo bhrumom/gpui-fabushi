@@ -2,17 +2,29 @@ use crate::cards::{InvoiceCard, PollCard, TodoCard};
 use crate::e2ee::EncryptedEnvelope;
 use serde::{Deserialize, Serialize};
 
-fn is_false(v: &bool) -> bool { !*v }
+fn is_false(v: &bool) -> bool {
+    !*v
+}
 
-fn default_voice_mime() -> String { "audio/ogg".to_string() }
+fn default_voice_mime() -> String {
+    "audio/ogg".to_string()
+}
 
-fn default_animation_mime() -> String { "video/mp4".to_string() }
+fn default_animation_mime() -> String {
+    "video/mp4".to_string()
+}
 
-fn default_octet_stream_mime() -> String { "application/octet-stream".to_string() }
+fn default_octet_stream_mime() -> String {
+    "application/octet-stream".to_string()
+}
 
-fn default_video_note_diameter() -> u32 { 240 }
+fn default_video_note_diameter() -> u32 {
+    240
+}
 
-fn default_live_period_seconds() -> u32 { 900 }
+fn default_live_period_seconds() -> u32 {
+    900
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "type", content = "value")]
@@ -23,18 +35,26 @@ pub enum MessageEntityType {
     Strikethrough,
     Spoiler,
     Code,
-    Pre { language: Option<String> },
+    Pre {
+        language: Option<String>,
+    },
     Url,
-    TextUrl { url: String },
+    TextUrl {
+        url: String,
+    },
     Mention,
     Hashtag,
     BotCommand,
-    CustomEmoji { document_id: u64 },
+    CustomEmoji {
+        document_id: u64,
+    },
     Blockquote {
         #[serde(default)]
         collapsed: bool,
     },
-    MentionName { user_id: i64, },
+    MentionName {
+        user_id: i64,
+    },
     Email,
     Phone,
     Cashtag,
@@ -56,9 +76,18 @@ pub enum EntityValidationError {
     NegativeOffset(i64),
     NonPositiveLength(i64),
     ZeroLength,
-    OffsetOverflow { offset: u32, length: u32 },
-    OutOfBounds { offset: u32, length: u32, utf16_len: usize },
-    SurrogateBoundarySplit { index: usize },
+    OffsetOverflow {
+        offset: u32,
+        length: u32,
+    },
+    OutOfBounds {
+        offset: u32,
+        length: u32,
+        utf16_len: usize,
+    },
+    SurrogateBoundarySplit {
+        index: usize,
+    },
 }
 
 impl std::fmt::Display for EntityValidationError {
@@ -70,12 +99,19 @@ impl std::fmt::Display for EntityValidationError {
             Self::OffsetOverflow { offset, length } => {
                 write!(f, "entity range overflow: offset={offset}, length={length}")
             }
-            Self::OutOfBounds { offset, length, utf16_len, } => write!(
+            Self::OutOfBounds {
+                offset,
+                length,
+                utf16_len,
+            } => write!(
                 f,
                 "entity range [{offset}..+{length}] exceeds text UTF-16 length {utf16_len}"
             ),
             Self::SurrogateBoundarySplit { index } => {
-                write!(f, "entity boundary splits UTF-16 surrogate pair at index {index}")
+                write!(
+                    f,
+                    "entity boundary splits UTF-16 surrogate pair at index {index}"
+                )
             }
         }
     }
@@ -94,7 +130,11 @@ pub struct MessageEntity {
 
 impl MessageEntity {
     pub fn new(offset: u32, length: u32, entity_type: MessageEntityType) -> Self {
-        Self { offset, length, entity_type, }
+        Self {
+            offset,
+            length,
+            entity_type,
+        }
     }
 
     /// Extracts the UTF-16 code units corresponding to this entity from a UTF-16 slice.
@@ -102,7 +142,11 @@ impl MessageEntity {
         let end_u32 = self.offset.checked_add(self.length)?;
         let start = usize::try_from(self.offset).ok()?;
         let end = usize::try_from(end_u32).ok()?;
-        if end <= utf16_units.len() { Some(&utf16_units[start..end]) } else { None }
+        if end <= utf16_units.len() {
+            Some(&utf16_units[start..end])
+        } else {
+            None
+        }
     }
 
     /// Extracts the text covered by this entity from a string slice, respecting UTF-16 code-unit boundaries.
@@ -114,14 +158,19 @@ impl MessageEntity {
 
     /// Creates an entity from a substring of a text, computing UTF-16 code units offsets.
     /// Handles both direct memory subslices and string pattern matches.
-    pub fn from_str_subslice(full_text: &str, subslice: &str, entity_type: MessageEntityType) -> Option<Self> {
+    pub fn from_str_subslice(
+        full_text: &str,
+        subslice: &str,
+        entity_type: MessageEntityType,
+    ) -> Option<Self> {
         let full_ptr = full_text.as_ptr() as usize;
         let sub_ptr = subslice.as_ptr() as usize;
-        let byte_offset = if sub_ptr >= full_ptr && sub_ptr + subslice.len() <= full_ptr + full_text.len() {
-            sub_ptr - full_ptr
-        } else {
-            full_text.find(subslice)?
-        };
+        let byte_offset =
+            if sub_ptr >= full_ptr && sub_ptr + subslice.len() <= full_ptr + full_text.len() {
+                sub_ptr - full_ptr
+            } else {
+                full_text.find(subslice)?
+            };
         let prefix = &full_text[..byte_offset];
         let offset = prefix.encode_utf16().count() as u32;
         let length = subslice.encode_utf16().count() as u32;
@@ -131,14 +180,24 @@ impl MessageEntity {
     /// Validates this entity against pre-encoded UTF-16 code units, rejecting zero length,
     /// overflow, out-of-bounds spans, and splits across UTF-16 surrogate pairs.
     pub fn validate_utf16_units(&self, utf16_units: &[u16]) -> Result<(), EntityValidationError> {
-        if self.length == 0 { return Err(EntityValidationError::ZeroLength); }
-        let end_u32 = self.offset.checked_add(self.length)
-            .ok_or(EntityValidationError::OffsetOverflow { offset: self.offset, length: self.length, })?;
-        let start = usize::try_from(self.offset).map_err(|_| {
-            EntityValidationError::OffsetOverflow { offset: self.offset, length: self.length, }
-        })?;
-        let end = usize::try_from(end_u32).map_err(|_| {
-            EntityValidationError::OffsetOverflow { offset: self.offset, length: self.length, }
+        if self.length == 0 {
+            return Err(EntityValidationError::ZeroLength);
+        }
+        let end_u32 =
+            self.offset
+                .checked_add(self.length)
+                .ok_or(EntityValidationError::OffsetOverflow {
+                    offset: self.offset,
+                    length: self.length,
+                })?;
+        let start =
+            usize::try_from(self.offset).map_err(|_| EntityValidationError::OffsetOverflow {
+                offset: self.offset,
+                length: self.length,
+            })?;
+        let end = usize::try_from(end_u32).map_err(|_| EntityValidationError::OffsetOverflow {
+            offset: self.offset,
+            length: self.length,
         })?;
         if end > utf16_units.len() {
             return Err(EntityValidationError::OutOfBounds {
@@ -149,8 +208,12 @@ impl MessageEntity {
         }
         let is_high = |u: u16| (0xD800..=0xDBFF).contains(&u);
         let is_low = |u: u16| (0xDC00..=0xDFFF).contains(&u);
-        if is_low(utf16_units[start]) { return Err(EntityValidationError::SurrogateBoundarySplit { index: start }); }
-        if is_high(utf16_units[end - 1]) { return Err(EntityValidationError::SurrogateBoundarySplit { index: end }); }
+        if is_low(utf16_units[start]) {
+            return Err(EntityValidationError::SurrogateBoundarySplit { index: start });
+        }
+        if is_high(utf16_units[end - 1]) {
+            return Err(EntityValidationError::SurrogateBoundarySplit { index: end });
+        }
         if String::from_utf16(&utf16_units[start..end]).is_err() {
             return Err(EntityValidationError::SurrogateBoundarySplit { index: start });
         }
@@ -165,10 +228,17 @@ impl MessageEntity {
 }
 
 /// Validates all entities against a single UTF-16 encoding of `text`.
-pub fn validate_message_entities(text: &str, entities: &[MessageEntity]) -> Result<(), EntityValidationError> {
-    if entities.is_empty() { return Ok(()); }
+pub fn validate_message_entities(
+    text: &str,
+    entities: &[MessageEntity],
+) -> Result<(), EntityValidationError> {
+    if entities.is_empty() {
+        return Ok(());
+    }
     let utf16_units: Vec<u16> = text.encode_utf16().collect();
-    for entity in entities { entity.validate_utf16_units(&utf16_units)?; }
+    for entity in entities {
+        entity.validate_utf16_units(&utf16_units)?;
+    }
     Ok(())
 }
 
@@ -179,8 +249,12 @@ pub fn validate_signed_utf16_range(
     offset: i64,
     length: i64,
 ) -> Result<(u32, u32), EntityValidationError> {
-    if offset < 0 { return Err(EntityValidationError::NegativeOffset(offset)); }
-    if length <= 0 { return Err(EntityValidationError::NonPositiveLength(length)); }
+    if offset < 0 {
+        return Err(EntityValidationError::NegativeOffset(offset));
+    }
+    if length <= 0 {
+        return Err(EntityValidationError::NonPositiveLength(length));
+    }
     let o = u32::try_from(offset).map_err(|_| EntityValidationError::OffsetOverflow {
         offset: u32::MAX,
         length: u32::try_from(length).unwrap_or(u32::MAX),
@@ -473,10 +547,17 @@ pub enum MessageContent {
 }
 
 impl MessageContent {
-    pub fn plain_text(text: impl Into<String>) -> Self { Self::Text { text: text.into(), entities: Vec::new(), } }
+    pub fn plain_text(text: impl Into<String>) -> Self {
+        Self::Text {
+            text: text.into(),
+            entities: Vec::new(),
+        }
+    }
 
     pub fn text_with_entities(text: impl Into<String>, entities: Vec<MessageEntity>) -> Self {
-        Self::Text { text: text.into(), entities, }
+        Self::Text {
+            text: text.into(),
+            entities,
+        }
     }
 }
-

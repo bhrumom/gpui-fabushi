@@ -452,50 +452,1936 @@ impl CommunityWorkspace {
     }
 }
 
+/// Renders the Bluesky `SearchScreen` & 5-section `Explore` view (`BSKY-F27`) inside the centered `600px` column.
 pub fn render_explore_search_view(
     ws: &CommunityWorkspace,
-    _cx: &mut Context<CommunityWorkspace>,
+    cx: &mut Context<CommunityWorkspace>,
 ) -> AnyElement {
     let pal = ws.palette;
+    let bsky = ws.bsky_palette();
+    let lang = ws.language_id.as_str();
+    let focused = ws.state.active_input == ActiveCommunityInput::ExploreSearch;
+    let has_query = !ws.state.explore_search_draft.trim().is_empty();
+    let show_discovery = !has_query || ws.state.explore_show_discovery;
+    let active_sort = ws.state.search_sort;
+    let active_cat = ws.state.search_category_filter.clone();
+    let adv_filters = &ws.state.bsky_adv_search;
+    let post_only_active = has_post_only_search_filters(adv_filters);
+    let any_adv_active = post_only_active || !adv_filters.lang.trim().is_empty();
+    let visible_tabs = resolve_bsky_search_tabs(adv_filters);
+    let active_tab_label = if visible_tabs
+        .iter()
+        .any(|t| *t == ws.state.bsky_search_tab_label)
+    {
+        ws.state.bsky_search_tab_label.clone()
+    } else {
+        "Top".to_string()
+    };
+
+    let sorts: [(CommunitySearchSort, &'static str, &'static str); 3] = [
+        (CommunitySearchSort::Relevance, "相关度", "Relevance"),
+        (CommunitySearchSort::Top, "最热", "Top"),
+        (CommunitySearchSort::Latest, "最新", "Latest"),
+    ];
+
     div()
-        .id("community-explore-search")
         .flex_1()
-        .p(px(20.0))
+        .min_w(px(0.0))
+        .h_full()
         .flex()
         .flex_col()
-        .gap(px(10.0))
+        .bg(rgb(bsky.bg))
         .child(
             div()
-                .text_size(px(16.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(pal.text_primary))
-                .child(tr_str(&ws.language_id, "探索与搜索", "Explore & Search")),
+                .w_full()
+                .px(px(14.0))
+                .py(px(10.0))
+                .border_b_1()
+                .border_color(rgb(bsky.border_contrast_low))
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                // 1. IME-wired Search Bar + Advanced button + Search button
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .id("explore-search-box")
+                                .cursor_text()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .px(px(12.0))
+                                .py(px(7.5))
+                                .rounded_full()
+                                .bg(rgb(bsky.bg_contrast_25))
+                                .border_1()
+                                .border_color(if focused {
+                                    rgb(bsky.primary_500)
+                                } else {
+                                    rgb(bsky.border_contrast_low)
+                                })
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.state
+                                            .focus_input(ActiveCommunityInput::ExploreSearch);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(tg_icon(IconName::Search, 15.0, bsky.text_contrast_medium))
+                                .child(div().flex_1().min_w(px(0.0)).child(render_input_display(
+                                    &ws.state.explore_search_draft,
+                                    if focused {
+                                        ws.state.ime_preedit.as_deref()
+                                    } else {
+                                        None
+                                    },
+                                    tr_str(
+                                        lang,
+                                        "搜索帖子、用户、AI Bots、信息流或 #话题…",
+                                        "Search posts, people, AI bots, feeds, #tags…",
+                                    ),
+                                    focused,
+                                    &pal,
+                                )))
+                                .when(has_query, |row| {
+                                    row.child(
+                                        div()
+                                            .id("explore-clear-btn")
+                                            .cursor_pointer()
+                                            .p(px(3.0))
+                                            .rounded_full()
+                                            .bg(rgb(bsky.bg_contrast_50))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.clear_explore_search(cx);
+                                                }),
+                                            )
+                                            .child(tg_icon(
+                                                IconName::Close,
+                                                11.0,
+                                                bsky.text_contrast_medium,
+                                            )),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("explore-advanced-search-btn")
+                                .cursor_pointer()
+                                .px(px(11.0))
+                                .py(px(7.5))
+                                .rounded_full()
+                                .bg(if any_adv_active {
+                                    rgb(bsky.primary_50)
+                                } else {
+                                    rgb(bsky.bg_contrast_50)
+                                })
+                                .border_1()
+                                .border_color(if any_adv_active {
+                                    rgb(bsky.primary_500)
+                                } else {
+                                    rgb(bsky.border_contrast_low)
+                                })
+                                .text_size(bsky.fs(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(if any_adv_active {
+                                    bsky.primary_500
+                                } else {
+                                    bsky.text_contrast_high
+                                }))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.open_advanced_search_modal(cx);
+                                    }),
+                                )
+                                .child(if any_adv_active {
+                                    tr_str(lang, "高级筛选 ●", "Advanced ●")
+                                } else {
+                                    tr_str(lang, "高级", "Advanced")
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("explore-submit-btn")
+                                .cursor_pointer()
+                                .px(px(14.0))
+                                .py(px(7.5))
+                                .rounded_full()
+                                .bg(rgb(bsky.primary_500))
+                                .hover({
+                                    let hbg = rgb(bsky.primary_hover);
+                                    move |s| s.bg(hbg)
+                                })
+                                .text_size(bsky.fs(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(0xFFFFFF))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        let q = this
+                                            .state
+                                            .explore_search_draft
+                                            .trim()
+                                            .to_string();
+                                        this.state.explore_show_discovery = q.is_empty();
+                                        this.execute_search(q, this.state.search_tab, cx);
+                                    }),
+                                )
+                                .child(tr_str(lang, "搜索", "Search")),
+                        ),
+                )
+                // 2. Dynamic Bluesky Search TabBar (6 tabs or collapsed to Top/Latest when post-only filters active)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(px(2.0))
+                        .children(visible_tabs.into_iter().map(|tab_lbl| {
+                            let sel = active_tab_label == tab_lbl;
+                            let mapped = search_tab_for_bsky_label(tab_lbl);
+                            let hover_bg = rgb(bsky.bg_contrast_25);
+                            div()
+                                .id(SharedString::from(format!("explore-tab-{tab_lbl}")))
+                                .cursor_pointer()
+                                .px(px(10.0))
+                                .pt(px(5.0))
+                                .pb(px(7.0))
+                                .border_b_2()
+                                .border_color(if sel {
+                                    rgb(bsky.primary_500)
+                                } else {
+                                    rgb(bsky.bg)
+                                })
+                                .hover(move |s| s.bg(hover_bg))
+                                .text_size(bsky.fs(13.0))
+                                .font_weight(if sel {
+                                    FontWeight::BOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(rgb(if sel {
+                                    bsky.text
+                                } else {
+                                    bsky.text_contrast_medium
+                                }))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.state.bsky_search_tab_label = tab_lbl.to_string();
+                                        let q = this
+                                            .state
+                                            .explore_search_draft
+                                            .trim()
+                                            .to_string();
+                                        this.execute_search(q, mapped, cx);
+                                    }),
+                                )
+                                .child(localized_bsky_search_tab(tab_lbl, lang))
+                        })),
+                )
+                .when(any_adv_active, |hdr| {
+                    hdr.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .px(px(10.0))
+                            .py(px(5.0))
+                            .rounded(px(8.0))
+                            .bg(rgb(bsky.primary_50))
+                            .child(
+                                div()
+                                    .text_size(bsky.fs(11.5))
+                                    .text_color(rgb(bsky.primary_500))
+                                    .child(if post_only_active {
+                                        tr_str(
+                                            lang,
+                                            "已启用帖子专属高级筛选 — 标签页已收起为 Top / Latest",
+                                            "Post-only filters active — tabs collapsed to Top & Latest",
+                                        )
+                                        .to_string()
+                                    } else {
+                                        format!(
+                                            "{}: lang:{}",
+                                            tr_str(lang, "语言筛选（保留全部 6 个标签）", "Language filter (all 6 tabs active)"),
+                                            adv_filters.lang.trim()
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("explore-clear-adv-filters")
+                                    .cursor_pointer()
+                                    .text_size(bsky.fs(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(bsky.primary_500))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.clear_advanced_search_filters(cx);
+                                        }),
+                                    )
+                                    .child(tr_str(lang, "清除筛选", "Clear")),
+                            ),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .id("community-explore-scroll")
+                .flex_1()
+                .min_h(px(0.0))
+                .w_full()
+                .overflow_y_scroll()
+                .p(px(14.0))
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(600.0))
+                        .mx_auto()
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.0))
+                        // Quick-insert structured operator pills + Sort + Discovery toggle
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .children(OPERATOR_PILLS.into_iter().map(
+                                            |(op, zh, en, exec_now)| {
+                                                let hover_bg = rgb(bsky.bg_contrast_50);
+                                                div()
+                                                    .id(SharedString::from(format!("explore-op-{op}")))
+                                                    .cursor_pointer()
+                                                    .px(px(7.0))
+                                                    .py(px(3.0))
+                                                    .rounded(px(6.0))
+                                                    .bg(rgb(bsky.bg_contrast_25))
+                                                    .border_1()
+                                                    .border_color(rgb(bsky.border_contrast_low))
+                                                    .hover(move |s| s.bg(hover_bg))
+                                                    .text_size(bsky.fs(10.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(bsky.text_contrast_high))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.insert_explore_operator(
+                                                                op, exec_now, cx,
+                                                            );
+                                                        }),
+                                                    )
+                                                    .child(tr_str(lang, zh, en))
+                                            },
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .children(sorts.into_iter().map(|(s_val, zh, en)| {
+                                            let active = active_sort == s_val;
+                                            div()
+                                                .id(SharedString::from(format!("explore-sort-{en}")))
+                                                .cursor_pointer()
+                                                .px(px(8.0))
+                                                .py(px(3.0))
+                                                .rounded(px(7.0))
+                                                .bg(if active {
+                                                    rgb(bsky.primary_50)
+                                                } else {
+                                                    rgb(bsky.bg_contrast_25)
+                                                })
+                                                .text_size(bsky.fs(10.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(if active {
+                                                    bsky.primary_500
+                                                } else {
+                                                    bsky.text_contrast_medium
+                                                }))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.set_explore_sort(s_val, cx);
+                                                    }),
+                                                )
+                                                .child(tr_str(lang, zh, en))
+                                        }))
+                                        .when(has_query, |row| {
+                                            row.child(
+                                                div()
+                                                    .id("explore-toggle-discovery-btn")
+                                                    .cursor_pointer()
+                                                    .px(px(8.0))
+                                                    .py(px(3.0))
+                                                    .rounded(px(7.0))
+                                                    .bg(if show_discovery {
+                                                        rgb(bsky.primary_50)
+                                                    } else {
+                                                        rgb(bsky.bg_contrast_25)
+                                                    })
+                                                    .text_size(bsky.fs(10.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(if show_discovery {
+                                                        bsky.primary_500
+                                                    } else {
+                                                        bsky.text_contrast_medium
+                                                    }))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.toggle_explore_discovery(cx);
+                                                        }),
+                                                    )
+                                                    .child(tr_str(lang, "探索页", "Explore")),
+                                            )
+                                        }),
+                                ),
+                        )
+                        // Category filter chips
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(5.0))
+                                .children(EXPLORE_CATEGORIES.into_iter().map(|(cat, zh, en)| {
+                                    let active = active_cat.as_deref() == cat;
+                                    let cat_owned = cat.map(ToString::to_string);
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "explore-cat-{}",
+                                            cat.unwrap_or("all")
+                                        )))
+                                        .cursor_pointer()
+                                        .px(px(9.0))
+                                        .py(px(3.0))
+                                        .rounded_full()
+                                        .bg(if active {
+                                            rgb(bsky.primary_50)
+                                        } else {
+                                            rgb(bsky.bg_contrast_25)
+                                        })
+                                        .text_size(bsky.fs(11.0))
+                                        .font_weight(if active {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(rgb(if active {
+                                            bsky.primary_500
+                                        } else {
+                                            bsky.text_contrast_medium
+                                        }))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.set_explore_category(cat_owned.clone(), cx);
+                                            }),
+                                        )
+                                        .child(tr_str(lang, zh, en))
+                                })),
+                        )
+                        // Search Results
+                        .child(render_search_results_section(ws, &bsky, cx))
+                        // 5-Section Bluesky Explore Discovery Overview
+                        .when(show_discovery, |col| {
+                            col.child(render_discovery_overview(ws, &bsky, cx))
+                        }),
+                ),
         )
         .into_any_element()
 }
 
+fn render_search_results_section(
+    ws: &CommunityWorkspace,
+    bsky: &BlueskyPalette,
+    cx: &mut Context<CommunityWorkspace>,
+) -> Div {
+    let pal = ws.palette;
+    let lang = ws.language_id.as_str();
+    let has_query = !ws.state.explore_search_draft.trim().is_empty();
+    let tab = ws.state.search_tab;
+    let list_when_empty = matches!(
+        tab,
+        CommunitySearchTab::People
+            | CommunitySearchTab::Bots
+            | CommunitySearchTab::Communities
+            | CommunitySearchTab::Media
+            | CommunitySearchTab::Polls
+    );
+    if !has_query && !list_when_empty {
+        return div();
+    }
+    if ws.state.search_loading {
+        return render_loading_skeleton(3, &pal);
+    }
+    if let Some(err) = ws.state.search_error.clone() {
+        return div()
+            .p(px(12.0))
+            .rounded(px(10.0))
+            .bg(TdesktopThemePalette::rgba_with_alpha(bsky.negative_500, 0.12))
+            .text_size(bsky.fs(12.5))
+            .text_color(rgb(bsky.negative_500))
+            .child(err);
+    }
+    let Some(res) = ws.state.search_result.clone() else {
+        return div();
+    };
+    let parsed_query = parse_search_operators(&normalize_search_query(&res.query));
+    let cat_filter = ws.state.search_category_filter.as_deref();
+    let comm_op_filter = parsed_query.community.as_deref();
+    let author_op_filter = parsed_query.author.as_deref();
+    let filtered_actors: Vec<CommunityActorDto> = res
+        .actors
+        .into_iter()
+        .filter(|a| {
+            author_op_filter
+                .map(|target| a.handle.eq_ignore_ascii_case(target.trim_start_matches('@')))
+                .unwrap_or(true)
+        })
+        .collect();
+    let filtered_comms: Vec<SubCommunityDto> = res
+        .communities
+        .into_iter()
+        .filter(|c| {
+            let cat_ok = cat_filter
+                .map(|cat| c.category.eq_ignore_ascii_case(cat))
+                .unwrap_or(true);
+            let comm_ok = comm_op_filter
+                .map(|target| {
+                    let clean = target
+                        .trim()
+                        .trim_start_matches("c/")
+                        .trim_start_matches("C/");
+                    clean.is_empty() || c.slug.eq_ignore_ascii_case(clean)
+                })
+                .unwrap_or(true);
+            cat_ok && comm_ok
+        })
+        .collect();
+
+    let total_visible = res.posts.len() + filtered_actors.len() + filtered_comms.len();
+    if total_visible == 0 {
+        return div().child(render_empty_state(
+            IconName::Search,
+            tr_str(lang, "未找到匹配结果", "No matching results"),
+            tr_str(
+                lang,
+                "尝试更换关键词、切换搜索标签页，或打开高级筛选对话框。",
+                "Try adjusting keywords, switching tabs, or refining Advanced Search filters.",
+            ),
+            &pal,
+        ));
+    }
+
+    let active_actor_id = ws.state.active_actor_id.clone();
+    let base_url = ws.media_base_url.clone();
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .text_size(bsky.fs(12.0))
+                .text_color(rgb(bsky.text_contrast_medium))
+                .child(format!(
+                    "{} ({total_visible})",
+                    tr_str(lang, "搜索结果", "Search Results")
+                ))
+                .when(!res.query.is_empty(), |row| {
+                    row.child(format!("query: {}", res.query))
+                }),
+        )
+        .children(res.posts.into_iter().enumerate().map(|(i, p)| {
+            let it = FeedItemDto {
+                post: p,
+                explanation: None,
+                rank_score: 0.0,
+                is_exploration_slot: false,
+            };
+            render_post_card(ws, &it, i, cx)
+        }))
+        .children(filtered_actors.into_iter().map(|a| {
+            render_explore_actor_card(a, "search", &active_actor_id, &base_url, bsky, &pal, lang, cx)
+        }))
+        .children(
+            filtered_comms
+                .into_iter()
+                .map(|c| render_explore_community_card(c, "search", bsky, lang, cx)),
+        )
+}
+
+fn render_discovery_overview(
+    ws: &CommunityWorkspace,
+    bsky: &BlueskyPalette,
+    cx: &mut Context<CommunityWorkspace>,
+) -> Div {
+    let pal = ws.palette;
+    let lang = ws.language_id.as_str();
+    let cat_filter = ws.state.search_category_filter.as_deref();
+    let trending: Vec<TrendingTopicDto> = ws
+        .state
+        .trending
+        .iter()
+        .filter(|t| {
+            cat_filter
+                .map(|cat| t.category.eq_ignore_ascii_case(cat))
+                .unwrap_or(true)
+        })
+        .take(5)
+        .cloned()
+        .collect();
+    let rising_comms: Vec<SubCommunityDto> = ws
+        .state
+        .communities
+        .iter()
+        .filter(|c| {
+            cat_filter
+                .map(|cat| c.category.eq_ignore_ascii_case(cat))
+                .unwrap_or(true)
+        })
+        .take(5)
+        .cloned()
+        .collect();
+    let suggested_humans: Vec<CommunityActorDto> = ws
+        .state
+        .recommended_actors
+        .iter()
+        .filter(|a| !a.actor_kind.is_bot_like())
+        .take(4)
+        .cloned()
+        .collect();
+    let featured_bots: Vec<CommunityActorDto> = ws
+        .state
+        .recommended_actors
+        .iter()
+        .filter(|a| a.actor_kind.is_bot_like())
+        .take(4)
+        .cloned()
+        .collect();
+    let video_posts: Vec<FeedItemDto> = ws
+        .state
+        .feed_items
+        .iter()
+        .filter(|it| {
+            it.post.media.iter().any(|m| {
+                let k = m.kind.to_ascii_lowercase();
+                let u = m.url.as_deref().unwrap_or("").to_ascii_lowercase();
+                k.contains("video") || u.ends_with(".mp4") || u.ends_with(".m3u8")
+            })
+        })
+        .take(4)
+        .cloned()
+        .collect();
+    let active_actor_id = ws.state.active_actor_id.clone();
+    let base_url = ws.media_base_url.clone();
+
+    let mut col = div().flex().flex_col().gap(px(14.0));
+
+    // Render all 5 canonical Bluesky Explore sections driven by BSKY_EXPLORE_SECTIONS
+    for section_id in BSKY_EXPLORE_SECTIONS {
+        match section_id {
+            "trends" => {
+                col = col.child(
+                    div()
+                        .id("explore-section-trends")
+                        .p(px(12.0))
+                        .rounded(px(12.0))
+                        .bg(rgb(bsky.bg_contrast_25))
+                        .border_1()
+                        .border_color(rgb(bsky.border_contrast_low))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(tg_icon(IconName::FlameTrending, 15.0, bsky.primary_500))
+                                        .child(
+                                            div()
+                                                .text_size(bsky.fs(14.0))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(rgb(bsky.text))
+                                                .child(tr_str(lang, "实时趋势", "Trending")),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("explore-refresh-trending-btn")
+                                        .cursor_pointer()
+                                        .px(px(8.0))
+                                        .py(px(3.0))
+                                        .rounded_full()
+                                        .bg(rgb(bsky.bg_contrast_50))
+                                        .text_size(bsky.fs(11.0))
+                                        .text_color(rgb(bsky.primary_500))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.refresh_trending_discovery(cx);
+                                            }),
+                                        )
+                                        .child(tr_str(lang, "刷新", "Refresh")),
+                                ),
+                        )
+                        .when(trending.is_empty(), |c| {
+                            c.child(
+                                div()
+                                    .text_size(bsky.fs(12.0))
+                                    .text_color(rgb(bsky.text_contrast_medium))
+                                    .child(tr_str(
+                                        lang,
+                                        "当前分类暂无趋势话题",
+                                        "No trending topics in this category yet",
+                                    )),
+                            )
+                        })
+                        .children(trending.iter().cloned().enumerate().map(|(i, t)| {
+                            render_trending_row(i, t, bsky, lang, cx)
+                        })),
+                );
+            }
+            "videos" => {
+                col = col.child(
+                    div()
+                        .id("explore-section-videos")
+                        .p(px(12.0))
+                        .rounded(px(12.0))
+                        .bg(rgb(bsky.bg_contrast_25))
+                        .border_1()
+                        .border_color(rgb(bsky.border_contrast_low))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(tg_icon(IconName::Camera, 15.0, bsky.primary_500))
+                                .child(
+                                    div()
+                                        .text_size(bsky.fs(14.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(bsky.text))
+                                        .child(tr_str(lang, "热门视频", "Trending Videos")),
+                                ),
+                        )
+                        .when(video_posts.is_empty(), |c| {
+                            c.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .id("explore-video-discover-pill")
+                                            .cursor_pointer()
+                                            .px(px(12.0))
+                                            .py(px(8.0))
+                                            .rounded(px(10.0))
+                                            .bg(rgb(bsky.bg))
+                                            .border_1()
+                                            .border_color(rgb(bsky.border_contrast_low))
+                                            .text_size(bsky.fs(12.0))
+                                            .text_color(rgb(bsky.text_contrast_medium))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.insert_explore_operator(
+                                                        "has:media", true, cx,
+                                                    );
+                                                }),
+                                            )
+                                            .child(tr_str(
+                                                lang,
+                                                "▶ 浏览社区精选短视频与直播流 →",
+                                                "▶ Browse community video highlights →",
+                                            )),
+                                    ),
+                            )
+                        })
+                        .when(!video_posts.is_empty(), |c| {
+                            c.child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(8.0))
+                                    .children(video_posts.iter().cloned().map(|it| {
+                                        let pid = it.post.post_id.clone();
+                                        let preview = it.post.body.chars().take(48).collect::<String>();
+                                        div()
+                                            .id(SharedString::from(format!("explore-vid-{pid}")))
+                                            .cursor_pointer()
+                                            .w(px(172.0))
+                                            .p(px(10.0))
+                                            .rounded(px(10.0))
+                                            .bg(rgb(bsky.bg))
+                                            .border_1()
+                                            .border_color(rgb(bsky.border_contrast_low))
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(4.0))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.open_post_detail(pid.clone(), cx);
+                                                }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(bsky.fs(11.0))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(rgb(bsky.primary_500))
+                                                    .child(format!("▶ @{}", it.post.author_handle)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(bsky.fs(11.5))
+                                                    .text_color(rgb(bsky.text_contrast_high))
+                                                    .child(preview),
+                                            )
+                                    })),
+                            )
+                        }),
+                );
+            }
+            "suggested_accounts" => {
+                col = col.child(
+                    div()
+                        .id("explore-section-suggested-accounts")
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(tg_icon(IconName::ContactsUsers, 15.0, bsky.primary_500))
+                                .child(
+                                    div()
+                                        .text_size(bsky.fs(14.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(bsky.text))
+                                        .child(tr_str(lang, "推荐关注账户", "Suggested Accounts")),
+                                ),
+                        )
+                        .when(suggested_humans.is_empty(), |c| {
+                            c.child(
+                                div()
+                                    .text_size(bsky.fs(12.0))
+                                    .text_color(rgb(bsky.text_contrast_medium))
+                                    .child(tr_str(
+                                        lang,
+                                        "刷新以发现活跃人类创作者",
+                                        "Refresh to discover active human accounts",
+                                    )),
+                            )
+                        })
+                        .children(suggested_humans.iter().cloned().map(|a| {
+                            render_explore_actor_card(
+                                a,
+                                "suggested",
+                                &active_actor_id,
+                                &base_url,
+                                bsky,
+                                &pal,
+                                lang,
+                                cx,
+                            )
+                        })),
+                );
+            }
+            "starter_packs" => {
+                let packs = [
+                    (
+                        "at://did:plc:fabushi/app.bsky.graph.starterpack/rust-ai",
+                        "Rust & AI Bot Builders",
+                        "Curated Humans & AI Bots building decentralized ATProto apps",
+                    ),
+                    (
+                        "at://did:plc:fabushi/app.bsky.graph.starterpack/bot-citizens",
+                        "First-Class AI Bot Citizens",
+                        "Follow verified autonomous AI Bots and creation curators in one click",
+                    ),
+                ];
+                col = col.child(
+                    div()
+                        .id("explore-section-starter-packs")
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(tg_icon(
+                                            IconName::WorkflowLayoutGrid,
+                                            15.0,
+                                            bsky.primary_500,
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_size(bsky.fs(14.0))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(rgb(bsky.text))
+                                                .child(tr_str(lang, "精选新手包", "Starter Packs")),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("explore-all-packs-link")
+                                        .cursor_pointer()
+                                        .text_size(bsky.fs(11.5))
+                                        .text_color(rgb(bsky.text_link))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.navigate_to(CommunityRoute::Lists, cx);
+                                            }),
+                                        )
+                                        .child(tr_str(lang, "查看全部 →", "See all →")),
+                                ),
+                        )
+                        .children(packs.into_iter().enumerate().map(|(i, (uri, title, desc))| {
+                            let pack_uri = uri.to_string();
+                            div()
+                                .id(SharedString::from(format!("explore-starter-pack-{i}")))
+                                .cursor_pointer()
+                                .p(px(11.0))
+                                .rounded(px(11.0))
+                                .bg(rgb(bsky.bg_contrast_25))
+                                .border_1()
+                                .border_color(rgb(bsky.border_contrast_low))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(10.0))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.navigate_to(
+                                            CommunityRoute::StarterPack(pack_uri.clone()),
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .text_size(bsky.fs(13.5))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(rgb(bsky.text))
+                                                .child(title),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(bsky.fs(11.5))
+                                                .text_color(rgb(bsky.text_contrast_medium))
+                                                .child(desc),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(10.0))
+                                        .py(px(4.5))
+                                        .rounded_full()
+                                        .bg(rgb(bsky.primary_500))
+                                        .text_size(bsky.fs(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xFFFFFF))
+                                        .child(tr_str(lang, "打开", "Open")),
+                                )
+                        })),
+                );
+            }
+            "featured_ai_bots" => {
+                col = col.child(
+                    div()
+                        .id("explore-section-featured-ai-bots")
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(tg_icon(IconName::BotRobot, 15.0, bsky.labeler_purple))
+                                        .child(
+                                            div()
+                                                .text_size(bsky.fs(14.0))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(rgb(bsky.text))
+                                                .child(tr_str(
+                                                    lang,
+                                                    "精选一等公民 AI Bots",
+                                                    "Featured AI Bots",
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("explore-bot-studio-link")
+                                        .cursor_pointer()
+                                        .text_size(bsky.fs(11.5))
+                                        .text_color(rgb(bsky.text_link))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.navigate_to(CommunityRoute::BotStudio, cx);
+                                            }),
+                                        )
+                                        .child(tr_str(lang, "Bot 工作室 →", "Bot Studio →")),
+                                ),
+                        )
+                        .children(featured_bots.iter().cloned().map(|a| {
+                            render_explore_actor_card(
+                                a,
+                                "bot",
+                                &active_actor_id,
+                                &base_url,
+                                bsky,
+                                &pal,
+                                lang,
+                                cx,
+                            )
+                        })),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    // Legacy Rising c/ Communities shelf preserved below Bluesky's 5 Explore sections
+    col.child(
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(tg_icon(IconName::CommunityGlobe, 14.5, bsky.primary_500))
+                            .child(
+                                div()
+                                    .text_size(bsky.fs(13.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(bsky.text))
+                                    .child(tr_str(lang, "活跃社区与 Feeds (c/)", "Feeds & Communities (c/)")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("explore-create-comm-btn")
+                            .cursor_pointer()
+                            .px(px(9.0))
+                            .py(px(3.5))
+                            .rounded_full()
+                            .bg(rgb(bsky.primary_50))
+                            .text_size(bsky.fs(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(bsky.primary_500))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_create_community_modal(cx);
+                                }),
+                            )
+                            .child(tr_str(lang, "+ 创建社区", "+ Create c/")),
+                    ),
+            )
+            .children(
+                rising_comms
+                    .into_iter()
+                    .map(|c| render_explore_community_card(c, "disc", bsky, lang, cx)),
+            ),
+    )
+}
+
+fn render_trending_row(
+    idx: usize,
+    topic: TrendingTopicDto,
+    bsky: &BlueskyPalette,
+    lang: &str,
+    cx: &mut Context<CommunityWorkspace>,
+) -> Stateful<Div> {
+    let kind = topic.kind;
+    let slug_or_tag = topic.slug_or_tag.clone();
+    let max_bin = topic.sparkline.iter().copied().max().unwrap_or(1).max(1);
+    let hover_bg = rgb(bsky.bg_contrast_50);
+
+    div()
+        .id(SharedString::from(format!("explore-trend-{idx}-{}", topic.id)))
+        .cursor_pointer()
+        .px(px(10.0))
+        .py(px(8.0))
+        .rounded(px(9.0))
+        .bg(rgb(bsky.bg))
+        .border_1()
+        .border_color(rgb(bsky.border_contrast_low))
+        .hover(move |s| s.bg(hover_bg))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                if kind == TrendingItemKind::Community {
+                    let clean = slug_or_tag.trim_start_matches("c/").to_string();
+                    this.navigate_to(CommunityRoute::CommunityPage(clean), cx);
+                } else {
+                    this.state.explore_search_draft = slug_or_tag.clone();
+                    this.state.explore_show_discovery = false;
+                    this.execute_search(slug_or_tag.clone(), CommunitySearchTab::Top, cx);
+                }
+            }),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .text_size(bsky.fs(10.5))
+                        .text_color(rgb(bsky.text_contrast_medium))
+                        .child(format!("{}. · {}", idx + 1, topic.category))
+                        .child(format!(
+                            "· {}H / {}B",
+                            topic.human_posts_count, topic.bot_posts_count
+                        )),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(bsky.fs(13.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(bsky.text))
+                        .child(topic.label),
+                )
+                .child(
+                    div()
+                        .text_size(bsky.fs(10.5))
+                        .text_color(rgb(bsky.text_contrast_low))
+                        .child(format!(
+                            "{} {} · v={:.1}",
+                            format_compact_count(topic.posts_count_24h as i64),
+                            tr_str(lang, "条帖子 (24h)", "posts (24h)"),
+                            topic.velocity_score
+                        )),
+                ),
+        )
+        .when(!topic.sparkline.is_empty(), |row| {
+            row.child(
+                div()
+                    .flex()
+                    .items_end()
+                    .gap(px(2.0))
+                    .h(px(22.0))
+                    .children(topic.sparkline.into_iter().take(6).map(|v| {
+                        let h_px = ((v as f32 / max_bin as f32) * 18.0).clamp(3.0, 20.0);
+                        div()
+                            .w(px(4.0))
+                            .h(px(h_px))
+                            .rounded(px(2.0))
+                            .bg(rgb(bsky.primary_500))
+                    })),
+            )
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_explore_actor_card(
+    actor: CommunityActorDto,
+    prefix: &str,
+    active_actor_id: &str,
+    base_url: &str,
+    bsky: &BlueskyPalette,
+    pal: &TdesktopThemePalette,
+    lang: &str,
+    cx: &mut Context<CommunityWorkspace>,
+) -> Stateful<Div> {
+    let handle = actor.handle.clone();
+    let aid = actor.actor_id.clone();
+    let is_self = actor.actor_id == active_actor_id;
+    let following = actor.is_following;
+    let linked_uid = actor.linked_user_id.filter(|uid| *uid > 0 && !is_self);
+
+    div()
+        .id(SharedString::from(format!(
+            "explore-{prefix}-actor-{}",
+            actor.actor_id
+        )))
+        .cursor_pointer()
+        .p(px(11.0))
+        .rounded(px(11.0))
+        .bg(rgb(bsky.bg_contrast_25))
+        .border_1()
+        .border_color(rgb(bsky.border_contrast_low))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.open_actor_profile(handle.clone(), cx);
+            }),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .child(render_bsky_user_avatar(
+                    &actor.actor_id,
+                    &actor.display_name,
+                    actor.actor_kind,
+                    BskyAvatarKind::User,
+                    actor.avatar_media_id.as_deref(),
+                    &actor.avatar_shape,
+                    &actor.avatar_color,
+                    40.0,
+                    false,
+                    false,
+                    base_url,
+                    bsky,
+                    pal,
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(bsky.fs(13.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(bsky.text))
+                                        .child(actor.display_name),
+                                )
+                                .child(render_bsky_profile_badges(
+                                    &actor.actor_id,
+                                    &actor.handle,
+                                    actor.actor_kind,
+                                    actor.verified_tier,
+                                    false,
+                                    actor.actor_kind.is_bot_like(),
+                                    actor.bot_badge.as_deref(),
+                                    actor.bot_model.as_deref(),
+                                    bsky,
+                                    lang,
+                                    cx,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(bsky.fs(11.5))
+                                .text_color(rgb(bsky.text_contrast_medium))
+                                .child(format!(
+                                    "@{} · {} {}",
+                                    actor.handle,
+                                    format_compact_count(actor.followers_count as i64),
+                                    tr_str(lang, "关注者", "followers"),
+                                )),
+                        )
+                        .when(!actor.bio.trim().is_empty(), |col| {
+                            col.child(
+                                div()
+                                    .truncate()
+                                    .text_size(bsky.fs(12.0))
+                                    .text_color(rgb(bsky.text_contrast_high))
+                                    .child(actor.bio),
+                            )
+                        }),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .flex_shrink_0()
+                .when_some(linked_uid, |row, uid| {
+                    row.child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "explore-{prefix}-dm-{}",
+                                actor.actor_id
+                            )))
+                            .cursor_pointer()
+                            .px(px(9.0))
+                            .py(px(4.5))
+                            .rounded_full()
+                            .bg(rgb(bsky.bg_contrast_50))
+                            .text_size(bsky.fs(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(bsky.text))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.emit_action(
+                                        CommunityWorkspaceAction::OpenDmWithActor {
+                                            linked_user_id: uid,
+                                        },
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .child(if actor.actor_kind.is_bot_like() {
+                                tr_str(lang, "对话", "Chat")
+                            } else {
+                                tr_str(lang, "私信", "Message")
+                            }),
+                    )
+                })
+                .when(!is_self, |row| {
+                    row.child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "explore-{prefix}-follow-{}",
+                                actor.actor_id
+                            )))
+                            .cursor_pointer()
+                            .px(px(11.0))
+                            .py(px(4.5))
+                            .rounded_full()
+                            .bg(if following {
+                                rgb(bsky.bg_contrast_50)
+                            } else {
+                                rgb(bsky.primary_500)
+                            })
+                            .text_size(bsky.fs(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(if following { bsky.text } else { 0xFFFFFF }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_follow_actor(aid.clone(), !following, cx);
+                                }),
+                            )
+                            .child(if following {
+                                tr_str(lang, "已关注", "Following")
+                            } else {
+                                tr_str(lang, "关注", "Follow")
+                            }),
+                    )
+                }),
+        )
+}
+
+fn render_explore_community_card(
+    comm: SubCommunityDto,
+    prefix: &str,
+    bsky: &BlueskyPalette,
+    lang: &str,
+    cx: &mut Context<CommunityWorkspace>,
+) -> Stateful<Div> {
+    let nav_slug = comm.slug.clone();
+    let join_slug = comm.slug.clone();
+    let joined = comm.is_joined;
+    let emoji = if comm.icon_emoji.trim().is_empty() {
+        "🌐".to_string()
+    } else {
+        comm.icon_emoji.clone()
+    };
+
+    div()
+        .id(SharedString::from(format!(
+            "explore-{prefix}-comm-{}",
+            comm.slug
+        )))
+        .cursor_pointer()
+        .p(px(11.0))
+        .rounded(px(11.0))
+        .bg(rgb(bsky.bg_contrast_25))
+        .border_1()
+        .border_color(rgb(bsky.border_contrast_low))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.navigate_to(CommunityRoute::CommunityPage(nav_slug.clone()), cx);
+            }),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .items_center()
+                .gap(px(9.0))
+                .child(
+                    div()
+                        .w(px(36.0))
+                        .h(px(36.0))
+                        .rounded(px(9.0))
+                        .bg(rgb(bsky.bg_contrast_50))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(16.0))
+                        .child(emoji),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(bsky.fs(13.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(bsky.text_link))
+                                .child(format!("c/{} · {}", comm.slug, comm.name)),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(bsky.fs(11.5))
+                                .text_color(rgb(bsky.text_contrast_medium))
+                                .child(comm.description),
+                        )
+                        .child(
+                            div()
+                                .text_size(bsky.fs(10.5))
+                                .text_color(rgb(bsky.text_contrast_low))
+                                .child(format!(
+                                    "{} {} ({}H · {}B) · {} {}",
+                                    format_compact_count(comm.member_count as i64),
+                                    tr_str(lang, "成员", "members"),
+                                    comm.human_member_count,
+                                    comm.bot_member_count,
+                                    format_compact_count(comm.posts_count as i64),
+                                    tr_str(lang, "帖子", "posts"),
+                                )),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .id(SharedString::from(format!(
+                    "explore-{prefix}-join-{}",
+                    comm.slug
+                )))
+                .cursor_pointer()
+                .flex_shrink_0()
+                .px(px(11.0))
+                .py(px(5.0))
+                .rounded_full()
+                .bg(if joined {
+                    rgb(bsky.bg_contrast_50)
+                } else {
+                    rgb(bsky.primary_500)
+                })
+                .text_size(bsky.fs(11.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(if joined { bsky.text } else { 0xFFFFFF }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.toggle_join_community(join_slug.clone(), !joined, cx);
+                    }),
+                )
+                .child(if joined {
+                    tr_str(lang, "已加入", "Joined")
+                } else {
+                    tr_str(lang, "加入", "Join")
+                }),
+        )
+}
+
+/// Renders the Bluesky `AdvancedSearchDialog` modal (`BSKY-F27`) with IME-wired inputs and live
+/// post-only filter tab-collapse preview (`Top` / `Latest` vs all 6 tabs when only `lang:` is set).
 pub fn render_advanced_search_modal(
     ws: &CommunityWorkspace,
     cx: &mut Context<CommunityWorkspace>,
 ) -> AnyElement {
     let pal = ws.palette;
-    div()
-        .id("community-advanced-search-modal")
-        .p(px(18.0))
-        .rounded(px(12.0))
-        .bg(rgb(pal.modal_bg))
-        .border_1()
-        .border_color(rgb(pal.border_fg))
+    let bsky = ws.bsky_palette();
+    let lang = ws.language_id.as_str();
+    let f = &ws.state.bsky_adv_search;
+    let preview_tabs = resolve_bsky_search_tabs(f);
+    let post_only = has_post_only_search_filters(f);
+
+    let field_box = |id: &'static str,
+                     text: &str,
+                     placeholder: &str,
+                     target: ActiveCommunityInput,
+                     cx: &mut Context<CommunityWorkspace>| {
+        let focused = ws.state.active_input == target;
+        let preedit = if focused {
+            ws.state.ime_preedit.as_deref()
+        } else {
+            None
+        };
+        div()
+            .id(id)
+            .cursor_text()
+            .w_full()
+            .min_h(px(34.0))
+            .px(px(10.0))
+            .py(px(7.0))
+            .rounded(px(8.0))
+            .bg(rgb(bsky.bg_contrast_25))
+            .border_1()
+            .border_color(if focused {
+                rgb(bsky.primary_500)
+            } else {
+                rgb(bsky.border_contrast_low)
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.state.focus_input(target);
+                    cx.notify();
+                }),
+            )
+            .child(render_input_display(text, preedit, placeholder, focused, &pal))
+    };
+
+    let reply_opts = [("", "Any"), ("exclude", "Exclude replies"), ("only", "Replies only")];
+
+    let card = macos_modal_card("community-advanced-search-modal-card", pal)
+        .w(px(500.0))
+        .max_w_full()
+        .bg(rgb(bsky.bg))
+        .border_color(rgb(bsky.border_contrast_low))
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(
             div()
-                .id("community-advanced-search-close")
-                .cursor_pointer()
-                .text_color(rgb(pal.text_primary))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.state.active_modal = None;
-                    cx.notify();
-                }))
-                .child(tr_str(&ws.language_id, "高级搜索", "Advanced Search")),
+                .px(px(16.0))
+                .py(px(12.0))
+                .border_b_1()
+                .border_color(rgb(bsky.border_contrast_low))
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(bsky.fs(15.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(bsky.text))
+                        .child(tr_str(lang, "高级搜索筛选", "Advanced Search")),
+                )
+                .child(
+                    div()
+                        .id("adv-search-close")
+                        .cursor_pointer()
+                        .p(px(5.0))
+                        .rounded_full()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.close_advanced_search_modal(cx);
+                            }),
+                        )
+                        .child(tg_icon(IconName::Close, 14.0, bsky.text_contrast_medium)),
+                ),
         )
+        .child(
+            div()
+                .p(px(14.0))
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(bsky.fs(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(bsky.text_contrast_medium))
+                        .child(tr_str(lang, "发帖作者 (from:@handle)", "From account (from:@handle)")),
+                )
+                .child(field_box(
+                    "adv-search-from",
+                    &f.from_handle,
+                    "alice.bsky.social",
+                    ActiveCommunityInput::AdvSearchFrom,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .text_size(bsky.fs(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(bsky.text_contrast_medium))
+                        .child(tr_str(lang, "提及账户 (mentions:@handle)", "Mentions (mentions:@handle)")),
+                )
+                .child(field_box(
+                    "adv-search-mentions",
+                    &f.mentions,
+                    "ferris_bot.bsky.social",
+                    ActiveCommunityInput::AdvSearchMentions,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .text_size(bsky.fs(11.0))
+                                        .text_color(rgb(bsky.text_contrast_medium))
+                                        .child("Since (YYYY-MM-DD)"),
+                                )
+                                .child(field_box(
+                                    "adv-search-since",
+                                    &f.since_date,
+                                    "2026-01-01",
+                                    ActiveCommunityInput::AdvSearchSince,
+                                    cx,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .text_size(bsky.fs(11.0))
+                                        .text_color(rgb(bsky.text_contrast_medium))
+                                        .child("Until (YYYY-MM-DD)"),
+                                )
+                                .child(field_box(
+                                    "adv-search-until",
+                                    &f.until_date,
+                                    "2026-12-31",
+                                    ActiveCommunityInput::AdvSearchUntil,
+                                    cx,
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .text_size(bsky.fs(11.0))
+                                        .text_color(rgb(bsky.text_contrast_medium))
+                                        .child("Domain (domain:)"),
+                                )
+                                .child(field_box(
+                                    "adv-search-domain",
+                                    &f.domain,
+                                    "bsky.app",
+                                    ActiveCommunityInput::AdvSearchDomain,
+                                    cx,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .text_size(bsky.fs(11.0))
+                                        .text_color(rgb(bsky.text_contrast_medium))
+                                        .child("Language (lang: — keeps all 6 tabs)"),
+                                )
+                                .child(field_box(
+                                    "adv-search-lang",
+                                    &f.lang,
+                                    "en / zh / ja",
+                                    ActiveCommunityInput::AdvSearchLang,
+                                    cx,
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(px(6.0))
+                        .pt(px(2.0))
+                        .child(
+                            div()
+                                .id("adv-search-has-media-toggle")
+                                .cursor_pointer()
+                                .px(px(10.0))
+                                .py(px(5.0))
+                                .rounded_full()
+                                .bg(if f.has_media {
+                                    rgb(bsky.primary_500)
+                                } else {
+                                    rgb(bsky.bg_contrast_50)
+                                })
+                                .text_size(bsky.fs(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(if f.has_media { 0xFFFFFF } else { bsky.text }))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.state.bsky_adv_search.has_media =
+                                            !this.state.bsky_adv_search.has_media;
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(if f.has_media {
+                                    "✓ has:media"
+                                } else {
+                                    "has:media"
+                                }),
+                        )
+                        .children(reply_opts.into_iter().map(|(val, lbl)| {
+                            let active = f.replies_filter == val;
+                            let val_s = val.to_string();
+                            div()
+                                .id(SharedString::from(format!("adv-search-rep-{lbl}")))
+                                .cursor_pointer()
+                                .px(px(9.0))
+                                .py(px(5.0))
+                                .rounded_full()
+                                .bg(if active {
+                                    rgb(bsky.primary_50)
+                                } else {
+                                    rgb(bsky.bg_contrast_50)
+                                })
+                                .text_size(bsky.fs(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(if active {
+                                    bsky.primary_500
+                                } else {
+                                    bsky.text_contrast_medium
+                                }))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.state.bsky_adv_search.replies_filter = val_s.clone();
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(lbl)
+                        })),
+                )
+                .child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(8.0))
+                        .bg(rgb(bsky.bg_contrast_25))
+                        .text_size(bsky.fs(11.5))
+                        .text_color(rgb(if post_only {
+                            bsky.primary_500
+                        } else {
+                            bsky.text_contrast_medium
+                        }))
+                        .child(format!(
+                            "Visible tabs ({}): {}",
+                            preview_tabs.len(),
+                            preview_tabs.join(" · ")
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .px(px(16.0))
+                .py(px(11.0))
+                .border_t_1()
+                .border_color(rgb(bsky.border_contrast_low))
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .id("adv-search-reset")
+                        .cursor_pointer()
+                        .text_size(bsky.fs(12.0))
+                        .text_color(rgb(bsky.text_contrast_medium))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.clear_advanced_search_filters(cx);
+                            }),
+                        )
+                        .child(tr_str(lang, "重置", "Reset")),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            macos_secondary_pill_btn(
+                                "adv-search-cancel",
+                                tr_str(lang, "取消", "Cancel"),
+                                pal,
+                            )
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.close_advanced_search_modal(cx);
+                                }),
+                            ),
+                        )
+                        .child(
+                            macos_primary_pill_btn(
+                                "adv-search-apply",
+                                tr_str(lang, "应用搜索", "Apply"),
+                                pal,
+                            )
+                            .bg(rgb(bsky.primary_500))
+                            .text_color(rgb(0xFFFFFF))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.apply_advanced_search_modal(cx);
+                                }),
+                            ),
+                        ),
+                ),
+        );
+
+    div()
+        .id("community-advanced-search-backdrop")
+        .absolute()
+        .inset_0()
+        .occlude()
+        .bg(macos_modal_backdrop_rgba(pal))
+        .p(px(16.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.close_advanced_search_modal(cx);
+            }),
+        )
+        .child(card)
         .into_any_element()
 }
+

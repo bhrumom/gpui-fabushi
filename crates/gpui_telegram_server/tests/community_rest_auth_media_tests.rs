@@ -1,4 +1,4 @@
-use axum::body::{to_bytes, Body};
+use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode};
 use chrono::Utc;
 use futures::StreamExt;
@@ -11,9 +11,9 @@ use gpui_telegram_proto::community_contracts::{
 };
 use gpui_telegram_proto::sync::UpdateEvent;
 use gpui_telegram_proto::ws::WsServerFrame;
-use gpui_telegram_server::server::{build_router_with_state, AppState};
 use gpui_telegram_server::ServerConfig;
-use serde_json::{json, Value};
+use gpui_telegram_server::server::{AppState, build_router_with_state};
+use serde_json::{Value, json};
 use std::sync::Arc;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -55,7 +55,8 @@ async fn send_req(
     let resp = app.clone().oneshot(req).await.unwrap();
     let status = resp.status();
     let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
-    let json = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&bytes).to_string() }));
+    let json = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&bytes).to_string() }));
     (status, json)
 }
 
@@ -107,7 +108,11 @@ async fn test_v42_migration_idempotency_startup_seed_and_tantivy_index_path() {
 
     // 2. Community Tantivy directory uses `<db_path>.community.idx` and starts with ZERO fake seed posts
     let idx_dir = dir.path().join("comm_v42.db.community.idx");
-    assert!(idx_dir.is_dir(), "Expected persistent community index at {}", idx_dir.display());
+    assert!(
+        idx_dir.is_dir(),
+        "Expected persistent community index at {}",
+        idx_dir.display()
+    );
     assert_eq!(
         state.community_search_indexer.doc_count(),
         0,
@@ -134,7 +139,10 @@ async fn test_v42_migration_idempotency_startup_seed_and_tantivy_index_path() {
     .await;
     assert_eq!(st, StatusCode::OK, "feed error: {feed_val}");
     let feed: FeedResponseDto = serde_json::from_value(feed_val).unwrap();
-    assert!(feed.items.is_empty(), "Fresh community feed must contain zero fake seed posts");
+    assert!(
+        feed.items.is_empty(),
+        "Fresh community feed must contain zero fake seed posts"
+    );
 
     let (st, created_val) = send_req(
         &app,
@@ -194,7 +202,10 @@ async fn test_v42_migration_idempotency_startup_seed_and_tantivy_index_path() {
             .map_err(|e| gpui_telegram_core::error::TelegramError::Database(e.to_string()))
         })
         .unwrap();
-    assert_eq!(seed_left, 0, "Startup purge must remove all legacy seed_* rows");
+    assert_eq!(
+        seed_left, 0,
+        "Startup purge must remove all legacy seed_* rows"
+    );
 
     let (st, feed_after_val) = send_req(
         &restarted_app,
@@ -221,9 +232,25 @@ async fn test_unified_actor_auth_three_modes_and_atomic_bot_registration() {
     let bob_bearer = format!("Bearer {bob_tok}");
 
     // Unauthenticated rejected with 401
-    let (st, _) = send_req(&app, Method::GET, "/api/v1/community/identities", None, None, None).await;
+    let (st, _) = send_req(
+        &app,
+        Method::GET,
+        "/api/v1/community/identities",
+        None,
+        None,
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
-    let (st, _) = send_req(&app, Method::GET, "/api/v1/community/identities", Some("Bot invalid:token"), None, None).await;
+    let (st, _) = send_req(
+        &app,
+        Method::GET,
+        "/api/v1/community/identities",
+        Some("Bot invalid:token"),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
 
     // Atomic POST /identities/bot with handle that lacks `_bot` suffix (tests compliant derivation!)
@@ -266,7 +293,10 @@ async fn test_unified_actor_auth_three_modes_and_atomic_bot_registration() {
     )
     .await;
     assert_eq!(st, StatusCode::CONFLICT);
-    assert_eq!(state.db.list_bots_by_owner(alice_uid).unwrap().len(), before_bots);
+    assert_eq!(
+        state.db.list_bots_by_owner(alice_uid).unwrap().len(),
+        before_bots
+    );
 
     // Mode 1: Human Bearer posts as u:{alice_uid}
     let (st, p1_val) = send_req(
@@ -350,11 +380,23 @@ async fn test_unified_actor_auth_three_modes_and_atomic_bot_registration() {
     assert_eq!(st, StatusCode::FORBIDDEN);
 
     // GET /identities lists both Alice's human actor and owned bot
-    let (st, ids_val) = send_req(&app, Method::GET, "/api/v1/community/identities", Some(&alice_bearer), None, None).await;
+    let (st, ids_val) = send_req(
+        &app,
+        Method::GET,
+        "/api/v1/community/identities",
+        Some(&alice_bearer),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     let ids: CommunityIdentitiesResponse = serde_json::from_value(ids_val).unwrap();
     assert_eq!(ids.active_actor_id, format!("u:{alice_uid}"));
-    assert!(ids.bot_actors.iter().any(|b| b.actor_id == bot_actor.actor_id));
+    assert!(
+        ids.bot_actors
+            .iter()
+            .any(|b| b.actor_id == bot_actor.actor_id)
+    );
 }
 
 async fn upload_media(
@@ -375,15 +417,7 @@ async fn upload_media(
         Some(cid) => format!("/api/v1/media/upload?chat_id={cid}"),
         None => "/api/v1/media/upload".to_string(),
     };
-    let (st, val) = send_req(
-        app,
-        Method::POST,
-        &uri,
-        Some(bearer),
-        None,
-        Some(payload),
-    )
-    .await;
+    let (st, val) = send_req(app, Method::POST, &uri, Some(bearer), None, Some(payload)).await;
     assert!(st.is_success(), "media upload failed ({st}): {val}");
     val["media_id"]
         .as_str()
@@ -427,8 +461,20 @@ async fn test_public_community_media_acl_and_media_hijack_defense() {
 
     // Before attaching A, Bob gets 403 on A, B, and C
     for mid in [&mid_a, &mid_b, &mid_c] {
-        let (st, _) = send_req(&app, Method::GET, &format!("/api/v1/media/{mid}"), Some(&bob_bearer), None, None).await;
-        assert_eq!(st, StatusCode::FORBIDDEN, "Unattached/private media {mid} must be 403 for Bob");
+        let (st, _) = send_req(
+            &app,
+            Method::GET,
+            &format!("/api/v1/media/{mid}"),
+            Some(&bob_bearer),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "Unattached/private media {mid} must be 403 for Bob"
+        );
     }
 
     // Media-hijack defense: Bob CANNOT attach Alice's unattached media B to Bob's post
@@ -445,7 +491,11 @@ async fn test_public_community_media_acl_and_media_hijack_defense() {
         })),
     )
     .await;
-    assert_eq!(st, StatusCode::FORBIDDEN, "Media hijack of unattached upload must be 403");
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "Media hijack of unattached upload must be 403"
+    );
 
     // Private chat media C CANNOT be attached to public community post even by Alice
     let (st, _) = send_req(
@@ -461,7 +511,11 @@ async fn test_public_community_media_acl_and_media_hijack_defense() {
         })),
     )
     .await;
-    assert_eq!(st, StatusCode::FORBIDDEN, "Private chat media must never be attachable to public posts");
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "Private chat media must never be attachable to public posts"
+    );
 
     // Alice attaches A to a published community post -> Bob now gets 200 byte-exact for A!
     let (st, _) = send_req(
@@ -486,14 +540,30 @@ async fn test_public_community_media_acl_and_media_hijack_defense() {
         .body(Body::empty())
         .unwrap();
     let resp = app.clone().oneshot(req).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::OK, "Published community media A must be 200 for Bob");
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "Published community media A must be 200 for Bob"
+    );
     let got_bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
     assert_eq!(got_bytes.as_ref(), png_a);
 
     // Unattached B and private chat C STILL return 403 for Bob
     for mid in [&mid_b, &mid_c] {
-        let (st, _) = send_req(&app, Method::GET, &format!("/api/v1/media/{mid}"), Some(&bob_bearer), None, None).await;
-        assert_eq!(st, StatusCode::FORBIDDEN, "Media {mid} must remain 403 for Bob");
+        let (st, _) = send_req(
+            &app,
+            Method::GET,
+            &format!("/api/v1/media/{mid}"),
+            Some(&bob_bearer),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "Media {mid} must remain 403 for Bob"
+        );
     }
 }
 
@@ -507,9 +577,25 @@ async fn test_full_community_rest_crud_moderation_visibility_search_and_summon_b
     let bob_bearer = format!("Bearer {bob_tok}");
 
     // Sync Alice & Bob via /identities
-    let (st, _) = send_req(&app, Method::GET, "/api/v1/community/identities", Some(&alice_bearer), None, None).await;
+    let (st, _) = send_req(
+        &app,
+        Method::GET,
+        "/api/v1/community/identities",
+        Some(&alice_bearer),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
-    let (st, _) = send_req(&app, Method::GET, "/api/v1/community/identities", Some(&bob_bearer), None, None).await;
+    let (st, _) = send_req(
+        &app,
+        Method::GET,
+        "/api/v1/community/identities",
+        Some(&bob_bearer),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
 
     // PATCH /actors/{id}: owner OK, outsider 403
@@ -544,7 +630,11 @@ async fn test_full_community_rest_crud_moderation_visibility_search_and_summon_b
         Some(json!({ "slug": "gpui_lab", "name": "GPUI Lab", "description": "Testing lab", "allow_bots": true })),
     )
     .await;
-    assert_eq!(st, StatusCode::CREATED, "create community failed: {comm_val}");
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "create community failed: {comm_val}"
+    );
     let (st, _) = send_req(
         &app,
         Method::POST,
@@ -556,11 +646,39 @@ async fn test_full_community_rest_crud_moderation_visibility_search_and_summon_b
     .await;
     assert_eq!(st, StatusCode::CONFLICT);
 
-    let (st, _) = send_req(&app, Method::POST, "/api/v1/community/communities/gpui_lab/join", Some(&bob_bearer), None, None).await;
+    let (st, _) = send_req(
+        &app,
+        Method::POST,
+        "/api/v1/community/communities/gpui_lab/join",
+        Some(&bob_bearer),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
-    let (st, _) = send_req(&app, Method::GET, "/api/v1/community/communities/gpui_lab/mod-queue", Some(&bob_bearer), None, None).await;
-    assert_eq!(st, StatusCode::FORBIDDEN, "Non-mod must get 403 on mod-queue");
-    let (st, mq_val) = send_req(&app, Method::GET, "/api/v1/community/communities/gpui_lab/mod-queue", Some(&alice_bearer), None, None).await;
+    let (st, _) = send_req(
+        &app,
+        Method::GET,
+        "/api/v1/community/communities/gpui_lab/mod-queue",
+        Some(&bob_bearer),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "Non-mod must get 403 on mod-queue"
+    );
+    let (st, mq_val) = send_req(
+        &app,
+        Method::GET,
+        "/api/v1/community/communities/gpui_lab/mod-queue",
+        Some(&alice_bearer),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     let _mq: ModQueueResponse = serde_json::from_value(mq_val).unwrap();
 
@@ -574,7 +692,15 @@ async fn test_full_community_rest_crud_moderation_visibility_search_and_summon_b
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    let (st, cd_val) = send_req(&app, Method::GET, "/api/v1/community/communities/gpui_lab", Some(&bob_bearer), None, None).await;
+    let (st, cd_val) = send_req(
+        &app,
+        Method::GET,
+        "/api/v1/community/communities/gpui_lab",
+        Some(&bob_bearer),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     let cd: CommunityDetailResponse = serde_json::from_value(cd_val).unwrap();
     assert_eq!(cd.moderators.len(), 1);
@@ -588,14 +714,36 @@ async fn test_full_community_rest_crud_moderation_visibility_search_and_summon_b
         "/api/v1/community/posts",
         Some(&alice_bearer),
         None,
-        Some(json!({ "community_slug": "gpui_lab", "body": "Secret draft text", "status": "draft" })),
+        Some(
+            json!({ "community_slug": "gpui_lab", "body": "Secret draft text", "status": "draft" }),
+        ),
     )
     .await;
     assert_eq!(st, StatusCode::CREATED);
     let draft_id = draft_val["post"]["post_id"].as_str().unwrap().to_string();
-    let (st, _) = send_req(&app, Method::GET, &format!("/api/v1/community/posts/{draft_id}"), Some(&bob_bearer), None, None).await;
-    assert_eq!(st, StatusCode::NOT_FOUND, "Draft post must be hidden from non-authors");
-    let (st, _) = send_req(&app, Method::GET, &format!("/api/v1/community/posts/{draft_id}"), Some(&alice_bearer), None, None).await;
+    let (st, _) = send_req(
+        &app,
+        Method::GET,
+        &format!("/api/v1/community/posts/{draft_id}"),
+        Some(&bob_bearer),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::NOT_FOUND,
+        "Draft post must be hidden from non-authors"
+    );
+    let (st, _) = send_req(
+        &app,
+        Method::GET,
+        &format!("/api/v1/community/posts/{draft_id}"),
+        Some(&alice_bearer),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
 
     // Create Poll post, vote as Human Bob + Bot -> verify human_votes & bot_votes breakdown
@@ -614,7 +762,10 @@ async fn test_full_community_rest_crud_moderation_visibility_search_and_summon_b
     )
     .await;
     assert_eq!(st, StatusCode::CREATED);
-    let bot_actor_id = bot_create["actor"]["actor_id"].as_str().unwrap().to_string();
+    let bot_actor_id = bot_create["actor"]["actor_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let bot_token = bot_create["bot_token"].as_str().unwrap().to_string();
 
     let (st, poll_post_val) = send_req(
@@ -635,7 +786,9 @@ async fn test_full_community_rest_crud_moderation_visibility_search_and_summon_b
     assert_eq!(st, StatusCode::CREATED, "poll post failed: {poll_post_val}");
     let poll_post: CreatePostResponse = serde_json::from_value(poll_post_val).unwrap();
     let poll_post_id = poll_post.post.post_id.clone();
-    let opt0 = poll_post.post.poll.as_ref().unwrap().options[0].option_id.clone();
+    let opt0 = poll_post.post.poll.as_ref().unwrap().options[0]
+        .option_id
+        .clone();
 
     let (st, pv1) = send_req(
         &app,
@@ -689,15 +842,55 @@ async fn test_full_community_rest_crud_moderation_visibility_search_and_summon_b
     assert!(summon.created_comment.is_some());
 
     // Vote, like, repost (empty body), bookmark (empty body), award, comments CRUD
-    let (st, _) = send_req(&app, Method::POST, &format!("/api/v1/community/posts/{poll_post_id}/vote"), Some(&bob_bearer), None, Some(json!({ "direction": 1 }))).await;
+    let (st, _) = send_req(
+        &app,
+        Method::POST,
+        &format!("/api/v1/community/posts/{poll_post_id}/vote"),
+        Some(&bob_bearer),
+        None,
+        Some(json!({ "direction": 1 })),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
-    let (st, _) = send_req(&app, Method::POST, &format!("/api/v1/community/posts/{poll_post_id}/like"), Some(&bob_bearer), None, None).await;
+    let (st, _) = send_req(
+        &app,
+        Method::POST,
+        &format!("/api/v1/community/posts/{poll_post_id}/like"),
+        Some(&bob_bearer),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
-    let (st, _) = send_req(&app, Method::POST, &format!("/api/v1/community/posts/{poll_post_id}/repost"), Some(&bob_bearer), None, None).await;
+    let (st, _) = send_req(
+        &app,
+        Method::POST,
+        &format!("/api/v1/community/posts/{poll_post_id}/repost"),
+        Some(&bob_bearer),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
-    let (st, _) = send_req(&app, Method::POST, &format!("/api/v1/community/posts/{poll_post_id}/bookmark"), Some(&bob_bearer), None, None).await;
+    let (st, _) = send_req(
+        &app,
+        Method::POST,
+        &format!("/api/v1/community/posts/{poll_post_id}/bookmark"),
+        Some(&bob_bearer),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
-    let (st, _) = send_req(&app, Method::POST, &format!("/api/v1/community/posts/{poll_post_id}/award"), Some(&bob_bearer), None, Some(json!({ "award_kind": "insightful" }))).await;
+    let (st, _) = send_req(
+        &app,
+        Method::POST,
+        &format!("/api/v1/community/posts/{poll_post_id}/award"),
+        Some(&bob_bearer),
+        None,
+        Some(json!({ "award_kind": "insightful" })),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
 
     let (st, c_val) = send_req(
@@ -712,17 +905,57 @@ async fn test_full_community_rest_crud_moderation_visibility_search_and_summon_b
     assert_eq!(st, StatusCode::CREATED);
     let c_resp: CreateCommentResponse = serde_json::from_value(c_val).unwrap();
     let cid = c_resp.comment.comment_id.clone();
-    let (st, _) = send_req(&app, Method::PATCH, &format!("/api/v1/community/comments/{cid}"), Some(&bob_bearer), None, Some(json!({ "body": "GPUI renders at 120fps cleanly!" }))).await;
+    let (st, _) = send_req(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/community/comments/{cid}"),
+        Some(&bob_bearer),
+        None,
+        Some(json!({ "body": "GPUI renders at 120fps cleanly!" })),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
-    let (st, _) = send_req(&app, Method::POST, &format!("/api/v1/community/comments/{cid}/vote"), Some(&alice_bearer), None, Some(json!({ "direction": 1 }))).await;
+    let (st, _) = send_req(
+        &app,
+        Method::POST,
+        &format!("/api/v1/community/comments/{cid}/vote"),
+        Some(&alice_bearer),
+        None,
+        Some(json!({ "direction": 1 })),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
-    let (st, _) = send_req(&app, Method::POST, &format!("/api/v1/community/comments/{cid}/like"), Some(&alice_bearer), None, None).await;
+    let (st, _) = send_req(
+        &app,
+        Method::POST,
+        &format!("/api/v1/community/comments/{cid}/like"),
+        Some(&alice_bearer),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
-    let (st, _) = send_req(&app, Method::POST, &format!("/api/v1/community/comments/{cid}/award"), Some(&alice_bearer), None, Some(json!({ "award_kind": "gold" }))).await;
+    let (st, _) = send_req(
+        &app,
+        Method::POST,
+        &format!("/api/v1/community/comments/{cid}/award"),
+        Some(&alice_bearer),
+        None,
+        Some(json!({ "award_kind": "gold" })),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
 
     // Search finds UniqueZirconiumPoll; after mod Remove it disappears from Tantivy immediately!
-    let (st, s_before) = send_req(&app, Method::GET, "/api/v1/community/search?query=UniqueZirconiumPoll&tab=top", Some(&bob_bearer), None, None).await;
+    let (st, s_before) = send_req(
+        &app,
+        Method::GET,
+        "/api/v1/community/search?query=UniqueZirconiumPoll&tab=top",
+        Some(&bob_bearer),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     let sr_before: CommunitySearchResultDto = serde_json::from_value(s_before).unwrap();
     assert!(sr_before.posts.iter().any(|p| p.post_id == poll_post_id));
@@ -738,55 +971,178 @@ async fn test_full_community_rest_crud_moderation_visibility_search_and_summon_b
     .await;
     assert_eq!(st, StatusCode::OK);
 
-    let (st, s_after) = send_req(&app, Method::GET, "/api/v1/community/search?query=UniqueZirconiumPoll&tab=top", Some(&bob_bearer), None, None).await;
+    let (st, s_after) = send_req(
+        &app,
+        Method::GET,
+        "/api/v1/community/search?query=UniqueZirconiumPoll&tab=top",
+        Some(&bob_bearer),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     let sr_after: CommunitySearchResultDto = serde_json::from_value(s_after).unwrap();
-    assert!(!sr_after.posts.iter().any(|p| p.post_id == poll_post_id), "Removed post must vanish from Tantivy");
+    assert!(
+        !sr_after.posts.iter().any(|p| p.post_id == poll_post_id),
+        "Removed post must vanish from Tantivy"
+    );
 
-    let (st, logs_val) = send_req(&app, Method::GET, "/api/v1/community/communities/gpui_lab/mod-logs", Some(&bob_bearer), None, None).await;
+    let (st, logs_val) = send_req(
+        &app,
+        Method::GET,
+        "/api/v1/community/communities/gpui_lab/mod-logs",
+        Some(&bob_bearer),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     let logs: ModLogsResponse = serde_json::from_value(logs_val).unwrap();
     assert!(!logs.logs.is_empty());
 
     // Algo prefs, signals, lists, trending, notifications + empty-body mark-read, actor profile, follow, mutes-blocks
-    let (st, ap_val) = send_req(&app, Method::GET, "/api/v1/community/algo-prefs", Some(&bob_bearer), None, None).await;
+    let (st, ap_val) = send_req(
+        &app,
+        Method::GET,
+        "/api/v1/community/algo-prefs",
+        Some(&bob_bearer),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     let mut ap: AlgoPreferencesDto = serde_json::from_value(ap_val).unwrap();
     ap.bot_content_ratio = 0.6;
-    let (st, _) = send_req(&app, Method::PUT, "/api/v1/community/algo-prefs", Some(&bob_bearer), None, Some(serde_json::to_value(&ap).unwrap())).await;
+    let (st, _) = send_req(
+        &app,
+        Method::PUT,
+        "/api/v1/community/algo-prefs",
+        Some(&bob_bearer),
+        None,
+        Some(serde_json::to_value(&ap).unwrap()),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
 
-    let (st, _) = send_req(&app, Method::POST, "/api/v1/community/signals", Some(&bob_bearer), None, Some(json!({ "post_id": poll_post_id, "kind": "dwell", "dwell_ms": 4200 }))).await;
+    let (st, _) = send_req(
+        &app,
+        Method::POST,
+        "/api/v1/community/signals",
+        Some(&bob_bearer),
+        None,
+        Some(json!({ "post_id": poll_post_id, "kind": "dwell", "dwell_ms": 4200 })),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
 
-    let (st, list_val) = send_req(&app, Method::POST, "/api/v1/community/lists", Some(&bob_bearer), None, Some(json!({ "name": "My Devs", "kind": "mixed", "community_slugs": ["gpui_lab"] }))).await;
+    let (st, list_val) = send_req(
+        &app,
+        Method::POST,
+        "/api/v1/community/lists",
+        Some(&bob_bearer),
+        None,
+        Some(json!({ "name": "My Devs", "kind": "mixed", "community_slugs": ["gpui_lab"] })),
+    )
+    .await;
     assert_eq!(st, StatusCode::CREATED);
     let lid = list_val["list_id"].as_str().unwrap().to_string();
-    let (st, _) = send_req(&app, Method::PATCH, &format!("/api/v1/community/lists/{lid}"), Some(&bob_bearer), None, Some(json!({ "name": "My Devs v2" }))).await;
+    let (st, _) = send_req(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/community/lists/{lid}"),
+        Some(&bob_bearer),
+        None,
+        Some(json!({ "name": "My Devs v2" })),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
-    let (st, _) = send_req(&app, Method::DELETE, &format!("/api/v1/community/lists/{lid}"), Some(&bob_bearer), None, None).await;
+    let (st, _) = send_req(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/community/lists/{lid}"),
+        Some(&bob_bearer),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
 
-    let (st, tr_val) = send_req(&app, Method::GET, "/api/v1/community/trending?limit=10", Some(&bob_bearer), None, None).await;
+    let (st, tr_val) = send_req(
+        &app,
+        Method::GET,
+        "/api/v1/community/trending?limit=10",
+        Some(&bob_bearer),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     let _tr: TrendingResponse = serde_json::from_value(tr_val).unwrap();
 
-    let (st, _) = send_req(&app, Method::POST, &format!("/api/v1/community/actors/u:{alice_uid}/follow"), Some(&bob_bearer), None, None).await;
+    let (st, _) = send_req(
+        &app,
+        Method::POST,
+        &format!("/api/v1/community/actors/u:{alice_uid}/follow"),
+        Some(&bob_bearer),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
-    let (st, prof_val) = send_req(&app, Method::GET, &format!("/api/v1/community/actors/u:{alice_uid}"), Some(&bob_bearer), None, None).await;
+    let (st, prof_val) = send_req(
+        &app,
+        Method::GET,
+        &format!("/api/v1/community/actors/u:{alice_uid}"),
+        Some(&bob_bearer),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     let prof: ActorProfileResponse = serde_json::from_value(prof_val).unwrap();
     assert!(prof.actor.is_following);
 
-    let (st, _) = send_req(&app, Method::POST, "/api/v1/community/mutes-blocks", Some(&bob_bearer), None, Some(json!({ "target_kind": "keyword", "target_value": "spamword", "action": "mute" }))).await;
+    let (st, _) = send_req(
+        &app,
+        Method::POST,
+        "/api/v1/community/mutes-blocks",
+        Some(&bob_bearer),
+        None,
+        Some(json!({ "target_kind": "keyword", "target_value": "spamword", "action": "mute" })),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
-    let (st, _) = send_req(&app, Method::DELETE, "/api/v1/community/mutes-blocks?target_kind=keyword&target_value=spamword&action=mute", Some(&bob_bearer), None, None).await;
+    let (st, _) = send_req(
+        &app,
+        Method::DELETE,
+        "/api/v1/community/mutes-blocks?target_kind=keyword&target_value=spamword&action=mute",
+        Some(&bob_bearer),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
 
-    let (st, notifs_val) = send_req(&app, Method::GET, "/api/v1/community/notifications", Some(&alice_bearer), None, None).await;
+    let (st, notifs_val) = send_req(
+        &app,
+        Method::GET,
+        "/api/v1/community/notifications",
+        Some(&alice_bearer),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     let _notifs: NotificationsListResponse = serde_json::from_value(notifs_val).unwrap();
-    let (st, _) = send_req(&app, Method::POST, "/api/v1/community/notifications/read", Some(&alice_bearer), None, None).await;
+    let (st, _) = send_req(
+        &app,
+        Method::POST,
+        "/api/v1/community/notifications/read",
+        Some(&alice_bearer),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
 
     // Ensure Manual mode bot cannot be summoned (403)
@@ -800,13 +1156,37 @@ async fn test_full_community_rest_crud_moderation_visibility_search_and_summon_b
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    let (st, open_post) = send_req(&app, Method::POST, "/api/v1/community/posts", Some(&alice_bearer), None, Some(json!({ "community_slug": "gpui_lab", "body": "Summon test open post" }))).await;
+    let (st, open_post) = send_req(
+        &app,
+        Method::POST,
+        "/api/v1/community/posts",
+        Some(&alice_bearer),
+        None,
+        Some(json!({ "community_slug": "gpui_lab", "body": "Summon test open post" })),
+    )
+    .await;
     assert_eq!(st, StatusCode::CREATED);
     let open_pid = open_post["post"]["post_id"].as_str().unwrap().to_string();
-    let (st, _) = send_req(&app, Method::POST, &format!("/api/v1/community/posts/{open_pid}/summon-bot"), Some(&alice_bearer), None, Some(json!({ "bot_actor_id": bot_actor_id }))).await;
+    let (st, _) = send_req(
+        &app,
+        Method::POST,
+        &format!("/api/v1/community/posts/{open_pid}/summon-bot"),
+        Some(&alice_bearer),
+        None,
+        Some(json!({ "bot_actor_id": bot_actor_id })),
+    )
+    .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
 
-    let (st, det_val) = send_req(&app, Method::GET, &format!("/api/v1/community/posts/{open_pid}"), Some(&bob_bearer), None, None).await;
+    let (st, det_val) = send_req(
+        &app,
+        Method::GET,
+        &format!("/api/v1/community/posts/{open_pid}"),
+        Some(&bob_bearer),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     let _det: PostDetailResponse = serde_json::from_value(det_val).unwrap();
     let _ = bob_uid;
@@ -822,9 +1202,25 @@ async fn test_identity_upsert_persists_custom_handle_preserves_counters_and_enfo
     let bob_bearer = format!("Bearer {bob_tok}");
 
     // Trigger ActorAuth pre-sync for Alice and Bob
-    let (st, _) = send_req(&app, Method::GET, "/api/v1/community/identities", Some(&alice_bearer), None, None).await;
+    let (st, _) = send_req(
+        &app,
+        Method::GET,
+        "/api/v1/community/identities",
+        Some(&alice_bearer),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
-    let (st, _) = send_req(&app, Method::GET, "/api/v1/community/identities", Some(&bob_bearer), None, None).await;
+    let (st, _) = send_req(
+        &app,
+        Method::GET,
+        "/api/v1/community/identities",
+        Some(&bob_bearer),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
 
     // Build non-zero counters for Alice: 1 published post, 1 upvote from Bob, 1 follower from Bob
@@ -839,9 +1235,25 @@ async fn test_identity_upsert_persists_custom_handle_preserves_counters_and_enfo
     .await;
     assert_eq!(st, StatusCode::CREATED);
     let alice_post_id = p_val["post"]["post_id"].as_str().unwrap().to_string();
-    let (st, _) = send_req(&app, Method::POST, &format!("/api/v1/community/posts/{alice_post_id}/vote"), Some(&bob_bearer), None, Some(json!({ "direction": 1 }))).await;
+    let (st, _) = send_req(
+        &app,
+        Method::POST,
+        &format!("/api/v1/community/posts/{alice_post_id}/vote"),
+        Some(&bob_bearer),
+        None,
+        Some(json!({ "direction": 1 })),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
-    let (st, _) = send_req(&app, Method::POST, "/api/v1/community/actors/alice_orig/follow", Some(&bob_bearer), None, None).await;
+    let (st, _) = send_req(
+        &app,
+        Method::POST,
+        "/api/v1/community/actors/alice_orig/follow",
+        Some(&bob_bearer),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
 
     // POST /identities/human updates handle while preserving counters
@@ -865,26 +1277,68 @@ async fn test_identity_upsert_persists_custom_handle_preserves_counters_and_enfo
     assert_eq!(alice_dto.bio, "Persisted custom bio");
     assert!(alice_dto.posts_count >= 1, "posts_count must be preserved");
     assert!(alice_dto.post_karma > 0, "post_karma must be preserved");
-    assert!(alice_dto.followers_count >= 1, "followers_count must be preserved");
+    assert!(
+        alice_dto.followers_count >= 1,
+        "followers_count must be preserved"
+    );
 
     // GET /actors/{new_handle} -> 200, old handle -> 404, Tantivy author search reflects new handle
-    let (st, prof_new) = send_req(&app, Method::GET, "/api/v1/community/actors/alice_custom", Some(&bob_bearer), None, None).await;
-    assert_eq!(st, StatusCode::OK, "renamed human actor lookup failed: {prof_new}");
+    let (st, prof_new) = send_req(
+        &app,
+        Method::GET,
+        "/api/v1/community/actors/alice_custom",
+        Some(&bob_bearer),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "renamed human actor lookup failed: {prof_new}"
+    );
     let prof_dto: ActorProfileResponse = serde_json::from_value(prof_new).unwrap();
     assert_eq!(prof_dto.actor.handle, "alice_custom");
     assert_eq!(prof_dto.actor.posts_count, alice_dto.posts_count);
     assert_eq!(prof_dto.actor.post_karma, alice_dto.post_karma);
 
-    let (st, _) = send_req(&app, Method::GET, "/api/v1/community/actors/alice_orig", Some(&bob_bearer), None, None).await;
+    let (st, _) = send_req(
+        &app,
+        Method::GET,
+        "/api/v1/community/actors/alice_orig",
+        Some(&bob_bearer),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::NOT_FOUND);
 
-    let (st, s_val) = send_req(&app, Method::GET, "/api/v1/community/search?q=IdentityRenameSearchToken&author=alice_custom", Some(&bob_bearer), None, None).await;
+    let (st, s_val) = send_req(
+        &app,
+        Method::GET,
+        "/api/v1/community/search?q=IdentityRenameSearchToken&author=alice_custom",
+        Some(&bob_bearer),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     let sr: CommunitySearchResultDto = serde_json::from_value(s_val).unwrap();
-    assert!(sr.posts.iter().any(|p| p.post_id == alice_post_id), "Tantivy search by renamed author handle must succeed");
+    assert!(
+        sr.posts.iter().any(|p| p.post_id == alice_post_id),
+        "Tantivy search by renamed author handle must succeed"
+    );
 
     // Subsequent ActorAuth sync must NOT revert the renamed handle
-    let (st, ids_val) = send_req(&app, Method::GET, "/api/v1/community/identities", Some(&alice_bearer), None, None).await;
+    let (st, ids_val) = send_req(
+        &app,
+        Method::GET,
+        "/api/v1/community/identities",
+        Some(&alice_bearer),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     let ids: CommunityIdentitiesResponse = serde_json::from_value(ids_val).unwrap();
     assert_eq!(ids.human_actor.unwrap().handle, "alice_custom");
@@ -927,9 +1381,25 @@ async fn test_identity_upsert_persists_custom_handle_preserves_counters_and_enfo
     .await;
     assert_eq!(st, StatusCode::CREATED);
     let bot_post_id = bp_val["post"]["post_id"].as_str().unwrap().to_string();
-    let (st, _) = send_req(&app, Method::POST, &format!("/api/v1/community/posts/{bot_post_id}/vote"), Some(&bob_bearer), None, Some(json!({ "direction": 1 }))).await;
+    let (st, _) = send_req(
+        &app,
+        Method::POST,
+        &format!("/api/v1/community/posts/{bot_post_id}/vote"),
+        Some(&bob_bearer),
+        None,
+        Some(json!({ "direction": 1 })),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
-    let (st, _) = send_req(&app, Method::POST, "/api/v1/community/actors/orig_bot_id/follow", Some(&bob_bearer), None, None).await;
+    let (st, _) = send_req(
+        &app,
+        Method::POST,
+        "/api/v1/community/actors/orig_bot_id/follow",
+        Some(&bob_bearer),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
 
     // Re-link existing bot_user_id with renamed handle + HybridAgent upgrade
@@ -954,13 +1424,35 @@ async fn test_identity_upsert_persists_custom_handle_preserves_counters_and_enfo
     assert_eq!(bot_dto.handle, "renamed_hybrid_bot");
     assert_eq!(bot_dto.actor_kind, ActorKind::HybridAgent);
     assert_eq!(bot_dto.bot_autonomy_mode, BotAutonomyMode::Autonomous);
-    assert!(bot_dto.posts_count >= 1, "bot posts_count must be preserved");
+    assert!(
+        bot_dto.posts_count >= 1,
+        "bot posts_count must be preserved"
+    );
     assert!(bot_dto.post_karma > 0, "bot post_karma must be preserved");
-    assert!(bot_dto.followers_count >= 1, "bot followers_count must be preserved");
+    assert!(
+        bot_dto.followers_count >= 1,
+        "bot followers_count must be preserved"
+    );
 
-    let (st, _) = send_req(&app, Method::GET, "/api/v1/community/actors/renamed_hybrid_bot", Some(&bob_bearer), None, None).await;
+    let (st, _) = send_req(
+        &app,
+        Method::GET,
+        "/api/v1/community/actors/renamed_hybrid_bot",
+        Some(&bob_bearer),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
-    let (st, bs_val) = send_req(&app, Method::GET, "/api/v1/community/search?q=BotRenameSearchToken&author=renamed_hybrid_bot", Some(&bob_bearer), None, None).await;
+    let (st, bs_val) = send_req(
+        &app,
+        Method::GET,
+        "/api/v1/community/search?q=BotRenameSearchToken&author=renamed_hybrid_bot",
+        Some(&bob_bearer),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     let bsr: CommunitySearchResultDto = serde_json::from_value(bs_val).unwrap();
     assert!(bsr.posts.iter().any(|p| p.post_id == bot_post_id));
@@ -972,7 +1464,9 @@ async fn test_identity_upsert_persists_custom_handle_preserves_counters_and_enfo
         "/api/v1/community/identities/bot",
         Some(&alice_bearer),
         None,
-        Some(json!({ "bot_user_id": bot_user_id, "handle": "ALICE_CUSTOM", "display_name": "Dup" })),
+        Some(
+            json!({ "bot_user_id": bot_user_id, "handle": "ALICE_CUSTOM", "display_name": "Dup" }),
+        ),
     )
     .await;
     assert_eq!(st, StatusCode::CONFLICT);

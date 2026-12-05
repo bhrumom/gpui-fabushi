@@ -2,35 +2,35 @@
 //! `PublishReviewModal`, live WS updates, `@CreatorStudioBot` launch, and `tg://apple/*` deep-links.
 
 use gpui::{
-    div, px, AnyElement, AsyncApp, Context, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, Styled, WeakEntity,
+    AnyElement, AsyncApp, Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    Styled, WeakEntity, div, px,
 };
 use gpui_telegram_client::net::http_client::HttpClientError;
 use gpui_telegram_core::core::deep_links::parse_apple_deep_link;
 use gpui_telegram_media::media::audio::{MusicPlaybackState, MusicTrackEntry};
 use gpui_telegram_proto::contracts::chats::CreateChatRequest;
 use gpui_telegram_proto::creations::{
-    AppStoreMiniAppEntry, CatalogSortMode, CreateCreationReviewRequest, CreationKind,
-    CreationPayload, CreationReviewStatus, CreationVisibility, MusicUserState, ReviewDecision,
-    ReviewDecisionRequest, SubmitGameScoreRequest, SubmitReviewRequest, UpdateCreationRequest,
-    UpsertCreationStateRequest, UserCreationDto, CREATOR_STUDIO_BOT_USERNAME,
-    CREATOR_STUDIO_BOT_USER_ID,
+    AppStoreMiniAppEntry, CREATOR_STUDIO_BOT_USER_ID, CREATOR_STUDIO_BOT_USERNAME, CatalogSortMode,
+    CreateCreationReviewRequest, CreationKind, CreationPayload, CreationReviewStatus,
+    CreationVisibility, MusicUserState, ReviewDecision, ReviewDecisionRequest,
+    SubmitGameScoreRequest, SubmitReviewRequest, UpdateCreationRequest, UpsertCreationStateRequest,
+    UserCreationDto,
 };
 use gpui_telegram_proto::miniapp_contracts::MiniAppLaunchMode;
 
 use crate::i18n::tr_str;
 use crate::views::app_shell::modal_container::{macos_modal_backdrop_rgba, macos_modal_card};
 use crate::views::app_shell::shell_truth::SessionRequestFence;
-use crate::views::modal_boxes_suite::ModalDialogKind;
 use crate::views::apple_sidebar::{
     AppleSidebarEvent, AppleSidebarSection, RailHelpAction, save_page_rail_pins,
 };
 use crate::views::content_hub::{
-    build_music_track_entries_from_creation, render_publish_review_modal_body,
-    render_quick_creations_drawer, ContentHubEvent, ContentHubInputTarget, ContentHubSection,
-    GameStatus, MarketplaceNavTab, PublishModalField, ReviewerAccessState,
+    ContentHubEvent, ContentHubInputTarget, ContentHubSection, GameStatus, MarketplaceNavTab,
+    PublishModalField, ReviewerAccessState, build_music_track_entries_from_creation,
+    render_publish_review_modal_body, render_quick_creations_drawer,
 };
 use crate::views::main_menu_drawer::MainMenuCommand;
+use crate::views::modal_boxes_suite::ModalDialogKind;
 use crate::views::nav_rail::NavDestination;
 use crate::views::openbot::shell_state::OpenBotPage;
 use crate::views::settings::settings_type::SettingsSectionType;
@@ -434,12 +434,19 @@ fn hub_fence_matches(fence: &SessionRequestFence, shell: &AppShell, current_req_
     )
 }
 
-fn format_creation_mutation_error(lang: &str, err: HttpClientError) -> (String, Option<Vec<String>>) {
+fn format_creation_mutation_error(
+    lang: &str,
+    err: HttpClientError,
+) -> (String, Option<Vec<String>>) {
     match err {
         HttpClientError::Conflict(detail) => (
             format!(
                 "{} ({})",
-                tr_str(lang, "版本冲突，请先同步最新云端修订号", "Revision conflict (409)"),
+                tr_str(
+                    lang,
+                    "版本冲突，请先同步最新云端修订号",
+                    "Revision conflict (409)"
+                ),
                 detail
             ),
             None,
@@ -699,11 +706,7 @@ impl AppShell {
     }
 
     /// Mounts `ContentHubWorkspace` at `section` while keeping `ChatSidebar`/`ConversationStage` intact.
-    pub fn switch_to_content_hub(
-        &mut self,
-        section: ContentHubSection,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn switch_to_content_hub(&mut self, section: ContentHubSection, cx: &mut Context<Self>) {
         if !self.is_authenticated || self.overlays.is_passcode_locked {
             return;
         }
@@ -864,9 +867,7 @@ impl AppShell {
             hcx.notify();
             !open && had_preedit
         });
-        if drawer_owned_ime
-            || (had_drawer_preedit && !self.has_active_non_composer_ime_owner(cx))
-        {
+        if drawer_owned_ime || (had_drawer_preedit && !self.has_active_non_composer_ime_owner(cx)) {
             self.clear_all_ime_preedits(cx);
         }
         if open {
@@ -1094,7 +1095,10 @@ impl AppShell {
     }
 
     /// Collects live OpenBot agents and active Fabushi bots for Workflows Studio Agent-node selection.
-    pub(crate) fn collect_workflow_agent_options(&mut self, cx: &gpui::App) -> Vec<(String, String)> {
+    pub(crate) fn collect_workflow_agent_options(
+        &mut self,
+        cx: &gpui::App,
+    ) -> Vec<(String, String)> {
         let mut out: Vec<(String, String)> = Vec::new();
         let mut seen = std::collections::HashSet::new();
         if let Some(fab) = self
@@ -1745,7 +1749,8 @@ impl AppShell {
         };
         let is_section_visible_in_hub = |shell: &AppShell, cx: &gpui::App| {
             shell.active_panel == ActiveWorkspacePanel::ContentHub(section)
-                || (shell.active_panel == ActiveWorkspacePanel::ContentHub(ContentHubSection::Marketplace)
+                || (shell.active_panel
+                    == ActiveWorkspacePanel::ContentHub(ContentHubSection::Marketplace)
                     && matches!(
                         (shell.content_hub.read(cx).marketplace.active_tab, section),
                         (MarketplaceNavTab::MiniApps, ContentHubSection::AppStore)
@@ -1784,7 +1789,8 @@ impl AppShell {
                     ) {
                         return;
                     }
-                    let still_active = shell.active_panel == ActiveWorkspacePanel::ContentHub(section)
+                    let still_active = shell.active_panel
+                        == ActiveWorkspacePanel::ContentHub(section)
                         || (shell.active_panel
                             == ActiveWorkspacePanel::ContentHub(ContentHubSection::Marketplace)
                             && shell.content_hub.read(cx).marketplace.active_tab
@@ -1828,7 +1834,8 @@ impl AppShell {
                     ) {
                         return;
                     }
-                    let still_active = shell.active_panel == ActiveWorkspacePanel::ContentHub(section)
+                    let still_active = shell.active_panel
+                        == ActiveWorkspacePanel::ContentHub(section)
                         || (shell.active_panel
                             == ActiveWorkspacePanel::ContentHub(ContentHubSection::Marketplace)
                             && matches!(
@@ -1971,11 +1978,7 @@ impl AppShell {
                     let redirect_section = (dto.deleted_at_ms.is_none()
                         && shell.active_panel
                             == ActiveWorkspacePanel::ContentHub(ContentHubSection::MyCreations)
-                        && shell
-                            .content_hub
-                            .read(cx)
-                            .selected_creation_id
-                            .as_deref()
+                        && shell.content_hub.read(cx).selected_creation_id.as_deref()
                             == Some(dto.creation_id.as_str()))
                     .then(|| ContentHubSection::from_creation_kind(dto.kind));
                     let modal_closed_by_delete = shell.content_hub.update(cx, |h, hcx| {
@@ -2355,11 +2358,7 @@ impl AppShell {
         .detach();
     }
 
-    pub fn withdraw_creation_review_fenced(
-        &mut self,
-        creation_id: String,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn withdraw_creation_review_fenced(&mut self, creation_id: String, cx: &mut Context<Self>) {
         if !self.is_authenticated || self.overlays.is_passcode_locked {
             return;
         }
@@ -2531,11 +2530,9 @@ impl AppShell {
             return;
         }
         if req.decision == ReviewDecision::Reject {
-            let Some(cleaned_reason) = req
-                .reason
-                .as_deref()
-                .and_then(crate::views::content_hub::publish_review_modal::normalize_non_empty_reason)
-            else {
+            let Some(cleaned_reason) = req.reason.as_deref().and_then(
+                crate::views::content_hub::publish_review_modal::normalize_non_empty_reason,
+            ) else {
                 let lang = self.active_lang_id();
                 let err = tr_str(
                     lang,
@@ -2737,8 +2734,7 @@ impl AppShell {
             let stale_detail = h.selected_detail_creation.as_ref().is_some_and(|d| {
                 d.creation_id == creation_id
                     && (cloud_revision < d.cloud_revision
-                        || (cloud_revision == d.cloud_revision
-                            && review_status != d.review_status))
+                        || (cloud_revision == d.cloud_revision && review_status != d.review_status))
             });
             (
                 stale_deleted
@@ -3052,16 +3048,13 @@ impl AppShell {
                     .map(|(cid, _)| *cid)
             })
             .or_else(|| {
-                self.session_sync
-                    .contacts_list
-                    .iter()
-                    .find_map(|c| {
-                        (c.user_id == bot_uid)
-                            .then_some(c.chat_id)
-                            .flatten()
-                            .filter(|&id| id > 0)
-                            .map(|id| id as u64)
-                    })
+                self.session_sync.contacts_list.iter().find_map(|c| {
+                    (c.user_id == bot_uid)
+                        .then_some(c.chat_id)
+                        .flatten()
+                        .filter(|&id| id > 0)
+                        .map(|id| id as u64)
+                })
             });
 
         if let Some(cid) = existing_dm_chat_id {
@@ -3268,7 +3261,8 @@ impl AppShell {
                 }
                 if let Ok(saved) = res {
                     shell.content_hub.update(cx, |h, hcx| {
-                        h.my_creation_states.insert(saved.creation_id.clone(), saved);
+                        h.my_creation_states
+                            .insert(saved.creation_id.clone(), saved);
                         hcx.notify();
                     });
                     cx.notify();
@@ -3279,11 +3273,7 @@ impl AppShell {
     }
 
     /// Loads published community reviews for `creation_id`.
-    pub fn fetch_creation_reviews_fenced(
-        &mut self,
-        creation_id: String,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn fetch_creation_reviews_fenced(&mut self, creation_id: String, cx: &mut Context<Self>) {
         if !self.is_authenticated || self.overlays.is_passcode_locked {
             return;
         }
@@ -3293,7 +3283,9 @@ impl AppShell {
         };
         let client = self.client.clone();
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
-            let res = client.list_creation_reviews(&creation_id, Some(50), Some(0)).await;
+            let res = client
+                .list_creation_reviews(&creation_id, Some(50), Some(0))
+                .await;
             let _ = weak.update(app, |shell, cx| {
                 if !hub_fence_matches(&fence, shell, shell.content_hub_state.reviews_request_gen) {
                     return;
@@ -3345,9 +3337,8 @@ impl AppShell {
                             h.is_submitting_review = false;
                             h.review_draft_title.clear();
                             h.review_draft_body.clear();
-                            h.review_status_notice = Some(
-                                tr_str(&lang, "评论已发布", "Review submitted").to_string(),
-                            );
+                            h.review_status_notice =
+                                Some(tr_str(&lang, "评论已发布", "Review submitted").to_string());
                             if let Some(existing) = h
                                 .active_reviews
                                 .iter_mut()
@@ -3381,11 +3372,7 @@ impl AppShell {
     }
 
     /// Fetches the cloud high-score leaderboard for a published game creation.
-    pub fn fetch_game_leaderboard_fenced(
-        &mut self,
-        creation_id: String,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn fetch_game_leaderboard_fenced(&mut self, creation_id: String, cx: &mut Context<Self>) {
         if !self.is_authenticated || self.overlays.is_passcode_locked {
             return;
         }
@@ -3529,7 +3516,11 @@ impl AppShell {
     }
 
     /// Builds a shuffled radio queue from published public music catalog items and plays immediately.
-    pub fn play_music_radio_in_hub(&mut self, genre_filter: Option<String>, cx: &mut Context<Self>) {
+    pub fn play_music_radio_in_hub(
+        &mut self,
+        genre_filter: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let mut queue: Vec<MusicTrackEntry> = Vec::new();
         {
             let h = self.content_hub.read(cx);
@@ -3551,15 +3542,13 @@ impl AppShell {
                         mp.artist.as_str()
                     };
                     for tr in &mp.tracks {
-                        queue.push(
-                            crate::views::content_hub::synthesize_entry_from_track(
-                                &item.creation_id,
-                                artist,
-                                &item.title,
-                                mp.bpm,
-                                tr,
-                            ),
-                        );
+                        queue.push(crate::views::content_hub::synthesize_entry_from_track(
+                            &item.creation_id,
+                            artist,
+                            &item.title,
+                            mp.bpm,
+                            tr,
+                        ));
                     }
                 } else {
                     let mut entry = MusicTrackEntry::clock_only(
@@ -3583,7 +3572,11 @@ impl AppShell {
         if queue.is_empty() {
             let lang = self.active_lang_id();
             self.show_toast(
-                tr_str(lang, "暂无可播放的公开音乐电台曲目", "No published music tracks for radio yet"),
+                tr_str(
+                    lang,
+                    "暂无可播放的公开音乐电台曲目",
+                    "No published music tracks for radio yet",
+                ),
                 2200,
                 cx,
             );
@@ -3688,7 +3681,8 @@ impl AppShell {
                     .await;
                 let keep_going = weak
                     .update(app, |shell, cx| {
-                        if !hub_fence_matches(&fence, shell, shell.content_hub_state.game_tick_gen) {
+                        if !hub_fence_matches(&fence, shell, shell.content_hub_state.game_tick_gen)
+                        {
                             return false;
                         }
                         let mut emit_score: Option<(String, SubmitGameScoreRequest)> = None;

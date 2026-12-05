@@ -1,9 +1,9 @@
-use crate::db::{ServerDatabase, SqliteResultExt};
 use crate::db::schema::UserRecord;
+use crate::db::{ServerDatabase, SqliteResultExt};
 use gpui_telegram_core::error::{Result, TelegramError};
 use gpui_telegram_core::types::UserId;
 use gpui_telegram_proto::contracts::{QrPairStatusResponse, SessionDto, TwoFactorStatusResponse};
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,7 +73,11 @@ impl ServerDatabase {
 
     pub fn delete_phone_challenge(&self, challenge_id: &str) -> Result<()> {
         self.pool.with_conn(|conn| {
-            conn.execute("DELETE FROM account_phone_challenges WHERE challenge_id = ?1", params![challenge_id]).map_db()?;
+            conn.execute(
+                "DELETE FROM account_phone_challenges WHERE challenge_id = ?1",
+                params![challenge_id],
+            )
+            .map_db()?;
             Ok(())
         })
     }
@@ -86,30 +90,53 @@ impl ServerDatabase {
                           account_generation, created_at_ms, updated_at_ms
                    FROM users WHERE phone = ?1 LIMIT 1"#,
                 params![phone],
-                |r| Ok(UserRecord {
-                    user_id: UserId(r.get::<_, i64>(0)? as u64),
-                    username: r.get(1)?, phone: r.get(2)?, first_name: r.get(3)?,
-                    last_name: r.get(4)?, bio: r.get(5)?, password_hash: r.get(6)?,
-                    is_bot: r.get::<_, i64>(7)? != 0, is_verified: r.get::<_, i64>(8)? != 0,
-                    is_support: r.get::<_, i64>(9)? != 0, is_scam: r.get::<_, i64>(10)? != 0,
-                    is_fake: r.get::<_, i64>(11)? != 0, profile_photo_file_id: r.get(12)?,
-                    account_generation: r.get::<_, i64>(13)? as u64,
-                    created_at_ms: r.get(14)?, updated_at_ms: r.get(15)?,
-                }),
-            ).optional().map_db()
+                |r| {
+                    Ok(UserRecord {
+                        user_id: UserId(r.get::<_, i64>(0)? as u64),
+                        username: r.get(1)?,
+                        phone: r.get(2)?,
+                        first_name: r.get(3)?,
+                        last_name: r.get(4)?,
+                        bio: r.get(5)?,
+                        password_hash: r.get(6)?,
+                        is_bot: r.get::<_, i64>(7)? != 0,
+                        is_verified: r.get::<_, i64>(8)? != 0,
+                        is_support: r.get::<_, i64>(9)? != 0,
+                        is_scam: r.get::<_, i64>(10)? != 0,
+                        is_fake: r.get::<_, i64>(11)? != 0,
+                        profile_photo_file_id: r.get(12)?,
+                        account_generation: r.get::<_, i64>(13)? as u64,
+                        created_at_ms: r.get(14)?,
+                        updated_at_ms: r.get(15)?,
+                    })
+                },
+            )
+            .optional()
+            .map_db()
         })
     }
 
-    pub fn update_user_emoji_and_phone(&self, user_id: UserId, emoji_status: Option<&str>, phone: Option<&str>) -> Result<()> {
+    pub fn update_user_emoji_and_phone(
+        &self,
+        user_id: UserId,
+        emoji_status: Option<&str>,
+        phone: Option<&str>,
+    ) -> Result<()> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_conn(|conn| {
             if let Some(emoji) = emoji_status {
-                conn.execute("UPDATE users SET emoji_status = ?1, updated_at_ms = ?2 WHERE user_id = ?3",
-                    params![emoji, now_ms, user_id.0 as i64]).map_db()?;
+                conn.execute(
+                    "UPDATE users SET emoji_status = ?1, updated_at_ms = ?2 WHERE user_id = ?3",
+                    params![emoji, now_ms, user_id.0 as i64],
+                )
+                .map_db()?;
             }
             if let Some(ph) = phone {
-                conn.execute("UPDATE users SET phone = ?1, updated_at_ms = ?2 WHERE user_id = ?3",
-                    params![ph, now_ms, user_id.0 as i64]).map_db()?;
+                conn.execute(
+                    "UPDATE users SET phone = ?1, updated_at_ms = ?2 WHERE user_id = ?3",
+                    params![ph, now_ms, user_id.0 as i64],
+                )
+                .map_db()?;
             }
             Ok(())
         })
@@ -117,33 +144,61 @@ impl ServerDatabase {
 
     pub fn get_user_emoji_status(&self, user_id: UserId) -> Result<Option<String>> {
         self.pool.with_reader(|conn| {
-            conn.query_row("SELECT emoji_status FROM users WHERE user_id = ?1", params![user_id.0 as i64], |r| r.get(0))
-                .optional().map_db().map(|o| o.flatten())
+            conn.query_row(
+                "SELECT emoji_status FROM users WHERE user_id = ?1",
+                params![user_id.0 as i64],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_db()
+            .map(|o| o.flatten())
         })
     }
 
     pub fn get_two_factor_status(&self, user_id: UserId) -> Result<TwoFactorStatusResponse> {
         self.pool.with_reader(|conn| {
-            let row: Option<(Option<String>, Option<String>)> = conn.query_row(
-                "SELECT hint, recovery_email FROM two_factor_auth WHERE user_id = ?1",
-                params![user_id.0 as i64],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            ).optional().map_db()?;
+            let row: Option<(Option<String>, Option<String>)> = conn
+                .query_row(
+                    "SELECT hint, recovery_email FROM two_factor_auth WHERE user_id = ?1",
+                    params![user_id.0 as i64],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_db()?;
             Ok(match row {
-                Some((hint, rec)) => TwoFactorStatusResponse { has_password: true, hint, recovery_email_pattern: rec },
-                None => TwoFactorStatusResponse { has_password: false, hint: None, recovery_email_pattern: None },
+                Some((hint, rec)) => TwoFactorStatusResponse {
+                    has_password: true,
+                    hint,
+                    recovery_email_pattern: rec,
+                },
+                None => TwoFactorStatusResponse {
+                    has_password: false,
+                    hint: None,
+                    recovery_email_pattern: None,
+                },
             })
         })
     }
 
     pub fn get_two_factor_hash(&self, user_id: UserId) -> Result<Option<String>> {
         self.pool.with_reader(|conn| {
-            conn.query_row("SELECT password_hash FROM two_factor_auth WHERE user_id = ?1", params![user_id.0 as i64], |r| r.get(0))
-                .optional().map_db()
+            conn.query_row(
+                "SELECT password_hash FROM two_factor_auth WHERE user_id = ?1",
+                params![user_id.0 as i64],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_db()
         })
     }
 
-    pub fn set_two_factor_auth(&self, user_id: UserId, password_hash: &str, hint: Option<&str>, recovery_email: Option<&str>) -> Result<()> {
+    pub fn set_two_factor_auth(
+        &self,
+        user_id: UserId,
+        password_hash: &str,
+        hint: Option<&str>,
+        recovery_email: Option<&str>,
+    ) -> Result<()> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_conn(|conn| {
             conn.execute(
@@ -157,12 +212,21 @@ impl ServerDatabase {
 
     pub fn delete_two_factor_auth(&self, user_id: UserId) -> Result<()> {
         self.pool.with_conn(|conn| {
-            conn.execute("DELETE FROM two_factor_auth WHERE user_id = ?1", params![user_id.0 as i64]).map_db()?;
+            conn.execute(
+                "DELETE FROM two_factor_auth WHERE user_id = ?1",
+                params![user_id.0 as i64],
+            )
+            .map_db()?;
             Ok(())
         })
     }
 
-    pub fn create_two_factor_challenge(&self, token: &str, user_id: UserId, expires_at_ms: i64) -> Result<()> {
+    pub fn create_two_factor_challenge(
+        &self,
+        token: &str,
+        user_id: UserId,
+        expires_at_ms: i64,
+    ) -> Result<()> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_conn(|conn| {
             conn.execute(
@@ -183,7 +247,11 @@ impl ServerDatabase {
         })
     }
 
-    pub fn decrement_or_delete_two_factor_challenge(&self, token: &str, delete: bool) -> Result<()> {
+    pub fn decrement_or_delete_two_factor_challenge(
+        &self,
+        token: &str,
+        delete: bool,
+    ) -> Result<()> {
         self.pool.with_conn(|conn| {
             if delete {
                 conn.execute("DELETE FROM two_factor_challenges WHERE challenge_token = ?1", params![token]).map_db()?;
@@ -194,7 +262,13 @@ impl ServerDatabase {
         })
     }
 
-    pub fn save_passkey_challenge(&self, challenge_id: &str, user_id: Option<UserId>, kind: &str, expires_at_ms: i64) -> Result<()> {
+    pub fn save_passkey_challenge(
+        &self,
+        challenge_id: &str,
+        user_id: Option<UserId>,
+        kind: &str,
+        expires_at_ms: i64,
+    ) -> Result<()> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_conn(|conn| {
             conn.execute(
@@ -205,7 +279,10 @@ impl ServerDatabase {
         })
     }
 
-    pub fn consume_passkey_challenge(&self, challenge_id: &str) -> Result<Option<(Option<UserId>, String, i64)>> {
+    pub fn consume_passkey_challenge(
+        &self,
+        challenge_id: &str,
+    ) -> Result<Option<(Option<UserId>, String, i64)>> {
         self.pool.with_transaction(|tx| {
             let row: Option<(Option<i64>, String, i64)> = tx.query_row(
                 "SELECT user_id, kind, expires_at_ms FROM passkey_challenges WHERE challenge_id = ?1",
@@ -232,7 +309,10 @@ impl ServerDatabase {
         })
     }
 
-    pub fn get_passkey_credential(&self, credential_id: &str) -> Result<Option<PasskeyCredentialRecord>> {
+    pub fn get_passkey_credential(
+        &self,
+        credential_id: &str,
+    ) -> Result<Option<PasskeyCredentialRecord>> {
         self.pool.with_reader(|conn| {
             conn.query_row(
                 "SELECT credential_id, user_id, public_key, sign_count, device_name, created_at_ms, last_used_at_ms FROM passkey_credentials WHERE credential_id = ?1",
@@ -260,7 +340,12 @@ impl ServerDatabase {
         })
     }
 
-    pub fn update_passkey_usage(&self, credential_id: &str, sign_count: i64, last_used_at_ms: i64) -> Result<()> {
+    pub fn update_passkey_usage(
+        &self,
+        credential_id: &str,
+        sign_count: i64,
+        last_used_at_ms: i64,
+    ) -> Result<()> {
         self.pool.with_conn(|conn| {
             conn.execute(
                 "UPDATE passkey_credentials SET sign_count = ?2, last_used_at_ms = ?3 WHERE credential_id = ?1",
@@ -272,10 +357,12 @@ impl ServerDatabase {
 
     pub fn delete_passkey_credential(&self, user_id: UserId, credential_id: &str) -> Result<bool> {
         self.pool.with_conn(|conn| {
-            let deleted = conn.execute(
+            let deleted = conn
+                .execute(
                     "DELETE FROM passkey_credentials WHERE credential_id = ?1 AND user_id = ?2",
                     params![credential_id, user_id.0 as i64],
-                ).map_db()?;
+                )
+                .map_db()?;
             Ok(deleted > 0)
         })
     }
@@ -291,7 +378,12 @@ impl ServerDatabase {
         })
     }
 
-    pub fn accept_qr_session(&self, pair_token: &str, user_id: UserId, session_json: Option<&str>) -> Result<bool> {
+    pub fn accept_qr_session(
+        &self,
+        pair_token: &str,
+        user_id: UserId,
+        session_json: Option<&str>,
+    ) -> Result<bool> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_conn(|conn| {
             let changed = conn.execute(
@@ -321,7 +413,11 @@ impl ServerDatabase {
         })
     }
 
-    pub fn attach_qr_session_json_if_empty(&self, pair_token: &str, session_json: &str) -> Result<bool> {
+    pub fn attach_qr_session_json_if_empty(
+        &self,
+        pair_token: &str,
+        session_json: &str,
+    ) -> Result<bool> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_conn(|conn| {
             let changed = conn.execute(
@@ -331,7 +427,6 @@ impl ServerDatabase {
             Ok(changed > 0)
         })
     }
-
 
     pub fn consume_qr_session(&self, pair_token: &str) -> Result<bool> {
         let now_ms = chrono::Utc::now().timestamp_millis();
@@ -344,7 +439,11 @@ impl ServerDatabase {
         })
     }
 
-    pub fn list_user_sessions(&self, user_id: UserId, current_session_id: &str) -> Result<Vec<SessionDto>> {
+    pub fn list_user_sessions(
+        &self,
+        user_id: UserId,
+        current_session_id: &str,
+    ) -> Result<Vec<SessionDto>> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_reader(|conn| {
             let mut stmt = conn.prepare(

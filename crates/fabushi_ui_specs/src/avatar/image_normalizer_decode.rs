@@ -4,11 +4,11 @@
 use std::fmt;
 use std::io::Cursor;
 
+use crate::contracts::limits::AVATAR_IMAGE_LIMITS;
 use base64::Engine as _;
 use image::codecs::gif::GifDecoder;
 use image::codecs::webp::WebPDecoder;
 use image::{AnimationDecoder, ImageFormat, RgbaImage};
-use crate::contracts::limits::AVATAR_IMAGE_LIMITS;
 use serde::{Deserialize, Serialize};
 
 pub const OUTPUT_SIZES: [u32; 4] = [512, 448, 384, 320];
@@ -333,7 +333,9 @@ fn decode_gif_tolerant(bytes: &[u8]) -> Result<DecodedSource, AvatarNormalizeErr
 
     let bg_rgba = gct
         .get(bg_idx)
-        .map_or(image::Rgba([0, 0, 0, 0]), |&[r, g, b]| image::Rgba([r, g, b, 255]));
+        .map_or(image::Rgba([0, 0, 0, 0]), |&[r, g, b]| {
+            image::Rgba([r, g, b, 255])
+        });
     let mut canvas = RgbaImage::from_pixel(screen_w, screen_h, bg_rgba);
     let mut frames = Vec::new();
     let mut gce_delay_ms = 80u32;
@@ -535,4 +537,3 @@ pub(crate) fn decode_source(
         }
     }
 }
-

@@ -14,16 +14,16 @@
 //!    baseline-underlined IME preedit, I-beam pointer cursor, consistent focus colors).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    div, fill, point, px, rgb, size, AnyElement, AnyWindowHandle, App, AppContext, AsyncApp,
-    Bounds, ContentMask, CursorStyle, Element, ElementId, EntityId, GlobalElementId, Hitbox,
-    HitboxBehavior, Hsla, InspectorElementId, IntoElement, LayoutId, ParentElement, Pixels, Rgba,
-    SharedString, Size, Style, Styled, TextRun, UnderlineStyle, Window,
+    AnyElement, AnyWindowHandle, App, AppContext, AsyncApp, Bounds, ContentMask, CursorStyle,
+    Element, ElementId, EntityId, GlobalElementId, Hitbox, HitboxBehavior, Hsla,
+    InspectorElementId, IntoElement, LayoutId, ParentElement, Pixels, Rgba, SharedString, Size,
+    Style, Styled, TextRun, UnderlineStyle, Window, div, fill, point, px, rgb, size,
 };
 use parking_lot::Mutex;
 
@@ -91,8 +91,9 @@ static LAST_CARET_ACTIVITY_MS: AtomicU64 = AtomicU64::new(0);
 static NEXT_BLINK_TICK_GEN: AtomicU64 = AtomicU64::new(1);
 static PENDING_BLINK_TICKS: OnceLock<Mutex<HashMap<(AnyWindowHandle, EntityId), CaretBlinkTick>>> =
     OnceLock::new();
-static IME_ANCHOR_REGISTRY: OnceLock<Mutex<HashMap<(AnyWindowHandle, ImeAnchorKey), PaintedImeAnchor>>> =
-    OnceLock::new();
+static IME_ANCHOR_REGISTRY: OnceLock<
+    Mutex<HashMap<(AnyWindowHandle, ImeAnchorKey), PaintedImeAnchor>>,
+> = OnceLock::new();
 static IME_LATEST_KEY_PER_WINDOW: OnceLock<Mutex<HashMap<AnyWindowHandle, ImeAnchorKey>>> =
     OnceLock::new();
 static ACTIVE_SHELL_IME_PREEDIT: OnceLock<Mutex<Option<(ImeAnchorKey, String)>>> = OnceLock::new();
@@ -559,7 +560,11 @@ impl Element for BlinkingCaretElement {
         if self.preserve_preedit {
             let existing_preedit = IME_ANCHOR_REGISTRY
                 .get()
-                .and_then(|r| r.lock().get(&(window.window_handle(), self.anchor_key)).copied())
+                .and_then(|r| {
+                    r.lock()
+                        .get(&(window.window_handle(), self.anchor_key))
+                        .copied()
+                })
                 .and_then(|a| a.preedit_bounds);
             record_ime_caret_anchor(window, self.anchor_key, caret_anchor, existing_preedit);
         } else {
@@ -683,7 +688,10 @@ impl Element for SingleLineInputElement {
 
         let font = window.text_style().font();
         let font_size = px(self.font_size_px);
-        let line_h = bounds.size.height.max(px((self.font_size_px * 1.42).round().max(18.0)));
+        let line_h = bounds
+            .size
+            .height
+            .max(px((self.font_size_px * 1.42).round().max(18.0)));
         let caret_h = (line_h - px(3.0)).max(px((self.font_size_px + 2.0).max(14.0)));
         let caret_y = bounds.origin.y + (line_h - caret_h) * 0.5;
         let has_preedit = self.focused && !self.preedit.is_empty();
@@ -772,12 +780,10 @@ impl Element for SingleLineInputElement {
             });
         }
 
-        let shaped = window.text_system().shape_line(
-            SharedString::from(full_text),
-            font_size,
-            &runs,
-            None,
-        );
+        let shaped =
+            window
+                .text_system()
+                .shape_line(SharedString::from(full_text), font_size, &runs, None);
         let preedit_start_x = shaped.x_for_index(committed_len);
         let caret_raw_x = shaped.width;
         let max_vis_w = bounds.size.width.max(px(1.0));
@@ -937,12 +943,12 @@ pub fn render_unified_multiline_input(
 
     if is_empty {
         if focused {
-            row = row.child(
-                div()
-                    .mr(px(2.0))
-                    .flex_shrink_0()
-                    .child(blinking_caret(caret_h, colors.caret, anchor_key, false)),
-            );
+            row = row.child(div().mr(px(2.0)).flex_shrink_0().child(blinking_caret(
+                caret_h,
+                colors.caret,
+                anchor_key,
+                false,
+            )));
         }
         row = row.child(
             div()
@@ -982,16 +988,9 @@ pub fn render_unified_multiline_input(
             );
         }
         if focused && !(selected_all && pre.is_none()) {
-            row = row.child(
-                div().ml(px(0.5)).flex_shrink_0().child(
-                    blinking_caret_preserving_preedit(
-                        caret_h,
-                        colors.caret,
-                        anchor_key,
-                        pre.is_some(),
-                    ),
-                ),
-            );
+            row = row.child(div().ml(px(0.5)).flex_shrink_0().child(
+                blinking_caret_preserving_preedit(caret_h, colors.caret, anchor_key, pre.is_some()),
+            ));
         }
     }
     row.into_any_element()

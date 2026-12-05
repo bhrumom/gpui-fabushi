@@ -1238,9 +1238,289 @@ pub fn render_stage_more_menu_overlay<V: 'static>(
     cx: &mut Context<V>,
     on_action: impl Fn(&mut V, TopBarUiAction, &mut Context<V>) + Clone + 'static,
 ) -> AnyElement {
-    let _ = (is_group_chat, can_block_peer, is_muted_chat, is_pinned_chat, is_peer_blocked, message_ttl_seconds, ttl_submenu_open, cx, on_action);
-    div().id("stage-more-menu-overlay").p(px(10.0)).rounded(px(10.0)).bg(rgb(palette.menu_bg)).border_1().border_color(rgb(palette.border_fg))
-        .child(div().text_size(px(12.5)).text_color(rgb(palette.text_primary)).child(tr_str(lang_id, "更多操作", "More actions")))
+    let a_dismiss = on_action.clone();
+    let a_mute = on_action.clone();
+    let a_prof = on_action.clone();
+    let a_srch = on_action.clone();
+    let a_sel = on_action.clone();
+    let a_ttl_toggle = on_action.clone();
+    let a_wall = on_action.clone();
+    let a_pin = on_action.clone();
+    let a_exp = on_action.clone();
+    let a_clr = on_action.clone();
+    let a_blk = on_action.clone();
+    let a_del = on_action.clone();
+
+    let mute_label = if is_muted_chat {
+        tr_str(lang_id, "开启通知", "Unmute notifications")
+    } else {
+        tr_str(lang_id, "静音通知", "Mute notifications")
+    };
+    let profile_label = if is_group_chat {
+        tr_str(lang_id, "查看群组信息", "View group info")
+    } else {
+        tr_str(lang_id, "查看个人资料", "View profile")
+    };
+    let pin_label = if is_pinned_chat {
+        tr_str(lang_id, "取消置顶对话", "Unpin chat")
+    } else {
+        tr_str(lang_id, "置顶对话", "Pin chat")
+    };
+    let block_label = if is_peer_blocked {
+        tr_str(lang_id, "取消屏蔽用户", "Unblock user")
+    } else {
+        tr_str(lang_id, "屏蔽用户", "Block user")
+    };
+    let delete_label = if is_group_chat {
+        tr_str(lang_id, "退出并删除群组", "Leave group")
+    } else {
+        tr_str(lang_id, "删除对话", "Delete chat")
+    };
+    let ttl_badge = format_ttl_badge(message_ttl_seconds, lang_id);
+    let hover_bg = palette.menu_hover_bg;
+    let pal = *palette;
+
+    let ttl_options: [(u32, &'static str, &'static str); 4] = [
+        (0, "关闭", "Off"),
+        (86_400, "1 天", "1d"),
+        (604_800, "1 周", "1w"),
+        (2_592_000, "1 月", "1m"),
+    ];
+
+    let is_apple = pal.is_apple_style();
+    let ob = pal.openbot_palette();
+    let menu_bg: Rgba = if is_apple {
+        ob.bg_surface()
+    } else {
+        rgb(pal.menu_bg).into()
+    };
+    let menu_border: Rgba = if is_apple {
+        ob.border_strong_hairline()
+    } else {
+        rgb(pal.border_fg).into()
+    };
+
+    let mut dropdown = div()
+        .id("topbar-more-dropdown")
+        .absolute()
+        .top(px(if is_apple { 8.0 } else { 50.0 }))
+        .right(px(12.0))
+        .w(px(232.0))
+        .p(px(6.0))
+        .rounded(px(if is_apple { 14.0 } else { 12.0 }))
+        .bg(menu_bg)
+        .border_1()
+        .border_color(menu_border)
+        .occlude()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|_, _, _, cx| {
+                cx.stop_propagation();
+            }),
+        )
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .child(more_menu_item(
+            "tb-menu-mute",
+            if is_muted_chat { IconName::Speaker } else { IconName::Mute },
+            mute_label,
+            false,
+            palette,
+            cx,
+            move |this, cx| a_mute(this, TopBarUiAction::ToggleMuteChat, cx),
+        ))
+        .child(more_menu_item(
+            "tb-menu-profile",
+            IconName::ContactsUsers,
+            profile_label,
+            false,
+            palette,
+            cx,
+            move |this, cx| a_prof(this, TopBarUiAction::ViewProfile, cx),
+        ))
+        .child(more_menu_item(
+            "tb-menu-search",
+            IconName::Search,
+            tr_str(lang_id, "搜索聊天记录", "Search in chat"),
+            false,
+            palette,
+            cx,
+            move |this, cx| a_srch(this, TopBarUiAction::ToggleSearch, cx),
+        ))
+        .child(more_menu_item(
+            "tb-menu-select",
+            IconName::SelectCheck,
+            tr_str(lang_id, "选择消息", "Select messages"),
+            false,
+            palette,
+            cx,
+            move |this, cx| a_sel(this, TopBarUiAction::EnterSelectMode, cx),
+        ))
+        .child(
+            div()
+                .id("tb-menu-ttl")
+                .w_full()
+                .px(px(10.0))
+                .py(px(7.0))
+                .rounded(px(if is_apple { 8.0 } else { 6.0 }))
+                .cursor_pointer()
+                .hover(move |s| s.bg(rgb(hover_bg)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        a_ttl_toggle(this, TopBarUiAction::ToggleTtlSubmenu, cx);
+                    }),
+                )
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(tg_icon(IconName::ClockSending, 15.0, pal.icon_fg))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .text_color(rgb(pal.text_primary))
+                                .child(tr_str(lang_id, "自动删除消息", "Auto-delete").to_string()),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if is_apple { ob.text_muted() } else { rgb(pal.accent).into() })
+                        .child(ttl_badge),
+                ),
+        )
+        .when(ttl_submenu_open, |el| {
+            el.child(
+                div()
+                    .w_full()
+                    .px(px(6.0))
+                    .py(px(4.0))
+                    .rounded(px(8.0))
+                    .bg(if is_apple { ob.bg_canvas() } else { rgb(pal.input_bg).into() })
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .children(ttl_options.into_iter().map(|(secs, zh_lbl, en_lbl)| {
+                        let is_sel = message_ttl_seconds == secs;
+                        let a_set = on_action.clone();
+                        let lbl = tr_str(lang_id, zh_lbl, en_lbl).to_string();
+                        div()
+                            .cursor_pointer()
+                            .flex_1()
+                            .py(px(4.0))
+                            .rounded(px(6.0))
+                            .bg(if is_sel {
+                                if is_apple { ob.surface_light() } else { rgb(pal.accent).into() }
+                            } else if is_apple {
+                                ob.bg_control()
+                            } else {
+                                rgb(pal.card_bg).into()
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if is_sel {
+                                if is_apple { ob.text_on_light() } else { rgb(pal.active_button_fg).into() }
+                            } else {
+                                rgb(pal.text_primary).into()
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    a_set(this, TopBarUiAction::SetMessageTtl(secs), cx);
+                                }),
+                            )
+                            .child(lbl)
+                    })),
+            )
+        })
+        .child(more_menu_item(
+            "tb-menu-wallpaper",
+            IconName::SunDay,
+            tr_str(lang_id, "更换聊天背景", "Change wallpaper"),
+            false,
+            palette,
+            cx,
+            move |this, cx| a_wall(this, TopBarUiAction::ChangeWallpaper, cx),
+        ))
+        .child(more_menu_item(
+            "tb-menu-pin-chat",
+            IconName::Pin,
+            pin_label,
+            false,
+            palette,
+            cx,
+            move |this, cx| a_pin(this, TopBarUiAction::TogglePinChat, cx),
+        ))
+        .child(more_menu_item(
+            "tb-menu-export",
+            IconName::FileDoc,
+            tr_str(lang_id, "导出聊天记录", "Export chat history"),
+            false,
+            palette,
+            cx,
+            move |this, cx| a_exp(this, TopBarUiAction::ExportChat, cx),
+        ))
+        .child(div().h(px(1.0)).my(px(3.0)).bg(menu_border))
+        .child(more_menu_item(
+            "tb-menu-clear",
+            IconName::Edit,
+            tr_str(lang_id, "清空聊天记录", "Clear history"),
+            false,
+            palette,
+            cx,
+            move |this, cx| a_clr(this, TopBarUiAction::ClearHistory, cx),
+        ))
+        .when(can_block_peer, |el| {
+            el.child(more_menu_item(
+                "tb-menu-block",
+                IconName::Lock,
+                block_label,
+                !is_peer_blocked,
+                palette,
+                cx,
+                move |this, cx| a_blk(this, TopBarUiAction::ToggleBlockPeer, cx),
+            ))
+        })
+        .child(more_menu_item(
+            "tb-menu-delete-chat",
+            IconName::DeleteTrash,
+            delete_label,
+            true,
+            palette,
+            cx,
+            move |this, cx| a_del(this, TopBarUiAction::DeleteOrLeaveChat, cx),
+        ));
+    dropdown = if is_apple {
+        dropdown.shadow(pal.popover_shadows())
+    } else {
+        dropdown.shadow_xl()
+    };
+
+    div()
+        .id("topbar-more-backdrop")
+        .absolute()
+        .inset_0()
+        .occlude()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                a_dismiss(this, TopBarUiAction::DismissTopMoreMenu, cx);
+            }),
+        )
+        .child(deferred(dropdown).with_priority(40))
         .into_any_element()
 }
 
@@ -1802,9 +2082,892 @@ pub fn render_openbot_conversation_header<V: 'static>(
     cx: &mut Context<V>,
     on_action: impl Fn(&mut V, TopBarUiAction, &mut Context<V>) + Clone + 'static,
 ) -> AnyElement {
-    let _ = (lang_id, cx, on_action);
-    div().id("openbot-conversation-header").w_full().h(px(48.0)).px(px(14.0)).flex().items_center().justify_between().border_b_1().border_color(rgb(palette.border_fg))
-        .child(div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(palette.text_primary)).child(props.title.to_string()))
+    let layout = compute_openbot_header_layout(props, palette);
+    let ob = palette.openbot_palette();
+    let is_dark = palette.mode.is_dark();
+    let has_chat = props.chat_id.is_some();
+    let is_bot = props.is_bot_chat || props.active_fabushi_bot.is_some();
+    let is_group = props.is_group_chat;
+    let is_human_dm = has_chat && !is_bot && !is_group;
+    let frame_bg = if props.external_hosted {
+        ob.bg_frame()
+    } else {
+        ob.bg_canvas()
+    };
+    let canvas_bg = ob.bg_canvas();
+    let tab_border = ob.border_hairline();
+
+    if !has_chat {
+        return div()
+            .id("openbot-conversation-header")
+            .h(px(layout.height_px))
+            .w_full()
+            .flex_shrink_0()
+            .bg(frame_bg)
+            .when(!props.external_hosted, |el| {
+                el.border_b_1().border_color(tab_border)
+            })
+            .window_control_area(WindowControlArea::Drag)
+            .into_any_element();
+    }
+
+    if props.external_hosted {
+        let mut right_actions = div()
+            .id("conversation-header-actions")
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(4.0));
+        if props.pinned_count > 0 || props.pinned_popover_open {
+            let a_pin = on_action.clone();
+            let pin_hover = ob.hover();
+            let pin_active_bg = ob.bg_control_active();
+            right_actions = right_actions.child(
+                div()
+                    .id("hdr-pinned-btn")
+                    .relative()
+                    .w(px(28.0))
+                    .h(px(28.0))
+                    .flex_shrink_0()
+                    .rounded(px(6.0))
+                    .when(props.pinned_popover_open, |el| el.bg(pin_active_bg))
+                    .hover(move |s| s.bg(pin_hover))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            a_pin(this, TopBarUiAction::TogglePinnedMessagesPopover, cx);
+                        }),
+                    )
+                    .child(openbot_stage_icon(
+                        OpenBotStageIcon::Pin,
+                        14.0,
+                        if props.pinned_popover_open || props.pinned_count > 0 {
+                            ob.text_primary()
+                        } else {
+                            ob.text_muted()
+                        },
+                    ))
+                    .when(props.pinned_count > 0, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .top(px(4.0))
+                                .right(px(4.0))
+                                .w(px(5.0))
+                                .h(px(5.0))
+                                .rounded_full()
+                                .bg(ob.accent()),
+                        )
+                    }),
+            );
+        }
+        let a_search = on_action.clone();
+        right_actions = right_actions.child(openbot_header_icon_btn(
+            "tb-search",
+            OpenBotStageIcon::Search,
+            props.search_open,
+            palette,
+            cx,
+            move |this, cx| a_search(this, TopBarUiAction::ToggleSearch, cx),
+        ));
+        let a_more = on_action.clone();
+        right_actions = right_actions.child(openbot_header_icon_btn(
+            "tb-more",
+            OpenBotStageIcon::MoreHorizontal,
+            props.more_menu_open,
+            palette,
+            cx,
+            move |this, cx| a_more(this, TopBarUiAction::ToggleTopMoreMenu, cx),
+        ));
+        if !props.right_panel_slot_open {
+            let a_side = on_action.clone();
+            right_actions = right_actions
+                .child(
+                    div()
+                        .w(px(1.0))
+                        .h(px(18.0))
+                        .mx(px(2.0))
+                        .bg(ob.border_hairline()),
+                )
+                .child(openbot_header_icon_btn(
+                    "hdr-side-panel-toggle",
+                    OpenBotStageIcon::PanelRight,
+                    props.side_panel_open,
+                    palette,
+                    cx,
+                    move |this, cx| a_side(this, TopBarUiAction::ToggleSidePanel, cx),
+                ));
+        }
+
+        return div()
+            .id("openbot-conversation-header")
+            .h(px(layout.height_px))
+            .w_full()
+            .flex_shrink_0()
+            .overflow_hidden()
+            .px(px(8.0))
+            .bg(frame_bg)
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag),
+            )
+            .child(right_actions)
+            .into_any_element();
+    }
+
+    let (mood, activity) = activity_str_to_openbot_mood(props.bot_activity_state);
+    let sub_lower = props.subtitle.to_ascii_lowercase();
+    let is_online = sub_lower == "online" || props.subtitle == "在线";
+    let show_subtitle = layout.title_subtitle_visible;
+    let main_tab_active = props.active_thread_id.is_none();
+
+    let chat_id_val = props.chat_id.unwrap_or(0);
+    let header_hover_key = format!("stage-header:{chat_id_val}");
+    let avatar_el: AnyElement = if is_group {
+        let (members, agents) = build_channel_avatar_inputs(
+            chat_id_val,
+            props.group_member_tiles,
+            props.group_member_briefs,
+        );
+        let img_url = props.avatar_url.filter(|u| !u.trim().is_empty());
+        let size = if img_url.is_some() { 20.0 } else { 18.0 };
+        crate::components::avatar::render_channel_avatar_with_hover(
+            &members,
+            &agents,
+            ChannelAvatarLayout::Row,
+            None,
+            img_url,
+            false,
+            size,
+            None,
+            is_dark,
+            0.0,
+            Some(&header_hover_key),
+        )
+        .into_any_element()
+    } else if is_bot {
+        let fallback_seed = format!("bot_{}_{}", chat_id_val, props.title);
+        super::openbot_stage_chrome::render_fabushi_plush_avatar_interactive(
+            format!("stage-header-bot:{chat_id_val}"),
+            Some(&header_hover_key),
+            props.active_fabushi_bot,
+            &fallback_seed,
+            18.0,
+            mood,
+            activity,
+            false,
+            crate::components::bloub_avatar::AvatarMotionMode::Hover,
+            false,
+            is_dark,
+        )
+        .into_any_element()
+    } else {
+        let pid = chat_id_val as i64;
+        let (grad_top, grad_bot) = palette.peer_avatar_gradient(pid);
+        let img_src = props.avatar_url.and_then(|u| resolve_image_source(u, None));
+        div()
+            .relative()
+            .w(px(20.0))
+            .h(px(20.0))
+            .flex_shrink_0()
+            .child(
+                div()
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .rounded_full()
+                    .overflow_hidden()
+                    .bg(linear_gradient(
+                        180.0,
+                        linear_color_stop(rgb(grad_top), 0.0),
+                        linear_color_stop(rgb(grad_bot), 1.0),
+                    ))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when_some(img_src, |el, src| {
+                        el.child(img(src).size_full().object_fit(ObjectFit::Cover))
+                    })
+                    .when(props.avatar_url.map_or(true, |u| u.trim().is_empty()), |el| {
+                        el.text_size(px(9.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(0xFFFFFF))
+                            .child(props.initials.to_string())
+                    }),
+            )
+            .when(is_online, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .bottom(px(-0.5))
+                        .right(px(-0.5))
+                        .w(px(crate::views::conversation_stage::DIRECT_DM_ONLINE_DOT_PX))
+                        .h(px(crate::views::conversation_stage::DIRECT_DM_ONLINE_DOT_PX))
+                        .rounded_full()
+                        .bg(ob.success())
+                        .border_1()
+                        .border_color(canvas_bg),
+                )
+            })
+            .into_any_element()
+    };
+
+    let a_title = on_action.clone();
+    let title_click_action = match layout.title_click_target_pane {
+        "main_chat" => TopBarUiAction::SelectThread(None),
+        "assistant_settings" => TopBarUiAction::OpenAssistantSettings,
+        "channel_settings" => TopBarUiAction::OpenChannelSettings,
+        _ => TopBarUiAction::OpenContactProfile,
+    };
+    let hover_bg = ob.hover();
+    let title_inner = div()
+        .id("topbar-peer-header")
+        .relative()
+        .h(px(layout.title_btn_height_px))
+        .max_w(px(340.0))
+        .px(px(10.0))
+        .when(!layout.title_disabled, |el| el.cursor_pointer())
+        .flex()
+        .items_center()
+        .gap(px(7.0))
+        .when(layout.tab_shape_visible && main_tab_active, |el| {
+            el.rounded_tl(px(layout.tab_fillet_radius_px))
+                .rounded_tr(px(layout.tab_fillet_radius_px))
+                .bg(canvas_bg)
+                .border_t_1()
+                .border_l_1()
+                .border_r_1()
+                .border_color(tab_border)
+                // 2px bottom seam bridge covers workspace-card top border seamlessly
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(0.0))
+                        .right(px(0.0))
+                        .bottom(px(-1.5))
+                        .h(px(2.5))
+                        .bg(canvas_bg),
+                )
+        })
+        .when(!layout.tab_shape_visible || !main_tab_active, |el| {
+            el.mb(px(4.0))
+                .rounded(px(6.0))
+                .when(!layout.title_disabled, |s| s.hover(move |h| h.bg(hover_bg)))
+        })
+        .on_hover(cx.listener(move |_this, hovered: &bool, _w, cx| {
+            if crate::components::bloub_avatar::set_live_avatar_group_hover(
+                &header_hover_key,
+                *hovered,
+            ) {
+                cx.notify();
+            }
+        }))
+        .when(!layout.title_disabled, |el| {
+            el.on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    a_title(this, title_click_action.clone(), cx);
+                }),
+            )
+        })
+        .child(avatar_el)
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_size(px(14.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(ob.text_primary())
+                .child(props.title.to_string()),
+        )
+        .when(show_subtitle, |el| {
+            el.child(
+                div()
+                    .flex_shrink_0()
+                    .max_w(px(120.0))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_size(px(12.0))
+                    .text_color(ob.text_muted())
+                    .child(format!("· {}", props.subtitle)),
+            )
+        })
+        .when(layout.isolation_lock_visible, |el| {
+            el.child(openbot_stage_icon(OpenBotStageIcon::Lock, 12.0, ob.text_muted()))
+        })
+        .when(props.message_ttl_seconds > 0, |el| {
+            el.child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(5.0))
+                    .py(px(1.0))
+                    .rounded_full()
+                    .bg(ob.bg_control_active())
+                    .text_size(px(10.5))
+                    .text_color(ob.text_muted())
+                    .child(format_ttl_badge(props.message_ttl_seconds, lang_id)),
+            )
+        });
+
+    let title_tab = if layout.tab_shape_visible && main_tab_active {
+        div()
+            .flex()
+            .items_end()
+            .h_full()
+            .child(render_tab_concave_fillet(
+                true,
+                layout.tab_fillet_radius_px,
+                canvas_bg,
+                tab_border,
+            ))
+            .child(title_inner)
+            .child(render_tab_concave_fillet(
+                false,
+                layout.tab_fillet_radius_px,
+                canvas_bg,
+                tab_border,
+            ))
+            .into_any_element()
+    } else {
+        div().flex().items_end().h_full().child(title_inner).into_any_element()
+    };
+
+    let mut heading_group = div()
+        .id("conversation-heading-group")
+        .flex()
+        .items_end()
+        .h_full()
+        .gap(px(2.0))
+        .min_w(px(0.0))
+        .child(title_tab);
+
+    if layout.new_thread_btn_visible {
+        let total_tabs = props.thread_tabs.len();
+        for (tab_idx, (tid, tlabel)) in props.thread_tabs.iter().enumerate() {
+            let is_sel = props.active_thread_id == Some(tid.as_str());
+            let is_menu_open = props.thread_tab_menu_id == Some(tid.as_str());
+            let has_others = total_tabs > 1;
+            let has_right = tab_idx + 1 < total_tabs;
+            let tid_sel = tid.clone();
+            let tid_mid = tid.clone();
+            let tid_rclick = tid.clone();
+            let tid_close = tid.clone();
+            let tid_menu_close = tid.clone();
+            let tid_menu_others = tid.clone();
+            let tid_menu_right = tid.clone();
+            let tid_menu_del = tid.clone();
+            let a_sel = on_action.clone();
+            let a_mid = on_action.clone();
+            let a_rclick = on_action.clone();
+            let a_close = on_action.clone();
+            let a_m_close = on_action.clone();
+            let a_m_others = on_action.clone();
+            let a_m_right = on_action.clone();
+            let a_m_del = on_action.clone();
+            let tab_hover = ob.hover();
+            let close_hover = ob.bg_control_hover();
+            let surface_bg = ob.bg_surface();
+            let border_strong = ob.border_strong_hairline();
+            let danger_col = ob.danger();
+            let menu_hover = ob.bg_control_hover();
+            let text_pri = ob.text_primary();
+            let text_mut = ob.text_muted();
+            let tab_el = div()
+                .id(SharedString::from(format!("hdr-thread-tab-{}", tid)))
+                .relative()
+                .h(px(if is_sel && layout.tab_shape_visible { 32.0 } else { 28.0 }))
+                .max_w(px(164.0))
+                .pl(px(9.0))
+                .pr(px(5.0))
+                .when(!is_sel || !layout.tab_shape_visible, |el| {
+                    el.mb(px(4.0)).rounded(px(6.0)).hover(move |s| s.bg(tab_hover))
+                })
+                .when(is_sel && layout.tab_shape_visible, |el| {
+                    el.rounded_tl(px(8.0))
+                        .rounded_tr(px(8.0))
+                        .bg(canvas_bg)
+                        .border_t_1()
+                        .border_l_1()
+                        .border_r_1()
+                        .border_color(tab_border)
+                })
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        a_sel(this, TopBarUiAction::SelectThread(Some(tid_sel.clone())), cx);
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        a_mid(this, TopBarUiAction::DeleteThread(tid_mid.clone()), cx);
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        let next = if is_menu_open {
+                            None
+                        } else {
+                            Some(tid_rclick.clone())
+                        };
+                        a_rclick(this, TopBarUiAction::ToggleThreadTabMenu(next), cx);
+                    }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(12.5))
+                        .text_color(if is_sel { text_pri } else { text_mut })
+                        .child(tlabel.clone()),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("hdr-thread-tab-close-{}", tid)))
+                        .flex_shrink_0()
+                        .w(px(16.0))
+                        .h(px(16.0))
+                        .rounded(px(4.0))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .hover(move |s| s.bg(close_hover))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                a_close(this, TopBarUiAction::DeleteThread(tid_close.clone()), cx);
+                            }),
+                        )
+                        .child(openbot_stage_icon(
+                            OpenBotStageIcon::Close,
+                            11.0,
+                            if is_sel { text_pri } else { text_mut },
+                        )),
+                )
+                .when(is_menu_open, |el| {
+                    el.child(
+                        deferred(
+                            div()
+                                .id(SharedString::from(format!("hdr-thread-tab-menu-{}", tid)))
+                                .absolute()
+                                .top(px(34.0))
+                                .left(px(0.0))
+                                .w(px(172.0))
+                                .p(px(4.0))
+                                .rounded(px(10.0))
+                                .bg(surface_bg)
+                                .border_1()
+                                .border_color(border_strong)
+                                .shadow(palette.popover_shadows())
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("hdr-thread-menu-close-{}", tid)))
+                                        .cursor_pointer()
+                                        .px(px(8.0))
+                                        .py(px(6.0))
+                                        .rounded(px(6.0))
+                                        .hover(move |s| s.bg(menu_hover))
+                                        .text_size(px(12.5))
+                                        .text_color(text_pri)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                a_m_close(
+                                                    this,
+                                                    TopBarUiAction::DeleteThread(tid_menu_close.clone()),
+                                                    cx,
+                                                );
+                                            }),
+                                        )
+                                        .child(tr_str(lang_id, "关闭标签页", "Close tab")),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("hdr-thread-menu-others-{}", tid)))
+                                        .when(has_others, |r| {
+                                            r.cursor_pointer()
+                                                .hover(move |s| s.bg(menu_hover))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        a_m_others(
+                                                            this,
+                                                            TopBarUiAction::CloseOtherThreads(
+                                                                tid_menu_others.clone(),
+                                                            ),
+                                                            cx,
+                                                        );
+                                                    }),
+                                                )
+                                        })
+                                        .px(px(8.0))
+                                        .py(px(6.0))
+                                        .rounded(px(6.0))
+                                        .text_size(px(12.5))
+                                        .text_color(if has_others { text_pri } else { text_mut })
+                                        .child(tr_str(lang_id, "关闭其他标签页", "Close other tabs")),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("hdr-thread-menu-right-{}", tid)))
+                                        .when(has_right, |r| {
+                                            r.cursor_pointer()
+                                                .hover(move |s| s.bg(menu_hover))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        a_m_right(
+                                                            this,
+                                                            TopBarUiAction::CloseThreadsToRight(
+                                                                tid_menu_right.clone(),
+                                                            ),
+                                                            cx,
+                                                        );
+                                                    }),
+                                                )
+                                        })
+                                        .px(px(8.0))
+                                        .py(px(6.0))
+                                        .rounded(px(6.0))
+                                        .text_size(px(12.5))
+                                        .text_color(if has_right { text_pri } else { text_mut })
+                                        .child(tr_str(lang_id, "关闭右侧标签页", "Close tabs to the right")),
+                                )
+                                .child(div().h(px(1.0)).mx(px(4.0)).my(px(2.0)).bg(border_strong))
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("hdr-thread-menu-delete-{}", tid)))
+                                        .cursor_pointer()
+                                        .px(px(8.0))
+                                        .py(px(6.0))
+                                        .rounded(px(6.0))
+                                        .hover(move |s| s.bg(menu_hover))
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(danger_col)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                a_m_del(
+                                                    this,
+                                                    TopBarUiAction::DeleteThread(tid_menu_del.clone()),
+                                                    cx,
+                                                );
+                                            }),
+                                        )
+                                        .child(tr_str(lang_id, "删除对话", "Delete conversation")),
+                                ),
+                        )
+                        .with_priority(60),
+                    )
+                });
+            heading_group = heading_group.child(tab_el);
+        }
+        let a_new_thread = on_action.clone();
+        heading_group = heading_group.child(
+            div()
+                .mb(px(4.0))
+                .child(openbot_header_icon_btn(
+                    "hdr-new-thread-btn",
+                    OpenBotStageIcon::Plus,
+                    false,
+                    palette,
+                    cx,
+                    move |this, cx| a_new_thread(this, TopBarUiAction::NewThread, cx),
+                )),
+        );
+    }
+
+    let mut right_actions = div()
+        .id("conversation-header-actions")
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(px(4.0));
+
+    if layout.model_picker_visible {
+        let raw_model = props.active_model_label.trim();
+        let model_lbl = if !raw_model.is_empty() {
+            format_model_display_label(raw_model)
+        } else if !props.provider_connected {
+            tr_str(lang_id, "未配置模型", "No model").to_string()
+        } else {
+            tr_str(lang_id, "跟随设置", "Settings").to_string()
+        };
+        let provider_icon_key = infer_provider_icon_key_from_model(raw_model);
+        let show_model_text = layout.model_picker_fit_mode != HeaderModelPickerFitMode::Icon;
+        let formatted_effort = format_thinking_effort_pill(props.active_thinking_effort, lang_id);
+        let show_effort = formatted_effort.is_some()
+            && layout.model_picker_fit_mode == HeaderModelPickerFitMode::Full;
+        let effort_display = openbot_effort_label(props.active_thinking_effort, lang_id);
+        let a_model = on_action.clone();
+        let a_model_cfg = on_action.clone();
+        let pill_bg = if props.model_picker_open {
+            ob.bg_control_active()
+        } else {
+            ob.bg_surface()
+        };
+        let pill_hover = ob.bg_control_hover();
+        let pending_badge = props.pending_model_badge.map(str::to_string);
+        right_actions = right_actions.child(
+            div()
+                .id("hdr-model-picker-btn")
+                .h(px(layout.model_picker_height_px))
+                .px(px(8.0))
+                .rounded_full()
+                .bg(pill_bg)
+                .border_1()
+                .border_color(ob.border_hairline())
+                .opacity(layout.model_picker_opacity)
+                .when(!layout.model_picker_disabled, |el| {
+                    el.hover(move |s| s.bg(pill_hover))
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                a_model(this, TopBarUiAction::ToggleModelPicker, cx);
+                            }),
+                        )
+                })
+                .when(layout.model_picker_disabled, |el| {
+                    el.hover(move |s| s.bg(pill_hover))
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                a_model_cfg(this, TopBarUiAction::OpenAiProvidersSettings, cx);
+                            }),
+                        )
+                })
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .child(render_provider_icon(
+                    provider_icon_key,
+                    14.0,
+                    if layout.model_picker_disabled {
+                        ob.text_dim()
+                    } else {
+                        ob.text_primary()
+                    },
+                    !layout.model_picker_disabled,
+                ))
+                .when(show_model_text, |el| {
+                    el.child(
+                        div()
+                            .max_w(px(160.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ob.text_primary())
+                            .child(model_lbl),
+                    )
+                })
+                .when(show_effort, |el| {
+                    el.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(11.5))
+                            .text_color(ob.text_muted())
+                            .child(format!("· {effort_display}")),
+                    )
+                })
+                .when(layout.pending_badge_visible, |el| {
+                    el.when_some(pending_badge, |row, badge| {
+                        row.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .rounded_full()
+                                .bg(ob.bg_control_active())
+                                .text_size(px(10.5))
+                                .text_color(ob.text_secondary())
+                                .child(badge),
+                        )
+                    })
+                })
+                .child(openbot_stage_icon(
+                    if props.model_picker_open {
+                        OpenBotStageIcon::ChevronUp
+                    } else {
+                        OpenBotStageIcon::ChevronDown
+                    },
+                    12.0,
+                    ob.text_muted(),
+                )),
+        );
+    } else if is_human_dm && props.available_width_px >= 520.0 {
+        right_actions = right_actions.child(
+            div()
+                .h(px(24.0))
+                .px(px(7.0))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .child(openbot_stage_icon(OpenBotStageIcon::Lock, 11.5, ob.text_dim()))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(ob.text_dim())
+                        .child(tr_str(lang_id, "私密", "Private")),
+                ),
+        );
+    }
+
+    let a_pin = on_action.clone();
+    let pin_hover = ob.hover();
+    let pin_active_bg = ob.bg_control_active();
+    right_actions = right_actions.child(
+        div()
+            .id("hdr-pinned-btn")
+            .relative()
+            .w(px(28.0))
+            .h(px(28.0))
+            .flex_shrink_0()
+            .rounded(px(6.0))
+            .when(props.pinned_popover_open, |el| el.bg(pin_active_bg))
+            .hover(move |s| s.bg(pin_hover))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    a_pin(this, TopBarUiAction::TogglePinnedMessagesPopover, cx);
+                }),
+            )
+            .child(openbot_stage_icon(
+                OpenBotStageIcon::Pin,
+                14.5,
+                if props.pinned_popover_open || props.pinned_count > 0 {
+                    ob.text_primary()
+                } else {
+                    ob.text_muted()
+                },
+            ))
+            .when(props.pinned_count > 0, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top(px(4.0))
+                        .right(px(4.0))
+                        .w(px(5.0))
+                        .h(px(5.0))
+                        .rounded_full()
+                        .bg(ob.text_primary()),
+                )
+            }),
+    );
+
+    let a_search = on_action.clone();
+    right_actions = right_actions.child(openbot_header_icon_btn(
+        "tb-search",
+        OpenBotStageIcon::Search,
+        props.search_open,
+        palette,
+        cx,
+        move |this, cx| a_search(this, TopBarUiAction::ToggleSearch, cx),
+    ));
+
+    let a_more = on_action.clone();
+    right_actions = right_actions.child(openbot_header_icon_btn(
+        "tb-more",
+        OpenBotStageIcon::MoreHorizontal,
+        props.more_menu_open,
+        palette,
+        cx,
+        move |this, cx| a_more(this, TopBarUiAction::ToggleTopMoreMenu, cx),
+    ));
+
+    if !props.right_panel_slot_open {
+        let a_side = on_action.clone();
+        right_actions = right_actions
+            .child(
+                div()
+                    .w(px(1.0))
+                    .h(px(20.0))
+                    .mx(px(2.0))
+                    .bg(ob.border_hairline()),
+            )
+            .child(openbot_header_icon_btn(
+                "hdr-side-panel-toggle",
+                OpenBotStageIcon::PanelRight,
+                props.side_panel_open,
+                palette,
+                cx,
+                move |this, cx| a_side(this, TopBarUiAction::ToggleSidePanel, cx),
+            ));
+    }
+
+    div()
+        .id("openbot-conversation-header")
+        .h(px(layout.height_px))
+        .w_full()
+        .flex_shrink_0()
+        .when(!layout.wrapped_to_multiline, |el| el.overflow_hidden())
+        .px(px(8.0))
+        .when(props.sidebar_closed && !props.external_hosted, |el| {
+            el.pl(px(layout.header_rect.x.max(8.0)))
+        })
+        .bg(frame_bg)
+        .when(!props.external_hosted, |el| {
+            el.border_b_1().border_color(tab_border)
+        })
+        .flex()
+        .items_center()
+        .gap(px(if layout.actions_clipped { 2.0 } else { 6.0 }))
+        .child(heading_group)
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(if layout.actions_clipped { 4.0 } else { 16.0 }))
+                .h_full()
+                .window_control_area(WindowControlArea::Drag),
+        )
+        .child(right_actions)
         .into_any_element()
 }
 
@@ -1851,9 +3014,172 @@ pub fn render_openbot_pinned_messages_popover<V: 'static>(
     cx: &mut Context<V>,
     on_action: impl Fn(&mut V, TopBarUiAction, &mut Context<V>) + Clone + 'static,
 ) -> AnyElement {
-    let _ = (cx, on_action);
-    div().id("openbot-pinned-messages-popover").p(px(12.0)).rounded(px(10.0)).bg(rgb(palette.modal_bg)).border_1().border_color(rgb(palette.border_fg))
-        .child(div().text_size(px(12.5)).text_color(rgb(palette.text_primary)).child(format!("{} ({})", tr_str(lang_id, "置顶消息", "Pinned Messages"), entries.len())))
+    let ob = palette.openbot_palette();
+    let a_dismiss = on_action.clone();
+    let hover_bg = ob.hover();
+
+    let mut card = div()
+        .id("openbot-pinned-messages-popover")
+        .absolute()
+        .top(px(8.0))
+        .right(px(48.0))
+        .w(px(360.0))
+        .max_w(px(OPENBOT_HEADER_PINNED_POPOVER_MAX_WIDTH_PX))
+        .max_h(px(340.0))
+        .rounded(px(14.0))
+        .bg(ob.bg_surface())
+        .border_1()
+        .border_color(ob.border_strong_hairline())
+        .shadow(palette.popover_shadows())
+        .occlude()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .px(px(12.0))
+                .py(px(10.0))
+                .border_b_1()
+                .border_color(ob.border_hairline())
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(openbot_stage_icon(OpenBotStageIcon::Pin, 14.0, ob.text_muted()))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ob.text_primary())
+                                .child(format!(
+                                    "{} ({})",
+                                    tr_str(lang_id, "置顶消息", "Pinned messages"),
+                                    entries.len()
+                                )),
+                        ),
+                ),
+        );
+
+    if entries.is_empty() {
+        card = card.child(
+            div()
+                .px(px(16.0))
+                .py(px(24.0))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(6.0))
+                .child(openbot_stage_icon(OpenBotStageIcon::Pin, 20.0, ob.text_dim()))
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .text_color(ob.text_muted())
+                        .child(tr_str(lang_id, "暂无置顶消息", "No pinned messages yet")),
+                ),
+        );
+    } else {
+        let mut list = div()
+            .id("openbot-pinned-popover-scroll")
+            .flex_1()
+            .max_h(px(280.0))
+            .overflow_y_scroll()
+            .p(px(6.0))
+            .flex()
+            .flex_col()
+            .gap(px(2.0));
+        for (msg_id, sender, snippet) in entries {
+            let id = *msg_id;
+            let a_jump = on_action.clone();
+            let a_unpin = on_action.clone();
+            let unpin_hover = ob.bg_control_active();
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("pinned-pop-row-{}", id)))
+                    .w_full()
+                    .px(px(8.0))
+                    .py(px(7.0))
+                    .rounded(px(8.0))
+                    .hover(move |s| s.bg(hover_bg))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            a_jump(this, TopBarUiAction::JumpPinnedMessage(id), cx);
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(ob.text_primary())
+                                    .child(sender.clone()),
+                            )
+                            .child(
+                                div()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(12.5))
+                                    .text_color(ob.text_muted())
+                                    .child(snippet.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("pinned-pop-unpin-{}", id)))
+                            .w(px(24.0))
+                            .h(px(24.0))
+                            .flex_shrink_0()
+                            .rounded(px(6.0))
+                            .hover(move |s| s.bg(unpin_hover))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    a_unpin(this, TopBarUiAction::UnpinMessage(id), cx);
+                                }),
+                            )
+                            .child(openbot_stage_icon(OpenBotStageIcon::Close, 12.0, ob.text_muted())),
+                    ),
+            );
+        }
+        card = card.child(list);
+    }
+
+    div()
+        .id("openbot-pinned-popover-backdrop")
+        .absolute()
+        .inset_0()
+        .occlude()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                a_dismiss(this, TopBarUiAction::TogglePinnedMessagesPopover, cx);
+            }),
+        )
+        .child(deferred(card).with_priority(42))
         .into_any_element()
 }
 
@@ -2483,10 +3809,411 @@ pub fn render_side_chats_popover<V: 'static>(
     cx: &mut Context<V>,
     on_action: impl Fn(&mut V, TopBarUiAction, &mut Context<V>) + Clone + 'static,
 ) -> AnyElement {
-    let _ = (active_thread_id, draft_side_chat, collapsed, search_query, search_focused, pinned_open, top_y, cx, on_action);
-    div().id("stage-side-chats-popover").p(px(12.0)).rounded(px(10.0)).bg(rgb(palette.modal_bg)).border_1().border_color(rgb(palette.border_fg))
-        .child(div().text_size(px(12.5)).text_color(rgb(palette.text_primary)).child(format!("{} ({})", tr_str(lang_id, "分支对话", "Side Chats"), thread_tabs.len())))
-        .into_any_element()
+    let ob = palette.openbot_palette();
+    let a_dismiss = on_action.clone();
+    let a_close = on_action.clone();
+    let a_search_focus = on_action.clone();
+    let a_search_clear = on_action.clone();
+    let a_main = on_action.clone();
+    let a_toggle_sec = on_action.clone();
+    let a_new = on_action.clone();
+    let a_hover_pop = on_action.clone();
+
+    let hover_bg = ob.hover();
+    let active_bg = ob.bg_control_active();
+    let control_hover = ob.bg_control_hover();
+    let main_selected = active_thread_id.is_none() && !draft_side_chat;
+    let q_lower = search_query.trim().to_ascii_lowercase();
+    let filtered: Vec<&(String, String)> = thread_tabs
+        .iter()
+        .filter(|(_, lbl)| q_lower.is_empty() || lbl.to_ascii_lowercase().contains(&q_lower))
+        .collect();
+
+    let mut list_col = div()
+        .id("side-chats-popover-list")
+        .flex_1()
+        .min_h(px(0.0))
+        .max_h(px(340.0))
+        .overflow_y_scroll()
+        .px(px(8.0))
+        .pb(px(10.0))
+        .flex()
+        .flex_col()
+        .gap(px(2.0));
+
+    // Main chat item ("主聊天")
+    list_col = list_col.child(
+        div()
+            .id("side-chats-main-row")
+            .cursor_pointer()
+            .w_full()
+            .h(px(36.0))
+            .px(px(12.0))
+            .rounded(px(10.0))
+            .bg(if main_selected { active_bg } else { Rgba::default() })
+            .hover(move |s| s.bg(if main_selected { active_bg } else { hover_bg }))
+            .flex()
+            .items_center()
+            .justify_between()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    a_main(this, TopBarUiAction::SelectThread(None), cx);
+                }),
+            )
+            .child(
+                div()
+                    .text_size(px(13.5))
+                    .font_weight(if main_selected {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(ob.text_primary())
+                    .child(tr_str(lang_id, "主聊天", "Main chat")),
+            )
+            .when(main_selected, |row| {
+                row.child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(rgb(0x0A84FF)))
+            }),
+    );
+
+    // Side chats header ("旁聊 v" + "+")
+    list_col = list_col.child(
+        div()
+            .w_full()
+            .mt(px(8.0))
+            .mb(px(2.0))
+            .px(px(10.0))
+            .h(px(28.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .id("side-chats-section-toggle")
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            a_toggle_sec(this, TopBarUiAction::ToggleSideChatsSection, cx);
+                        }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ob.text_muted())
+                            .child(tr_str(lang_id, "旁聊", "Side chats")),
+                    )
+                    .child(openbot_stage_icon(
+                        if collapsed {
+                            OpenBotStageIcon::ChevronRight
+                        } else {
+                            OpenBotStageIcon::ChevronDown
+                        },
+                        12.0,
+                        ob.text_muted(),
+                    )),
+            )
+            .child(
+                div()
+                    .id("side-chats-new-btn")
+                    .cursor_pointer()
+                    .w(px(26.0))
+                    .h(px(26.0))
+                    .rounded(px(7.0))
+                    .hover(move |s| s.bg(control_hover))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            a_new(this, TopBarUiAction::NewThread, cx);
+                        }),
+                    )
+                    .child(openbot_stage_icon(
+                        OpenBotStageIcon::Plus,
+                        14.0,
+                        ob.text_primary(),
+                    )),
+            ),
+    );
+
+    if !collapsed {
+        if filtered.is_empty() {
+            list_col = list_col.child(
+                div()
+                    .px(px(12.0))
+                    .py(px(12.0))
+                    .text_size(px(12.0))
+                    .text_color(ob.text_dim())
+                    .child(if thread_tabs.is_empty() {
+                        tr_str(lang_id, "暂无旁聊，点击右侧 + 新增话题", "No side chats yet. Click + to start one.")
+                    } else {
+                        tr_str(lang_id, "没有匹配的旁聊", "No matching side chats")
+                    }),
+            );
+        } else {
+            for (idx, (tid, lbl)) in filtered.into_iter().enumerate() {
+                let is_sel = active_thread_id == Some(tid.as_str());
+                let tid_sel = tid.clone();
+                let tid_del = tid.clone();
+                let a_sel = on_action.clone();
+                let a_del = on_action.clone();
+                list_col = list_col.child(
+                    div()
+                        .id(("side-chat-row", idx))
+                        .cursor_pointer()
+                        .w_full()
+                        .min_h(px(36.0))
+                        .px(px(12.0))
+                        .py(px(6.0))
+                        .rounded(px(10.0))
+                        .bg(if is_sel { active_bg } else { Rgba::default() })
+                        .hover(move |s| s.bg(if is_sel { active_bg } else { hover_bg }))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                a_sel(this, TopBarUiAction::SelectThread(Some(tid_sel.clone())), cx);
+                            }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(13.0))
+                                .font_weight(if is_sel {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if is_sel {
+                                    ob.text_primary()
+                                } else {
+                                    ob.text_secondary()
+                                })
+                                .child(lbl.clone()),
+                        )
+                        .child(
+                            div()
+                                .id(("side-chat-del", idx))
+                                .cursor_pointer()
+                                .w(px(20.0))
+                                .h(px(20.0))
+                                .flex_shrink_0()
+                                .rounded(px(5.0))
+                                .hover(move |s| s.bg(control_hover))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        a_del(this, TopBarUiAction::DeleteThread(tid_del.clone()), cx);
+                                    }),
+                                )
+                                .child(openbot_stage_icon(
+                                    OpenBotStageIcon::Close,
+                                    11.0,
+                                    ob.text_muted(),
+                                )),
+                        ),
+                );
+            }
+        }
+    }
+
+    let card = div()
+        .id("muse-side-chats-popover")
+        .w(px(276.0))
+        .max_w_full()
+        .max_h(px(460.0))
+        .rounded(px(16.0))
+        .bg(ob.bg_surface())
+        .border_1()
+        .border_color(ob.border_strong_hairline())
+        .shadow(palette.popover_shadows())
+        .occlude()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .px(px(10.0))
+                .pt(px(10.0))
+                .pb(px(8.0))
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .id("side-chats-search-box")
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .h(px(34.0))
+                        .px(px(10.0))
+                        .rounded_full()
+                        .bg(ob.bg_control())
+                        .border_1()
+                        .border_color(if search_focused {
+                            ob.accent()
+                        } else {
+                            ob.border_hairline()
+                        })
+                        .cursor_text()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                crate::components::ui::notify_caret_activity();
+                                a_search_focus(this, TopBarUiAction::FocusSideChatsSearch, cx);
+                            }),
+                        )
+                        .child(openbot_stage_icon(
+                            OpenBotStageIcon::Search,
+                            13.5,
+                            if search_focused {
+                                ob.accent()
+                            } else {
+                                ob.text_muted()
+                            },
+                        ))
+                        .child(crate::components::ui::render_unified_single_line_input(
+                            search_query,
+                            None,
+                            tr_str(lang_id, "搜索", "Search"),
+                            search_focused,
+                            false,
+                            false,
+                            12.5,
+                            crate::components::ui::ImeAnchorKey::StageSideChatsSearch,
+                            palette,
+                        ))
+                        .when(!search_query.is_empty(), |box_el| {
+                            box_el.child(
+                                div()
+                                    .id("side-chats-search-clear")
+                                    .cursor_pointer()
+                                    .w(px(18.0))
+                                    .h(px(18.0))
+                                    .rounded_full()
+                                    .hover(move |s| s.bg(control_hover))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            a_search_clear(
+                                                this,
+                                                TopBarUiAction::ClearSideChatsSearch,
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .child(openbot_stage_icon(
+                                        OpenBotStageIcon::Close,
+                                        10.0,
+                                        ob.text_muted(),
+                                    )),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .id("side-chats-close-btn")
+                        .cursor_pointer()
+                        .w(px(28.0))
+                        .h(px(28.0))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .hover(move |s| s.bg(control_hover))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                a_close(this, TopBarUiAction::DismissSideChatsPopover, cx);
+                            }),
+                        )
+                        .child(openbot_stage_icon(
+                            OpenBotStageIcon::Close,
+                            13.0,
+                            ob.text_muted(),
+                        )),
+                ),
+        )
+        .child(list_col);
+
+    // 8px transparent hover bridge above the card eliminates any dead hover gap
+    // while moving the cursor down from the centered name pill into the popover.
+    let hover_zone = div()
+        .id("muse-side-chats-popover-hover-zone")
+        .pt(px(8.0))
+        .max_w_full()
+        .flex()
+        .flex_col()
+        .items_center()
+        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+            a_hover_pop(this, TopBarUiAction::HoverSideChatsPopover(*hovered), cx);
+        }))
+        .child(card);
+
+    if pinned_open {
+        div()
+            .id("muse-side-chats-backdrop")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .items_start()
+            .justify_center()
+            .pt(px(top_y))
+            .px(px(12.0))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    a_dismiss(this, TopBarUiAction::DismissSideChatsPopover, cx);
+                }),
+            )
+            .child(deferred(hover_zone).with_priority(48))
+            .into_any_element()
+    } else {
+        div()
+            .id("muse-side-chats-hover-layer")
+            .absolute()
+            .top(px(top_y))
+            .left(px(0.0))
+            .right(px(0.0))
+            .px(px(12.0))
+            .flex()
+            .justify_center()
+            .child(deferred(hover_zone).with_priority(48))
+            .into_any_element()
+    }
 }
 
 

@@ -8,8 +8,8 @@ pub use crate::components::bloub_avatar::{
     set_live_avatar_group_hover,
 };
 pub use crate::components::grok_bot_avatar::{
-    render_grok_bot_avatar, render_grok_persona_avatar, trigger_grok_avatar_bounce,
-    trigger_grok_avatar_spin, GrokBotAvatarProps, GrokPersonaState, GROK_COLOR_PALETTE,
+    GROK_COLOR_PALETTE, GrokBotAvatarProps, GrokPersonaState, render_grok_bot_avatar,
+    render_grok_persona_avatar, trigger_grok_avatar_bounce, trigger_grok_avatar_spin,
 };
 
 pub fn parse_fabushi_hex_color(hex_or_name: &str) -> Option<u32> {
@@ -52,12 +52,7 @@ fn avatar_initials(label: &str) -> String {
 /// `pebble`, `squircle`, `tablet`, `wedge`, `hex`, `cloud`, `teardrop`, `""`, etc.) to live
 /// 3D tactile felt [`crate::components::bloub_avatar::PlushFeltRenderer`], flat `bloub:*` to
 /// `BloubBotEngine`, `grok2d:*` to legacy 2D vector, and `"classic"` to circular initials.
-pub fn render_fabushi_shape_avatar(
-    shape: &str,
-    bg_hex: u32,
-    label: &str,
-    size_px: f32,
-) -> Div {
+pub fn render_fabushi_shape_avatar(shape: &str, bg_hex: u32, label: &str, size_px: f32) -> Div {
     let norm = shape.trim();
     if norm.eq_ignore_ascii_case("classic") {
         let initials = avatar_initials(label);
@@ -148,7 +143,9 @@ fn grok_persona_to_openbot_mood_and_activity(
 
 /// Maps explicit legacy Fabushi/Grok shape identifiers onto their OpenBot [`BloubShape`] equivalent.
 /// Generic `"blob"`, `"teardrop"`, `""`, and `"plush"` return `None` so deterministic FNV-1a seeding applies.
-pub fn legacy_shape_to_bloub_shape(shape: &str) -> Option<fabushi_ui_specs::contracts::avatar::BloubShape> {
+pub fn legacy_shape_to_bloub_shape(
+    shape: &str,
+) -> Option<fabushi_ui_specs::contracts::avatar::BloubShape> {
     use fabushi_ui_specs::contracts::avatar::BloubShape;
     match shape.trim().to_ascii_lowercase().as_str() {
         "pebble" | "galet" => Some(BloubShape::Galet),
@@ -410,7 +407,9 @@ pub fn render_canonical_bot_avatar(
     dark_scheme: bool,
 ) -> Div {
     use crate::components::bloub_avatar::{AvatarMotionMode, PlushCharacterId};
-    use fabushi_ui_specs::contracts::avatar::{AvatarStyle, avatar_style_for_seed, bloub_avatar_profile};
+    use fabushi_ui_specs::contracts::avatar::{
+        AvatarStyle, avatar_style_for_seed, bloub_avatar_profile,
+    };
 
     let clean_seed = if seed.trim().is_empty() {
         "agent"
@@ -947,8 +946,12 @@ impl Render for Avatar {
             .font_weight(FontWeight::BOLD)
             .map(|el| {
                 if let Some(url) = usable_url {
-                    el.overflow_hidden()
-                        .child(img(url.to_string()).w_full().h_full().object_fit(ObjectFit::Cover))
+                    el.overflow_hidden().child(
+                        img(url.to_string())
+                            .w_full()
+                            .h_full()
+                            .object_fit(ObjectFit::Cover),
+                    )
                 } else {
                     el.child(initials)
                 }

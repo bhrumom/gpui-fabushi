@@ -21,18 +21,20 @@ use crate::net::{AuthResponse, HttpClient};
 use chrono::Utc;
 use gpui_telegram_community::identity::{can_user_act_as, human_actor_id, validate_act_as};
 use gpui_telegram_community::store::ops;
-use gpui_telegram_community::{ BotLoopGuard, CommunityStore, TelegramBotSyncInput, TelegramHumanSyncInput, };
+use gpui_telegram_community::{
+    BotLoopGuard, CommunityStore, TelegramBotSyncInput, TelegramHumanSyncInput,
+};
 use gpui_telegram_core::error::{Result, TelegramError};
 use gpui_telegram_proto::community_contracts::{
     ActorKind, BotAutonomyMode, CommunityActorDto, CommunityIdentitiesResponse,
     RegisterBotActorRequest, RegisterHumanActorRequest, VerifiedTier,
 };
 use parking_lot::RwLock;
-use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 
@@ -109,11 +111,18 @@ pub struct LocalCommunityRuntime {
     pub(crate) next_local_bot_id: AtomicI64,
 }
 
-pub(crate) fn now_millis() -> i64 { Utc::now().timestamp_millis() }
+pub(crate) fn now_millis() -> i64 {
+    Utc::now().timestamp_millis()
+}
 
 fn read_meta_conn(conn: &Connection, key: &str) -> Result<Option<String>> {
-    conn.query_row("SELECT value FROM community_client_meta WHERE key = ?1", params![key], |r| r.get::<_, String>(0),)
-    .optional().map_err(|e| TelegramError::Database(format!("read community_client_meta '{key}': {e}")))
+    conn.query_row(
+        "SELECT value FROM community_client_meta WHERE key = ?1",
+        params![key],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()
+    .map_err(|e| TelegramError::Database(format!("read community_client_meta '{key}': {e}")))
 }
 
 fn write_meta_conn(conn: &Connection, key: &str, value: &str) -> Result<()> {
@@ -121,18 +130,24 @@ fn write_meta_conn(conn: &Connection, key: &str, value: &str) -> Result<()> {
         "INSERT INTO community_client_meta (key, value) VALUES (?1, ?2)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         params![key, value],
-    ).map_err(|e| TelegramError::Database(format!("write community_client_meta '{key}': {e}")))?;
+    )
+    .map_err(|e| TelegramError::Database(format!("write community_client_meta '{key}': {e}")))?;
     Ok(())
 }
 
 fn delete_meta_conn(conn: &Connection, key: &str) -> Result<()> {
-    conn.execute("DELETE FROM community_client_meta WHERE key = ?1", params![key])
+    conn.execute(
+        "DELETE FROM community_client_meta WHERE key = ?1",
+        params![key],
+    )
     .map_err(|e| TelegramError::Database(format!("delete community_client_meta '{key}': {e}")))?;
     Ok(())
 }
 
 fn ensure_guest_actor_conn(conn: &Connection, now_ms: i64) -> Result<()> {
-    if ops::get_actor_conn(conn, LOCAL_GUEST_ACTOR_ID, None)?.is_some() { return Ok(()); }
+    if ops::get_actor_conn(conn, LOCAL_GUEST_ACTOR_ID, None)?.is_some() {
+        return Ok(());
+    }
     let guest = CommunityActorDto {
         actor_id: LOCAL_GUEST_ACTOR_ID.to_string(),
         linked_user_id: Some(LOCAL_GUEST_USER_ID),
@@ -168,10 +183,23 @@ fn ensure_guest_actor_conn(conn: &Connection, now_ms: i64) -> Result<()> {
     ops::upsert_actor_conn(conn, &guest, now_ms)
 }
 
-fn build_human_sync_input(user_id: u64, username: &str, first_name: Option<&str>) -> TelegramHumanSyncInput {
+fn build_human_sync_input(
+    user_id: u64,
+    username: &str,
+    first_name: Option<&str>,
+) -> TelegramHumanSyncInput {
     let uname = username.trim();
-    let display = first_name.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
-        .unwrap_or_else(|| { if !uname.is_empty() { uname.to_string() } else { format!("User {user_id}") } });
+    let display = first_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if !uname.is_empty() {
+                uname.to_string()
+            } else {
+                format!("User {user_id}")
+            }
+        });
     TelegramHumanSyncInput {
         user_id: user_id as i64,
         username: (!uname.is_empty()).then(|| uname.to_string()),
@@ -198,23 +226,30 @@ impl LocalCommunityRuntime {
 
     fn init_from_store(store: CommunityStore, db_path: Option<PathBuf>) -> Result<Self> {
         store.with_conn(|conn| {
-            conn.execute_batch(META_TABLE_SQL)
-                .map_err(|e| TelegramError::Database(format!("create community_client_meta: {e}")))?;
+            conn.execute_batch(META_TABLE_SQL).map_err(|e| {
+                TelegramError::Database(format!("create community_client_meta: {e}"))
+            })?;
             conn.execute_batch(bsky_local_store::BSKY_LOCAL_SCHEMA_SQL)
                 .map_err(|e| TelegramError::Database(format!("create bsky_* local tables: {e}")))
         })?;
         store.purge_starter_seed_data()?;
 
         let (persisted_owner, persisted_active) = store.with_conn(|conn| {
-            let owner = read_meta_conn(conn, META_KEY_OWNER_USER_ID)?.and_then(|v| v.parse::<u64>().ok())
+            let owner = read_meta_conn(conn, META_KEY_OWNER_USER_ID)?
+                .and_then(|v| v.parse::<u64>().ok())
                 .filter(|&uid| uid > 0);
-            let active = read_meta_conn(conn, META_KEY_ACTIVE_ACTOR_ID)?.filter(|s| !s.trim().is_empty());
+            let active =
+                read_meta_conn(conn, META_KEY_ACTIVE_ACTOR_ID)?.filter(|s| !s.trim().is_empty());
             Ok((owner, active))
         })?;
 
         // Only restore active_actor_id immediately on anonymous (owner-less) DBs.
         // For owned DBs, defer restoring active_actor_id until `bind_account_scope` verifies the user.
-        let initial_active = if persisted_owner.is_none() { persisted_active } else { None };
+        let initial_active = if persisted_owner.is_none() {
+            persisted_active
+        } else {
+            None
+        };
 
         Ok(Self {
             store,
@@ -227,23 +262,37 @@ impl LocalCommunityRuntime {
         })
     }
 
-    pub fn db_path(&self) -> Option<PathBuf> { self.db_path.clone() }
+    pub fn db_path(&self) -> Option<PathBuf> {
+        self.db_path.clone()
+    }
 
-    pub fn store(&self) -> &CommunityStore { &self.store }
+    pub fn store(&self) -> &CommunityStore {
+        &self.store
+    }
 
-    pub fn active_actor_id(&self) -> Option<String> { self.active_actor_id.read().clone() }
+    pub fn active_actor_id(&self) -> Option<String> {
+        self.active_actor_id.read().clone()
+    }
 
-    pub fn bound_user_id(&self) -> Option<u64> { *self.bound_user_id.read() }
+    pub fn bound_user_id(&self) -> Option<u64> {
+        *self.bound_user_id.read()
+    }
 
-    pub fn persisted_owner_user_id(&self) -> Option<u64> { *self.persisted_owner_user_id.read() }
+    pub fn persisted_owner_user_id(&self) -> Option<u64> {
+        *self.persisted_owner_user_id.read()
+    }
 
     pub fn set_active_actor_id(&self, actor_id: Option<String>) {
-        let normalized = actor_id.map(|s| s.trim_matches(' ').to_string()).filter(|s| !s.is_empty());
+        let normalized = actor_id
+            .map(|s| s.trim_matches(' ').to_string())
+            .filter(|s| !s.is_empty());
         *self.active_actor_id.write() = normalized.clone();
         // Never overwrite persisted active_actor_id on disk while unbound on an owned DB,
         // nor persist invalid actor IDs (control chars, non-ASCII, embedded whitespace) —
         // let outbound validation reject them explicitly.
-        if self.bound_user_id.read().is_none() && self.persisted_owner_user_id.read().is_some() { return; }
+        if self.bound_user_id.read().is_none() && self.persisted_owner_user_id.read().is_some() {
+            return;
+        }
         if normalized.as_deref().is_some_and(|id| {
             crate::net::api_community::validate_and_normalize_actor_id(id).is_err()
         }) {
@@ -273,14 +322,24 @@ impl LocalCommunityRuntime {
     /// Binds `<app_dir>/community.db` to `user_id`.
     /// - Different `user_id` (or dirty anonymous DB) -> atomic 24-table reverse-FK wipe + reseed + sync.
     /// - Same `user_id` (even across a different `server_url`!) -> preserves all offline state!
-    pub fn bind_account_scope(&self, user_id: u64, username: &str, first_name: Option<&str>) -> Result<()> {
-        if user_id == 0 { return Ok(()); }
+    pub fn bind_account_scope(
+        &self,
+        user_id: u64,
+        username: &str,
+        first_name: Option<&str>,
+    ) -> Result<()> {
+        if user_id == 0 {
+            return Ok(());
+        }
         let now_ms = now_millis();
         let human_input = build_human_sync_input(user_id, username, first_name);
         let human_id = human_actor_id(user_id as i64);
 
         let prev_owner = *self.persisted_owner_user_id.read();
-        let guest_dirty = self.store.with_conn(|conn| read_meta_conn(conn, META_KEY_GUEST_DIRTY))?.as_deref()
+        let guest_dirty = self
+            .store
+            .with_conn(|conn| read_meta_conn(conn, META_KEY_GUEST_DIRTY))?
+            .as_deref()
             == Some("1");
 
         if prev_owner.is_some_and(|prev| prev != user_id) || guest_dirty {
@@ -296,8 +355,12 @@ impl LocalCommunityRuntime {
 
         if prev_owner == Some(user_id) {
             // Same account reopen (including across different server URLs): preserve all offline state!
-            let _ = self.store.sync_telegram_identities(&human_input, &[], now_ms)?;
-            let persisted_active = self.store.with_conn(|conn| read_meta_conn(conn, META_KEY_ACTIVE_ACTOR_ID))?
+            let _ = self
+                .store
+                .sync_telegram_identities(&human_input, &[], now_ms)?;
+            let persisted_active = self
+                .store
+                .with_conn(|conn| read_meta_conn(conn, META_KEY_ACTIVE_ACTOR_ID))?
                 .filter(|s| crate::net::api_community::validate_and_normalize_actor_id(s).is_ok());
             let resolved_active = match persisted_active {
                 Some(ref cand) => match self.store.get_actor(cand, None)? {
@@ -306,14 +369,18 @@ impl LocalCommunityRuntime {
                 },
                 None => human_id.clone(),
             };
-            let _ = self.store.with_conn(|conn| write_meta_conn(conn, META_KEY_ACTIVE_ACTOR_ID, &resolved_active));
+            let _ = self.store.with_conn(|conn| {
+                write_meta_conn(conn, META_KEY_ACTIVE_ACTOR_ID, &resolved_active)
+            });
             *self.bound_user_id.write() = Some(user_id);
             *self.active_actor_id.write() = Some(resolved_active);
             return Ok(());
         }
 
         // Fresh unowned DB with zero anonymous writes: adopt cleanly without redundant reseed.
-        let _ = self.store.sync_telegram_identities(&human_input, &[], now_ms)?;
+        let _ = self
+            .store
+            .sync_telegram_identities(&human_input, &[], now_ms)?;
         self.store.with_transaction(|tx| {
             write_meta_conn(tx, META_KEY_OWNER_USER_ID, &user_id.to_string())?;
             write_meta_conn(tx, META_KEY_ACTIVE_ACTOR_ID, &human_id)?;
@@ -353,7 +420,9 @@ impl LocalCommunityRuntime {
 
     pub(crate) fn mark_guest_dirty_if_unbound(&self) {
         if self.bound_user_id.read().is_none() {
-            let _ = self.store.with_conn(|conn| write_meta_conn(conn, META_KEY_GUEST_DIRTY, "1"));
+            let _ = self
+                .store
+                .with_conn(|conn| write_meta_conn(conn, META_KEY_GUEST_DIRTY, "1"));
         }
     }
 
@@ -382,7 +451,9 @@ impl LocalCommunityRuntime {
         if let Some(cand) = candidate {
             let clean = crate::net::api_community::validate_and_normalize_actor_id(&cand)
                 .map_err(|msg| TelegramError::Validation(msg.to_string()))?;
-            let actor = self.store.get_actor(clean, None)?
+            let actor = self
+                .store
+                .get_actor(clean, None)?
                 .ok_or_else(|| TelegramError::NotFound(format!("actor '{clean}' not found")))?;
             let effective_uid = bound_uid.map(|u| u as i64).unwrap_or(LOCAL_GUEST_USER_ID);
             validate_act_as(effective_uid, &actor)?;
@@ -393,17 +464,22 @@ impl LocalCommunityRuntime {
             let hid = human_actor_id(uid as i64);
             if self.store.get_actor(&hid, None)?.is_none() {
                 let fallback_input = build_human_sync_input(uid, "", None);
-                let _ = self.store.sync_telegram_identities(&fallback_input, &[], now_millis())?;
+                let _ = self
+                    .store
+                    .sync_telegram_identities(&fallback_input, &[], now_millis())?;
             }
             return Ok(hid);
         }
 
-        self.store.with_transaction(|tx| ensure_guest_actor_conn(tx, now_millis()))?;
+        self.store
+            .with_transaction(|tx| ensure_guest_actor_conn(tx, now_millis()))?;
         Ok(LOCAL_GUEST_ACTOR_ID.to_string())
     }
 
     pub(crate) fn run_lazy_maintenance(&self, now_ms: i64) {
-        if self.bound_user_id.read().is_none() && self.persisted_owner_user_id.read().is_some() { return; }
+        if self.bound_user_id.read().is_none() && self.persisted_owner_user_id.read().is_some() {
+            return;
+        }
         let _ = self.store.publish_due_scheduled_posts(now_ms);
         let _ = self.store.close_expired_polls(now_ms);
     }
@@ -468,7 +544,9 @@ impl CommunityClientFacade {
         }
     }
 
-    pub fn runtime_handle(&self) -> &Handle { &self.inner.runtime_handle }
+    pub fn runtime_handle(&self) -> &Handle {
+        &self.inner.runtime_handle
+    }
 
     /// Executes an async community call synchronously from non-async or Tokio-hosted threads
     /// safely via `std::thread::scope` when already inside a Tokio runtime.
@@ -487,26 +565,44 @@ impl CommunityClientFacade {
         }
     }
 
-    pub fn runtime_mode(&self) -> CommunityRuntimeMode { *self.inner.mode.read() }
+    pub fn runtime_mode(&self) -> CommunityRuntimeMode {
+        *self.inner.mode.read()
+    }
 
     pub fn set_force_local(&self, force: bool) {
         self.inner.force_local.store(force, Ordering::SeqCst);
-        if force { *self.inner.mode.write() = CommunityRuntimeMode::LocalFallback; }
+        if force {
+            *self.inner.mode.write() = CommunityRuntimeMode::LocalFallback;
+        }
     }
 
-    pub fn is_force_local(&self) -> bool { self.inner.force_local.load(Ordering::SeqCst) }
+    pub fn is_force_local(&self) -> bool {
+        self.inner.force_local.load(Ordering::SeqCst)
+    }
 
-    pub fn active_actor_id(&self) -> Option<String> { self.inner.local.active_actor_id() }
+    pub fn active_actor_id(&self) -> Option<String> {
+        self.inner.local.active_actor_id()
+    }
 
-    pub fn set_active_actor_id(&self, actor_id: Option<String>) { self.inner.local.set_active_actor_id(actor_id); }
+    pub fn set_active_actor_id(&self, actor_id: Option<String>) {
+        self.inner.local.set_active_actor_id(actor_id);
+    }
 
-    pub fn local_db_path(&self) -> Option<PathBuf> { self.inner.local.db_path() }
+    pub fn local_db_path(&self) -> Option<PathBuf> {
+        self.inner.local.db_path()
+    }
 
-    pub fn local_runtime(&self) -> &Arc<LocalCommunityRuntime> { &self.inner.local }
+    pub fn local_runtime(&self) -> &Arc<LocalCommunityRuntime> {
+        &self.inner.local
+    }
 
     pub fn bind_account_scope(&self, user_id: u64, username: &str, first_name: Option<&str>) {
-        self.inner.remote_community_verified.store(false, Ordering::SeqCst);
-        self.inner.remote_atproto_verified.store(false, Ordering::SeqCst);
+        self.inner
+            .remote_community_verified
+            .store(false, Ordering::SeqCst);
+        self.inner
+            .remote_atproto_verified
+            .store(false, Ordering::SeqCst);
         *self.inner.timeout_backoff_until.write() = None;
         *self.inner.atproto_session.write() = None;
         *self.inner.last_repo_rev.write() = None;
@@ -516,8 +612,14 @@ impl CommunityClientFacade {
         } else {
             CommunityRuntimeMode::Online
         };
-        if let Err(err) = self.inner.local.bind_account_scope(user_id, username, first_name)
-        { tracing::warn!(user_id, error = %err, "Failed to bind local community account scope"); return; }
+        if let Err(err) = self
+            .inner
+            .local
+            .bind_account_scope(user_id, username, first_name)
+        {
+            tracing::warn!(user_id, error = %err, "Failed to bind local community account scope");
+            return;
+        }
         // Restore persisted ATProto session for same-account reopen (wiped automatically on account switch).
         if let Ok(Some(saved_sess)) = self.inner.local.bsky_load_latest_session_local() {
             *self.inner.last_repo_rev.write() = saved_sess.last_repo_rev.clone();
@@ -527,8 +629,12 @@ impl CommunityClientFacade {
 
     pub fn clear_session_state(&self) {
         self.inner.local.clear_session_state();
-        self.inner.remote_community_verified.store(false, Ordering::SeqCst);
-        self.inner.remote_atproto_verified.store(false, Ordering::SeqCst);
+        self.inner
+            .remote_community_verified
+            .store(false, Ordering::SeqCst);
+        self.inner
+            .remote_atproto_verified
+            .store(false, Ordering::SeqCst);
         *self.inner.timeout_backoff_until.write() = None;
         *self.inner.atproto_session.write() = None;
         *self.inner.last_repo_rev.write() = None;
@@ -541,13 +647,25 @@ impl CommunityClientFacade {
     }
 
     pub(crate) fn current_token(&self) -> Option<String> {
-        self.inner.auth_token.read().clone()
-            .or_else(|| self.inner.auth_session.read().as_ref().map(|s| s.token.clone()))
+        self.inner
+            .auth_token
+            .read()
+            .clone()
+            .or_else(|| {
+                self.inner
+                    .auth_session
+                    .read()
+                    .as_ref()
+                    .map(|s| s.token.clone())
+            })
             .filter(|t| !t.trim_matches(' ').is_empty())
     }
 
     pub(crate) fn effective_act_as(&self, explicit: Option<&str>) -> Option<String> {
-        explicit.map(str::to_string).filter(|s| !s.is_empty()).or_else(|| self.inner.local.active_actor_id())
+        explicit
+            .map(str::to_string)
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.inner.local.active_actor_id())
     }
 
     pub(crate) async fn execute_with_fallback<T, RemoteFut, LocalFn>(
@@ -562,7 +680,13 @@ impl CommunityClientFacade {
         RemoteFut: Future<Output = std::result::Result<T, CommunityApiError>> + Send,
         LocalFn: FnOnce(Arc<LocalCommunityRuntime>, Option<String>) -> Result<T> + Send + 'static,
     {
-        self.execute_with_fallback_tagged(allow_downgrade_on_404, explicit_act_as, remote_call, local_call).await
+        self.execute_with_fallback_tagged(
+            allow_downgrade_on_404,
+            explicit_act_as,
+            remote_call,
+            local_call,
+        )
+        .await
         .map(|(val, _was_online, _epoch)| val)
     }
 
@@ -583,14 +707,20 @@ impl CommunityClientFacade {
         let act_as = self.effective_act_as(explicit_act_as);
 
         let force_local = self.inner.force_local.load(Ordering::SeqCst);
-        let in_timeout_backoff = self.inner.timeout_backoff_until.read().is_some_and(|until| until > Instant::now());
+        let in_timeout_backoff = self
+            .inner
+            .timeout_backoff_until
+            .read()
+            .is_some_and(|until| until > Instant::now());
 
         if !force_local && !in_timeout_backoff {
             match remote_call(self.inner.http_client.clone(), token, act_as.clone()).await {
                 Ok(val) => {
                     if self.inner.session_epoch.load(Ordering::SeqCst) == start_epoch {
                         *self.inner.mode.write() = CommunityRuntimeMode::Online;
-                        self.inner.remote_community_verified.store(true, Ordering::SeqCst);
+                        self.inner
+                            .remote_community_verified
+                            .store(true, Ordering::SeqCst);
                         *self.inner.timeout_backoff_until.write() = None;
                     }
                     return Ok((val, true, start_epoch));
@@ -600,7 +730,9 @@ impl CommunityClientFacade {
                         CommunityApiError::Transport { is_timeout, .. } => {
                             if self.inner.session_epoch.load(Ordering::SeqCst) == start_epoch {
                                 *self.inner.mode.write() = CommunityRuntimeMode::LocalFallback;
-                                self.inner.remote_community_verified.store(false, Ordering::SeqCst);
+                                self.inner
+                                    .remote_community_verified
+                                    .store(false, Ordering::SeqCst);
                                 if *is_timeout {
                                     *self.inner.timeout_backoff_until.write() = Some(
                                         Instant::now() + Duration::from_secs(TIMEOUT_BACKOFF_SECS),
@@ -610,12 +742,15 @@ impl CommunityClientFacade {
                             true
                         }
                         CommunityApiError::LegacyRouteNotFound { .. } => {
-                            let verified = self.inner.remote_community_verified.load(Ordering::SeqCst);
+                            let verified =
+                                self.inner.remote_community_verified.load(Ordering::SeqCst);
                             if verified && !allow_downgrade_on_404 {
                                 false
                             } else {
                                 if self.inner.session_epoch.load(Ordering::SeqCst) == start_epoch {
-                                    self.inner.remote_community_verified.store(false, Ordering::SeqCst);
+                                    self.inner
+                                        .remote_community_verified
+                                        .store(false, Ordering::SeqCst);
                                     *self.inner.mode.write() = CommunityRuntimeMode::LocalFallback;
                                 }
                                 true
@@ -623,7 +758,9 @@ impl CommunityClientFacade {
                         }
                         CommunityApiError::DomainNotFound { .. } => {
                             if self.inner.session_epoch.load(Ordering::SeqCst) == start_epoch {
-                                self.inner.remote_community_verified.store(true, Ordering::SeqCst);
+                                self.inner
+                                    .remote_community_verified
+                                    .store(true, Ordering::SeqCst);
                             }
                             false
                         }
@@ -633,7 +770,9 @@ impl CommunityClientFacade {
                         | CommunityApiError::Serialization(_) => false,
                     };
 
-                    if !should_fallback { return Err(TelegramError::from(api_err)); }
+                    if !should_fallback {
+                        return Err(TelegramError::from(api_err));
+                    }
                 }
             }
         } else if force_local {
@@ -642,33 +781,61 @@ impl CommunityClientFacade {
 
         // Session-epoch fence: never write fallback state after an account switch mid-flight.
         if self.inner.session_epoch.load(Ordering::SeqCst) != start_epoch {
-            return Err(TelegramError::Auth("Session changed before community local fallback".to_string(),));
+            return Err(TelegramError::Auth(
+                "Session changed before community local fallback".to_string(),
+            ));
         }
 
         let local = Arc::clone(&self.inner.local);
         let session_epoch = Arc::clone(&self.inner.session_epoch);
         let handle = self.inner.runtime_handle.clone();
-        let val = handle.spawn_blocking(move || {
+        let val = handle
+            .spawn_blocking(move || {
                 if session_epoch.load(Ordering::SeqCst) != start_epoch {
-                    return Err(TelegramError::Auth("Session changed before community local fallback".to_string(),));
+                    return Err(TelegramError::Auth(
+                        "Session changed before community local fallback".to_string(),
+                    ));
                 }
                 local_call(local, act_as)
-            }).await.map_err(|e| TelegramError::Internal(format!("Community local task panicked: {e}")))??;
+            })
+            .await
+            .map_err(|e| {
+                TelegramError::Internal(format!("Community local task panicked: {e}"))
+            })??;
         Ok((val, false, start_epoch))
     }
 
-    pub(crate) async fn mirror_owned_actors_local(&self, start_epoch: u64, actors: Vec<CommunityActorDto>) {
-        if actors.is_empty() || self.inner.session_epoch.load(Ordering::SeqCst) != start_epoch { return; }
+    pub(crate) async fn mirror_owned_actors_local(
+        &self,
+        start_epoch: u64,
+        actors: Vec<CommunityActorDto>,
+    ) {
+        if actors.is_empty() || self.inner.session_epoch.load(Ordering::SeqCst) != start_epoch {
+            return;
+        }
         let session_epoch = Arc::clone(&self.inner.session_epoch);
         let local = Arc::clone(&self.inner.local);
-        let _ = self.inner.runtime_handle.spawn_blocking(move || {
-                if session_epoch.load(Ordering::SeqCst) != start_epoch { return; }
-                let Some(bound_uid) = local.bound_user_id() else { return; };
+        let _ = self
+            .inner
+            .runtime_handle
+            .spawn_blocking(move || {
+                if session_epoch.load(Ordering::SeqCst) != start_epoch {
+                    return;
+                }
+                let Some(bound_uid) = local.bound_user_id() else {
+                    return;
+                };
                 let now_ms = now_millis();
                 for actor in actors {
-                    if session_epoch.load(Ordering::SeqCst) != start_epoch { return; }
-                    if !can_user_act_as(bound_uid as i64, &actor) { continue; }
-                    if let Err(err) = local.store.with_conn(|conn| ops::upsert_actor_conn(conn, &actor, now_ms))
+                    if session_epoch.load(Ordering::SeqCst) != start_epoch {
+                        return;
+                    }
+                    if !can_user_act_as(bound_uid as i64, &actor) {
+                        continue;
+                    }
+                    if let Err(err) = local
+                        .store
+                        .with_conn(|conn| ops::upsert_actor_conn(conn, &actor, now_ms))
                     {
                         tracing::debug!(
                             actor_id = %actor.actor_id,
@@ -677,14 +844,25 @@ impl CommunityClientFacade {
                         );
                     }
                 }
-            }).await;
+            })
+            .await;
     }
 
-    pub(crate) fn collect_identities_actors(resp: &CommunityIdentitiesResponse,) -> Vec<CommunityActorDto> {
+    pub(crate) fn collect_identities_actors(
+        resp: &CommunityIdentitiesResponse,
+    ) -> Vec<CommunityActorDto> {
         let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();
-        for actor in resp.human_actor.iter().chain(resp.bot_actors.iter()).chain(resp.all_actors.iter())
-        { if seen.insert(actor.actor_id.clone()) { out.push(actor.clone()); } }
+        for actor in resp
+            .human_actor
+            .iter()
+            .chain(resp.bot_actors.iter())
+            .chain(resp.all_actors.iter())
+        {
+            if seen.insert(actor.actor_id.clone()) {
+                out.push(actor.clone());
+            }
+        }
         out
     }
 
@@ -699,15 +877,21 @@ impl CommunityClientFacade {
         let bots_owned = owned_bots.to_vec();
         let local = Arc::clone(&self.inner.local);
         let session_epoch = Arc::clone(&self.inner.session_epoch);
-        let local_resp = self.inner.runtime_handle.spawn_blocking(move || {
+        let local_resp = self
+            .inner
+            .runtime_handle
+            .spawn_blocking(move || {
                 if session_epoch.load(Ordering::SeqCst) != start_epoch {
                     return Err(TelegramError::Auth(
                         "Session changed before community local identity sync".to_string(),
                     ));
                 }
                 local.sync_identities_local(&human_owned, &bots_owned)
-            }).await
-            .map_err(|e| { TelegramError::Internal(format!("Community local identity sync panicked: {e}")) })??;
+            })
+            .await
+            .map_err(|e| {
+                TelegramError::Internal(format!("Community local identity sync panicked: {e}"))
+            })??;
 
         if self.inner.force_local.load(Ordering::SeqCst) {
             *self.inner.mode.write() = CommunityRuntimeMode::LocalFallback;
@@ -716,12 +900,18 @@ impl CommunityClientFacade {
 
         let token = self.current_token();
         let act_as = self.effective_act_as(None);
-        match self.inner.http_client.community_get_identities(token.as_deref(), act_as.as_deref()).await
+        match self
+            .inner
+            .http_client
+            .community_get_identities(token.as_deref(), act_as.as_deref())
+            .await
         {
             Ok(mut remote_resp) => {
                 if self.inner.session_epoch.load(Ordering::SeqCst) == start_epoch {
                     *self.inner.mode.write() = CommunityRuntimeMode::Online;
-                    self.inner.remote_community_verified.store(true, Ordering::SeqCst);
+                    self.inner
+                        .remote_community_verified
+                        .store(true, Ordering::SeqCst);
                     *self.inner.timeout_backoff_until.write() = None;
                 }
                 // Best-effort remote registration for human / owned bots missing remotely.
@@ -729,7 +919,10 @@ impl CommunityClientFacade {
                     let mut registered_any = false;
                     if remote_resp.human_actor.is_none() {
                         let req = RegisterHumanActorRequest {
-                            handle: human.username.clone().unwrap_or_else(|| format!("user_{}", human.user_id)),
+                            handle: human
+                                .username
+                                .clone()
+                                .unwrap_or_else(|| format!("user_{}", human.user_id)),
                             display_name: human.display_name.clone(),
                             bio: human.bio.clone(),
                             location: None,
@@ -739,13 +932,26 @@ impl CommunityClientFacade {
                             avatar_shape: None,
                             avatar_color: None,
                         };
-                        if self.inner.http_client
-                            .community_register_human_actor(token.as_deref(), act_as.as_deref(), &req).await.is_ok()
-                        { registered_any = true; }
+                        if self
+                            .inner
+                            .http_client
+                            .community_register_human_actor(
+                                token.as_deref(),
+                                act_as.as_deref(),
+                                &req,
+                            )
+                            .await
+                            .is_ok()
+                        {
+                            registered_any = true;
+                        }
                     }
                     for bot in owned_bots {
                         let target_id = gpui_telegram_community::bot_actor_id(bot.bot_user_id);
-                        if !remote_resp.bot_actors.iter().any(|b| b.actor_id == target_id)
+                        if !remote_resp
+                            .bot_actors
+                            .iter()
+                            .any(|b| b.actor_id == target_id)
                         {
                             let req = RegisterBotActorRequest {
                                 bot_user_id: Some(bot.bot_user_id),
@@ -765,25 +971,43 @@ impl CommunityClientFacade {
                                 cooldown_secs: None,
                                 max_posts_per_hour: None,
                             };
-                            if self.inner.http_client
-                                .community_register_bot_actor(token.as_deref(), act_as.as_deref(), &req).await.is_ok()
-                            { registered_any = true; }
+                            if self
+                                .inner
+                                .http_client
+                                .community_register_bot_actor(
+                                    token.as_deref(),
+                                    act_as.as_deref(),
+                                    &req,
+                                )
+                                .await
+                                .is_ok()
+                            {
+                                registered_any = true;
+                            }
                         }
                     }
                     if registered_any {
-                        if let Ok(refreshed) = self.inner.http_client
-                            .community_get_identities(token.as_deref(), act_as.as_deref()).await
-                        { remote_resp = refreshed; }
+                        if let Ok(refreshed) = self
+                            .inner
+                            .http_client
+                            .community_get_identities(token.as_deref(), act_as.as_deref())
+                            .await
+                        {
+                            remote_resp = refreshed;
+                        }
                     }
                 }
                 let actors_to_mirror = Self::collect_identities_actors(&remote_resp);
-                self.mirror_owned_actors_local(start_epoch, actors_to_mirror).await;
+                self.mirror_owned_actors_local(start_epoch, actors_to_mirror)
+                    .await;
                 Ok(remote_resp)
             }
             Err(api_err) if api_err.should_fallback_to_local() => {
                 if self.inner.session_epoch.load(Ordering::SeqCst) == start_epoch {
                     *self.inner.mode.write() = CommunityRuntimeMode::LocalFallback;
-                    self.inner.remote_community_verified.store(false, Ordering::SeqCst);
+                    self.inner
+                        .remote_community_verified
+                        .store(false, Ordering::SeqCst);
                 }
                 Ok(local_resp)
             }

@@ -31,8 +31,8 @@ use std::path::Path;
 use gpui::{Context, Entity, Pixels, Point};
 use serde::{Deserialize, Serialize};
 
-use crate::theme::dialogs::DialogsStyleSheet;
 use crate::theme::TdesktopThemePalette;
+use crate::theme::dialogs::DialogsStyleSheet;
 use crate::views::nav_rail::{NavDestination, NavRail};
 use crate::views::sidebar::dialogs_inner_widget::DialogsInnerWidget;
 use crate::views::sidebar::dialogs_row_view::SidebarContextAction;
@@ -368,7 +368,8 @@ pub struct ChatSidebar {
     pub contact_chat_ids: std::collections::HashSet<u64>,
     pub group_chat_ids: std::collections::HashSet<u64>,
     pub channel_chat_ids: std::collections::HashSet<u64>,
-    pub group_member_briefs: std::collections::HashMap<u64, Vec<crate::components::avatar::ChannelAgentBrief>>,
+    pub group_member_briefs:
+        std::collections::HashMap<u64, Vec<crate::components::avatar::ChannelAgentBrief>>,
     pub custom_folders: Vec<gpui_telegram_proto::contracts::chats::ChatFolderDto>,
     pub folder_tags_enabled: bool,
     pub include_muted_in_badge: bool,
@@ -626,8 +627,8 @@ impl ChatSidebar {
         } else {
             color_hex.trim().to_string()
         };
-        let color_rgb = crate::components::avatar::parse_fabushi_hex_color(&eff_color)
-            .unwrap_or(0x3B93F0);
+        let color_rgb =
+            crate::components::avatar::parse_fabushi_hex_color(&eff_color).unwrap_or(0x3B93F0);
         if !self.dialogs.iter().any(|d| d.id == chat_id) {
             let init: String = name
                 .split_whitespace()
@@ -719,14 +720,16 @@ impl ChatSidebar {
         if self.is_collapsed {
             if drag_px >= OPENBOT_SIDEBAR_EXPAND_THRESHOLD {
                 self.set_collapsed(false);
-                self.openbot_width = drag_px.clamp(OPENBOT_SIDEBAR_MIN_WIDTH, OPENBOT_SIDEBAR_MAX_WIDTH);
+                self.openbot_width =
+                    drag_px.clamp(OPENBOT_SIDEBAR_MIN_WIDTH, OPENBOT_SIDEBAR_MAX_WIDTH);
                 self.collapse_state_revision = self.collapse_state_revision.wrapping_add(1);
             }
         } else if drag_px < OPENBOT_SIDEBAR_COLLAPSE_THRESHOLD {
             self.set_collapsed(true);
             self.collapse_state_revision = self.collapse_state_revision.wrapping_add(1);
         } else {
-            self.openbot_width = drag_px.clamp(OPENBOT_SIDEBAR_MIN_WIDTH, OPENBOT_SIDEBAR_MAX_WIDTH);
+            self.openbot_width =
+                drag_px.clamp(OPENBOT_SIDEBAR_MIN_WIDTH, OPENBOT_SIDEBAR_MAX_WIDTH);
         }
     }
 
@@ -1232,7 +1235,9 @@ impl ChatSidebar {
     pub fn toggle_forum_topics(&mut self, forum_id: u64) {
         if self.expanded_forum_id == Some(forum_id) {
             self.expanded_forum_id = None;
-        } else if self.forum_topics.contains_key(&forum_id) || self.forum_chat_ids.contains(&forum_id) {
+        } else if self.forum_topics.contains_key(&forum_id)
+            || self.forum_chat_ids.contains(&forum_id)
+        {
             self.forum_topics
                 .entry(forum_id)
                 .or_insert_with(|| DialogsTopicsViewUi::new(forum_id));
@@ -1244,20 +1249,10 @@ impl ChatSidebar {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SidebarForumAction {
-    SelectTopic {
-        chat_id: u64,
-        topic_id: Option<u64>,
-    },
-    ExpandForum {
-        chat_id: u64,
-    },
-    OpenCreateTopic {
-        chat_id: u64,
-    },
-    OpenEditTopic {
-        chat_id: u64,
-        topic_id: u64,
-    },
+    SelectTopic { chat_id: u64, topic_id: Option<u64> },
+    ExpandForum { chat_id: u64 },
+    OpenCreateTopic { chat_id: u64 },
+    OpenEditTopic { chat_id: u64, topic_id: u64 },
     OpenJoinInviteLink,
 }
 

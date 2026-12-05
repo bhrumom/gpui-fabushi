@@ -16,9 +16,9 @@ use crate::views::stage::cards::{
 use crate::views::stage::entities::proto_entity_to_rich;
 use crate::views::stage::rich_meta::{ForwardHeader, MessageRichMeta};
 use crate::views::{CanonicalComposer, ChatSidebar, ContextInspector, ConversationStage};
+use gpui_telegram_client::ChatSummary;
 use gpui_telegram_client::net::hermes_client::{HermesInlineButtonDto, HermesRichMessageDto};
 use gpui_telegram_client::net::http_client::HistoricalMessage;
-use gpui_telegram_client::ChatSummary;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionRequestFence {
@@ -245,7 +245,11 @@ pub fn proto_keyboard_to_stage(
             if btns.is_empty() { None } else { Some(btns) }
         })
         .collect();
-    if converted.is_empty() { None } else { Some(converted) }
+    if converted.is_empty() {
+        None
+    } else {
+        Some(converted)
+    }
 }
 
 /// Converts a `ReplyMarkup::InlineKeyboard` into `Some(Option<rows>)`, returning `Some(None)`
@@ -268,10 +272,11 @@ pub fn decode_inline_keyboard_json(
         .get("inline_keyboard")
         .or_else(|| val.get("bot_keyboard"))
         .unwrap_or(val);
-    let rows = serde_json::from_value::<Vec<Vec<gpui_telegram_proto::message::InlineKeyboardButton>>>(
-        kb_val.clone(),
-    )
-    .ok()?;
+    let rows =
+        serde_json::from_value::<Vec<Vec<gpui_telegram_proto::message::InlineKeyboardButton>>>(
+            kb_val.clone(),
+        )
+        .ok()?;
     proto_keyboard_to_stage(&rows)
 }
 
@@ -303,7 +308,11 @@ pub fn hermes_keyboard_to_stage(
             if btns.is_empty() { None } else { Some(btns) }
         })
         .collect();
-    if converted.is_empty() { None } else { Some(converted) }
+    if converted.is_empty() {
+        None
+    } else {
+        Some(converted)
+    }
 }
 
 pub fn overlay_rich_message_metadata(
@@ -476,8 +485,8 @@ pub fn apply_authoritative_chat_list(
         .map(|chat| {
             let is_bot = chat.is_bot.unwrap_or(false) || chat.chat_type == 4;
             let is_channel = chat.chat_type == 3;
-            let is_group = !is_channel
-                && (chat.is_group.unwrap_or(false) || matches!(chat.chat_type, 1 | 2));
+            let is_group =
+                !is_channel && (chat.is_group.unwrap_or(false) || matches!(chat.chat_type, 1 | 2));
             if is_bot {
                 sidebar.bot_ids.insert(chat.chat_id);
             }
@@ -532,9 +541,15 @@ pub fn apply_authoritative_chat_list(
     let valid_ids: HashSet<u64> = sidebar.dialogs.iter().map(|d| d.id).collect();
     stage.is_loading_workspace = false;
     stage.chat_histories.retain(|id, _| valid_ids.contains(id));
-    stage.loaded_history_chats.retain(|id| valid_ids.contains(id));
-    stage.chat_pinned_messages.retain(|id, _| valid_ids.contains(id));
-    stage.chat_scroll_positions.retain(|id, _| valid_ids.contains(id));
+    stage
+        .loaded_history_chats
+        .retain(|id| valid_ids.contains(id));
+    stage
+        .chat_pinned_messages
+        .retain(|id, _| valid_ids.contains(id));
+    stage
+        .chat_scroll_positions
+        .retain(|id, _| valid_ids.contains(id));
 
     if let Some(prev_id) = previous_selected {
         if select_authoritative_dialog(sidebar, stage, inspector, prev_id) {
@@ -575,7 +590,11 @@ pub fn historical_message_to_model(
 
     let reply_to = hm
         .reply_to
-        .or_else(|| hm.reply_to_info.as_ref().and_then(|r| r.resolved_message_id()))
+        .or_else(|| {
+            hm.reply_to_info
+                .as_ref()
+                .and_then(|r| r.resolved_message_id())
+        })
         .map(|id| {
             let reply_sender = hm
                 .reply_to_info
@@ -645,7 +664,11 @@ pub fn historical_message_to_model(
             .as_ref()
             .and_then(proto_reply_markup_to_inline_stage)
             .flatten()
-            .or_else(|| hm.inline_keyboard.as_deref().and_then(proto_keyboard_to_stage))
+            .or_else(|| {
+                hm.inline_keyboard
+                    .as_deref()
+                    .and_then(proto_keyboard_to_stage)
+            })
             .or_else(|| hm.content.as_ref().and_then(decode_inline_keyboard_json)),
         is_pinned: false,
     }
@@ -981,14 +1004,23 @@ pub fn decode_historical_content(hm: &HistoricalMessage) -> MessageContent {
                 .unwrap_or("✨")
                 .to_string();
             let w = payload.get("width").and_then(|v| v.as_u64()).unwrap_or(192) as u32;
-            let h = payload.get("height").and_then(|v| v.as_u64()).unwrap_or(192) as u32;
+            let h = payload
+                .get("height")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(192) as u32;
             MessageContent::Sticker {
                 file_id,
                 emoji,
                 width: if w > 0 { w } else { 192 },
                 height: if h > 0 { h } else { 192 },
-                is_animated: payload.get("is_animated").and_then(|v| v.as_bool()).unwrap_or(false),
-                is_video: payload.get("is_video").and_then(|v| v.as_bool()).unwrap_or(false),
+                is_animated: payload
+                    .get("is_animated")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                is_video: payload
+                    .get("is_video")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
             }
         }
         Some("animation") => {
@@ -998,7 +1030,10 @@ pub fn decode_historical_content(hm: &HistoricalMessage) -> MessageContent {
                 .unwrap_or("")
                 .to_string();
             let w = payload.get("width").and_then(|v| v.as_u64()).unwrap_or(320) as u32;
-            let h = payload.get("height").and_then(|v| v.as_u64()).unwrap_or(240) as u32;
+            let h = payload
+                .get("height")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(240) as u32;
             MessageContent::Animation {
                 file_id,
                 width: if w > 0 { w } else { 320 },
@@ -1044,8 +1079,14 @@ pub fn decode_historical_content(hm: &HistoricalMessage) -> MessageContent {
                 .and_then(|id| u64::try_from(id).ok()),
         },
         Some("location") => MessageContent::Location {
-            latitude: payload.get("latitude").and_then(|v| v.as_f64()).unwrap_or(0.0),
-            longitude: payload.get("longitude").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            latitude: payload
+                .get("latitude")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0),
+            longitude: payload
+                .get("longitude")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0),
             title: payload
                 .get("title")
                 .and_then(|v| v.as_str())
@@ -1058,9 +1099,18 @@ pub fn decode_historical_content(hm: &HistoricalMessage) -> MessageContent {
                 .to_string(),
         },
         Some("livelocation") | Some("live_location") => MessageContent::LiveLocation {
-            latitude: payload.get("latitude").and_then(|v| v.as_f64()).unwrap_or(0.0),
-            longitude: payload.get("longitude").and_then(|v| v.as_f64()).unwrap_or(0.0),
-            heading: payload.get("heading").and_then(|v| v.as_u64()).map(|n| n as u16),
+            latitude: payload
+                .get("latitude")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0),
+            longitude: payload
+                .get("longitude")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0),
+            heading: payload
+                .get("heading")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as u16),
             live_period_seconds: payload
                 .get("live_period_seconds")
                 .or_else(|| payload.get("live_period"))
@@ -1069,8 +1119,14 @@ pub fn decode_historical_content(hm: &HistoricalMessage) -> MessageContent {
             expires_at_ms: payload.get("expires_at_ms").and_then(|v| v.as_i64()),
         },
         Some("venue") => MessageContent::Venue {
-            latitude: payload.get("latitude").and_then(|v| v.as_f64()).unwrap_or(0.0),
-            longitude: payload.get("longitude").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            latitude: payload
+                .get("latitude")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0),
+            longitude: payload
+                .get("longitude")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0),
             title: payload
                 .get("title")
                 .and_then(|v| v.as_str())
@@ -1138,7 +1194,9 @@ pub fn decode_historical_content(hm: &HistoricalMessage) -> MessageContent {
             value: payload.get("value").and_then(|v| v.as_u64()).unwrap_or(1) as u8,
         },
         Some("todo") => {
-            if let Ok(todo) = serde_json::from_value::<gpui_telegram_proto::cards::TodoCard>(payload.clone()) {
+            if let Ok(todo) =
+                serde_json::from_value::<gpui_telegram_proto::cards::TodoCard>(payload.clone())
+            {
                 MessageContent::Todo(todo)
             } else {
                 MessageContent::Text {
@@ -1187,7 +1245,10 @@ pub fn decode_historical_content(hm: &HistoricalMessage) -> MessageContent {
             }
         }
         Some("call") => {
-            let is_video = payload.get("is_video").and_then(|v| v.as_bool()).unwrap_or(false);
+            let is_video = payload
+                .get("is_video")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let dur = payload
                 .get("duration_seconds")
                 .or_else(|| payload.get("duration_secs"))
@@ -1198,13 +1259,14 @@ pub fn decode_historical_content(hm: &HistoricalMessage) -> MessageContent {
                 .or_else(|| payload.get("reason"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            let direction = if reason.eq_ignore_ascii_case("missed") || reason.eq_ignore_ascii_case("busy") {
-                CallDirection::Missed
-            } else if hm.is_outgoing.unwrap_or(false) {
-                CallDirection::Outgoing
-            } else {
-                CallDirection::Incoming
-            };
+            let direction =
+                if reason.eq_ignore_ascii_case("missed") || reason.eq_ignore_ascii_case("busy") {
+                    CallDirection::Missed
+                } else if hm.is_outgoing.unwrap_or(false) {
+                    CallDirection::Outgoing
+                } else {
+                    CallDirection::Incoming
+                };
             let status_text = if !reason.is_empty() {
                 reason.to_string()
             } else if dur > 0 {
@@ -1213,14 +1275,21 @@ pub fn decode_historical_content(hm: &HistoricalMessage) -> MessageContent {
                 "Call".to_string()
             };
             MessageContent::Call {
-                call_type: if is_video { CallType::Video } else { CallType::Voice },
+                call_type: if is_video {
+                    CallType::Video
+                } else {
+                    CallType::Voice
+                },
                 direction,
                 duration_secs: dur,
                 status_text,
             }
         }
         Some("serviceaction") | Some("service_action") => {
-            let action_str = payload.get("action").and_then(|v| v.as_str()).unwrap_or("custom");
+            let action_str = payload
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("custom");
             let svc_text = payload
                 .get("text")
                 .and_then(|v| v.as_str())
@@ -1261,7 +1330,9 @@ pub fn decode_historical_content(hm: &HistoricalMessage) -> MessageContent {
             is_edited: false,
         },
         Some("generativecard") | Some("generative_card") => {
-            if let Ok(card) = serde_json::from_value::<gpui_telegram_proto::cards::GenerativeCard>(payload.clone()) {
+            if let Ok(card) = serde_json::from_value::<gpui_telegram_proto::cards::GenerativeCard>(
+                payload.clone(),
+            ) {
                 MessageContent::GenerativeCard(card)
             } else {
                 MessageContent::Text {
@@ -1298,7 +1369,9 @@ pub fn decode_service_action_type(action: &str) -> ServiceType {
     }
 }
 
-pub fn proto_poll_card_to_stage_content(poll: &gpui_telegram_proto::cards::PollCard) -> MessageContent {
+pub fn proto_poll_card_to_stage_content(
+    poll: &gpui_telegram_proto::cards::PollCard,
+) -> MessageContent {
     let poll_type = if poll.is_quiz {
         PollType::Quiz
     } else if poll.is_anonymous {
@@ -1333,7 +1406,10 @@ pub fn proto_poll_card_to_stage_content(poll: &gpui_telegram_proto::cards::PollC
     }
 }
 
-pub fn apply_poll_card_meta(meta: &mut MessageRichMeta, poll: &gpui_telegram_proto::cards::PollCard) {
+pub fn apply_poll_card_meta(
+    meta: &mut MessageRichMeta,
+    poll: &gpui_telegram_proto::cards::PollCard,
+) {
     let pid = if poll.poll_id > 0 {
         Some(poll.poll_id)
     } else {
@@ -1395,21 +1471,23 @@ pub fn extract_historical_message_meta(hm: &HistoricalMessage) -> MessageRichMet
     }
     for r in &hm.reactions {
         if !r.user_ids.is_empty() {
-            meta.reaction_voters.insert(r.emoji.clone(), r.user_ids.clone());
+            meta.reaction_voters
+                .insert(r.emoji.clone(), r.user_ids.clone());
         }
     }
 
-    let proto_entities: Vec<gpui_telegram_proto::message::MessageEntity> = if !hm.entities.is_empty() {
-        hm.entities.clone()
-    } else if let Some(val) = hm.content.as_ref() {
-        let payload = val.get("data").unwrap_or(val);
-        payload
-            .get("entities")
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
+    let proto_entities: Vec<gpui_telegram_proto::message::MessageEntity> =
+        if !hm.entities.is_empty() {
+            hm.entities.clone()
+        } else if let Some(val) = hm.content.as_ref() {
+            let payload = val.get("data").unwrap_or(val);
+            payload
+                .get("entities")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
     meta.entities = proto_entities.iter().map(proto_entity_to_rich).collect();
 
     if let Some(val) = hm.content.as_ref() {
@@ -1476,7 +1554,10 @@ pub fn extract_historical_message_meta(hm: &HistoricalMessage) -> MessageRichMet
                     })
                     .collect();
             }
-        } else if matches!(kind_lower.as_deref(), Some("htmlwidget") | Some("html_widget")) {
+        } else if matches!(
+            kind_lower.as_deref(),
+            Some("htmlwidget") | Some("html_widget")
+        ) {
             meta.html_widget_url = payload
                 .get("widget_url")
                 .or_else(|| payload.get("url"))
@@ -1548,7 +1629,9 @@ pub fn group_album_messages(
                     } = &m.content
                     {
                         if merged_caption.is_none() {
-                            if let Some(c) = caption.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                            if let Some(c) =
+                                caption.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                            {
                                 merged_caption = Some(c.to_string());
                             }
                         }
@@ -1680,21 +1763,27 @@ fn message_content_preview(content: &MessageContent) -> String {
         MessageContent::LocalBotAssistCard(_) => "[安全存储卡片]".to_string(),
         MessageContent::AgentPlanCard(plan) => plan.summary_text(true),
         MessageContent::ContextCompactionMarker(marker) => marker.summary_text(true),
-        MessageContent::Document { file_name, caption, .. } => {
-            caption.clone().unwrap_or_else(|| format!("📄 {file_name}"))
-        }
-        MessageContent::Audio { title, performer, duration_secs, .. } => {
-            let label = title
-                .as_deref()
-                .or(performer.as_deref())
-                .unwrap_or("Audio");
+        MessageContent::Document {
+            file_name, caption, ..
+        } => caption.clone().unwrap_or_else(|| format!("📄 {file_name}")),
+        MessageContent::Audio {
+            title,
+            performer,
+            duration_secs,
+            ..
+        } => {
+            let label = title.as_deref().or(performer.as_deref()).unwrap_or("Audio");
             format!("🎵 {label} ({duration_secs}s)")
         }
         MessageContent::Sticker { emoji, .. } => format!("{emoji} Sticker"),
         MessageContent::Animation { caption, .. } => {
             caption.clone().unwrap_or_else(|| "GIF".to_string())
         }
-        MessageContent::Contact { first_name, last_name, .. } => {
+        MessageContent::Contact {
+            first_name,
+            last_name,
+            ..
+        } => {
             let full = match last_name.as_deref() {
                 Some(ln) if !ln.is_empty() => format!("{first_name} {ln}"),
                 _ => first_name.clone(),
@@ -1706,19 +1795,27 @@ fn message_content_preview(content: &MessageContent) -> String {
         MessageContent::WebPage { title, url, .. } => title.clone().unwrap_or_else(|| url.clone()),
         MessageContent::Dice { emoji, value } => format!("{emoji} ({value})"),
         MessageContent::Todo(todo) => format!("☑️ {}", todo.title),
-        MessageContent::HtmlWidget { title, .. } => {
-            title.clone().unwrap_or_else(|| "Interactive Widget".to_string())
-        }
+        MessageContent::HtmlWidget { title, .. } => title
+            .clone()
+            .unwrap_or_else(|| "Interactive Widget".to_string()),
     }
 }
 
 pub fn resolve_reply_references(models: &mut [MessageItemModel], existing: &[MessageItemModel]) {
     let mut index: HashMap<u64, (String, String)> = existing
         .iter()
-        .map(|m| (m.id, (m.sender_name.clone(), message_content_preview(&m.content))))
+        .map(|m| {
+            (
+                m.id,
+                (m.sender_name.clone(), message_content_preview(&m.content)),
+            )
+        })
         .collect();
     for m in models.iter() {
-        index.insert(m.id, (m.sender_name.clone(), message_content_preview(&m.content)));
+        index.insert(
+            m.id,
+            (m.sender_name.clone(), message_content_preview(&m.content)),
+        );
     }
     for m in models.iter_mut() {
         if let Some(ref mut reply) = m.reply_to {
@@ -1885,13 +1982,13 @@ pub fn reconcile_remote_and_local_messages(
             unanchored.push(m);
         }
     }
-    anchored.sort_by_key(|(anchor_id, created_at_ms, idx, m)| {
-        (*anchor_id, *created_at_ms, m.id, *idx)
-    });
+    anchored
+        .sort_by_key(|(anchor_id, created_at_ms, idx, m)| (*anchor_id, *created_at_ms, m.id, *idx));
 
     let mut placed = vec![false; anchored.len()];
-    let mut reconciled =
-        Vec::with_capacity(server_models.len() + dedup_sending.len() + anchored.len() + unanchored.len());
+    let mut reconciled = Vec::with_capacity(
+        server_models.len() + dedup_sending.len() + anchored.len() + unanchored.len(),
+    );
 
     // 1. Anchored local items that precede the oldest server message in this window
     //    (only when `anchor_id > 0`, meaning the card was anchored to a specific earlier remote
@@ -1921,9 +2018,8 @@ pub fn reconcile_remote_and_local_messages(
                 continue;
             }
             let exact = *anchor_id == cur_id;
-            let in_deleted_gap = next_id_opt.is_some_and(|next_id| {
-                *anchor_id > cur_id && *anchor_id < next_id
-            });
+            let in_deleted_gap =
+                next_id_opt.is_some_and(|next_id| *anchor_id > cur_id && *anchor_id < next_id);
             if exact || in_deleted_gap {
                 reconciled.push(m.clone());
                 placed[i] = true;
@@ -2115,7 +2211,9 @@ pub fn apply_fenced_history_response_preserving_with_locals(
             existing.invert_caption = extracted.invert_caption;
             existing.via_bot_id = extracted.via_bot_id.or(existing.via_bot_id);
             existing.views_count = extracted.views_count.or(existing.views_count);
-            existing.post_author = extracted.post_author.or_else(|| existing.post_author.clone());
+            existing.post_author = extracted
+                .post_author
+                .or_else(|| existing.post_author.clone());
             existing.edit_date = extracted.edit_date.or_else(|| existing.edit_date.clone());
             if extracted.forward_from.is_some() {
                 existing.forward_from = extracted.forward_from;

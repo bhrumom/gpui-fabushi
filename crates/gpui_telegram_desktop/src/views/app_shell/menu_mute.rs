@@ -61,6 +61,10 @@ impl Render for MenuMute {
         div()
             .text_xs()
             .text_color(rgb(0xFFFFFF))
-            .child(if self.is_muted { "Unmute Notifications" } else { "Mute Notifications..." })
+            .child(if self.is_muted {
+                "Unmute Notifications"
+            } else {
+                "Mute Notifications..."
+            })
     }
 }

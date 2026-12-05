@@ -5,8 +5,6 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use gpui::prelude::FluentBuilder;
-use gpui::*;
 use fabushi_ui_specs::contracts::avatar::{AvatarMood, avatar_head_color};
 use fabushi_ui_specs::contracts::channels::{
     CHANNEL_ASSIGNMENT_LIMIT_ERROR, Channel, ChannelIcon, ChannelMember, ChannelMessage,
@@ -14,6 +12,8 @@ use fabushi_ui_specs::contracts::channels::{
 };
 use fabushi_ui_specs::contracts::conversation::ConversationMessageStatus;
 use fabushi_ui_specs::contracts::mentions::without_own_name_label;
+use gpui::prelude::FluentBuilder;
+use gpui::*;
 use serde::{Deserialize, Serialize};
 
 use crate::components::bloub_avatar::{
@@ -22,9 +22,7 @@ use crate::components::bloub_avatar::{
     ChannelClusterEval, ChannelWorkerBrief, SidebarPlushRingKind, channel_activity_sentence,
     render_agent_avatar, render_channel_avatar, resolve_channel_cluster_sized,
 };
-use crate::theme::openbot_palette::{
-    OpenBotColorScheme, OpenBotPalette, parse_css_color_to_rgba,
-};
+use crate::theme::openbot_palette::{OpenBotColorScheme, OpenBotPalette, parse_css_color_to_rgba};
 use crate::theme::{IconName, tg_icon_rgba};
 
 /// Maximum overlapping avatars rendered in the channel conversation header row (`3`).
@@ -34,13 +32,16 @@ pub const CHANNEL_HEADER_OVERLAP_PX: f32 = CHANNEL_ROW_OVERLAP_PX;
 /// Horizontal negative overlap between adjacent active/departing worker avatars (`-8.0px`).
 pub const CHANNEL_ACTIVITY_OVERLAP_PX: f32 = BLOUB_ACTIVITY_OVERLAP_PX;
 /// Automatic transfer/reassignment loop threshold (`8`).
-pub const CHANNEL_ASSIGNMENT_LIMIT: u64 = fabushi_ui_specs::contracts::channels::CHANNEL_ASSIGNMENT_LIMIT;
+pub const CHANNEL_ASSIGNMENT_LIMIT: u64 =
+    fabushi_ui_specs::contracts::channels::CHANNEL_ASSIGNMENT_LIMIT;
 /// Maximum concurrent active channel tasks before queuing with `ChannelFull` (`2`).
-pub const CHANNEL_PARALLEL_LIMIT: usize = fabushi_ui_specs::contracts::channels::CHANNEL_PARALLEL_LIMIT;
+pub const CHANNEL_PARALLEL_LIMIT: usize =
+    fabushi_ui_specs::contracts::channels::CHANNEL_PARALLEL_LIMIT;
 /// Maximum bot-to-bot `channel_reply` replies per parent task (`2`).
 pub const CHANNEL_REPLY_LIMIT: usize = fabushi_ui_specs::contracts::channels::CHANNEL_REPLY_LIMIT;
 /// Maximum characters for a single bot-to-bot `channel_reply` message (`2_000`).
-pub const CHANNEL_REPLY_CHARACTERS: usize = fabushi_ui_specs::contracts::channels::CHANNEL_REPLY_CHARACTERS;
+pub const CHANNEL_REPLY_CHARACTERS: usize =
+    fabushi_ui_specs::contracts::channels::CHANNEL_REPLY_CHARACTERS;
 /// Minimum conversation viewport width (`424px`).
 pub const CHANNEL_CONVERSATION_MIN_WIDTH_PX: f32 = 424.0;
 /// Fallback display label shown when a channel message author has been deleted or is unavailable (`UI-F11`).
@@ -188,9 +189,16 @@ impl AwaitingReplyEntry {
 /// Interactive row and header actions emitted by `AwaitingRepliesTracker`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AwaitingReplyAction {
-    Answer { agent_id: String },
-    Steer { agent_id: String, delivery_id: String },
-    Stop { agent_id: String },
+    Answer {
+        agent_id: String,
+    },
+    Steer {
+        agent_id: String,
+        delivery_id: String,
+    },
+    Stop {
+        agent_id: String,
+    },
     Dismiss,
 }
 
@@ -383,10 +391,7 @@ impl StoppedChannelTaskBannerItem {
             let mut names = Vec::new();
             for id in &self.run_agent_ids {
                 if seen.insert(id.as_str()) {
-                    let display = agent_names
-                        .get(id)
-                        .cloned()
-                        .unwrap_or_else(|| id.clone());
+                    let display = agent_names.get(id).cloned().unwrap_or_else(|| id.clone());
                     names.push(display);
                 }
             }
@@ -494,7 +499,10 @@ impl ChannelStoppedTasksState {
                     && matches!(t.state, ChannelTaskState::Paused | ChannelTaskState::Failed)
             })
             .map(|t| {
-                let run_agents = by_root.get(t.root_task_id.as_str()).cloned().unwrap_or_default();
+                let run_agents = by_root
+                    .get(t.root_task_id.as_str())
+                    .cloned()
+                    .unwrap_or_default();
                 StoppedChannelTaskBannerItem::from_channel_task(t, run_agents)
             })
             .collect();
@@ -585,10 +593,7 @@ pub fn render_tucked_awaiting_replies_section<V: 'static>(
     }
     let ob = palette.openbot_palette();
     let is_zh = lang_id.starts_with("zh");
-    let settled = entries
-        .iter()
-        .filter(|e| e.state.is_settled())
-        .count();
+    let settled = entries.iter().filter(|e| e.state.is_settled()).count();
     let total = entries.len();
     let all_done = settled == total;
     let hover_bg = ob.hover();
@@ -681,11 +686,41 @@ pub fn render_tucked_awaiting_replies_section<V: 'static>(
             let is_active = entry.state.is_active();
             let can_answer = entry.can_answer();
             let status_txt = match entry.state {
-                AwaitingReplyState::Working => if is_zh { "思考中" } else { "Working" },
-                AwaitingReplyState::Asked => if is_zh { "待响应" } else { "Asked" },
-                AwaitingReplyState::Replied => if is_zh { "已回复" } else { "Replied" },
-                AwaitingReplyState::Stopped => if is_zh { "已停止" } else { "Stopped" },
-                AwaitingReplyState::Failed => if is_zh { "失败" } else { "Failed" },
+                AwaitingReplyState::Working => {
+                    if is_zh {
+                        "思考中"
+                    } else {
+                        "Working"
+                    }
+                }
+                AwaitingReplyState::Asked => {
+                    if is_zh {
+                        "待响应"
+                    } else {
+                        "Asked"
+                    }
+                }
+                AwaitingReplyState::Replied => {
+                    if is_zh {
+                        "已回复"
+                    } else {
+                        "Replied"
+                    }
+                }
+                AwaitingReplyState::Stopped => {
+                    if is_zh {
+                        "已停止"
+                    } else {
+                        "Stopped"
+                    }
+                }
+                AwaitingReplyState::Failed => {
+                    if is_zh {
+                        "失败"
+                    } else {
+                        "Failed"
+                    }
+                }
             };
             let status_col = match entry.state {
                 AwaitingReplyState::Replied => ob.success(),
@@ -694,17 +729,29 @@ pub fn render_tucked_awaiting_replies_section<V: 'static>(
                 _ => ob.text_muted(),
             };
             let mood = match entry.state {
-                AwaitingReplyState::Working => fabushi_ui_specs::contracts::avatar::AvatarMood::Working,
-                AwaitingReplyState::Asked => fabushi_ui_specs::contracts::avatar::AvatarMood::Waiting,
-                AwaitingReplyState::Failed => fabushi_ui_specs::contracts::avatar::AvatarMood::Failed,
-                AwaitingReplyState::Replied => fabushi_ui_specs::contracts::avatar::AvatarMood::Responded,
-                AwaitingReplyState::Stopped => fabushi_ui_specs::contracts::avatar::AvatarMood::Idle,
+                AwaitingReplyState::Working => {
+                    fabushi_ui_specs::contracts::avatar::AvatarMood::Working
+                }
+                AwaitingReplyState::Asked => {
+                    fabushi_ui_specs::contracts::avatar::AvatarMood::Waiting
+                }
+                AwaitingReplyState::Failed => {
+                    fabushi_ui_specs::contracts::avatar::AvatarMood::Failed
+                }
+                AwaitingReplyState::Replied => {
+                    fabushi_ui_specs::contracts::avatar::AvatarMood::Responded
+                }
+                AwaitingReplyState::Stopped => {
+                    fabushi_ui_specs::contracts::avatar::AvatarMood::Idle
+                }
             };
             let clean_agent_name = crate::views::composer::collapse_single_line(&entry.agent_name);
             rows_el = rows_el.child(
                 div()
                     .id(("composer-stack-subtask-row", idx))
-                    .h(px(crate::views::openbot::queue_and_voice::COMPOSER_STACK_ROW_HEIGHT_PX))
+                    .h(px(
+                        crate::views::openbot::queue_and_voice::COMPOSER_STACK_ROW_HEIGHT_PX,
+                    ))
                     .px(px(13.0))
                     .overflow_hidden()
                     .flex()
@@ -750,7 +797,11 @@ pub fn render_tucked_awaiting_replies_section<V: 'static>(
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(stop_hover))
                                 .text_size(px(11.0))
-                                .text_color(if can_answer { ob.warning() } else { ob.text_secondary() })
+                                .text_color(if can_answer {
+                                    ob.warning()
+                                } else {
+                                    ob.text_secondary()
+                                })
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, _, _, cx| {
@@ -878,7 +929,9 @@ pub fn render_tucked_stopped_tasks_section<V: 'static>(
         box_el = box_el.child(
             div()
                 .id(("composer-stack-stopped-row", idx))
-                .h(px(crate::views::openbot::queue_and_voice::COMPOSER_STACK_ROW_HEIGHT_PX))
+                .h(px(
+                    crate::views::openbot::queue_and_voice::COMPOSER_STACK_ROW_HEIGHT_PX,
+                ))
                 .overflow_hidden()
                 .flex()
                 .items_center()

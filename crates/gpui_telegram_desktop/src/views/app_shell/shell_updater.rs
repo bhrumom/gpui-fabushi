@@ -6,8 +6,8 @@ use gpui::*;
 use tokio::sync::mpsc;
 
 use crate::app::updater::{
-    format_download_progress_text, DesktopUpdateState, DesktopUpdater, UpdaterNetworkOptions,
-    CURRENT_APP_VERSION,
+    CURRENT_APP_VERSION, DesktopUpdateState, DesktopUpdater, UpdaterNetworkOptions,
+    format_download_progress_text,
 };
 use crate::i18n::tr_str;
 use crate::views::shell::AppShell;
@@ -50,27 +50,31 @@ impl AppShell {
 
     /// Spawns a periodic background updater loop (initial 2s delay, then every 30 minutes).
     pub(crate) fn spawn_auto_update_loop(&self, cx: &mut Context<Self>) {
-        cx.spawn(async move |weak_shell: WeakEntity<Self>, app: &mut AsyncApp| {
-            app.background_executor().timer(Duration::from_secs(2)).await;
-            loop {
-                let keep = weak_shell
-                    .update(app, |shell, cx| {
-                        let force = std::env::var("FABUSHI_FORCE_UPDATE_CHECK")
-                            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-                        if shell.preferences.auto_update_enabled || force {
-                            shell.trigger_update_check(false, cx);
-                        }
-                        true
-                    })
-                    .unwrap_or(false);
-                if !keep {
-                    break;
-                }
+        cx.spawn(
+            async move |weak_shell: WeakEntity<Self>, app: &mut AsyncApp| {
                 app.background_executor()
-                    .timer(Duration::from_secs(1800))
+                    .timer(Duration::from_secs(2))
                     .await;
-            }
-        })
+                loop {
+                    let keep = weak_shell
+                        .update(app, |shell, cx| {
+                            let force = std::env::var("FABUSHI_FORCE_UPDATE_CHECK")
+                                .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+                            if shell.preferences.auto_update_enabled || force {
+                                shell.trigger_update_check(false, cx);
+                            }
+                            true
+                        })
+                        .unwrap_or(false);
+                    if !keep {
+                        break;
+                    }
+                    app.background_executor()
+                        .timer(Duration::from_secs(1800))
+                        .await;
+                }
+            },
+        )
         .detach();
     }
 
@@ -87,65 +91,67 @@ impl AppShell {
         let net_opts = self.updater_network_options();
         let runtime = self.client.runtime().clone();
 
-        cx.spawn(async move |weak_shell: WeakEntity<Self>, app: &mut AsyncApp| {
-            let res = runtime
-                .spawn(async move {
-                    DesktopUpdater::check_for_updates_with_options(
-                        feed_override.as_deref(),
-                        CURRENT_APP_VERSION,
-                        &net_opts,
-                    )
+        cx.spawn(
+            async move |weak_shell: WeakEntity<Self>, app: &mut AsyncApp| {
+                let res = runtime
+                    .spawn(async move {
+                        DesktopUpdater::check_for_updates_with_options(
+                            feed_override.as_deref(),
+                            CURRENT_APP_VERSION,
+                            &net_opts,
+                        )
+                        .await
+                    })
                     .await
-                })
-                .await
-                .unwrap_or_else(|e| Err(format!("Updater task panicked: {e}")));
+                    .unwrap_or_else(|e| Err(format!("Updater task panicked: {e}")));
 
-            let _ = weak_shell.update(app, |shell, cx| {
-                shell.overlays.update_op_in_flight = false;
-                let is_zh = shell.theme_state.is_chinese_locale;
-                match res {
-                    Ok(Some(info)) => {
-                        let ver = info.version.clone();
-                        shell.overlays.update_banner_dismissed_version = None;
-                        shell.overlays.updater_state = DesktopUpdateState::Available { info };
-                        let msg = if is_zh {
-                            format!("发现新版本 Fabushi v{ver}，可一键更新")
-                        } else {
-                            format!("Fabushi v{ver} is available for one-click update")
-                        };
-                        shell.show_non_chat_toast(msg, 3200, cx);
-                    }
-                    Ok(None) => {
-                        shell.overlays.updater_state = DesktopUpdateState::UpToDate {
-                            checked_version: CURRENT_APP_VERSION.to_string(),
-                        };
-                        if manual {
+                let _ = weak_shell.update(app, |shell, cx| {
+                    shell.overlays.update_op_in_flight = false;
+                    let is_zh = shell.theme_state.is_chinese_locale;
+                    match res {
+                        Ok(Some(info)) => {
+                            let ver = info.version.clone();
+                            shell.overlays.update_banner_dismissed_version = None;
+                            shell.overlays.updater_state = DesktopUpdateState::Available { info };
                             let msg = if is_zh {
-                                format!("当前已是最新版本 Fabushi v{CURRENT_APP_VERSION}")
+                                format!("发现新版本 Fabushi v{ver}，可一键更新")
                             } else {
-                                format!("You're up to date (Fabushi v{CURRENT_APP_VERSION})")
+                                format!("Fabushi v{ver} is available for one-click update")
                             };
-                            shell.show_non_chat_toast(msg, 2400, cx);
+                            shell.show_non_chat_toast(msg, 3200, cx);
+                        }
+                        Ok(None) => {
+                            shell.overlays.updater_state = DesktopUpdateState::UpToDate {
+                                checked_version: CURRENT_APP_VERSION.to_string(),
+                            };
+                            if manual {
+                                let msg = if is_zh {
+                                    format!("当前已是最新版本 Fabushi v{CURRENT_APP_VERSION}")
+                                } else {
+                                    format!("You're up to date (Fabushi v{CURRENT_APP_VERSION})")
+                                };
+                                shell.show_non_chat_toast(msg, 2400, cx);
+                            }
+                        }
+                        Err(err) => {
+                            shell.overlays.updater_state = DesktopUpdateState::Idle {
+                                last_checked_ok: false,
+                                last_error: Some(err.clone()),
+                            };
+                            if manual {
+                                let prefix = tr_str(
+                                    shell.active_lang_id(),
+                                    "检查更新失败",
+                                    "Failed to check for updates",
+                                );
+                                shell.show_non_chat_toast(format!("{prefix}: {err}"), 3000, cx);
+                            }
                         }
                     }
-                    Err(err) => {
-                        shell.overlays.updater_state = DesktopUpdateState::Idle {
-                            last_checked_ok: false,
-                            last_error: Some(err.clone()),
-                        };
-                        if manual {
-                            let prefix = tr_str(
-                                shell.active_lang_id(),
-                                "检查更新失败",
-                                "Failed to check for updates",
-                            );
-                            shell.show_non_chat_toast(format!("{prefix}: {err}"), 3000, cx);
-                        }
-                    }
-                }
-                shell.sync_updater_state_to_views(cx);
-            });
-        })
+                    shell.sync_updater_state_to_views(cx);
+                });
+            },
+        )
         .detach();
     }
 
@@ -203,65 +209,72 @@ impl AppShell {
             let _ = tx.send(DownloadProgressEvent::Finished(res));
         });
 
-        cx.spawn(async move |weak_shell: WeakEntity<Self>, app: &mut AsyncApp| {
-            while let Some(ev) = rx.recv().await {
-                match ev {
-                    DownloadProgressEvent::Progress {
-                        downloaded_bytes,
-                        total_bytes,
-                        progress_pct,
-                    } => {
-                        let ok = weak_shell
-                            .update(app, |shell, cx| {
-                                shell.overlays.updater_state = DesktopUpdateState::Downloading {
-                                    info: info.clone(),
-                                    downloaded_bytes,
-                                    total_bytes,
-                                    progress_pct,
-                                };
-                                shell.sync_updater_state_to_views(cx);
-                            })
-                            .is_ok();
-                        if !ok {
+        cx.spawn(
+            async move |weak_shell: WeakEntity<Self>, app: &mut AsyncApp| {
+                while let Some(ev) = rx.recv().await {
+                    match ev {
+                        DownloadProgressEvent::Progress {
+                            downloaded_bytes,
+                            total_bytes,
+                            progress_pct,
+                        } => {
+                            let ok = weak_shell
+                                .update(app, |shell, cx| {
+                                    shell.overlays.updater_state =
+                                        DesktopUpdateState::Downloading {
+                                            info: info.clone(),
+                                            downloaded_bytes,
+                                            total_bytes,
+                                            progress_pct,
+                                        };
+                                    shell.sync_updater_state_to_views(cx);
+                                })
+                                .is_ok();
+                            if !ok {
+                                break;
+                            }
+                        }
+                        DownloadProgressEvent::Finished(res) => {
+                            let _ = weak_shell.update(app, |shell, cx| {
+                                shell.overlays.update_op_in_flight = false;
+                                match res {
+                                    Ok(staged_app) => {
+                                        let ver = info.version.clone();
+                                        shell.overlays.pending_update_release_notes =
+                                            info.release_notes.clone();
+                                        shell.overlays.updater_state =
+                                            DesktopUpdateState::ReadyToRestart {
+                                                version: ver.clone(),
+                                                staged_app_path: staged_app.clone(),
+                                            };
+                                        shell.sync_updater_state_to_views(cx);
+                                        shell.finish_and_relaunch_update(&ver, &staged_app, cx);
+                                    }
+                                    Err(err) => {
+                                        shell.overlays.updater_state = DesktopUpdateState::Failed {
+                                            error: err.clone(),
+                                            retry_info: Some(info.clone()),
+                                        };
+                                        let prefix = tr_str(
+                                            shell.active_lang_id(),
+                                            "更新安装失败",
+                                            "Update installation failed",
+                                        );
+                                        shell.show_non_chat_toast(
+                                            format!("{prefix}: {err}"),
+                                            3400,
+                                            cx,
+                                        );
+                                        shell.sync_updater_state_to_views(cx);
+                                    }
+                                }
+                            });
                             break;
                         }
                     }
-                    DownloadProgressEvent::Finished(res) => {
-                        let _ = weak_shell.update(app, |shell, cx| {
-                            shell.overlays.update_op_in_flight = false;
-                            match res {
-                                Ok(staged_app) => {
-                                    let ver = info.version.clone();
-                                    shell.overlays.pending_update_release_notes =
-                                        info.release_notes.clone();
-                                    shell.overlays.updater_state =
-                                        DesktopUpdateState::ReadyToRestart {
-                                            version: ver.clone(),
-                                            staged_app_path: staged_app.clone(),
-                                        };
-                                    shell.sync_updater_state_to_views(cx);
-                                    shell.finish_and_relaunch_update(&ver, &staged_app, cx);
-                                }
-                                Err(err) => {
-                                    shell.overlays.updater_state = DesktopUpdateState::Failed {
-                                        error: err.clone(),
-                                        retry_info: Some(info.clone()),
-                                    };
-                                    let prefix = tr_str(
-                                        shell.active_lang_id(),
-                                        "更新安装失败",
-                                        "Update installation failed",
-                                    );
-                                    shell.show_non_chat_toast(format!("{prefix}: {err}"), 3400, cx);
-                                    shell.sync_updater_state_to_views(cx);
-                                }
-                            }
-                        });
-                        break;
-                    }
                 }
-            }
-        })
+            },
+        )
         .detach();
     }
 
@@ -332,7 +345,11 @@ impl AppShell {
                 } else {
                     format!("Fabushi v{ver} is available")
                 };
-                let btn_label = if is_zh { "一键更新" } else { "Update & Restart" };
+                let btn_label = if is_zh {
+                    "一键更新"
+                } else {
+                    "Update & Restart"
+                };
                 let later_label = if is_zh { "稍后" } else { "Later" };
                 Some(
                     div()
@@ -463,7 +480,11 @@ impl AppShell {
                 } else {
                     format!("Update failed: {error}")
                 };
-                let retry_lbl = if is_zh { "重试更新" } else { "Retry Update" };
+                let retry_lbl = if is_zh {
+                    "重试更新"
+                } else {
+                    "Retry Update"
+                };
                 let close_lbl = if is_zh { "关闭" } else { "Dismiss" };
                 div()
                     .id("in-app-update-failed-banner")
@@ -519,7 +540,8 @@ impl AppShell {
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _e, _w, cx| {
-                                            this.overlays.updater_state = DesktopUpdateState::default();
+                                            this.overlays.updater_state =
+                                                DesktopUpdateState::default();
                                             this.sync_updater_state_to_views(cx);
                                         }),
                                     )

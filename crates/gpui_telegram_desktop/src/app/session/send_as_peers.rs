@@ -113,6 +113,9 @@ impl SendAsPeersSession {
             }
         }
 
-        available.first().map(|p| p.peer_id).unwrap_or(self.user_peer_id)
+        available
+            .first()
+            .map(|p| p.peer_id)
+            .unwrap_or(self.user_peer_id)
     }
 }

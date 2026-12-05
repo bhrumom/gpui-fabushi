@@ -6,9 +6,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui_telegram_desktop::app::{
-    compare_semver, is_newer_version, parse_github_release_json, parse_release_manifest,
-    AvailableUpdateInfo, DesktopUpdateState, DesktopUpdater, UpdaterNetworkOptions,
-    CURRENT_APP_VERSION,
+    AvailableUpdateInfo, CURRENT_APP_VERSION, DesktopUpdateState, DesktopUpdater,
+    UpdaterNetworkOptions, compare_semver, is_newer_version, parse_github_release_json,
+    parse_release_manifest,
 };
 use gpui_telegram_desktop::views::boxes::AboutBox;
 use gpui_telegram_desktop::views::settings::sections::SettingsAdvancedSections;
@@ -210,8 +210,18 @@ fn test_parse_manifest_and_github_release_fallback_json() {
     assert_eq!(gh_parsed.version, "1.4.0");
     assert!(gh_parsed.asset_url.ends_with(".zip"));
     assert!(gh_parsed.sha256.is_some());
-    assert!(gh_parsed.dmg_url.as_deref().is_some_and(|u| u.ends_with(".dmg")));
-    assert!(gh_parsed.pkg_url.as_deref().is_some_and(|u| u.ends_with(".pkg")));
+    assert!(
+        gh_parsed
+            .dmg_url
+            .as_deref()
+            .is_some_and(|u| u.ends_with(".dmg"))
+    );
+    assert!(
+        gh_parsed
+            .pkg_url
+            .as_deref()
+            .is_some_and(|u| u.ends_with(".pkg"))
+    );
 }
 
 #[test]
@@ -267,7 +277,11 @@ fn test_end_to_end_check_sha256_rejection_and_atomic_bundle_replacement() {
             }
         }
     });
-    fs::write(&bad_manifest_path, serde_json::to_string(&bad_manifest).unwrap()).unwrap();
+    fs::write(
+        &bad_manifest_path,
+        serde_json::to_string(&bad_manifest).unwrap(),
+    )
+    .unwrap();
 
     let good_manifest_path = tmp.path().join("latest-mac.json");
     let good_manifest = serde_json::json!({
@@ -281,7 +295,11 @@ fn test_end_to_end_check_sha256_rejection_and_atomic_bundle_replacement() {
             }
         }
     });
-    fs::write(&good_manifest_path, serde_json::to_string(&good_manifest).unwrap()).unwrap();
+    fs::write(
+        &good_manifest_path,
+        serde_json::to_string(&good_manifest).unwrap(),
+    )
+    .unwrap();
 
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
@@ -291,11 +309,13 @@ fn test_end_to_end_check_sha256_rejection_and_atomic_bundle_replacement() {
             .unwrap()
             .expect("should detect 1.3.0");
         let staging_bad = tmp.path().join("staging_bad");
-        let bad_res = DesktopUpdater::download_and_stage_update(&bad_info, &staging_bad, |_, _, _| {}).await;
+        let bad_res =
+            DesktopUpdater::download_and_stage_update(&bad_info, &staging_bad, |_, _, _| {}).await;
         assert!(bad_res.is_err(), "tampered SHA-256 must fail verification");
         assert!(bad_res.unwrap_err().contains("SHA-256 verification failed"));
 
-        let plist_still_old = fs::read_to_string(installed_app.join("Contents/Info.plist")).unwrap();
+        let plist_still_old =
+            fs::read_to_string(installed_app.join("Contents/Info.plist")).unwrap();
         assert!(plist_still_old.contains("<string>1.2.0</string>"));
 
         let good_feed = format!("file://{}", good_manifest_path.display());
@@ -310,17 +330,14 @@ fn test_end_to_end_check_sha256_rejection_and_atomic_bundle_replacement() {
             .expect("should detect newer 1.3.0");
         let staging_good = tmp.path().join("staging_good");
         let mut saw_progress = false;
-        let staged_app = DesktopUpdater::download_and_stage_update(
-            &good_info,
-            &staging_good,
-            |_, _, pct| {
+        let staged_app =
+            DesktopUpdater::download_and_stage_update(&good_info, &staging_good, |_, _, pct| {
                 if pct == 100 {
                     saw_progress = true;
                 }
-            },
-        )
-        .await
-        .expect("valid archive should stage cleanly");
+            })
+            .await
+            .expect("valid archive should stage cleanly");
         assert!(saw_progress);
 
         DesktopUpdater::replace_app_bundle_in_place(&staged_app, &installed_app)
@@ -331,7 +348,10 @@ fn test_end_to_end_check_sha256_rejection_and_atomic_bundle_replacement() {
         let out = Command::new(installed_app.join("Contents/MacOS/gpui_telegram_desktop"))
             .output()
             .unwrap();
-        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "Fabushi Desktop v1.3.0");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "Fabushi Desktop v1.3.0"
+        );
     });
 }
 
@@ -342,7 +362,10 @@ fn test_settings_advanced_and_about_fabushi_integration() {
 
     let about_fabushi = AboutBox::new_fabushi();
     assert!(about_fabushi.version_text.contains(CURRENT_APP_VERSION));
-    assert_eq!(about_fabushi.github_url, "https://github.com/bhrumom/gpui-telegram");
+    assert_eq!(
+        about_fabushi.github_url,
+        "https://github.com/bhrumom/gpui-telegram"
+    );
 
     let mut adv = SettingsAdvancedSections::new();
     assert_eq!(adv.current_version, CURRENT_APP_VERSION);

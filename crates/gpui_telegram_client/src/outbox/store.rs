@@ -1,8 +1,8 @@
-use crate::cache::sqlite_cache::{db_err, SqliteClientCache};
+use crate::cache::sqlite_cache::{SqliteClientCache, db_err};
 use crate::net::RichSendMessageRequest;
 use gpui_telegram_core::error::{Result, TelegramError};
 use gpui_telegram_proto::message::MessageContent;
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Arc;
@@ -63,14 +63,17 @@ pub struct OutboxMessageRecord {
 
 impl OutboxMessageRecord {
     pub fn decode_request(&self) -> Result<RichSendMessageRequest> {
-        serde_json::from_str(&self.payload_json).map_err(|e| TelegramError::Serialization(e.to_string()))
+        serde_json::from_str(&self.payload_json)
+            .map_err(|e| TelegramError::Serialization(e.to_string()))
     }
 }
 
 pub(crate) fn preview_from_request(req: &RichSendMessageRequest) -> String {
     if let Some(ref t) = req.text {
         let trimmed = t.trim();
-        if !trimmed.is_empty() { return trimmed.chars().take(120).collect(); }
+        if !trimmed.is_empty() {
+            return trimmed.chars().take(120).collect();
+        }
     }
     match req.content.as_ref() {
         Some(MessageContent::Text { text, .. }) => text.trim().chars().take(120).collect(),
@@ -79,41 +82,69 @@ pub(crate) fn preview_from_request(req: &RichSendMessageRequest) -> String {
         Some(MessageContent::Todo(t)) => format!("[Checklist: {}]", t.title),
         Some(MessageContent::Invoice(i)) => format!("[Invoice: {}]", i.title),
         Some(MessageContent::GenerativeCard(g)) => format!("[Card: {}]", g.title),
-        Some(MessageContent::Photo { caption, .. }) => caption.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        Some(MessageContent::Photo { caption, .. }) => caption
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(|c| format!("[Photo] {}", c.chars().take(100).collect::<String>()))
             .unwrap_or_else(|| "[Photo]".to_string()),
-        Some(MessageContent::Video { caption, .. }) => caption.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        Some(MessageContent::Video { caption, .. }) => caption
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(|c| format!("[Video] {}", c.chars().take(100).collect::<String>()))
             .unwrap_or_else(|| "[Video]".to_string()),
-        Some(MessageContent::Audio { title, .. }) => match title.as_deref().filter(|s| !s.trim().is_empty()) {
-            Some(t) => format!("[Audio: {t}]"),
-            None => "[Audio]".to_string(),
-        },
+        Some(MessageContent::Audio { title, .. }) => {
+            match title.as_deref().filter(|s| !s.trim().is_empty()) {
+                Some(t) => format!("[Audio: {t}]"),
+                None => "[Audio]".to_string(),
+            }
+        }
         Some(MessageContent::Voice(v)) => format!("[Voice {}s]", v.duration_seconds),
         Some(MessageContent::VideoNote(v)) => format!("[Video Note {}s]", v.duration_seconds),
         Some(MessageContent::Document { file_name, .. }) => format!("[File: {file_name}]"),
-        Some(MessageContent::Media(m)) => m.caption.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        Some(MessageContent::Media(m)) => m
+            .caption
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(|c| format!("[Media] {}", c.chars().take(100).collect::<String>()))
             .or_else(|| m.file_name.as_ref().map(|n| format!("[File: {n}]")))
             .unwrap_or_else(|| "[Media]".to_string()),
-        Some(MessageContent::Sticker(s)) => match s.emoji.as_deref().filter(|e| !e.trim().is_empty()) {
-            Some(e) => format!("[Sticker {e}]"),
-            None => "[Sticker]".to_string(),
-        },
-        Some(MessageContent::Animation(a)) => a.caption.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        Some(MessageContent::Sticker(s)) => {
+            match s.emoji.as_deref().filter(|e| !e.trim().is_empty()) {
+                Some(e) => format!("[Sticker {e}]"),
+                None => "[Sticker]".to_string(),
+            }
+        }
+        Some(MessageContent::Animation(a)) => a
+            .caption
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(|c| format!("[GIF] {}", c.chars().take(100).collect::<String>()))
             .unwrap_or_else(|| "[GIF]".to_string()),
         Some(MessageContent::Contact(c)) => format!("[Contact: {}]", c.first_name),
-        Some(MessageContent::Location(l)) => { format!("[Location: {:.4}, {:.4}]", l.latitude, l.longitude) }
-        Some(MessageContent::LiveLocation(l)) => { format!("[Live Location: {:.4}, {:.4}]", l.latitude, l.longitude) }
+        Some(MessageContent::Location(l)) => {
+            format!("[Location: {:.4}, {:.4}]", l.latitude, l.longitude)
+        }
+        Some(MessageContent::LiveLocation(l)) => {
+            format!("[Live Location: {:.4}, {:.4}]", l.latitude, l.longitude)
+        }
         Some(MessageContent::Venue(v)) => format!("[Venue: {}]", v.title),
-        Some(MessageContent::WebPage(w)) => match w.title.as_deref().filter(|t| !t.trim().is_empty()) {
-            Some(t) => format!("[Link: {t}]"),
-            None => format!("[Link: {}]", w.url),
-        },
+        Some(MessageContent::WebPage(w)) => {
+            match w.title.as_deref().filter(|t| !t.trim().is_empty()) {
+                Some(t) => format!("[Link: {t}]"),
+                None => format!("[Link: {}]", w.url),
+            }
+        }
         Some(MessageContent::Dice(d)) => format!("[Dice {} {}]", d.emoji, d.value),
         Some(MessageContent::Call(c)) => {
-            if c.is_video { "[Video Call]".to_string() } else { "[Voice Call]".to_string() }
+            if c.is_video {
+                "[Video Call]".to_string()
+            } else {
+                "[Voice Call]".to_string()
+            }
         }
         Some(MessageContent::ServiceAction(s)) => {
             if s.text.trim().is_empty() {
@@ -133,7 +164,9 @@ pub struct OutboxStore {
 }
 
 impl std::fmt::Debug for OutboxStore {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.debug_struct("OutboxStore").finish() }
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OutboxStore").finish()
+    }
 }
 
 impl OutboxStore {
@@ -147,7 +180,9 @@ impl OutboxStore {
         Ok(Self { cache })
     }
 
-    pub(crate) fn from_cache(cache: Arc<SqliteClientCache>) -> Self { Self { cache } }
+    pub(crate) fn from_cache(cache: Arc<SqliteClientCache>) -> Self {
+        Self { cache }
+    }
 
     fn row_to_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<OutboxMessageRecord> {
         let status_raw: String = r.get(4)?;
@@ -166,7 +201,12 @@ impl OutboxStore {
         })
     }
 
-    pub fn enqueue(&self, req: &RichSendMessageRequest, nonce: u64, now_ms: i64) -> Result<OutboxMessageRecord> {
+    pub fn enqueue(
+        &self,
+        req: &RichSendMessageRequest,
+        nonce: u64,
+        now_ms: i64,
+    ) -> Result<OutboxMessageRecord> {
         self.insert_with_status(req, nonce, OutboxStatus::Pending, now_ms)
     }
 
@@ -175,7 +215,9 @@ impl OutboxStore {
         req: &RichSendMessageRequest,
         nonce: u64,
         now_ms: i64,
-    ) -> Result<OutboxMessageRecord> { self.insert_with_status(req, nonce, OutboxStatus::InFlight, now_ms) }
+    ) -> Result<OutboxMessageRecord> {
+        self.insert_with_status(req, nonce, OutboxStatus::InFlight, now_ms)
+    }
 
     fn insert_with_status(
         &self,
@@ -184,15 +226,26 @@ impl OutboxStore {
         initial_status: OutboxStatus,
         now_ms: i64,
     ) -> Result<OutboxMessageRecord> {
-        if req.chat_id <= 0 { return Err(TelegramError::Validation("Outbox chat_id must be positive".into())); }
+        if req.chat_id <= 0 {
+            return Err(TelegramError::Validation(
+                "Outbox chat_id must be positive".into(),
+            ));
+        }
         if nonce == 0 || nonce > i64::MAX as u64 {
-            return Err(TelegramError::Validation("client_nonce out of valid i64 range".into()));
+            return Err(TelegramError::Validation(
+                "client_nonce out of valid i64 range".into(),
+            ));
         }
         let has_content = req.content.is_some()
             || req.text.as_deref().is_some_and(|t| !t.trim().is_empty())
             || req.forward_from_msg_id.is_some();
-        if !has_content { return Err(TelegramError::Validation("Outbox message must have text or content".into())); }
-        let payload_json = serde_json::to_string(req).map_err(|e| TelegramError::Serialization(e.to_string()))?;
+        if !has_content {
+            return Err(TelegramError::Validation(
+                "Outbox message must have text or content".into(),
+            ));
+        }
+        let payload_json =
+            serde_json::to_string(req).map_err(|e| TelegramError::Serialization(e.to_string()))?;
         let text_preview = preview_from_request(req);
         let conn = self.cache.conn.lock();
         conn.execute(
@@ -201,8 +254,16 @@ impl OutboxStore {
                    retry_count, next_retry_at_ms, last_error, server_message_id,
                    created_at_ms, updated_at_ms
                ) VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, NULL, NULL, ?6, ?6)"#,
-            params![nonce as i64, req.chat_id, payload_json, text_preview, initial_status.as_str(), now_ms],
-        ).map_err(db_err)?;
+            params![
+                nonce as i64,
+                req.chat_id,
+                payload_json,
+                text_preview,
+                initial_status.as_str(),
+                now_ms
+            ],
+        )
+        .map_err(db_err)?;
 
         conn.query_row(
             r#"SELECT client_nonce, chat_id, payload_json, text_preview, status,
@@ -211,38 +272,50 @@ impl OutboxStore {
                FROM outbox_messages WHERE client_nonce = ?1"#,
             params![nonce as i64],
             Self::row_to_record,
-        ).map_err(db_err)
+        )
+        .map_err(db_err)
     }
 
     pub fn recover_in_flight(&self, now_ms: i64) -> Result<usize> {
         let conn = self.cache.conn.lock();
-        let n = conn.execute(
+        let n = conn
+            .execute(
                 r#"UPDATE outbox_messages
                    SET status = 'Pending', next_retry_at_ms = 0, updated_at_ms = ?1
                    WHERE status IN ('InFlight', 'Sending')"#,
                 params![now_ms],
-            ).map_err(db_err)?;
+            )
+            .map_err(db_err)?;
         Ok(n)
     }
 
     pub fn claim_next_due(&self, now_ms: i64) -> Result<Option<OutboxMessageRecord>> {
         let conn = self.cache.conn.lock();
-        let candidate: Option<i64> = conn.query_row(
+        let candidate: Option<i64> = conn
+            .query_row(
                 r#"SELECT client_nonce FROM outbox_messages
                    WHERE status = 'Pending' AND next_retry_at_ms <= ?1
                    ORDER BY client_nonce ASC LIMIT 1"#,
                 params![now_ms],
                 |r| r.get(0),
-            ).optional().map_err(db_err)?;
+            )
+            .optional()
+            .map_err(db_err)?;
 
-        let Some(nonce_i64) = candidate else { return Ok(None); };
-        let changed = conn.execute(
+        let Some(nonce_i64) = candidate else {
+            return Ok(None);
+        };
+        let changed = conn
+            .execute(
                 r#"UPDATE outbox_messages
                    SET status = 'InFlight', updated_at_ms = ?1
                    WHERE client_nonce = ?2 AND status = 'Pending'"#,
                 params![now_ms, nonce_i64],
-            ).map_err(db_err)?;
-        if changed == 0 { return Ok(None); }
+            )
+            .map_err(db_err)?;
+        if changed == 0 {
+            return Ok(None);
+        }
         conn.query_row(
             r#"SELECT client_nonce, chat_id, payload_json, text_preview, status,
                       retry_count, next_retry_at_ms, last_error, server_message_id,
@@ -250,7 +323,9 @@ impl OutboxStore {
                FROM outbox_messages WHERE client_nonce = ?1"#,
             params![nonce_i64],
             Self::row_to_record,
-        ).optional().map_err(db_err)
+        )
+        .optional()
+        .map_err(db_err)
     }
 
     pub fn mark_delivered(
@@ -289,8 +364,21 @@ impl OutboxStore {
         )
     }
 
-    pub fn mark_failed(&self, client_nonce: u64, error: &str, now_ms: i64) -> Result<OutboxMessageRecord> {
-        self.transition_record(client_nonce, OutboxStatus::Failed, None, None, Some(error.to_string()), None, now_ms)
+    pub fn mark_failed(
+        &self,
+        client_nonce: u64,
+        error: &str,
+        now_ms: i64,
+    ) -> Result<OutboxMessageRecord> {
+        self.transition_record(
+            client_nonce,
+            OutboxStatus::Failed,
+            None,
+            None,
+            Some(error.to_string()),
+            None,
+            now_ms,
+        )
     }
 
     fn transition_record(
@@ -304,15 +392,20 @@ impl OutboxStore {
         now_ms: i64,
     ) -> Result<OutboxMessageRecord> {
         let conn = self.cache.conn.lock();
-        let current: OutboxMessageRecord = conn.query_row(
+        let current: OutboxMessageRecord = conn
+            .query_row(
                 r#"SELECT client_nonce, chat_id, payload_json, text_preview, status,
                           retry_count, next_retry_at_ms, last_error, server_message_id,
                           created_at_ms, updated_at_ms
                    FROM outbox_messages WHERE client_nonce = ?1"#,
                 params![client_nonce as i64],
                 Self::row_to_record,
-            ).optional().map_err(db_err)?
-            .ok_or_else(|| TelegramError::NotFound(format!("Outbox nonce {client_nonce} not found")))?;
+            )
+            .optional()
+            .map_err(db_err)?
+            .ok_or_else(|| {
+                TelegramError::NotFound(format!("Outbox nonce {client_nonce} not found"))
+            })?;
 
         if !current.status.can_transition_to(next_status) {
             return Err(TelegramError::Validation(format!(
@@ -347,7 +440,8 @@ impl OutboxStore {
                 now_ms,
                 client_nonce as i64,
             ],
-        ).map_err(db_err)?;
+        )
+        .map_err(db_err)?;
 
         conn.query_row(
             r#"SELECT client_nonce, chat_id, payload_json, text_preview, status,
@@ -356,17 +450,20 @@ impl OutboxStore {
                FROM outbox_messages WHERE client_nonce = ?1"#,
             params![client_nonce as i64],
             Self::row_to_record,
-        ).map_err(db_err)
+        )
+        .map_err(db_err)
     }
 
     pub fn reset_all_pending_retry_times(&self, now_ms: i64) -> Result<usize> {
         let conn = self.cache.conn.lock();
-        let n = conn.execute(
+        let n = conn
+            .execute(
                 r#"UPDATE outbox_messages
                    SET next_retry_at_ms = 0, updated_at_ms = ?1
                    WHERE status = 'Pending'"#,
                 params![now_ms],
-            ).map_err(db_err)?;
+            )
+            .map_err(db_err)?;
         Ok(n)
     }
 
@@ -379,17 +476,20 @@ impl OutboxStore {
                FROM outbox_messages WHERE client_nonce = ?1"#,
             params![client_nonce as i64],
             Self::row_to_record,
-        ).optional().map_err(db_err)
+        )
+        .optional()
+        .map_err(db_err)
     }
-
 
     pub fn next_pending_retry_at_ms(&self) -> Result<Option<i64>> {
         let conn = self.cache.conn.lock();
-        let next_ms: Option<i64> = conn.query_row(
+        let next_ms: Option<i64> = conn
+            .query_row(
                 "SELECT MIN(next_retry_at_ms) FROM outbox_messages WHERE status = 'Pending'",
                 [],
                 |r| r.get(0),
-            ).map_err(db_err)?;
+            )
+            .map_err(db_err)?;
         Ok(next_ms)
     }
 
@@ -399,14 +499,17 @@ impl OutboxStore {
             "SELECT COUNT(*) FROM outbox_messages WHERE status IN ('Pending', 'InFlight')",
             [],
             |r| r.get::<_, i64>(0),
-        ).unwrap_or(0).max(0) as usize
+        )
+        .unwrap_or(0)
+        .max(0) as usize
     }
 
-    pub fn max_nonce(&self) -> u64 { self.cache.max_outbox_nonce() }
+    pub fn max_nonce(&self) -> u64 {
+        self.cache.max_outbox_nonce()
+    }
 
     pub fn clear(&self) {
         let conn = self.cache.conn.lock();
         let _ = conn.execute("DELETE FROM outbox_messages", []);
     }
 }
-

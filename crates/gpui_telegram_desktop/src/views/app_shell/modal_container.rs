@@ -327,8 +327,16 @@ impl ActionMenuState {
             ACTION_MENU_DEFAULT_WIDTH_PX
         };
         let bg_rgb = crate::views::content_hub::apple_primitives::rgba_to_rgb24(ob.bg_surface());
-        let safe_vp_w = if vp_w.is_finite() && vp_w > 0.0 { vp_w } else { 0.0 };
-        let safe_vp_h = if vp_h.is_finite() && vp_h > 0.0 { vp_h } else { 0.0 };
+        let safe_vp_w = if vp_w.is_finite() && vp_w > 0.0 {
+            vp_w
+        } else {
+            0.0
+        };
+        let safe_vp_h = if vp_h.is_finite() && vp_h > 0.0 {
+            vp_h
+        } else {
+            0.0
+        };
         let row_count = self.items.len().max(2) as f32;
         let menu_h = row_count * ACTION_MENU_ROW_HEIGHT_PX + 8.0;
         let anchor_x = if self.anchor_x.is_finite() {
@@ -349,11 +357,7 @@ impl ActionMenuState {
         } else {
             anchor_x
         };
-        let raw_y = if flip_y {
-            anchor_y - menu_h
-        } else {
-            anchor_y
-        };
+        let raw_y = if flip_y { anchor_y - menu_h } else { anchor_y };
         let resolved_x = if safe_vp_w >= clamped_w + 16.0 {
             raw_x.clamp(8.0, (safe_vp_w - clamped_w - 8.0).max(8.0))
         } else if safe_vp_w >= clamped_w {
@@ -533,11 +537,10 @@ pub fn compute_toaster_layout(state: &OpenBotToasterState) -> OpenBotToasterLayo
 /// `1px` hairline ring border, and two-layer popover shadows).
 pub(crate) fn macos_popover_surface(id: &'static str, pal: TdesktopThemePalette) -> Stateful<Div> {
     let ob = pal.openbot_palette();
-    let layout = compute_action_menu_layout(true, ACTION_MENU_DEFAULT_WIDTH_PX, 1440.0, 900.0, &pal);
-    let surface_bg = rgb(crate::views::content_hub::apple_primitives::parse_hex_color(
-        &layout.bg_hex,
-        0x212121,
-    ));
+    let layout =
+        compute_action_menu_layout(true, ACTION_MENU_DEFAULT_WIDTH_PX, 1440.0, 900.0, &pal);
+    let surface_bg =
+        rgb(crate::views::content_hub::apple_primitives::parse_hex_color(&layout.bg_hex, 0x212121));
     div()
         .id(id)
         .occlude()
@@ -612,11 +615,8 @@ impl Render for ModalContainer {
         let vp_w = f32::from(vp.width);
         let vp_h = f32::from(vp.height);
 
-        let action_menu_overlay: Option<AnyElement> = self
-            .action_menu
-            .as_ref()
-            .filter(|m| m.open)
-            .map(|menu| {
+        let action_menu_overlay: Option<AnyElement> =
+            self.action_menu.as_ref().filter(|m| m.open).map(|menu| {
                 let layout = menu.compute_layout_with_flip(vp_w, vp_h, &pal);
                 let highlighted = menu.highlighted_index;
                 let hover_bg = ob.hover();

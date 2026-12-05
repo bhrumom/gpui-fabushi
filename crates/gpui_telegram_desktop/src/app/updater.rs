@@ -235,7 +235,10 @@ impl DesktopUpdateState {
                 status_text: if is_chinese {
                     format!("发现新版本 Fabushi v{}，可点击一键更新", info.version)
                 } else {
-                    format!("Fabushi v{} is available for one-click update", info.version)
+                    format!(
+                        "Fabushi v{} is available for one-click update",
+                        info.version
+                    )
                 },
                 progress_pct: None,
                 is_busy: false,
@@ -408,9 +411,21 @@ pub fn is_newer_version(current: &str, candidate: &str) -> bool {
 
 fn current_platform_keys() -> Vec<&'static str> {
     if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        vec!["darwin-arm64", "macos-arm64", "darwin-universal", "macos-universal"]
+        vec![
+            "darwin-arm64",
+            "macos-arm64",
+            "darwin-universal",
+            "macos-universal",
+        ]
     } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
-        vec!["darwin-x86_64", "darwin-x64", "macos-x86_64", "macos-x64", "darwin-universal", "macos-universal"]
+        vec![
+            "darwin-x86_64",
+            "darwin-x64",
+            "macos-x86_64",
+            "macos-x64",
+            "darwin-universal",
+            "macos-universal",
+        ]
     } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
         vec!["windows-x86_64", "windows-x64", "win32-x64", "win-x64"]
     } else if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
@@ -479,7 +494,9 @@ fn is_excluded_non_desktop_asset(name_or_url: &str) -> bool {
         "_server_",
         "sha256sums",
     ];
-    EXCLUDED_SUBSTRINGS.iter().any(|needle| lower.contains(needle))
+    EXCLUDED_SUBSTRINGS
+        .iter()
+        .any(|needle| lower.contains(needle))
 }
 
 /// Returns `true` only for recognized Fabushi Desktop application archive/installer filenames.
@@ -632,7 +649,11 @@ fn score_github_asset(name: &str) -> Option<i32> {
     } else {
         10
     };
-    let brand_score = if lower.starts_with("fabushi-") { 20 } else { 10 };
+    let brand_score = if lower.starts_with("fabushi-") {
+        20
+    } else {
+        10
+    };
     let fmt_score = if is_zip { 15 } else { 8 };
     Some(arch_score + brand_score + fmt_score)
 }
@@ -670,14 +691,16 @@ fn parse_github_release_dto(dto: &GitHubReleaseDto) -> Result<AvailableUpdateInf
         .assets
         .iter()
         .find(|a| {
-            is_known_desktop_app_asset_name(&a.name) && a.name.to_ascii_lowercase().ends_with(".dmg")
+            is_known_desktop_app_asset_name(&a.name)
+                && a.name.to_ascii_lowercase().ends_with(".dmg")
         })
         .map(|a| a.browser_download_url.clone());
     let pkg_url = dto
         .assets
         .iter()
         .find(|a| {
-            is_known_desktop_app_asset_name(&a.name) && a.name.to_ascii_lowercase().ends_with(".pkg")
+            is_known_desktop_app_asset_name(&a.name)
+                && a.name.to_ascii_lowercase().ends_with(".pkg")
         })
         .map(|a| a.browser_download_url.clone());
 
@@ -686,11 +709,7 @@ fn parse_github_release_dto(dto: &GitHubReleaseDto) -> Result<AvailableUpdateInf
         asset_url: best.browser_download_url.clone(),
         sha256: extract_sha256_digest(best.digest.as_deref()),
         size_bytes: best.size,
-        release_notes: dto
-            .body
-            .as_ref()
-            .filter(|b| !b.trim().is_empty())
-            .cloned(),
+        release_notes: dto.body.as_ref().filter(|b| !b.trim().is_empty()).cloned(),
         dmg_url,
         pkg_url,
     })
@@ -718,7 +737,9 @@ pub fn parse_github_releases_list_json(json_str: &str) -> Result<AvailableUpdate
         };
         let replace = match &best {
             None => true,
-            Some(current) => compare_semver(&candidate.version, &current.version) == Ordering::Greater,
+            Some(current) => {
+                compare_semver(&candidate.version, &current.version) == Ordering::Greater
+            }
         };
         if replace {
             best = Some(candidate);
@@ -781,10 +802,18 @@ fn format_reqwest_error(e: &reqwest::Error) -> String {
         }
         src = cause.source();
     }
-    if e.is_timeout() && !parts.iter().any(|p| p.to_ascii_lowercase().contains("timed out")) {
+    if e.is_timeout()
+        && !parts
+            .iter()
+            .any(|p| p.to_ascii_lowercase().contains("timed out"))
+    {
         parts.push("operation timed out".to_string());
     }
-    if e.is_connect() && !parts.iter().any(|p| p.to_ascii_lowercase().contains("connect")) {
+    if e.is_connect()
+        && !parts
+            .iter()
+            .any(|p| p.to_ascii_lowercase().contains("connect"))
+    {
         parts.push("connection failed".to_string());
     }
     parts.join(": ")
@@ -868,7 +897,10 @@ fn extract_github_release_coords<'a>(
         return None;
     };
     let (tag, filename) = rest.split_once('/')?;
-    if filename.contains('/') || !is_safe_release_segment(tag, 64) || !is_safe_release_segment(filename, 128) {
+    if filename.contains('/')
+        || !is_safe_release_segment(tag, 64)
+        || !is_safe_release_segment(filename, 128)
+    {
         return None;
     }
     Some((tag, filename))
@@ -1114,10 +1146,7 @@ fn is_disallowed_bundle_token(raw: &str) -> bool {
 }
 
 fn validate_staged_app_bundle_identity(app_dir: &Path) -> Result<(), String> {
-    let bundle_name = app_dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("");
+    let bundle_name = app_dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
     if is_disallowed_bundle_token(bundle_name) {
         return Err(format!(
             "Refusing to install non-desktop app bundle: {}",
@@ -1293,14 +1322,10 @@ impl DesktopUpdater {
             }
         } else {
             let manifest_attempt = async {
-                let resp = send_metadata_get(
-                    DEFAULT_MANIFEST_URL,
-                    None,
-                    opts,
-                    Duration::from_secs(30),
-                )
-                .await
-                .map_err(|e| format!("Manifest check failed: {e}"))?;
+                let resp =
+                    send_metadata_get(DEFAULT_MANIFEST_URL, None, opts, Duration::from_secs(30))
+                        .await
+                        .map_err(|e| format!("Manifest check failed: {e}"))?;
                 if !resp.status().is_success() {
                     return Err(format!("Manifest returned HTTP {}", resp.status()));
                 }
@@ -1438,7 +1463,9 @@ impl DesktopUpdater {
                         .unwrap_or(false)
                 } else {
                     stage_meta_matches(&meta_path, info)
-                        && info.size_bytes.is_some_and(|sz| sz > 0 && archive_len == sz)
+                        && info
+                            .size_bytes
+                            .is_some_and(|sz| sz > 0 && archive_len == sz)
                 };
                 if reuse_ok {
                     on_progress(archive_len, Some(archive_len), 100);
@@ -1497,8 +1524,11 @@ impl DesktopUpdater {
                         }));
                     }
                     if skipped_candidates.contains(&candidate_idx) {
-                        candidate_idx =
-                            next_active_candidate(candidate_idx, candidates.len(), &skipped_candidates);
+                        candidate_idx = next_active_candidate(
+                            candidate_idx,
+                            candidates.len(),
+                            &skipped_candidates,
+                        );
                     }
                     total_segments += 1;
 
@@ -1528,7 +1558,8 @@ impl DesktopUpdater {
                                 &skipped_candidates,
                             );
                             consecutive_stalls += 1;
-                            if consecutive_stalls < max_stalls && total_segments < max_total_segments
+                            if consecutive_stalls < max_stalls
+                                && total_segments < max_total_segments
                             {
                                 tokio::time::sleep(retry_backoff_delay(
                                     consecutive_stalls,
@@ -1593,47 +1624,50 @@ impl DesktopUpdater {
                         continue;
                     }
 
-                    let (mut file, mut downloaded, total) =
-                        if status == reqwest::StatusCode::PARTIAL_CONTENT {
-                            let parsed_range = resp
-                                .headers()
-                                .get(reqwest::header::CONTENT_RANGE)
-                                .and_then(|v| v.to_str().ok())
-                                .and_then(parse_content_range);
-                            let Some((start, _end, cr_total)) = parsed_range else {
-                                let _ = fs::remove_file(&part_path);
-                                last_error = Some(
+                    let (mut file, mut downloaded, total) = if status
+                        == reqwest::StatusCode::PARTIAL_CONTENT
+                    {
+                        let parsed_range = resp
+                            .headers()
+                            .get(reqwest::header::CONTENT_RANGE)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(parse_content_range);
+                        let Some((start, _end, cr_total)) = parsed_range else {
+                            let _ = fs::remove_file(&part_path);
+                            last_error = Some(
                                     "Server returned 206 Partial Content without a valid Content-Range header".to_string(),
                                 );
-                                consecutive_stalls += 1;
-                                continue;
-                            };
-                            if existing_len == 0 || start != existing_len {
-                                let _ = fs::remove_file(&part_path);
-                                last_error = Some(format!(
-                                    "Server Content-Range offset mismatch (requested {existing_len}, got {start})"
-                                ));
-                                consecutive_stalls += 1;
-                                continue;
-                            }
-                            let file = OpenOptions::new()
-                                .create(true)
-                                .append(true)
-                                .open(&part_path)
-                                .map_err(|e| format!("Failed opening partial archive for append: {e}"))?;
-                            let total = cr_total
-                                .or_else(|| {
-                                    resp.content_length()
-                                        .map(|cl| existing_len.saturating_add(cl))
-                                })
-                                .or(info.size_bytes);
-                            (file, existing_len, total)
-                        } else {
-                            let file = fs::File::create(&part_path)
-                                .map_err(|e| format!("Failed creating update archive file: {e}"))?;
-                            let total = resp.content_length().or(info.size_bytes);
-                            (file, 0, total)
+                            consecutive_stalls += 1;
+                            continue;
                         };
+                        if existing_len == 0 || start != existing_len {
+                            let _ = fs::remove_file(&part_path);
+                            last_error = Some(format!(
+                                "Server Content-Range offset mismatch (requested {existing_len}, got {start})"
+                            ));
+                            consecutive_stalls += 1;
+                            continue;
+                        }
+                        let file = OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(&part_path)
+                            .map_err(|e| {
+                                format!("Failed opening partial archive for append: {e}")
+                            })?;
+                        let total = cr_total
+                            .or_else(|| {
+                                resp.content_length()
+                                    .map(|cl| existing_len.saturating_add(cl))
+                            })
+                            .or(info.size_bytes);
+                        (file, existing_len, total)
+                    } else {
+                        let file = fs::File::create(&part_path)
+                            .map_err(|e| format!("Failed creating update archive file: {e}"))?;
+                        let total = resp.content_length().or(info.size_bytes);
+                        (file, 0, total)
+                    };
 
                     let init_pct = compute_progress_pct(downloaded, total);
                     if init_pct != last_pct {
@@ -1718,7 +1752,8 @@ impl DesktopUpdater {
                                 candidates.len(),
                                 &skipped_candidates,
                             );
-                            if consecutive_stalls < max_stalls && total_segments < max_total_segments
+                            if consecutive_stalls < max_stalls
+                                && total_segments < max_total_segments
                             {
                                 tokio::time::sleep(retry_backoff_delay(
                                     consecutive_stalls,
@@ -1788,8 +1823,9 @@ impl DesktopUpdater {
             return Err(format!("Archive extraction exited with status {status}"));
         }
 
-        let staged_app = find_app_bundle_in_dir(&extract_dir)
-            .ok_or_else(|| "Extracted update archive did not contain a valid .app bundle".to_string())?;
+        let staged_app = find_app_bundle_in_dir(&extract_dir).ok_or_else(|| {
+            "Extracted update archive did not contain a valid .app bundle".to_string()
+        })?;
         verify_staged_app_bundle(&staged_app)?;
         let _ = fs::remove_file(&archive_path);
         Ok(staged_app)
@@ -1858,9 +1894,12 @@ impl DesktopUpdater {
             let _ = Command::new("/usr/bin/xattr")
                 .args(["-cr", &target_app.to_string_lossy()])
                 .status();
-            let temp_root = fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
-            let canon_target = fs::canonicalize(target_app).unwrap_or_else(|_| target_app.to_path_buf());
-            let in_temp_dir = canon_target.starts_with(&temp_root) || target_app.starts_with(std::env::temp_dir());
+            let temp_root =
+                fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+            let canon_target =
+                fs::canonicalize(target_app).unwrap_or_else(|_| target_app.to_path_buf());
+            let in_temp_dir = canon_target.starts_with(&temp_root)
+                || target_app.starts_with(std::env::temp_dir());
             if !in_temp_dir && std::env::var_os("FABUSHI_SKIP_OS_REGISTER").is_none() {
                 let lsreg = "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister";
                 if Path::new(lsreg).exists() {

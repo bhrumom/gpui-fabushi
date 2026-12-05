@@ -75,11 +75,7 @@ pub struct ToolRepairResult {
     pub feedback_note: Option<String>,
 }
 
-impl ToolRepairResult {
-    pub fn was_repaired(&self) -> bool {
-        !self.actions.is_empty()
-    }
-}
+impl ToolRepairResult {}
 
 /// Schema-guided tool-call input repairer and alias normalizer.
 #[derive(Debug, Clone, Default)]
@@ -168,7 +164,9 @@ impl ToolInputRepair {
                         Err(err) => {
                             return Err(ToolInputRepairError::InvalidInput {
                                 tool: canonical_tool,
-                                reason: format!("root input string is not valid JSON object: {err}"),
+                                reason: format!(
+                                    "root input string is not valid JSON object: {err}"
+                                ),
                             });
                         }
                     }
@@ -192,7 +190,8 @@ impl ToolInputRepair {
             }
         };
 
-        let repaired_input = self.repair_value("$", root_val, schema, &canonical_tool, &mut actions)?;
+        let repaired_input =
+            self.repair_value("$", root_val, schema, &canonical_tool, &mut actions)?;
         let feedback_note = format_tool_repair_feedback(&canonical_tool, &actions);
 
         Ok(ToolRepairResult {
@@ -216,18 +215,15 @@ impl ToolInputRepair {
             return Ok(value);
         };
 
-        let expected_type = schema_obj
-            .get("type")
-            .and_then(Value::as_str)
-            .or_else(|| {
-                if schema_obj.contains_key("properties") {
-                    Some("object")
-                } else if schema_obj.contains_key("items") {
-                    Some("array")
-                } else {
-                    None
-                }
-            });
+        let expected_type = schema_obj.get("type").and_then(Value::as_str).or_else(|| {
+            if schema_obj.contains_key("properties") {
+                Some("object")
+            } else if schema_obj.contains_key("items") {
+                Some("array")
+            } else {
+                None
+            }
+        });
 
         match expected_type {
             Some("object") => self.repair_object(path, value, schema_obj, tool, actions),
@@ -408,7 +404,11 @@ fn repair_integer(
         Value::Number(ref n) if n.is_i64() || n.is_u64() => Ok(value),
         Value::Number(ref n) => {
             if let Some(f) = n.as_f64() {
-                if f.is_finite() && f.fract() == 0.0 && f >= (i64::MIN as f64) && f <= (i64::MAX as f64) {
+                if f.is_finite()
+                    && f.fract() == 0.0
+                    && f >= (i64::MIN as f64)
+                    && f <= (i64::MAX as f64)
+                {
                     let i = f as i64;
                     actions.push(ToolRepairAction {
                         kind: "coerce_integer".to_string(),
@@ -573,7 +573,10 @@ fn value_type_name(val: &Value) -> &'static str {
 }
 
 /// Formats a `<tool-repair>` feedback block when one or more repair actions occurred.
-pub fn format_tool_repair_feedback(canonical_tool: &str, actions: &[ToolRepairAction]) -> Option<String> {
+pub fn format_tool_repair_feedback(
+    canonical_tool: &str,
+    actions: &[ToolRepairAction],
+) -> Option<String> {
     if actions.is_empty() {
         return None;
     }

@@ -2,7 +2,6 @@
 //! Upstream: Telegram/SourceFiles/info/bot/starref/info_bot_starref_join_widget.h, info_bot_starref_join_widget.cpp
 //! Exact affiliate program browser, pagination (`kPerPage = 50`), and sorting state machine.
 
-
 use gpui::*;
 
 pub const K_PER_PAGE: usize = 50;
@@ -71,10 +70,12 @@ impl InfoBotStarrefJoinWidgetBotStarref {
     pub fn apply_sort(&mut self) {
         match self.sort {
             StarRefSuggestedSort::Profitability => {
-                self.items.sort_by(|a, b| b.commission_bp.cmp(&a.commission_bp));
+                self.items
+                    .sort_by(|a, b| b.commission_bp.cmp(&a.commission_bp));
             }
             StarRefSuggestedSort::Revenue => {
-                self.items.sort_by(|a, b| b.monthly_revenue_stars.cmp(&a.monthly_revenue_stars));
+                self.items
+                    .sort_by(|a, b| b.monthly_revenue_stars.cmp(&a.monthly_revenue_stars));
             }
             StarRefSuggestedSort::Date => {
                 self.items.sort_by(|a, b| b.bot_id.cmp(&a.bot_id));
@@ -110,13 +111,11 @@ impl Render for InfoBotStarrefJoinWidgetBotStarref {
             .child(
                 div()
                     .font_weight(FontWeight::BOLD)
-                    .child(self.title.clone())
+                    .child(self.title.clone()),
             )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(0x71717A))
-                    .child(format!("Total Programs: {} (Sorted by {:?})", count, self.sort))
-            )
+            .child(div().text_sm().text_color(rgb(0x71717A)).child(format!(
+                "Total Programs: {} (Sorted by {:?})",
+                count, self.sort
+            )))
     }
 }

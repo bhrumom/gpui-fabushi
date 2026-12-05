@@ -1,17 +1,27 @@
 use crate::db::schema::MessageRecord;
 use crate::messaging::pipeline::MessagePipeline;
-use crate::routes::{broadcast_chat_pts, check_active_membership, err_resp, map_telegram_err, parse_json_object};
+use crate::routes::{
+    broadcast_chat_pts, check_active_membership, err_resp, map_telegram_err, parse_json_object,
+};
 use crate::search::schema::SearchDocument;
 use crate::server::{
-    detect_target_bots_in_chat, extract_message_content_text,
-    maybe_trigger_bot_reply_with_context, AppState, AuthBearer,
+    AppState, AuthBearer, detect_target_bots_in_chat, extract_message_content_text,
+    maybe_trigger_bot_reply_with_context,
 };
-use axum::{body::Bytes, extract::{Path, Query, State}, http::StatusCode, response::{IntoResponse, Json, Response}};
+use axum::{
+    body::Bytes,
+    extract::{Path, Query, State},
+    http::StatusCode,
+    response::{IntoResponse, Json, Response},
+};
 use chrono::{DateTime, Utc};
 use gpui_telegram_core::types::{ChatId, MessageFlags, MsgId, PeerId, TopicId, UserId};
-use gpui_telegram_proto::message::{ForwardInfo, InlineKeyboardButton, MediaItem, MessageContent, MessageEntity, MessageItem, ReplyHeader, VoiceItem};
+use gpui_telegram_proto::message::{
+    ForwardInfo, InlineKeyboardButton, MediaItem, MessageContent, MessageEntity, MessageItem,
+    ReplyHeader, VoiceItem,
+};
 use gpui_telegram_proto::user_vault::{ArchiveLocalBotReplyRequest, ArchiveLocalBotReplyResponse};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -22,15 +32,21 @@ fn compute_sender_identity(state: &AppState, sender_id: UserId) -> (String, Stri
             _ => u.first_name.trim().to_string(),
         };
         let display = if name.is_empty() {
-            u.username.clone().unwrap_or_else(|| format!("User {}", sender_id.0))
+            u.username
+                .clone()
+                .unwrap_or_else(|| format!("User {}", sender_id.0))
         } else {
             name
         };
         let mut initials = String::new();
         for part in display.split_whitespace().take(2) {
-            if let Some(ch) = part.chars().next() { initials.push(ch.to_ascii_uppercase()); }
+            if let Some(ch) = part.chars().next() {
+                initials.push(ch.to_ascii_uppercase());
+            }
         }
-        if initials.is_empty() { initials.push('U'); }
+        if initials.is_empty() {
+            initials.push('U');
+        }
         (display, initials, u.is_bot)
     } else {
         (format!("User {}", sender_id.0), "U".to_string(), false)
@@ -39,42 +55,86 @@ fn compute_sender_identity(state: &AppState, sender_id: UserId) -> (String, Stri
 
 pub fn format_message_json(state: &AppState, rec: &MessageRecord, viewer_id: UserId) -> Value {
     let item = MessagePipeline::record_to_item(rec).ok();
-    let mut text = item.as_ref().map(|i| extract_message_content_text(&i.content)).unwrap_or_default();
-    let mut content_val = item.as_ref().and_then(|i| serde_json::to_value(&i.content).ok()).unwrap_or(Value::Null);
+    let mut text = item
+        .as_ref()
+        .map(|i| extract_message_content_text(&i.content))
+        .unwrap_or_default();
+    let mut content_val = item
+        .as_ref()
+        .and_then(|i| serde_json::to_value(&i.content).ok())
+        .unwrap_or(Value::Null);
     if let Some(MessageContent::Poll(p)) = item.as_ref().map(|i| &i.content) {
         if let Ok(Some((_, live_poll))) = state.db.get_poll_for_user(p.poll_id as i64, viewer_id) {
             text = format!("[Poll: {}]", live_poll.question);
-            content_val = serde_json::to_value(MessageContent::Poll(live_poll)).unwrap_or(content_val);
+            content_val =
+                serde_json::to_value(MessageContent::Poll(live_poll)).unwrap_or(content_val);
         }
     }
-    let todo_meta = if matches!(item.as_ref().map(|i| &i.content), Some(MessageContent::Todo(_))) {
-        state.db.get_message_todo_meta(rec.chat_id, rec.message_id).ok().flatten()
+    let todo_meta = if matches!(
+        item.as_ref().map(|i| &i.content),
+        Some(MessageContent::Todo(_))
+    ) {
+        state
+            .db
+            .get_message_todo_meta(rec.chat_id, rec.message_id)
+            .ok()
+            .flatten()
     } else {
         None
     };
-    let (discussion_chat_id, comments_count) = match state.db.get_channel_discussion_mirror(rec.chat_id, rec.message_id).ok().flatten() {
+    let (discussion_chat_id, comments_count) = match state
+        .db
+        .get_channel_discussion_mirror(rec.chat_id, rec.message_id)
+        .ok()
+        .flatten()
+    {
         Some((disc_cid, disc_mid)) => {
-            let cnt = state.db.count_discussion_comments(disc_cid, disc_mid).unwrap_or(0);
+            let cnt = state
+                .db
+                .count_discussion_comments(disc_cid, disc_mid)
+                .unwrap_or(0);
             (Some(disc_cid.0), Some(cnt))
         }
         None => (None, None),
     };
-    let (sender_name, sender_initials, is_bot_sender) = compute_sender_identity(state, rec.sender_id);
-    let reactions = state.db.list_message_reactions(rec.chat_id, rec.message_id, viewer_id).unwrap_or_default();
-    let (ikb_raw, sched_ms, views) = state.db.get_message_extras(rec.chat_id, rec.message_id).unwrap_or((None, None, 0));
-    let reply_markup_val: Option<Value> = rec.reply_markup_json.as_deref().and_then(|s| serde_json::from_str(s).ok());
-    let ikb: Option<Value> = ikb_raw.and_then(|s| serde_json::from_str(&s).ok()).or_else(|| {
-            item.as_ref().and_then(|i| i.inline_keyboard.as_ref()).and_then(|k| serde_json::to_value(k).ok())
+    let (sender_name, sender_initials, is_bot_sender) =
+        compute_sender_identity(state, rec.sender_id);
+    let reactions = state
+        .db
+        .list_message_reactions(rec.chat_id, rec.message_id, viewer_id)
+        .unwrap_or_default();
+    let (ikb_raw, sched_ms, views) = state
+        .db
+        .get_message_extras(rec.chat_id, rec.message_id)
+        .unwrap_or((None, None, 0));
+    let reply_markup_val: Option<Value> = rec
+        .reply_markup_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok());
+    let ikb: Option<Value> = ikb_raw
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .or_else(|| {
+            item.as_ref()
+                .and_then(|i| i.inline_keyboard.as_ref())
+                .and_then(|k| serde_json::to_value(k).ok())
         });
-    let effective_ttl = rec.ttl_seconds.filter(|&v| v > 0)
+    let effective_ttl = rec
+        .ttl_seconds
+        .filter(|&v| v > 0)
         .unwrap_or_else(|| state.db.get_chat_ttl(rec.chat_id).unwrap_or(0));
     let (ttl_opt, expires_at_ms) = if effective_ttl > 0 {
-        (Some(effective_ttl), Some(rec.date_ms + (effective_ttl as i64 * 1000)))
+        (
+            Some(effective_ttl),
+            Some(rec.date_ms + (effective_ttl as i64 * 1000)),
+        )
     } else {
         (None, None)
     };
-    let date_iso = DateTime::from_timestamp_millis(rec.date_ms).unwrap_or_else(Utc::now).to_rfc3339();
-    let is_silent = (rec.flags_bitmask & MessageFlags::BIT_SILENT) != 0 || (rec.flags_bitmask & 0x20) != 0;
+    let date_iso = DateTime::from_timestamp_millis(rec.date_ms)
+        .unwrap_or_else(Utc::now)
+        .to_rfc3339();
+    let is_silent =
+        (rec.flags_bitmask & MessageFlags::BIT_SILENT) != 0 || (rec.flags_bitmask & 0x20) != 0;
     let mut obj = serde_json::Map::new();
     obj.insert("message_id".into(), json!(rec.message_id.0));
     obj.insert("id".into(), json!(rec.message_id.0));
@@ -95,8 +155,14 @@ pub fn format_message_json(state: &AppState, rec: &MessageRecord, viewer_id: Use
     obj.insert("is_edited".into(), json!(rec.edit_date_ms.is_some()));
     obj.insert("edit_date_ms".into(), json!(rec.edit_date_ms));
     obj.insert("reactions".into(), json!(reactions));
-    obj.insert("reply_to_info".into(), json!(item.as_ref().and_then(|i| i.reply_to.as_ref())));
-    obj.insert("forward_info".into(), json!(item.as_ref().and_then(|i| i.forward_info.as_ref())));
+    obj.insert(
+        "reply_to_info".into(),
+        json!(item.as_ref().and_then(|i| i.reply_to.as_ref())),
+    );
+    obj.insert(
+        "forward_info".into(),
+        json!(item.as_ref().and_then(|i| i.forward_info.as_ref())),
+    );
     obj.insert("inline_keyboard".into(), json!(ikb));
     obj.insert("bot_keyboard".into(), json!(ikb));
     obj.insert("reply_markup".into(), json!(reply_markup_val));
@@ -120,61 +186,145 @@ fn parse_pos_opt(params: &HashMap<String, String>, key: &str) -> Result<Option<i
         None => Ok(None),
         Some(s) => match s.parse::<i64>() {
             Ok(v) if v > 0 => Ok(Some(v)),
-            _ => Err(err_resp(StatusCode::BAD_REQUEST, "invalid_param", &format!("{key} must be a positive integer"))),
+            _ => Err(err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_param",
+                &format!("{key} must be a positive integer"),
+            )),
         },
     }
 }
 
-pub async fn history_for_chat(state: &AppState, viewer_id: UserId, chat_id: i64, params: HashMap<String, String>) -> Response {
-    if chat_id <= 0 { return err_resp(StatusCode::BAD_REQUEST, "invalid_chat_id", "chat_id must be a positive integer"); }
+pub async fn history_for_chat(
+    state: &AppState,
+    viewer_id: UserId,
+    chat_id: i64,
+    params: HashMap<String, String>,
+) -> Response {
+    if chat_id <= 0 {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid_chat_id",
+            "chat_id must be a positive integer",
+        );
+    }
     let limit = match params.get("limit") {
         None => 50u32,
         Some(s) => match s.parse::<u32>() {
             Ok(v) if (1..=100).contains(&v) => v,
-            _ => return err_resp(StatusCode::BAD_REQUEST, "invalid_limit", "limit must be an integer between 1 and 100"),
+            _ => {
+                return err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_limit",
+                    "limit must be an integer between 1 and 100",
+                );
+            }
         },
     };
-    let before_id = match parse_pos_opt(&params, "before_id") { Ok(v) => v, Err(r) => return r };
-    let offset_id = match parse_pos_opt(&params, "offset_id") { Ok(v) => v, Err(r) => return r };
-    let after_id = match parse_pos_opt(&params, "after_id") { Ok(v) => v, Err(r) => return r };
-    let topic_id = match parse_pos_opt(&params, "topic_id") { Ok(v) => v.map(TopicId), Err(r) => return r };
+    let before_id = match parse_pos_opt(&params, "before_id") {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let offset_id = match parse_pos_opt(&params, "offset_id") {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let after_id = match parse_pos_opt(&params, "after_id") {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let topic_id = match parse_pos_opt(&params, "topic_id") {
+        Ok(v) => v.map(TopicId),
+        Err(r) => return r,
+    };
     if let (Some(b), Some(o)) = (before_id, offset_id) {
-        if b != o { return err_resp(StatusCode::BAD_REQUEST, "conflicting_pagination", "Conflicting before_id and offset_id"); }
+        if b != o {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "conflicting_pagination",
+                "Conflicting before_id and offset_id",
+            );
+        }
     }
     let before_eff = before_id.or(offset_id);
     if before_eff.is_some() && after_id.is_some() {
-        return err_resp(StatusCode::BAD_REQUEST, "conflicting_pagination", "Cannot specify both before_id and after_id");
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "conflicting_pagination",
+            "Cannot specify both before_id and after_id",
+        );
     }
-    let (chat, _, _) = match check_active_membership(state, ChatId(chat_id), viewer_id) { Ok(c) => c, Err(r) => return r };
+    let (chat, _, _) = match check_active_membership(state, ChatId(chat_id), viewer_id) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
     crate::routes::enforce_ttl_expiry(state).await;
-    let saved_tag = params.get("saved_tag").or_else(|| params.get("tag")).map(|s| s.trim()).filter(|s| !s.is_empty());
+    let saved_tag = params
+        .get("saved_tag")
+        .or_else(|| params.get("tag"))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
     let query_res = if let Some(tag_val) = saved_tag {
-        state.db.list_messages_page_by_saved_tag(viewer_id, ChatId(chat_id), tag_val, before_eff, after_id, limit)
+        state.db.list_messages_page_by_saved_tag(
+            viewer_id,
+            ChatId(chat_id),
+            tag_val,
+            before_eff,
+            after_id,
+            limit,
+        )
     } else {
-        state.db.list_messages_page_for_user(ChatId(chat_id), topic_id, before_eff, after_id, limit, Some(viewer_id))
+        state.db.list_messages_page_for_user(
+            ChatId(chat_id),
+            topic_id,
+            before_eff,
+            after_id,
+            limit,
+            Some(viewer_id),
+        )
     };
     match query_res {
         Ok((rows, has_more)) => {
             if chat.chat_type == 3 && !rows.is_empty() {
                 let mids: Vec<MsgId> = rows.iter().map(|r| r.message_id).collect();
-                let _ = state.db.record_channel_message_views(ChatId(chat_id), viewer_id, &mids);
+                let _ = state
+                    .db
+                    .record_channel_message_views(ChatId(chat_id), viewer_id, &mids);
             }
-            let messages: Vec<Value> = rows.iter().map(|r| format_message_json(state, r, viewer_id)).collect();
+            let messages: Vec<Value> = rows
+                .iter()
+                .map(|r| format_message_json(state, r, viewer_id))
+                .collect();
             (StatusCode::OK, Json(json!({ "chat_id": chat_id, "messages": messages, "has_more": has_more, "pts": chat.pts, "current_pts": chat.pts }))).into_response()
         }
         Err(e) => map_telegram_err(e),
     }
 }
 
-pub async fn messages_history_clean(auth: AuthBearer, State(state): State<Arc<AppState>>, Query(params): Query<HashMap<String, String>>) -> Response {
+pub async fn messages_history_clean(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
     let chat_id = match params.get("chat_id").and_then(|s| s.parse::<i64>().ok()) {
         Some(id) if id > 0 => id,
-        _ => return err_resp(StatusCode::BAD_REQUEST, "invalid_chat_id", "Positive chat_id query parameter is required"),
+        _ => {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_chat_id",
+                "Positive chat_id query parameter is required",
+            );
+        }
     };
     history_for_chat(&state, auth.user_id, chat_id, params).await
 }
 
-pub async fn chats_messages_history(auth: AuthBearer, State(state): State<Arc<AppState>>, Path(chat_id): Path<i64>, Query(params): Query<HashMap<String, String>>) -> Response {
+pub async fn chats_messages_history(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Path(chat_id): Path<i64>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
     history_for_chat(&state, auth.user_id, chat_id, params).await
 }
 
@@ -182,82 +332,191 @@ pub(crate) fn validate_msg_content(c: &MessageContent) -> Result<(), Response> {
     match c {
         MessageContent::Text { text, entities } => {
             if text.trim().is_empty() || text.chars().count() > 4096 {
-                return Err(err_resp(StatusCode::BAD_REQUEST, "invalid_text", "Message text must be 1..=4096 characters"));
+                return Err(err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_text",
+                    "Message text must be 1..=4096 characters",
+                ));
             }
-            if let Err(err) = gpui_telegram_proto::message::validate_message_entities(text, entities) {
-                return Err(err_resp(StatusCode::BAD_REQUEST, "invalid_entities", &err.to_string()));
+            if let Err(err) =
+                gpui_telegram_proto::message::validate_message_entities(text, entities)
+            {
+                return Err(err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_entities",
+                    &err.to_string(),
+                ));
             }
             Ok(())
         }
-        MessageContent::Photo { file_id, .. } | MessageContent::Video { file_id, .. } | MessageContent::Audio { file_id, .. } | MessageContent::Document { file_id, .. } => {
-            if file_id.trim().is_empty() { Err(err_resp(StatusCode::BAD_REQUEST, "invalid_media", "file_id cannot be empty")) } else { Ok(()) }
+        MessageContent::Photo { file_id, .. }
+        | MessageContent::Video { file_id, .. }
+        | MessageContent::Audio { file_id, .. }
+        | MessageContent::Document { file_id, .. } => {
+            if file_id.trim().is_empty() {
+                Err(err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_media",
+                    "file_id cannot be empty",
+                ))
+            } else {
+                Ok(())
+            }
         }
-        MessageContent::Media(m) => if m.file_id.trim().is_empty() { Err(err_resp(StatusCode::BAD_REQUEST, "invalid_media", "file_id cannot be empty")) } else { Ok(()) },
-        MessageContent::Voice(v) => if v.file_id.trim().is_empty() { Err(err_resp(StatusCode::BAD_REQUEST, "invalid_media", "file_id cannot be empty")) } else { Ok(()) },
-        MessageContent::VideoNote(v) => if v.file_id.trim().is_empty() { Err(err_resp(StatusCode::BAD_REQUEST, "invalid_media", "file_id cannot be empty")) } else { Ok(()) },
-        MessageContent::Sticker(s) => if s.file_id.trim().is_empty() { Err(err_resp(StatusCode::BAD_REQUEST, "invalid_media", "Sticker file_id cannot be empty")) } else { Ok(()) },
-        MessageContent::Animation(a) => if a.file_id.trim().is_empty() { Err(err_resp(StatusCode::BAD_REQUEST, "invalid_media", "Animation file_id cannot be empty")) } else { Ok(()) },
+        MessageContent::Media(m) => {
+            if m.file_id.trim().is_empty() {
+                Err(err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_media",
+                    "file_id cannot be empty",
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        MessageContent::Voice(v) => {
+            if v.file_id.trim().is_empty() {
+                Err(err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_media",
+                    "file_id cannot be empty",
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        MessageContent::VideoNote(v) => {
+            if v.file_id.trim().is_empty() {
+                Err(err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_media",
+                    "file_id cannot be empty",
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        MessageContent::Sticker(s) => {
+            if s.file_id.trim().is_empty() {
+                Err(err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_media",
+                    "Sticker file_id cannot be empty",
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        MessageContent::Animation(a) => {
+            if a.file_id.trim().is_empty() {
+                Err(err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_media",
+                    "Animation file_id cannot be empty",
+                ))
+            } else {
+                Ok(())
+            }
+        }
         MessageContent::Contact(c) => {
             if c.phone_number.trim().is_empty() && c.first_name.trim().is_empty() {
-                Err(err_resp(StatusCode::BAD_REQUEST, "invalid_contact", "Contact requires phone_number or first_name"))
+                Err(err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_contact",
+                    "Contact requires phone_number or first_name",
+                ))
             } else {
                 Ok(())
             }
         }
         MessageContent::Location(l) => {
-            if !l.latitude.is_finite() || !(-90.0..=90.0).contains(&l.latitude)
-                || !l.longitude.is_finite() || !(-180.0..=180.0).contains(&l.longitude)
+            if !l.latitude.is_finite()
+                || !(-90.0..=90.0).contains(&l.latitude)
+                || !l.longitude.is_finite()
+                || !(-180.0..=180.0).contains(&l.longitude)
             {
-                Err(err_resp(StatusCode::BAD_REQUEST, "invalid_location", "Location coordinates out of range"))
+                Err(err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_location",
+                    "Location coordinates out of range",
+                ))
             } else {
                 Ok(())
             }
         }
         MessageContent::LiveLocation(l) => {
-            if !l.latitude.is_finite() || !(-90.0..=90.0).contains(&l.latitude)
-                || !l.longitude.is_finite() || !(-180.0..=180.0).contains(&l.longitude)
+            if !l.latitude.is_finite()
+                || !(-90.0..=90.0).contains(&l.latitude)
+                || !l.longitude.is_finite()
+                || !(-180.0..=180.0).contains(&l.longitude)
                 || !(60..=86400).contains(&l.live_period_seconds)
             {
-                Err(err_resp(StatusCode::BAD_REQUEST, "invalid_live_location", "LiveLocation requires valid coordinates and live_period_seconds in 60..=86400"))
+                Err(err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_live_location",
+                    "LiveLocation requires valid coordinates and live_period_seconds in 60..=86400",
+                ))
             } else {
                 Ok(())
             }
         }
         MessageContent::Venue(v) => {
-            if !v.latitude.is_finite() || !(-90.0..=90.0).contains(&v.latitude)
-                || !v.longitude.is_finite() || !(-180.0..=180.0).contains(&v.longitude)
+            if !v.latitude.is_finite()
+                || !(-90.0..=90.0).contains(&v.latitude)
+                || !v.longitude.is_finite()
+                || !(-180.0..=180.0).contains(&v.longitude)
                 || v.title.trim().is_empty()
                 || v.address.trim().is_empty()
             {
-                Err(err_resp(StatusCode::BAD_REQUEST, "invalid_venue", "Venue requires valid coordinates, title, and address"))
+                Err(err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_venue",
+                    "Venue requires valid coordinates, title, and address",
+                ))
             } else {
                 Ok(())
             }
         }
         MessageContent::WebPage(w) => {
             if w.url.trim().is_empty() {
-                Err(err_resp(StatusCode::BAD_REQUEST, "invalid_webpage", "WebPage url cannot be empty"))
+                Err(err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_webpage",
+                    "WebPage url cannot be empty",
+                ))
             } else {
                 Ok(())
             }
         }
         MessageContent::Dice(d) => {
             if !crate::messaging::permissions::is_supported_dice_emoji(&d.emoji) {
-                Err(err_resp(StatusCode::BAD_REQUEST, "invalid_dice", "Unsupported dice emoji"))
+                Err(err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_dice",
+                    "Unsupported dice emoji",
+                ))
             } else {
                 Ok(())
             }
         }
         MessageContent::Call(c) => {
             if c.call_id.trim().is_empty() {
-                Err(err_resp(StatusCode::BAD_REQUEST, "invalid_call", "Call call_id cannot be empty"))
+                Err(err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_call",
+                    "Call call_id cannot be empty",
+                ))
             } else {
                 Ok(())
             }
         }
         MessageContent::ServiceAction(s) => {
             if s.action.trim().is_empty() {
-                Err(err_resp(StatusCode::BAD_REQUEST, "invalid_service_action", "ServiceAction action cannot be empty"))
+                Err(err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_service_action",
+                    "ServiceAction action cannot be empty",
+                ))
             } else {
                 Ok(())
             }
@@ -273,47 +532,114 @@ pub(crate) fn validate_msg_content(c: &MessageContent) -> Result<(), Response> {
                 || lower.starts_with("file:")
                 || lower.starts_with("vbscript:")
             {
-                Err(err_resp(StatusCode::BAD_REQUEST, "invalid_html_widget", "HtmlWidget requires valid widget_id and safe widget_url"))
+                Err(err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_html_widget",
+                    "HtmlWidget requires valid widget_id and safe widget_url",
+                ))
             } else {
                 Ok(())
             }
         }
-        MessageContent::Poll(p) => if p.question.trim().is_empty() || p.options.len() < 2 { Err(err_resp(StatusCode::BAD_REQUEST, "invalid_poll", "Poll requires question and >= 2 options")) } else { Ok(()) },
+        MessageContent::Poll(p) => {
+            if p.question.trim().is_empty() || p.options.len() < 2 {
+                Err(err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_poll",
+                    "Poll requires question and >= 2 options",
+                ))
+            } else {
+                Ok(())
+            }
+        }
         MessageContent::Todo(t) => {
             if t.title.trim().is_empty() {
-                Err(err_resp(StatusCode::BAD_REQUEST, "invalid_todo", "Todo title cannot be empty"))
+                Err(err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_todo",
+                    "Todo title cannot be empty",
+                ))
             } else if t.items.is_empty() {
-                Err(err_resp(StatusCode::BAD_REQUEST, "invalid_todo", "Todo checklist must contain at least 1 item"))
+                Err(err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_todo",
+                    "Todo checklist must contain at least 1 item",
+                ))
             } else if t.items.len() > 32 {
-                Err(err_resp(StatusCode::BAD_REQUEST, "todo_limit_exceeded", "Todo checklist cannot exceed 32 items"))
+                Err(err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "todo_limit_exceeded",
+                    "Todo checklist cannot exceed 32 items",
+                ))
             } else {
                 Ok(())
             }
         }
-        MessageContent::Invoice(i) => if i.title.trim().is_empty() { Err(err_resp(StatusCode::BAD_REQUEST, "invalid_invoice", "Invoice title cannot be empty")) } else { Ok(()) },
-        MessageContent::GenerativeCard(g) => if g.card_id.trim().is_empty() || g.title.trim().is_empty() { Err(err_resp(StatusCode::BAD_REQUEST, "invalid_generative_card", "GenerativeCard card_id and title cannot be empty")) } else { Ok(()) },
+        MessageContent::Invoice(i) => {
+            if i.title.trim().is_empty() {
+                Err(err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_invoice",
+                    "Invoice title cannot be empty",
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        MessageContent::GenerativeCard(g) => {
+            if g.card_id.trim().is_empty() || g.title.trim().is_empty() {
+                Err(err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_generative_card",
+                    "GenerativeCard card_id and title cannot be empty",
+                ))
+            } else {
+                Ok(())
+            }
+        }
         MessageContent::Encrypted(env) => {
             if env.version != 1 {
-                return Err(err_resp(StatusCode::BAD_REQUEST, "invalid_e2ee_version", "Unsupported EncryptedEnvelope version"));
+                return Err(err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_e2ee_version",
+                    "Unsupported EncryptedEnvelope version",
+                ));
             }
             if env.sender_device_id.trim().is_empty()
                 || env.sender_identity_key.trim().is_empty()
                 || env.sender_signing_key.trim().is_empty()
             {
-                return Err(err_resp(StatusCode::BAD_REQUEST, "invalid_e2ee_sender", "EncryptedEnvelope requires non-empty sender device and key fields"));
+                return Err(err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_e2ee_sender",
+                    "EncryptedEnvelope requires non-empty sender device and key fields",
+                ));
             }
             match &env.kind {
                 gpui_telegram_proto::e2ee::EncryptedPayloadKind::PairwiseFanout { recipients }
-                | gpui_telegram_proto::e2ee::EncryptedPayloadKind::SenderKeyDistribution { recipients } => {
+                | gpui_telegram_proto::e2ee::EncryptedPayloadKind::SenderKeyDistribution {
+                    recipients,
+                } => {
                     if recipients.is_empty()
-                        || recipients.iter().any(|r| r.recipient_device_id.trim().is_empty() || r.ciphertext.trim().is_empty())
+                        || recipients.iter().any(|r| {
+                            r.recipient_device_id.trim().is_empty()
+                                || r.ciphertext.trim().is_empty()
+                        })
                     {
-                        return Err(err_resp(StatusCode::BAD_REQUEST, "invalid_e2ee_payload", "EncryptedEnvelope recipients must be non-empty with valid ciphertexts"));
+                        return Err(err_resp(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_e2ee_payload",
+                            "EncryptedEnvelope recipients must be non-empty with valid ciphertexts",
+                        ));
                     }
                 }
                 gpui_telegram_proto::e2ee::EncryptedPayloadKind::GroupSenderKey(g) => {
                     if g.ciphertext.trim().is_empty() || g.signature.trim().is_empty() {
-                        return Err(err_resp(StatusCode::BAD_REQUEST, "invalid_e2ee_payload", "GroupSenderKey payload requires ciphertext and signature"));
+                        return Err(err_resp(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_e2ee_payload",
+                            "GroupSenderKey payload requires ciphertext and signature",
+                        ));
                     }
                 }
             }
@@ -322,29 +648,107 @@ pub(crate) fn validate_msg_content(c: &MessageContent) -> Result<(), Response> {
     }
 }
 
-pub async fn send_for_chat(state: &Arc<AppState>, auth_user: UserId, chat_id_raw: i64, payload: Value, success_status: StatusCode) -> Response {
-    if chat_id_raw <= 0 { return err_resp(StatusCode::BAD_REQUEST, "invalid_chat_id", "chat_id must be a positive integer"); }
+pub async fn send_for_chat(
+    state: &Arc<AppState>,
+    auth_user: UserId,
+    chat_id_raw: i64,
+    payload: Value,
+    success_status: StatusCode,
+) -> Response {
+    if chat_id_raw <= 0 {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid_chat_id",
+            "chat_id must be a positive integer",
+        );
+    }
     let chat_id = ChatId(chat_id_raw);
     let client_nonce = match payload.get("client_nonce") {
         None | Some(Value::Null) => None,
         Some(Value::Number(n)) => match n.as_u64() {
             Some(v) if v >= 1 && v <= i64::MAX as u64 => Some(v),
-            _ => return err_resp(StatusCode::BAD_REQUEST, "invalid_nonce", "client_nonce must be between 1 and i64::MAX"),
+            _ => {
+                return err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_nonce",
+                    "client_nonce must be between 1 and i64::MAX",
+                );
+            }
         },
-        Some(_) => return err_resp(StatusCode::BAD_REQUEST, "invalid_nonce", "client_nonce must be a positive integer"),
+        Some(_) => {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_nonce",
+                "client_nonce must be a positive integer",
+            );
+        }
     };
-    let reply_a = match payload.get("reply_to") { None | Some(Value::Null) => None, Some(v) => match v.as_i64() { Some(id) if id > 0 => Some(id), _ => return err_resp(StatusCode::BAD_REQUEST, "invalid_reply_to", "reply_to must be > 0") } };
-    let reply_b = match payload.get("reply_to_id") { None | Some(Value::Null) => None, Some(v) => match v.as_i64() { Some(id) if id > 0 => Some(id), _ => return err_resp(StatusCode::BAD_REQUEST, "invalid_reply_to", "reply_to_id must be > 0") } };
-    if let (Some(a), Some(b)) = (reply_a, reply_b) { if a != b { return err_resp(StatusCode::BAD_REQUEST, "conflicting_reply", "Conflicting reply_to and reply_to_id"); } }
+    let reply_a = match payload.get("reply_to") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_i64() {
+            Some(id) if id > 0 => Some(id),
+            _ => {
+                return err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_reply_to",
+                    "reply_to must be > 0",
+                );
+            }
+        },
+    };
+    let reply_b = match payload.get("reply_to_id") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_i64() {
+            Some(id) if id > 0 => Some(id),
+            _ => {
+                return err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_reply_to",
+                    "reply_to_id must be > 0",
+                );
+            }
+        },
+    };
+    if let (Some(a), Some(b)) = (reply_a, reply_b) {
+        if a != b {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "conflicting_reply",
+                "Conflicting reply_to and reply_to_id",
+            );
+        }
+    }
     let reply_to = reply_a.or(reply_b).map(MsgId);
-    let topic_id = match payload.get("topic_id") { None | Some(Value::Null) => None, Some(v) => match v.as_i64() { Some(t) if t > 0 => Some(TopicId(t)), _ => return err_resp(StatusCode::BAD_REQUEST, "invalid_topic_id", "topic_id must be > 0") } };
+    let topic_id = match payload.get("topic_id") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_i64() {
+            Some(t) if t > 0 => Some(TopicId(t)),
+            _ => {
+                return err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_topic_id",
+                    "topic_id must be > 0",
+                );
+            }
+        },
+    };
 
-    let (chat, member_opt, is_admin) = match check_active_membership(state, chat_id, auth_user) { Ok(c) => c, Err(r) => return r };
+    let (chat, member_opt, is_admin) = match check_active_membership(state, chat_id, auth_user) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
     let now_ms = Utc::now().timestamp_millis();
-    if let Err(msg) = crate::messaging::permissions::check_channel_post_allowed(&chat, auth_user, member_opt.as_ref(), is_admin) {
+    if let Err(msg) = crate::messaging::permissions::check_channel_post_allowed(
+        &chat,
+        auth_user,
+        member_opt.as_ref(),
+        is_admin,
+    ) {
         return err_resp(StatusCode::FORBIDDEN, "forbidden", msg);
     }
-    if let Err(msg) = crate::messaging::permissions::check_forum_topic_post_allowed(&state.db, chat_id, topic_id, is_admin) {
+    if let Err(msg) = crate::messaging::permissions::check_forum_topic_post_allowed(
+        &state.db, chat_id, topic_id, is_admin,
+    ) {
         return err_resp(StatusCode::FORBIDDEN, "topic_closed", msg);
     }
     let mut dm_peer_uid: Option<UserId> = None;
@@ -353,8 +757,14 @@ pub async fn send_for_chat(state: &Arc<AppState>, auth_user: UserId, chat_id_raw
             for peer_uid in members {
                 if peer_uid != auth_user {
                     dm_peer_uid = Some(peer_uid);
-                    if state.db.is_user_blocked(peer_uid, auth_user).unwrap_or(false)
-                        || state.db.is_user_blocked(auth_user, peer_uid).unwrap_or(false)
+                    if state
+                        .db
+                        .is_user_blocked(peer_uid, auth_user)
+                        .unwrap_or(false)
+                        || state
+                            .db
+                            .is_user_blocked(auth_user, peer_uid)
+                            .unwrap_or(false)
                     {
                         return err_resp(
                             StatusCode::FORBIDDEN,
@@ -363,7 +773,12 @@ pub async fn send_for_chat(state: &Arc<AppState>, auth_user: UserId, chat_id_raw
                         );
                     }
                     if chat.chat_type == 0
-                        && !state.db.get_user(peer_uid).ok().flatten().is_some_and(|u| u.is_bot)
+                        && !state
+                            .db
+                            .get_user(peer_uid)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|u| u.is_bot)
                         && !crate::routes::privacy::evaluate_privacy_rule(
                             &state.db,
                             peer_uid,
@@ -397,7 +812,9 @@ pub async fn send_for_chat(state: &Arc<AppState>, auth_user: UserId, chat_id_raw
     if let Some(peer_id) = send_as_peer_id {
         if peer_id != auth_user.0 {
             let allowed = check_active_membership(state, ChatId(peer_id as i64), auth_user)
-                .map(|(c, _, is_adm)| { matches!(c.chat_type, 2 | 3) && (c.creator_id == auth_user || is_adm) })
+                .map(|(c, _, is_adm)| {
+                    matches!(c.chat_type, 2 | 3) && (c.creator_id == auth_user || is_adm)
+                })
                 .unwrap_or(false);
             if !allowed {
                 return err_resp(
@@ -408,17 +825,36 @@ pub async fn send_for_chat(state: &Arc<AppState>, auth_user: UserId, chat_id_raw
             }
         }
     }
-    let drop_author = payload.get("drop_author").and_then(|v| v.as_bool()).unwrap_or(false);
-    let drop_captions = payload.get("drop_captions").and_then(|v| v.as_bool()).unwrap_or(false);
+    let drop_author = payload
+        .get("drop_author")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let drop_captions = payload
+        .get("drop_captions")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let mut forward_info: Option<ForwardInfo> = None;
     let mut forwarded_content: Option<MessageContent> = None;
-    if let (Some(fc), Some(fm)) = (payload.get("forward_from_chat_id").and_then(|v| v.as_i64()), payload.get("forward_from_msg_id").and_then(|v| v.as_i64())) {
+    if let (Some(fc), Some(fm)) = (
+        payload.get("forward_from_chat_id").and_then(|v| v.as_i64()),
+        payload.get("forward_from_msg_id").and_then(|v| v.as_i64()),
+    ) {
         let (src_chat, _, _) = match check_active_membership(state, ChatId(fc), auth_user) {
             Ok(c) => c,
-            Err(_) => return err_resp(StatusCode::FORBIDDEN, "forbidden", "Cannot forward from inaccessible chat"),
+            Err(_) => {
+                return err_resp(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    "Cannot forward from inaccessible chat",
+                );
+            }
         };
         if (src_chat.flags & gpui_telegram_core::types::ChatFlags::BIT_NO_FORWARDS) != 0 {
-            return err_resp(StatusCode::FORBIDDEN, "forwards_protected", "Forwarding is disabled for this chat");
+            return err_resp(
+                StatusCode::FORBIDDEN,
+                "forwards_protected",
+                "Forwarding is disabled for this chat",
+            );
         }
         let orig = match state.db.get_message(ChatId(fc), MsgId(fm)) {
             Ok(Some(m)) if m.deleted_at_ms.is_none() => m,
@@ -431,9 +867,16 @@ pub async fn send_for_chat(state: &Arc<AppState>, auth_user: UserId, chat_id_raw
             }
             Err(e) => return map_telegram_err(e),
         };
-        if state.db.is_message_hidden_for_user(auth_user, ChatId(fc), MsgId(fm)).unwrap_or(false)
+        if state
+            .db
+            .is_message_hidden_for_user(auth_user, ChatId(fc), MsgId(fm))
+            .unwrap_or(false)
         {
-            return err_resp(StatusCode::NOT_FOUND, "message_not_found", "Cannot forward a hidden or deleted message");
+            return err_resp(
+                StatusCode::NOT_FOUND,
+                "message_not_found",
+                "Cannot forward a hidden or deleted message",
+            );
         }
         if !drop_author {
             let link_allowed = crate::routes::privacy::evaluate_privacy_rule(
@@ -442,16 +885,31 @@ pub async fn send_for_chat(state: &Arc<AppState>, auth_user: UserId, chat_id_raw
                 auth_user,
                 crate::routes::privacy::PrivacyCategory::Forwards,
             );
-            let from_name = state.db.get_user(orig.sender_id).ok().flatten().map(|u| u.first_name);
+            let from_name = state
+                .db
+                .get_user(orig.sender_id)
+                .ok()
+                .flatten()
+                .map(|u| u.first_name);
             forward_info = Some(ForwardInfo {
-                from_id: if link_allowed { PeerId::User(orig.sender_id) } else { PeerId::User(UserId(0)) },
+                from_id: if link_allowed {
+                    PeerId::User(orig.sender_id)
+                } else {
+                    PeerId::User(UserId(0))
+                },
                 from_name,
                 date: orig.date_ms / 1000,
                 original_message_id: Some(MsgId(fm)),
             });
         }
-        let mut fc_item = MessagePipeline::record_to_item(&orig).ok().map(|i| i.content);
-        if drop_captions { if let Some(ref mut c) = fc_item { crate::routes::im_parity::strip_content_caption(c); } }
+        let mut fc_item = MessagePipeline::record_to_item(&orig)
+            .ok()
+            .map(|i| i.content);
+        if drop_captions {
+            if let Some(ref mut c) = fc_item {
+                crate::routes::im_parity::strip_content_caption(c);
+            }
+        }
         forwarded_content = fc_item;
     }
     let mut content = if let Some(cval) = payload.get("content").filter(|v| !v.is_null()) {
@@ -471,39 +929,106 @@ pub async fn send_for_chat(state: &Arc<AppState>, auth_user: UserId, chat_id_raw
                     _ => None,
                 };
                 if let Some(fid) = maybe_fid.map(str::trim).filter(|s| !s.is_empty()) {
-                    if !state.db.user_can_access_media(auth_user, fid).unwrap_or(false) {
-                        return err_resp(StatusCode::FORBIDDEN, "forbidden", "You do not have access to the referenced media file");
+                    if !state
+                        .db
+                        .user_can_access_media(auth_user, fid)
+                        .unwrap_or(false)
+                    {
+                        return err_resp(
+                            StatusCode::FORBIDDEN,
+                            "forbidden",
+                            "You do not have access to the referenced media file",
+                        );
                     }
                 }
                 c
             }
-            Err(e) => return err_resp(StatusCode::BAD_REQUEST, "invalid_content", &format!("Invalid content: {e}")),
+            Err(e) => {
+                return err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_content",
+                    &format!("Invalid content: {e}"),
+                );
+            }
         }
-    } else if let Some(mid) = payload.get("media_id").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
-        let caption = payload.get("text").and_then(|v| v.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    } else if let Some(mid) = payload
+        .get("media_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+    {
+        let caption = payload
+            .get("text")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         match state.db.get_media_file(mid) {
             Ok(Some((m, _, _))) => {
-                if !state.db.user_can_access_media(auth_user, mid).unwrap_or(false) {
-                    return err_resp(StatusCode::FORBIDDEN, "forbidden", "You do not have access to the referenced media file");
+                if !state
+                    .db
+                    .user_can_access_media(auth_user, mid)
+                    .unwrap_or(false)
+                {
+                    return err_resp(
+                        StatusCode::FORBIDDEN,
+                        "forbidden",
+                        "You do not have access to the referenced media file",
+                    );
                 }
                 if m.is_voice {
-                    MessageContent::Voice(VoiceItem { file_id: m.media_id, duration_seconds: m.duration_seconds.unwrap_or(1), waveform: m.waveform.unwrap_or_default(), mime_type: m.mime_type, size_bytes: m.size_bytes })
+                    MessageContent::Voice(VoiceItem {
+                        file_id: m.media_id,
+                        duration_seconds: m.duration_seconds.unwrap_or(1),
+                        waveform: m.waveform.unwrap_or_default(),
+                        mime_type: m.mime_type,
+                        size_bytes: m.size_bytes,
+                    })
                 } else {
-                    MessageContent::Media(MediaItem { file_id: m.media_id, file_name: Some(m.filename), mime_type: m.mime_type, size_bytes: m.size_bytes, width: m.width, height: m.height, duration_seconds: m.duration_seconds, thumbnail: None, caption })
+                    MessageContent::Media(MediaItem {
+                        file_id: m.media_id,
+                        file_name: Some(m.filename),
+                        mime_type: m.mime_type,
+                        size_bytes: m.size_bytes,
+                        width: m.width,
+                        height: m.height,
+                        duration_seconds: m.duration_seconds,
+                        thumbnail: None,
+                        caption,
+                    })
                 }
             }
-            _ => return err_resp(StatusCode::BAD_REQUEST, "media_not_found", "Referenced media_id not found"),
+            _ => {
+                return err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "media_not_found",
+                    "Referenced media_id not found",
+                );
+            }
         }
     } else if let Some(txt) = payload.get("text").and_then(|v| v.as_str()) {
-        let entities: Vec<MessageEntity> = payload.get("entities").cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
-        MessageContent::Text { text: txt.trim().to_string(), entities }
-    } else if let Some(fc) = forwarded_content { fc } else {
-        return err_resp(StatusCode::BAD_REQUEST, "missing_content", "text, content, media_id, or forward source is required");
+        let entities: Vec<MessageEntity> = payload
+            .get("entities")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        MessageContent::Text {
+            text: txt.trim().to_string(),
+            entities,
+        }
+    } else if let Some(fc) = forwarded_content {
+        fc
+    } else {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "missing_content",
+            "text, content, media_id, or forward source is required",
+        );
     };
     if let MessageContent::Dice(ref mut d) = content {
         d.value = crate::messaging::permissions::roll_server_dice_value(&d.emoji);
     }
-    if let Err(r) = validate_msg_content(&content) { return r; }
+    if let Err(r) = validate_msg_content(&content) {
+        return r;
+    }
     if let MessageContent::Encrypted(ref env) = content {
         if env.sender_user_id != auth_user.0 {
             return err_resp(
@@ -514,15 +1039,29 @@ pub async fn send_for_chat(state: &Arc<AppState>, auth_user: UserId, chat_id_raw
         }
     }
     let restrictions = crate::messaging::permissions::effective_member_restrictions(
-        &state.db, &chat, member_opt.as_ref(), is_admin, now_ms,
+        &state.db,
+        &chat,
+        member_opt.as_ref(),
+        is_admin,
+        now_ms,
     );
-    if let Err(msg) = crate::messaging::permissions::check_content_restrictions(restrictions, &content) {
+    if let Err(msg) =
+        crate::messaging::permissions::check_content_restrictions(restrictions, &content)
+    {
         return err_resp(StatusCode::FORBIDDEN, "forbidden", msg);
     }
-    if matches!(content, MessageContent::Voice(_) | MessageContent::VideoNote(_)) {
+    if matches!(
+        content,
+        MessageContent::Voice(_) | MessageContent::VideoNote(_)
+    ) {
         if let Some(peer_uid) = dm_peer_uid {
             if chat.chat_type == 0
-                && !state.db.get_user(peer_uid).ok().flatten().is_some_and(|u| u.is_bot)
+                && !state
+                    .db
+                    .get_user(peer_uid)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|u| u.is_bot)
                 && !crate::routes::privacy::evaluate_privacy_rule(
                     &state.db,
                     peer_uid,
@@ -542,39 +1081,81 @@ pub async fn send_for_chat(state: &Arc<AppState>, auth_user: UserId, chat_id_raw
     let grouped_id = payload.get("grouped_id").and_then(|v| v.as_i64());
     if let Some(gid) = grouped_id {
         if state.db.count_messages_in_album(chat_id, gid).unwrap_or(0) >= 10 {
-            return err_resp(StatusCode::BAD_REQUEST, "album_limit_exceeded", "Albums cannot exceed 10 media items");
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "album_limit_exceeded",
+                "Albums cannot exceed 10 media items",
+            );
         }
     }
-    let media_spoiler = payload.get("media_spoiler").and_then(|v| v.as_bool()).unwrap_or(false);
-    let invert_caption = payload.get("invert_caption").and_then(|v| v.as_bool()).unwrap_or(false);
-    let msg_ttl_seconds = payload.get("ttl_seconds").and_then(|v| v.as_u64()).filter(|&v| v > 0)
+    let media_spoiler = payload
+        .get("media_spoiler")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let invert_caption = payload
+        .get("invert_caption")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let msg_ttl_seconds = payload
+        .get("ttl_seconds")
+        .and_then(|v| v.as_u64())
+        .filter(|&v| v > 0)
         .map(|v| v.min(31_536_000) as u32);
-    let parsed_reply_markup: Option<gpui_telegram_proto::message::ReplyMarkup> = payload.get("reply_markup")
-        .filter(|v| !v.is_null()).and_then(|v| serde_json::from_value(v.clone()).ok());
-    let parsed_ikb = payload.get("inline_keyboard").or_else(|| payload.get("bot_keyboard"))
+    let parsed_reply_markup: Option<gpui_telegram_proto::message::ReplyMarkup> = payload
+        .get("reply_markup")
+        .filter(|v| !v.is_null())
+        .and_then(|v| serde_json::from_value(v.clone()).ok());
+    let parsed_ikb = payload
+        .get("inline_keyboard")
+        .or_else(|| payload.get("bot_keyboard"))
         .and_then(|v| serde_json::from_value::<Vec<Vec<InlineKeyboardButton>>>(v.clone()).ok())
         .or_else(|| match &parsed_reply_markup {
-            Some(gpui_telegram_proto::message::ReplyMarkup::InlineKeyboard(ikb)) => Some(ikb.inline_keyboard.clone()),
+            Some(gpui_telegram_proto::message::ReplyMarkup::InlineKeyboard(ikb)) => {
+                Some(ikb.inline_keyboard.clone())
+            }
             _ => None,
         });
-    let reply_to_chat_id = payload.get("reply_to_chat_id").and_then(|v| v.as_i64()).filter(|&c| c > 0);
+    let reply_to_chat_id = payload
+        .get("reply_to_chat_id")
+        .and_then(|v| v.as_i64())
+        .filter(|&c| c > 0);
     if let Some(rcid) = reply_to_chat_id {
         if check_active_membership(state, ChatId(rcid), auth_user).is_err() {
-            return err_resp(StatusCode::FORBIDDEN, "forbidden", "Cannot quote-reply from an inaccessible chat");
+            return err_resp(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "Cannot quote-reply from an inaccessible chat",
+            );
         }
     }
-    let quote_text = payload.get("quote_text").and_then(|v| v.as_str()).map(String::from);
+    let quote_text = payload
+        .get("quote_text")
+        .and_then(|v| v.as_str())
+        .map(String::from);
     if let Some(ref qt) = quote_text {
         if qt.chars().count() > 1024 {
-            return err_resp(StatusCode::BAD_REQUEST, "invalid_quote", "quote_text cannot exceed 1024 characters");
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_quote",
+                "quote_text cannot exceed 1024 characters",
+            );
         }
     }
-    let silent = payload.get("silent").and_then(|v| v.as_bool()).unwrap_or(false);
+    let silent = payload
+        .get("silent")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
 
     // Area 1: Scheduled Messages Queue & send_when_online
     let scheduled_at_ms = payload.get("scheduled_at_ms").and_then(|v| v.as_i64());
-    let send_when_online = payload.get("send_when_online").and_then(|v| v.as_bool()).unwrap_or(false);
-    let schedule_repeat_period = payload.get("schedule_repeat_period").and_then(|v| v.as_i64()).filter(|&p| p > 0);
+    let send_when_online = payload
+        .get("send_when_online")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let schedule_repeat_period = payload
+        .get("schedule_repeat_period")
+        .and_then(|v| v.as_i64())
+        .filter(|&p| p > 0);
     if scheduled_at_ms.is_some() || send_when_online {
         if let Some(ts) = scheduled_at_ms {
             if ts <= now_ms || ts > now_ms + 365 * 86_400_000 {
@@ -592,7 +1173,12 @@ pub async fn send_for_chat(state: &Arc<AppState>, auth_user: UserId, chat_id_raw
                 "send_when_online is only supported in 1:1 direct chats",
             );
         }
-        if state.db.count_pending_scheduled_messages(chat_id).unwrap_or(0) >= 100 {
+        if state
+            .db
+            .count_pending_scheduled_messages(chat_id)
+            .unwrap_or(0)
+            >= 100
+        {
             return err_resp(
                 StatusCode::BAD_REQUEST,
                 "schedule_limit_exceeded",
@@ -600,10 +1186,19 @@ pub async fn send_for_chat(state: &Arc<AppState>, auth_user: UserId, chat_id_raw
             );
         }
         let content_json = serde_json::to_string(&content).unwrap_or_else(|_| "{}".into());
-        let entities_json = payload.get("entities").and_then(|v| serde_json::to_string(v).ok()).unwrap_or_else(|| "[]".into());
-        let quote_entities_json = payload.get("quote_entities").and_then(|v| serde_json::to_string(v).ok());
-        let reply_markup_json = parsed_reply_markup.as_ref().and_then(|rm| serde_json::to_string(rm).ok());
-        let inline_keyboard_json = parsed_ikb.as_ref().and_then(|k| serde_json::to_string(k).ok());
+        let entities_json = payload
+            .get("entities")
+            .and_then(|v| serde_json::to_string(v).ok())
+            .unwrap_or_else(|| "[]".into());
+        let quote_entities_json = payload
+            .get("quote_entities")
+            .and_then(|v| serde_json::to_string(v).ok());
+        let reply_markup_json = parsed_reply_markup
+            .as_ref()
+            .and_then(|rm| serde_json::to_string(rm).ok());
+        let inline_keyboard_json = parsed_ikb
+            .as_ref()
+            .and_then(|k| serde_json::to_string(k).ok());
         let new_sched = crate::db::im_parity_store::NewScheduledMessage {
             chat_id,
             sender_id: auth_user,
@@ -632,7 +1227,10 @@ pub async fn send_for_chat(state: &Arc<AppState>, auth_user: UserId, chat_id_raw
         if send_when_online {
             if let Some(peer_uid) = dm_peer_uid {
                 if state.gateway_hub.user_connection_count(peer_uid) > 0 {
-                    if let Ok(Some(claimed)) = state.db.claim_single_scheduled_message(chat_id, rec.scheduled_id) {
+                    if let Ok(Some(claimed)) = state
+                        .db
+                        .claim_single_scheduled_message(chat_id, rec.scheduled_id)
+                    {
                         let _ = crate::messaging::workers::deliver_scheduled_row(
                             &state.db,
                             &state.message_pipeline,
@@ -659,10 +1257,13 @@ pub async fn send_for_chat(state: &Arc<AppState>, auth_user: UserId, chat_id_raw
                 "schedule_repeat_period": rec.schedule_repeat_period,
                 "text": text_preview,
             })),
-        ).into_response();
+        )
+            .into_response();
     }
 
-    if let Err(retry_after) = crate::messaging::permissions::check_slowmode(&state.db, &chat, auth_user, is_admin, now_ms) {
+    if let Err(retry_after) =
+        crate::messaging::permissions::check_slowmode(&state.db, &chat, auth_user, is_admin, now_ms)
+    {
         let mut resp = (
             StatusCode::TOO_MANY_REQUESTS,
             Json(json!({
@@ -678,12 +1279,21 @@ pub async fn send_for_chat(state: &Arc<AppState>, auth_user: UserId, chat_id_raw
         return resp;
     }
 
-    let effect_id = payload.get("effect_id").or_else(|| payload.get("message_effect_id")).and_then(|v| {
-            v.as_i64().or_else(|| v.as_u64().and_then(|u| i64::try_from(u).ok()))
+    let effect_id = payload
+        .get("effect_id")
+        .or_else(|| payload.get("message_effect_id"))
+        .and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_u64().and_then(|u| i64::try_from(u).ok()))
                 .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
-        }).filter(|&id| id != 0);
+        })
+        .filter(|&id| id != 0);
 
-    let to_peer = if chat.chat_type == 0 { PeerId::User(auth_user) } else { PeerId::Chat(chat_id) };
+    let to_peer = if chat.chat_type == 0 {
+        PeerId::User(auth_user)
+    } else {
+        PeerId::Chat(chat_id)
+    };
     let mut item = MessageItem::new(MsgId(0), chat_id, auth_user, to_peer, content.clone());
     item.topic_id = topic_id;
     item.client_nonce = client_nonce;
@@ -695,14 +1305,21 @@ pub async fn send_for_chat(state: &Arc<AppState>, auth_user: UserId, chat_id_raw
     item.effect_id = effect_id;
     item.reply_markup = parsed_reply_markup.clone();
     item.inline_keyboard = parsed_ikb.clone();
-    item.flags = MessageFlags { is_out: true, is_silent: silent, ..Default::default() };
+    item.flags = MessageFlags {
+        is_out: true,
+        is_silent: silent,
+        ..Default::default()
+    };
     if let Some(r_id) = reply_to {
         let mut rh = ReplyHeader::new(r_id);
         rh.reply_to_peer_id = reply_to_chat_id.map(|c| PeerId::Chat(ChatId(c)));
         rh.quote_text = quote_text;
         item.reply_to = Some(rh);
     }
-    let pts_update = match state.message_pipeline.process_incoming_message_strict(item.clone()) {
+    let pts_update = match state
+        .message_pipeline
+        .process_incoming_message_strict(item.clone())
+    {
         Ok(u) => u,
         Err(e) => return map_telegram_err(e),
     };
@@ -712,21 +1329,56 @@ pub async fn send_for_chat(state: &Arc<AppState>, auth_user: UserId, chat_id_raw
         _ => MsgId(0),
     };
     if matches!(content, MessageContent::Todo(_)) && pts_update.pts_count > 0 {
-        let others_can_append = payload.get("others_can_append")
-            .or_else(|| payload.get("content").and_then(|c| c.get("data")).and_then(|d| d.get("others_can_append")))
-            .and_then(|v| v.as_bool()).unwrap_or(false);
-        let others_can_complete = payload.get("others_can_complete")
-            .or_else(|| payload.get("content").and_then(|c| c.get("data")).and_then(|d| d.get("others_can_complete")))
-            .and_then(|v| v.as_bool()).unwrap_or(false);
-        let _ = state.db.save_message_todo_meta(chat_id, msg_id, auth_user, others_can_append, others_can_complete);
+        let others_can_append = payload
+            .get("others_can_append")
+            .or_else(|| {
+                payload
+                    .get("content")
+                    .and_then(|c| c.get("data"))
+                    .and_then(|d| d.get("others_can_append"))
+            })
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let others_can_complete = payload
+            .get("others_can_complete")
+            .or_else(|| {
+                payload
+                    .get("content")
+                    .and_then(|c| c.get("data"))
+                    .and_then(|d| d.get("others_can_complete"))
+            })
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let _ = state.db.save_message_todo_meta(
+            chat_id,
+            msg_id,
+            auth_user,
+            others_can_append,
+            others_can_complete,
+        );
     }
-    let via_bot_id = payload.get("via_bot_id").and_then(|v| v.as_i64()).filter(|&id| id > 0);
-    let inline_result_id = payload.get("inline_result_id").and_then(|v| v.as_str()).map(str::trim)
+    let via_bot_id = payload
+        .get("via_bot_id")
+        .and_then(|v| v.as_i64())
+        .filter(|&id| id > 0);
+    let inline_result_id = payload
+        .get("inline_result_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
         .filter(|s| !s.is_empty());
-    let inline_query_str = payload.get("inline_query").and_then(|v| v.as_str()).unwrap_or("");
+    let inline_query_str = payload
+        .get("inline_query")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
     let text_preview = extract_message_content_text(&content);
-    let ikb_json = parsed_ikb.as_ref().and_then(|k| serde_json::to_string(k).ok());
-    if ikb_json.is_some() { let _ = state.db.save_message_extras(chat_id, msg_id, ikb_json.as_deref(), None); }
+    let ikb_json = parsed_ikb
+        .as_ref()
+        .and_then(|k| serde_json::to_string(k).ok());
+    if ikb_json.is_some() {
+        let _ = state
+            .db
+            .save_message_extras(chat_id, msg_id, ikb_json.as_deref(), None);
+    }
     if let Some(vbid) = via_bot_id {
         let _ = state.db.set_message_via_bot_id(chat_id, msg_id, vbid);
         if let Some(rid) = inline_result_id {
@@ -741,46 +1393,85 @@ pub async fn send_for_chat(state: &Arc<AppState>, auth_user: UserId, chat_id_raw
         }
     }
     let is_encrypted = matches!(content, MessageContent::Encrypted(_));
-    let date_ms = state.db.get_message(chat_id, msg_id).ok().flatten().map(|r| r.date_ms).unwrap_or_else(|| Utc::now().timestamp_millis());
-    let date_iso = DateTime::from_timestamp_millis(date_ms).unwrap_or_else(Utc::now).to_rfc3339();
-    let effective_ttl = msg_ttl_seconds.unwrap_or_else(|| state.db.get_chat_ttl(chat_id).unwrap_or(0));
+    let date_ms = state
+        .db
+        .get_message(chat_id, msg_id)
+        .ok()
+        .flatten()
+        .map(|r| r.date_ms)
+        .unwrap_or_else(|| Utc::now().timestamp_millis());
+    let date_iso = DateTime::from_timestamp_millis(date_ms)
+        .unwrap_or_else(Utc::now)
+        .to_rfc3339();
+    let effective_ttl =
+        msg_ttl_seconds.unwrap_or_else(|| state.db.get_chat_ttl(chat_id).unwrap_or(0));
     let (ttl_opt, expires_at_ms) = if effective_ttl > 0 {
-        (Some(effective_ttl), Some(date_ms + (effective_ttl as i64 * 1000)))
+        (
+            Some(effective_ttl),
+            Some(date_ms + (effective_ttl as i64 * 1000)),
+        )
     } else {
         (None, None)
     };
     let mut mirrored_discussion_msg_id: Option<i64> = None;
     if pts_update.pts_count > 0 {
         if !is_encrypted {
-            let media_type = crate::messaging::permissions::content_media_type(&content).map(str::to_string);
-            state.search_indexer.index_message_nonblocking(SearchDocument::new(
-                msg_id.0.to_string(),
-                chat_id.0.to_string(),
-                auth_user.0.to_string(),
-                date_ms,
-                text_preview.clone(),
-                media_type,
-            ));
+            let media_type =
+                crate::messaging::permissions::content_media_type(&content).map(str::to_string);
+            state
+                .search_indexer
+                .index_message_nonblocking(SearchDocument::new(
+                    msg_id.0.to_string(),
+                    chat_id.0.to_string(),
+                    auth_user.0.to_string(),
+                    date_ms,
+                    text_preview.clone(),
+                    media_type,
+                ));
             state.search_indexer.commit_nonblocking();
             let hm_doc_id = format!("{}:{}", chat_id.0, msg_id.0);
-            state.hybrid_memory.index_message_or_file(&hm_doc_id, chat_id.0, "message", &text_preview, vec![]);
+            state.hybrid_memory.index_message_or_file(
+                &hm_doc_id,
+                chat_id.0,
+                "message",
+                &text_preview,
+                vec![],
+            );
         }
         broadcast_chat_pts(state, chat_id, pts_update.clone());
 
         // Area 4: Linked Discussion Group auto-mirror for Broadcast Channels
         if chat.chat_type == 3 {
             if let Some(disc_cid) = chat.linked_chat_id {
-                let mut mirror_item = MessageItem::new(MsgId(0), disc_cid, auth_user, PeerId::Chat(disc_cid), content.clone());
+                let mut mirror_item = MessageItem::new(
+                    MsgId(0),
+                    disc_cid,
+                    auth_user,
+                    PeerId::Chat(disc_cid),
+                    content.clone(),
+                );
                 mirror_item.forward_info = Some(ForwardInfo {
                     from_id: PeerId::Chat(chat_id),
                     from_name: Some(chat.title.clone()),
                     date: date_ms / 1000,
                     original_message_id: Some(msg_id),
                 });
-                mirror_item.flags = MessageFlags { is_out: true, is_silent: true, is_forwarded: true, ..Default::default() };
-                if let Ok(mirror_pts) = state.message_pipeline.process_incoming_message_strict(mirror_item) {
-                    if let gpui_telegram_proto::sync::UpdateEvent::NewMessage(ref m) = mirror_pts.event {
-                        let _ = state.db.record_channel_discussion_mirror(chat_id, msg_id, disc_cid, m.id);
+                mirror_item.flags = MessageFlags {
+                    is_out: true,
+                    is_silent: true,
+                    is_forwarded: true,
+                    ..Default::default()
+                };
+                if let Ok(mirror_pts) = state
+                    .message_pipeline
+                    .process_incoming_message_strict(mirror_item)
+                {
+                    if let gpui_telegram_proto::sync::UpdateEvent::NewMessage(ref m) =
+                        mirror_pts.event
+                    {
+                        let _ = state
+                            .db
+                            .record_channel_discussion_mirror(chat_id, msg_id, disc_cid, m.id);
                         mirrored_discussion_msg_id = Some(m.id.0);
                     }
                     broadcast_chat_pts(state, disc_cid, mirror_pts);
@@ -800,12 +1491,20 @@ pub async fn send_for_chat(state: &Arc<AppState>, auth_user: UserId, chat_id_raw
                 date_ms,
                 false,
             );
-            let skip_server_bot_reply = payload.get("skip_server_bot_reply").and_then(|v| v.as_bool())
+            let skip_server_bot_reply = payload
+                .get("skip_server_bot_reply")
+                .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             if !skip_server_bot_reply {
-                let targets = detect_target_bots_in_chat(state, chat_id, auth_user, &text_preview, reply_to);
+                let targets =
+                    detect_target_bots_in_chat(state, chat_id, auth_user, &text_preview, reply_to);
                 let has_ai_target = targets.iter().any(|buid| {
-                    !state.db.get_bot_by_user_id(buid.0 as i64).ok().flatten().is_some_and(|b| b.is_standard_bot)
+                    !state
+                        .db
+                        .get_bot_by_user_id(buid.0 as i64)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|b| b.is_standard_bot)
                 });
                 if has_ai_target {
                     let weak_state = Arc::downgrade(state);
@@ -813,13 +1512,9 @@ pub async fn send_for_chat(state: &Arc<AppState>, auth_user: UserId, chat_id_raw
                     tokio::spawn(async move {
                         if let Some(state_bg) = weak_state.upgrade() {
                             maybe_trigger_bot_reply_with_context(
-                                &state_bg,
-                                chat_id,
-                                auth_user,
-                                &tp,
-                                reply_to,
-                                topic_id,
-                            ).await;
+                                &state_bg, chat_id, auth_user, &tp, reply_to, topic_id,
+                            )
+                            .await;
                         }
                     });
                 }
@@ -845,17 +1540,38 @@ pub async fn send_for_chat(state: &Arc<AppState>, auth_user: UserId, chat_id_raw
     }))).into_response()
 }
 
-pub async fn messages_send_clean(auth: AuthBearer, State(state): State<Arc<AppState>>, body: Bytes) -> Response {
-    let payload = match parse_json_object(&body) { Ok(v) => v, Err(r) => return r };
+pub async fn messages_send_clean(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    body: Bytes,
+) -> Response {
+    let payload = match parse_json_object(&body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
     let chat_id = match payload.get("chat_id").and_then(|v| v.as_i64()) {
         Some(id) if id > 0 => id,
-        _ => return err_resp(StatusCode::BAD_REQUEST, "invalid_chat_id", "Positive integer chat_id is required"),
+        _ => {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_chat_id",
+                "Positive integer chat_id is required",
+            );
+        }
     };
     send_for_chat(&state, auth.user_id, chat_id, payload, StatusCode::OK).await
 }
 
-pub async fn chats_messages_send(auth: AuthBearer, State(state): State<Arc<AppState>>, Path(chat_id): Path<i64>, body: Bytes) -> Response {
-    let payload = match parse_json_object(&body) { Ok(v) => v, Err(r) => return r };
+pub async fn chats_messages_send(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Path(chat_id): Path<i64>,
+    body: Bytes,
+) -> Response {
+    let payload = match parse_json_object(&body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
     send_for_chat(&state, auth.user_id, chat_id, payload, StatusCode::CREATED).await
 }
 
@@ -866,23 +1582,43 @@ pub async fn archive_local_bot_reply(
     Json(req): Json<ArchiveLocalBotReplyRequest>,
 ) -> Response {
     if chat_id_raw <= 0 {
-        return err_resp(StatusCode::BAD_REQUEST, "invalid_chat_id", "chat_id must be a positive integer");
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid_chat_id",
+            "chat_id must be a positive integer",
+        );
     }
     if req.bot_user_id <= 0 {
-        return err_resp(StatusCode::BAD_REQUEST, "invalid_bot_user_id", "bot_user_id must be a positive integer");
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid_bot_user_id",
+            "bot_user_id must be a positive integer",
+        );
     }
     let trimmed_text = req.text.trim();
     if trimmed_text.is_empty() || trimmed_text.chars().count() > 4096 {
-        return err_resp(StatusCode::BAD_REQUEST, "invalid_text", "Message text must be 1..=4096 characters");
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid_text",
+            "Message text must be 1..=4096 characters",
+        );
     }
     if let Some(reply_id) = req.reply_to_msg_id {
         if reply_id <= 0 {
-            return err_resp(StatusCode::BAD_REQUEST, "invalid_reply_to", "reply_to_msg_id must be > 0");
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_reply_to",
+                "reply_to_msg_id must be > 0",
+            );
         }
     }
     if let Some(nonce) = req.client_nonce {
         if nonce == 0 || nonce > i64::MAX as u64 {
-            return err_resp(StatusCode::BAD_REQUEST, "invalid_nonce", "client_nonce must be between 1 and i64::MAX");
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_nonce",
+                "client_nonce must be between 1 and i64::MAX",
+            );
         }
     }
 
@@ -902,12 +1638,21 @@ pub async fn archive_local_bot_reply(
 
     let is_official_default =
         req.bot_user_id == gpui_telegram_agent::fabushi_bot::OFFICIAL_DEFAULT_BOT_USER_ID;
-    if is_official_default { crate::server::ensure_default_ai_bot(&state.db); }
+    if is_official_default {
+        crate::server::ensure_default_ai_bot(&state.db);
+    }
 
     let bot_uid = UserId(req.bot_user_id as u64);
-    let bot_user_opt = match state.db.get_user(bot_uid) { Ok(u) => u, Err(e) => return map_telegram_err(e), };
+    let bot_user_opt = match state.db.get_user(bot_uid) {
+        Ok(u) => u,
+        Err(e) => return map_telegram_err(e),
+    };
     if !bot_user_opt.as_ref().is_some_and(|u| u.is_bot) {
-        return err_resp(StatusCode::FORBIDDEN, "invalid_fabushi_bot", "Target bot_user_id is not a registered bot");
+        return err_resp(
+            StatusCode::FORBIDDEN,
+            "invalid_fabushi_bot",
+            "Target bot_user_id is not a registered bot",
+        );
     }
     let bot_reg = match state.db.get_bot_by_user_id(req.bot_user_id) {
         Ok(b) => b,
@@ -921,8 +1666,12 @@ pub async fn archive_local_bot_reply(
         );
     }
 
-    let owned_by_caller = bot_reg.as_ref().is_some_and(|b| b.owner_user_id == auth.user_id.0 as i64)
-        || state.fabushi_bots.get_by_user_id(req.bot_user_id)
+    let owned_by_caller = bot_reg
+        .as_ref()
+        .is_some_and(|b| b.owner_user_id == auth.user_id.0 as i64)
+        || state
+            .fabushi_bots
+            .get_by_user_id(req.bot_user_id)
             .is_some_and(|inst| inst.settings().owner_user_id == auth.user_id.0 as i64);
     let bot_is_member = crate::routes::hermes::is_bot_member_of_chat(&state, bot_uid.0, chat_id);
     if !is_official_default && !owned_by_caller && !bot_is_member {
@@ -933,11 +1682,26 @@ pub async fn archive_local_bot_reply(
         );
     }
 
-    let to_peer = if chat.chat_type == 0 { PeerId::User(auth.user_id) } else { PeerId::Chat(chat_id) };
-    let mut item = MessageItem::new(MsgId(0), chat_id, bot_uid, to_peer, MessageContent::plain_text(trimmed_text),);
+    let to_peer = if chat.chat_type == 0 {
+        PeerId::User(auth.user_id)
+    } else {
+        PeerId::Chat(chat_id)
+    };
+    let mut item = MessageItem::new(
+        MsgId(0),
+        chat_id,
+        bot_uid,
+        to_peer,
+        MessageContent::plain_text(trimmed_text),
+    );
     item.client_nonce = req.client_nonce;
-    item.flags = MessageFlags { is_out: false,..Default::default() };
-    if let Some(reply_id) = req.reply_to_msg_id { item.reply_to = Some(ReplyHeader::new(MsgId(reply_id))); }
+    item.flags = MessageFlags {
+        is_out: false,
+        ..Default::default()
+    };
+    if let Some(reply_id) = req.reply_to_msg_id {
+        item.reply_to = Some(ReplyHeader::new(MsgId(reply_id)));
+    }
 
     let pts_update = match state.message_pipeline.process_incoming_message_strict(item) {
         Ok(u) => u,
@@ -948,11 +1712,18 @@ pub async fn archive_local_bot_reply(
         | gpui_telegram_proto::sync::UpdateEvent::EditMessage(m) => m.id,
         _ => MsgId(0),
     };
-    let date_ms = state.db.get_message(chat_id, msg_id).ok().flatten().map(|r| r.date_ms)
+    let date_ms = state
+        .db
+        .get_message(chat_id, msg_id)
+        .ok()
+        .flatten()
+        .map(|r| r.date_ms)
         .unwrap_or(pts_update.timestamp_ms);
 
     if pts_update.pts_count > 0 {
-        state.search_indexer.index_message_nonblocking(SearchDocument::new(
+        state
+            .search_indexer
+            .index_message_nonblocking(SearchDocument::new(
                 msg_id.0.to_string(),
                 chat_id.0.to_string(),
                 bot_uid.0.to_string(),
@@ -962,11 +1733,23 @@ pub async fn archive_local_bot_reply(
             ));
         state.search_indexer.commit_nonblocking();
         let hm_doc_id = format!("{}:{}", chat_id.0, msg_id.0);
-        state.hybrid_memory.index_message_or_file(&hm_doc_id, chat_id.0, "message", trimmed_text, vec![]);
+        state.hybrid_memory.index_message_or_file(
+            &hm_doc_id,
+            chat_id.0,
+            "message",
+            trimmed_text,
+            vec![],
+        );
         broadcast_chat_pts(&state, chat_id, pts_update.clone());
     }
 
-    (StatusCode::OK, Json(ArchiveLocalBotReplyResponse { message_id: msg_id.0, pts: pts_update.pts, date_ms, }))
+    (
+        StatusCode::OK,
+        Json(ArchiveLocalBotReplyResponse {
+            message_id: msg_id.0,
+            pts: pts_update.pts,
+            date_ms,
+        }),
+    )
         .into_response()
 }
-

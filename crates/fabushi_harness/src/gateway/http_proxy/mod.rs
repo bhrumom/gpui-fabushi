@@ -201,7 +201,10 @@ pub fn note_working_route_for_url(target: &reqwest::Url, route: &ProxyRouteCandi
     }
 }
 
-fn read_sticky_working_route(target: &reqwest::Url, current_fp: &str) -> Option<ProxyRouteCandidate> {
+fn read_sticky_working_route(
+    target: &reqwest::Url,
+    current_fp: &str,
+) -> Option<ProxyRouteCandidate> {
     let origin_key = origin_cache_key(target)?;
     let mut guard = STICKY_WORKING_ROUTES.lock().ok()?;
     let (ts, fp, route) = guard.get(&origin_key)?.clone();
@@ -216,7 +219,12 @@ fn read_sticky_working_route(target: &reqwest::Url, current_fp: &str) -> Option<
 fn origin_cache_key(target: &reqwest::Url) -> Option<String> {
     let host = target.host_str()?.to_ascii_lowercase();
     let port = target.port_or_known_default().unwrap_or(0);
-    Some(format!("{}://{}:{}", target.scheme().to_ascii_lowercase(), host, port))
+    Some(format!(
+        "{}://{}:{}",
+        target.scheme().to_ascii_lowercase(),
+        host,
+        port
+    ))
 }
 
 /// Normalizes a proxy host/URL string by ensuring it has an explicit scheme, upgrading
@@ -516,7 +524,9 @@ pub fn parse_windows_reg_query_output(output: &str) -> SystemProxyConfig {
 
     for raw_line in output.lines() {
         let line = raw_line.trim();
-        let mut parts = line.splitn(3, char::is_whitespace).filter(|s| !s.is_empty());
+        let mut parts = line
+            .splitn(3, char::is_whitespace)
+            .filter(|s| !s.is_empty());
         let Some(name) = parts.next() else {
             continue;
         };
@@ -653,18 +663,17 @@ pub fn parse_pac_result_string(pac_result: &str) -> Vec<ProxyRouteCandidate> {
     out
 }
 
-
 mod part_2;
-pub use part_2::*;
 use part_2::fetch_loopback_pac_candidates_cached;
 use part_2::is_loopback_proxy_listening;
 #[cfg(target_os = "macos")]
 use part_2::macos_cfnetwork;
 use part_2::read_os_system_proxy_cached;
+pub use part_2::*;
 mod part_3;
-pub use part_3::*;
-use part_3::is_loopback_host;
 use part_3::apply_common_transport_tuning;
 use part_3::build_client_with_native_roots_fallback;
+use part_3::is_loopback_host;
+pub use part_3::*;
 mod part_4;
 pub use part_4::*;

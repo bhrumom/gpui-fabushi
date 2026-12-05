@@ -21,7 +21,10 @@ impl std::fmt::Debug for DeviceTokenResponse {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DeviceTokenResponse")
             .field("access_token", &"[REDACTED]")
-            .field("refresh_token", &self.refresh_token.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "[REDACTED]"),
+            )
             .field("expires_in", &self.expires_in)
             .field("org_id", &self.org_id)
             .finish()
@@ -308,16 +311,14 @@ pub fn verify_rs256_jwt_with_jwks(
         )));
     }
 
-    let audience = claims
-        .get("aud")
-        .and_then(|a| {
-            a.as_str().map(ToOwned::to_owned).or_else(|| {
-                a.as_array()
-                    .and_then(|arr| arr.first())
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned)
-            })
-        });
+    let audience = claims.get("aud").and_then(|a| {
+        a.as_str().map(ToOwned::to_owned).or_else(|| {
+            a.as_array()
+                .and_then(|arr| arr.first())
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+        })
+    });
     if let Some(want_aud) = expected_audience {
         let aud_ok = match claims.get("aud") {
             Some(Value::String(s)) => s == want_aud,
@@ -339,8 +340,14 @@ pub fn verify_rs256_jwt_with_jwks(
         .map(ToOwned::to_owned);
 
     Ok(VerifiedIdTokenClaims {
-        sub: claims.get("sub").and_then(Value::as_str).map(ToOwned::to_owned),
-        email: claims.get("email").and_then(Value::as_str).map(ToOwned::to_owned),
+        sub: claims
+            .get("sub")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        email: claims
+            .get("email")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
         issuer,
         audience,
         exp,
@@ -371,13 +378,6 @@ pub struct ChatGptExpiredClientTracker {
 impl ChatGptExpiredClientTracker {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    pub fn mark_expired(&self, client_id: impl Into<String>) {
-        let cid = client_id.into().trim().to_string();
-        if !cid.is_empty() {
-            self.expired_ids.write().insert(cid);
-        }
     }
 
     pub fn clear(&self, client_id: &str) {
@@ -411,7 +411,10 @@ impl ChatGptExpiredClientTracker {
         plan: &ChatGptSignInPlan,
         callback_client_id: Option<&str>,
     ) -> Result<(), DriverError> {
-        if let ChatGptSignInPlan::ReconnectExpired { saved_client_id, .. } = plan {
+        if let ChatGptSignInPlan::ReconnectExpired {
+            saved_client_id, ..
+        } = plan
+        {
             let actual = callback_client_id.map(str::trim).unwrap_or("");
             if actual != saved_client_id {
                 return Err(DriverError::ReconnectClientMismatch {
@@ -431,11 +434,13 @@ pub fn build_chatgpt_authorize_url(
     host_uuid: &str,
     plan: &ChatGptSignInPlan,
 ) -> Result<String, DriverError> {
-    let mut url = Url::parse(CHATGPT_AUTHORIZE_URL)
-        .map_err(|e| DriverError::InvalidInput(e.to_string()))?;
+    let mut url =
+        Url::parse(CHATGPT_AUTHORIZE_URL).map_err(|e| DriverError::InvalidInput(e.to_string()))?;
     let client_id = match plan {
         ChatGptSignInPlan::NewDynamicAccount => CHATGPT_DYNAMIC_CLIENT_ID,
-        ChatGptSignInPlan::ReconnectExpired { saved_client_id, .. } => saved_client_id.as_str(),
+        ChatGptSignInPlan::ReconnectExpired {
+            saved_client_id, ..
+        } => saved_client_id.as_str(),
     };
     let host_urn = if host_uuid.starts_with("urn:uuid:") {
         host_uuid.to_string()
@@ -652,4 +657,3 @@ impl Default for CopilotEntitlement {
         }
     }
 }
-

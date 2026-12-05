@@ -15,31 +15,20 @@ pub const BOTFATHER_USERNAME: &str = "BotFather";
 
 /// Canonical Fabushi geometric avatar shapes (`profile.json` -> `avatarShape`).
 pub const FABUSHI_AVATAR_SHAPES: [&str; 8] = [
-    "squircle",
-    "blob",
-    "pebble",
-    "tablet",
-    "hex",
-    "cloud",
-    "teardrop",
-    "wedge",
+    "squircle", "blob", "pebble", "tablet", "hex", "cloud", "teardrop", "wedge",
 ];
 
 /// Canonical Fabushi avatar accent palette (`profile.json` -> `avatarColor`).
 pub const FABUSHI_AVATAR_COLORS: [&str; 8] = [
-    "#4F46E5",
-    "#0EA5E9",
-    "#10B981",
-    "#F59E0B",
-    "#EC4899",
-    "#8B5CF6",
-    "#14B8A6",
-    "#F97316",
+    "#4F46E5", "#0EA5E9", "#10B981", "#F59E0B", "#EC4899", "#8B5CF6", "#14B8A6", "#F97316",
 ];
 
 fn stable_seed_hash(seed: &str) -> usize {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in seed.as_bytes() { hash ^= u64::from(*b); hash = hash.wrapping_mul(0x0100_0000_01b3); }
+    for b in seed.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
     hash as usize
 }
 
@@ -57,43 +46,18 @@ pub fn default_fabushi_avatar_color(seed: &str) -> &'static str {
 
 /// Canonical Grok Bot 0.18 dynamic avatar shapes (`character.tsx` / `scene.ts`).
 pub const GROK_AVATAR_SHAPES: [&str; 8] = [
-    "blob",
-    "pebble",
-    "squircle",
-    "tablet",
-    "wedge",
-    "hex",
-    "cloud",
-    "teardrop",
+    "blob", "pebble", "squircle", "tablet", "wedge", "hex", "cloud", "teardrop",
 ];
 
 /// Canonical Grok Bot 0.18 avatar color IDs (11 palette colors including `black`).
 pub const GROK_AVATAR_COLOR_IDS: [&str; 11] = [
-    "black",
-    "brown",
-    "red",
-    "orange",
-    "yellow",
-    "green",
-    "cyan",
-    "blue",
-    "violet",
-    "magenta",
+    "black", "brown", "red", "orange", "yellow", "green", "cyan", "blue", "violet", "magenta",
     "gray",
 ];
 
 /// Grok Bot 0.18 deterministic fallback color IDs (10 non-black palette colors).
 pub const GROK_AVATAR_FALLBACK_COLOR_IDS: [&str; 10] = [
-    "brown",
-    "red",
-    "orange",
-    "yellow",
-    "green",
-    "cyan",
-    "blue",
-    "violet",
-    "magenta",
-    "gray",
+    "brown", "red", "orange", "yellow", "green", "cyan", "blue", "violet", "magenta", "gray",
 ];
 
 /// Sentinel shape value opting out of Grok dynamic avatars in favor of classic circular initials.
@@ -102,7 +66,9 @@ pub const CLASSIC_INITIALS_AVATAR_SHAPE: &str = "classic";
 /// Grok Bot 0.18 FNV-1a 32-bit hash over UTF-16 code units (exact JS `charCodeAt` parity).
 pub fn grok_shipped_hash(value: &str) -> u32 {
     let mut hash: u32 = 2_166_136_261;
-    for cu in value.encode_utf16() { hash = (hash ^ u32::from(cu)).wrapping_mul(16_777_619); }
+    for cu in value.encode_utf16() {
+        hash = (hash ^ u32::from(cu)).wrapping_mul(16_777_619);
+    }
     hash
 }
 
@@ -131,11 +97,15 @@ pub fn resolve_grok_persona_color(agent_id: &str, color: Option<&str>) -> String
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
             let lower = trimmed.to_ascii_lowercase();
-            if GROK_AVATAR_COLOR_IDS.contains(&lower.as_str()) { return lower; }
+            if GROK_AVATAR_COLOR_IDS.contains(&lower.as_str()) {
+                return lower;
+            }
             if trimmed.len() == 7
                 && trimmed.starts_with('#')
                 && trimmed[1..].bytes().all(|b| b.is_ascii_hexdigit())
-            { return trimmed.to_ascii_uppercase(); }
+            {
+                return trimmed.to_ascii_uppercase();
+            }
             if trimmed.len() == 4
                 && trimmed.starts_with('#')
                 && trimmed[1..].bytes().all(|b| b.is_ascii_hexdigit())
@@ -154,12 +124,20 @@ pub fn resolve_grok_persona_color(agent_id: &str, color: Option<&str>) -> String
 /// Returns `true` when `normalized` (already trimmed & lowercased) is a safe OpenBot
 /// Plush (`plush`, `plush:<id>`) or Bloub (`bloub`, `bloub:<id>`) avatar spec.
 pub fn is_valid_openbot_avatar_shape(normalized: &str) -> bool {
-    if normalized == "plush" || normalized == "bloub" { return true; }
-    let Some(rest) = normalized.strip_prefix("plush:").or_else(|| normalized.strip_prefix("bloub:"))
-    else { return false; };
+    if normalized == "plush" || normalized == "bloub" {
+        return true;
+    }
+    let Some(rest) = normalized
+        .strip_prefix("plush:")
+        .or_else(|| normalized.strip_prefix("bloub:"))
+    else {
+        return false;
+    };
     !rest.is_empty()
         && rest.len() <= 48
-        && rest.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.'))
+        && rest.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
+        })
 }
 
 /// Resolves an optional persona avatar shape into a Grok dynamic shape ID, an OpenBot
@@ -168,8 +146,12 @@ pub fn is_valid_openbot_avatar_shape(normalized: &str) -> bool {
 pub fn resolve_grok_persona_shape(agent_id: &str, shape: Option<&str>) -> String {
     if let Some(raw) = shape {
         let normalized = raw.trim().to_ascii_lowercase();
-        if normalized == CLASSIC_INITIALS_AVATAR_SHAPE { return CLASSIC_INITIALS_AVATAR_SHAPE.to_string(); }
-        if is_valid_openbot_avatar_shape(&normalized) { return normalized; }
+        if normalized == CLASSIC_INITIALS_AVATAR_SHAPE {
+            return CLASSIC_INITIALS_AVATAR_SHAPE.to_string();
+        }
+        if is_valid_openbot_avatar_shape(&normalized) {
+            return normalized;
+        }
         let mapped = match normalized.as_str() {
             "circle" | "round" => "blob",
             "rounded" | "square" | "box" => "squircle",
@@ -177,9 +159,12 @@ pub fn resolve_grok_persona_shape(agent_id: &str, shape: Option<&str>) -> String
             "shield" | "diamond" | "spark" => "wedge",
             other => other,
         };
-        if GROK_AVATAR_SHAPES.contains(&mapped) { return mapped.to_string(); }
+        if GROK_AVATAR_SHAPES.contains(&mapped) {
+            return mapped.to_string();
+        }
     }
-    GROK_AVATAR_SHAPES[(grok_shipped_shape_hash(agent_id) as usize) % GROK_AVATAR_SHAPES.len()].to_string()
+    GROK_AVATAR_SHAPES[(grok_shipped_shape_hash(agent_id) as usize) % GROK_AVATAR_SHAPES.len()]
+        .to_string()
 }
 
 /// Normalizes an optional avatar shape against the unified Fabushi/OpenBot/Grok shape catalog.
@@ -210,18 +195,26 @@ pub fn derive_safe_agent_id(preferred: Option<&str>, username: &str, bot_user_id
                 out.push(if ch == '.' { '.' } else { '-' });
                 prev_sep = true;
             }
-            if out.len() >= 48 { break; }
+            if out.len() >= 48 {
+                break;
+            }
         }
-        while out.ends_with('-') || out.ends_with('.') || out.ends_with('_') { out.pop(); }
+        while out.ends_with('-') || out.ends_with('.') || out.ends_with('_') {
+            out.pop();
+        }
         out
     };
 
     if let Some(pref) = preferred {
         let clean = sanitize(pref);
-        if !clean.is_empty() && clean != "." && clean != ".." { return clean; }
+        if !clean.is_empty() && clean != "." && clean != ".." {
+            return clean;
+        }
     }
     let from_user = sanitize(username);
-    if !from_user.is_empty() && from_user != "." && from_user != ".." { return from_user; }
+    if !from_user.is_empty() && from_user != "." && from_user != ".." {
+        return from_user;
+    }
     format!("fabushi-agent-{}", bot_user_id.max(0))
 }
 
@@ -235,7 +228,9 @@ pub const CLOUD_STORAGE_MAX_TOTAL_BYTES: usize = 5 * 1024 * 1024;
 pub const MINIAPP_PROLONG_TIMEOUT_SECS: u64 = 60;
 pub const MINIAPP_REFRESH_BOTS_TIMEOUT_SECS: u64 = 3600;
 
-fn default_true() -> bool { true }
+fn default_true() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub struct BotCommandSpec {
@@ -491,7 +486,9 @@ fn is_valid_json_schema_type_name(s: &str) -> bool {
 }
 
 fn validate_schema_definition(schema: &serde_json::Value, label: &str) -> Result<(), String> {
-    let obj = schema.as_object().ok_or_else(|| format!("{label} must be a JSON Schema object"))?;
+    let obj = schema
+        .as_object()
+        .ok_or_else(|| format!("{label} must be a JSON Schema object"))?;
     if let Some(ty) = obj.get("type") {
         match ty {
             serde_json::Value::String(s) => {
@@ -501,31 +498,47 @@ fn validate_schema_definition(schema: &serde_json::Value, label: &str) -> Result
             }
             serde_json::Value::Array(arr) if !arr.is_empty() => {
                 for item in arr {
-                    let s = item.as_str().ok_or_else(|| format!("{label}.type array elements must be strings"))?;
+                    let s = item
+                        .as_str()
+                        .ok_or_else(|| format!("{label}.type array elements must be strings"))?;
                     if !is_valid_json_schema_type_name(s) {
                         return Err(format!("{label} has invalid schema type '{s}'"));
                     }
                 }
             }
-            _ => { return Err(format!("{label}.type must be a valid JSON Schema type string or array")); }
+            _ => {
+                return Err(format!(
+                    "{label}.type must be a valid JSON Schema type string or array"
+                ));
+            }
         }
     }
     if let Some(req) = obj.get("required") {
-        let arr = req.as_array().ok_or_else(|| format!("{label}.required must be an array of field names"))?;
+        let arr = req
+            .as_array()
+            .ok_or_else(|| format!("{label}.required must be an array of field names"))?;
         for item in arr {
-            if item.as_str().is_none() { return Err(format!("{label}.required entries must be strings")); }
+            if item.as_str().is_none() {
+                return Err(format!("{label}.required entries must be strings"));
+            }
         }
     }
     if let Some(props) = obj.get("properties") {
-        let prop_map = props.as_object().ok_or_else(|| format!("{label}.properties must be a JSON object"))?;
-        for (k, v) in prop_map { validate_schema_definition(v, &format!("{label}.properties.{k}"))?; }
+        let prop_map = props
+            .as_object()
+            .ok_or_else(|| format!("{label}.properties must be a JSON object"))?;
+        for (k, v) in prop_map {
+            validate_schema_definition(v, &format!("{label}.properties.{k}"))?;
+        }
     }
     if let Some(add_props) = obj.get("additionalProperties") {
         if !add_props.is_boolean() {
             validate_schema_definition(add_props, &format!("{label}.additionalProperties"))?;
         }
     }
-    if let Some(items) = obj.get("items") { validate_schema_definition(items, &format!("{label}.items"))?; }
+    if let Some(items) = obj.get("items") {
+        validate_schema_definition(items, &format!("{label}.items"))?;
+    }
     Ok(())
 }
 
@@ -556,23 +569,39 @@ fn validate_value_against_schema(
     path: &str,
 ) -> Result<(), String> {
     if let Some(b) = schema.as_bool() {
-        return if b { Ok(()) } else { Err(format!("Schema validation failed at '{path}': schema is false")) };
+        return if b {
+            Ok(())
+        } else {
+            Err(format!(
+                "Schema validation failed at '{path}': schema is false"
+            ))
+        };
     }
-    let obj = schema.as_object().ok_or_else(|| format!("Invalid schema at '{path}': expected schema object"))?;
+    let obj = schema
+        .as_object()
+        .ok_or_else(|| format!("Invalid schema at '{path}': expected schema object"))?;
 
     if let Some(ty) = obj.get("type") {
         let matched = match ty {
             serde_json::Value::String(s) => value_matches_json_type(val, s),
-            serde_json::Value::Array(arr) => arr.iter().filter_map(|x| x.as_str())
+            serde_json::Value::Array(arr) => arr
+                .iter()
+                .filter_map(|x| x.as_str())
                 .any(|s| value_matches_json_type(val, s)),
             _ => false,
         };
-        if !matched { return Err(format!("Schema validation failed at '{path}': expected type {ty}, got {val}")); }
+        if !matched {
+            return Err(format!(
+                "Schema validation failed at '{path}': expected type {ty}, got {val}"
+            ));
+        }
     }
 
     if let Some(enum_vals) = obj.get("enum").and_then(|v| v.as_array()) {
         if !enum_vals.iter().any(|candidate| candidate == val) {
-            return Err(format!("Schema validation failed at '{path}': value {val} is not in enum"));
+            return Err(format!(
+                "Schema validation failed at '{path}': value {val} is not in enum"
+            ));
         }
     }
 
@@ -583,11 +612,17 @@ fn validate_value_against_schema(
             for req in req_fields {
                 if let Some(name) = req.as_str() {
                     match map.get(name) {
-                        None => { return Err(format!("Missing required parameter: {name}")); }
+                        None => {
+                            return Err(format!("Missing required parameter: {name}"));
+                        }
                         Some(v) if v.is_null() => {
-                            let null_allowed = props_map.and_then(|pm| pm.get(name)).is_some_and(schema_allows_null);
+                            let null_allowed = props_map
+                                .and_then(|pm| pm.get(name))
+                                .is_some_and(schema_allows_null);
                             if !null_allowed {
-                                return Err(format!("Required parameter '{name}' at '{path}' cannot be null"));
+                                return Err(format!(
+                                    "Required parameter '{name}' at '{path}' cannot be null"
+                                ));
                             }
                         }
                         Some(_) => {}
@@ -619,7 +654,9 @@ fn validate_value_against_schema(
                 serde_json::Value::Object(_) => {
                     for (k, v) in map {
                         let declared = props_map.is_some_and(|pm| pm.contains_key(k));
-                        if !declared { validate_value_against_schema(v, add_props, &format!("{path}.{k}"))?; }
+                        if !declared {
+                            validate_value_against_schema(v, add_props, &format!("{path}.{k}"))?;
+                        }
                     }
                 }
                 _ => {}
@@ -628,12 +665,16 @@ fn validate_value_against_schema(
     } else if let Some(arr) = val.as_array() {
         if let Some(min_items) = obj.get("minItems").and_then(|v| v.as_u64()) {
             if (arr.len() as u64) < min_items {
-                return Err(format!("Schema validation failed at '{path}': expected at least {min_items} items"));
+                return Err(format!(
+                    "Schema validation failed at '{path}': expected at least {min_items} items"
+                ));
             }
         }
         if let Some(max_items) = obj.get("maxItems").and_then(|v| v.as_u64()) {
             if (arr.len() as u64) > max_items {
-                return Err(format!("Schema validation failed at '{path}': expected at most {max_items} items"));
+                return Err(format!(
+                    "Schema validation failed at '{path}': expected at most {max_items} items"
+                ));
             }
         }
         if let Some(item_schema) = obj.get("items") {
@@ -659,10 +700,18 @@ fn validate_value_against_schema(
         }
     } else if let Some(n) = val.as_f64() {
         if let Some(min) = obj.get("minimum").and_then(|v| v.as_f64()) {
-            if n < min { return Err(format!("Schema validation failed at '{path}': {n} < minimum {min}")); }
+            if n < min {
+                return Err(format!(
+                    "Schema validation failed at '{path}': {n} < minimum {min}"
+                ));
+            }
         }
         if let Some(max) = obj.get("maximum").and_then(|v| v.as_f64()) {
-            if n > max { return Err(format!("Schema validation failed at '{path}': {n} > maximum {max}")); }
+            if n > max {
+                return Err(format!(
+                    "Schema validation failed at '{path}': {n} > maximum {max}"
+                ));
+            }
         }
     }
 
@@ -671,15 +720,24 @@ fn validate_value_against_schema(
 
 impl AgentManifest {
     pub fn from_json(raw: &str) -> Result<Self, String> {
-        let manifest = serde_json::from_str::<Self>(raw).map_err(|e| format!("Invalid AgentManifest JSON: {e}"))?;
-        if manifest.app_id.trim().is_empty() { return Err("AgentManifest 'app_id' cannot be empty".into()); }
+        let manifest = serde_json::from_str::<Self>(raw)
+            .map_err(|e| format!("Invalid AgentManifest JSON: {e}"))?;
+        if manifest.app_id.trim().is_empty() {
+            return Err("AgentManifest 'app_id' cannot be empty".into());
+        }
         validate_schema_definition(&manifest.readable_state_schema, "readable_state_schema")?;
         for (idx, action) in manifest.actions.iter().enumerate() {
             if action.name.trim().is_empty() {
                 return Err(format!("AgentManifest actions[{idx}].name cannot be empty"));
             }
-            validate_schema_definition(&action.input_schema, &format!("actions[{}].input_schema", action.name))?;
-            validate_schema_definition(&action.output_schema, &format!("actions[{}].output_schema", action.name))?;
+            validate_schema_definition(
+                &action.input_schema,
+                &format!("actions[{}].input_schema", action.name),
+            )?;
+            validate_schema_definition(
+                &action.output_schema,
+                &format!("actions[{}].output_schema", action.name),
+            )?;
         }
         Ok(manifest)
     }
@@ -689,7 +747,10 @@ impl AgentManifest {
         action_name: &str,
         params: &serde_json::Value,
     ) -> Result<&'a MiniAppActionSpec, String> {
-        let action = self.actions.iter().find(|a| a.name == action_name)
+        let action = self
+            .actions
+            .iter()
+            .find(|a| a.name == action_name)
             .ok_or_else(|| format!("Action not declared: {action_name}"))?;
 
         validate_value_against_schema(params, &action.input_schema, "params")?;
@@ -707,7 +768,12 @@ impl AgentManifest {
             || spec.risk_level.eq_ignore_ascii_case("high")
             || spec.risk_level.eq_ignore_ascii_case("critical"))
             && !approved
-        { return Err(format!("Confirmation required for {} risk action '{}'", spec.risk_level, spec.name)); }
+        {
+            return Err(format!(
+                "Confirmation required for {} risk action '{}'",
+                spec.risk_level, spec.name
+            ));
+        }
         Ok(serde_json::json!({
             "app_id": self.app_id,
             "action": spec.name,
@@ -717,7 +783,6 @@ impl AgentManifest {
             "status": "executed"
         }))
     }
-
 }
 
 impl MiniAppManifestDto {
@@ -762,7 +827,11 @@ impl MiniAppManifestDto {
         }
         AgentManifest {
             app_id: self.app_id.clone(),
-            version: if self.version.is_empty() { "1.0.0".to_string() } else { self.version.clone() },
+            version: if self.version.is_empty() {
+                "1.0.0".to_string()
+            } else {
+                self.version.clone()
+            },
             readable_state_schema: serde_json::json!({ "type": "object" }),
             actions,
         }
@@ -831,7 +900,12 @@ impl MiniAppEntry {
         } else {
             clean
         };
-        format!("{}/miniapps/{}/{}", base, self.bot_username.trim_start_matches('@'), self.short_name)
+        format!(
+            "{}/miniapps/{}/{}",
+            base,
+            self.bot_username.trim_start_matches('@'),
+            self.short_name
+        )
     }
 
     pub fn gpui_uri(&self) -> String {
@@ -841,7 +915,6 @@ impl MiniAppEntry {
             self.short_name
         )
     }
-
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -957,16 +1030,22 @@ impl MiniAppActionRequest {
         Self {
             action_type: MiniAppActionKind::SendData.as_str().to_string(),
             data: Some(data.into()),
-            chat_id,..Default::default()
+            chat_id,
+            ..Default::default()
         }
     }
 
-    pub fn widget_event(widget_id: impl Into<String>, value: serde_json::Value, chat_id: Option<i64>) -> Self {
+    pub fn widget_event(
+        widget_id: impl Into<String>,
+        value: serde_json::Value,
+        chat_id: Option<i64>,
+    ) -> Self {
         Self {
             action_type: MiniAppActionKind::WidgetEvent.as_str().to_string(),
             widget_id: Some(widget_id.into()),
             value: Some(value),
-            chat_id,..Default::default()
+            chat_id,
+            ..Default::default()
         }
     }
 
@@ -974,18 +1053,24 @@ impl MiniAppActionRequest {
         Self {
             action_type: MiniAppActionKind::AiCopilot.as_str().to_string(),
             prompt: Some(prompt.into()),
-            chat_id,..Default::default()
+            chat_id,
+            ..Default::default()
         }
     }
 
     pub fn main_button_click(chat_id: Option<i64>) -> Self {
-        Self { action_type: MiniAppActionKind::MainButtonClick.as_str().to_string(), chat_id,..Default::default() }
+        Self {
+            action_type: MiniAppActionKind::MainButtonClick.as_str().to_string(),
+            chat_id,
+            ..Default::default()
+        }
     }
 
     pub fn secondary_button_click(chat_id: Option<i64>) -> Self {
         Self {
             action_type: MiniAppActionKind::SecondaryButtonClick.as_str().to_string(),
-            chat_id,..Default::default()
+            chat_id,
+            ..Default::default()
         }
     }
 }
@@ -1348,10 +1433,16 @@ pub fn validate_bot_username(raw: &str) -> Result<String, String> {
     if !bytes[0].is_ascii_alphabetic() {
         return Err("Bot username must start with an ASCII letter".to_string());
     }
-    if !trimmed.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    { return Err("Bot username may only contain letters, digits, and underscores".to_string()); }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return Err("Bot username may only contain letters, digits, and underscores".to_string());
+    }
     if !trimmed.to_ascii_lowercase().ends_with("bot") {
-        return Err("Sorry, the username must end in 'bot' (e.g. 'TetrisBot' or 'tetris_bot')".to_string());
+        return Err(
+            "Sorry, the username must end in 'bot' (e.g. 'TetrisBot' or 'tetris_bot')".to_string(),
+        );
     }
     Ok(trimmed.to_string())
 }
@@ -1362,24 +1453,42 @@ pub fn validate_miniapp_short_name(raw: &str) -> Result<String, String> {
     if trimmed.len() < 2 || trimmed.len() > 32 {
         return Err("Mini App short_name must be 2-32 characters long".to_string());
     }
-    if !trimmed.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-    { return Err("Mini App short_name may only contain letters, digits, '_' or '-'".to_string()); }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err("Mini App short_name may only contain letters, digits, '_' or '-'".to_string());
+    }
     Ok(trimmed.to_string())
 }
 
 /// Validates a bot slash command (`1-32` lowercase alphanumeric/underscore chars).
 pub fn validate_bot_command(raw: &str) -> Result<String, String> {
     let clean = raw.trim().trim_start_matches('/');
-    if clean.is_empty() || clean.len() > 32 { return Err("Bot command must be 1-32 characters long".to_string()); }
-    if !clean.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-    { return Err("Bot command must contain only lowercase letters, digits, or '_'".to_string()); }
+    if clean.is_empty() || clean.len() > 32 {
+        return Err("Bot command must be 1-32 characters long".to_string());
+    }
+    if !clean
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return Err("Bot command must contain only lowercase letters, digits, or '_'".to_string());
+    }
     Ok(clean.to_string())
 }
 
 /// Enforces Telegram CloudStorage limits (`1024` keys, `128B` key, `4096B` value, `5MB` total).
-pub fn validate_cloud_storage_entry(key: &str, value: &str, existing: &[CloudStorageItem]) -> Result<(), String> {
+pub fn validate_cloud_storage_entry(
+    key: &str,
+    value: &str,
+    existing: &[CloudStorageItem],
+) -> Result<(), String> {
     if key.is_empty() || key.len() > CLOUD_STORAGE_MAX_KEY_BYTES {
-        return Err(format!("CloudStorage key must be 1..={} bytes (got {})", CLOUD_STORAGE_MAX_KEY_BYTES, key.len()));
+        return Err(format!(
+            "CloudStorage key must be 1..={} bytes (got {})",
+            CLOUD_STORAGE_MAX_KEY_BYTES,
+            key.len()
+        ));
     }
     if value.len() > CLOUD_STORAGE_MAX_VALUE_BYTES {
         return Err(format!(
@@ -1390,13 +1499,22 @@ pub fn validate_cloud_storage_entry(key: &str, value: &str, existing: &[CloudSto
     }
     let existing_pos = existing.iter().position(|item| item.key == key);
     if existing_pos.is_none() && existing.len() >= CLOUD_STORAGE_MAX_KEYS {
-        return Err(format!("CloudStorage max keys limit ({}) exceeded", CLOUD_STORAGE_MAX_KEYS));
+        return Err(format!(
+            "CloudStorage max keys limit ({}) exceeded",
+            CLOUD_STORAGE_MAX_KEYS
+        ));
     }
-    let other_bytes: usize = existing.iter().filter(|item| item.key != key)
-        .map(|item| item.key.len() + item.value.len()).sum();
+    let other_bytes: usize = existing
+        .iter()
+        .filter(|item| item.key != key)
+        .map(|item| item.key.len() + item.value.len())
+        .sum();
     let total_bytes = other_bytes + key.len() + value.len();
     if total_bytes > CLOUD_STORAGE_MAX_TOTAL_BYTES {
-        return Err(format!("CloudStorage 5MB quota exceeded ({} > {})", total_bytes, CLOUD_STORAGE_MAX_TOTAL_BYTES));
+        return Err(format!(
+            "CloudStorage 5MB quota exceeded ({} > {})",
+            total_bytes, CLOUD_STORAGE_MAX_TOTAL_BYTES
+        ));
     }
     Ok(())
 }
@@ -1405,7 +1523,9 @@ pub fn validate_cloud_storage_entry(key: &str, value: &str, existing: &[CloudSto
 /// or `https://t.me/bot/short?startapp=xyz` into `(bot_username, short_name, start_param)`.
 pub fn parse_miniapp_uri(raw: &str) -> Option<(String, String, Option<String>)> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() { return None; }
+    if trimmed.is_empty() {
+        return None;
+    }
 
     let (path_part, query_part) = match trimmed.split_once('?') {
         Some((p, q)) => (p, Some(q)),
@@ -1417,7 +1537,9 @@ pub fn parse_miniapp_uri(raw: &str) -> Option<(String, String, Option<String>)> 
             let (k, v) = pair.split_once('=')?;
             if k == "startapp" || k == "start_param" {
                 let val = v.trim();
-                if !val.is_empty() { return Some(val.to_string()); }
+                if !val.is_empty() {
+                    return Some(val.to_string());
+                }
             }
             None
         })
@@ -1433,12 +1555,18 @@ pub fn parse_miniapp_uri(raw: &str) -> Option<(String, String, Option<String>)> 
         .or_else(|| path_part.strip_prefix("https://t.me/"))
         .or_else(|| path_part.strip_prefix("http://t.me/"))
         .or_else(|| path_part.strip_prefix("t.me/"))
-    { after } else { return None; };
+    {
+        after
+    } else {
+        return None;
+    };
 
     let mut segments = rest.trim_matches('/').split('/').filter(|s| !s.is_empty());
     let bot = segments.next()?.trim_start_matches('@').to_string();
     let short = segments.next()?.to_string();
-    if bot.is_empty() || short.is_empty() { return None; }
+    if bot.is_empty() || short.is_empty() {
+        return None;
+    }
     Some((bot, short, start_param))
 }
 
@@ -1446,7 +1574,9 @@ pub fn parse_miniapp_uri(raw: &str) -> Option<(String, String, Option<String>)> 
 /// rejecting wrapper URIs (`gpui-miniapp://`, `tg://`, `t.me/`) and unsafe schemes (`javascript:`, `data:`, `file:`, `//`).
 pub fn sanitize_webapp_custom_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) { return None; }
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return None;
+    }
     let lower = trimmed.to_ascii_lowercase();
     if lower.starts_with("gpui-miniapp://")
         || lower.starts_with("tg://")
@@ -1455,20 +1585,28 @@ pub fn sanitize_webapp_custom_url(raw: &str) -> Option<String> {
         || lower == "https://t.me"
         || lower == "http://t.me"
         || lower.starts_with("t.me/")
-    { return None; }
+    {
+        return None;
+    }
     if let Some(rest) = lower.strip_prefix("https://") {
-        if rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\') { return None; }
+        if rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\') {
+            return None;
+        }
         return Some(format!("https://{}", &trimmed[8..]));
     }
     if let Some(rest) = lower.strip_prefix("http://") {
-        if rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\') { return None; }
+        if rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\') {
+            return None;
+        }
         return Some(format!("http://{}", &trimmed[7..]));
     }
     if trimmed.starts_with('/')
         && !trimmed.starts_with("//")
         && !trimmed.starts_with("/\\")
         && !trimmed.contains('\\')
-    { return Some(trimmed.to_string()); }
+    {
+        return Some(trimmed.to_string());
+    }
     None
 }
 
@@ -1553,4 +1691,3 @@ pub struct MiniAppTakeoverEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_snapshot: Option<serde_json::Value>,
 }
-

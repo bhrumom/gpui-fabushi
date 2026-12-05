@@ -1,6 +1,10 @@
 use super::*;
 
-pub(super) fn provider_fallback_paths(provider_id: &str, names: &[&str], home: &Path) -> Vec<PathBuf> {
+pub(super) fn provider_fallback_paths(
+    provider_id: &str,
+    names: &[&str],
+    home: &Path,
+) -> Vec<PathBuf> {
     let mut out = Vec::new();
     #[cfg(not(target_os = "windows"))]
     {
@@ -34,7 +38,8 @@ pub(super) fn provider_fallback_paths(provider_id: &str, names: &[&str], home: &
                 .flatten()
                 .filter_map(|e| {
                     let p = e.path().join("bin");
-                    p.is_dir().then(|| (e.file_name().to_string_lossy().to_string(), p))
+                    p.is_dir()
+                        .then(|| (e.file_name().to_string_lossy().to_string(), p))
                 })
                 .collect();
             node_dirs.sort_by(|a, b| b.0.cmp(&a.0));
@@ -62,12 +67,23 @@ pub(super) fn provider_fallback_paths(provider_id: &str, names: &[&str], home: &
         match provider_id {
             "codex" => {
                 if let Some(ref la) = local_appdata {
-                    out.push(la.join("Programs").join("OpenAI").join("Codex").join("bin").join("codex.exe"));
+                    out.push(
+                        la.join("Programs")
+                            .join("OpenAI")
+                            .join("Codex")
+                            .join("bin")
+                            .join("codex.exe"),
+                    );
                 }
             }
             "claude" => {
                 if let Some(ref la) = local_appdata {
-                    out.push(la.join("Microsoft").join("WinGet").join("Links").join("claude.exe"));
+                    out.push(
+                        la.join("Microsoft")
+                            .join("WinGet")
+                            .join("Links")
+                            .join("claude.exe"),
+                    );
                 }
             }
             "cursor" => {
@@ -78,13 +94,23 @@ pub(super) fn provider_fallback_paths(provider_id: &str, names: &[&str], home: &
             "grok" => {
                 out.push(home.join(".grok").join("bin").join("grok.exe"));
                 if let Some(ref la) = local_appdata {
-                    out.push(la.join("Microsoft").join("WinGet").join("Links").join("grok.exe"));
+                    out.push(
+                        la.join("Microsoft")
+                            .join("WinGet")
+                            .join("Links")
+                            .join("grok.exe"),
+                    );
                 }
             }
             "opencode" => {
                 out.push(home.join(".opencode").join("bin").join("opencode.exe"));
                 if let Some(ref la) = local_appdata {
-                    out.push(la.join("Microsoft").join("WinGet").join("Links").join("opencode.exe"));
+                    out.push(
+                        la.join("Microsoft")
+                            .join("WinGet")
+                            .join("Links")
+                            .join("opencode.exe"),
+                    );
                 }
             }
             "kimi" => {
@@ -221,10 +247,7 @@ pub(super) fn dir_size_bytes(path: &Path) -> u64 {
 }
 
 /// Probes a single provider's runtime installation status (managed copy, OpenBot copy, or system PATH).
-pub fn probe_provider_runtime(
-    data_dir: &Path,
-    provider_id: &str,
-) -> ProviderRuntimeProbeState {
+pub fn probe_provider_runtime(data_dir: &Path, provider_id: &str) -> ProviderRuntimeProbeState {
     let id = provider_id.trim().to_ascii_lowercase();
     let requires_download = is_managed_runtime_provider(&id);
     let target = RuntimeDownloadTarget::current();
@@ -258,7 +281,8 @@ pub fn probe_provider_runtime(
 
     // 1. Check our own managed runtime copy under `<data_dir>/provider-runtimes/<id>`
     let own_root = managed_runtimes_root(data_dir);
-    let own_hit = target.and_then(|t| find_managed_install_in_root(&own_root, &id, t, expected_exec));
+    let own_hit =
+        target.and_then(|t| find_managed_install_in_root(&own_root, &id, t, expected_exec));
 
     // 2. Check existing OpenBot managed copy (reuse without re-downloading)
     let openbot_hit = if own_hit.is_none() {
@@ -335,9 +359,7 @@ pub fn probe_provider_runtime(
 }
 
 /// Probes all 13 managed OpenBot runtime providers in a single pass.
-pub fn probe_all_provider_runtimes(
-    data_dir: &Path,
-) -> BTreeMap<String, ProviderRuntimeProbeState> {
+pub fn probe_all_provider_runtimes(data_dir: &Path) -> BTreeMap<String, ProviderRuntimeProbeState> {
     let mut out = BTreeMap::new();
     for &id in MANAGED_RUNTIME_PROVIDER_IDS {
         out.insert(id.to_string(), probe_provider_runtime(data_dir, id));
@@ -361,7 +383,8 @@ pub(super) fn validate_safe_relative_path(rel: &Path) -> Result<(), String> {
 }
 
 pub(super) fn extract_tar_gz_safe(archive_path: &Path, dest_dir: &Path) -> Result<(), String> {
-    let file = File::open(archive_path).map_err(|e| format!("Failed to open tar.gz archive: {e}"))?;
+    let file =
+        File::open(archive_path).map_err(|e| format!("Failed to open tar.gz archive: {e}"))?;
     let gz = flate2::read::GzDecoder::new(file);
     let mut archive = tar::Archive::new(gz);
     let entries = archive
@@ -460,8 +483,7 @@ pub(super) fn stage_downloaded_artifact(
             let bin_dir = staging_dir.join("bin");
             fs::create_dir_all(&bin_dir).map_err(|e| format!("Failed creating bin dir: {e}"))?;
             let dest = bin_dir.join(&spec.executable_name);
-            fs::copy(downloaded_file, &dest)
-                .map_err(|e| format!("Failed staging binary: {e}"))?;
+            fs::copy(downloaded_file, &dest).map_err(|e| format!("Failed staging binary: {e}"))?;
             ensure_executable_permissions(&dest);
             Ok(dest)
         }
@@ -575,7 +597,10 @@ pub(super) fn parse_npm_sha512_hex(integrity: &str) -> Option<String> {
 
 pub(super) fn is_semver_triplet(s: &str) -> bool {
     let parts: Vec<&str> = s.trim().split('.').collect();
-    parts.len() == 3 && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    parts.len() == 3
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
 pub(super) async fn fetch_json_with_ua(
@@ -604,14 +629,27 @@ pub(super) async fn fetch_npm_artifact_spec(
     pinned: &ManagedRuntimeSpec,
     display_version_override: Option<String>,
 ) -> Option<ManagedRuntimeSpec> {
-    let manifest_url = format!("{}/{}/{}", registry.trim_end_matches('/'), package_name, version_tag);
+    let manifest_url = format!(
+        "{}/{}/{}",
+        registry.trim_end_matches('/'),
+        package_name,
+        version_tag
+    );
     let manifest = fetch_json_with_ua(http, &manifest_url, None).await?;
-    let pkg_version = manifest.get("version").and_then(|v| v.as_str())?.trim().to_string();
+    let pkg_version = manifest
+        .get("version")
+        .and_then(|v| v.as_str())?
+        .trim()
+        .to_string();
     if !is_semver_triplet(&pkg_version) {
         return None;
     }
     let dist = manifest.get("dist")?.as_object()?;
-    let tarball = dist.get("tarball").and_then(|v| v.as_str())?.trim().to_string();
+    let tarball = dist
+        .get("tarball")
+        .and_then(|v| v.as_str())?
+        .trim()
+        .to_string();
     let expected_prefix = format!("{}/{}/-/", registry.trim_end_matches('/'), package_name);
     if !tarball.starts_with(&expected_prefix) {
         return None;
@@ -648,19 +686,23 @@ pub(super) async fn fetch_github_release_spec(
         .iter()
         .find(|entry| entry.get("name").and_then(|v| v.as_str()) == Some(asset_name.as_str()))?;
     let digest_str = asset.get("digest").and_then(|v| v.as_str())?;
-    let sha256 = digest_str.strip_prefix("sha256:")?.trim().to_ascii_lowercase();
+    let sha256 = digest_str
+        .strip_prefix("sha256:")?
+        .trim()
+        .to_ascii_lowercase();
     if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    let size = asset.get("size").and_then(|v| v.as_u64()).filter(|&s| s > 0)?;
+    let size = asset
+        .get("size")
+        .and_then(|v| v.as_u64())
+        .filter(|&s| s > 0)?;
     let mut spec = pinned.clone();
     spec.version = version.to_string();
-    spec.download_url = format!(
-        "https://github.com/{repo_slug}/releases/download/{tag}/{asset_name}"
-    );
+    spec.download_url =
+        format!("https://github.com/{repo_slug}/releases/download/{tag}/{asset_name}");
     spec.sha256 = Some(sha256);
     spec.sha512 = None;
     spec.download_bytes = size;
     Some(spec)
 }
-

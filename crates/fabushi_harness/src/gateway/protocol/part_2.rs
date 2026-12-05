@@ -15,7 +15,10 @@ pub fn parse_gemini_sse_data(
     {
         return Ok(None);
     }
-    let data = trimmed.strip_prefix("data:").map(str::trim).unwrap_or(trimmed);
+    let data = trimmed
+        .strip_prefix("data:")
+        .map(str::trim)
+        .unwrap_or(trimmed);
     if data.is_empty()
         || data == "[DONE]"
         || data.starts_with("event:")
@@ -60,7 +63,7 @@ pub(super) fn extract_text_from_content_value(val: Option<&Value>) -> String {
                     .or_else(|| part.as_str())
             })
             .collect::<Vec<_>>()
-            .join("")
+            .join("");
     }
     String::new()
 }
@@ -85,7 +88,13 @@ pub(super) fn extract_message_reasoning_parts(msg: &Value) -> Vec<String> {
                 ptype,
                 "thinking" | "reasoning" | "reasoning_text" | "summary_text"
             ) {
-                for key in ["thinking", "text", "reasoning", "reasoning_content", "thought"] {
+                for key in [
+                    "thinking",
+                    "text",
+                    "reasoning",
+                    "reasoning_content",
+                    "thought",
+                ] {
                     if let Some(s) = part.get(key).and_then(Value::as_str) {
                         push_unique_reasoning_part(&mut parts, s);
                     }
@@ -145,7 +154,11 @@ pub fn inbound_chat_completions_to_unified(body: &Value) -> Result<UnifiedReques
                                 .unwrap_or("{}")
                                 .to_string();
                             tool_calls.push(UnifiedToolCall {
-                                id: if id.is_empty() { format!("call_{idx}") } else { id },
+                                id: if id.is_empty() {
+                                    format!("call_{idx}")
+                                } else {
+                                    id
+                                },
                                 name,
                                 arguments,
                                 thought_signature: None,
@@ -166,7 +179,10 @@ pub fn inbound_chat_completions_to_unified(body: &Value) -> Result<UnifiedReques
                     messages.push(UnifiedMessage {
                         role: UnifiedRole::Tool,
                         content: text,
-                        name: msg.get("name").and_then(Value::as_str).map(ToString::to_string),
+                        name: msg
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string),
                         tool_call_id: msg
                             .get("tool_call_id")
                             .and_then(Value::as_str)
@@ -218,7 +234,10 @@ pub fn inbound_chat_completions_to_unified(body: &Value) -> Result<UnifiedReques
         system_prompt: system_parts.join("\n\n"),
         messages,
         tools,
-        temperature: body.get("temperature").and_then(Value::as_f64).map(|f| f as f32),
+        temperature: body
+            .get("temperature")
+            .and_then(Value::as_f64)
+            .map(|f| f as f32),
         max_tokens: body
             .get("max_tokens")
             .or_else(|| body.get("max_completion_tokens"))
@@ -258,7 +277,10 @@ pub fn inbound_responses_to_unified(body: &Value) -> Result<UnifiedRequest, Prot
         });
     } else if let Some(items) = body.get("input").and_then(Value::as_array) {
         for item in items {
-            let itype = item.get("type").and_then(Value::as_str).unwrap_or("message");
+            let itype = item
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("message");
             match itype {
                 "function_call" => {
                     messages.push(UnifiedMessage {
@@ -420,7 +442,10 @@ pub fn inbound_responses_to_unified(body: &Value) -> Result<UnifiedRequest, Prot
         system_prompt,
         messages,
         tools,
-        temperature: body.get("temperature").and_then(Value::as_f64).map(|f| f as f32),
+        temperature: body
+            .get("temperature")
+            .and_then(Value::as_f64)
+            .map(|f| f as f32),
         max_tokens: body
             .get("max_output_tokens")
             .and_then(Value::as_u64)
@@ -472,7 +497,13 @@ pub fn inbound_anthropic_to_unified(body: &Value) -> Result<UnifiedRequest, Prot
                             }
                         }
                         "thinking" | "reasoning" => {
-                            for key in ["thinking", "text", "reasoning", "reasoning_content", "thought"] {
+                            for key in [
+                                "thinking",
+                                "text",
+                                "reasoning",
+                                "reasoning_content",
+                                "thought",
+                            ] {
                                 if let Some(t) = block.get(key).and_then(Value::as_str) {
                                     push_unique_reasoning_part(&mut reasoning_parts, t);
                                 }
@@ -594,7 +625,10 @@ pub fn inbound_anthropic_to_unified(body: &Value) -> Result<UnifiedRequest, Prot
         system_prompt,
         messages,
         tools,
-        temperature: body.get("temperature").and_then(Value::as_f64).map(|f| f as f32),
+        temperature: body
+            .get("temperature")
+            .and_then(Value::as_f64)
+            .map(|f| f as f32),
         max_tokens: body
             .get("max_tokens")
             .and_then(Value::as_u64)
@@ -691,4 +725,3 @@ pub fn unified_to_responses_json(resp: &UnifiedResponse) -> Value {
         }
     })
 }
-

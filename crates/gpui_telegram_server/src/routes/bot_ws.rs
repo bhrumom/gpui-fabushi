@@ -7,7 +7,7 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures::{SinkExt, StreamExt};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,26 +21,44 @@ pub async fn bot_ws_upgrade(
     headers: HeaderMap,
     ws_res: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
-    let token = extract_bot_auth_header(&headers).map(str::to_string)
-        .or_else(|| { query.get("token").map(|t| percent_decode_component(t).trim().to_string()) })
+    let token = extract_bot_auth_header(&headers)
+        .map(str::to_string)
+        .or_else(|| {
+            query
+                .get("token")
+                .map(|t| percent_decode_component(t).trim().to_string())
+        })
         .unwrap_or_default();
 
-    if token.is_empty() { return bot_err(StatusCode::UNAUTHORIZED, 401, "Unauthorized"); }
+    if token.is_empty() {
+        return bot_err(StatusCode::UNAUTHORIZED, 401, "Unauthorized");
+    }
 
     let Some(bot) = state.db.get_bot_by_token(&token).ok().flatten() else {
         return bot_err(StatusCode::UNAUTHORIZED, 401, "Unauthorized");
     };
 
-    let ws = match ws_res { Ok(w) => w, Err(rej) => return rej.into_response(), };
+    let ws = match ws_res {
+        Ok(w) => w,
+        Err(rej) => return rej.into_response(),
+    };
 
-    let offset = query.get("offset").and_then(|s| s.trim().parse::<i64>().ok());
+    let offset = query
+        .get("offset")
+        .and_then(|s| s.trim().parse::<i64>().ok());
     let allowed_updates: Option<HashSet<String>> = query.get("allowed_updates").and_then(|raw| {
         if let Ok(arr) = serde_json::from_str::<Vec<String>>(raw) {
-            let set: HashSet<String> = arr.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+            let set: HashSet<String> = arr
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
                 .collect();
             if set.is_empty() { None } else { Some(set) }
         } else {
-            let set: HashSet<String> = raw.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+            let set: HashSet<String> = raw
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
                 .collect();
             if set.is_empty() { None } else { Some(set) }
         }
@@ -50,13 +68,23 @@ pub async fn bot_ws_upgrade(
     let webhook_active = !bot.webhook_url.trim().is_empty();
 
     ws.on_upgrade(move |socket| {
-        handle_bot_ws_socket(state, bot_user_id, webhook_active, offset, allowed_updates, socket)
+        handle_bot_ws_socket(
+            state,
+            bot_user_id,
+            webhook_active,
+            offset,
+            allowed_updates,
+            socket,
+        )
     })
 }
 
 fn update_matches_filter(upd: &Value, allowed: Option<&HashSet<String>>) -> bool {
-    let Some(filter) = allowed.filter(|s| !s.is_empty()) else { return true; };
-    upd.as_object().is_some_and(|obj| obj.keys().any(|k| k != "update_id" && filter.contains(k)))
+    let Some(filter) = allowed.filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    upd.as_object()
+        .is_some_and(|obj| obj.keys().any(|k| k != "update_id" && filter.contains(k)))
 }
 
 async fn handle_bot_ws_socket(
@@ -92,7 +120,9 @@ async fn handle_bot_ws_socket(
                     let upd = Value::Object(map);
                     last_replayed_id = last_replayed_id.max(rec.update_id);
                     if let Ok(text) = serde_json::to_string(&upd) {
-                        if ws_tx.send(Message::Text(text.into())).await.is_err() { return; }
+                        if ws_tx.send(Message::Text(text.into())).await.is_err() {
+                            return;
+                        }
                     }
                 }
             }

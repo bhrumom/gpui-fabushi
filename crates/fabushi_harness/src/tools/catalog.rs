@@ -108,7 +108,10 @@ impl ToolPromptPayload {
                 ToolSource::Builtin => "builtin".to_string(),
                 ToolSource::Mcp { server_id } => format!("mcp:{server_id}"),
             };
-            lines.push(format!("- {} [{}]: {}", item.name, source_tag, item.short_summary));
+            lines.push(format!(
+                "- {} [{}]: {}",
+                item.name, source_tag, item.short_summary
+            ));
         }
         lines.join("\n")
     }
@@ -576,7 +579,12 @@ fn is_cjk(ch: char) -> bool {
 mod tests {
     use super::*;
 
-    fn sample_def(name: &str, summary: &str, tier: ToolExposureTier, tags: &[&str]) -> ToolDefinition {
+    fn sample_def(
+        name: &str,
+        summary: &str,
+        tier: ToolExposureTier,
+        tags: &[&str],
+    ) -> ToolDefinition {
         ToolDefinition {
             name: name.to_string(),
             short_summary: summary.to_string(),
@@ -663,14 +671,18 @@ mod tests {
         let hydrated: HashSet<String> = ["github_issue_3".to_string()].into_iter().collect();
         let hydrated_payload = catalog.build_prompt_payload(&["browser"], &hydrated);
         assert_eq!(hydrated_payload.injected_schema_count, 23);
-        assert!(hydrated_payload
-            .direct_schemas
-            .iter()
-            .any(|s| s.name == "github_issue_3"));
-        assert!(!hydrated_payload
-            .deferred_directory
-            .iter()
-            .any(|d| d.name == "github_issue_3"));
+        assert!(
+            hydrated_payload
+                .direct_schemas
+                .iter()
+                .any(|s| s.name == "github_issue_3")
+        );
+        assert!(
+            !hydrated_payload
+                .deferred_directory
+                .iter()
+                .any(|d| d.name == "github_issue_3")
+        );
 
         let prompt = hydrated_payload.render_deferred_directory_prompt();
         assert!(prompt.contains("github_issue_0 [mcp:github]"));
@@ -700,7 +712,10 @@ mod tests {
             .expect("register calendar");
 
         let en_hits = catalog.search("create jira bug ticket", 5);
-        assert_eq!(en_hits.first().map(|h| h.name.as_str()), Some("jira_create_ticket"));
+        assert_eq!(
+            en_hits.first().map(|h| h.name.as_str()),
+            Some("jira_create_ticket")
+        );
 
         let zh_hits = catalog.search("安排会议", 5);
         assert_eq!(
@@ -711,7 +726,10 @@ mod tests {
         let schema = catalog
             .describe("jira_create_ticket")
             .expect("describe jira");
-        assert_eq!(schema.parameters_schema["properties"]["project"]["type"], "string");
+        assert_eq!(
+            schema.parameters_schema["properties"]["project"]["type"],
+            "string"
+        );
         assert!(catalog.resolve_call_target("jira_create_ticket").is_some());
 
         // Unregistering MCP server cleans both catalog and BM25 index.

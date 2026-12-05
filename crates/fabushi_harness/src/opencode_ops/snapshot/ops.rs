@@ -260,19 +260,6 @@ impl ShadowSnapshotEngine {
         self.staged_reverts.lock().remove(session_id)
     }
 
-    /// Returns the active staged revert for `session_id` if queue edits are currently blocked.
-    pub fn staged_revert(&self, session_id: &str) -> Option<StagedRevertState> {
-        self.staged_reverts.lock().get(session_id).cloned()
-    }
-
-    /// Returns `true` when `session_id` has an active staged revert blocking queue edit/reorder.
-    pub fn is_queue_edit_blocked(&self, session_id: &str) -> bool {
-        self.staged_reverts
-            .lock()
-            .get(session_id)
-            .is_some_and(|st| st.queue_locked)
-    }
-
     /// Executes Take-Back after Stop before reply:
     /// - When `files == false` (the default safe take-back contract), **NEVER touches disk**
     ///   so concurrent user edits and untracked files remain 100% intact.
@@ -289,8 +276,8 @@ impl ShadowSnapshotEngine {
         if files {
             if let Some(base) = self.ensure_session_baseline(session_id)? {
                 let report = self.restore(&base, None)?;
-                files_touched =
-                    !report.noop && (!report.restored_files.is_empty() || !report.removed_files.is_empty());
+                files_touched = !report.noop
+                    && (!report.restored_files.is_empty() || !report.removed_files.is_empty());
             }
         }
         Ok(TakeBackOutcome {
@@ -304,26 +291,6 @@ impl ShadowSnapshotEngine {
             files,
             files_touched,
         })
-    }
-
-    /// Packs loose shadow git objects (`git repack -adq`) when at least `min_interval_secs`
-    /// has elapsed since the previous pack, serialized cleanly under `init_guard` + `op_lock`.
-    pub fn pack_objects_if_due(&self, min_interval_secs: u64) -> Result<bool, SnapshotError> {
-        if !self.ensure_repo()? {
-            return Ok(false);
-        }
-        {
-            let guard = self.init_guard.lock();
-            if let Some(last) = guard.last_pack {
-                if last.elapsed() < Duration::from_secs(min_interval_secs) {
-                    return Ok(false);
-                }
-            }
-        }
-        let _op = self.op_lock.lock();
-        self.run_shadow_git(&["repack", "-adq"])?;
-        self.init_guard.lock().last_pack = Some(Instant::now());
-        Ok(true)
     }
 
     pub(super) fn run_shadow_git(&self, args: &[&str]) -> Result<Vec<u8>, SnapshotError> {
@@ -347,7 +314,10 @@ impl ShadowSnapshotEngine {
         Ok(output.stdout)
     }
 
-    pub(super) fn list_tree_files_locked(&self, tree_id: &str) -> Result<BTreeSet<String>, SnapshotError> {
+    pub(super) fn list_tree_files_locked(
+        &self,
+        tree_id: &str,
+    ) -> Result<BTreeSet<String>, SnapshotError> {
         let raw = self.run_shadow_git(&[
             "-c",
             "core.quotepath=false",
@@ -393,7 +363,11 @@ impl ShadowSnapshotEngine {
         Ok((additions, deletions, false))
     }
 
-    pub(super) fn read_tree_blob_text_locked(&self, tree_id: &str, rel_path: &str) -> Option<String> {
+    pub(super) fn read_tree_blob_text_locked(
+        &self,
+        tree_id: &str,
+        rel_path: &str,
+    ) -> Option<String> {
         let bytes = self
             .run_shadow_git(&["show", &format!("{tree_id}:{rel_path}")])
             .ok()?;

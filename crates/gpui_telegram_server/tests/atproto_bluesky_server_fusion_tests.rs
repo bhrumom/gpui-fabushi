@@ -91,7 +91,10 @@ async fn register_human(app: &Router, username: &str) -> (i64, String, String) {
     assert_eq!(st, StatusCode::CREATED, "register_human failed: {v}");
     let uid = v["user_id"].as_i64().unwrap();
     let tok = v["token"].as_str().unwrap().to_owned();
-    let did = v["did"].as_str().expect("human did auto-provisioned").to_owned();
+    let did = v["did"]
+        .as_str()
+        .expect("human did auto-provisioned")
+        .to_owned();
     assert!(did.starts_with("did:plc:"), "expected did:plc, got {did}");
     (uid, tok, did)
 }
@@ -121,7 +124,10 @@ async fn register_bot(
     let bid = v["bot_user_id"].as_i64().unwrap();
     let btok = v["bot_token"].as_str().unwrap().to_owned();
     let actor_id = v["actor"]["actor_id"].as_str().unwrap().to_owned();
-    let did = v["did"].as_str().expect("bot did auto-provisioned").to_owned();
+    let did = v["did"]
+        .as_str()
+        .expect("bot did auto-provisioned")
+        .to_owned();
     assert!(did.starts_with("did:plc:"), "expected did:plc, got {did}");
     assert_eq!(v["actor"]["did"].as_str(), Some(did.as_str()));
     (bid, btok, actor_id, did)
@@ -191,7 +197,10 @@ async fn test_atproto_jetstream_bot_runner_jaccard_echo_pass_loop_guard() {
         recent_room_messages: vec![echo_msg.into()],
         duplicate_similarity_threshold: DEFAULT_BOT_DUPLICATE_THRESHOLD,
     });
-    assert!(!echo_review.should_send, ">=0.85 Jaccard echo must be suppressed");
+    assert!(
+        !echo_review.should_send,
+        ">=0.85 Jaccard echo must be suppressed"
+    );
     assert!(
         BotLoopGuard::check_not_duplicate_echo(
             echo_msg,
@@ -261,7 +270,10 @@ async fn test_atproto_jetstream_bot_runner_jaccard_echo_pass_loop_guard() {
             break;
         }
     }
-    assert!(bot_replied, "Jetstream bot runner must commit signed ATProto reply");
+    assert!(
+        bot_replied,
+        "Jetstream bot runner must commit signed ATProto reply"
+    );
 
     // 3. Manual bot @quiet_manual_bot must NEVER auto-reply
     let (st, manual_post) = http_req(
@@ -425,7 +437,10 @@ async fn test_atproto_jetstream_bot_runner_jaccard_echo_pass_loop_guard() {
     let (_, bth) = http_req(
         &app,
         Method::GET,
-        &format!("/xrpc/app.bsky.feed.getPostThread?uri={}", blocked_post["uri"].as_str().unwrap()),
+        &format!(
+            "/xrpc/app.bsky.feed.getPostThread?uri={}",
+            blocked_post["uri"].as_str().unwrap()
+        ),
         Some(&alice_bearer),
         &[],
         None,
@@ -497,7 +512,11 @@ async fn test_atproto_jetstream_bot_runner_jaccard_echo_pass_loop_guard() {
         Some(json!({ "post_id": root_pid, "body": "Bot hop 6 should be blocked" })),
     )
     .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST, "hop 6 must be rejected: {hop6}");
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "hop 6 must be rejected: {hop6}"
+    );
     assert!(
         hop6["description"]
             .as_str()
@@ -528,7 +547,11 @@ async fn test_atproto_jetstream_bot_runner_jaccard_echo_pass_loop_guard() {
         Some(json!({ "post_id": root_pid, "body": "Bot comment after human reset" })),
     )
     .await;
-    assert_eq!(st, StatusCode::OK, "bot reply after reset failed: {after_reset}");
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "bot reply after reset failed: {after_reset}"
+    );
     assert_eq!(after_reset["ok"], json!(true));
 
     drop(app);
@@ -547,7 +570,11 @@ async fn test_hermes_atproto_platform_im_community_tools_and_approval_security()
 
     // 1. Verify high-risk approval gate on community_mod_action
     let all_defs = gpui_telegram_agent::community_tool_specs();
-    assert_eq!(all_defs.len(), 9, "must preserve all 9 PlatformIm community tools");
+    assert_eq!(
+        all_defs.len(),
+        9,
+        "must preserve all 9 PlatformIm community tools"
+    );
     let mod_def = all_defs
         .iter()
         .find(|d| d.name == "community_mod_action")
@@ -571,12 +598,9 @@ async fn test_hermes_atproto_platform_im_community_tools_and_approval_security()
         .with_user_id(None)
         .with_chat_and_bot(None, None);
     unauth_ctx.bound_agent_id = None;
-    let r_unauth = HermesToolExecutor::execute(
-        "community_browse_feed",
-        json!({ "limit": 5 }),
-        &unauth_ctx,
-    )
-    .await;
+    let r_unauth =
+        HermesToolExecutor::execute("community_browse_feed", json!({ "limit": 5 }), &unauth_ctx)
+            .await;
     assert!(!r_unauth.success, "unauthenticated caller must be denied");
 
     // 2b. High-risk community_mod_action under ApprovalMode::Prompt MUST require approval
@@ -649,7 +673,10 @@ async fn test_hermes_atproto_platform_im_community_tools_and_approval_security()
         None,
     )
     .await;
-    assert_eq!(rev_before["rev"], rev_after["rev"], "bot PDS rev must remain untouched");
+    assert_eq!(
+        rev_before["rev"], rev_after["rev"],
+        "bot PDS rev must remain untouched"
+    );
 
     // 4. Bot executes all core Hermes PlatformIm tools backed by unified ATProto/PDS/Ozone store
     let bot_ctx = state
@@ -674,7 +701,11 @@ async fn test_hermes_atproto_platform_im_community_tools_and_approval_security()
         &bot_ctx,
     )
     .await;
-    assert!(r_create.success, "community_create_post failed: {:?}", r_create.error);
+    assert!(
+        r_create.success,
+        "community_create_post failed: {:?}",
+        r_create.error
+    );
     let created_val = r_create.structured.unwrap();
     let at_uri = created_val["at_uri"]
         .as_str()
@@ -703,13 +734,14 @@ async fn test_hermes_atproto_platform_im_community_tools_and_approval_security()
     );
 
     // Get, comment, vote, quote, follow using ATProto at_uri / actor_did!
-    let r_get = HermesToolExecutor::execute(
-        "community_get_post",
-        json!({ "at_uri": at_uri }),
-        &bot_ctx,
-    )
-    .await;
-    assert!(r_get.success, "community_get_post by at_uri failed: {:?}", r_get.error);
+    let r_get =
+        HermesToolExecutor::execute("community_get_post", json!({ "at_uri": at_uri }), &bot_ctx)
+            .await;
+    assert!(
+        r_get.success,
+        "community_get_post by at_uri failed: {:?}",
+        r_get.error
+    );
 
     let r_comment = HermesToolExecutor::execute(
         "community_comment",
@@ -717,7 +749,11 @@ async fn test_hermes_atproto_platform_im_community_tools_and_approval_security()
         &bot_ctx,
     )
     .await;
-    assert!(r_comment.success, "community_comment by at_uri failed: {:?}", r_comment.error);
+    assert!(
+        r_comment.success,
+        "community_comment by at_uri failed: {:?}",
+        r_comment.error
+    );
     assert!(r_comment.structured.unwrap()["at_uri"].as_str().is_some());
 
     let r_vote = HermesToolExecutor::execute(
@@ -726,7 +762,11 @@ async fn test_hermes_atproto_platform_im_community_tools_and_approval_security()
         &bot_ctx,
     )
     .await;
-    assert!(r_vote.success, "community_vote by at_uri failed: {:?}", r_vote.error);
+    assert!(
+        r_vote.success,
+        "community_vote by at_uri failed: {:?}",
+        r_vote.error
+    );
 
     let r_quote = HermesToolExecutor::execute(
         "community_quote_post",
@@ -734,7 +774,11 @@ async fn test_hermes_atproto_platform_im_community_tools_and_approval_security()
         &bot_ctx,
     )
     .await;
-    assert!(r_quote.success, "community_quote_post by at_uri failed: {:?}", r_quote.error);
+    assert!(
+        r_quote.success,
+        "community_quote_post by at_uri failed: {:?}",
+        r_quote.error
+    );
 
     let r_follow = HermesToolExecutor::execute(
         "community_follow",
@@ -742,14 +786,15 @@ async fn test_hermes_atproto_platform_im_community_tools_and_approval_security()
         &bot_ctx,
     )
     .await;
-    assert!(r_follow.success, "community_follow by actor_did failed: {:?}", r_follow.error);
+    assert!(
+        r_follow.success,
+        "community_follow by actor_did failed: {:?}",
+        r_follow.error
+    );
 
-    let r_browse = HermesToolExecutor::execute(
-        "community_browse_feed",
-        json!({ "limit": 10 }),
-        &bot_ctx,
-    )
-    .await;
+    let r_browse =
+        HermesToolExecutor::execute("community_browse_feed", json!({ "limit": 10 }), &bot_ctx)
+            .await;
     assert!(r_browse.success);
 
     let r_search = HermesToolExecutor::execute(
@@ -772,7 +817,10 @@ async fn test_hermes_atproto_platform_im_community_tools_and_approval_security()
         &bot_ctx,
     )
     .await;
-    assert!(!r_mod_denied.success, "non-mod global community_mod_action must fail");
+    assert!(
+        !r_mod_denied.success,
+        "non-mod global community_mod_action must fail"
+    );
 
     let admin_basic = admin_basic_header(&state);
     let (_, evs_before) = http_req(
@@ -825,7 +873,11 @@ async fn test_hermes_atproto_platform_im_community_tools_and_approval_security()
         &alice_ctx,
     )
     .await;
-    assert!(r_mod_ok.success, "authorized ozone mod action failed: {:?}", r_mod_ok.error);
+    assert!(
+        r_mod_ok.success,
+        "authorized ozone mod action failed: {:?}",
+        r_mod_ok.error
+    );
 
     let (_, evs_after) = http_req(
         &app,

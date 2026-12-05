@@ -1,16 +1,24 @@
 use gpui_telegram_proto::cards::{PollCard, TodoCard};
 use gpui_telegram_proto::contracts::SearchHitDto;
-use gpui_telegram_proto::message::{InlineKeyboardButton, MessageContent, MessageEntity, ReplyMarkup};
+use gpui_telegram_proto::message::{
+    InlineKeyboardButton, MessageContent, MessageEntity, ReplyMarkup,
+};
 use gpui_telegram_proto::miniapp_contracts::BotCommandSpec;
 use gpui_telegram_proto::sync::GroupCallParticipantDto;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-fn default_true() -> bool { true }
+fn default_true() -> bool {
+    true
+}
 
-fn default_one_u32() -> u32 { 1 }
+fn default_one_u32() -> u32 {
+    1
+}
 
-fn is_false(v: &bool) -> bool { !*v }
+fn is_false(v: &bool) -> bool {
+    !*v
+}
 
 // ============================================================================
 // A. Scheduled Messages (TD-F27)
@@ -140,7 +148,12 @@ pub struct DeleteMessagesScopedRequest {
 
 impl DeleteMessagesScopedRequest {
     pub fn new(chat_id: i64, message_ids: Vec<i64>, for_everyone: bool) -> Self {
-        Self { chat_id, message_ids, for_everyone, revoke: for_everyone, }
+        Self {
+            chat_id,
+            message_ids,
+            for_everyone,
+            revoke: for_everyone,
+        }
     }
 }
 
@@ -246,8 +259,14 @@ pub struct JoinRequestActionResponse {
 
 impl From<JoinRequestActionResponseWire> for JoinRequestActionResponse {
     fn from(w: JoinRequestActionResponseWire) -> Self {
-        let chat_id = w.chat_id.or_else(|| w.request.as_ref().map(|r| r.chat_id)).unwrap_or(0);
-        let user_id = w.user_id.or_else(|| w.request.as_ref().map(|r| r.user_id)).unwrap_or(0);
+        let chat_id = w
+            .chat_id
+            .or_else(|| w.request.as_ref().map(|r| r.chat_id))
+            .unwrap_or(0);
+        let user_id = w
+            .user_id
+            .or_else(|| w.request.as_ref().map(|r| r.user_id))
+            .unwrap_or(0);
         Self {
             success: w.success.or(w.approved).or(w.declined).unwrap_or(true),
             chat_id,
@@ -286,8 +305,7 @@ pub struct UpdateChatPermissionsRequest {
     pub can_manage_topics: Option<bool>,
 }
 
-impl UpdateChatPermissionsRequest {
-}
+impl UpdateChatPermissionsRequest {}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChatPermissionsResponse {
@@ -734,7 +752,11 @@ pub struct CreatePollExtendedRequest {
     pub open_answers: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub allow_adding_options: bool,
-    #[serde(default, alias = "hide_results_until_closes", skip_serializing_if = "is_false")]
+    #[serde(
+        default,
+        alias = "hide_results_until_closes",
+        skip_serializing_if = "is_false"
+    )]
     pub hide_results_until_close: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub topic_id: Option<i64>,
@@ -840,7 +862,12 @@ pub struct MarkUnreadResponse {
 impl From<MarkUnreadResponseWire> for MarkUnreadResponse {
     fn from(w: MarkUnreadResponseWire) -> Self {
         let marked_unread = w.marked_unread.or(w.unread).unwrap_or(false);
-        Self { success: w.success, chat_id: w.chat_id, marked_unread, unread_count: w.unread_count, }
+        Self {
+            success: w.success,
+            chat_id: w.chat_id,
+            marked_unread,
+            unread_count: w.unread_count,
+        }
     }
 }
 
@@ -992,7 +1019,11 @@ pub struct InstantViewPageDto {
     pub site_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    #[serde(default, alias = "cover_image", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "cover_image",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub cover_image_url: Option<String>,
     #[serde(default)]
     pub blocks: Vec<InstantViewBlockDto>,
@@ -1102,7 +1133,11 @@ pub struct SharedMediaPageDto {
     pub media_type: String,
     #[serde(default)]
     pub items: Vec<SharedMediaItemDto>,
-    #[serde(default, alias = "next_before_id", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "next_before_id",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub next_offset_id: Option<i64>,
     #[serde(default)]
     pub has_more: bool,
@@ -1216,7 +1251,11 @@ pub struct SecretChatDto {
     pub state: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initiator_public_key_b64: Option<String>,
-    #[serde(default, alias = "recipient_public_key_b64", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "recipient_public_key_b64",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub participant_public_key_b64: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_fingerprint: Option<String>,
@@ -1458,7 +1497,11 @@ impl From<TransferBotOwnershipResponseWire> for TransferBotOwnershipResponse {
             success: w.success.or(w.ok).unwrap_or(true),
             bot_user_id: w.bot_user_id,
             previous_owner_id: w.previous_owner_id,
-            new_owner_id: w.new_owner_id.or(w.new_owner_user_id).or(w.owner_user_id).unwrap_or(0),
+            new_owner_id: w
+                .new_owner_id
+                .or(w.new_owner_user_id)
+                .or(w.owner_user_id)
+                .unwrap_or(0),
         }
     }
 }
@@ -1608,7 +1651,12 @@ pub struct ChosenInlineResultAckResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum JoinInviteOutcomeDto {
     Joined(gpui_telegram_proto::contracts::ChatDetailDto),
-    PendingApproval { chat_id: i64, invite_id: Option<String>, request_id: Option<i64>, status: String, },
+    PendingApproval {
+        chat_id: i64,
+        invite_id: Option<String>,
+        request_id: Option<i64>,
+        status: String,
+    },
 }
 
 impl JoinInviteOutcomeDto {
@@ -1623,17 +1671,33 @@ impl JoinInviteOutcomeDto {
         let is_pending = status_code == 202
             || val.get("pending").and_then(Value::as_bool) == Some(true)
             || val.get("joined").and_then(Value::as_bool) == Some(false)
-            || val.get("status").and_then(Value::as_str).map(|s| s.eq_ignore_ascii_case("pending")).unwrap_or(false);
+            || val
+                .get("status")
+                .and_then(Value::as_str)
+                .map(|s| s.eq_ignore_ascii_case("pending"))
+                .unwrap_or(false);
         if is_pending {
-            let chat_id = val.get("chat_id").and_then(Value::as_i64).unwrap_or_default();
+            let chat_id = val
+                .get("chat_id")
+                .and_then(Value::as_i64)
+                .unwrap_or_default();
             let invite_id = val.get("invite_id").and_then(|v| match v {
                 Value::String(s) => Some(s.clone()),
                 Value::Number(n) => Some(n.to_string()),
                 _ => None,
             });
             let request_id = val.get("request_id").and_then(Value::as_i64);
-            let status = val.get("status").and_then(Value::as_str).unwrap_or("pending").to_string();
-            return Ok(Self::PendingApproval { chat_id, invite_id, request_id, status, });
+            let status = val
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("pending")
+                .to_string();
+            return Ok(Self::PendingApproval {
+                chat_id,
+                invite_id,
+                request_id,
+                status,
+            });
         }
         let detail: gpui_telegram_proto::contracts::ChatDetailDto = serde_json::from_value(val)?;
         Ok(Self::Joined(detail))
@@ -1653,8 +1717,15 @@ impl<'de> Deserialize<'de> for JoinInviteOutcomeDto {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub enum ResolvedPeerDto {
     User(gpui_telegram_proto::contracts::UserProfileDto),
-    Chat { chat_id: i64, title: String, username: Option<String>, },
-    MiniApp { mini_app: Value, bot: Option<Value>, },
+    Chat {
+        chat_id: i64,
+        title: String,
+        username: Option<String>,
+    },
+    MiniApp {
+        mini_app: Value,
+        bot: Option<Value>,
+    },
 }
 
 impl<'de> Deserialize<'de> for ResolvedPeerDto {
@@ -1663,7 +1734,10 @@ impl<'de> Deserialize<'de> for ResolvedPeerDto {
         D: serde::Deserializer<'de>,
     {
         let val = Value::deserialize(deserializer)?;
-        let kind = val.get("kind").and_then(Value::as_str).map(|s| s.to_ascii_lowercase());
+        let kind = val
+            .get("kind")
+            .and_then(Value::as_str)
+            .map(|s| s.to_ascii_lowercase());
         match kind.as_deref() {
             Some("user") => {
                 let inner = val.get("user").cloned().unwrap_or(val);
@@ -1672,11 +1746,24 @@ impl<'de> Deserialize<'de> for ResolvedPeerDto {
                 Ok(Self::User(profile))
             }
             Some("chat") => {
-                let chat_id = val.get("chat_id").and_then(Value::as_i64)
+                let chat_id = val
+                    .get("chat_id")
+                    .and_then(Value::as_i64)
                     .ok_or_else(|| serde::de::Error::missing_field("chat_id"))?;
-                let title = val.get("title").and_then(Value::as_str).unwrap_or_default().to_string();
-                let username = val.get("username").and_then(Value::as_str).map(|s| s.to_string());
-                Ok(Self::Chat { chat_id, title, username, })
+                let title = val
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let username = val
+                    .get("username")
+                    .and_then(Value::as_str)
+                    .map(|s| s.to_string());
+                Ok(Self::Chat {
+                    chat_id,
+                    title,
+                    username,
+                })
             }
             Some("mini_app") => {
                 let mini_app = val.get("mini_app").cloned().unwrap_or(Value::Null);
@@ -1691,4 +1778,3 @@ impl<'de> Deserialize<'de> for ResolvedPeerDto {
         }
     }
 }
-

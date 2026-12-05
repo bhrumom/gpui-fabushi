@@ -294,9 +294,11 @@ pub fn render_tool_permission_dock_inline<V: 'static>(
     on_next: impl Fn(&mut V, &mut Context<V>) + 'static,
     on_decide: impl Fn(&mut V, String, ToolApprovalDecision, &mut Context<V>) + Clone + 'static,
 ) -> Option<AnyElement> {
-    let on_decide_rc = Rc::new(move |this: &mut V, id: String, kind: PermissionReplyKind, cx: &mut Context<V>| {
-        on_decide(this, id, ToolApprovalDecision::from_reply_kind(&kind), cx);
-    });
+    let on_decide_rc = Rc::new(
+        move |this: &mut V, id: String, kind: PermissionReplyKind, cx: &mut Context<V>| {
+            on_decide(this, id, ToolApprovalDecision::from_reply_kind(&kind), cx);
+        },
+    );
     let card = render_upgraded_permission_dock_inline(
         &dock.engine,
         pal,

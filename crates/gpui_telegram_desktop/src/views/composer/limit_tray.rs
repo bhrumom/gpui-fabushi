@@ -15,15 +15,15 @@
 //!   featured providers to connect.
 
 use crate::i18n::tr_str;
-use crate::theme::assets::{tg_icon_rgba, IconName};
+use crate::theme::assets::{IconName, tg_icon_rgba};
 use crate::theme::palette::{TdesktopThemeMode, TdesktopThemePalette};
 use crate::views::settings::sections::settings_billing::format_usd_micros;
 use fabushi_subscription::catalog::model_catalog;
 use gpui::*;
 use gpui_telegram_client::BillingClient;
 use opencode_core::{
-    DialogSize, FreeLimitEffect, FreeLimitEvent, FreeLimitMachine, FreeLimitState,
-    FALLBACK_RETRY_AFTER_MS, MAX_RETRY_AFTER_MS,
+    DialogSize, FALLBACK_RETRY_AFTER_MS, FreeLimitEffect, FreeLimitEvent, FreeLimitMachine,
+    FreeLimitState, MAX_RETRY_AFTER_MS,
 };
 
 /// 24-hour suppression throttle duration in seconds (`86_400`).
@@ -306,7 +306,11 @@ impl Render for SessionGoLimitTray {
                             .text_size(px(pal.scaled_px(12.5)))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(ob.text_primary())
-                            .child(tr_str(&lang, "Go 限额提醒 (provider.go-limit)", "Go Quota Limit Reached")),
+                            .child(tr_str(
+                                &lang,
+                                "Go 限额提醒 (provider.go-limit)",
+                                "Go Quota Limit Reached",
+                            )),
                     )
                     .child(
                         div()
@@ -497,10 +501,7 @@ impl Render for SessionFreeLimitPanel {
         let lang = self.language_id.clone();
         let is_zh = lang.starts_with("zh");
         let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
-        let countdown = format_countdown_ms(
-            self.machine.remaining_ms(now_ms).unwrap_or(0),
-            is_zh,
-        );
+        let countdown = format_countdown_ms(self.machine.remaining_ms(now_ms).unwrap_or(0), is_zh);
         let detail = reason.unwrap_or_else(|| {
             if is_zh {
                 format!("免费额度已达上限，将于 {countdown} 后重置 (ts={expires_at_ms})")
@@ -708,11 +709,7 @@ impl Default for UnpaidFreeModelPicker {
 }
 
 impl UnpaidFreeModelPicker {
-    pub fn new(
-        has_paid_provider: bool,
-        palette: TdesktopThemePalette,
-        language_id: &str,
-    ) -> Self {
+    pub fn new(has_paid_provider: bool, palette: TdesktopThemePalette, language_id: &str) -> Self {
         let catalog: Vec<FreeModelOption> = model_catalog()
             .into_iter()
             .map(|entry| FreeModelOption {
@@ -860,38 +857,46 @@ impl Render for UnpaidFreeModelPicker {
                             .child(tr_str(&lang, "连接服务商", "Connect Provider")),
                     ),
             )
-            .child(div().flex().flex_row().gap(px(8.0)).children(
-                models.into_iter().map(|m| {
-                    let is_sel = self.selected_model_id.as_deref() == Some(m.model_id.as_str());
-                    let provider_id = m.provider_id.clone();
-                    let model_id = m.model_id.clone();
-                    div()
-                        .px(px(10.0))
-                        .py(px(6.0))
-                        .rounded(px(8.0))
-                        .bg(if is_sel { ob.surface_light() } else { ob.bg_control() })
-                        .text_size(px(pal.scaled_px(12.0)))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if is_sel {
-                            ob.text_on_light()
-                        } else {
-                            ob.text_primary()
-                        })
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                this.selected_model_id = Some(model_id.clone());
-                                cx.emit(LimitTrayEvent::SwitchToFreeModel {
-                                    provider_id: provider_id.clone(),
-                                    model_id: model_id.clone(),
-                                });
-                                cx.notify();
-                            }),
-                        )
-                        .child(m.display_name)
-                }),
-            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(8.0))
+                    .children(models.into_iter().map(|m| {
+                        let is_sel = self.selected_model_id.as_deref() == Some(m.model_id.as_str());
+                        let provider_id = m.provider_id.clone();
+                        let model_id = m.model_id.clone();
+                        div()
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .rounded(px(8.0))
+                            .bg(if is_sel {
+                                ob.surface_light()
+                            } else {
+                                ob.bg_control()
+                            })
+                            .text_size(px(pal.scaled_px(12.0)))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if is_sel {
+                                ob.text_on_light()
+                            } else {
+                                ob.text_primary()
+                            })
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.selected_model_id = Some(model_id.clone());
+                                    cx.emit(LimitTrayEvent::SwitchToFreeModel {
+                                        provider_id: provider_id.clone(),
+                                        model_id: model_id.clone(),
+                                    });
+                                    cx.notify();
+                                }),
+                            )
+                            .child(m.display_name)
+                    })),
+            )
             .child(div().flex().flex_row().gap(px(6.0)).children(
                 self.featured_providers.iter().map(|prov| {
                     let pid = prov.provider_id.to_string();

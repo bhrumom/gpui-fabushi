@@ -1,12 +1,13 @@
 //! Module definitions for `crates/gpui_telegram_desktop/src/views/app_shell`
 
 pub mod account_isolation;
+pub mod bot_fusion_runtime;
 pub mod desktop_ipc_host;
 pub mod fabushi_local_harness;
 pub mod gift_resale_filter;
+pub mod local_coding_runtime;
 pub mod local_subscription_bridge;
 pub mod main_window;
-pub mod modal_container;
 pub mod menu_action_with_thumbnail;
 pub mod menu_antispam_validator;
 pub mod menu_check_item;
@@ -24,6 +25,7 @@ pub mod menu_sponsored;
 pub mod menu_timecode_action;
 pub mod menu_ttl;
 pub mod menu_ttl_validator;
+pub mod modal_container;
 pub mod notifications_manager;
 pub mod notifications_manager_default;
 pub mod notifications_utilities;
@@ -36,11 +38,9 @@ pub mod semantic_tree;
 pub mod session;
 pub mod shell_actions;
 pub mod shell_bot_browser;
-pub mod bot_fusion_runtime;
 pub mod shell_bot_fusion;
 pub mod shell_bot_interactive;
 pub mod shell_calls_rtc;
-pub mod local_coding_runtime;
 pub mod shell_coding_host;
 pub mod shell_community;
 pub mod shell_composer_actions;
@@ -107,10 +107,10 @@ pub mod window_top_bar_wrap;
 pub mod window_unlock_passcode_box;
 
 pub use fabushi_local_harness::{
+    FABUSHI_STATE_DB_FILE, FABUSHI_WORKFLOW_EXPORT_FORMAT, FABUSHI_WORKFLOW_FILE_EXTENSION,
+    FabushiLocalHarness, LEGACY_WORKFLOW_EXPORT_FORMAT, LEGACY_WORKFLOW_FILE_EXTENSION,
     is_supported_workflow_export_format, is_supported_workflow_filename,
-    strip_legacy_gateway_brand, FabushiLocalHarness, FABUSHI_STATE_DB_FILE,
-    FABUSHI_WORKFLOW_EXPORT_FORMAT, FABUSHI_WORKFLOW_FILE_EXTENSION,
-    LEGACY_WORKFLOW_EXPORT_FORMAT, LEGACY_WORKFLOW_FILE_EXTENSION,
+    strip_legacy_gateway_brand,
 };
 pub use gift_resale_filter::GiftResaleFilter;
 pub use main_window::MainWindow;
@@ -152,35 +152,35 @@ pub use shell_bot_fusion::ShellBotFusionState;
 pub use shell_content_hub::ShellContentHubState;
 pub use shell_group_orchestrator::ShellGroupOrchestratorState;
 pub use shell_panels::{
-    localized_panel_label, parse_acp_tasks, parse_mcp_servers, parse_mcp_tools,
-    render_empty_panel_notice, render_panel_header, ShellAcpTaskRow, ShellMcpServerRow,
-    ShellMcpToolRow, ShellPanelState,
+    ShellAcpTaskRow, ShellMcpServerRow, ShellMcpToolRow, ShellPanelState, localized_panel_label,
+    parse_acp_tasks, parse_mcp_servers, parse_mcp_tools, render_empty_panel_notice,
+    render_panel_header,
 };
 pub use shell_state::{
-    reconcile_stage_message_list, should_switch_to_chats_on_sidebar_selection,
     ShellCodingHostState, ShellComputersState, ShellMiniAppState, ShellOverlayState,
-    ShellRtcTalkState, ShellSessionSyncState, ShellThemeVisualState,
+    ShellRtcTalkState, ShellSessionSyncState, ShellThemeVisualState, reconcile_stage_message_list,
+    should_switch_to_chats_on_sidebar_selection,
 };
 pub use shell_theme::{
-    compute_shell_palette, propagate_theme_and_locale, resolve_mode_from_preferences,
-    tdesktop_mode_to_app_theme, toggle_desktop_theme_mode, ShellThemeTargets,
+    ShellThemeTargets, compute_shell_palette, propagate_theme_and_locale,
+    resolve_mode_from_preferences, tdesktop_mode_to_app_theme, toggle_desktop_theme_mode,
 };
 pub use shell_truth::{
-    apply_authoritative_chat_history, apply_authoritative_chat_history_with_locals,
-    apply_authoritative_chat_list, apply_fenced_chat_list_response,
-    apply_fenced_history_response, apply_fenced_history_response_preserving,
-    apply_fenced_history_response_preserving_with_locals, collect_unique_local_only_messages,
-    format_authoritative_timestamp, historical_message_to_model, peer_subtitle_for_dialog,
-    reconcile_remote_and_local_messages, reset_account_conversation_views,
-    select_authoritative_dialog, try_consume_composer_for_send, validate_selected_send_target,
-    SessionRequestFence, VerifiedSendTarget,
+    SessionRequestFence, VerifiedSendTarget, apply_authoritative_chat_history,
+    apply_authoritative_chat_history_with_locals, apply_authoritative_chat_list,
+    apply_fenced_chat_list_response, apply_fenced_history_response,
+    apply_fenced_history_response_preserving, apply_fenced_history_response_preserving_with_locals,
+    collect_unique_local_only_messages, format_authoritative_timestamp,
+    historical_message_to_model, peer_subtitle_for_dialog, reconcile_remote_and_local_messages,
+    reset_account_conversation_views, select_authoritative_dialog, try_consume_composer_for_send,
+    validate_selected_send_target,
 };
 pub use shell_whats_new::ShellWhatsNewState;
 pub use support_autocomplete::SupportAutocomplete;
 pub use support_common::SupportCommon;
 pub use support_helper::SupportHelper;
 pub use support_preload::{
-    FastReplySnippet, SupportPreload, SupportPreloadRequest, PRELOAD_MESSAGES_COUNT,
+    FastReplySnippet, PRELOAD_MESSAGES_COUNT, SupportPreload, SupportPreloadRequest,
 };
 pub use support_templates::SupportTemplates;
 pub use window_adaptive::WindowAdaptive;

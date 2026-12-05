@@ -22,21 +22,21 @@ use std::time::Duration;
 
 use bot_browser::e2ee_sync::AiOauthVaultBundle;
 use chrono::Utc;
-use gpui_telegram_agent::fabushi_bot::FabushiBotHost;
-use gpui_telegram_agent::hermes::providers::{
-    classify_provider_auth_error_code, format_provider_unavailable_reason,
-    sanitize_router_state_for_cross_device, ApiMode, ProviderRouter, ProviderRouterState,
-};
-use gpui_telegram_client::net::hermes_client::{
-    MagpieProbeRequest, MagpieRefreshProviderRequest, MagpieSaveProviderRequest, MagpieStateDto,
-};
-use gpui_telegram_client::TelegramClient;
 use fabushi_harness::gateway::{
+    ClientSubscriptionSyncItem, CodexTokenManager, CompactModelsCatalog,
+    DEFAULT_TOKEN_REFRESH_LEAD_TIME_MS, SubscriptionKind, VertexTokenManager,
     default_models_for_subscription_kind, discover_openbot_native_local_accounts_in_home,
     extract_jwt_exp_ms, fetch_live_upstream_models, fetch_models_dev_catalog,
     is_cross_device_syncable_subscription, is_loopback_server_url, merge_discovered_models,
-    ClientSubscriptionSyncItem, CodexTokenManager, CompactModelsCatalog, SubscriptionKind,
-    VertexTokenManager, DEFAULT_TOKEN_REFRESH_LEAD_TIME_MS,
+};
+use gpui_telegram_agent::fabushi_bot::FabushiBotHost;
+use gpui_telegram_agent::hermes::providers::{
+    ApiMode, ProviderRouter, ProviderRouterState, classify_provider_auth_error_code,
+    format_provider_unavailable_reason, sanitize_router_state_for_cross_device,
+};
+use gpui_telegram_client::TelegramClient;
+use gpui_telegram_client::net::hermes_client::{
+    MagpieProbeRequest, MagpieRefreshProviderRequest, MagpieSaveProviderRequest, MagpieStateDto,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -114,7 +114,10 @@ pub struct ShellMagpieLocalState {
     /// Provider/subscription IDs currently executing a force refresh & re-activate check.
     pub refreshing_provider_ids: HashSet<String>,
     /// Probed managed runtime download/install states for all 13 OpenBot CLI providers.
-    pub runtime_probes: std::collections::BTreeMap<String, fabushi_harness::runtime_downloads::ProviderRuntimeProbeState>,
+    pub runtime_probes: std::collections::BTreeMap<
+        String,
+        fabushi_harness::runtime_downloads::ProviderRuntimeProbeState,
+    >,
     /// Active runtime download cancel senders keyed by canonical provider ID.
     pub runtime_download_cancels: HashMap<String, tokio::sync::watch::Sender<bool>>,
     /// Persisted per-provider model visibility switches (`模型`).
@@ -263,7 +266,9 @@ pub fn isolated_slot_dir_for_account_id(account_id: &str) -> Option<PathBuf> {
 /// Allocates a new isolated multi-account slot (`a<16hex>`) under
 /// `<openbot_provider_accounts_dir()>/<provider>/<slot>/` (matching OpenBot `ProviderAccountStore`).
 /// Returns `(account_id, slot_name, slot_dir)`.
-pub fn allocate_isolated_account_slot(provider_key: &str) -> Result<(String, String, PathBuf), String> {
+pub fn allocate_isolated_account_slot(
+    provider_key: &str,
+) -> Result<(String, String, PathBuf), String> {
     let provider = match provider_key.trim().to_ascii_lowercase().as_str() {
         "codex" | "codex_chatgpt" | "chatgpt" => "codex",
         "claude" | "claude_code" => "claude",
@@ -273,14 +278,13 @@ pub fn allocate_isolated_account_slot(provider_key: &str) -> Result<(String, Str
         other => {
             return Err(format!(
                 "Provider '{other}' does not support isolated multi-account slots"
-            ))
+            ));
         }
     };
-    let root = openbot_provider_accounts_dir()
-        .ok_or_else(|| "无法定位多账号存储目录".to_string())?;
+    let root =
+        openbot_provider_accounts_dir().ok_or_else(|| "无法定位多账号存储目录".to_string())?;
     let provider_root = root.join(provider);
-    std::fs::create_dir_all(&provider_root)
-        .map_err(|e| format!("创建账号目录失败: {e}"))?;
+    std::fs::create_dir_all(&provider_root).map_err(|e| format!("创建账号目录失败: {e}"))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -290,8 +294,7 @@ pub fn allocate_isolated_account_slot(provider_key: &str) -> Result<(String, Str
     let hex16 = &uuid::Uuid::new_v4().simple().to_string()[..16];
     let slot = format!("a{hex16}");
     let slot_dir = provider_root.join(&slot);
-    std::fs::create_dir_all(&slot_dir)
-        .map_err(|e| format!("创建隔离账号槽位失败: {e}"))?;
+    std::fs::create_dir_all(&slot_dir).map_err(|e| format!("创建隔离账号槽位失败: {e}"))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -314,7 +317,9 @@ pub fn remove_isolated_account_slot(account_id: &str) -> Result<bool, String> {
 
 /// Runs read-only discovery of canonical OpenBot-native local AI credentials on this desktop machine
 /// (NO third-party `~/.config/magpie` scraping, NO `~/.config/gcloud` Vertex ADC, NO cloud sync).
-pub fn discover_local_subscriptions_for_server(_server_base_url: &str) -> Vec<ClientSubscriptionSyncItem> {
+pub fn discover_local_subscriptions_for_server(
+    _server_base_url: &str,
+) -> Vec<ClientSubscriptionSyncItem> {
     discover_all_local_subscriptions_in_home()
 }
 
@@ -403,7 +408,8 @@ pub fn sync_item_to_account_dto_with_health(
     let active = usable
         && active_provider.is_some_and(|ap| {
             ap == acc.id
-                || (acc.kind == SubscriptionKind::GoogleVertex && ap == "magpie_provider:google-vertex")
+                || (acc.kind == SubscriptionKind::GoogleVertex
+                    && ap == "magpie_provider:google-vertex")
         });
 
     SubscriptionAccountDto {
@@ -680,7 +686,9 @@ async fn verify_single_discovered_subscription(
                 );
             }
             if acc.expires_at_ms.is_some_and(|exp| exp <= now_ms)
-                || tok.and_then(extract_jwt_exp_ms).is_some_and(|exp| exp <= now_ms)
+                || tok
+                    .and_then(extract_jwt_exp_ms)
+                    .is_some_and(|exp| exp <= now_ms)
             {
                 return LocalSubscriptionHealth::unavailable(
                     "token_expired",
@@ -700,7 +708,8 @@ async fn verify_single_discovered_subscription(
                     if let Some(t) = tok {
                         req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {t}"));
                     }
-                    return match tokio::time::timeout(Duration::from_millis(1500), req.send()).await {
+                    return match tokio::time::timeout(Duration::from_millis(1500), req.send()).await
+                    {
                         Ok(Ok(resp)) => {
                             let status = resp.status();
                             if status == reqwest::StatusCode::UNAUTHORIZED
@@ -736,10 +745,8 @@ pub async fn verify_discovered_subscriptions(
         return HashMap::new();
     }
     fabushi_harness::gateway::invalidate_system_proxy_cache();
-    let http = fabushi_harness::gateway::build_proxy_aware_http_client(
-        Some(Duration::from_secs(6)),
-        None,
-    );
+    let http =
+        fabushi_harness::gateway::build_proxy_aware_http_client(Some(Duration::from_secs(6)), None);
     let mut join_set = tokio::task::JoinSet::new();
     for item in items.iter().cloned() {
         let http_cl = http.clone();
@@ -856,7 +863,12 @@ pub async fn resolve_fresh_bearer_token(
             .access_token
             .clone()
             .filter(|t| !t.trim().is_empty())
-            .ok_or_else(|| format!("Subscription '{}' has no usable access token", item.account.id)),
+            .ok_or_else(|| {
+                format!(
+                    "Subscription '{}' has no usable access token",
+                    item.account.id
+                )
+            }),
     }
 }
 
@@ -889,7 +901,11 @@ pub fn build_legacy_save_provider_request(
             "https://cloudcode-pa.googleapis.com/v1internal",
             "gemini-2.5-flash",
         ),
-        _ => ("chat_completions", "https://api.openai.com/v1", "gpt-4o-mini"),
+        _ => (
+            "chat_completions",
+            "https://api.openai.com/v1",
+            "gpt-4o-mini",
+        ),
     };
 
     let base_url = acc
@@ -920,11 +936,11 @@ pub fn build_legacy_save_provider_request(
         }
     }
     if acc.kind == SubscriptionKind::GoogleVertex {
-        if let Some(ref proj) = acc
-            .account_id
-            .clone()
-            .or_else(|| item.vertex_adc.as_ref().and_then(|a| a.quota_project_id.clone()))
-        {
+        if let Some(ref proj) = acc.account_id.clone().or_else(|| {
+            item.vertex_adc
+                .as_ref()
+                .and_then(|a| a.quota_project_id.clone())
+        }) {
             custom_headers
                 .entry("x-goog-user-project".to_string())
                 .or_insert_with(|| proj.clone());
@@ -983,10 +999,7 @@ pub struct LocalSubscriptionSyncOutcome {
     pub warning: Option<String>,
 }
 
-fn check_pinned_epoch(
-    pinned: Option<(&TelegramClient, u64)>,
-    token: &str,
-) -> Result<(), String> {
+fn check_pinned_epoch(pinned: Option<(&TelegramClient, u64)>, token: &str) -> Result<(), String> {
     if let Some((client, epoch)) = pinned {
         client
             .ensure_pinned_session(epoch, token)
@@ -1059,10 +1072,7 @@ async fn sync_local_subscriptions_to_server_inner(
         let usable_items: Vec<ClientSubscriptionSyncItem> = items
             .into_iter()
             .filter(|i| {
-                i.account.active
-                    && local_health
-                        .get(&i.account.id)
-                        .is_none_or(|h| h.usable)
+                i.account.active && local_health.get(&i.account.id).is_none_or(|h| h.usable)
             })
             .collect();
         check_pinned_epoch(pinned, token)?;
@@ -1090,9 +1100,7 @@ async fn sync_local_subscriptions_to_server_inner(
             let st = state.get_or_insert_with(MagpieStateDto::default);
             let has_usable_custom_active = !st.active_provider.trim().is_empty()
                 && st.providers.iter().any(|p| {
-                    !p.is_subscription
-                        && p.provider_id == st.active_provider
-                        && p.is_selectable()
+                    !p.is_subscription && p.provider_id == st.active_provider && p.is_selectable()
                 });
             if !has_usable_custom_active {
                 st.active_provider = pid.clone();
@@ -1536,8 +1544,13 @@ pub async fn fetch_live_models_catalog_pinned(
     token: &str,
     force_refresh: bool,
 ) -> Result<CompactModelsCatalog, String> {
-    fetch_live_models_catalog_inner(Some((client, expected_epoch)), base_url, token, force_refresh)
-        .await
+    fetch_live_models_catalog_inner(
+        Some((client, expected_epoch)),
+        base_url,
+        token,
+        force_refresh,
+    )
+    .await
 }
 
 async fn fetch_live_models_catalog_inner(
@@ -1633,13 +1646,8 @@ pub async fn fetch_models_for_subscription_live_pinned(
     token: &str,
     item: &ClientSubscriptionSyncItem,
 ) -> Result<LiveModelsFetchOutcome, String> {
-    fetch_models_for_subscription_live_inner(
-        Some((client, expected_epoch)),
-        base_url,
-        token,
-        item,
-    )
-    .await
+    fetch_models_for_subscription_live_inner(Some((client, expected_epoch)), base_url, token, item)
+        .await
 }
 
 async fn fetch_models_for_subscription_live_inner(
@@ -1674,17 +1682,25 @@ async fn fetch_models_for_subscription_live_inner(
         .unwrap_or_default();
 
     check_pinned_epoch(pinned, token)?;
-    let merged = merge_discovered_models(&[&upstream_models, &catalog_models, &item.available_models]);
+    let merged =
+        merge_discovered_models(&[&upstream_models, &catalog_models, &item.available_models]);
     if merged.is_empty() {
         return Err("未能从上游接口或 models.dev 获取到可用模型".to_string());
     }
 
-    let (source_label_zh, source_label_en) = match (!upstream_models.is_empty(), !catalog_models.is_empty()) {
-        (true, true) => ("上游供应商接口 + models.dev".to_string(), "Upstream API + models.dev".to_string()),
-        (true, false) => ("上游供应商接口".to_string(), "Upstream API".to_string()),
-        (false, true) => ("models.dev 实时目录".to_string(), "models.dev live catalog".to_string()),
-        (false, false) => ("本机缓存".to_string(), "local cache".to_string()),
-    };
+    let (source_label_zh, source_label_en) =
+        match (!upstream_models.is_empty(), !catalog_models.is_empty()) {
+            (true, true) => (
+                "上游供应商接口 + models.dev".to_string(),
+                "Upstream API + models.dev".to_string(),
+            ),
+            (true, false) => ("上游供应商接口".to_string(), "Upstream API".to_string()),
+            (false, true) => (
+                "models.dev 实时目录".to_string(),
+                "models.dev live catalog".to_string(),
+            ),
+            (false, false) => ("本机缓存".to_string(), "local cache".to_string()),
+        };
 
     Ok(LiveModelsFetchOutcome {
         models: merged,
@@ -1846,14 +1862,18 @@ pub fn discover_all_local_subscriptions_in_home() -> Vec<ClientSubscriptionSyncI
         .any(|i| i.account.kind == SubscriptionKind::ClaudeCode);
     if !has_claude && !cfg!(test) {
         let data_dir = openbot_runtime_data_dir_default().unwrap_or_else(|| home.join(".openbot"));
-        if let Some(claude_bin) = fabushi_harness::runtime_downloads::find_provider_cli_executable(&data_dir, "claude")
+        if let Some(claude_bin) =
+            fabushi_harness::runtime_downloads::find_provider_cli_executable(&data_dir, "claude")
         {
-            if let Some(acc) = fabushi_harness::gateway::probe_claude_cli_auth_status(&claude_bin, None) {
+            if let Some(acc) =
+                fabushi_harness::gateway::probe_claude_cli_auth_status(&claude_bin, None)
+            {
                 let raw_headers = acc.headers.clone();
-                let available_models = default_models_for_subscription_kind(SubscriptionKind::ClaudeCode)
-                    .iter()
-                    .map(|m| (*m).to_string())
-                    .collect();
+                let available_models =
+                    default_models_for_subscription_kind(SubscriptionKind::ClaudeCode)
+                        .iter()
+                        .map(|m| (*m).to_string())
+                        .collect();
                 items.push(ClientSubscriptionSyncItem {
                     access_token: acc.access_token.clone(),
                     account: acc,
@@ -1931,11 +1951,10 @@ pub async fn refresh_and_activate_provider_or_subscription_pinned(
         .map_err(|e| format!("Session changed before provider refresh: {e}"))?;
 
     let scan_base = base_url.to_string();
-    let mut local_items = tokio::task::spawn_blocking(move || {
-        discover_local_subscriptions_for_server(&scan_base)
-    })
-    .await
-    .unwrap_or_default();
+    let mut local_items =
+        tokio::task::spawn_blocking(move || discover_local_subscriptions_for_server(&scan_base))
+            .await
+            .unwrap_or_default();
 
     if let Ok(cat) =
         fetch_live_models_catalog_pinned(client, expected_epoch, base_url, token, false).await
@@ -1968,7 +1987,11 @@ pub async fn refresh_and_activate_provider_or_subscription_pinned(
 
     if let Some(local_item) = matched_local {
         let resolved_id = local_item.account.id.clone();
-        if let Some(h) = local_health.get(&resolved_id).filter(|h| !h.usable).cloned() {
+        if let Some(h) = local_health
+            .get(&resolved_id)
+            .filter(|h| !h.usable)
+            .cloned()
+        {
             let mut sync_outcome = sync_local_subscriptions_to_server_pinned(
                 client,
                 expected_epoch,
@@ -2226,7 +2249,10 @@ pub fn apply_local_subscription_health_to_fabushi_for_user(
     }
 }
 
-fn canonical_family_for_router_provider(provider_id: &str, api_mode: ApiMode) -> Option<&'static str> {
+fn canonical_family_for_router_provider(
+    provider_id: &str,
+    api_mode: ApiMode,
+) -> Option<&'static str> {
     let trimmed = provider_id.trim();
     let stripped = trimmed
         .strip_prefix("magpie_provider:")
@@ -2293,8 +2319,7 @@ pub fn apply_preferred_provider_to_fabushi_for_user(
         if disabled_canon.contains(&lower) {
             return true;
         }
-        canonical_family_for_router_provider(pid, mode)
-            .is_some_and(|c| disabled_canon.contains(c))
+        canonical_family_for_router_provider(pid, mode).is_some_and(|c| disabled_canon.contains(c))
     };
 
     let mut changed = false;
@@ -2317,7 +2342,9 @@ pub fn apply_preferred_provider_to_fabushi_for_user(
     }
 
     let (cur_active_id, cur_active_model, cur_active_mode) = router.active_info();
-    let pref_pid = preferred_provider_id.map(str::trim).filter(|s| !s.is_empty());
+    let pref_pid = preferred_provider_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let pref_model = preferred_model.map(str::trim).filter(|s| !s.is_empty());
 
     // 2. Activate the explicitly selected provider/subscription & model when available and enabled.
@@ -2331,8 +2358,8 @@ pub fn apply_preferred_provider_to_fabushi_for_user(
             .as_ref()
             .is_some_and(|p| is_provider_disabled(&p.id, p.api_mode));
         if !disabled {
-            let needs_switch = cur_active_id != target_pid
-                || pref_model.is_some_and(|m| cur_active_model != m);
+            let needs_switch =
+                cur_active_id != target_pid || pref_model.is_some_and(|m| cur_active_model != m);
             if needs_switch {
                 if router
                     .activate_subscription_atomic(target_pid, pref_model)
@@ -2436,7 +2463,8 @@ pub fn hydrate_local_subscriptions_into_fabushi_for_user(
             .ingest_client_subscriptions(items.to_vec(), true);
         core.persist_user_providers_state(uid);
     } else {
-        core.providers().ingest_client_subscriptions(items.to_vec(), true);
+        core.providers()
+            .ingest_client_subscriptions(items.to_vec(), true);
     }
     host.sync_all_providers();
     count
@@ -2483,7 +2511,8 @@ pub fn hydrate_ai_oauth_vault_bundle_into_fabushi_for_user(
                 .filter(|s| {
                     s.active
                         && router_state.providers.get(&s.id).is_none_or(|p| p.enabled)
-                        && (s.access_token
+                        && (s
+                            .access_token
                             .as_deref()
                             .is_some_and(|t| !t.trim().is_empty())
                             || router_state.synced_vertex_adcs.contains_key(&s.id)

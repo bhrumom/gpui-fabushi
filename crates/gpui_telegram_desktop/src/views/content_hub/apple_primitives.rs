@@ -3,14 +3,14 @@
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    div, linear_color_stop, linear_gradient, px, rgb, AnyElement, Div, ElementId, FontWeight,
-    InteractiveElement, ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled,
+    AnyElement, Div, ElementId, FontWeight, InteractiveElement, ParentElement, SharedString,
+    Stateful, StatefulInteractiveElement, Styled, div, linear_color_stop, linear_gradient, px, rgb,
 };
 use gpui_telegram_proto::creations::{CoverArtwork, CreationKind, CreationReviewStatus};
 
-use crate::components::ui::{delete_prev_word, pop_last_char, TextInputController};
+use crate::components::ui::{TextInputController, delete_prev_word, pop_last_char};
 use crate::i18n::tr_str;
-use crate::theme::{tg_icon_rgba, IconName, TdesktopThemePalette};
+use crate::theme::{IconName, TdesktopThemePalette, tg_icon_rgba};
 
 /// Char-boundary-safe text input state supporting ASCII, CJK IME preedit, cursor navigation,
 /// Alt-word backspace, and Cmd+A full-selection overwrite.
@@ -147,7 +147,10 @@ impl EditableFieldState {
 
     pub fn move_left(&mut self) {
         self.select_all = false;
-        self.cursor_char = self.cursor_char.min(self.text.chars().count()).saturating_sub(1);
+        self.cursor_char = self
+            .cursor_char
+            .min(self.text.chars().count())
+            .saturating_sub(1);
     }
 
     pub fn move_right(&mut self) {
@@ -283,7 +286,11 @@ pub fn compute_content_hub_shell_layout(
 
     ContentHubShellLayoutSnapshot {
         active_page,
-        viewport_width_px: if vp_w.is_finite() && vp_w > 0.0 { vp_w } else { 0.0 },
+        viewport_width_px: if vp_w.is_finite() && vp_w > 0.0 {
+            vp_w
+        } else {
+            0.0
+        },
         page_header_height_px: OPENBOT_PAGE_HEADER_HEIGHT,
         left_nav_width_px: OPENBOT_MARKETPLACE_LEFT_NAV_WIDTH,
         content_max_width_px: OPENBOT_MARKETPLACE_CONTENT_MAX_WIDTH,
@@ -859,16 +866,9 @@ pub fn render_editable_field_box(
     base.flex_wrap()
         .when(is_empty, |el| {
             el.when(focused, |f_el| {
-                f_el.child(
-                    div().mr(px(2.0)).flex_shrink_0().child(
-                        crate::components::ui::blinking_caret(
-                            px(15.5),
-                            caret_col,
-                            anchor_key,
-                            false,
-                        ),
-                    ),
-                )
+                f_el.child(div().mr(px(2.0)).flex_shrink_0().child(
+                    crate::components::ui::blinking_caret(px(15.5), caret_col, anchor_key, false),
+                ))
             })
             .child(div().text_color(text_muted).child(placeholder.to_string()))
         })
@@ -904,14 +904,12 @@ pub fn render_editable_field_box(
                 )
             })
             .when(focused && has_preedit, |f_el| {
-                f_el.child(
-                    crate::components::ui::blinking_caret_preserving_preedit(
-                        px(15.5),
-                        caret_col,
-                        anchor_key,
-                        true,
-                    ),
-                )
+                f_el.child(crate::components::ui::blinking_caret_preserving_preedit(
+                    px(15.5),
+                    caret_col,
+                    anchor_key,
+                    true,
+                ))
             })
         })
         .when(!is_empty && !selected_all && !focused, |el| {
@@ -944,14 +942,12 @@ pub fn render_editable_field_box(
                         ),
                 )
             })
-            .child(
-                crate::components::ui::blinking_caret_preserving_preedit(
-                    px(15.5),
-                    caret_col,
-                    anchor_key,
-                    has_preedit,
-                ),
-            )
+            .child(crate::components::ui::blinking_caret_preserving_preedit(
+                px(15.5),
+                caret_col,
+                anchor_key,
+                has_preedit,
+            ))
             .when(!after_owned.is_empty(), |a_el| {
                 a_el.child(div().text_color(text_pri).child(after_owned))
             })
@@ -1010,7 +1006,12 @@ pub fn apple_shelf_header(
                 .child(title.into()),
         )
         .when_some(subtitle, |el, sub| {
-            el.child(div().text_size(px(12.0)).text_color(ob.text_muted()).child(sub))
+            el.child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(ob.text_muted())
+                    .child(sub),
+            )
         })
 }
 
@@ -1047,4 +1048,3 @@ pub fn vertical_sub_tab_pill(
         .whitespace_nowrap()
         .child(label_str)
 }
-

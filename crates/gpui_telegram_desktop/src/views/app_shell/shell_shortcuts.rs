@@ -12,8 +12,8 @@ use crate::views::openbot::command_palette::{MOD_HOLD_TAB_HINT_DELAY_MS, Palette
 use crate::views::openbot::{ServerPlatform, ShortcutChord};
 use crate::views::settings::settings_type::SettingsSectionType;
 use crate::views::shell::{
-    nav_destination_for_shortcut_digit, next_tdesktop_theme_cycle, toggled_language_code,
-    ActiveWorkspacePanel, AppShell,
+    ActiveWorkspacePanel, AppShell, nav_destination_for_shortcut_digit, next_tdesktop_theme_cycle,
+    toggled_language_code,
 };
 use crate::views::tdesktop_theme::tr_str;
 
@@ -239,16 +239,19 @@ impl AppShell {
                 shell.sync_calls_history(cx);
             }
             NavDestination::TalkMode => {
-                let active_chat = crate::views::app_shell::shell_actions::resolve_active_target_chat_id(
-                    self.stage.read(cx).active_chat_id,
-                    self.sidebar.read(cx).active_chat_id,
-                );
+                let active_chat =
+                    crate::views::app_shell::shell_actions::resolve_active_target_chat_id(
+                        self.stage.read(cx).active_chat_id,
+                        self.sidebar.read(cx).active_chat_id,
+                    );
                 if self.is_active_chat_bot(cx) {
                     self.start_ai_talk_mode_session(false, cx);
                 } else if let Some(pid) = self.current_peer_user_id(cx) {
                     let name = self.stage.read(cx).chat_title.clone();
                     self.start_webrtc_call(pid, name, false, cx);
-                } else if let Some(cid) = active_chat.filter(|&c| self.is_chat_group_or_channel(c, cx)) {
+                } else if let Some(cid) =
+                    active_chat.filter(|&c| self.is_chat_group_or_channel(c, cx))
+                {
                     let title = self.stage.read(cx).chat_title.clone();
                     self.start_or_join_group_call(cid, title, false, cx);
                 } else {
@@ -334,7 +337,12 @@ impl AppShell {
     }
 
     /// Processes Cmd/Ctrl-prefixed shell and workspace keyboard shortcuts.
-    pub fn handle_shortcut_key(&mut self, key: &str, is_shift: bool, cx: &mut Context<Self>) -> bool {
+    pub fn handle_shortcut_key(
+        &mut self,
+        key: &str,
+        is_shift: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let key_lower = key.to_ascii_lowercase();
         if self.is_authenticated && self.overlays.is_passcode_locked {
             match key_lower.as_str() {
@@ -410,9 +418,9 @@ impl AppShell {
                     cx.write_to_clipboard(ClipboardItem::new_string(sel));
                     return true;
                 }
-                let copied_stage = self
-                    .stage
-                    .update(cx, |st, scx| st.copy_selected_message_text_to_clipboard(scx));
+                let copied_stage = self.stage.update(cx, |st, scx| {
+                    st.copy_selected_message_text_to_clipboard(scx)
+                });
                 if copied_stage {
                     return true;
                 }
@@ -460,7 +468,8 @@ impl AppShell {
             _ => {}
         }
 
-        if self.is_authenticated && self.has_blocking_modal_or_fullscreen_overlay_for_shortcuts(cx) {
+        if self.is_authenticated && self.has_blocking_modal_or_fullscreen_overlay_for_shortcuts(cx)
+        {
             return true;
         }
 
@@ -947,14 +956,16 @@ impl AppShell {
     }
 
     /// Cycles the primary agent mode (`Build` -> `Plan` -> `Explore`) on `Tab` / `Shift+Tab` (`backtab`).
-    pub fn cycle_agent_mode_shortcut(&mut self, reverse: bool, cx: &mut Context<Self>) -> &'static str {
-        let mode = self
-            .composer
-            .update(cx, |composer, ccx| {
-                let next = composer.cycle_agent_mode(reverse);
-                ccx.notify();
-                next
-            });
+    pub fn cycle_agent_mode_shortcut(
+        &mut self,
+        reverse: bool,
+        cx: &mut Context<Self>,
+    ) -> &'static str {
+        let mode = self.composer.update(cx, |composer, ccx| {
+            let next = composer.cycle_agent_mode(reverse);
+            ccx.notify();
+            next
+        });
         self.stage.update(cx, |st, scx| {
             st.set_hud_agent_mode(mode);
             scx.notify();
@@ -1048,9 +1059,8 @@ mod opencode_keymap_tests {
         assert!(km.lookup(&cmd_k).contains(&KeyBind::CommandPalette));
         assert!(km.takes_from_pane(KeyBind::CommandPalette, true));
 
-        let shift_cmd_a =
-            shell_key_to_opencode_chord("a", true, false, false, true, HostOs::MacOs)
-                .expect("Shift+Cmd+A");
+        let shift_cmd_a = shell_key_to_opencode_chord("a", true, false, false, true, HostOs::MacOs)
+            .expect("Shift+Cmd+A");
         assert!(km.lookup(&shift_cmd_a).contains(&KeyBind::AutoAcceptToggle));
 
         let ctrl_b = shell_key_to_opencode_chord("b", false, true, false, false, HostOs::MacOs)
@@ -1060,4 +1070,3 @@ mod opencode_keymap_tests {
         assert!(km.takes_from_pane(KeyBind::BackgroundTask, false));
     }
 }
-

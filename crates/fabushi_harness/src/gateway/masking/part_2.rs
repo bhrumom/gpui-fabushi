@@ -72,7 +72,11 @@ pub(super) fn passes_luhn(digits: &[u8]) -> bool {
     sum % 10 == 0
 }
 
-pub(super) fn detect_custom_words(text: &str, custom_words: &[String], out: &mut Vec<DetectedSpan>) {
+pub(super) fn detect_custom_words(
+    text: &str,
+    custom_words: &[String],
+    out: &mut Vec<DetectedSpan>,
+) {
     let mut sorted: Vec<&str> = custom_words
         .iter()
         .map(String::as_str)

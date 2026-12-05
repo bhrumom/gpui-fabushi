@@ -1,5 +1,5 @@
 use crate::error::CliError;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 pub const DEFAULT_OFFICIAL_MCP_URL: &str = "https://mcp.ombhrum.com/mcp";
 
@@ -40,18 +40,24 @@ impl McpClientTarget {
 pub fn normalize_mcp_url(raw: Option<&str>, server_url: &str, server_explicit: bool) -> String {
     if let Some(explicit) = raw.map(str::trim).filter(|s| !s.is_empty()) {
         let trimmed = explicit.trim_end_matches('/');
-        if trimmed.ends_with("/mcp") { return trimmed.to_string(); }
+        if trimmed.ends_with("/mcp") {
+            return trimmed.to_string();
+        }
         return format!("{trimmed}/mcp");
     }
     if server_explicit {
         let base = server_url.trim_end_matches('/');
-        if base.ends_with("/mcp") { return base.to_string(); }
+        if base.ends_with("/mcp") {
+            return base.to_string();
+        }
         return format!("{base}/mcp");
     }
     if let Ok(env_url) = std::env::var("FABUSHI_MCP_URL") {
         let trimmed = env_url.trim().trim_end_matches('/');
         if !trimmed.is_empty() {
-            if trimmed.ends_with("/mcp") { return trimmed.to_string(); }
+            if trimmed.ends_with("/mcp") {
+                return trimmed.to_string();
+            }
             return format!("{trimmed}/mcp");
         }
     }
@@ -103,7 +109,11 @@ mod tests {
 
     #[test]
     fn test_mcp_client_config_generation() {
-        let url = normalize_mcp_url(Some("https://mcp.ombhrum.com"), "http://127.0.0.1:18080", false);
+        let url = normalize_mcp_url(
+            Some("https://mcp.ombhrum.com"),
+            "http://127.0.0.1:18080",
+            false,
+        );
         assert_eq!(url, "https://mcp.ombhrum.com/mcp");
 
         let agy = build_client_config(McpClientTarget::Antigravity, &url);

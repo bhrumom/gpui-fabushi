@@ -1,4 +1,6 @@
-use super::super::{PushDeliveryReceipt, PushDispatcher, PushError, PushNotification, PushPlatform};
+use super::super::{
+    PushDeliveryReceipt, PushDispatcher, PushError, PushNotification, PushPlatform,
+};
 use async_trait::async_trait;
 use serde_json::json;
 
@@ -6,7 +8,9 @@ use serde_json::json;
 pub struct WebPushDispatcher;
 
 impl WebPushDispatcher {
-    pub fn new() -> Self { Self }
+    pub fn new() -> Self {
+        Self
+    }
 
     pub fn format_webpush_payload(&self, notification: &PushNotification) -> serde_json::Value {
         json!({
@@ -22,10 +26,20 @@ impl WebPushDispatcher {
 
 #[async_trait]
 impl PushDispatcher for WebPushDispatcher {
-    fn platform(&self) -> PushPlatform { PushPlatform::Webpush }
+    fn platform(&self) -> PushPlatform {
+        PushPlatform::Webpush
+    }
 
-    async fn dispatch(&self, token: &str, notification: &PushNotification) -> Result<PushDeliveryReceipt, PushError> {
-        if token.trim().is_empty() { return Err(PushError::InvalidToken("Empty WebPush endpoint token".into())); }
+    async fn dispatch(
+        &self,
+        token: &str,
+        notification: &PushNotification,
+    ) -> Result<PushDeliveryReceipt, PushError> {
+        if token.trim().is_empty() {
+            return Err(PushError::InvalidToken(
+                "Empty WebPush endpoint token".into(),
+            ));
+        }
 
         let _payload = self.format_webpush_payload(notification);
 

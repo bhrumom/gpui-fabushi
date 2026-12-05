@@ -2,9 +2,8 @@
 //! Upstream: Telegram/SourceFiles/info/userpic/info_userpic_colors_editor.cpp
 //! Subsystem: info | Feature ID: TCG-N34 | Disposition: gpui_ui_1to1
 
-
-use gpui::*;
 use super::info_userpic_color_circle_button::InfoUserpicColorCircleButtonUserpic;
+use gpui::*;
 
 pub const K_MAX_COLORS: usize = 4;
 pub const K_MIN_COLORS: usize = 1;

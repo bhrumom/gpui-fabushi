@@ -281,9 +281,15 @@ pub fn evaluate_group_wake_gate(input: &GroupWakeGateInput) -> GroupWakeGateDeci
             let name_lower = cand.name.trim().to_lowercase();
             let user_lower = cand.username.trim().trim_start_matches('@').to_lowercase();
             let agent_lower = cand.agent_id.trim().to_lowercase();
-            if (!name_lower.is_empty() && name_lower.chars().count() >= 2 && contains_term(&msg_lower, &name_lower))
-                || (!user_lower.is_empty() && user_lower.chars().count() >= 2 && contains_term(&msg_lower, &user_lower))
-                || (!agent_lower.is_empty() && agent_lower.chars().count() >= 3 && contains_term(&msg_lower, &agent_lower))
+            if (!name_lower.is_empty()
+                && name_lower.chars().count() >= 2
+                && contains_term(&msg_lower, &name_lower))
+                || (!user_lower.is_empty()
+                    && user_lower.chars().count() >= 2
+                    && contains_term(&msg_lower, &user_lower))
+                || (!agent_lower.is_empty()
+                    && agent_lower.chars().count() >= 3
+                    && contains_term(&msg_lower, &agent_lower))
             {
                 score += 0.55;
                 reasons.push("name_lexical_match".to_string());
@@ -300,10 +306,7 @@ pub fn evaluate_group_wake_gate(input: &GroupWakeGateInput) -> GroupWakeGateDeci
                     skill_bonus += 0.42;
                 } else {
                     let sk_tokens = extract_keywords(&sk_lower);
-                    let overlap = sk_tokens
-                        .iter()
-                        .filter(|t| msg_tokens.contains(*t))
-                        .count();
+                    let overlap = sk_tokens.iter().filter(|t| msg_tokens.contains(*t)).count();
                     if overlap > 0 {
                         skill_bonus += (0.20 * overlap as f32).min(0.35);
                     }
@@ -327,7 +330,9 @@ pub fn evaluate_group_wake_gate(input: &GroupWakeGateInput) -> GroupWakeGateDeci
                     let ratio = hits as f32 / (msg_tokens.len().min(6) as f32);
                     let role_bonus = (0.18 + ratio * 0.30).min(0.45);
                     score += role_bonus;
-                    reasons.push(format!("role_description_match({hits} hits, +{role_bonus:.2})"));
+                    reasons.push(format!(
+                        "role_description_match({hits} hits, +{role_bonus:.2})"
+                    ));
                 }
             }
 
@@ -395,9 +400,9 @@ pub fn evaluate_group_wake_gate(input: &GroupWakeGateInput) -> GroupWakeGateDeci
                 .filter(|s| s.score > 0.0)
                 .map(|s| s.bot_user_id)
                 .or_else(|| {
-                    input.recent_speaker_bot_user_id.filter(|rid| {
-                        input.candidates.iter().any(|c| c.bot_user_id == *rid)
-                    })
+                    input
+                        .recent_speaker_bot_user_id
+                        .filter(|rid| input.candidates.iter().any(|c| c.bot_user_id == *rid))
                 })
                 .or_else(|| {
                     const OFFICIAL_DEFAULT_BOT_USER_ID: i64 = 777_000;
@@ -572,4 +577,3 @@ pub fn is_explicit_pass_sentinel(raw: &str) -> bool {
 
     false
 }
-

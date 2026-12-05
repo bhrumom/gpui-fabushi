@@ -159,7 +159,6 @@ FROM messages
 GROUP BY chat_id;
 "#;
 
-
 pub const CREATE_PTS_UPDATES_TABLE: &str = r#"
 CREATE TABLE IF NOT EXISTS pts_updates (
     sequence_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -898,7 +897,9 @@ pub struct ForumTopicRecord {
 impl ForumTopicRecord {
     pub const GENERAL_TOPIC_ID: i64 = 1;
 
-    pub fn is_general(&self) -> bool { self.topic_id.0 == Self::GENERAL_TOPIC_ID }
+    pub fn is_general(&self) -> bool {
+        self.topic_id.0 == Self::GENERAL_TOPIC_ID
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

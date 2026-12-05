@@ -6,12 +6,11 @@ use gpui_telegram_proto::automation_apps::{AutomationAppDetail, InstalledAutomat
 use gpui_telegram_proto::contracts::auth::ContactDto;
 use gpui_telegram_proto::contracts::{ChatDetailDto, ChatFolderDto, DraftDto};
 use gpui_telegram_proto::creations::{
-    CreationKind, CreationReviewStatus, PublicCatalogItemDto, UserCreationDto,
-    UserCreationStateDto,
+    CreationKind, CreationReviewStatus, PublicCatalogItemDto, UserCreationDto, UserCreationStateDto,
 };
 use gpui_telegram_proto::message::{MessageItem, ReactionCount};
 use parking_lot::Mutex;
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -54,7 +53,11 @@ pub struct PersistedLocalChatMessage {
     pub payload_json: String,
 }
 
-pub(crate) struct SqliteClientCache { pub(crate) conn: Mutex<Connection>, base_dir: PathBuf, media_dir: PathBuf, }
+pub(crate) struct SqliteClientCache {
+    pub(crate) conn: Mutex<Connection>,
+    base_dir: PathBuf,
+    media_dir: PathBuf,
+}
 
 impl std::fmt::Debug for SqliteClientCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -67,11 +70,15 @@ impl std::fmt::Debug for SqliteClientCache {
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let mut out = String::with_capacity(64);
-    for b in digest { let _ = write!(&mut out, "{:02x}", b); }
+    for b in digest {
+        let _ = write!(&mut out, "{:02x}", b);
+    }
     out
 }
 
-pub(crate) fn db_err(err: rusqlite::Error) -> TelegramError { TelegramError::Database(err.to_string()) }
+pub(crate) fn db_err(err: rusqlite::Error) -> TelegramError {
+    TelegramError::Database(err.to_string())
+}
 
 const CLIENT_SCHEMA_SQL: &str = "
     PRAGMA journal_mode=WAL;
@@ -282,24 +289,45 @@ impl SqliteClientCache {
         let db_path = base_dir.join("client_cache.db");
         let conn = Connection::open(&db_path).map_err(db_err)?;
         conn.execute_batch(CLIENT_SCHEMA_SQL).map_err(db_err)?;
-        Ok(Self { conn: Mutex::new(conn), base_dir: base_dir.to_path_buf(), media_dir, })
+        Ok(Self {
+            conn: Mutex::new(conn),
+            base_dir: base_dir.to_path_buf(),
+            media_dir,
+        })
     }
 
     pub(crate) fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory().map_err(db_err)?;
         conn.execute_batch(CLIENT_SCHEMA_SQL).map_err(db_err)?;
-        Ok(Self { conn: Mutex::new(conn), base_dir: PathBuf::new(), media_dir: PathBuf::new(), })
+        Ok(Self {
+            conn: Mutex::new(conn),
+            base_dir: PathBuf::new(),
+            media_dir: PathBuf::new(),
+        })
     }
 
-    pub(crate) fn base_dir(&self) -> &Path { &self.base_dir }
+    pub(crate) fn base_dir(&self) -> &Path {
+        &self.base_dir
+    }
 
     pub(crate) fn load_owner_scope(&self) -> Option<(String, u64)> {
         let conn = self.conn.lock();
         let uid_str: Option<String> = conn
-            .query_row("SELECT value FROM cache_meta WHERE key = 'owner_user_id'", [], |r| r.get(0),).ok();
-        let uid = uid_str.and_then(|s| s.parse::<u64>().ok()).filter(|&id| id > 0)?;
+            .query_row(
+                "SELECT value FROM cache_meta WHERE key = 'owner_user_id'",
+                [],
+                |r| r.get(0),
+            )
+            .ok();
+        let uid = uid_str
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&id| id > 0)?;
         let srv: String = conn
-            .query_row("SELECT value FROM cache_meta WHERE key = 'owner_server_url'", [], |r| r.get(0),)
+            .query_row(
+                "SELECT value FROM cache_meta WHERE key = 'owner_server_url'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap_or_default();
         Some((srv, uid))
     }
@@ -316,22 +344,40 @@ impl SqliteClientCache {
         );
     }
 
-    pub(crate) fn load_message_reactions(&self) -> Result<HashMap<(ChatId, MessageId), Vec<ReactionCount>>> {
+    pub(crate) fn load_message_reactions(
+        &self,
+    ) -> Result<HashMap<(ChatId, MessageId), Vec<ReactionCount>>> {
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare("SELECT chat_id, msg_id, payload_json FROM message_reactions").map_err(db_err)?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)))
+        let mut stmt = conn
+            .prepare("SELECT chat_id, msg_id, payload_json FROM message_reactions")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
             .map_err(db_err)?;
         let mut out = HashMap::new();
         for row in rows {
             let (cid, mid, json) = row.map_err(db_err)?;
             if let Ok(reactions) = serde_json::from_str::<Vec<ReactionCount>>(&json) {
-                if !reactions.is_empty() { out.insert((ChatId(cid), MessageId(mid)), reactions); }
+                if !reactions.is_empty() {
+                    out.insert((ChatId(cid), MessageId(mid)), reactions);
+                }
             }
         }
         Ok(out)
     }
 
-    pub(crate) fn upsert_message_reactions(&self, chat_id: ChatId, msg_id: MessageId, reactions: &[ReactionCount]) {
+    pub(crate) fn upsert_message_reactions(
+        &self,
+        chat_id: ChatId,
+        msg_id: MessageId,
+        reactions: &[ReactionCount],
+    ) {
         let conn = self.conn.lock();
         if reactions.is_empty() {
             let _ = conn.execute(
@@ -348,7 +394,10 @@ impl SqliteClientCache {
 
     pub(crate) fn clear_chat_reactions(&self, chat_id: ChatId) {
         let conn = self.conn.lock();
-        let _ = conn.execute("DELETE FROM message_reactions WHERE chat_id = ?1", params![chat_id.0]);
+        let _ = conn.execute(
+            "DELETE FROM message_reactions WHERE chat_id = ?1",
+            params![chat_id.0],
+        );
     }
 
     pub(crate) fn clear_all(&self) {
@@ -385,7 +434,10 @@ impl SqliteClientCache {
                     "local_chat_messages",
                     "cached_contacts",
                 ];
-                for table in TABLES { let sql = format!("DELETE FROM {table}"); let _ = tx.execute(&sql, []); }
+                for table in TABLES {
+                    let sql = format!("DELETE FROM {table}");
+                    let _ = tx.execute(&sql, []);
+                }
                 let _ = tx.commit();
             }
         }
@@ -404,18 +456,29 @@ impl SqliteClientCache {
 
     pub(crate) fn max_outbox_nonce(&self) -> u64 {
         let conn = self.conn.lock();
-        conn.query_row("SELECT COALESCE(MAX(client_nonce), 0) FROM outbox_messages", [], |r| r.get::<_, i64>(0),)
-        .unwrap_or(0).max(0) as u64
+        conn.query_row(
+            "SELECT COALESCE(MAX(client_nonce), 0) FROM outbox_messages",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        .max(0) as u64
     }
 
     pub(crate) fn load_folders(&self) -> Result<Vec<ChatFolderDto>> {
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare("SELECT payload_json FROM folders ORDER BY folder_id ASC").map_err(db_err)?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(db_err)?;
+        let mut stmt = conn
+            .prepare("SELECT payload_json FROM folders ORDER BY folder_id ASC")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(db_err)?;
         let mut out = Vec::new();
         for row in rows {
             let json = row.map_err(db_err)?;
-            if let Ok(folder) = serde_json::from_str::<ChatFolderDto>(&json) { out.push(folder); }
+            if let Ok(folder) = serde_json::from_str::<ChatFolderDto>(&json) {
+                out.push(folder);
+            }
         }
         Ok(out)
     }
@@ -445,22 +508,37 @@ impl SqliteClientCache {
 
     pub(crate) fn delete_folder(&self, folder_id: i64) {
         let conn = self.conn.lock();
-        let _ = conn.execute("DELETE FROM folders WHERE folder_id = ?1", params![folder_id]);
+        let _ = conn.execute(
+            "DELETE FROM folders WHERE folder_id = ?1",
+            params![folder_id],
+        );
     }
 
     pub(crate) fn load_chat_ttls(&self) -> Result<HashMap<ChatId, u32>> {
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare("SELECT chat_id, ttl_seconds FROM chat_ttls").map_err(db_err)?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))).map_err(db_err)?;
+        let mut stmt = conn
+            .prepare("SELECT chat_id, ttl_seconds FROM chat_ttls")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))
+            .map_err(db_err)?;
         let mut out = HashMap::new();
-        for row in rows { let (cid, ttl) = row.map_err(db_err)?; if ttl > 0 { out.insert(ChatId(cid), ttl as u32); } }
+        for row in rows {
+            let (cid, ttl) = row.map_err(db_err)?;
+            if ttl > 0 {
+                out.insert(ChatId(cid), ttl as u32);
+            }
+        }
         Ok(out)
     }
 
     pub(crate) fn upsert_chat_ttl(&self, chat_id: ChatId, ttl_seconds: u32) {
         let conn = self.conn.lock();
         if ttl_seconds == 0 {
-            let _ = conn.execute("DELETE FROM chat_ttls WHERE chat_id = ?1", params![chat_id.0]);
+            let _ = conn.execute(
+                "DELETE FROM chat_ttls WHERE chat_id = ?1",
+                params![chat_id.0],
+            );
         } else {
             let _ = conn.execute(
                 "INSERT OR REPLACE INTO chat_ttls (chat_id, ttl_seconds) VALUES (?1, ?2)",
@@ -471,9 +549,12 @@ impl SqliteClientCache {
 
     pub(crate) fn load_messages(&self) -> Result<HashMap<ChatId, Vec<MessageItem>>> {
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare("SELECT payload_json FROM messages ORDER BY date_ms ASC, msg_id ASC")
+        let mut stmt = conn
+            .prepare("SELECT payload_json FROM messages ORDER BY date_ms ASC, msg_id ASC")
             .map_err(db_err)?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(db_err)?;
         let mut out: HashMap<ChatId, Vec<MessageItem>> = HashMap::new();
         for row in rows {
             let json = row.map_err(db_err)?;
@@ -486,48 +567,76 @@ impl SqliteClientCache {
 
     pub(crate) fn load_chats(&self) -> Result<HashMap<ChatId, ChatDetailDto>> {
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare("SELECT payload_json FROM chats").map_err(db_err)?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(db_err)?;
+        let mut stmt = conn
+            .prepare("SELECT payload_json FROM chats")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(db_err)?;
         let mut out = HashMap::new();
         for row in rows {
             let json = row.map_err(db_err)?;
-            if let Ok(chat) = serde_json::from_str::<ChatDetailDto>(&json) { out.insert(ChatId(chat.chat_id), chat); }
+            if let Ok(chat) = serde_json::from_str::<ChatDetailDto>(&json) {
+                out.insert(ChatId(chat.chat_id), chat);
+            }
         }
         Ok(out)
     }
 
     pub(crate) fn load_drafts(&self) -> Result<HashMap<ChatId, DraftDto>> {
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare("SELECT payload_json FROM drafts").map_err(db_err)?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(db_err)?;
+        let mut stmt = conn
+            .prepare("SELECT payload_json FROM drafts")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(db_err)?;
         let mut out = HashMap::new();
         for row in rows {
             let json = row.map_err(db_err)?;
-            if let Ok(draft) = serde_json::from_str::<DraftDto>(&json) { out.insert(ChatId(draft.chat_id), draft); }
+            if let Ok(draft) = serde_json::from_str::<DraftDto>(&json) {
+                out.insert(ChatId(draft.chat_id), draft);
+            }
         }
         Ok(out)
     }
 
-    pub(crate) fn load_read_states(&self) -> Result<(HashMap<ChatId, MessageId>, HashMap<ChatId, MessageId>)> {
+    pub(crate) fn load_read_states(
+        &self,
+    ) -> Result<(HashMap<ChatId, MessageId>, HashMap<ChatId, MessageId>)> {
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare("SELECT chat_id, read_inbox_max, read_outbox_max FROM read_states")
+        let mut stmt = conn
+            .prepare("SELECT chat_id, read_inbox_max, read_outbox_max FROM read_states")
             .map_err(db_err)?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })
             .map_err(db_err)?;
         let (mut inbox, mut outbox) = (HashMap::new(), HashMap::new());
         for row in rows {
             let (cid, r_in, r_out) = row.map_err(db_err)?;
-            if r_in > 0 { inbox.insert(ChatId(cid), MessageId(r_in)); }
-            if r_out > 0 { outbox.insert(ChatId(cid), MessageId(r_out)); }
+            if r_in > 0 {
+                inbox.insert(ChatId(cid), MessageId(r_in));
+            }
+            if r_out > 0 {
+                outbox.insert(ChatId(cid), MessageId(r_out));
+            }
         }
         Ok((inbox, outbox))
     }
 
     pub(crate) fn load_media_index(&self) -> Result<HashMap<String, CachedMediaEntry>> {
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare("SELECT file_id, sha256, mime_type, size_bytes, local_path FROM media_cas")
+        let mut stmt = conn
+            .prepare("SELECT file_id, sha256, mime_type, size_bytes, local_path FROM media_cas")
             .map_err(db_err)?;
-        let rows = stmt.query_map([], |r| {
+        let rows = stmt
+            .query_map([], |r| {
                 Ok(CachedMediaEntry {
                     file_id: r.get(0)?,
                     sha256: r.get(1)?,
@@ -535,9 +644,13 @@ impl SqliteClientCache {
                     size_bytes: r.get::<_, i64>(3)?.max(0) as u64,
                     local_path: PathBuf::from(r.get::<_, String>(4)?),
                 })
-            }).map_err(db_err)?;
+            })
+            .map_err(db_err)?;
         let mut out = HashMap::new();
-        for row in rows { let entry = row.map_err(db_err)?; out.insert(entry.file_id.clone(), entry); }
+        for row in rows {
+            let entry = row.map_err(db_err)?;
+            out.insert(entry.file_id.clone(), entry);
+        }
         Ok(out)
     }
 
@@ -553,7 +666,10 @@ impl SqliteClientCache {
 
     pub(crate) fn delete_message(&self, chat_id: ChatId, msg_id: MessageId) {
         let conn = self.conn.lock();
-        let _ = conn.execute("DELETE FROM messages WHERE chat_id = ?1 AND msg_id = ?2", params![chat_id.0, msg_id.0]);
+        let _ = conn.execute(
+            "DELETE FROM messages WHERE chat_id = ?1 AND msg_id = ?2",
+            params![chat_id.0, msg_id.0],
+        );
         let _ = conn.execute(
             "DELETE FROM message_reactions WHERE chat_id = ?1 AND msg_id = ?2",
             params![chat_id.0, msg_id.0],
@@ -601,7 +717,9 @@ impl SqliteClientCache {
         let sha = sha256_hex(bytes);
         let final_path = self.media_dir.join(format!("{}.bin", sha));
         if !final_path.exists() {
-            let tmp_path = self.media_dir.join(format!(".tmp-{}-{}", sha, std::process::id()));
+            let tmp_path = self
+                .media_dir
+                .join(format!(".tmp-{}-{}", sha, std::process::id()));
             std::fs::write(&tmp_path, bytes)?;
             if let Err(err) = std::fs::rename(&tmp_path, &final_path) {
                 let _ = std::fs::remove_file(&tmp_path);
@@ -629,24 +747,36 @@ impl SqliteClientCache {
         Ok(entry)
     }
 
-    pub(crate) fn load_installed_automation_apps(&self,) -> Result<HashMap<String, InstalledAutomationApp>> {
+    pub(crate) fn load_installed_automation_apps(
+        &self,
+    ) -> Result<HashMap<String, InstalledAutomationApp>> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
                 "SELECT payload_json, last_run_at_ms FROM installed_automation_apps ORDER BY installed_at_ms DESC, app_id ASC",
             ).map_err(db_err)?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?))).map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?))
+            })
+            .map_err(db_err)?;
         let mut out = HashMap::new();
         for row in rows {
             let (json, last_run_col) = row.map_err(db_err)?;
             if let Ok(mut entry) = serde_json::from_str::<InstalledAutomationApp>(&json) {
-                if entry.last_run_at_ms.is_none() { entry.last_run_at_ms = last_run_col; }
+                if entry.last_run_at_ms.is_none() {
+                    entry.last_run_at_ms = last_run_col;
+                }
                 out.insert(entry.app_id.clone(), entry);
             }
         }
         Ok(out)
     }
 
-    pub(crate) fn replace_installed_automation_apps(&self, apps: &[InstalledAutomationApp], now_ms: i64) {
+    pub(crate) fn replace_installed_automation_apps(
+        &self,
+        apps: &[InstalledAutomationApp],
+        now_ms: i64,
+    ) {
         let mut conn = self.conn.lock();
         if let Ok(tx) = conn.transaction() {
             let _ = tx.execute("DELETE FROM installed_automation_apps", []);
@@ -676,7 +806,11 @@ impl SqliteClientCache {
         }
     }
 
-    pub(crate) fn upsert_installed_automation_app(&self, entry: &InstalledAutomationApp, now_ms: i64) {
+    pub(crate) fn upsert_installed_automation_app(
+        &self,
+        entry: &InstalledAutomationApp,
+        now_ms: i64,
+    ) {
         if let Ok(json) = serde_json::to_string(entry) {
             let conn = self.conn.lock();
             let _ = conn.execute(
@@ -702,13 +836,22 @@ impl SqliteClientCache {
 
     pub(crate) fn delete_installed_automation_app(&self, app_id: &str) {
         let conn = self.conn.lock();
-        let _ = conn.execute("DELETE FROM installed_automation_apps WHERE app_id = ?1", params![app_id]);
+        let _ = conn.execute(
+            "DELETE FROM installed_automation_apps WHERE app_id = ?1",
+            params![app_id],
+        );
     }
 
-    pub(crate) fn load_cached_automation_apps(&self,) -> Result<HashMap<String, AutomationAppDetail>> {
+    pub(crate) fn load_cached_automation_apps(
+        &self,
+    ) -> Result<HashMap<String, AutomationAppDetail>> {
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare("SELECT payload_json FROM automation_app_cache").map_err(db_err)?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(db_err)?;
+        let mut stmt = conn
+            .prepare("SELECT payload_json FROM automation_app_cache")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(db_err)?;
         let mut out = HashMap::new();
         for row in rows {
             let json = row.map_err(db_err)?;
@@ -719,7 +862,11 @@ impl SqliteClientCache {
         Ok(out)
     }
 
-    pub(crate) fn upsert_cached_automation_app(&self, detail: &AutomationAppDetail, cached_at_ms: i64) {
+    pub(crate) fn upsert_cached_automation_app(
+        &self,
+        detail: &AutomationAppDetail,
+        cached_at_ms: i64,
+    ) {
         if let Ok(json) = serde_json::to_string(detail) {
             let conn = self.conn.lock();
             let _ = conn.execute(
@@ -728,14 +875,25 @@ impl SqliteClientCache {
                     app_id, slug, latest_version, payload_json, cached_at_ms
                 ) VALUES (?1, ?2, ?3, ?4, ?5)
                 "#,
-                params![detail.app_id, detail.slug, detail.latest_version, json, cached_at_ms],
+                params![
+                    detail.app_id,
+                    detail.slug,
+                    detail.latest_version,
+                    json,
+                    cached_at_ms
+                ],
             );
         }
     }
 
     pub(crate) fn load_meta_value(&self, key: &str) -> Option<String> {
         let conn = self.conn.lock();
-        conn.query_row("SELECT value FROM cache_meta WHERE key = ?1", params![key], |r| r.get::<_, String>(0),).ok()
+        conn.query_row(
+            "SELECT value FROM cache_meta WHERE key = ?1",
+            params![key],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
     }
 
     pub(crate) fn save_meta_value(&self, key: &str, value: Option<&str>) {
@@ -747,7 +905,9 @@ impl SqliteClientCache {
                     params![key, v],
                 );
             }
-            None => { let _ = conn.execute("DELETE FROM cache_meta WHERE key = ?1", params![key]); }
+            None => {
+                let _ = conn.execute("DELETE FROM cache_meta WHERE key = ?1", params![key]);
+            }
         }
     }
 
@@ -756,11 +916,15 @@ impl SqliteClientCache {
         let mut stmt = conn
             .prepare("SELECT payload_json FROM cached_dialog_summaries ORDER BY sort_order ASC, chat_id ASC")
             .map_err(db_err)?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(db_err)?;
         let mut out = Vec::new();
         for row in rows {
             let json = row.map_err(db_err)?;
-            if let Ok(chat) = serde_json::from_str::<ChatSummary>(&json) { out.push(chat); }
+            if let Ok(chat) = serde_json::from_str::<ChatSummary>(&json) {
+                out.push(chat);
+            }
         }
         Ok(out)
     }
@@ -783,18 +947,27 @@ impl SqliteClientCache {
 
     pub(crate) fn delete_cached_dialog_summary(&self, chat_id: u64) {
         let conn = self.conn.lock();
-        let _ = conn.execute("DELETE FROM cached_dialog_summaries WHERE chat_id = ?1", params![chat_id as i64]);
+        let _ = conn.execute(
+            "DELETE FROM cached_dialog_summaries WHERE chat_id = ?1",
+            params![chat_id as i64],
+        );
     }
 
     pub(crate) fn load_cached_rich_chats(&self) -> Result<HashMap<u64, HermesRichChatDto>> {
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare("SELECT chat_id, payload_json FROM cached_rich_chats").map_err(db_err)?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))).map_err(db_err)?;
+        let mut stmt = conn
+            .prepare("SELECT chat_id, payload_json FROM cached_rich_chats")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+            .map_err(db_err)?;
         let mut out = HashMap::new();
         for row in rows {
             let (cid, json) = row.map_err(db_err)?;
             if cid > 0 {
-                if let Ok(rc) = serde_json::from_str::<HermesRichChatDto>(&json) { out.insert(cid as u64, rc); }
+                if let Ok(rc) = serde_json::from_str::<HermesRichChatDto>(&json) {
+                    out.insert(cid as u64, rc);
+                }
             }
         }
         Ok(out)
@@ -819,7 +992,9 @@ impl SqliteClientCache {
     }
 
     pub(crate) fn upsert_cached_rich_chat(&self, rc: &HermesRichChatDto) {
-        if rc.chat_id <= 0 { return; }
+        if rc.chat_id <= 0 {
+            return;
+        }
         if let Ok(json) = serde_json::to_string(rc) {
             let conn = self.conn.lock();
             let _ = conn.execute(
@@ -831,13 +1006,22 @@ impl SqliteClientCache {
 
     pub(crate) fn delete_cached_rich_chat(&self, chat_id: u64) {
         let conn = self.conn.lock();
-        let _ = conn.execute("DELETE FROM cached_rich_chats WHERE chat_id = ?1", params![chat_id as i64]);
+        let _ = conn.execute(
+            "DELETE FROM cached_rich_chats WHERE chat_id = ?1",
+            params![chat_id as i64],
+        );
     }
 
-    pub(crate) fn load_cached_chat_histories(&self) -> Result<HashMap<u64, CachedChatHistorySnapshot>> {
+    pub(crate) fn load_cached_chat_histories(
+        &self,
+    ) -> Result<HashMap<u64, CachedChatHistorySnapshot>> {
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare("SELECT chat_id, payload_json FROM cached_chat_histories").map_err(db_err)?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))).map_err(db_err)?;
+        let mut stmt = conn
+            .prepare("SELECT chat_id, payload_json FROM cached_chat_histories")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+            .map_err(db_err)?;
         let mut out = HashMap::new();
         for row in rows {
             let (cid, json) = row.map_err(db_err)?;
@@ -850,8 +1034,14 @@ impl SqliteClientCache {
         Ok(out)
     }
 
-    pub(crate) fn upsert_cached_chat_history(&self, chat_id: u64, snap: &CachedChatHistorySnapshot) {
-        if chat_id == 0 { return; }
+    pub(crate) fn upsert_cached_chat_history(
+        &self,
+        chat_id: u64,
+        snap: &CachedChatHistorySnapshot,
+    ) {
+        if chat_id == 0 {
+            return;
+        }
         if let Ok(json) = serde_json::to_string(snap) {
             let conn = self.conn.lock();
             let _ = conn.execute(
@@ -863,17 +1053,23 @@ impl SqliteClientCache {
 
     pub(crate) fn delete_cached_chat_history(&self, chat_id: u64) {
         let conn = self.conn.lock();
-        let _ = conn.execute("DELETE FROM cached_chat_histories WHERE chat_id = ?1", params![chat_id as i64]);
+        let _ = conn.execute(
+            "DELETE FROM cached_chat_histories WHERE chat_id = ?1",
+            params![chat_id as i64],
+        );
     }
 
-    pub(crate) fn load_local_chat_messages(&self,) -> Result<HashMap<u64, Vec<PersistedLocalChatMessage>>> {
+    pub(crate) fn load_local_chat_messages(
+        &self,
+    ) -> Result<HashMap<u64, Vec<PersistedLocalChatMessage>>> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
                 "SELECT chat_id, local_msg_id, anchor_remote_msg_id, created_at_ms, updated_at_ms, payload_json
                  FROM local_chat_messages
                  ORDER BY chat_id ASC, created_at_ms ASC, local_msg_id ASC",
             ).map_err(db_err)?;
-        let rows = stmt.query_map([], |r| {
+        let rows = stmt
+            .query_map([], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
                     r.get::<_, i64>(1)?,
@@ -882,28 +1078,33 @@ impl SqliteClientCache {
                     r.get::<_, i64>(4)?,
                     r.get::<_, String>(5)?,
                 ))
-            }).map_err(db_err)?;
+            })
+            .map_err(db_err)?;
         let mut out: HashMap<u64, Vec<PersistedLocalChatMessage>> = HashMap::new();
         for row in rows {
             let (cid, local_id, anchor_id, created_at_ms, updated_at_ms, payload_json) =
                 row.map_err(db_err)?;
             if cid > 0 && local_id != 0 && !payload_json.is_empty() {
                 let chat_id = cid as u64;
-                out.entry(chat_id).or_default().push(PersistedLocalChatMessage {
-                    chat_id,
-                    local_msg_id: local_id as u64,
-                    anchor_remote_msg_id: anchor_id.max(0) as u64,
-                    created_at_ms,
-                    updated_at_ms,
-                    payload_json,
-                });
+                out.entry(chat_id)
+                    .or_default()
+                    .push(PersistedLocalChatMessage {
+                        chat_id,
+                        local_msg_id: local_id as u64,
+                        anchor_remote_msg_id: anchor_id.max(0) as u64,
+                        created_at_ms,
+                        updated_at_ms,
+                        payload_json,
+                    });
             }
         }
         Ok(out)
     }
 
     pub(crate) fn upsert_local_chat_message(&self, entry: &PersistedLocalChatMessage) {
-        if entry.chat_id == 0 || entry.local_msg_id == 0 || entry.payload_json.is_empty() { return; }
+        if entry.chat_id == 0 || entry.local_msg_id == 0 || entry.payload_json.is_empty() {
+            return;
+        }
         let conn = self.conn.lock();
         let _ = conn.execute(
             "INSERT OR REPLACE INTO local_chat_messages
@@ -921,7 +1122,9 @@ impl SqliteClientCache {
     }
 
     pub(crate) fn delete_local_chat_message(&self, chat_id: u64, local_msg_id: u64) {
-        if chat_id == 0 || local_msg_id == 0 { return; }
+        if chat_id == 0 || local_msg_id == 0 {
+            return;
+        }
         let conn = self.conn.lock();
         let _ = conn.execute(
             "DELETE FROM local_chat_messages WHERE chat_id = ?1 AND local_msg_id = ?2",
@@ -930,7 +1133,9 @@ impl SqliteClientCache {
     }
 
     pub(crate) fn delete_local_chat_messages_by_ids(&self, chat_id: u64, local_msg_ids: &[u64]) {
-        if chat_id == 0 || local_msg_ids.is_empty() { return; }
+        if chat_id == 0 || local_msg_ids.is_empty() {
+            return;
+        }
         let mut conn = self.conn.lock();
         if let Ok(tx) = conn.transaction_with_behavior(TransactionBehavior::Immediate) {
             for &local_msg_id in local_msg_ids {
@@ -946,14 +1151,29 @@ impl SqliteClientCache {
     }
 
     pub(crate) fn clear_local_chat_messages(&self, chat_id: u64) {
-        if chat_id == 0 { return; }
+        if chat_id == 0 {
+            return;
+        }
         let conn = self.conn.lock();
-        let _ = conn.execute("DELETE FROM local_chat_messages WHERE chat_id = ?1", params![chat_id as i64]);
+        let _ = conn.execute(
+            "DELETE FROM local_chat_messages WHERE chat_id = ?1",
+            params![chat_id as i64],
+        );
     }
 
-    pub(crate) fn remap_local_message_anchor(&self, chat_id: u64, old_remote_id: u64, new_remote_id: u64) {
-        if chat_id == 0 || old_remote_id == 0 || new_remote_id == 0 || old_remote_id == new_remote_id
-        { return; }
+    pub(crate) fn remap_local_message_anchor(
+        &self,
+        chat_id: u64,
+        old_remote_id: u64,
+        new_remote_id: u64,
+    ) {
+        if chat_id == 0
+            || old_remote_id == 0
+            || new_remote_id == 0
+            || old_remote_id == new_remote_id
+        {
+            return;
+        }
         let conn = self.conn.lock();
         let _ = conn.execute(
             "UPDATE local_chat_messages
@@ -965,13 +1185,20 @@ impl SqliteClientCache {
 
     pub(crate) fn load_cached_contacts(&self) -> Result<Vec<ContactDto>> {
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare("SELECT payload_json FROM cached_contacts ORDER BY sort_order ASC, user_id ASC")
+        let mut stmt = conn
+            .prepare(
+                "SELECT payload_json FROM cached_contacts ORDER BY sort_order ASC, user_id ASC",
+            )
             .map_err(db_err)?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(db_err)?;
         let mut out = Vec::new();
         for row in rows {
             let json = row.map_err(db_err)?;
-            if let Ok(contact) = serde_json::from_str::<ContactDto>(&json) { out.push(contact); }
+            if let Ok(contact) = serde_json::from_str::<ContactDto>(&json) {
+                out.push(contact);
+            }
         }
         Ok(out)
     }
@@ -998,18 +1225,28 @@ fn json_cache_err(err: serde_json::Error) -> TelegramError {
 }
 
 pub(crate) fn sort_user_creations(items: &mut [UserCreationDto]) {
-    items.sort_by(|a, b| { b.updated_at_ms.cmp(&a.updated_at_ms).then_with(|| a.creation_id.cmp(&b.creation_id)) });
+    items.sort_by(|a, b| {
+        b.updated_at_ms
+            .cmp(&a.updated_at_ms)
+            .then_with(|| a.creation_id.cmp(&b.creation_id))
+    });
 }
 
 pub(crate) fn sort_user_creation_states(items: &mut [UserCreationStateDto]) {
-    items.sort_by(|a, b| { b.updated_at_ms.cmp(&a.updated_at_ms).then_with(|| a.creation_id.cmp(&b.creation_id)) });
+    items.sort_by(|a, b| {
+        b.updated_at_ms
+            .cmp(&a.updated_at_ms)
+            .then_with(|| a.creation_id.cmp(&b.creation_id))
+    });
 }
 
 pub(crate) fn sort_public_catalog_items(items: &mut [PublicCatalogItemDto]) {
     items.sort_by(|a, b| {
         let a_rank = a.featured_rank.unwrap_or(u32::MAX);
         let b_rank = b.featured_rank.unwrap_or(u32::MAX);
-        a_rank.cmp(&b_rank).then_with(|| b.published_at_ms.cmp(&a.published_at_ms))
+        a_rank
+            .cmp(&b_rank)
+            .then_with(|| b.published_at_ms.cmp(&a.published_at_ms))
             .then_with(|| a.creation_id.cmp(&b.creation_id))
     });
 }
@@ -1041,52 +1278,79 @@ const UPSERT_USER_CREATION_SQL: &str = "
 impl SqliteClientCache {
     pub(crate) fn get_meta(&self, key: &str) -> Result<Option<String>> {
         let conn = self.conn.lock();
-        conn.query_row("SELECT value FROM cache_meta WHERE key = ?1", params![key], |r| r.get::<_, String>(0),)
-        .optional().map_err(db_err)
+        conn.query_row(
+            "SELECT value FROM cache_meta WHERE key = ?1",
+            params![key],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(db_err)
     }
 
     pub(crate) fn set_meta(&self, key: &str, value: &str) -> Result<()> {
         let conn = self.conn.lock();
-        conn.execute("INSERT OR REPLACE INTO cache_meta (key, value) VALUES (?1, ?2)", params![key, value])
+        conn.execute(
+            "INSERT OR REPLACE INTO cache_meta (key, value) VALUES (?1, ?2)",
+            params![key, value],
+        )
         .map_err(db_err)?;
         Ok(())
     }
 
     pub(crate) fn delete_meta(&self, key: &str) -> Result<()> {
         let conn = self.conn.lock();
-        conn.execute("DELETE FROM cache_meta WHERE key = ?1", params![key]).map_err(db_err)?;
+        conn.execute("DELETE FROM cache_meta WHERE key = ?1", params![key])
+            .map_err(db_err)?;
         Ok(())
     }
 
     pub(crate) fn load_creations_last_revision(&self) -> Result<i64> {
         let raw = self.get_meta(META_CREATIONS_LAST_REVISION)?;
-        Ok(raw.and_then(|s| s.trim().parse::<i64>().ok()).unwrap_or(0).max(0))
+        Ok(raw
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .unwrap_or(0)
+            .max(0))
     }
 
     pub(crate) fn save_creations_last_revision(&self, revision: i64) -> Result<()> {
         let clamped = revision.max(0);
         let mut conn = self.conn.lock();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db_err)?;
-        let prev_rev: i64 = tx.query_row(
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        let prev_rev: i64 = tx
+            .query_row(
                 "SELECT value FROM cache_meta WHERE key = ?1",
                 params![META_CREATIONS_LAST_REVISION],
                 |r| r.get::<_, String>(0),
-            ).optional().map_err(db_err)?.and_then(|s| s.trim().parse::<i64>().ok()).unwrap_or(0).max(0);
+            )
+            .optional()
+            .map_err(db_err)?
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .unwrap_or(0)
+            .max(0);
         let next_rev = prev_rev.max(clamped);
         tx.execute(
             "INSERT OR REPLACE INTO cache_meta (key, value) VALUES (?1, ?2)",
             params![META_CREATIONS_LAST_REVISION, next_rev.to_string()],
-        ).map_err(db_err)?;
+        )
+        .map_err(db_err)?;
         tx.commit().map_err(db_err)?;
         Ok(())
     }
 
-    pub(crate) fn creations_last_revision(&self) -> Result<i64> { self.load_creations_last_revision() }
+    pub(crate) fn creations_last_revision(&self) -> Result<i64> {
+        self.load_creations_last_revision()
+    }
 
     pub(crate) fn upsert_user_creations(&self, items: &[UserCreationDto]) -> Result<()> {
-        if items.is_empty() { return Ok(()); }
+        if items.is_empty() {
+            return Ok(());
+        }
         let mut conn = self.conn.lock();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db_err)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
         {
             let mut stmt = tx.prepare(UPSERT_USER_CREATION_SQL).map_err(db_err)?;
             for item in items {
@@ -1099,16 +1363,23 @@ impl SqliteClientCache {
                     json,
                     item.deleted_at_ms,
                     item.updated_at_ms
-                ]).map_err(db_err)?;
+                ])
+                .map_err(db_err)?;
             }
         }
         tx.commit().map_err(db_err)?;
         Ok(())
     }
 
-    pub(crate) fn apply_creations_sync_delta(&self, latest_revision: i64, items: &[UserCreationDto]) -> Result<i64> {
+    pub(crate) fn apply_creations_sync_delta(
+        &self,
+        latest_revision: i64,
+        items: &[UserCreationDto],
+    ) -> Result<i64> {
         let mut conn = self.conn.lock();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db_err)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
         let mut max_item_rev: i64 = 0;
         {
             let mut stmt = tx.prepare(UPSERT_USER_CREATION_SQL).map_err(db_err)?;
@@ -1123,27 +1394,39 @@ impl SqliteClientCache {
                     json,
                     item.deleted_at_ms,
                     item.updated_at_ms
-                ]).map_err(db_err)?;
+                ])
+                .map_err(db_err)?;
             }
         }
-        let prev_rev: i64 = tx.query_row(
+        let prev_rev: i64 = tx
+            .query_row(
                 "SELECT value FROM cache_meta WHERE key = ?1",
                 params![META_CREATIONS_LAST_REVISION],
                 |r| r.get::<_, String>(0),
-            ).optional().map_err(db_err)?.and_then(|s| s.trim().parse::<i64>().ok()).unwrap_or(0).max(0);
+            )
+            .optional()
+            .map_err(db_err)?
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .unwrap_or(0)
+            .max(0);
         let next_rev = prev_rev.max(latest_revision.max(0)).max(max_item_rev);
         tx.execute(
             "INSERT OR REPLACE INTO cache_meta (key, value) VALUES (?1, ?2)",
             params![META_CREATIONS_LAST_REVISION, next_rev.to_string()],
-        ).map_err(db_err)?;
+        )
+        .map_err(db_err)?;
         tx.commit().map_err(db_err)?;
         Ok(next_rev)
     }
 
     pub(crate) fn load_all_user_creations(&self) -> Result<HashMap<String, UserCreationDto>> {
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare("SELECT payload_json FROM user_creations_cache").map_err(db_err)?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(db_err)?;
+        let mut stmt = conn
+            .prepare("SELECT payload_json FROM user_creations_cache")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(db_err)?;
         let mut out = HashMap::new();
         for row in rows {
             let json = row.map_err(db_err)?;
@@ -1162,20 +1445,26 @@ impl SqliteClientCache {
         let conn = self.conn.lock();
         let kind_str = kind.map(CreationKind::as_str);
         let status_str = status.map(CreationReviewStatus::as_str);
-        let mut stmt = conn.prepare(
+        let mut stmt = conn
+            .prepare(
                 "SELECT payload_json
                  FROM user_creations_cache
                  WHERE deleted_at_ms IS NULL
                    AND (?1 IS NULL OR kind = ?1)
                    AND (?2 IS NULL OR review_status = ?2)
                  ORDER BY updated_at_ms DESC, creation_id ASC",
-            ).map_err(db_err)?;
-        let rows = stmt.query_map(params![kind_str, status_str], |r| r.get::<_, String>(0)).map_err(db_err)?;
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![kind_str, status_str], |r| r.get::<_, String>(0))
+            .map_err(db_err)?;
         let mut out = Vec::new();
         for row in rows {
             let json = row.map_err(db_err)?;
             if let Ok(item) = serde_json::from_str::<UserCreationDto>(&json) {
-                if item.deleted_at_ms.is_none() { out.push(item); }
+                if item.deleted_at_ms.is_none() {
+                    out.push(item);
+                }
             }
         }
         sort_user_creations(&mut out);
@@ -1189,7 +1478,8 @@ impl SqliteClientCache {
                 params![creation_id],
                 |r| r.get::<_, String>(0),
             ).optional().map_err(db_err)?;
-        Ok(raw.and_then(|json| serde_json::from_str::<UserCreationDto>(&json).ok())
+        Ok(raw
+            .and_then(|json| serde_json::from_str::<UserCreationDto>(&json).ok())
             .filter(|item| item.deleted_at_ms.is_none()))
     }
 
@@ -1204,14 +1494,22 @@ impl SqliteClientCache {
                 updated_at_ms = excluded.updated_at_ms
              WHERE excluded.updated_at_ms >= user_creation_states_cache.updated_at_ms",
             params![state.creation_id, json, state.updated_at_ms],
-        ).map_err(db_err)?;
+        )
+        .map_err(db_err)?;
         Ok(())
     }
 
-    pub(crate) fn upsert_user_creation_states(&self, states: &[UserCreationStateDto]) -> Result<()> {
-        if states.is_empty() { return Ok(()); }
+    pub(crate) fn upsert_user_creation_states(
+        &self,
+        states: &[UserCreationStateDto],
+    ) -> Result<()> {
+        if states.is_empty() {
+            return Ok(());
+        }
         let mut conn = self.conn.lock();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db_err)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
         {
             let mut stmt = tx.prepare(
                     "INSERT INTO user_creation_states_cache (creation_id, state_json, updated_at_ms)
@@ -1223,17 +1521,24 @@ impl SqliteClientCache {
                 ).map_err(db_err)?;
             for state in states {
                 let json = serde_json::to_string(state).map_err(json_cache_err)?;
-                stmt.execute(params![state.creation_id, json, state.updated_at_ms]).map_err(db_err)?;
+                stmt.execute(params![state.creation_id, json, state.updated_at_ms])
+                    .map_err(db_err)?;
             }
         }
         tx.commit().map_err(db_err)?;
         Ok(())
     }
 
-    pub(crate) fn load_user_creation_states_map(&self,) -> Result<HashMap<String, UserCreationStateDto>> {
+    pub(crate) fn load_user_creation_states_map(
+        &self,
+    ) -> Result<HashMap<String, UserCreationStateDto>> {
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare("SELECT state_json FROM user_creation_states_cache").map_err(db_err)?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(db_err)?;
+        let mut stmt = conn
+            .prepare("SELECT state_json FROM user_creation_states_cache")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(db_err)?;
         let mut out = HashMap::new();
         for row in rows {
             let json = row.map_err(db_err)?;
@@ -1245,19 +1550,27 @@ impl SqliteClientCache {
     }
 
     pub(crate) fn load_user_creation_states(&self) -> Result<Vec<UserCreationStateDto>> {
-        let mut items: Vec<UserCreationStateDto> =
-            self.load_user_creation_states_map()?.into_values().collect();
+        let mut items: Vec<UserCreationStateDto> = self
+            .load_user_creation_states_map()?
+            .into_values()
+            .collect();
         sort_user_creation_states(&mut items);
         Ok(items)
     }
 
-    pub(crate) fn get_user_creation_state(&self, creation_id: &str) -> Result<Option<UserCreationStateDto>> {
+    pub(crate) fn get_user_creation_state(
+        &self,
+        creation_id: &str,
+    ) -> Result<Option<UserCreationStateDto>> {
         let conn = self.conn.lock();
-        let raw: Option<String> = conn.query_row(
+        let raw: Option<String> = conn
+            .query_row(
                 "SELECT state_json FROM user_creation_states_cache WHERE creation_id = ?1",
                 params![creation_id],
                 |r| r.get::<_, String>(0),
-            ).optional().map_err(db_err)?;
+            )
+            .optional()
+            .map_err(db_err)?;
         Ok(raw.and_then(|json| serde_json::from_str::<UserCreationStateDto>(&json).ok()))
     }
 
@@ -1266,9 +1579,13 @@ impl SqliteClientCache {
         items: &[PublicCatalogItemDto],
         cached_at_ms: i64,
     ) -> Result<()> {
-        if items.is_empty() { return Ok(()); }
+        if items.is_empty() {
+            return Ok(());
+        }
         let mut conn = self.conn.lock();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db_err)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
         {
             let mut stmt = tx.prepare(
                     "INSERT OR REPLACE INTO public_catalog_cache (creation_id, kind, payload_json, cached_at_ms)
@@ -1276,7 +1593,13 @@ impl SqliteClientCache {
                 ).map_err(db_err)?;
             for item in items {
                 let json = serde_json::to_string(item).map_err(json_cache_err)?;
-                stmt.execute(params![item.creation_id, item.kind.as_str(), json, cached_at_ms]).map_err(db_err)?;
+                stmt.execute(params![
+                    item.creation_id,
+                    item.kind.as_str(),
+                    json,
+                    cached_at_ms
+                ])
+                .map_err(db_err)?;
             }
         }
         tx.commit().map_err(db_err)?;
@@ -1285,15 +1608,25 @@ impl SqliteClientCache {
 
     pub(crate) fn remove_public_catalog_item(&self, creation_id: &str) -> Result<bool> {
         let conn = self.conn.lock();
-        let deleted = conn.execute("DELETE FROM public_catalog_cache WHERE creation_id = ?1", params![creation_id])
+        let deleted = conn
+            .execute(
+                "DELETE FROM public_catalog_cache WHERE creation_id = ?1",
+                params![creation_id],
+            )
             .map_err(db_err)?;
         Ok(deleted > 0)
     }
 
-    pub(crate) fn load_public_catalog_entries(&self,) -> Result<HashMap<String, (PublicCatalogItemDto, i64)>> {
+    pub(crate) fn load_public_catalog_entries(
+        &self,
+    ) -> Result<HashMap<String, (PublicCatalogItemDto, i64)>> {
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare("SELECT payload_json, cached_at_ms FROM public_catalog_cache").map_err(db_err)?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))).map_err(db_err)?;
+        let mut stmt = conn
+            .prepare("SELECT payload_json, cached_at_ms FROM public_catalog_cache")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+            .map_err(db_err)?;
         let mut out = HashMap::new();
         for row in rows {
             let (json, cached_at_ms) = row.map_err(db_err)?;
@@ -1304,23 +1637,31 @@ impl SqliteClientCache {
         Ok(out)
     }
 
-    pub(crate) fn load_public_catalog_items(&self, kind: Option<CreationKind>) -> Result<Vec<PublicCatalogItemDto>> {
+    pub(crate) fn load_public_catalog_items(
+        &self,
+        kind: Option<CreationKind>,
+    ) -> Result<Vec<PublicCatalogItemDto>> {
         let conn = self.conn.lock();
         let kind_str = kind.map(CreationKind::as_str);
-        let mut stmt = conn.prepare(
+        let mut stmt = conn
+            .prepare(
                 "SELECT payload_json
                  FROM public_catalog_cache
                  WHERE (?1 IS NULL OR kind = ?1)
                  ORDER BY cached_at_ms DESC, creation_id ASC",
-            ).map_err(db_err)?;
-        let rows = stmt.query_map(params![kind_str], |r| r.get::<_, String>(0)).map_err(db_err)?;
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![kind_str], |r| r.get::<_, String>(0))
+            .map_err(db_err)?;
         let mut out = Vec::new();
         for row in rows {
             let json = row.map_err(db_err)?;
-            if let Ok(item) = serde_json::from_str::<PublicCatalogItemDto>(&json) { out.push(item); }
+            if let Ok(item) = serde_json::from_str::<PublicCatalogItemDto>(&json) {
+                out.push(item);
+            }
         }
         sort_public_catalog_items(&mut out);
         Ok(out)
     }
 }
-

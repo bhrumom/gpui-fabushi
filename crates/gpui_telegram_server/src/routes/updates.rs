@@ -7,7 +7,11 @@
 use crate::media::streaming::stream_cas_file;
 use crate::routes::err_resp;
 use crate::server::AppState;
-use axum::{ extract::{Path, State}, http::{header, HeaderMap, StatusCode}, response::{IntoResponse, Response}, };
+use axum::{
+    extract::{Path, State},
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
+};
 use futures::StreamExt;
 use parking_lot::Mutex as SyncMutex;
 use std::collections::HashMap;
@@ -34,12 +38,20 @@ pub struct UpdateRelayState {
 }
 
 impl UpdateRelayState {
-    pub fn new() -> Self { Self::default() }
+    pub fn new() -> Self {
+        Self::default()
+    }
 
     fn acquire_fetch_lock(&self, key: &str) -> Arc<AsyncMutex<()>> {
         let mut map = self.fetch_locks.lock();
-        if map.len() > 64 { map.retain(|_, weak| weak.strong_count() > 0); }
-        if let Some(weak) = map.get(key) { if let Some(strong) = weak.upgrade() { return strong; } }
+        if map.len() > 64 {
+            map.retain(|_, weak| weak.strong_count() > 0);
+        }
+        if let Some(weak) = map.get(key) {
+            if let Some(strong) = weak.upgrade() {
+                return strong;
+            }
+        }
         let lock = Arc::new(AsyncMutex::new(()));
         map.insert(key.to_string(), Arc::downgrade(&lock));
         lock
@@ -47,9 +59,15 @@ impl UpdateRelayState {
 }
 
 fn is_valid_release_tag(tag: &str) -> bool {
-    if tag.is_empty() || tag.len() > 64 || tag.contains("..") { return false; }
-    if !tag.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-    { return false; }
+    if tag.is_empty() || tag.len() > 64 || tag.contains("..") {
+        return false;
+    }
+    if !tag
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return false;
+    }
     tag.starts_with('v')
         || tag.starts_with('V')
         || tag.starts_with("macos-main-")
@@ -62,14 +80,22 @@ fn is_valid_release_filename(filename: &str) -> bool {
         || filename.contains("..")
         || filename.contains('/')
         || filename.contains('\\')
-    { return false; }
-    if !filename.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-    { return false; }
+    {
+        return false;
+    }
+    if !filename
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return false;
+    }
     let lower = filename.to_ascii_lowercase();
     if lower.contains("browser-engine")
         || lower.contains("browser_engine")
         || lower.contains("opencode")
-    { return false; }
+    {
+        return false;
+    }
     filename.starts_with("Fabushi-")
         || filename.starts_with("gpui_telegram")
         || filename.starts_with("fabushi")
@@ -84,34 +110,57 @@ fn resolve_updates_cache_root(state: &AppState) -> PathBuf {
         state.cas.base_dir().join("updates_cache")
     } else {
         let db_path = PathBuf::from(state.config.resolve_db_path());
-        let parent = db_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| FsPath::new("."));
+        let parent = db_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| FsPath::new("."));
         parent.join("updates_cache")
     }
 }
 
 fn build_relay_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder().user_agent(format!("Fabushi-Update-Relay/{}", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(Duration::from_secs(15)).read_timeout(Duration::from_secs(45))
-        .tcp_keepalive(Duration::from_secs(15)).http1_only().build()
+    reqwest::Client::builder()
+        .user_agent(format!(
+            "Fabushi-Update-Relay/{}",
+            env!("CARGO_PKG_VERSION")
+        ))
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(45))
+        .tcp_keepalive(Duration::from_secs(15))
+        .http1_only()
+        .build()
         .map_err(|e| format!("Failed building update relay HTTP client: {e}"))
 }
 
 async fn prune_old_tag_caches(cache_root: &FsPath, keep_tag: &str) {
-    let Ok(mut entries) = fs::read_dir(cache_root).await else { return; };
+    let Ok(mut entries) = fs::read_dir(cache_root).await else {
+        return;
+    };
     let mut dirs: Vec<(SystemTime, String, PathBuf)> = Vec::new();
     while let Ok(Some(entry)) = entries.next_entry().await {
         let path = entry.path();
-        let Ok(meta) = entry.metadata().await else { continue; };
-        if !meta.is_dir() { continue; }
-        let Some(name) = entry.file_name().to_str().map(String::from) else { continue; };
+        let Ok(meta) = entry.metadata().await else {
+            continue;
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(String::from) else {
+            continue;
+        };
         let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
         dirs.push((modified, name, path));
     }
-    if dirs.len() <= MAX_CACHED_TAG_DIRS { return; }
+    if dirs.len() <= MAX_CACHED_TAG_DIRS {
+        return;
+    }
     dirs.sort_by(|a, b| b.0.cmp(&a.0));
     let mut kept = 0usize;
     for (_, name, path) in dirs {
-        if name == keep_tag || kept < MAX_CACHED_TAG_DIRS { kept += 1; continue; }
+        if name == keep_tag || kept < MAX_CACHED_TAG_DIRS {
+            kept += 1;
+            continue;
+        }
         let _ = fs::remove_dir_all(path).await;
     }
 }
@@ -124,7 +173,16 @@ pub async fn updates_download_asset(
     State(state): State<Arc<AppState>>,
     Path((tag, filename)): Path<(String, String)>,
     headers: HeaderMap,
-) -> Response { serve_download_asset(&state, &tag, &filename, &headers, DEFAULT_ASSET_UPSTREAM_BASE).await }
+) -> Response {
+    serve_download_asset(
+        &state,
+        &tag,
+        &filename,
+        &headers,
+        DEFAULT_ASSET_UPSTREAM_BASE,
+    )
+    .await
+}
 
 pub(crate) async fn serve_latest_manifest(state: &AppState, upstream_url: &str) -> Response {
     {
@@ -138,7 +196,8 @@ pub(crate) async fn serve_latest_manifest(state: &AppState, upstream_url: &str) 
                         (header::CACHE_CONTROL, "public, max-age=60"),
                     ],
                     body.clone(),
-                ).into_response();
+                )
+                    .into_response();
             }
         }
     }
@@ -147,7 +206,12 @@ pub(crate) async fn serve_latest_manifest(state: &AppState, upstream_url: &str) 
         Ok(c) => c,
         Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "relay_client_error", &e),
     };
-    let resp = match client.get(upstream_url).timeout(Duration::from_secs(15)).send().await {
+    let resp = match client
+        .get(upstream_url)
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+    {
         Ok(r) => r,
         Err(e) => {
             return err_resp(
@@ -189,9 +253,13 @@ pub(crate) async fn serve_latest_manifest(state: &AppState, upstream_url: &str) 
 
     (
         StatusCode::OK,
-        [(header::CONTENT_TYPE, "application/json; charset=utf-8"), (header::CACHE_CONTROL, "public, max-age=60")],
+        [
+            (header::CONTENT_TYPE, "application/json; charset=utf-8"),
+            (header::CACHE_CONTROL, "public, max-age=60"),
+        ],
         body,
-    ).into_response()
+    )
+        .into_response()
 }
 
 pub(crate) async fn serve_download_asset(
@@ -202,7 +270,11 @@ pub(crate) async fn serve_download_asset(
     upstream_base: &str,
 ) -> Response {
     if !is_valid_release_tag(tag) || !is_valid_release_filename(filename) {
-        return err_resp(StatusCode::BAD_REQUEST, "invalid_update_asset", "Invalid update release tag or filename");
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid_update_asset",
+            "Invalid update release tag or filename",
+        );
     }
 
     let cache_root = resolve_updates_cache_root(state);
@@ -210,14 +282,22 @@ pub(crate) async fn serve_download_asset(
     let cached_path = tag_dir.join(filename);
     let range_header = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
 
-    if fs::metadata(&cached_path).await.is_ok_and(|m| m.is_file() && m.len() > 0) {
+    if fs::metadata(&cached_path)
+        .await
+        .is_ok_and(|m| m.is_file() && m.len() > 0)
+    {
         return stream_cas_file(&cached_path, range_header, Some("application/octet-stream")).await;
     }
 
-    let lock = state.update_relay.acquire_fetch_lock(&format!("{tag}/{filename}"));
+    let lock = state
+        .update_relay
+        .acquire_fetch_lock(&format!("{tag}/{filename}"));
     let _guard = lock.lock().await;
 
-    if !fs::metadata(&cached_path).await.is_ok_and(|m| m.is_file() && m.len() > 0) {
+    if !fs::metadata(&cached_path)
+        .await
+        .is_ok_and(|m| m.is_file() && m.len() > 0)
+    {
         if let Err(e) = fs::create_dir_all(&tag_dir).await {
             return err_resp(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -231,7 +311,11 @@ pub(crate) async fn serve_download_asset(
             Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "relay_client_error", &e),
         };
         let upstream_url = format!("{}/{tag}/{filename}", upstream_base.trim_end_matches('/'));
-        let resp = match client.get(&upstream_url).header(reqwest::header::ACCEPT_ENCODING, "identity").send().await
+        let resp = match client
+            .get(&upstream_url)
+            .header(reqwest::header::ACCEPT_ENCODING, "identity")
+            .send()
+            .await
         {
             Ok(r) => r,
             Err(e) => {
@@ -334,4 +418,3 @@ pub(crate) async fn serve_download_asset(
 
     stream_cas_file(&cached_path, range_header, Some("application/octet-stream")).await
 }
-

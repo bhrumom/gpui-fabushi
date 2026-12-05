@@ -6,12 +6,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::views::app_shell::bot_fusion_runtime::FabushiBotFusionRuntime;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use crate::views::app_shell::bot_fusion_runtime::FabushiBotFusionRuntime;
 
-use crate::theme::openbot_palette::{OpenBotColorScheme, OpenBotPalette};
 use crate::theme::TdesktopThemePalette;
+use crate::theme::openbot_palette::{OpenBotColorScheme, OpenBotPalette};
 
 use super::secondary_pages::{
     CreditLedgerEntry, LibraryPanelState, UsageAndCreditsState, UsageAndCreditsUiAction,
@@ -38,9 +38,7 @@ pub struct WorkspaceAgentEntry {
 pub enum OpenBotWorkspaceEvent {
     UsageAction(UsageAndCreditsUiAction),
     OpenProvidersSettings,
-    OpenConnectProviderModal {
-        initial_provider_id: Option<String>,
-    },
+    OpenConnectProviderModal { initial_provider_id: Option<String> },
     OpenBillingSettings,
     OpenSettingsRouter,
 }

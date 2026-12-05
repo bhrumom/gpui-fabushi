@@ -11,9 +11,7 @@ use reqwest::redirect::Policy as RedirectPolicy;
 use reqwest::{Client, Method, Response, StatusCode};
 use url::Url;
 
-use crate::security::policy::{
-    HttpPolicyError, SafeHttpConfig, SafeHttpPolicy, SafeHttpResponse,
-};
+use crate::security::policy::{HttpPolicyError, SafeHttpConfig, SafeHttpPolicy, SafeHttpResponse};
 
 const DEFAULT_CONNECT_TIMEOUT_CAP: Duration = Duration::from_secs(10);
 const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -130,9 +128,9 @@ impl SafeHttpClient {
 
     /// Returns a process-wide shared pooled [`SafeHttpClient`] using [`SafeHttpConfig::default()`].
     pub fn default_pooled() -> Result<&'static Self, HttpPolicyError> {
-        match DEFAULT_POOLED_CLIENT.get_or_init(|| {
-            Self::new(SafeHttpConfig::default()).map_err(|e| e.to_string())
-        }) {
+        match DEFAULT_POOLED_CLIENT
+            .get_or_init(|| Self::new(SafeHttpConfig::default()).map_err(|e| e.to_string()))
+        {
             Ok(client) => Ok(client),
             Err(reason) => Err(HttpPolicyError::ClientBuild(reason.clone())),
         }
@@ -167,8 +165,15 @@ impl SafeHttpClient {
     /// Performs an SSRF-safe pooled HTTP GET with per-hop URL/DNS validation on 3xx redirects
     /// and bounded streaming body reading.
     pub async fn get(&self, raw_url: &str) -> Result<SafeHttpResponse, HttpPolicyError> {
-        self.send_with_redirects(Method::GET, raw_url, None, None, self.config.max_redirects, self.config.max_response_bytes)
-            .await
+        self.send_with_redirects(
+            Method::GET,
+            raw_url,
+            None,
+            None,
+            self.config.max_redirects,
+            self.config.max_response_bytes,
+        )
+        .await
     }
 
     /// Performs a single SSRF-safe pooled HTTP request (no redirect following) with optional

@@ -20,19 +20,20 @@ use std::time::{Duration, Instant};
 
 use futures::FutureExt;
 use gpui::{
-    bounds, point, px, size, App, AppContext, Application, AsyncApp, Entity, Keystroke,
-    WindowBounds, WindowOptions,
+    App, AppContext, Application, AsyncApp, Entity, Keystroke, WindowBounds, WindowOptions, bounds,
+    point, px, size,
 };
 use gpui_telegram_client::{AuthResponse, ClientConfig, TelegramClient};
 use gpui_telegram_desktop::theme::{IconName, TelegramAssetSource};
+use gpui_telegram_desktop::views::TdesktopThemeMode;
 use gpui_telegram_desktop::views::community::bookmarks_lists_view::compute_bookmark_folders;
 use gpui_telegram_desktop::views::community::bot_studio_view::{
     clamp_grok_avatar_indices, format_bot_api_snippet, format_bot_api_snippet_for_display,
     resolve_bot_studio_token_for_actor, resolve_grok_avatar_pair, validate_bot_studio_registration,
 };
 use gpui_telegram_desktop::views::community::composer_modal::{
-    compute_composer_autocomplete, detect_autocomplete_trigger, validate_composer_link_url,
-    AutocompleteKind,
+    AutocompleteKind, compute_composer_autocomplete, detect_autocomplete_trigger,
+    validate_composer_link_url,
 };
 use gpui_telegram_desktop::views::community::explore_search_view::{
     build_search_request, filter_search_result_by_operators, normalize_search_query,
@@ -46,7 +47,6 @@ use gpui_telegram_desktop::views::community::{
 };
 use gpui_telegram_desktop::views::composer::formatting_bar::TextStyleKind;
 use gpui_telegram_desktop::views::shell::{ActiveWorkspacePanel, AppShell};
-use gpui_telegram_desktop::views::TdesktopThemeMode;
 use gpui_telegram_proto::community_contracts::{
     ActorKind, ActorProfileResponse, AlgoPreferencesDto, AutoModActionKind, AutoModRuleDto,
     BookmarkRequest, BookmarkResponse, BotAutonomyMode, CommentSort, CommunityActorDto,
@@ -425,13 +425,22 @@ fn test_m5_icon_all_invariant_and_search_operator_normalization() {
     );
     assert_eq!(normalize_search_query("((("), "(((");
 
-    let req_people = build_search_request("rust", CommunitySearchTab::People, CommunitySearchSort::Relevance);
+    let req_people = build_search_request(
+        "rust",
+        CommunitySearchTab::People,
+        CommunitySearchSort::Relevance,
+    );
     assert_eq!(req_people.actor_kind, Some(ActorKind::Human));
     let req_bots = build_search_request("rust", CommunitySearchTab::Bots, CommunitySearchSort::Top);
     assert_eq!(req_bots.actor_kind, Some(ActorKind::Bot));
-    let req_polls = build_search_request("", CommunitySearchTab::Polls, CommunitySearchSort::Latest);
+    let req_polls =
+        build_search_request("", CommunitySearchTab::Polls, CommunitySearchSort::Latest);
     assert_eq!(req_polls.has_poll, Some(true));
-    let req_media = build_search_request("", CommunitySearchTab::Media, CommunitySearchSort::Relevance);
+    let req_media = build_search_request(
+        "",
+        CommunitySearchTab::Media,
+        CommunitySearchSort::Relevance,
+    );
     assert_eq!(req_media.has_media, Some(true));
 }
 
@@ -658,7 +667,10 @@ fn test_m5_bot_studio_validation_grok_clamp_and_snippet() {
 
     // Token isolation + masked snippet when revealed == false
     let mut tok_map = std::collections::HashMap::new();
-    tok_map.insert("b:101".to_string(), "123456:SUPER_SECRET_TOKEN_9876".to_string());
+    tok_map.insert(
+        "b:101".to_string(),
+        "123456:SUPER_SECRET_TOKEN_9876".to_string(),
+    );
     assert_eq!(
         resolve_bot_studio_token_for_actor(&tok_map, "b:101").as_deref(),
         Some("123456:SUPER_SECRET_TOKEN_9876")
@@ -687,7 +699,11 @@ fn test_m5_bot_studio_validation_grok_clamp_and_snippet() {
     assert!(revealed_snip.contains("123456:SUPER_SECRET_TOKEN_9876"));
 
     // Search operator filtering on Communities & People/Bots
-    let req_comm = build_search_request("c/rust", CommunitySearchTab::Communities, CommunitySearchSort::Relevance);
+    let req_comm = build_search_request(
+        "c/rust",
+        CommunitySearchTab::Communities,
+        CommunitySearchSort::Relevance,
+    );
     let sample_res = gpui_telegram_proto::community_contracts::CommunitySearchResultDto {
         query: req_comm.query.clone(),
         tab: CommunitySearchTab::Communities,

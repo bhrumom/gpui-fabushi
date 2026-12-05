@@ -1,22 +1,22 @@
 use crate::auth::session_manager::{AuthError, SessionManager};
 use crate::config::ServerConfig;
-use crate::ws::{handle_ws_socket_with_session_weak, GatewayHub};
+use crate::ws::{GatewayHub, handle_ws_socket_with_session_weak};
 use axum::{
+    Json, Router,
     body::Bytes,
     extract::{FromRequestParts, Path, Query, State, WebSocketUpgrade},
-    http::{header, request::Parts, HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
     routing::{delete, get, patch, post, put},
-    Json, Router,
 };
 use chrono::Utc;
-use sha2::{Digest, Sha256};
 use gpui_telegram_core::auth::SessionToken;
 use gpui_telegram_core::types::{ChatId, MsgId, PeerId, TopicId, UserId};
 use gpui_telegram_proto::message::{MessageContent, MessageItem};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tower_http::compression::CompressionLayer;
@@ -103,7 +103,9 @@ impl GroupMultiAgentRoom {
     pub fn new(chat_id: ChatId) -> Self {
         Self {
             floor: gpui_telegram_agent::FloorControlQueue::new(120_000),
-            loop_budget: gpui_telegram_agent::LoopBudget::new(gpui_telegram_agent::DEFAULT_MAX_LOOP_HOPS),
+            loop_budget: gpui_telegram_agent::LoopBudget::new(
+                gpui_telegram_agent::DEFAULT_MAX_LOOP_HOPS,
+            ),
             workspace: gpui_telegram_agent::SharedGroupWorkspace::new(chat_id.0),
             recent_speaker_bot_user_id: None,
             last_reply_by_bot_ms: HashMap::new(),
@@ -191,16 +193,18 @@ impl gpui_telegram_agent::GroupWorkspaceBridge for ServerGroupWorkspaceBridge {
                 .entry(ChatId(chat_id))
                 .or_insert_with(|| GroupMultiAgentRoom::new(ChatId(chat_id)));
             let rev = match expected_revision {
-                Some(expected) => room
-                    .workspace
-                    .set_with_expected_revision(expected, key_trimmed, value, updated_by)?,
+                Some(expected) => room.workspace.set_with_expected_revision(
+                    expected,
+                    key_trimmed,
+                    value,
+                    updated_by,
+                )?,
                 None => room.workspace.set(key_trimmed, value, updated_by),
             };
-            let entry = room
-                .workspace
-                .get(key_trimmed)
-                .cloned()
-                .ok_or_else(|| "Workspace write succeeded but entry lookup failed".to_string())?;
+            let entry =
+                room.workspace.get(key_trimmed).cloned().ok_or_else(|| {
+                    "Workspace write succeeded but entry lookup failed".to_string()
+                })?;
             (rev, entry)
         };
 
@@ -265,14 +269,17 @@ pub struct AppState {
     pub user_active_talk_sessions: Arc<RwLock<HashMap<UserId, String>>>,
     pub fabushi_bots: Arc<gpui_telegram_agent::fabushi_bot::FabushiBotHost>,
     pub harness: Arc<crate::harness_service::FabushiHarnessService>,
-    pub user_hermes_cores: Arc<RwLock<HashMap<u64, Arc<gpui_telegram_agent::hermes::HermesEngine>>>>,
+    pub user_hermes_cores:
+        Arc<RwLock<HashMap<u64, Arc<gpui_telegram_agent::hermes::HermesEngine>>>>,
     pub webmcp_broker: Arc<crate::miniapp_webmcp::MiniAppWebMcpBroker>,
     pub coding_agent_broker: Arc<crate::coding_agent_broker::CodingAgentBroker>,
     pub self_weak: Arc<std::sync::OnceLock<std::sync::Weak<AppState>>>,
     pub computers: Arc<crate::routes::computers::ComputerControlService>,
     pub tailnet: Arc<crate::routes::tailnet::TailnetCoordService>,
-    pub task_registry: Arc<tokio::sync::RwLock<HashMap<String, gpui_telegram_agent::tasks::TaskFsm>>>,
-    pub approval_gates: Arc<tokio::sync::RwLock<HashMap<String, gpui_telegram_agent::tasks::ApprovalGate>>>,
+    pub task_registry:
+        Arc<tokio::sync::RwLock<HashMap<String, gpui_telegram_agent::tasks::TaskFsm>>>,
+    pub approval_gates:
+        Arc<tokio::sync::RwLock<HashMap<String, gpui_telegram_agent::tasks::ApprovalGate>>>,
     pub action_registry: Arc<gpui_telegram_core::action_bus::ActionRegistry>,
     pub event_bus: Arc<dyn crate::bus::CrossNodeEventBus>,
     pub push_hub: Arc<crate::push::PushGatewayHub>,
@@ -318,7 +325,9 @@ impl AppState {
         } else {
             let path = config.resolve_db_path();
             if path.trim().is_empty() {
-                return Err("Empty SQLite database path is not permitted in file-backed mode".into());
+                return Err(
+                    "Empty SQLite database path is not permitted in file-backed mode".into(),
+                );
             }
             crate::db::ServerDatabase::open(&path)
                 .map_err(|e| format!("Failed to open SQLite database at '{}': {}", path, e))?
@@ -380,7 +389,6 @@ impl AppState {
         self.fabushi_bots.acp_runner()
     }
 
-
     pub fn with_db(config: ServerConfig, db: Arc<crate::db::ServerDatabase>) -> Self {
         Self::try_with_db(config, db).expect("Failed to initialize AppState")
     }
@@ -416,15 +424,13 @@ impl AppState {
             }
         }));
 
-        let workspace_root = std::env::current_dir()
-            .unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let workspace_root =
+            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
         let computers = Arc::new(crate::routes::computers::ComputerControlService::new(
             db.clone(),
         ));
         computers.set_ssrf_allow_private_nets(config.ssrf_allow_private_nets);
-        let tailnet = Arc::new(crate::routes::tailnet::TailnetCoordService::new(
-            db.clone(),
-        ));
+        let tailnet = Arc::new(crate::routes::tailnet::TailnetCoordService::new(db.clone()));
         computers.set_tailnet_service(tailnet.clone());
 
         let fabushi_bots = if config.is_in_memory() {
@@ -484,7 +490,8 @@ impl AppState {
         let mut hydrated_tasks = HashMap::new();
         if let Ok(rows) = db.load_acp_tasks() {
             for (task_id, val) in rows {
-                if let Ok(task) = serde_json::from_value::<gpui_telegram_agent::tasks::TaskFsm>(val) {
+                if let Ok(task) = serde_json::from_value::<gpui_telegram_agent::tasks::TaskFsm>(val)
+                {
                     hydrated_tasks.insert(task_id, task);
                 }
             }
@@ -492,7 +499,9 @@ impl AppState {
         let mut hydrated_gates = HashMap::new();
         if let Ok(rows) = db.load_approval_gates() {
             for (gate_id, val) in rows {
-                if let Ok(gate) = serde_json::from_value::<gpui_telegram_agent::tasks::ApprovalGate>(val) {
+                if let Ok(gate) =
+                    serde_json::from_value::<gpui_telegram_agent::tasks::ApprovalGate>(val)
+                {
                     hydrated_gates.insert(gate_id, gate);
                 }
             }
@@ -503,7 +512,9 @@ impl AppState {
         let mut hydrated_mcp = gpui_telegram_agent::McpRegistry::new();
         if let Ok(rows) = db.load_mcp_servers() {
             for (_sid, _name, _ep, _st, tools_val) in rows {
-                if let Ok(defs) = serde_json::from_value::<Vec<gpui_telegram_agent::McpToolDefinition>>(tools_val) {
+                if let Ok(defs) =
+                    serde_json::from_value::<Vec<gpui_telegram_agent::McpToolDefinition>>(tools_val)
+                {
                     for def in defs {
                         hydrated_mcp.register(def);
                     }
@@ -517,7 +528,9 @@ impl AppState {
                     .expect("Failed to initialize isolated temporary CAS directory"),
             )
         } else {
-            Arc::new(crate::media::cas_store::CasStore::new(&config.media_storage_path))
+            Arc::new(crate::media::cas_store::CasStore::new(
+                &config.media_storage_path,
+            ))
         };
 
         let search_indexer = if config.is_in_memory() {
@@ -526,11 +539,16 @@ impl AppState {
                     .expect("Failed to initialize in-memory Tantivy index"),
             )
         } else {
-            let idx_path = std::path::PathBuf::from(config.resolve_db_path()).with_extension("tantivy");
+            let idx_path =
+                std::path::PathBuf::from(config.resolve_db_path()).with_extension("tantivy");
             Arc::new(
                 crate::search::tantivy_indexer::TantivyIndexer::open_or_create(&idx_path)
                     .unwrap_or_else(|e| {
-                        panic!("Failed to open Tantivy search index at '{}': {}", idx_path.display(), e)
+                        panic!(
+                            "Failed to open Tantivy search index at '{}': {}",
+                            idx_path.display(),
+                            e
+                        )
                     }),
             )
         };
@@ -582,7 +600,7 @@ impl AppState {
                     apps,
                     agents,
                     skills,
-                    "Published authentic OpenBot Marketplace catalog into SQLite"
+                    "Published authentic Fabushi Marketplace catalog into SQLite"
                 );
             }
             Err(err) => {
@@ -639,12 +657,16 @@ impl AppState {
                          WHERE status = 'published' AND is_removed = 0
                          ORDER BY created_at_ms DESC LIMIT 5000",
                     )
-                    .map_err(|e| gpui_telegram_core::error::TelegramError::Database(e.to_string()))?;
+                    .map_err(|e| {
+                        gpui_telegram_core::error::TelegramError::Database(e.to_string())
+                    })?;
                 let ids: Vec<String> = stmt
                     .query_map([], |r| r.get::<_, String>(0))
                     .map_err(|e| gpui_telegram_core::error::TelegramError::Database(e.to_string()))?
                     .collect::<std::result::Result<Vec<_>, _>>()
-                    .map_err(|e| gpui_telegram_core::error::TelegramError::Database(e.to_string()))?;
+                    .map_err(|e| {
+                        gpui_telegram_core::error::TelegramError::Database(e.to_string())
+                    })?;
                 let mut posts = Vec::with_capacity(ids.len());
                 for pid in ids {
                     if let Some(p) =
@@ -688,19 +710,21 @@ impl AppState {
             Arc::downgrade(&gateway_hub),
             self_weak.clone(),
         ));
-        let im_bridge = Arc::new(crate::hermes_im_bridge::ServerPlatformImBridge::new(
-            db.clone(),
-            message_pipeline.clone(),
-            pts_engine.clone(),
-            Arc::downgrade(&gateway_hub),
-            Arc::downgrade(&search_indexer),
-            Arc::downgrade(&hybrid_memory),
-            Arc::downgrade(&webmcp_broker),
-            Arc::downgrade(&community_search_indexer),
-            Arc::downgrade(&community_bot_guard),
-            self_weak.clone(),
-        )
-        .with_cas(Arc::downgrade(&cas)));
+        let im_bridge = Arc::new(
+            crate::hermes_im_bridge::ServerPlatformImBridge::new(
+                db.clone(),
+                message_pipeline.clone(),
+                pts_engine.clone(),
+                Arc::downgrade(&gateway_hub),
+                Arc::downgrade(&search_indexer),
+                Arc::downgrade(&hybrid_memory),
+                Arc::downgrade(&webmcp_broker),
+                Arc::downgrade(&community_search_indexer),
+                Arc::downgrade(&community_bot_guard),
+                self_weak.clone(),
+            )
+            .with_cas(Arc::downgrade(&cas)),
+        );
         fabushi_bots.set_platform_im_bridge(im_bridge);
         fabushi_bots.set_agentic_backend(db.clone());
         gateway_hub.set_pipeline(message_pipeline.clone(), db.clone());
@@ -715,13 +739,21 @@ impl AppState {
             let idx_w = Arc::downgrade(&search_indexer);
             gateway_hub.set_on_user_online_handler(Arc::new(move |online_uid| {
                 if let Ok(rt) = tokio::runtime::Handle::try_current() {
-                    let (db_w, pipe_w, hub_w, idx_w) = (db_w.clone(), pipe_w.clone(), hub_w.clone(), idx_w.clone());
+                    let (db_w, pipe_w, hub_w, idx_w) =
+                        (db_w.clone(), pipe_w.clone(), hub_w.clone(), idx_w.clone());
                     rt.spawn(async move {
-                        if let (Some(db), Some(pipe), Some(hub)) = (db_w.upgrade(), pipe_w.upgrade(), hub_w.upgrade()) {
+                        if let (Some(db), Some(pipe), Some(hub)) =
+                            (db_w.upgrade(), pipe_w.upgrade(), hub_w.upgrade())
+                        {
                             let idx = idx_w.upgrade();
                             let _ = crate::messaging::workers::dispatch_send_when_online_for_user(
-                                &db, &pipe, &hub, idx.as_deref(), online_uid,
-                            ).await;
+                                &db,
+                                &pipe,
+                                &hub,
+                                idx.as_deref(),
+                                online_uid,
+                            )
+                            .await;
                         }
                     });
                 }
@@ -821,11 +853,21 @@ impl AppState {
                 ticker.tick().await;
                 loop {
                     ticker.tick().await;
-                    let Some(fabushi_bots) = fabushi_weak.upgrade() else { return; };
-                    let Some(db) = db_weak.upgrade() else { return; };
-                    let Some(pipeline) = pipeline_weak.upgrade() else { return; };
-                    let Some(hub) = hub_weak.upgrade() else { return; };
-                    if let Ok(purged) = db.purge_expired_ttl_messages(chrono::Utc::now().timestamp_millis()) {
+                    let Some(fabushi_bots) = fabushi_weak.upgrade() else {
+                        return;
+                    };
+                    let Some(db) = db_weak.upgrade() else {
+                        return;
+                    };
+                    let Some(pipeline) = pipeline_weak.upgrade() else {
+                        return;
+                    };
+                    let Some(hub) = hub_weak.upgrade() else {
+                        return;
+                    };
+                    if let Ok(purged) =
+                        db.purge_expired_ttl_messages(chrono::Utc::now().timestamp_millis())
+                    {
                         if !purged.is_empty() {
                             if let Some(idx) = search_weak.upgrade() {
                                 for (cid, mids) in &purged {
@@ -848,7 +890,9 @@ impl AppState {
                                     cid,
                                     None,
                                     gpui_telegram_proto::ws::WsServerFrame::Update(
-                                        gpui_telegram_proto::sync::UpdateEvent::DeleteMessages(tombstone),
+                                        gpui_telegram_proto::sync::UpdateEvent::DeleteMessages(
+                                            tombstone,
+                                        ),
                                     ),
                                 );
                             }
@@ -919,12 +963,10 @@ impl AppState {
             gateway_hub.clone(),
             search_indexer.clone(),
         ));
-        let _ = action_registry.register_typed(crate::actions::ServerGetChatHistoryAction::new(
-            db.clone(),
-        ));
-        let _ = action_registry.register_typed(crate::actions::ServerListDialogsAction::new(
-            db.clone(),
-        ));
+        let _ = action_registry
+            .register_typed(crate::actions::ServerGetChatHistoryAction::new(db.clone()));
+        let _ = action_registry
+            .register_typed(crate::actions::ServerListDialogsAction::new(db.clone()));
         let _ = action_registry.register_typed(crate::actions::ServerDeleteMessageAction::new(
             db.clone(),
             message_pipeline.clone(),
@@ -939,7 +981,8 @@ impl AppState {
 
         let push_hub = Arc::new(crate::push::PushGatewayHub::new(db.clone()));
         if config.is_in_memory() {
-            push_hub.register_dispatcher(Arc::new(crate::push::dispatchers::MockPushDispatcher::new()));
+            push_hub
+                .register_dispatcher(Arc::new(crate::push::dispatchers::MockPushDispatcher::new()));
         }
         let apns_bundle_id = std::env::var("APNS_BUNDLE_ID")
             .ok()
@@ -967,15 +1010,15 @@ impl AppState {
 
         let kdf_fake_salt_secret = init_kdf_fake_salt_secret(&db);
 
-        let agent_capability_key = Arc::new(ed25519_dalek::SigningKey::from_bytes(&action_approval_secret));
+        let agent_capability_key = Arc::new(ed25519_dalek::SigningKey::from_bytes(
+            &action_approval_secret,
+        ));
 
-        let harness = Arc::new(
-            crate::harness_service::FabushiHarnessService::initialize(
-                &config,
-                &db,
-                Arc::clone(&fabushi_bots),
-            )?,
-        );
+        let harness = Arc::new(crate::harness_service::FabushiHarnessService::initialize(
+            &config,
+            &db,
+            Arc::clone(&fabushi_bots),
+        )?);
         let user_hermes_cores = Arc::clone(harness.user_agents());
         let harness_workspace_root = harness.workspace_root().to_path_buf();
 
@@ -1042,9 +1085,9 @@ impl AppState {
         } else {
             std::path::PathBuf::from(&config.media_storage_path).join("opencode")
         };
-        let opencode_runtime = Arc::new(
-            crate::routes::hermes_opencode::OpenCodeHttpRuntime::new(opencode_data_root),
-        );
+        let opencode_runtime = Arc::new(crate::routes::hermes_opencode::OpenCodeHttpRuntime::new(
+            opencode_data_root,
+        ));
         let started_at = std::time::Instant::now();
         Ok(Self {
             _shutdown_guard,
@@ -1068,7 +1111,9 @@ impl AppState {
             alipay_upstream_attempts: Arc::new(RwLock::new(HashMap::new())),
             mcp_registry,
             permission_dock,
-            computer_lease_broker: Arc::new(RwLock::new(gpui_telegram_agent::ComputerLeaseBroker::new())),
+            computer_lease_broker: Arc::new(RwLock::new(
+                gpui_telegram_agent::ComputerLeaseBroker::new(),
+            )),
             talk_coordinator: Arc::new(RwLock::new(gpui_telegram_agent::TalkCoordinator::new())),
             talk_sessions: Arc::new(RwLock::new(HashMap::new())),
             user_active_talk_sessions: Arc::new(RwLock::new(HashMap::new())),
@@ -1100,7 +1145,9 @@ impl AppState {
             community_bot_guard,
             community_ticker_started,
             harness_workspace_root,
-            marketplace_oauth_broker: Arc::new(crate::routes::marketplace::MarketplaceOAuthBroker::new()),
+            marketplace_oauth_broker: Arc::new(
+                crate::routes::marketplace::MarketplaceOAuthBroker::new(),
+            ),
             atproto,
             billing_actor_signer,
             oauth_attempts,
@@ -1116,7 +1163,6 @@ impl AppState {
         self.session_store.set_event_bus(bus);
     }
 
-
     pub fn shutdown(&self) {
         self.gateway_hub.shutdown();
         self.bot_event_hub.shutdown_all();
@@ -1125,7 +1171,8 @@ impl AppState {
 
     fn open_database(config: &ServerConfig) -> crate::db::ServerDatabase {
         if config.is_in_memory() {
-            crate::db::ServerDatabase::open_in_memory().expect("Failed to initialize in-memory SQLite")
+            crate::db::ServerDatabase::open_in_memory()
+                .expect("Failed to initialize in-memory SQLite")
         } else {
             let path = config.resolve_db_path();
             assert!(
@@ -1137,7 +1184,6 @@ impl AppState {
             })
         }
     }
-
 }
 
 fn init_kdf_fake_salt_secret(db: &crate::db::ServerDatabase) -> [u8; 32] {
@@ -1157,9 +1203,12 @@ fn init_kdf_fake_salt_secret(db: &crate::db::ServerDatabase) -> [u8; 32] {
     candidate[16..].copy_from_slice(u2.as_bytes());
     let candidate_hex: String = candidate.iter().map(|b| format!("{b:02x}")).collect();
     let now_secs = Utc::now().timestamp();
-    if let Ok(stored_hex) =
-        db.get_or_init_server_kv("server_auth", "kdf_fake_salt_secret", &candidate_hex, now_secs)
-    {
+    if let Ok(stored_hex) = db.get_or_init_server_kv(
+        "server_auth",
+        "kdf_fake_salt_secret",
+        &candidate_hex,
+        now_secs,
+    ) {
         if stored_hex.len() == 64 {
             let mut parsed = [0u8; 32];
             let mut ok = true;
@@ -1231,18 +1280,15 @@ impl FromRequestParts<Arc<AppState>> for AuthBearer {
                 ));
             }
             Ok(crate::auth::session_store::TokenVerifyOutcome::NotFound) => {
-                state
-                    .session_manager
-                    .verify_token(&token)
-                    .ok_or_else(|| {
-                        (
-                            StatusCode::UNAUTHORIZED,
-                            Json(json!({
-                                "error": "invalid_token",
-                                "message": "Session token is invalid, expired, or revoked"
-                            })),
-                        )
-                    })?
+                state.session_manager.verify_token(&token).ok_or_else(|| {
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        Json(json!({
+                            "error": "invalid_token",
+                            "message": "Session token is invalid, expired, or revoked"
+                        })),
+                    )
+                })?
             }
             Err(_) => {
                 return Err((
@@ -1273,7 +1319,9 @@ impl FromRequestParts<Arc<AppState>> for OptionalAuthBearer {
         parts: &mut Parts,
         state: &Arc<AppState>,
     ) -> Result<Self, Self::Rejection> {
-        Ok(Self(AuthBearer::from_request_parts(parts, state).await.ok()))
+        Ok(Self(
+            AuthBearer::from_request_parts(parts, state).await.ok(),
+        ))
     }
 }
 
@@ -1343,7 +1391,10 @@ pub fn build_router() -> Router {
 /// Build the production Axum router mounting all public, protected, and WebSocket routes
 #[cfg(test)]
 fn alipay_test_only_router() -> Router<Arc<AppState>> {
-    Router::new().route("/api/v1/auth/alipay/simulate-scan", post(auth_alipay_simulate_scan))
+    Router::new().route(
+        "/api/v1/auth/alipay/simulate-scan",
+        post(auth_alipay_simulate_scan),
+    )
 }
 
 #[cfg(not(test))]
@@ -1410,158 +1461,491 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
         .route("/ready", get(readiness_check))
         .route("/metrics", get(prometheus_metrics))
         .route("/api/v1/status", get(server_status))
-        .route("/api/v1/updates/latest-mac.json", get(routes::updates::updates_latest_manifest))
-        .route("/api/v1/updates/assets/{tag}/{filename}", get(routes::updates::updates_download_asset))
-        .route("/api/v1/auth/kdf-params", get(routes::user_vault::auth_kdf_params))
+        .route(
+            "/api/v1/updates/latest-mac.json",
+            get(routes::updates::updates_latest_manifest),
+        )
+        .route(
+            "/api/v1/updates/assets/{tag}/{filename}",
+            get(routes::updates::updates_download_asset),
+        )
+        .route(
+            "/api/v1/auth/kdf-params",
+            get(routes::user_vault::auth_kdf_params),
+        )
         .route("/api/v1/auth/register", post(auth_register))
         .route("/api/v1/auth/login", post(auth_login))
-        .route("/api/v1/auth/upgrade-split-key", post(routes::user_vault::auth_upgrade_split_key))
-        .route("/api/v1/auth/change-password", post(routes::user_vault::auth_change_password))
-        .route("/api/v1/auth/phone/send-code", post(routes::auth_factors::phone_send_code))
-        .route("/api/v1/auth/phone/verify", post(routes::auth_factors::phone_verify))
-        .route("/api/v1/auth/2fa", get(routes::auth_factors::two_factor_status).post(routes::auth_factors::two_factor_set).delete(routes::auth_factors::two_factor_disable))
-        .route("/api/v1/auth/2fa/status", get(routes::auth_factors::two_factor_status))
-        .route("/api/v1/auth/2fa/set", post(routes::auth_factors::two_factor_set))
-        .route("/api/v1/auth/2fa/disable", post(routes::auth_factors::two_factor_disable).delete(routes::auth_factors::two_factor_disable))
-        .route("/api/v1/auth/2fa/verify", post(routes::auth_factors::two_factor_verify))
+        .route(
+            "/api/v1/auth/upgrade-split-key",
+            post(routes::user_vault::auth_upgrade_split_key),
+        )
+        .route(
+            "/api/v1/auth/change-password",
+            post(routes::user_vault::auth_change_password),
+        )
+        .route(
+            "/api/v1/auth/phone/send-code",
+            post(routes::auth_factors::phone_send_code),
+        )
+        .route(
+            "/api/v1/auth/phone/verify",
+            post(routes::auth_factors::phone_verify),
+        )
+        .route(
+            "/api/v1/auth/2fa",
+            get(routes::auth_factors::two_factor_status)
+                .post(routes::auth_factors::two_factor_set)
+                .delete(routes::auth_factors::two_factor_disable),
+        )
+        .route(
+            "/api/v1/auth/2fa/status",
+            get(routes::auth_factors::two_factor_status),
+        )
+        .route(
+            "/api/v1/auth/2fa/set",
+            post(routes::auth_factors::two_factor_set),
+        )
+        .route(
+            "/api/v1/auth/2fa/disable",
+            post(routes::auth_factors::two_factor_disable)
+                .delete(routes::auth_factors::two_factor_disable),
+        )
+        .route(
+            "/api/v1/auth/2fa/verify",
+            post(routes::auth_factors::two_factor_verify),
+        )
         // --- Auth Extension Routes (Email & Alipay) ---
         .route("/api/v1/auth/email/send-code", post(auth_email_send_code))
         .route("/api/v1/auth/email/register", post(auth_email_register))
         .route("/api/v1/auth/alipay/start", post(auth_alipay_start))
-        .route("/api/v1/auth/alipay/poll/{attempt_id}", get(auth_alipay_poll))
-        .route("/api/v1/auth/alipay/callback", post(auth_alipay_callback).get(auth_alipay_callback))
+        .route(
+            "/api/v1/auth/alipay/poll/{attempt_id}",
+            get(auth_alipay_poll),
+        )
+        .route(
+            "/api/v1/auth/alipay/callback",
+            post(auth_alipay_callback).get(auth_alipay_callback),
+        )
         .merge(alipay_test_only_router())
         .route("/api/v1/auth/alipay/portal", get(auth_alipay_portal))
         .route("/api/v1/auth/alipay/login", post(auth_alipay_direct_login))
-        .route("/api/v1/auth/alipay/sdk-login", post(auth_alipay_direct_login))
+        .route(
+            "/api/v1/auth/alipay/sdk-login",
+            post(auth_alipay_direct_login),
+        )
         .route("/api/v1/auth/alipay/register", post(auth_alipay_register))
-        .route("/api/v1/auth/alipay/auth-string", get(auth_alipay_auth_string))
+        .route(
+            "/api/v1/auth/alipay/auth-string",
+            get(auth_alipay_auth_string),
+        )
         // --- Migrated Legacy & CLI Alipay Auth Routes ---
         .route("/api/auth/alipay/login-url", get(auth_alipay_login_url))
         .route("/api/auth/alipay/cli-session", get(auth_alipay_cli_session))
-        .route("/api/auth/alipay/callback", post(auth_alipay_callback).get(auth_alipay_callback))
-        .route("/api/auth/alipay/macos-callback", post(auth_alipay_callback).get(auth_alipay_callback))
-        .route("/api/auth/alipay/mobile-callback", post(auth_alipay_callback).get(auth_alipay_callback))
+        .route(
+            "/api/auth/alipay/callback",
+            post(auth_alipay_callback).get(auth_alipay_callback),
+        )
+        .route(
+            "/api/auth/alipay/macos-callback",
+            post(auth_alipay_callback).get(auth_alipay_callback),
+        )
+        .route(
+            "/api/auth/alipay/mobile-callback",
+            post(auth_alipay_callback).get(auth_alipay_callback),
+        )
         .route("/api/auth/alipay/login", post(auth_alipay_direct_login))
         .route("/api/auth/alipay/sdk-login", post(auth_alipay_direct_login))
         .route("/api/auth/alipay/register", post(auth_alipay_register))
         .route("/api/auth/alipay/auth-string", get(auth_alipay_auth_string))
         // --- Passkey & QR Pair Routes ---
-        .route("/api/v1/auth/passkey/challenge", post(routes::auth_advanced::passkey_challenge))
-        .route("/api/v1/auth/passkey/register", post(routes::auth_advanced::passkey_register))
-        .route("/api/v1/auth/passkey/verify", post(routes::auth_advanced::passkey_verify))
-        .route("/api/v1/auth/passkey/list", get(routes::auth_advanced::passkey_list))
-        .route("/api/v1/auth/passkey/{credential_id}", delete(routes::auth_advanced::passkey_delete))
-        .route("/api/v1/auth/passkeys", get(routes::auth_advanced::passkey_list).post(routes::auth_advanced::passkey_register))
-        .route("/api/v1/auth/passkeys/{credential_id}", delete(routes::auth_advanced::passkey_delete))
-        .route("/api/v1/auth/pair/init", post(routes::auth_advanced::pair_init))
-        .route("/api/v1/auth/pair/accept", post(routes::auth_advanced::pair_accept))
-        .route("/api/v1/auth/pair/poll/{token}", get(routes::auth_advanced::pair_poll))
-        .route("/api/v1/auth/pair/verify", post(routes::auth_advanced::pair_verify))
+        .route(
+            "/api/v1/auth/passkey/challenge",
+            post(routes::auth_advanced::passkey_challenge),
+        )
+        .route(
+            "/api/v1/auth/passkey/register",
+            post(routes::auth_advanced::passkey_register),
+        )
+        .route(
+            "/api/v1/auth/passkey/verify",
+            post(routes::auth_advanced::passkey_verify),
+        )
+        .route(
+            "/api/v1/auth/passkey/list",
+            get(routes::auth_advanced::passkey_list),
+        )
+        .route(
+            "/api/v1/auth/passkey/{credential_id}",
+            delete(routes::auth_advanced::passkey_delete),
+        )
+        .route(
+            "/api/v1/auth/passkeys",
+            get(routes::auth_advanced::passkey_list).post(routes::auth_advanced::passkey_register),
+        )
+        .route(
+            "/api/v1/auth/passkeys/{credential_id}",
+            delete(routes::auth_advanced::passkey_delete),
+        )
+        .route(
+            "/api/v1/auth/pair/init",
+            post(routes::auth_advanced::pair_init),
+        )
+        .route(
+            "/api/v1/auth/pair/accept",
+            post(routes::auth_advanced::pair_accept),
+        )
+        .route(
+            "/api/v1/auth/pair/poll/{token}",
+            get(routes::auth_advanced::pair_poll),
+        )
+        .route(
+            "/api/v1/auth/pair/verify",
+            post(routes::auth_advanced::pair_verify),
+        )
         // --- Protected Profile, Peer Resolve & Sessions ---
         .route("/api/v1/auth/me", get(routes::users::get_me_profile))
-        .route("/api/v1/auth/profile", put(routes::users::update_me_profile))
-        .route("/api/v1/users/me", get(routes::users::get_me_profile).put(routes::users::update_me_profile).patch(routes::users::update_me_profile))
-        .route("/api/v1/users/me/settings", get(routes::users::get_my_settings).put(routes::users::put_my_settings).patch(routes::users::put_my_settings))
-        .route("/api/v1/users/blocked", get(routes::users::blocked_users_list))
-        .route("/api/v1/users/{user_id}/block", post(routes::users::block_user_handler).delete(routes::users::unblock_user_handler))
-        .route("/api/v1/users/{user_id}/unblock", post(routes::users::unblock_user_handler))
-        .route("/api/v1/users/{user_id}", get(routes::users::get_user_by_id))
+        .route(
+            "/api/v1/auth/profile",
+            put(routes::users::update_me_profile),
+        )
+        .route(
+            "/api/v1/users/me",
+            get(routes::users::get_me_profile)
+                .put(routes::users::update_me_profile)
+                .patch(routes::users::update_me_profile),
+        )
+        .route(
+            "/api/v1/users/me/settings",
+            get(routes::users::get_my_settings)
+                .put(routes::users::put_my_settings)
+                .patch(routes::users::put_my_settings),
+        )
+        .route(
+            "/api/v1/users/blocked",
+            get(routes::users::blocked_users_list),
+        )
+        .route(
+            "/api/v1/users/{user_id}/block",
+            post(routes::users::block_user_handler).delete(routes::users::unblock_user_handler),
+        )
+        .route(
+            "/api/v1/users/{user_id}/unblock",
+            post(routes::users::unblock_user_handler),
+        )
+        .route(
+            "/api/v1/users/{user_id}",
+            get(routes::users::get_user_by_id),
+        )
         .route("/api/v1/peers/resolve", get(routes::users::resolve_peer))
-        .route("/api/v1/auth/sessions", get(routes::auth_advanced::auth_sessions_list))
-        .route("/api/v1/auth/sessions/others", delete(routes::auth_advanced::auth_revoke_other_sessions))
-        .route("/api/v1/auth/sessions/{session_id}", delete(routes::auth_advanced::auth_delete_session))
+        .route(
+            "/api/v1/auth/sessions",
+            get(routes::auth_advanced::auth_sessions_list),
+        )
+        .route(
+            "/api/v1/auth/sessions/others",
+            delete(routes::auth_advanced::auth_revoke_other_sessions),
+        )
+        .route(
+            "/api/v1/auth/sessions/{session_id}",
+            delete(routes::auth_advanced::auth_delete_session),
+        )
         // --- Protected Messaging, Reactions, Polls & Read Cursors ---
-        .route("/api/v1/messages/history", get(routes::messages::messages_history_clean))
-        .route("/api/v1/messages/send", post(routes::messages::messages_send_clean))
-        .route("/api/v1/messages/edit", post(routes::sync_polls::messages_edit_legacy))
-        .route("/api/v1/messages/delete", post(routes::sync_polls::messages_delete_legacy))
-        .route("/api/v1/messages/reaction", post(routes::sync_polls::messages_reaction_legacy))
-        .route("/api/v1/messages/read", post(routes::sync_polls::messages_read_legacy))
-        .route("/api/v1/chats/{chat_id}/messages", get(routes::messages::chats_messages_history).post(routes::messages::chats_messages_send).delete(routes::chat_extras::chat_clear_history))
-        .route("/api/v1/chats/{chat_id}/messages/archive-local-bot-reply", post(routes::messages::archive_local_bot_reply))
-        .route("/api/v1/chats/{chat_id}/clear", post(routes::chat_extras::chat_clear_history))
-        .route("/api/v1/chats/{chat_id}/leave", post(routes::chat_extras::chat_leave_or_delete))
-        .route("/api/v1/chats/{chat_id}/ttl", post(routes::chat_extras::chat_set_ttl))
-        .route("/api/v1/chats/{chat_id}/messages/{msg_id}", put(routes::sync_polls::messages_edit_path).delete(routes::sync_polls::messages_delete_path))
-        .route("/api/v1/chats/{chat_id}/messages/{msg_id}/reactions", post(routes::sync_polls::messages_reaction_path))
-        .route("/api/v1/chats/{chat_id}/read", post(routes::sync_polls::chats_read_path))
-        .route("/api/v1/chats/{chat_id}/polls", post(routes::sync_polls::polls_create))
-        .route("/api/v1/polls/{poll_id}", get(routes::sync_polls::polls_get))
-        .route("/api/v1/polls/{poll_id}/vote", post(routes::sync_polls::polls_vote))
-        .route("/api/v1/polls/{poll_id}/close", post(routes::sync_polls::polls_close))
+        .route(
+            "/api/v1/messages/history",
+            get(routes::messages::messages_history_clean),
+        )
+        .route(
+            "/api/v1/messages/send",
+            post(routes::messages::messages_send_clean),
+        )
+        .route(
+            "/api/v1/messages/edit",
+            post(routes::sync_polls::messages_edit_legacy),
+        )
+        .route(
+            "/api/v1/messages/delete",
+            post(routes::sync_polls::messages_delete_legacy),
+        )
+        .route(
+            "/api/v1/messages/reaction",
+            post(routes::sync_polls::messages_reaction_legacy),
+        )
+        .route(
+            "/api/v1/messages/read",
+            post(routes::sync_polls::messages_read_legacy),
+        )
+        .route(
+            "/api/v1/chats/{chat_id}/messages",
+            get(routes::messages::chats_messages_history)
+                .post(routes::messages::chats_messages_send)
+                .delete(routes::chat_extras::chat_clear_history),
+        )
+        .route(
+            "/api/v1/chats/{chat_id}/messages/archive-local-bot-reply",
+            post(routes::messages::archive_local_bot_reply),
+        )
+        .route(
+            "/api/v1/chats/{chat_id}/clear",
+            post(routes::chat_extras::chat_clear_history),
+        )
+        .route(
+            "/api/v1/chats/{chat_id}/leave",
+            post(routes::chat_extras::chat_leave_or_delete),
+        )
+        .route(
+            "/api/v1/chats/{chat_id}/ttl",
+            post(routes::chat_extras::chat_set_ttl),
+        )
+        .route(
+            "/api/v1/chats/{chat_id}/messages/{msg_id}",
+            put(routes::sync_polls::messages_edit_path)
+                .delete(routes::sync_polls::messages_delete_path),
+        )
+        .route(
+            "/api/v1/chats/{chat_id}/messages/{msg_id}/reactions",
+            post(routes::sync_polls::messages_reaction_path),
+        )
+        .route(
+            "/api/v1/chats/{chat_id}/read",
+            post(routes::sync_polls::chats_read_path),
+        )
+        .route(
+            "/api/v1/chats/{chat_id}/polls",
+            post(routes::sync_polls::polls_create),
+        )
+        .route(
+            "/api/v1/polls/{poll_id}",
+            get(routes::sync_polls::polls_get),
+        )
+        .route(
+            "/api/v1/polls/{poll_id}/vote",
+            post(routes::sync_polls::polls_vote),
+        )
+        .route(
+            "/api/v1/polls/{poll_id}/close",
+            post(routes::sync_polls::polls_close),
+        )
         // --- Protected Contacts, Chats, Topics, Folders, Pins, Drafts ---
-        .route("/api/v1/contacts", get(routes::users::contacts_list_all).post(routes::users::contacts_add_or_upsert))
-        .route("/api/v1/contacts/add", post(routes::users::contacts_add_or_upsert))
-        .route("/api/v1/contacts/{user_id}", delete(routes::users::contacts_delete_user))
-        .route("/api/v1/chats", get(routes::chat_lifecycle::chats_list_clean).post(routes::chat_lifecycle::chats_create_strict))
-        .route("/api/v1/chats/create", post(routes::chat_lifecycle::chats_create_strict))
-        .route("/api/v1/chats/welcome", post(routes::chat_extras::chats_welcome))
-        .route("/api/v1/chats/join", post(routes::chat_extras::invites_join))
-        .route("/api/v1/invites/join", post(routes::chat_extras::invites_join))
-        .route("/api/v1/chats/{chat_id}", get(routes::chat_lifecycle::chats_get_scoped).put(chats_update).delete(routes::chat_lifecycle::chats_delete_chat))
-        .route("/api/v1/chats/{chat_id}/members", get(chats_members_list).post(chats_members_add))
-        .route("/api/v1/chats/{chat_id}/members/{user_id}", put(chats_members_update).delete(chats_members_delete))
-        .route("/api/v1/chats/{chat_id}/topics", get(chats_topics).post(chats_topics_create))
-        .route("/api/v1/chats/{chat_id}/topics/{topic_id}", put(chats_topics_update).delete(chats_topics_delete))
-        .route("/api/v1/chats/{chat_id}/invites", get(routes::chat_extras::invites_list).post(routes::chat_extras::invites_create))
-        .route("/api/v1/chats/{chat_id}/invites/{invite_id}", delete(routes::chat_extras::invites_revoke))
-        .route("/api/v1/chats/{chat_id}/archive", post(routes::chat_extras::chat_archive))
-        .route("/api/v1/chats/{chat_id}/pin", post(routes::chat_extras::chat_pin_dialog))
-        .route("/api/v1/chats/{chat_id}/mute", post(routes::chat_extras::chat_mute))
-        .route("/api/v1/chats/{chat_id}/pins", get(routes::chat_extras::pins_list).post(routes::chat_extras::pins_pin).delete(routes::chat_extras::pins_unpin))
-        .route("/api/v1/chats/{chat_id}/pins/{message_id}", delete(routes::chat_extras::pins_unpin_path))
-        .route("/api/v1/chats/{chat_id}/draft", get(routes::chat_extras::draft_get).put(routes::chat_extras::draft_put).delete(routes::chat_extras::draft_delete))
-        .route("/api/v1/chats/{chat_id}/statistics", get(routes::analytics_wallet::chat_statistics))
-        .route("/api/v1/chats/{chat_id}/export", get(routes::analytics_wallet::chat_export))
-        .route("/api/v1/folders", get(routes::chat_extras::folders_list).post(routes::chat_extras::folders_create))
-        .route("/api/v1/folders/links/{slug}", get(routes::chat_extras::folder_link_preview))
-        .route("/api/v1/folders/links/{slug}/join", post(routes::chat_extras::folder_link_join))
-        .route("/api/v1/folders/{folder_id}", put(routes::chat_extras::folders_update).delete(routes::chat_extras::folders_delete))
-        .route("/api/v1/folders/{folder_id}/links", get(routes::chat_extras::folder_links_list).post(routes::chat_extras::folder_links_create))
-        .route("/api/v1/folders/{folder_id}/links/{slug}", delete(routes::chat_extras::folder_links_delete))
+        .route(
+            "/api/v1/contacts",
+            get(routes::users::contacts_list_all).post(routes::users::contacts_add_or_upsert),
+        )
+        .route(
+            "/api/v1/contacts/add",
+            post(routes::users::contacts_add_or_upsert),
+        )
+        .route(
+            "/api/v1/contacts/{user_id}",
+            delete(routes::users::contacts_delete_user),
+        )
+        .route(
+            "/api/v1/chats",
+            get(routes::chat_lifecycle::chats_list_clean)
+                .post(routes::chat_lifecycle::chats_create_strict),
+        )
+        .route(
+            "/api/v1/chats/create",
+            post(routes::chat_lifecycle::chats_create_strict),
+        )
+        .route(
+            "/api/v1/chats/welcome",
+            post(routes::chat_extras::chats_welcome),
+        )
+        .route(
+            "/api/v1/chats/join",
+            post(routes::chat_extras::invites_join),
+        )
+        .route(
+            "/api/v1/invites/join",
+            post(routes::chat_extras::invites_join),
+        )
+        .route(
+            "/api/v1/chats/{chat_id}",
+            get(routes::chat_lifecycle::chats_get_scoped)
+                .put(chats_update)
+                .delete(routes::chat_lifecycle::chats_delete_chat),
+        )
+        .route(
+            "/api/v1/chats/{chat_id}/members",
+            get(chats_members_list).post(chats_members_add),
+        )
+        .route(
+            "/api/v1/chats/{chat_id}/members/{user_id}",
+            put(chats_members_update).delete(chats_members_delete),
+        )
+        .route(
+            "/api/v1/chats/{chat_id}/topics",
+            get(chats_topics).post(chats_topics_create),
+        )
+        .route(
+            "/api/v1/chats/{chat_id}/topics/{topic_id}",
+            put(chats_topics_update).delete(chats_topics_delete),
+        )
+        .route(
+            "/api/v1/chats/{chat_id}/invites",
+            get(routes::chat_extras::invites_list).post(routes::chat_extras::invites_create),
+        )
+        .route(
+            "/api/v1/chats/{chat_id}/invites/{invite_id}",
+            delete(routes::chat_extras::invites_revoke),
+        )
+        .route(
+            "/api/v1/chats/{chat_id}/archive",
+            post(routes::chat_extras::chat_archive),
+        )
+        .route(
+            "/api/v1/chats/{chat_id}/pin",
+            post(routes::chat_extras::chat_pin_dialog),
+        )
+        .route(
+            "/api/v1/chats/{chat_id}/mute",
+            post(routes::chat_extras::chat_mute),
+        )
+        .route(
+            "/api/v1/chats/{chat_id}/pins",
+            get(routes::chat_extras::pins_list)
+                .post(routes::chat_extras::pins_pin)
+                .delete(routes::chat_extras::pins_unpin),
+        )
+        .route(
+            "/api/v1/chats/{chat_id}/pins/{message_id}",
+            delete(routes::chat_extras::pins_unpin_path),
+        )
+        .route(
+            "/api/v1/chats/{chat_id}/draft",
+            get(routes::chat_extras::draft_get)
+                .put(routes::chat_extras::draft_put)
+                .delete(routes::chat_extras::draft_delete),
+        )
+        .route(
+            "/api/v1/chats/{chat_id}/statistics",
+            get(routes::analytics_wallet::chat_statistics),
+        )
+        .route(
+            "/api/v1/chats/{chat_id}/export",
+            get(routes::analytics_wallet::chat_export),
+        )
+        .route(
+            "/api/v1/folders",
+            get(routes::chat_extras::folders_list).post(routes::chat_extras::folders_create),
+        )
+        .route(
+            "/api/v1/folders/links/{slug}",
+            get(routes::chat_extras::folder_link_preview),
+        )
+        .route(
+            "/api/v1/folders/links/{slug}/join",
+            post(routes::chat_extras::folder_link_join),
+        )
+        .route(
+            "/api/v1/folders/{folder_id}",
+            put(routes::chat_extras::folders_update).delete(routes::chat_extras::folders_delete),
+        )
+        .route(
+            "/api/v1/folders/{folder_id}/links",
+            get(routes::chat_extras::folder_links_list)
+                .post(routes::chat_extras::folder_links_create),
+        )
+        .route(
+            "/api/v1/folders/{folder_id}/links/{slug}",
+            delete(routes::chat_extras::folder_links_delete),
+        )
         // --- Monetization & Membership Routes ---
         .route("/api/alipay/create-order", post(alipay_create_order))
         .route("/api/alipay/query-order", get(alipay_query_order))
         .route("/api/alipay/notify", post(alipay_notify))
         .route("/api/alipay/check-membership", get(alipay_check_membership))
         .route("/api/admin/use-redeem-code", post(admin_use_redeem_code))
-        .route("/api/admin/create-redeem-code", post(admin_create_redeem_code))
+        .route(
+            "/api/admin/create-redeem-code",
+            post(admin_create_redeem_code),
+        )
         // --- Protected Sync Routes ---
-        .route("/api/v1/sync/difference", get(sync_difference).post(routes::sync_polls::sync_get_difference_clean))
-        .route("/api/v1/sync/get_difference", post(routes::sync_polls::sync_get_difference_clean))
+        .route(
+            "/api/v1/sync/difference",
+            get(sync_difference).post(routes::sync_polls::sync_get_difference_clean),
+        )
+        .route(
+            "/api/v1/sync/get_difference",
+            post(routes::sync_polls::sync_get_difference_clean),
+        )
         // --- Protected Media CAS & Streaming Routes ---
         .route(
             "/api/v1/media/upload",
             post(routes::media::media_upload_direct)
                 .layer(axum::extract::DefaultBodyLimit::max(max_upload)),
         )
-        .route("/api/v1/media/upload/init", post(routes::media::media_upload_init_clean))
+        .route(
+            "/api/v1/media/upload/init",
+            post(routes::media::media_upload_init_clean),
+        )
         .route(
             "/api/v1/media/upload/{upload_id}/part/{part_index}",
             put(routes::media::media_upload_part_clean)
                 .post(routes::media::media_upload_part_clean)
                 .layer(axum::extract::DefaultBodyLimit::max(max_upload)),
         )
-        .route("/api/v1/media/upload/{upload_id}/status", get(routes::media::media_upload_status))
-        .route("/api/v1/media/upload/{upload_id}/complete", post(routes::media::media_upload_complete_clean))
-        .route("/api/v1/media/stream/{file_id}", get(routes::media::media_stream_clean))
-        .route("/api/v1/media/{file_id}", get(routes::media::media_stream_clean))
-        .route("/api/v1/media/{file_id}/meta", get(routes::media::media_metadata_get))
+        .route(
+            "/api/v1/media/upload/{upload_id}/status",
+            get(routes::media::media_upload_status),
+        )
+        .route(
+            "/api/v1/media/upload/{upload_id}/complete",
+            post(routes::media::media_upload_complete_clean),
+        )
+        .route(
+            "/api/v1/media/stream/{file_id}",
+            get(routes::media::media_stream_clean),
+        )
+        .route(
+            "/api/v1/media/{file_id}",
+            get(routes::media::media_stream_clean),
+        )
+        .route(
+            "/api/v1/media/{file_id}/meta",
+            get(routes::media::media_metadata_get),
+        )
         // --- Schema-First Platform Action Bus Routes ---
         .route("/api/v1/actions", get(routes::actions::handle_actions_list))
-        .route("/api/v1/actions/approvals/{gate_id}/approve", post(routes::actions::handle_action_gate_approve))
-        .route("/api/v1/actions/{action_name}", post(routes::actions::handle_action_post))
-        .route("/api/v1/actions/{action_name}/schema", get(routes::actions::handle_action_schema))
+        .route(
+            "/api/v1/actions/approvals/{gate_id}/approve",
+            post(routes::actions::handle_action_gate_approve),
+        )
+        .route(
+            "/api/v1/actions/{action_name}",
+            post(routes::actions::handle_action_post),
+        )
+        .route(
+            "/api/v1/actions/{action_name}/schema",
+            get(routes::actions::handle_action_schema),
+        )
         // --- Push Device Registration Routes ---
-        .route("/api/v1/devices/register_push", post(routes::devices::handle_register_push))
-        .route("/api/v1/devices/push", delete(routes::devices::handle_unregister_push))
+        .route(
+            "/api/v1/devices/register_push",
+            post(routes::devices::handle_register_push),
+        )
+        .route(
+            "/api/v1/devices/push",
+            delete(routes::devices::handle_unregister_push),
+        )
         // --- E2EE Prekey & Multi-Device Routes ---
         .route("/api/v1/e2ee/prekeys", post(routes::e2ee::publish_prekeys))
-        .route("/api/v1/e2ee/prekeys/count", get(routes::e2ee::prekey_count))
-        .route("/api/v1/e2ee/devices/{user_id}/prekeys", get(routes::e2ee::fetch_user_prekey_bundles))
-        .route("/api/v1/e2ee/prekeys/{user_id}", get(routes::e2ee::fetch_user_prekey_bundles))
-        .route("/api/v1/e2ee/devices/{device_id}", delete(routes::e2ee::revoke_device))
+        .route(
+            "/api/v1/e2ee/prekeys/count",
+            get(routes::e2ee::prekey_count),
+        )
+        .route(
+            "/api/v1/e2ee/devices/{user_id}/prekeys",
+            get(routes::e2ee::fetch_user_prekey_bundles),
+        )
+        .route(
+            "/api/v1/e2ee/prekeys/{user_id}",
+            get(routes::e2ee::fetch_user_prekey_bundles),
+        )
+        .route(
+            "/api/v1/e2ee/devices/{device_id}",
+            delete(routes::e2ee::revoke_device),
+        )
         // --- Zero-Knowledge User Vault E2EE Sync Routes ---
         .route(
             "/api/v1/user-vault/envelope",
@@ -1599,106 +1983,352 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
             get(routes::user_vault::device_sync_status),
         )
         // --- Send-As Peers Route ---
-        .route("/api/v1/chats/{chat_id}/send_as", get(routes::chat_extras::chat_send_as_list))
+        .route(
+            "/api/v1/chats/{chat_id}/send_as",
+            get(routes::chat_extras::chat_send_as_list),
+        )
         // --- Stickers, GIFs, Stories, Calls, Search & Wallet ---
-        .route("/api/v1/stickers/sets", get(routes::social::stickers_sets).post(routes::social::stickers_create_set))
-        .route("/api/v1/stickers/sets/{set_id}/install", post(routes::social::stickers_install))
+        .route(
+            "/api/v1/stickers/sets",
+            get(routes::social::stickers_sets).post(routes::social::stickers_create_set),
+        )
+        .route(
+            "/api/v1/stickers/sets/{set_id}/install",
+            post(routes::social::stickers_install),
+        )
         .route("/api/v1/gifs", post(routes::social::gifs_create))
         .route("/api/v1/gifs/search", get(routes::social::gifs_search))
-        .route("/api/v1/stories", get(routes::social::stories_list).post(routes::social::stories_create))
-        .route("/api/v1/stories/{story_id}/view", post(routes::social::stories_view))
-        .route("/api/v1/stories/{story_id}", delete(routes::social::stories_delete))
+        .route(
+            "/api/v1/stories",
+            get(routes::social::stories_list).post(routes::social::stories_create),
+        )
+        .route(
+            "/api/v1/stories/{story_id}/view",
+            post(routes::social::stories_view),
+        )
+        .route(
+            "/api/v1/stories/{story_id}",
+            delete(routes::social::stories_delete),
+        )
         .route("/api/v1/calls", get(routes::social::calls_list))
         .route("/api/v1/calls/invite", post(routes::social::calls_invite))
         .route("/api/v1/calls/signal", post(routes::social::calls_signal))
         .route("/api/v1/calls/accept", post(routes::social::calls_accept))
         .route("/api/v1/calls/decline", post(routes::social::calls_decline))
         .route("/api/v1/calls/hangup", post(routes::social::calls_hangup))
-        .route("/api/v1/calls/{call_id}/rate", post(routes::social::calls_rate))
-        .route("/api/v1/search", get(routes::analytics_wallet::search_unified))
-        .route("/api/v1/search/messages", get(routes::analytics_wallet::search_unified))
-        .route("/api/v1/wallet/balance", get(routes::analytics_wallet::wallet_balance))
-        .route("/api/v1/wallet/transactions", get(routes::analytics_wallet::wallet_transactions))
-        .route("/api/v1/wallet/topup", post(routes::analytics_wallet::wallet_topup))
-        .route("/api/v1/wallet/send_stars", post(routes::analytics_wallet::wallet_send_stars))
-        .route("/api/v1/wallet/gift", post(routes::analytics_wallet::wallet_send_stars))
-        .route("/api/v1/wallet/withdraw", post(routes::analytics_wallet::wallet_withdraw))
+        .route(
+            "/api/v1/calls/{call_id}/rate",
+            post(routes::social::calls_rate),
+        )
+        .route(
+            "/api/v1/search",
+            get(routes::analytics_wallet::search_unified),
+        )
+        .route(
+            "/api/v1/search/messages",
+            get(routes::analytics_wallet::search_unified),
+        )
+        .route(
+            "/api/v1/wallet/balance",
+            get(routes::analytics_wallet::wallet_balance),
+        )
+        .route(
+            "/api/v1/wallet/transactions",
+            get(routes::analytics_wallet::wallet_transactions),
+        )
+        .route(
+            "/api/v1/wallet/topup",
+            post(routes::analytics_wallet::wallet_topup),
+        )
+        .route(
+            "/api/v1/wallet/send_stars",
+            post(routes::analytics_wallet::wallet_send_stars),
+        )
+        .route(
+            "/api/v1/wallet/gift",
+            post(routes::analytics_wallet::wallet_send_stars),
+        )
+        .route(
+            "/api/v1/wallet/withdraw",
+            post(routes::analytics_wallet::wallet_withdraw),
+        )
         // --- Protected WebRTC Legacy Aliases ---
-        .route("/api/v1/webrtc/call/invite", post(routes::social::calls_invite))
-        .route("/api/v1/webrtc/call/signal", post(routes::social::calls_signal))
-        .route("/api/v1/webrtc/turn_credentials", get(routes::social::webrtc_turn_credentials_clean))
+        .route(
+            "/api/v1/webrtc/call/invite",
+            post(routes::social::calls_invite),
+        )
+        .route(
+            "/api/v1/webrtc/call/signal",
+            post(routes::social::calls_signal),
+        )
+        .route(
+            "/api/v1/webrtc/turn_credentials",
+            get(routes::social::webrtc_turn_credentials_clean),
+        )
         // --- Agent & Capability Routes ---
         .route("/api/v1/agent/runs", post(agent_runs))
         .route("/api/v1/agent/turn", post(agent_turn))
         .route("/api/v1/chats/{chat_id}/agent-runs", post(chats_agent_runs))
         // --- Unified Fabushi Agent Routes (canonical `/api/v1/fabushi/*` + `/api/v1/hermes/*` aliases) ---
         .route("/api/v1/fabushi/status", get(routes::hermes::hermes_status))
-        .route("/api/v1/fabushi/turns", post(routes::hermes::hermes_turns_create))
-        .route("/api/v1/fabushi/turns/{id}/events", get(routes::hermes::hermes_turn_events))
-        .route("/api/v1/fabushi/command", post(routes::hermes::hermes_command_run))
-        .route("/api/v1/fabushi/commands", get(routes::hermes::hermes_commands_list))
-        .route("/api/v1/fabushi/sessions", get(routes::hermes::hermes_sessions_list))
-        .route("/api/v1/fabushi/sessions/search", post(routes::hermes::hermes_sessions_search))
-        .route("/api/v1/fabushi/sessions/{id}", get(routes::hermes::hermes_session_get))
-        .route("/api/v1/fabushi/sessions/{id}/branch", post(routes::hermes::hermes_session_branch))
-        .route("/api/v1/fabushi/sessions/{id}/compress", post(routes::hermes::hermes_session_compress))
-        .route("/api/v1/fabushi/sessions/{id}/undo", post(routes::hermes::hermes_session_undo))
-        .route("/api/v1/fabushi/sessions/{id}/export", get(routes::hermes_opencode::session_export_get).post(routes::hermes::hermes_session_export))
-        .route("/api/v1/fabushi/memory", get(routes::hermes::hermes_memory_get).put(routes::hermes::hermes_memory_put))
-        .route("/api/v1/fabushi/memory/action", post(routes::hermes::hermes_memory_action))
-        .route("/api/v1/fabushi/soul", get(routes::hermes::hermes_soul_get).put(routes::hermes::hermes_soul_put))
-        .route("/api/v1/fabushi/honcho", get(routes::hermes::hermes_honcho_get).post(routes::hermes::hermes_honcho_post))
-        .route("/api/v1/fabushi/skills", get(routes::hermes::hermes_skills_list).post(routes::hermes::hermes_skills_create))
-        .route("/api/v1/fabushi/skills/{name}", get(routes::hermes::hermes_skill_get).patch(routes::hermes::hermes_skill_patch).delete(routes::hermes::hermes_skill_delete))
-        .route("/api/v1/fabushi/skills/{name}/approve", post(routes::hermes::hermes_skill_approve))
-        .route("/api/v1/fabushi/toolsets", get(routes::hermes::hermes_toolsets_get).put(routes::hermes::hermes_toolsets_put))
-        .route("/api/v1/fabushi/approvals", get(routes::hermes::hermes_approvals_list))
-        .route("/api/v1/fabushi/approvals/{id}/decide", post(routes::hermes::hermes_approval_decide))
-        .route("/api/v1/fabushi/cron", get(routes::hermes::hermes_cron_list).post(routes::hermes::hermes_cron_create))
-        .route("/api/v1/fabushi/cron/{id}", patch(routes::hermes::hermes_cron_patch).delete(routes::hermes::hermes_cron_delete))
-        .route("/api/v1/fabushi/cron/{id}/run", post(routes::hermes::hermes_cron_run))
-        .route("/api/v1/fabushi/heartbeat", get(routes::hermes::hermes_heartbeat_get).post(routes::hermes::hermes_heartbeat_post))
-        .route("/api/v1/fabushi/kanban/boards", get(routes::hermes::hermes_kanban_boards_list).post(routes::hermes::hermes_kanban_boards_create))
-        .route("/api/v1/fabushi/kanban/boards/{id}", get(routes::hermes::hermes_kanban_board_get))
-        .route("/api/v1/fabushi/kanban/cards", post(routes::hermes::hermes_kanban_cards_create))
-        .route("/api/v1/fabushi/kanban/cards/{id}", patch(routes::hermes::hermes_kanban_cards_patch).delete(routes::hermes::hermes_kanban_cards_delete))
-        .route("/api/v1/fabushi/providers", get(routes::hermes::hermes_providers_get).put(routes::hermes::hermes_providers_put))
-        .route("/api/v1/fabushi/magpie/state", get(routes::magpie_api::magpie_state_get))
-        .route("/api/v1/fabushi/magpie/providers", get(routes::magpie_api::magpie_providers_list).post(routes::magpie_api::magpie_providers_upsert).put(routes::magpie_api::magpie_providers_upsert))
-        .route("/api/v1/fabushi/magpie/providers/{id}", get(routes::magpie_api::magpie_provider_get).put(routes::magpie_api::magpie_provider_update).patch(routes::magpie_api::magpie_provider_update).delete(routes::magpie_api::magpie_provider_delete))
-        .route("/api/v1/fabushi/magpie/providers/{id}/probe", post(routes::magpie_api::magpie_provider_probe))
-        .route("/api/v1/fabushi/magpie/providers/{id}/refresh", post(routes::magpie_api::magpie_provider_refresh))
-        .route("/api/v1/fabushi/magpie/subscriptions", get(routes::magpie_api::magpie_subscriptions_get))
-        .route("/api/v1/fabushi/magpie/subscriptions/{id}/activate", post(routes::magpie_api::magpie_subscription_activate))
-        .route("/api/v1/fabushi/magpie/subscriptions/scan", post(routes::magpie_api::magpie_subscriptions_scan))
-        .route("/api/v1/fabushi/magpie/subscriptions/sync", post(routes::magpie_api::magpie_subscriptions_sync))
-        .route("/api/v1/fabushi/magpie/models/catalog", get(routes::magpie_api::magpie_models_catalog_get))
-        .route("/api/v1/fabushi/magpie/groups", get(routes::magpie_api::magpie_groups_get).post(routes::magpie_api::magpie_groups_upsert).put(routes::magpie_api::magpie_groups_upsert).delete(routes::magpie_api::magpie_groups_delete_query))
-        .route("/api/v1/fabushi/magpie/groups/{id}", delete(routes::magpie_api::magpie_group_delete_path))
-        .route("/api/v1/fabushi/magpie/masking", get(routes::magpie_api::magpie_masking_get).put(routes::magpie_api::magpie_masking_put).post(routes::magpie_api::magpie_masking_put))
-        .route("/api/v1/fabushi/magpie/masking/preview", post(routes::magpie_api::magpie_masking_preview))
-        .route("/api/v1/fabushi/magpie/import", post(routes::magpie_api::magpie_import))
-        .route("/api/v1/fabushi/usage", get(routes::hermes::hermes_usage_get))
-        .route("/api/v1/fabushi/rollback", post(routes::hermes::hermes_rollback_post))
-        .route("/api/v1/fabushi/terminal/processes", get(routes::hermes::hermes_terminal_processes_get))
-        .route("/api/v1/fabushi/talk/turn", post(routes::hermes::hermes_talk_turn))
+        .route(
+            "/api/v1/fabushi/turns",
+            post(routes::hermes::hermes_turns_create),
+        )
+        .route(
+            "/api/v1/fabushi/turns/{id}/events",
+            get(routes::hermes::hermes_turn_events),
+        )
+        .route(
+            "/api/v1/fabushi/command",
+            post(routes::hermes::hermes_command_run),
+        )
+        .route(
+            "/api/v1/fabushi/commands",
+            get(routes::hermes::hermes_commands_list),
+        )
+        .route(
+            "/api/v1/fabushi/sessions",
+            get(routes::hermes::hermes_sessions_list),
+        )
+        .route(
+            "/api/v1/fabushi/sessions/search",
+            post(routes::hermes::hermes_sessions_search),
+        )
+        .route(
+            "/api/v1/fabushi/sessions/{id}",
+            get(routes::hermes::hermes_session_get),
+        )
+        .route(
+            "/api/v1/fabushi/sessions/{id}/branch",
+            post(routes::hermes::hermes_session_branch),
+        )
+        .route(
+            "/api/v1/fabushi/sessions/{id}/compress",
+            post(routes::hermes::hermes_session_compress),
+        )
+        .route(
+            "/api/v1/fabushi/sessions/{id}/undo",
+            post(routes::hermes::hermes_session_undo),
+        )
+        .route(
+            "/api/v1/fabushi/sessions/{id}/export",
+            get(routes::hermes_opencode::session_export_get)
+                .post(routes::hermes::hermes_session_export),
+        )
+        .route(
+            "/api/v1/fabushi/memory",
+            get(routes::hermes::hermes_memory_get).put(routes::hermes::hermes_memory_put),
+        )
+        .route(
+            "/api/v1/fabushi/memory/action",
+            post(routes::hermes::hermes_memory_action),
+        )
+        .route(
+            "/api/v1/fabushi/soul",
+            get(routes::hermes::hermes_soul_get).put(routes::hermes::hermes_soul_put),
+        )
+        .route(
+            "/api/v1/fabushi/honcho",
+            get(routes::hermes::hermes_honcho_get).post(routes::hermes::hermes_honcho_post),
+        )
+        .route(
+            "/api/v1/fabushi/skills",
+            get(routes::hermes::hermes_skills_list).post(routes::hermes::hermes_skills_create),
+        )
+        .route(
+            "/api/v1/fabushi/skills/{name}",
+            get(routes::hermes::hermes_skill_get)
+                .patch(routes::hermes::hermes_skill_patch)
+                .delete(routes::hermes::hermes_skill_delete),
+        )
+        .route(
+            "/api/v1/fabushi/skills/{name}/approve",
+            post(routes::hermes::hermes_skill_approve),
+        )
+        .route(
+            "/api/v1/fabushi/toolsets",
+            get(routes::hermes::hermes_toolsets_get).put(routes::hermes::hermes_toolsets_put),
+        )
+        .route(
+            "/api/v1/fabushi/approvals",
+            get(routes::hermes::hermes_approvals_list),
+        )
+        .route(
+            "/api/v1/fabushi/approvals/{id}/decide",
+            post(routes::hermes::hermes_approval_decide),
+        )
+        .route(
+            "/api/v1/fabushi/cron",
+            get(routes::hermes::hermes_cron_list).post(routes::hermes::hermes_cron_create),
+        )
+        .route(
+            "/api/v1/fabushi/cron/{id}",
+            patch(routes::hermes::hermes_cron_patch).delete(routes::hermes::hermes_cron_delete),
+        )
+        .route(
+            "/api/v1/fabushi/cron/{id}/run",
+            post(routes::hermes::hermes_cron_run),
+        )
+        .route(
+            "/api/v1/fabushi/heartbeat",
+            get(routes::hermes::hermes_heartbeat_get).post(routes::hermes::hermes_heartbeat_post),
+        )
+        .route(
+            "/api/v1/fabushi/kanban/boards",
+            get(routes::hermes::hermes_kanban_boards_list)
+                .post(routes::hermes::hermes_kanban_boards_create),
+        )
+        .route(
+            "/api/v1/fabushi/kanban/boards/{id}",
+            get(routes::hermes::hermes_kanban_board_get),
+        )
+        .route(
+            "/api/v1/fabushi/kanban/cards",
+            post(routes::hermes::hermes_kanban_cards_create),
+        )
+        .route(
+            "/api/v1/fabushi/kanban/cards/{id}",
+            patch(routes::hermes::hermes_kanban_cards_patch)
+                .delete(routes::hermes::hermes_kanban_cards_delete),
+        )
+        .route(
+            "/api/v1/fabushi/providers",
+            get(routes::hermes::hermes_providers_get).put(routes::hermes::hermes_providers_put),
+        )
+        .route(
+            "/api/v1/fabushi/magpie/state",
+            get(routes::magpie_api::magpie_state_get),
+        )
+        .route(
+            "/api/v1/fabushi/magpie/providers",
+            get(routes::magpie_api::magpie_providers_list)
+                .post(routes::magpie_api::magpie_providers_upsert)
+                .put(routes::magpie_api::magpie_providers_upsert),
+        )
+        .route(
+            "/api/v1/fabushi/magpie/providers/{id}",
+            get(routes::magpie_api::magpie_provider_get)
+                .put(routes::magpie_api::magpie_provider_update)
+                .patch(routes::magpie_api::magpie_provider_update)
+                .delete(routes::magpie_api::magpie_provider_delete),
+        )
+        .route(
+            "/api/v1/fabushi/magpie/providers/{id}/probe",
+            post(routes::magpie_api::magpie_provider_probe),
+        )
+        .route(
+            "/api/v1/fabushi/magpie/providers/{id}/refresh",
+            post(routes::magpie_api::magpie_provider_refresh),
+        )
+        .route(
+            "/api/v1/fabushi/magpie/subscriptions",
+            get(routes::magpie_api::magpie_subscriptions_get),
+        )
+        .route(
+            "/api/v1/fabushi/magpie/subscriptions/{id}/activate",
+            post(routes::magpie_api::magpie_subscription_activate),
+        )
+        .route(
+            "/api/v1/fabushi/magpie/subscriptions/scan",
+            post(routes::magpie_api::magpie_subscriptions_scan),
+        )
+        .route(
+            "/api/v1/fabushi/magpie/subscriptions/sync",
+            post(routes::magpie_api::magpie_subscriptions_sync),
+        )
+        .route(
+            "/api/v1/fabushi/magpie/models/catalog",
+            get(routes::magpie_api::magpie_models_catalog_get),
+        )
+        .route(
+            "/api/v1/fabushi/magpie/groups",
+            get(routes::magpie_api::magpie_groups_get)
+                .post(routes::magpie_api::magpie_groups_upsert)
+                .put(routes::magpie_api::magpie_groups_upsert)
+                .delete(routes::magpie_api::magpie_groups_delete_query),
+        )
+        .route(
+            "/api/v1/fabushi/magpie/groups/{id}",
+            delete(routes::magpie_api::magpie_group_delete_path),
+        )
+        .route(
+            "/api/v1/fabushi/magpie/masking",
+            get(routes::magpie_api::magpie_masking_get)
+                .put(routes::magpie_api::magpie_masking_put)
+                .post(routes::magpie_api::magpie_masking_put),
+        )
+        .route(
+            "/api/v1/fabushi/magpie/masking/preview",
+            post(routes::magpie_api::magpie_masking_preview),
+        )
+        .route(
+            "/api/v1/fabushi/magpie/import",
+            post(routes::magpie_api::magpie_import),
+        )
+        .route(
+            "/api/v1/fabushi/usage",
+            get(routes::hermes::hermes_usage_get),
+        )
+        .route(
+            "/api/v1/fabushi/rollback",
+            post(routes::hermes::hermes_rollback_post),
+        )
+        .route(
+            "/api/v1/fabushi/terminal/processes",
+            get(routes::hermes::hermes_terminal_processes_get),
+        )
+        .route(
+            "/api/v1/fabushi/talk/turn",
+            post(routes::hermes::hermes_talk_turn),
+        )
         .route("/api/v1/fabushi/acp", post(routes::hermes::hermes_acp_rpc))
         // Legacy `/api/v1/{hermes,orca,magpie,openbot}/*` prefixes rewrite automatically onto
         // canonical `/api/v1/fabushi/*` via `attach_legacy_prefix_rewrite_fallback`.
-        .route("/v1/chat/completions", post(routes::hermes::openai_chat_completions))
+        .route(
+            "/v1/chat/completions",
+            post(routes::hermes::openai_chat_completions),
+        )
         .route("/v1/models", get(routes::hermes::openai_models_list))
-        .route("/api/v1/tasks", get(routes::acp::tasks_list).post(routes::acp::tasks_create))
-        .route("/api/v1/tasks/{task_id}/approve", post(routes::acp::tasks_approve))
-        .route("/api/v1/mcp/servers", get(routes::acp::mcp_servers_list).post(routes::acp::mcp_servers_register))
-        .route("/api/v1/mcp/servers/{server_id}", delete(routes::acp::mcp_servers_delete))
+        .route(
+            "/api/v1/tasks",
+            get(routes::acp::tasks_list).post(routes::acp::tasks_create),
+        )
+        .route(
+            "/api/v1/tasks/{task_id}/approve",
+            post(routes::acp::tasks_approve),
+        )
+        .route(
+            "/api/v1/mcp/servers",
+            get(routes::acp::mcp_servers_list).post(routes::acp::mcp_servers_register),
+        )
+        .route(
+            "/api/v1/mcp/servers/{server_id}",
+            delete(routes::acp::mcp_servers_delete),
+        )
         .route("/api/v1/mcp/tools", get(mcp_tools_list))
         .route("/api/v1/mcp/call", post(mcp_tool_call))
-        .route("/api/v1/mcp/permission/approve", post(mcp_permission_approve))
-        .route("/api/v1/computer/lease", post(routes::acp::computer_lease_acquire))
-        .route("/api/v1/computer/lease/acquire", post(routes::acp::computer_lease_acquire))
-        .route("/api/v1/computer/lease/emergency_takeover", post(routes::acp::computer_lease_emergency_takeover))
+        .route(
+            "/api/v1/mcp/permission/approve",
+            post(mcp_permission_approve),
+        )
+        .route(
+            "/api/v1/computer/lease",
+            post(routes::acp::computer_lease_acquire),
+        )
+        .route(
+            "/api/v1/computer/lease/acquire",
+            post(routes::acp::computer_lease_acquire),
+        )
+        .route(
+            "/api/v1/computer/lease/emergency_takeover",
+            post(routes::acp::computer_lease_emergency_takeover),
+        )
         .route("/api/v1/computer/action", post(computer_action_execute))
-        .route("/api/v1/talk/session", post(routes::acp::talk_session_create))
+        .route(
+            "/api/v1/talk/session",
+            post(routes::acp::talk_session_create),
+        )
         .route("/api/v1/talk/barge_in", post(talk_barge_in))
         .route("/api/v1/talk/audio", post(talk_audio_enqueue))
         // --- Remote Computers, Cloud Servers & Cloud Sandbox Control Plane ---
@@ -1832,10 +2462,7 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
             "/api/v1/bots/attach-menu",
             get(routes::bots_miniapps::bots_attach_menu),
         )
-        .route(
-            "/api/v1/bots/ws",
-            get(routes::bot_ws::bot_ws_upgrade),
-        )
+        .route("/api/v1/bots/ws", get(routes::bot_ws::bot_ws_upgrade))
         .route(
             "/api/v1/bots/inline-query",
             get(routes::creator_bot::bots_inline_query),
@@ -1981,7 +2608,10 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
             "/oauth/assets/oauth-ui.js",
             get(routes::mcp_oauth::oauth_ui_js_asset),
         )
-        .route("/oauth/authorize", get(routes::mcp_oauth::oauth_authorize_get))
+        .route(
+            "/oauth/authorize",
+            get(routes::mcp_oauth::oauth_authorize_get),
+        )
         .route(
             "/oauth/authorize/login",
             post(routes::mcp_oauth::oauth_authorize_login),
@@ -1996,7 +2626,10 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
         )
         .route("/oauth/token", post(routes::mcp_oauth::oauth_token))
         .route("/oauth/revoke", post(routes::mcp_oauth::oauth_revoke))
-        .route("/api/v1/mcp/grants", get(routes::mcp_oauth::mcp_grants_list))
+        .route(
+            "/api/v1/mcp/grants",
+            get(routes::mcp_oauth::mcp_grants_list),
+        )
         .route(
             "/api/v1/mcp/grants/{family_id}",
             axum::routing::delete(routes::mcp_oauth::mcp_grant_revoke),
@@ -2050,8 +2683,14 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
             post(routes::creations::creations_create)
                 .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024)),
         )
-        .route("/api/v1/creations/my", get(routes::creations::creations_list_my))
-        .route("/api/v1/creations/sync", get(routes::creations::creations_sync))
+        .route(
+            "/api/v1/creations/my",
+            get(routes::creations::creations_list_my),
+        )
+        .route(
+            "/api/v1/creations/sync",
+            get(routes::creations::creations_sync),
+        )
         .route(
             "/api/v1/creations/review-queue",
             get(routes::creations::creations_review_queue),
@@ -2085,9 +2724,18 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
         )
         // --- Public Catalog, Verticals, Recommendations, User States, Reviews & Leaderboards ---
         .route("/api/v1/catalog", get(routes::creations::catalog_search))
-        .route("/api/v1/catalog/books", get(routes::creations::catalog_books))
-        .route("/api/v1/catalog/music", get(routes::creations::catalog_music))
-        .route("/api/v1/catalog/games", get(routes::creations::catalog_games))
+        .route(
+            "/api/v1/catalog/books",
+            get(routes::creations::catalog_books),
+        )
+        .route(
+            "/api/v1/catalog/music",
+            get(routes::creations::catalog_music),
+        )
+        .route(
+            "/api/v1/catalog/games",
+            get(routes::creations::catalog_games),
+        )
         .route(
             "/api/v1/catalog/appstore",
             get(routes::creations::catalog_appstore),
@@ -2193,53 +2841,49 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
 
     let atproto_router = crate::atproto_bridge::router::build_atproto_router(state.clone());
 
-    routes::fabushi_harness::attach_legacy_prefix_rewrite_fallback(atproto_router.merge(main_router))
-        // --- Tower Middleware Stack ---
-        .layer(
-            CompressionLayer::new().gzip(true).compress_when(
+    routes::fabushi_harness::attach_legacy_prefix_rewrite_fallback(
+        atproto_router.merge(main_router),
+    )
+    // --- Tower Middleware Stack ---
+    .layer(CompressionLayer::new().gzip(true).compress_when(
+        tower_http::compression::predicate::Predicate::and(
+            tower_http::compression::DefaultPredicate::new(),
+            tower_http::compression::predicate::Predicate::and(
+                tower_http::compression::predicate::NotForContentType::new("text/event-stream"),
                 tower_http::compression::predicate::Predicate::and(
-                    tower_http::compression::DefaultPredicate::new(),
-                    tower_http::compression::predicate::Predicate::and(
-                        tower_http::compression::predicate::NotForContentType::new(
-                            "text/event-stream",
-                        ),
-                        tower_http::compression::predicate::Predicate::and(
-                            tower_http::compression::predicate::NotForContentType::new(
-                                "application/octet-stream",
-                            ),
-                            tower_http::compression::predicate::NotForContentType::new(
-                                "application/vnd.ipld.car",
-                            ),
-                        ),
+                    tower_http::compression::predicate::NotForContentType::new(
+                        "application/octet-stream",
+                    ),
+                    tower_http::compression::predicate::NotForContentType::new(
+                        "application/vnd.ipld.car",
                     ),
                 ),
             ),
-        )
-        .layer(
-            CorsLayer::permissive().expose_headers([
-                axum::http::HeaderName::from_static("mcp-protocol-version"),
-                axum::http::HeaderName::from_static("mcp-session-id"),
-                axum::http::header::WWW_AUTHENTICATE,
-                axum::http::HeaderName::from_static("atproto-repo-rev"),
-                axum::http::HeaderName::from_static("atproto-content-labelers"),
-                axum::http::HeaderName::from_static("dpop-nonce"),
-                axum::http::HeaderName::from_static("ratelimit-limit"),
-                axum::http::HeaderName::from_static("ratelimit-remaining"),
-                axum::http::HeaderName::from_static("ratelimit-reset"),
-                axum::http::HeaderName::from_static("deprecation"),
-                axum::http::HeaderName::from_static("x-fabushi-canonical-prefix"),
-                axum::http::header::RETRY_AFTER,
-                axum::http::header::CONTENT_DISPOSITION,
-            ]),
-        )
-        .layer(axum::middleware::from_fn(
-            routes::legacy_prefix_deprecation_middleware,
-        ))
-        .layer(TraceLayer::new_for_http())
-        .layer(axum::middleware::from_fn_with_state(
-            state,
-            http_metrics_and_rate_limit_middleware,
-        ))
+        ),
+    ))
+    .layer(CorsLayer::permissive().expose_headers([
+        axum::http::HeaderName::from_static("mcp-protocol-version"),
+        axum::http::HeaderName::from_static("mcp-session-id"),
+        axum::http::header::WWW_AUTHENTICATE,
+        axum::http::HeaderName::from_static("atproto-repo-rev"),
+        axum::http::HeaderName::from_static("atproto-content-labelers"),
+        axum::http::HeaderName::from_static("dpop-nonce"),
+        axum::http::HeaderName::from_static("ratelimit-limit"),
+        axum::http::HeaderName::from_static("ratelimit-remaining"),
+        axum::http::HeaderName::from_static("ratelimit-reset"),
+        axum::http::HeaderName::from_static("deprecation"),
+        axum::http::HeaderName::from_static("x-fabushi-canonical-prefix"),
+        axum::http::header::RETRY_AFTER,
+        axum::http::header::CONTENT_DISPOSITION,
+    ]))
+    .layer(axum::middleware::from_fn(
+        routes::legacy_prefix_deprecation_middleware,
+    ))
+    .layer(TraceLayer::new_for_http())
+    .layer(axum::middleware::from_fn_with_state(
+        state,
+        http_metrics_and_rate_limit_middleware,
+    ))
 }
 
 // ============================================================================
@@ -2249,9 +2893,7 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
 fn is_trusted_proxy_peer(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
-        std::net::IpAddr::V6(v6) => {
-            v6.is_loopback() || ((v6.segments()[0] & 0xfe00) == 0xfc00)
-        }
+        std::net::IpAddr::V6(v6) => v6.is_loopback() || ((v6.segments()[0] & 0xfe00) == 0xfc00),
     }
 }
 
@@ -2279,10 +2921,7 @@ fn extract_client_ip(req: &axum::http::Request<axum::body::Body>) -> String {
         {
             return ip.to_string();
         }
-        if let Some(xff) = headers
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-        {
+        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
             // Take the right-most untrusted client hop when behind a single trusted reverse proxy,
             // falling back to the left-most entry when all hops are internal.
             if let Some(hop) = xff
@@ -2290,7 +2929,11 @@ fn extract_client_ip(req: &axum::http::Request<axum::body::Body>) -> String {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .rev()
-                .find(|s| s.parse::<std::net::IpAddr>().map(|ip| !is_trusted_proxy_peer(ip)).unwrap_or(true))
+                .find(|s| {
+                    s.parse::<std::net::IpAddr>()
+                        .map(|ip| !is_trusted_proxy_peer(ip))
+                        .unwrap_or(true)
+                })
                 .or_else(|| xff.split(',').map(str::trim).find(|s| !s.is_empty()))
             {
                 return hop.to_string();
@@ -2522,7 +3165,9 @@ fn resolve_register_auth(
             if pw.len() < min_v1_password_chars {
                 return Err((
                     StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": "invalid_password", "message": "密码至少需要 8 位字符" })),
+                    Json(
+                        json!({ "error": "invalid_password", "message": "密码至少需要 8 位字符" }),
+                    ),
                 )
                     .into_response());
             }
@@ -2803,14 +3448,22 @@ async fn auth_login(State(state): State<Arc<AppState>>, Json(req): Json<LoginReq
     }
 
     // 1. Check authoritative SQLite user store first (supports username or email & multi-node login)
-    match state.db.get_user_split_key_auth_by_identifier(&req.username) {
+    match state
+        .db
+        .get_user_split_key_auth_by_identifier(&req.username)
+    {
         Ok(Some(db_user)) => {
             let verify_pair: Option<(String, String)> = if db_user.auth_version == 2 {
                 req.auth_verifier_b64
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .and_then(|v| db_user.password_hash.as_deref().map(|h| (v.to_string(), h.to_string())))
+                    .and_then(|v| {
+                        db_user
+                            .password_hash
+                            .as_deref()
+                            .map(|h| (v.to_string(), h.to_string()))
+                    })
             } else if !req.password.is_empty() {
                 db_user
                     .password_hash
@@ -2833,7 +3486,11 @@ async fn auth_login(State(state): State<Arc<AppState>>, Json(req): Json<LoginReq
                     if tfa.has_password {
                         let challenge_token = format!("tfa_{}", Uuid::new_v4().simple());
                         let exp = Utc::now().timestamp_millis() + 600_000;
-                        let _ = state.db.create_two_factor_challenge(&challenge_token, db_user.user_id, exp);
+                        let _ = state.db.create_two_factor_challenge(
+                            &challenge_token,
+                            db_user.user_id,
+                            exp,
+                        );
                         return (
                             StatusCode::OK,
                             Json(json!({
@@ -2846,7 +3503,10 @@ async fn auth_login(State(state): State<Arc<AppState>>, Json(req): Json<LoginReq
                             .into_response();
                     }
                 }
-                let username = db_user.username.clone().unwrap_or_else(|| req.username.clone());
+                let username = db_user
+                    .username
+                    .clone()
+                    .unwrap_or_else(|| req.username.clone());
                 match state.session_store.issue_session(
                     db_user.user_id.raw(),
                     &req.device_name,
@@ -2856,8 +3516,9 @@ async fn auth_login(State(state): State<Arc<AppState>>, Json(req): Json<LoginReq
                     30 * 24 * 3600,
                 ) {
                     Ok((sess_rec, raw_token)) => {
-                        let expires_at = chrono::DateTime::from_timestamp_millis(sess_rec.expires_at_ms)
-                            .unwrap_or_else(Utc::now);
+                        let expires_at =
+                            chrono::DateTime::from_timestamp_millis(sess_rec.expires_at_ms)
+                                .unwrap_or_else(Utc::now);
                         let atp_link =
                             crate::atproto_bridge::identity::ensure_human_atproto_identity(
                                 &state,
@@ -2944,7 +3605,10 @@ async fn auth_login(State(state): State<Arc<AppState>>, Json(req): Json<LoginReq
                     state.session_manager.revoke_session(&session.session_id);
                     let challenge_token = format!("tfa_{}", Uuid::new_v4().simple());
                     let exp = Utc::now().timestamp_millis() + 600_000;
-                    let _ = state.db.create_two_factor_challenge(&challenge_token, user.user_id, exp);
+                    let _ =
+                        state
+                            .db
+                            .create_two_factor_challenge(&challenge_token, user.user_id, exp);
                     return (
                         StatusCode::OK,
                         Json(json!({
@@ -3113,7 +3777,11 @@ async fn auth_email_send_code(
     Json(req): Json<SendEmailCodeRequest>,
 ) -> Response {
     let email_clean = req.email.trim().to_lowercase();
-    if email_clean.len() < 3 || email_clean.len() > 254 || !email_clean.contains('@') || !email_clean.contains('.') {
+    if email_clean.len() < 3
+        || email_clean.len() > 254
+        || !email_clean.contains('@')
+        || !email_clean.contains('.')
+    {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "invalid_email", "message": "请输入有效邮箱地址" })),
@@ -3121,8 +3789,15 @@ async fn auth_email_send_code(
             .into_response();
     }
 
-    if state.session_manager.get_user_by_email(&email_clean).is_some()
-        || state.db.get_user_by_email(&email_clean).map(|u| u.is_some()).unwrap_or(false)
+    if state
+        .session_manager
+        .get_user_by_email(&email_clean)
+        .is_some()
+        || state
+            .db
+            .get_user_by_email(&email_clean)
+            .map(|u| u.is_some())
+            .unwrap_or(false)
     {
         return (
             StatusCode::CONFLICT,
@@ -3191,7 +3866,10 @@ async fn auth_email_send_code(
 
     let expose_debug_otp = state.config.should_expose_debug_otp();
     if expose_debug_otp {
-        tracing::info!("Sent email registration code to {} (debug OTP enabled)", email_clean);
+        tracing::info!(
+            "Sent email registration code to {} (debug OTP enabled)",
+            email_clean
+        );
     } else {
         tracing::info!("Sent email registration code to {}", email_clean);
     }
@@ -3287,7 +3965,8 @@ async fn auth_email_register(
             .into_response();
     }
 
-    let mut code_valid = crate::auth::session_manager::verify_verification_code(code_clean, &challenge.code_hash);
+    let mut code_valid =
+        crate::auth::session_manager::verify_verification_code(code_clean, &challenge.code_hash);
     if !code_valid && is_cloud_bridge_enabled(&state) && !is_synthetic_test_email(&email_clean) {
         let gateway_base = std::env::var("FABUSHI_CLOUD_GATEWAY_URL")
             .unwrap_or_else(|_| "https://api.ombhrum.com".to_string());
@@ -3311,7 +3990,9 @@ async fn auth_email_register(
     }
 
     if !code_valid {
-        let _ = state.db.decrement_email_challenge_attempts(&challenge.challenge_id);
+        let _ = state
+            .db
+            .decrement_email_challenge_attempts(&challenge.challenge_id);
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "invalid_code", "message": "验证码不正确" })),
@@ -3460,7 +4141,11 @@ fn persist_alipay_user_and_session(
     alipay_user_id: &str,
     nickname: &str,
     device_name: &str,
-) -> (crate::auth::session_manager::UserRecord, SessionToken, String) {
+) -> (
+    crate::auth::session_manager::UserRecord,
+    SessionToken,
+    String,
+) {
     if let Ok(Some(existing_db_user)) = state.db.get_user_by_alipay_id(alipay_user_id) {
         let created_at = chrono::DateTime::from_timestamp_millis(existing_db_user.created_at_ms)
             .unwrap_or_else(Utc::now);
@@ -3479,12 +4164,10 @@ fn persist_alipay_user_and_session(
             .restore_alipay_user(alipay_user_id, restored);
     }
 
-    let (user, session, token) = state.session_manager.login_or_register_alipay(
-        alipay_user_id,
-        nickname,
-        None,
-        device_name,
-    );
+    let (user, session, token) =
+        state
+            .session_manager
+            .login_or_register_alipay(alipay_user_id, nickname, None, device_name);
 
     let now_ms = Utc::now().timestamp_millis();
     let db_user = crate::db::schema::UserRecord {
@@ -3519,9 +4202,14 @@ fn persist_alipay_user_and_session(
         1,
         30 * 24 * 3600,
     ) {
-        let created_at = chrono::DateTime::from_timestamp_millis(rec.created_at_ms).unwrap_or_else(Utc::now);
-        let expires_at = chrono::DateTime::from_timestamp_millis(rec.expires_at_ms).unwrap_or_else(Utc::now);
-        let secret = persistent_token.split_once('.').map(|(_, s)| s).unwrap_or("");
+        let created_at =
+            chrono::DateTime::from_timestamp_millis(rec.created_at_ms).unwrap_or_else(Utc::now);
+        let expires_at =
+            chrono::DateTime::from_timestamp_millis(rec.expires_at_ms).unwrap_or_else(Utc::now);
+        let secret = persistent_token
+            .split_once('.')
+            .map(|(_, s)| s)
+            .unwrap_or("");
         let tok = SessionToken::new_with_hash(
             rec.session_id,
             user.user_id,
@@ -3536,13 +4224,18 @@ fn persist_alipay_user_and_session(
     (user, session, token)
 }
 
-async fn start_upstream_canonical_alipay_oauth(state: &AppState) -> Option<(String, String, String)> {
+async fn start_upstream_canonical_alipay_oauth(
+    state: &AppState,
+) -> Option<(String, String, String)> {
     if !is_cloud_bridge_enabled(state) {
         return None;
     }
     let gateway_base = std::env::var("FABUSHI_CLOUD_GATEWAY_URL")
         .unwrap_or_else(|_| "https://api.ombhrum.com".to_string());
-    let start_url = format!("{}/api/auth/oauth/start", gateway_base.trim_end_matches('/'));
+    let start_url = format!(
+        "{}/api/auth/oauth/start",
+        gateway_base.trim_end_matches('/')
+    );
     let payload = json!({
         "provider": "alipay",
         "platform": "macos",
@@ -3587,7 +4280,10 @@ async fn poll_upstream_canonical_alipay_oauth(
         return None;
     }
     let val: Value = serde_json::from_str(&body_str).ok()?;
-    let status = val.get("status").and_then(|v| v.as_str()).unwrap_or_default();
+    let status = val
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
     if status != "completed" && status != "complete" {
         return None;
     }
@@ -3597,15 +4293,18 @@ async fn poll_upstream_canonical_alipay_oauth(
         .or_else(|| val.get("user"));
     let alipay_uid = user_obj
         .and_then(|u| {
-            u.get("alipayUserId")
-                .or_else(|| u.get("id"))
-                .and_then(|v| {
-                    v.as_str()
-                        .map(str::to_string)
-                        .or_else(|| v.as_u64().map(|n| n.to_string()))
-                })
+            u.get("alipayUserId").or_else(|| u.get("id")).and_then(|v| {
+                v.as_str()
+                    .map(str::to_string)
+                    .or_else(|| v.as_u64().map(|n| n.to_string()))
+            })
         })
-        .unwrap_or_else(|| format!("alipay_{}", &upstream_attempt_id[..upstream_attempt_id.len().min(12)]));
+        .unwrap_or_else(|| {
+            format!(
+                "alipay_{}",
+                &upstream_attempt_id[..upstream_attempt_id.len().min(12)]
+            )
+        });
     let nickname = user_obj
         .and_then(|u| {
             u.get("alipayNickname")
@@ -3705,11 +4404,7 @@ async fn auth_alipay_poll(
     let now_ms = Utc::now().timestamp_millis();
     if attempt.expires_at_ms <= now_ms && attempt.status == "pending" {
         let _ = state.db.update_oauth_attempt_status(&attempt_id, "expired");
-        return (
-            StatusCode::OK,
-            Json(json!({ "status": "expired" })),
-        )
-            .into_response();
+        return (StatusCode::OK, Json(json!({ "status": "expired" }))).into_response();
     }
 
     if attempt.status == "pending" {
@@ -3746,11 +4441,7 @@ async fn auth_alipay_poll(
     }
 
     if attempt.status != "completed" {
-        return (
-            StatusCode::OK,
-            Json(json!({ "status": attempt.status })),
-        )
-            .into_response();
+        return (StatusCode::OK, Json(json!({ "status": attempt.status }))).into_response();
     }
 
     match state.db.claim_oauth_attempt_session(&attempt_id, now_ms) {
@@ -3812,7 +4503,11 @@ async fn resolve_alipay_identity_from_auth_code(
 ) -> (String, String) {
     let default_uid = format!(
         "alipay_{}",
-        if auth_code.is_empty() { "default" } else { auth_code }
+        if auth_code.is_empty() {
+            "default"
+        } else {
+            auth_code
+        }
     );
     let default_nick = "支付宝用户".to_string();
 
@@ -3831,8 +4526,7 @@ async fn resolve_alipay_identity_from_auth_code(
         gateway_base.trim_end_matches('/')
     );
     let payload = json!({ "authCode": auth_code });
-    if let Some((_status, body_str)) =
-        curl_http_request("POST", &sdk_url, Some(&payload), 6).await
+    if let Some((_status, body_str)) = curl_http_request("POST", &sdk_url, Some(&payload), 6).await
     {
         if let Ok(val) = serde_json::from_str::<Value>(&body_str) {
             let uid = val
@@ -3913,12 +4607,8 @@ async fn auth_alipay_callback(
     let (alipay_user_id, nickname) =
         resolve_alipay_identity_from_auth_code(&state, &auth_code).await;
 
-    let (user, session, token) = persist_alipay_user_and_session(
-        &state,
-        &alipay_user_id,
-        &nickname,
-        "Alipay OAuth",
-    );
+    let (user, session, token) =
+        persist_alipay_user_and_session(&state, &alipay_user_id, &nickname, "Alipay OAuth");
 
     let session_json = json!({
         "user_id": user.user_id.raw(),
@@ -3996,15 +4686,13 @@ async fn auth_alipay_simulate_scan(
             .into_response();
     }
 
-    let alipay_user_id = req.mock_alipay_user_id.unwrap_or_else(|| "mock_alipay_user_1001".into());
+    let alipay_user_id = req
+        .mock_alipay_user_id
+        .unwrap_or_else(|| "mock_alipay_user_1001".into());
     let nickname = req.mock_nickname.unwrap_or_else(|| "支付宝测试用户".into());
 
-    let (user, session, token) = persist_alipay_user_and_session(
-        &state,
-        &alipay_user_id,
-        &nickname,
-        "GPUI Desktop Client",
-    );
+    let (user, session, token) =
+        persist_alipay_user_and_session(&state, &alipay_user_id, &nickname, "GPUI Desktop Client");
 
     let session_json = json!({
         "user_id": user.user_id.raw(),
@@ -4015,7 +4703,9 @@ async fn auth_alipay_simulate_scan(
         "expires_at": session.expires_at
     });
 
-    let _ = state.db.complete_oauth_attempt(&req.attempt_id, &session_json.to_string());
+    let _ = state
+        .db
+        .complete_oauth_attempt(&req.attempt_id, &session_json.to_string());
 
     (
         StatusCode::OK,
@@ -4109,7 +4799,9 @@ async fn auth_alipay_cli_session(
 
     let now_ms = Utc::now().timestamp_millis();
     if attempt.expires_at_ms <= now_ms && attempt.status == "pending" {
-        let _ = state.db.update_oauth_attempt_status(&attempt.attempt_id, "expired");
+        let _ = state
+            .db
+            .update_oauth_attempt_status(&attempt.attempt_id, "expired");
         return (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "登录状态已过期，请重新发起登录" })),
@@ -4247,12 +4939,8 @@ async fn auth_alipay_direct_login(
             .into_response();
     };
 
-    let (user, session, token) = persist_alipay_user_and_session(
-        &state,
-        &resolved_uid,
-        &resolved_nick,
-        &req.device_name,
-    );
+    let (user, session, token) =
+        persist_alipay_user_and_session(&state, &resolved_uid, &resolved_nick, &req.device_name);
 
     (
         StatusCode::OK,
@@ -4301,21 +4989,16 @@ async fn auth_alipay_register(
     } else {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "missing_alipay_user_id", "message": "缺少支付宝用户ID或授权码" })),
+            Json(
+                json!({ "error": "missing_alipay_user_id", "message": "缺少支付宝用户ID或授权码" }),
+            ),
         )
             .into_response();
     };
-    let nick = req
-        .nickname
-        .or(req.username)
-        .unwrap_or(default_nick);
+    let nick = req.nickname.or(req.username).unwrap_or(default_nick);
 
-    let (user, session, token) = persist_alipay_user_and_session(
-        &state,
-        &alipay_uid,
-        &nick,
-        &req.device_name,
-    );
+    let (user, session, token) =
+        persist_alipay_user_and_session(&state, &alipay_uid, &nick, &req.device_name);
 
     (
         StatusCode::CREATED,
@@ -4425,8 +5108,9 @@ pub(crate) fn ensure_creator_studio_bot(db: &crate::db::ServerDatabase) -> UserI
     let description = "在消息聊天中创作图书、音乐、游戏与应用并保存到云端，支持提交审核上架、撤回、下架与公开作品推荐。";
     let about = "Official Creative Hub & Public Recommendation Bot (@CreatorStudioBot).";
     let persona = "You are Creator Studio, an official assistant helping users author and publish cloud Books, Music, Games, and Apps directly via chat.";
-    let commands_json = serde_json::to_string(&crate::routes::creator_bot::creator_studio_commands())
-        .unwrap_or_else(|_| "[]".to_string());
+    let commands_json =
+        serde_json::to_string(&crate::routes::creator_bot::creator_studio_commands())
+            .unwrap_or_else(|_| "[]".to_string());
     let bot_token = crate::routes::creator_bot::CREATOR_STUDIO_BOT_TOKEN;
 
     let _ = db.pool().with_transaction(|tx| {
@@ -4506,7 +5190,8 @@ pub(crate) fn hydrate_all_fabushi_bots(
             if rec.bot_user_id != crate::db::miniapp_store::BOTFATHER_USER_ID as i64
                 && !rec.is_standard_bot
             {
-                let _ = crate::routes::bots_miniapps::provision_fabushi_bot_with_host(db, host, rec);
+                let _ =
+                    crate::routes::bots_miniapps::provision_fabushi_bot_with_host(db, host, rec);
             }
         }
     }
@@ -4564,9 +5249,8 @@ impl gpui_telegram_agent::hermes::toolsets::FabushiTeammateHandler for ServerFab
             }
         });
 
-        let handoff_prompt = format!(
-            "[Teammate Handshake from @{from_agent_id} ({caller_name})]\n{message}"
-        );
+        let handoff_prompt =
+            format!("[Teammate Handshake from @{from_agent_id} ({caller_name})]\n{message}");
         if let Some(cid) = target_cid {
             if let Ok(Some(chat)) = self.db.get_chat(ChatId(cid)) {
                 if chat.chat_type != 0 && chat.chat_type != 4 {
@@ -4697,8 +5381,7 @@ impl gpui_telegram_agent::hermes::toolsets::FabushiTeammateHandler for ServerFab
         } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let target_clone = Arc::clone(&target);
             handle.spawn(async move {
-                let mut req =
-                    gpui_telegram_agent::hermes::HermesTurnRequest::new(&handoff_prompt);
+                let mut req = gpui_telegram_agent::hermes::HermesTurnRequest::new(&handoff_prompt);
                 req.source = "teammate_handoff".to_string();
                 let _ = target_clone.hermes().run_turn(req).await;
             });
@@ -4981,7 +5664,11 @@ pub(crate) fn text_has_at_mention_label(text: &str, label: &str) -> bool {
             k < at_idx
                 && k > 0
                 && bytes[k - 1] == b'/'
-                && (k == 1 || text_lower[..k - 1].chars().last().is_some_and(char::is_whitespace))
+                && (k == 1
+                    || text_lower[..k - 1]
+                        .chars()
+                        .last()
+                        .is_some_and(char::is_whitespace))
         };
         let prev_ident = at_idx > 0
             && !prev_is_slash_cmd
@@ -5119,9 +5806,7 @@ pub(crate) fn detect_target_bots_with_addressing(
                 if is_standard {
                     continue;
                 }
-                if is_group_or_channel
-                    && buid.0 == crate::db::miniapp_store::BOTFATHER_USER_ID
-                {
+                if is_group_or_channel && buid.0 == crate::db::miniapp_store::BOTFATHER_USER_ID {
                     continue;
                 }
                 push_unique(&mut explicit_targets, buid);
@@ -5158,7 +5843,8 @@ pub(crate) fn detect_target_bots_with_addressing(
                 i.agent_id.eq_ignore_ascii_case(token)
                     || (!settings.username.trim().is_empty()
                         && settings.username.trim().eq_ignore_ascii_case(token))
-                    || (!prof.name.trim().is_empty() && prof.name.trim().eq_ignore_ascii_case(token))
+                    || (!prof.name.trim().is_empty()
+                        && prof.name.trim().eq_ignore_ascii_case(token))
             });
             if matches_user || matches_reg || matches_inst {
                 push_unique(&mut explicit_targets, buid);
@@ -5231,9 +5917,7 @@ pub(crate) fn detect_target_bots_with_addressing(
                 if is_standard {
                     return false;
                 }
-                if is_group_or_channel
-                    && buid.0 == crate::db::miniapp_store::BOTFATHER_USER_ID
-                {
+                if is_group_or_channel && buid.0 == crate::db::miniapp_store::BOTFATHER_USER_ID {
                     return false;
                 }
                 true
@@ -5293,7 +5977,11 @@ pub(crate) fn detect_target_bots_with_addressing(
                     recency,
                 )
             } else {
-                (None, gpui_telegram_agent::DEFAULT_MAX_LOOP_HOPS, HashMap::new())
+                (
+                    None,
+                    gpui_telegram_agent::DEFAULT_MAX_LOOP_HOPS,
+                    HashMap::new(),
+                )
             }
         };
 
@@ -5330,34 +6018,62 @@ pub(crate) fn detect_target_bots_with_addressing(
                 let agent_id = inst
                     .as_ref()
                     .map(|i| i.agent_id.clone())
-                    .or_else(|| reg.as_ref().map(|b| b.agent_id.clone()).filter(|s| !s.trim().is_empty()))
+                    .or_else(|| {
+                        reg.as_ref()
+                            .map(|b| b.agent_id.clone())
+                            .filter(|s| !s.trim().is_empty())
+                    })
                     .unwrap_or_else(|| format!("bot_{}", buid.0));
                 let name = profile
                     .as_ref()
                     .map(|p| p.name.clone())
                     .filter(|s| !s.trim().is_empty())
-                    .or_else(|| reg.as_ref().map(|b| b.display_name.clone()).filter(|s| !s.trim().is_empty()))
-                    .or_else(|| user.as_ref().map(|u| u.first_name.clone()).filter(|s| !s.trim().is_empty()))
+                    .or_else(|| {
+                        reg.as_ref()
+                            .map(|b| b.display_name.clone())
+                            .filter(|s| !s.trim().is_empty())
+                    })
+                    .or_else(|| {
+                        user.as_ref()
+                            .map(|u| u.first_name.clone())
+                            .filter(|s| !s.trim().is_empty())
+                    })
                     .unwrap_or_else(|| agent_id.clone());
                 let username = settings
                     .as_ref()
                     .map(|s| s.username.clone())
                     .filter(|s| !s.trim().is_empty())
-                    .or_else(|| reg.as_ref().map(|b| b.username.clone()).filter(|s| !s.trim().is_empty()))
+                    .or_else(|| {
+                        reg.as_ref()
+                            .map(|b| b.username.clone())
+                            .filter(|s| !s.trim().is_empty())
+                    })
                     .or_else(|| user.as_ref().and_then(|u| u.username.clone()))
                     .unwrap_or_default();
                 let role = profile
                     .as_ref()
                     .map(|p| p.title.clone())
                     .filter(|s| !s.trim().is_empty())
-                    .or_else(|| reg.as_ref().map(|b| b.about.clone()).filter(|s| !s.trim().is_empty()))
+                    .or_else(|| {
+                        reg.as_ref()
+                            .map(|b| b.about.clone())
+                            .filter(|s| !s.trim().is_empty())
+                    })
                     .unwrap_or_default();
                 let description = profile
                     .as_ref()
                     .map(|p| p.description.clone())
                     .filter(|s| !s.trim().is_empty())
-                    .or_else(|| reg.as_ref().map(|b| b.description.clone()).filter(|s| !s.trim().is_empty()))
-                    .or_else(|| reg.as_ref().map(|b| b.ai_persona.clone()).filter(|s| !s.trim().is_empty()))
+                    .or_else(|| {
+                        reg.as_ref()
+                            .map(|b| b.description.clone())
+                            .filter(|s| !s.trim().is_empty())
+                    })
+                    .or_else(|| {
+                        reg.as_ref()
+                            .map(|b| b.ai_persona.clone())
+                            .filter(|s| !s.trim().is_empty())
+                    })
                     .or_else(|| user.as_ref().and_then(|u| u.bio.clone()))
                     .unwrap_or_default();
 
@@ -5404,10 +6120,7 @@ pub(crate) fn detect_target_bots_with_addressing(
             );
             if decision.should_wake && !decision.wake_bot_user_ids.is_empty() {
                 if decision.reason == gpui_telegram_agent::GroupWakeReason::PrimaryFallback {
-                    let top_had_signal = decision
-                        .scores
-                        .first()
-                        .is_some_and(|s| s.score > 0.0);
+                    let top_had_signal = decision.scores.first().is_some_and(|s| s.score > 0.0);
                     if !top_had_signal {
                         if let Some(lead_uid) = persisted_lead_bot {
                             return vec![(lead_uid, false)];
@@ -5571,7 +6284,12 @@ pub(crate) fn resolve_floor_speaker_display_name(state: &AppState, raw: &str) ->
                 if !fn_trim.is_empty() {
                     return fn_trim.to_string();
                 }
-                if let Some(un) = u.username.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(un) = u
+                    .username
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
                     return un.to_string();
                 }
             }
@@ -5660,7 +6378,13 @@ impl FencedFloorReleaseGuard {
                 .get(&self.chat_id)
                 .map(|r| r.loop_budget.current_hop())
                 .unwrap_or(0);
-            broadcast_agent_floor_changed(&self.state, self.chat_id, next_speaker, queued_cnt, hops);
+            broadcast_agent_floor_changed(
+                &self.state,
+                self.chat_id,
+                next_speaker,
+                queued_cnt,
+                hops,
+            );
         }
     }
 }
@@ -5868,16 +6592,18 @@ async fn dispatch_bot_turn_with_floor_and_budget(
         .flatten()
         .is_some_and(|c| c.chat_type != 0 && c.chat_type != 4);
     if !is_group_room {
-        Box::pin(crate::routes::bots_miniapps::handle_ai_bot_reply_with_options(
-            state,
-            chat_id,
-            sender_id,
-            bot_user_id,
-            text,
-            topic_id,
-            None,
-            is_explicitly_addressed,
-        ))
+        Box::pin(
+            crate::routes::bots_miniapps::handle_ai_bot_reply_with_options(
+                state,
+                chat_id,
+                sender_id,
+                bot_user_id,
+                text,
+                topic_id,
+                None,
+                is_explicitly_addressed,
+            ),
+        )
         .await;
         return;
     }
@@ -5922,16 +6648,18 @@ async fn dispatch_bot_turn_with_floor_and_budget(
         is_winding_down: grant.is_winding_down,
         remaining_hops,
     };
-    Box::pin(crate::routes::bots_miniapps::handle_ai_bot_reply_with_options(
-        state,
-        chat_id,
-        sender_id,
-        bot_user_id,
-        text,
-        topic_id,
-        Some(floor_fence),
-        is_explicitly_addressed,
-    ))
+    Box::pin(
+        crate::routes::bots_miniapps::handle_ai_bot_reply_with_options(
+            state,
+            chat_id,
+            sender_id,
+            bot_user_id,
+            text,
+            topic_id,
+            Some(floor_fence),
+            is_explicitly_addressed,
+        ),
+    )
     .await;
     floor_guard.release_now();
 }
@@ -6001,7 +6729,7 @@ pub(crate) fn ensure_user_welcome_bot(
             peer_type: 1,
             title: "Telegram Official Bot".to_string(),
             username: None,
-            about: Some("Official Telegram Desktop Welcome & AI Assistant Bot".to_string()),
+            about: Some("Official Fabushi Welcome & AI Assistant Bot".to_string()),
             creator_id: bot_id,
             is_forum: false,
             flags: 0,
@@ -6020,46 +6748,52 @@ pub(crate) fn ensure_user_welcome_bot(
         if let Err(e) = state.db.create_chat(&chat) {
             tracing::warn!("Failed to create welcome chat {}: {}", welcome_chat_id.0, e);
         }
-        let _ = state.db.add_chat_member(&crate::db::schema::ChatMemberRecord {
-            chat_id: welcome_chat_id,
-            user_id: bot_id,
-            role: "creator".into(),
-            permissions_bitmask: 0xFFFF,
-            admin_title: Some("Official Bot".into()),
-            admin_rights: 0xFFFFFFFF,
-            banned_rights: 0,
-            until_date_ms: None,
-            joined_at_ms: now_ms,
-            invited_by: None,
-            updated_at_ms: now_ms,
-        });
-        let _ = state.db.add_chat_member(&crate::db::schema::ChatMemberRecord {
-            chat_id: welcome_chat_id,
-            user_id,
-            role: "member".into(),
-            permissions_bitmask: 0xFFFF,
-            admin_title: None,
-            admin_rights: 0,
-            banned_rights: 0,
-            until_date_ms: None,
-            joined_at_ms: now_ms,
-            invited_by: Some(bot_id),
-            updated_at_ms: now_ms,
-        });
+        let _ = state
+            .db
+            .add_chat_member(&crate::db::schema::ChatMemberRecord {
+                chat_id: welcome_chat_id,
+                user_id: bot_id,
+                role: "creator".into(),
+                permissions_bitmask: 0xFFFF,
+                admin_title: Some("Official Bot".into()),
+                admin_rights: 0xFFFFFFFF,
+                banned_rights: 0,
+                until_date_ms: None,
+                joined_at_ms: now_ms,
+                invited_by: None,
+                updated_at_ms: now_ms,
+            });
+        let _ = state
+            .db
+            .add_chat_member(&crate::db::schema::ChatMemberRecord {
+                chat_id: welcome_chat_id,
+                user_id,
+                role: "member".into(),
+                permissions_bitmask: 0xFFFF,
+                admin_title: None,
+                admin_rights: 0,
+                banned_rights: 0,
+                until_date_ms: None,
+                joined_at_ms: now_ms,
+                invited_by: Some(bot_id),
+                updated_at_ms: now_ms,
+            });
     } else {
-        let _ = state.db.add_chat_member(&crate::db::schema::ChatMemberRecord {
-            chat_id: welcome_chat_id,
-            user_id,
-            role: "member".into(),
-            permissions_bitmask: 0xFFFF,
-            admin_title: None,
-            admin_rights: 0,
-            banned_rights: 0,
-            until_date_ms: None,
-            joined_at_ms: now_ms,
-            invited_by: Some(bot_id),
-            updated_at_ms: now_ms,
-        });
+        let _ = state
+            .db
+            .add_chat_member(&crate::db::schema::ChatMemberRecord {
+                chat_id: welcome_chat_id,
+                user_id,
+                role: "member".into(),
+                permissions_bitmask: 0xFFFF,
+                admin_title: None,
+                admin_rights: 0,
+                banned_rights: 0,
+                until_date_ms: None,
+                joined_at_ms: now_ms,
+                invited_by: Some(bot_id),
+                updated_at_ms: now_ms,
+            });
     }
 
     state.gateway_hub.subscribe_chat(welcome_chat_id.0, user_id);
@@ -6120,7 +6854,12 @@ pub(crate) fn extract_message_content_text(content: &MessageContent) -> String {
             if !title_t.is_empty() {
                 parts.push(title_t.to_string());
             }
-            if let Some(sub) = g.subtitle.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(sub) = g
+                .subtitle
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 parts.push(sub.to_string());
             }
             for comp in &g.components {
@@ -6148,7 +6887,9 @@ pub(crate) fn extract_message_content_text(content: &MessageContent) -> String {
             .filter(|c| !c.trim().is_empty())
             .unwrap_or_else(|| "[GIF]".to_string()),
         MessageContent::Contact(c) => match c.last_name.as_deref() {
-            Some(last) if !last.trim().is_empty() => format!("[Contact: {} {}]", c.first_name, last),
+            Some(last) if !last.trim().is_empty() => {
+                format!("[Contact: {} {}]", c.first_name, last)
+            }
             _ => format!("[Contact: {}]", c.first_name),
         },
         MessageContent::Location(l) => format!("[Location: {:.5}, {:.5}]", l.latitude, l.longitude),
@@ -6199,7 +6940,15 @@ fn check_chat_membership(
     db: &crate::db::ServerDatabase,
     chat_id: ChatId,
     caller_id: UserId,
-) -> Result<(crate::db::schema::ChatRecord, crate::db::schema::ChatMemberRecord, bool, bool), (StatusCode, Json<Value>)> {
+) -> Result<
+    (
+        crate::db::schema::ChatRecord,
+        crate::db::schema::ChatMemberRecord,
+        bool,
+        bool,
+    ),
+    (StatusCode, Json<Value>),
+> {
     let chat = match db.get_chat(chat_id) {
         Ok(Some(c)) => c,
         Ok(None) => {
@@ -6221,7 +6970,9 @@ fn check_chat_membership(
         Ok(None) => {
             return Err((
                 StatusCode::FORBIDDEN,
-                Json(json!({ "error": "forbidden", "message": "Caller is not a member of this chat" })),
+                Json(
+                    json!({ "error": "forbidden", "message": "Caller is not a member of this chat" }),
+                ),
             ));
         }
         Err(e) => {
@@ -6245,8 +6996,8 @@ fn check_chat_membership(
         || caller_member.role.trim().eq_ignore_ascii_case("creator")
         || caller_member.role.trim().eq_ignore_ascii_case("owner");
 
-    let is_admin = is_creator
-        || crate::db::ServerDatabase::is_admin_member_role(&caller_member.role);
+    let is_admin =
+        is_creator || crate::db::ServerDatabase::is_admin_member_role(&caller_member.role);
 
     Ok((chat, caller_member, is_creator, is_admin))
 }
@@ -6257,10 +7008,11 @@ async fn chats_update(
     Path(chat_id): Path<i64>,
     Json(payload): Json<Value>,
 ) -> Response {
-    let (prev_chat, caller_member, is_creator, is_admin) = match check_chat_membership(&state.db, ChatId(chat_id), auth.user_id) {
-        Ok(ctx) => ctx,
-        Err(resp) => return resp.into_response(),
-    };
+    let (prev_chat, caller_member, is_creator, is_admin) =
+        match check_chat_membership(&state.db, ChatId(chat_id), auth.user_id) {
+            Ok(ctx) => ctx,
+            Err(resp) => return resp.into_response(),
+        };
 
     if !is_admin {
         return (
@@ -6273,7 +7025,8 @@ async fn chats_update(
         return (
             StatusCode::FORBIDDEN,
             Json(json!({ "error": "forbidden", "message": "Admin lacks change_info permission" })),
-        ).into_response();
+        )
+            .into_response();
     }
 
     let title = payload.get("title").and_then(|v| v.as_str());
@@ -6292,7 +7045,8 @@ async fn chats_update(
     let default_banned_rights = payload
         .get("default_banned_rights")
         .and_then(crate::messaging::permissions::parse_banned_rights);
-    let linked_chat_id: Option<Option<ChatId>> = if let Some(lc_val) = payload.get("linked_chat_id") {
+    let linked_chat_id: Option<Option<ChatId>> = if let Some(lc_val) = payload.get("linked_chat_id")
+    {
         if lc_val.is_null() || lc_val.as_i64() == Some(0) {
             Some(None)
         } else if let Some(target_cid) = lc_val.as_i64().filter(|&id| id > 0) {
@@ -6371,40 +7125,73 @@ async fn chats_update(
             }
             if let Some(sm) = slowmode_seconds {
                 crate::messaging::permissions::record_admin_log_event(
-                    &state.db, &state.gateway_hub, ChatId(chat_id), auth.user_id,
-                    "slowmode_changed", None, None,
+                    &state.db,
+                    &state.gateway_hub,
+                    ChatId(chat_id),
+                    auth.user_id,
+                    "slowmode_changed",
+                    None,
+                    None,
                     Some(&json!({ "slowmode_seconds": prev_chat.slowmode_seconds })),
                     Some(&json!({ "slowmode_seconds": sm })),
                 );
             }
             if let Some(lc) = linked_chat_id {
                 crate::messaging::permissions::record_admin_log_event(
-                    &state.db, &state.gateway_hub, ChatId(chat_id), auth.user_id,
-                    "linked_chat_changed", None, None,
+                    &state.db,
+                    &state.gateway_hub,
+                    ChatId(chat_id),
+                    auth.user_id,
+                    "linked_chat_changed",
+                    None,
+                    None,
                     Some(&json!({ "linked_chat_id": prev_chat.linked_chat_id.map(|c| c.0) })),
                     Some(&json!({ "linked_chat_id": lc.map(|c| c.0) })),
                 );
             }
             if let Some(nf) = no_forwards {
-                let prev_nf = (prev_chat.flags & gpui_telegram_core::types::ChatFlags::BIT_NO_FORWARDS) != 0;
+                let prev_nf =
+                    (prev_chat.flags & gpui_telegram_core::types::ChatFlags::BIT_NO_FORWARDS) != 0;
                 crate::messaging::permissions::record_admin_log_event(
-                    &state.db, &state.gateway_hub, ChatId(chat_id), auth.user_id,
-                    "no_forwards_changed", None, None,
+                    &state.db,
+                    &state.gateway_hub,
+                    ChatId(chat_id),
+                    auth.user_id,
+                    "no_forwards_changed",
+                    None,
+                    None,
                     Some(&json!({ "no_forwards": prev_nf })),
                     Some(&json!({ "no_forwards": nf })),
                 );
             }
             if title.is_some() || about.is_some() || photo_file_id.is_some() || is_forum.is_some() {
                 crate::messaging::permissions::record_admin_log_event(
-                    &state.db, &state.gateway_hub, ChatId(chat_id), auth.user_id,
-                    "chat_info_changed", None, None,
-                    Some(&json!({ "title": prev_chat.title, "about": prev_chat.about, "is_forum": prev_chat.is_forum })),
-                    Some(&json!({ "title": chat.title, "about": chat.about, "is_forum": chat.is_forum })),
+                    &state.db,
+                    &state.gateway_hub,
+                    ChatId(chat_id),
+                    auth.user_id,
+                    "chat_info_changed",
+                    None,
+                    None,
+                    Some(
+                        &json!({ "title": prev_chat.title, "about": prev_chat.about, "is_forum": prev_chat.is_forum }),
+                    ),
+                    Some(
+                        &json!({ "title": chat.title, "about": chat.about, "is_forum": chat.is_forum }),
+                    ),
                 );
             }
-            let member_count = state.db.get_chat_members(ChatId(chat_id)).map(|m| m.len()).unwrap_or(1);
-            let effective_no_forwards = (chat.flags & gpui_telegram_core::types::ChatFlags::BIT_NO_FORWARDS) != 0;
-            let eff_dbr = state.db.get_chat_default_banned_rights(ChatId(chat_id)).unwrap_or(0);
+            let member_count = state
+                .db
+                .get_chat_members(ChatId(chat_id))
+                .map(|m| m.len())
+                .unwrap_or(1);
+            let effective_no_forwards =
+                (chat.flags & gpui_telegram_core::types::ChatFlags::BIT_NO_FORWARDS) != 0;
+            let eff_dbr = state
+                .db
+                .get_chat_default_banned_rights(ChatId(chat_id))
+                .unwrap_or(0);
             (
                 StatusCode::OK,
                 Json(json!({
@@ -6423,12 +7210,14 @@ async fn chats_update(
                     "members_count": member_count,
                     "is_group": chat.chat_type != 0,
                 })),
-            ).into_response()
+            )
+                .into_response()
         }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": "database_error", "message": e.to_string() })),
-        ).into_response(),
+        )
+            .into_response(),
     }
 }
 
@@ -6437,7 +7226,8 @@ async fn chats_members_list(
     State(state): State<Arc<AppState>>,
     Path(chat_id): Path<i64>,
 ) -> Response {
-    if let Err(resp) = crate::routes::check_active_membership(&state, ChatId(chat_id), auth.user_id) {
+    if let Err(resp) = crate::routes::check_active_membership(&state, ChatId(chat_id), auth.user_id)
+    {
         return resp;
     }
     match state.db.get_chat_member_details(ChatId(chat_id)) {
@@ -6447,11 +7237,13 @@ async fn chats_members_list(
                 "chat_id": chat_id,
                 "members": members,
             })),
-        ).into_response(),
+        )
+            .into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": "database_error", "message": e.to_string() })),
-        ).into_response(),
+        )
+            .into_response(),
     }
 }
 
@@ -6461,10 +7253,11 @@ async fn chats_members_add(
     Path(chat_id): Path<i64>,
     Json(payload): Json<Value>,
 ) -> Response {
-    let (chat, caller_member, is_creator, is_admin) = match check_chat_membership(&state.db, ChatId(chat_id), auth.user_id) {
-        Ok(ctx) => ctx,
-        Err(resp) => return resp.into_response(),
-    };
+    let (chat, caller_member, is_creator, is_admin) =
+        match check_chat_membership(&state.db, ChatId(chat_id), auth.user_id) {
+            Ok(ctx) => ctx,
+            Err(resp) => return resp.into_response(),
+        };
 
     if matches!(chat.chat_type, 0 | 4 | 5) {
         return (
@@ -6489,8 +7282,11 @@ async fn chats_members_add(
             if (caller_member.admin_rights & ADMIN_RIGHTS_INVITE_USERS) == 0 {
                 return (
                     StatusCode::FORBIDDEN,
-                    Json(json!({ "error": "forbidden", "message": "Admin lacks invite permission" })),
-                ).into_response();
+                    Json(
+                        json!({ "error": "forbidden", "message": "Admin lacks invite permission" }),
+                    ),
+                )
+                    .into_response();
             }
         } else {
             let restrictions = crate::messaging::permissions::effective_member_restrictions(
@@ -6527,10 +7323,10 @@ async fn chats_members_add(
                 push_uid(uid);
             }
         }
-    } else if let Some(uid) = payload
-        .get("user_id")
-        .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok())))
-    {
+    } else if let Some(uid) = payload.get("user_id").and_then(|v| {
+        v.as_u64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+    }) {
         push_uid(uid);
     }
     for key in ["usernames", "member_usernames"] {
@@ -6561,14 +7357,20 @@ async fn chats_members_add(
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "invalid_request", "message": "user_id or user_ids required" })),
-        ).into_response();
+        )
+            .into_response();
     }
 
     for &uid in &user_ids {
         if uid == gpui_telegram_agent::fabushi_bot::OFFICIAL_DEFAULT_BOT_USER_ID as u64 {
             let _ = ensure_default_ai_bot(&state.db);
         }
-        let target_is_bot = state.db.get_user(UserId(uid)).ok().flatten().is_some_and(|u| u.is_bot);
+        let target_is_bot = state
+            .db
+            .get_user(UserId(uid))
+            .ok()
+            .flatten()
+            .is_some_and(|u| u.is_bot);
         if !target_is_bot
             && uid != auth.user_id.0
             && !crate::routes::privacy::evaluate_privacy_rule(
@@ -6588,8 +7390,8 @@ async fn chats_members_add(
         }
     }
 
-    let can_unban = is_creator
-        || (is_admin && (caller_member.admin_rights & ADMIN_RIGHTS_BAN_USERS) != 0);
+    let can_unban =
+        is_creator || (is_admin && (caller_member.admin_rights & ADMIN_RIGHTS_BAN_USERS) != 0);
     let mut users_to_add: Vec<u64> = Vec::with_capacity(user_ids.len());
     for &uid in &user_ids {
         if let Ok(Some(existing)) = state.db.get_chat_member(ChatId(chat_id), UserId(uid)) {
@@ -6635,8 +7437,14 @@ async fn chats_members_add(
             actually_added.push(uid);
             state.gateway_hub.subscribe_chat(chat_id, UserId(uid));
             crate::messaging::permissions::record_admin_log_event(
-                &state.db, &state.gateway_hub, ChatId(chat_id), auth.user_id,
-                "member_joined", Some(UserId(uid)), None, None,
+                &state.db,
+                &state.gateway_hub,
+                ChatId(chat_id),
+                auth.user_id,
+                "member_joined",
+                Some(UserId(uid)),
+                None,
+                None,
                 Some(&json!({ "invited_by": auth.user_id.0 })),
             );
             crate::routes::telegram_bot_api::record_chat_member_change_for_bots(
@@ -6667,7 +7475,8 @@ async fn chats_members_add(
     (
         StatusCode::OK,
         Json(json!({ "success": true, "added": actually_added })),
-    ).into_response()
+    )
+        .into_response()
 }
 
 async fn chats_members_update(
@@ -6676,10 +7485,11 @@ async fn chats_members_update(
     Path((chat_id, user_id)): Path<(i64, u64)>,
     Json(payload): Json<Value>,
 ) -> Response {
-    let (chat, caller_member, is_creator, is_admin) = match check_chat_membership(&state.db, ChatId(chat_id), auth.user_id) {
-        Ok(ctx) => ctx,
-        Err(resp) => return resp.into_response(),
-    };
+    let (chat, caller_member, is_creator, is_admin) =
+        match check_chat_membership(&state.db, ChatId(chat_id), auth.user_id) {
+            Ok(ctx) => ctx,
+            Err(resp) => return resp.into_response(),
+        };
 
     if !is_admin {
         return (
@@ -6700,7 +7510,8 @@ async fn chats_members_update(
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": "database_error", "message": e.to_string() })),
-            ).into_response();
+            )
+                .into_response();
         }
     };
 
@@ -6776,7 +7587,8 @@ async fn chats_members_update(
         return (
             StatusCode::FORBIDDEN,
             Json(json!({ "error": "forbidden", "message": "Admin lacks ban_users permission" })),
-        ).into_response();
+        )
+            .into_response();
     }
 
     if is_promoting_to_creator && !is_creator {
@@ -6790,8 +7602,11 @@ async fn chats_members_update(
         if (caller_member.admin_rights & ADMIN_RIGHTS_ADD_ADMINS) == 0 {
             return (
                 StatusCode::FORBIDDEN,
-                Json(json!({ "error": "forbidden", "message": "Admin lacks add_admins permission" })),
-            ).into_response();
+                Json(
+                    json!({ "error": "forbidden", "message": "Admin lacks add_admins permission" }),
+                ),
+            )
+                .into_response();
         }
     }
 
@@ -6802,7 +7617,11 @@ async fn chats_members_update(
             .get("admin_rights")
             .and_then(crate::messaging::permissions::parse_admin_rights)
             .unwrap_or(if is_promoting_to_admin {
-                if target_member.admin_rights != 0 { target_member.admin_rights } else { 0x1F }
+                if target_member.admin_rights != 0 {
+                    target_member.admin_rights
+                } else {
+                    0x1F
+                }
             } else {
                 ADMIN_RIGHTS_ALL_20
             })
@@ -6832,22 +7651,33 @@ async fn chats_members_update(
         .filter(|s| !s.is_empty())
         .or_else(|| target_member.admin_title.clone());
 
-    let banned_rights = parsed_banned_opt.unwrap_or(if matches!(role, "member" | "admin" | "administrator" | "owner" | "creator") {
-        0
-    } else {
-        target_member.banned_rights
-    });
-    let until_date_ms = if payload.get("until_date_ms").is_some() || payload.get("until_date").is_some() {
-        payload
-            .get("until_date_ms")
-            .and_then(|v| v.as_i64())
-            .or_else(|| payload.get("until_date").and_then(|v| v.as_i64()).map(|s| if s > 10_000_000_000 { s } else { s * 1000 }))
-            .filter(|&u| u > 0)
-    } else if banned_rights == 0 {
-        None
-    } else {
-        target_member.until_date_ms
-    };
+    let banned_rights = parsed_banned_opt.unwrap_or(
+        if matches!(
+            role,
+            "member" | "admin" | "administrator" | "owner" | "creator"
+        ) {
+            0
+        } else {
+            target_member.banned_rights
+        },
+    );
+    let until_date_ms =
+        if payload.get("until_date_ms").is_some() || payload.get("until_date").is_some() {
+            payload
+                .get("until_date_ms")
+                .and_then(|v| v.as_i64())
+                .or_else(|| {
+                    payload
+                        .get("until_date")
+                        .and_then(|v| v.as_i64())
+                        .map(|s| if s > 10_000_000_000 { s } else { s * 1000 })
+                })
+                .filter(|&u| u > 0)
+        } else if banned_rights == 0 {
+            None
+        } else {
+            target_member.until_date_ms
+        };
 
     let permissions_bitmask = payload
         .get("permissions_bitmask")
@@ -6921,8 +7751,13 @@ async fn chats_members_update(
                 "member_updated"
             };
             crate::messaging::permissions::record_admin_log_event(
-                &state.db, &state.gateway_hub, ChatId(chat_id), auth.user_id,
-                log_action, Some(UserId(user_id)), None,
+                &state.db,
+                &state.gateway_hub,
+                ChatId(chat_id),
+                auth.user_id,
+                log_action,
+                Some(UserId(user_id)),
+                None,
                 Some(&before_snap),
                 Some(&json!({
                     "role": role,
@@ -6957,7 +7792,8 @@ async fn chats_members_update(
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": "database_error", "message": e.to_string() })),
-        ).into_response(),
+        )
+            .into_response(),
     }
 }
 
@@ -6966,10 +7802,11 @@ async fn chats_members_delete(
     State(state): State<Arc<AppState>>,
     Path((chat_id, user_id)): Path<(i64, u64)>,
 ) -> Response {
-    let (chat, caller_member, is_creator, is_admin) = match check_chat_membership(&state.db, ChatId(chat_id), auth.user_id) {
-        Ok(ctx) => ctx,
-        Err(resp) => return resp.into_response(),
-    };
+    let (chat, caller_member, is_creator, is_admin) =
+        match check_chat_membership(&state.db, ChatId(chat_id), auth.user_id) {
+            Ok(ctx) => ctx,
+            Err(resp) => return resp.into_response(),
+        };
 
     let target_member = match state.db.get_chat_member(ChatId(chat_id), UserId(user_id)) {
         Ok(Some(m)) => m,
@@ -6983,7 +7820,8 @@ async fn chats_members_delete(
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": "database_error", "message": e.to_string() })),
-            ).into_response();
+            )
+                .into_response();
         }
     };
 
@@ -6997,7 +7835,8 @@ async fn chats_members_delete(
             return (
                 StatusCode::FORBIDDEN,
                 Json(json!({ "error": "forbidden", "message": "Cannot kick the chat creator" })),
-            ).into_response();
+            )
+                .into_response();
         }
 
         if !is_admin {
@@ -7026,13 +7865,26 @@ async fn chats_members_delete(
         }
     }
 
-    match state.db.remove_chat_member(ChatId(chat_id), UserId(user_id)) {
+    match state
+        .db
+        .remove_chat_member(ChatId(chat_id), UserId(user_id))
+    {
         Ok(_) => {
             state.gateway_hub.unsubscribe_chat(chat_id, UserId(user_id));
             crate::messaging::permissions::record_admin_log_event(
-                &state.db, &state.gateway_hub, ChatId(chat_id), auth.user_id,
-                if is_self { "member_left" } else { "member_kicked" },
-                Some(UserId(user_id)), None, None, None,
+                &state.db,
+                &state.gateway_hub,
+                ChatId(chat_id),
+                auth.user_id,
+                if is_self {
+                    "member_left"
+                } else {
+                    "member_kicked"
+                },
+                Some(UserId(user_id)),
+                None,
+                None,
+                None,
             );
             crate::routes::telegram_bot_api::record_chat_member_change_for_bots(
                 &state,
@@ -7042,15 +7894,13 @@ async fn chats_members_delete(
                 &target_member.role,
                 if is_self { "left" } else { "kicked" },
             );
-            (
-                StatusCode::OK,
-                Json(json!({ "success": true })),
-            ).into_response()
+            (StatusCode::OK, Json(json!({ "success": true }))).into_response()
         }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": "database_error", "message": e.to_string() })),
-        ).into_response(),
+        )
+            .into_response(),
     }
 }
 
@@ -7059,12 +7909,16 @@ async fn chats_topics(
     State(state): State<Arc<AppState>>,
     Path(chat_id): Path<i64>,
 ) -> Response {
-    let (chat, _, _) = match crate::routes::check_active_membership(&state, ChatId(chat_id), auth.user_id) {
-        Ok(c) => c,
-        Err(resp) => return resp,
-    };
+    let (chat, _, _) =
+        match crate::routes::check_active_membership(&state, ChatId(chat_id), auth.user_id) {
+            Ok(c) => c,
+            Err(resp) => return resp,
+        };
     if chat.is_forum {
-        let existing = state.db.list_forum_topics(ChatId(chat_id)).unwrap_or_default();
+        let existing = state
+            .db
+            .list_forum_topics(ChatId(chat_id))
+            .unwrap_or_default();
         if !existing.iter().any(|t| t.topic_id.0 == 1) {
             let general_topic = crate::db::schema::ForumTopicRecord {
                 chat_id: ChatId(chat_id),
@@ -7107,12 +7961,14 @@ async fn chats_topics(
                     "chat_id": chat_id,
                     "topics": topic_items,
                 })),
-            ).into_response()
+            )
+                .into_response()
         }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": "database_error", "message": e.to_string() })),
-        ).into_response(),
+        )
+            .into_response(),
     }
 }
 
@@ -7122,14 +7978,16 @@ async fn chats_topics_create(
     Path(chat_id): Path<i64>,
     Json(payload): Json<Value>,
 ) -> Response {
-    let (chat, caller_member, is_creator, is_admin) = match check_chat_membership(&state.db, ChatId(chat_id), auth.user_id) {
-        Ok(ctx) => ctx,
-        Err(resp) => return resp.into_response(),
-    };
+    let (chat, caller_member, is_creator, is_admin) =
+        match check_chat_membership(&state.db, ChatId(chat_id), auth.user_id) {
+            Ok(ctx) => ctx,
+            Err(resp) => return resp.into_response(),
+        };
 
     if !is_creator
         && (!is_admin
-            || (caller_member.admin_rights & crate::messaging::permissions::ADMIN_RIGHTS_MANAGE_TOPICS)
+            || (caller_member.admin_rights
+                & crate::messaging::permissions::ADMIN_RIGHTS_MANAGE_TOPICS)
                 == 0)
     {
         return (
@@ -7144,13 +8002,20 @@ async fn chats_topics_create(
             return (
                 StatusCode::BAD_REQUEST,
                 Json(json!({ "error": "invalid_title", "message": "title required" })),
-            ).into_response();
+            )
+                .into_response();
         }
     };
-    let icon_color = payload.get("icon_color").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    let icon_color = payload
+        .get("icon_color")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as u32;
     let icon_emoji_id = payload.get("icon_emoji_id").and_then(|v| v.as_u64());
 
-    let existing = state.db.list_forum_topics(ChatId(chat_id)).unwrap_or_default();
+    let existing = state
+        .db
+        .list_forum_topics(ChatId(chat_id))
+        .unwrap_or_default();
     if chat.is_forum && !existing.iter().any(|t| t.topic_id.0 == 1) {
         let general_topic = crate::db::schema::ForumTopicRecord {
             chat_id: ChatId(chat_id),
@@ -7168,7 +8033,12 @@ async fn chats_topics_create(
         };
         let _ = state.db.create_forum_topic(&general_topic);
     }
-    let max_id = existing.iter().map(|t| t.topic_id.0).max().unwrap_or(1).max(1);
+    let max_id = existing
+        .iter()
+        .map(|t| t.topic_id.0)
+        .max()
+        .unwrap_or(1)
+        .max(1);
     let topic_id = TopicId(max_id + 1);
 
     let topic = crate::db::schema::ForumTopicRecord {
@@ -7205,7 +8075,10 @@ async fn chats_topics_create(
             crate::routes::broadcast_chat_event(
                 &state,
                 ChatId(chat_id),
-                gpui_telegram_proto::sync::UpdateEvent::ForumTopicChanged { chat_id: ChatId(chat_id), topic: dto },
+                gpui_telegram_proto::sync::UpdateEvent::ForumTopicChanged {
+                    chat_id: ChatId(chat_id),
+                    topic: dto,
+                },
             );
             (
                 StatusCode::CREATED,
@@ -7219,12 +8092,14 @@ async fn chats_topics_create(
                     "is_pinned": topic.is_pinned,
                     "is_closed": topic.is_closed,
                 })),
-            ).into_response()
+            )
+                .into_response()
         }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": "database_error", "message": e.to_string() })),
-        ).into_response(),
+        )
+            .into_response(),
     }
 }
 
@@ -7234,14 +8109,16 @@ async fn chats_topics_update(
     Path((chat_id, topic_id)): Path<(i64, i64)>,
     Json(payload): Json<Value>,
 ) -> Response {
-    let (_chat, caller_member, is_creator, is_admin) = match check_chat_membership(&state.db, ChatId(chat_id), auth.user_id) {
-        Ok(ctx) => ctx,
-        Err(resp) => return resp.into_response(),
-    };
+    let (_chat, caller_member, is_creator, is_admin) =
+        match check_chat_membership(&state.db, ChatId(chat_id), auth.user_id) {
+            Ok(ctx) => ctx,
+            Err(resp) => return resp.into_response(),
+        };
 
     if !is_creator
         && (!is_admin
-            || (caller_member.admin_rights & crate::messaging::permissions::ADMIN_RIGHTS_MANAGE_TOPICS)
+            || (caller_member.admin_rights
+                & crate::messaging::permissions::ADMIN_RIGHTS_MANAGE_TOPICS)
                 == 0)
     {
         return (
@@ -7251,7 +8128,10 @@ async fn chats_topics_update(
     }
 
     let title = payload.get("title").and_then(|v| v.as_str());
-    let icon_color = payload.get("icon_color").and_then(|v| v.as_u64()).map(|v| v as u32);
+    let icon_color = payload
+        .get("icon_color")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as u32);
     let icon_emoji_id = payload.get("icon_emoji_id").and_then(|v| v.as_u64());
     let is_pinned = payload.get("is_pinned").and_then(|v| v.as_bool());
     let is_closed = payload.get("is_closed").and_then(|v| v.as_bool());
@@ -7285,7 +8165,10 @@ async fn chats_topics_update(
             crate::routes::broadcast_chat_event(
                 &state,
                 ChatId(chat_id),
-                gpui_telegram_proto::sync::UpdateEvent::ForumTopicChanged { chat_id: ChatId(chat_id), topic: dto },
+                gpui_telegram_proto::sync::UpdateEvent::ForumTopicChanged {
+                    chat_id: ChatId(chat_id),
+                    topic: dto,
+                },
             );
             (
                 StatusCode::OK,
@@ -7297,12 +8180,14 @@ async fn chats_topics_update(
                     "is_closed": t.is_closed,
                     "is_hidden": t.is_hidden,
                 })),
-            ).into_response()
+            )
+                .into_response()
         }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": "database_error", "message": e.to_string() })),
-        ).into_response(),
+        )
+            .into_response(),
     }
 }
 
@@ -7311,14 +8196,16 @@ async fn chats_topics_delete(
     State(state): State<Arc<AppState>>,
     Path((chat_id, topic_id)): Path<(i64, i64)>,
 ) -> Response {
-    let (_chat, caller_member, is_creator, is_admin) = match check_chat_membership(&state.db, ChatId(chat_id), auth.user_id) {
-        Ok(ctx) => ctx,
-        Err(resp) => return resp.into_response(),
-    };
+    let (_chat, caller_member, is_creator, is_admin) =
+        match check_chat_membership(&state.db, ChatId(chat_id), auth.user_id) {
+            Ok(ctx) => ctx,
+            Err(resp) => return resp.into_response(),
+        };
 
     if !is_creator
         && (!is_admin
-            || (caller_member.admin_rights & crate::messaging::permissions::ADMIN_RIGHTS_MANAGE_TOPICS)
+            || (caller_member.admin_rights
+                & crate::messaging::permissions::ADMIN_RIGHTS_MANAGE_TOPICS)
                 == 0)
     {
         return (
@@ -7334,15 +8221,16 @@ async fn chats_topics_delete(
         ).into_response();
     }
 
-    match state.db.delete_forum_topic(ChatId(chat_id), TopicId(topic_id)) {
-        Ok(_) => (
-            StatusCode::OK,
-            Json(json!({ "success": true })),
-        ).into_response(),
+    match state
+        .db
+        .delete_forum_topic(ChatId(chat_id), TopicId(topic_id))
+    {
+        Ok(_) => (StatusCode::OK, Json(json!({ "success": true }))).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": "database_error", "message": e.to_string() })),
-        ).into_response(),
+        )
+            .into_response(),
     }
 }
 
@@ -7354,8 +8242,8 @@ fn alipay_env_non_empty(var: &str) -> Option<String> {
 }
 
 pub(crate) use fabushi_subscription::payments::alipay::{
-    alipay_canonical_sign_content, alipay_sign_rsa2, alipay_verify_rsa2,
-    parse_alipay_amount_cents, parse_alipay_public_key_pkcs1,
+    alipay_canonical_sign_content, alipay_sign_rsa2, alipay_verify_rsa2, parse_alipay_amount_cents,
+    parse_alipay_public_key_pkcs1,
 };
 
 async fn alipay_create_order(
@@ -7403,8 +8291,8 @@ async fn alipay_create_order(
     let uuid_frag = &Uuid::new_v4().simple().to_string()[..8];
     let order_id = format!("{}_{}_{}_{}", prefix, user_id.raw(), now_ms, uuid_frag);
 
-    let app_id = alipay_env_non_empty("ALIPAY_APP_ID")
-        .unwrap_or_else(|| "fabushi_membership".to_string());
+    let app_id =
+        alipay_env_non_empty("ALIPAY_APP_ID").unwrap_or_else(|| "fabushi_membership".to_string());
     let method = if platform == "web" {
         "alipay.trade.page.pay"
     } else {
@@ -7422,7 +8310,10 @@ async fn alipay_create_order(
         "product_code": product_code,
     })
     .to_string();
-    let notify_url = format!("{}/api/alipay/notify", state.config.normalized_public_base_url());
+    let notify_url = format!(
+        "{}/api/alipay/notify",
+        state.config.normalized_public_base_url()
+    );
     let timestamp = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
 
     let mut sign_params = std::collections::BTreeMap::new();
@@ -7775,11 +8666,14 @@ async fn admin_use_redeem_code(
             return (
                 StatusCode::BAD_REQUEST,
                 Json(json!({ "success": false, "error": "兑换码无效", "message": "兑换码无效" })),
-            ).into_response();
+            )
+                .into_response();
         }
     };
 
-    let username = state.db.get_user(auth.user_id)
+    let username = state
+        .db
+        .get_user(auth.user_id)
         .ok()
         .flatten()
         .and_then(|u| u.username)
@@ -7846,11 +8740,12 @@ async fn admin_use_redeem_code(
         }
         Err(e) => {
             let err_msg = e.to_string();
-            let is_not_found_or_used = matches!(e, gpui_telegram_core::error::TelegramError::NotFound(_))
-                || err_msg.contains("兑换码不存在或已使用")
-                || err_msg.contains("does not exist")
-                || err_msg.contains("already been claimed")
-                || err_msg.contains("already been used");
+            let is_not_found_or_used =
+                matches!(e, gpui_telegram_core::error::TelegramError::NotFound(_))
+                    || err_msg.contains("兑换码不存在或已使用")
+                    || err_msg.contains("does not exist")
+                    || err_msg.contains("already been claimed")
+                    || err_msg.contains("already been used");
             if is_not_found_or_used {
                 (
                     StatusCode::CONFLICT,
@@ -7893,15 +8788,22 @@ async fn admin_create_redeem_code(
         )
             .into_response();
     }
-    let code_type = payload.get("plan").or_else(|| payload.get("type")).and_then(|v| v.as_str()).unwrap_or("monthly");
-    let days: u32 = payload.get("duration_days").or_else(|| payload.get("days")).and_then(|v| v.as_u64()).map(|d| d as u32).unwrap_or_else(|| {
-        match code_type {
+    let code_type = payload
+        .get("plan")
+        .or_else(|| payload.get("type"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("monthly");
+    let days: u32 = payload
+        .get("duration_days")
+        .or_else(|| payload.get("days"))
+        .and_then(|v| v.as_u64())
+        .map(|d| d as u32)
+        .unwrap_or_else(|| match code_type {
             "trial_7" | "7d" => 7,
             "quarterly" | "90d" => 90,
             "yearly" | "365d" => 365,
             _ => 30,
-        }
-    });
+        });
 
     if let Some(c) = payload.get("code").and_then(|v| v.as_str()) {
         let code = c.trim().to_uppercase();
@@ -7917,22 +8819,32 @@ async fn admin_create_redeem_code(
                         "duration_days": days,
                         "type": code_type,
                     })),
-                ).into_response();
+                )
+                    .into_response();
             }
             Err(e) => {
                 return (
                     StatusCode::BAD_REQUEST,
                     Json(json!({ "success": false, "error": e.to_string() })),
-                ).into_response();
+                )
+                    .into_response();
             }
         }
     }
 
-    let quantity = payload.get("quantity").and_then(|v| v.as_u64()).unwrap_or(1).clamp(1, 100);
+    let quantity = payload
+        .get("quantity")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(1)
+        .clamp(1, 100);
     let mut generated_codes = Vec::new();
 
     for _ in 0..quantity {
-        let code = format!("RED_{}{}", &Uuid::new_v4().simple().to_string()[..8].to_uppercase(), &Uuid::new_v4().simple().to_string()[..8].to_uppercase());
+        let code = format!(
+            "RED_{}{}",
+            &Uuid::new_v4().simple().to_string()[..8].to_uppercase(),
+            &Uuid::new_v4().simple().to_string()[..8].to_uppercase()
+        );
         if state.db.create_redeem_code(&code, days, code_type).is_ok() {
             generated_codes.push(code);
         }
@@ -7948,37 +8860,43 @@ async fn admin_create_redeem_code(
             "duration_days": days,
             "type": code_type,
         })),
-    ).into_response()
+    )
+        .into_response()
 }
 
-async fn alipay_check_membership(
-    auth: AuthBearer,
-    State(state): State<Arc<AppState>>,
-) -> Response {
-    let username = state.db.get_user(auth.user_id)
+async fn alipay_check_membership(auth: AuthBearer, State(state): State<Arc<AppState>>) -> Response {
+    let username = state
+        .db
+        .get_user(auth.user_id)
         .ok()
         .flatten()
         .and_then(|u| u.username)
         .unwrap_or_else(|| format!("user_{}", auth.user_id.raw()));
 
-    let membership = state.db.get_user_membership(auth.user_id).unwrap_or_else(|_| crate::db::schema::UserMembershipRecord {
-        user_id: auth.user_id,
-        is_active: false,
-        membership_type: "free".into(),
-        expires_at_ms: None,
-        updated_at_ms: chrono::Utc::now().timestamp_millis(),
-    });
+    let membership = state
+        .db
+        .get_user_membership(auth.user_id)
+        .unwrap_or_else(|_| crate::db::schema::UserMembershipRecord {
+            user_id: auth.user_id,
+            is_active: false,
+            membership_type: "free".into(),
+            expires_at_ms: None,
+            updated_at_ms: chrono::Utc::now().timestamp_millis(),
+        });
 
     let now_ms = chrono::Utc::now().timestamp_millis();
     let days_left = if membership.is_active {
-        membership.expires_at_ms.map(|exp| ((exp - now_ms) / 86_400_000).max(0) as u32).unwrap_or(0)
+        membership
+            .expires_at_ms
+            .map(|exp| ((exp - now_ms) / 86_400_000).max(0) as u32)
+            .unwrap_or(0)
     } else {
         0
     };
 
-    let expires_at_iso = membership.expires_at_ms.and_then(|exp| {
-        chrono::DateTime::from_timestamp_millis(exp).map(|dt| dt.to_rfc3339())
-    });
+    let expires_at_iso = membership
+        .expires_at_ms
+        .and_then(|exp| chrono::DateTime::from_timestamp_millis(exp).map(|dt| dt.to_rfc3339()));
 
     (
         StatusCode::OK,
@@ -8008,7 +8926,8 @@ async fn alipay_check_membership(
             "unlimited_usage": false,
             "hasStripeCustomer": false,
         })),
-    ).into_response()
+    )
+        .into_response()
 }
 
 async fn sync_difference(
@@ -8018,12 +8937,21 @@ async fn sync_difference(
 ) -> Response {
     let chat_id = if let Some(raw) = params.get("chat_id") {
         let Ok(id) = raw.trim().parse::<i64>() else {
-            return crate::routes::err_resp(StatusCode::BAD_REQUEST, "invalid_chat_id", "chat_id must be a positive integer");
+            return crate::routes::err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_chat_id",
+                "chat_id must be a positive integer",
+            );
         };
         if id <= 0 {
-            return crate::routes::err_resp(StatusCode::BAD_REQUEST, "invalid_chat_id", "chat_id must be a positive integer");
+            return crate::routes::err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_chat_id",
+                "chat_id must be a positive integer",
+            );
         }
-        if let Err(resp) = crate::routes::check_active_membership(&state, ChatId(id), auth.user_id) {
+        if let Err(resp) = crate::routes::check_active_membership(&state, ChatId(id), auth.user_id)
+        {
             return resp;
         }
         ChatId(id)
@@ -8077,11 +9005,13 @@ async fn sync_difference(
                 "updates": resp.updates,
                 "snapshot_required": resp.snapshot_required,
             })),
-        ).into_response(),
+        )
+            .into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": "sync_error", "message": e.to_string() })),
-        ).into_response(),
+        )
+            .into_response(),
     }
 }
 
@@ -8101,7 +9031,9 @@ async fn ws_upgrade_handler(
     let session_id = Some(auth.session.session_id);
 
     ws.on_upgrade(move |socket| {
-        handle_ws_socket_with_session_weak(socket, user_id, session_id, hub_weak, heartbeat, timeout)
+        handle_ws_socket_with_session_weak(
+            socket, user_id, session_id, hub_weak, heartbeat, timeout,
+        )
     })
 }
 
@@ -8189,7 +9121,11 @@ async fn agent_runs(
     }
 
     let (final_response, error_msg) = summarize_agent_outputs(&outputs);
-    let status = if error_msg.is_some() { "error" } else { "completed" };
+    let status = if error_msg.is_some() {
+        "error"
+    } else {
+        "completed"
+    };
 
     (
         StatusCode::OK,
@@ -8237,7 +9173,11 @@ async fn chats_agent_runs(
         .as_ref()
         .map(|k| format!("{}:{}:{}", auth.user_id.0, chat_id.0, k));
     if let Some(ref key) = scoped_idem_key {
-        if let Ok(Some(cached)) = state.fabushi_core().store().kv_get("chat_agent_run_idem", key) {
+        if let Ok(Some(cached)) = state
+            .fabushi_core()
+            .store()
+            .kv_get("chat_agent_run_idem", key)
+        {
             if let Ok(val) = serde_json::from_str::<Value>(&cached) {
                 return (StatusCode::OK, Json(val)).into_response();
             }
@@ -8259,16 +9199,14 @@ async fn chats_agent_runs(
         );
     }
 
-    let explicit_bot_id = payload
-        .get("bot_id")
-        .and_then(|v| {
-            v.as_u64()
-                .or_else(|| v.as_i64().filter(|n| *n > 0).map(|n| n as u64))
-                .or_else(|| {
-                    v.as_str()
-                        .and_then(|s| s.trim().trim_start_matches("bot_").parse::<u64>().ok())
-                })
-        });
+    let explicit_bot_id = payload.get("bot_id").and_then(|v| {
+        v.as_u64()
+            .or_else(|| v.as_i64().filter(|n| *n > 0).map(|n| n as u64))
+            .or_else(|| {
+                v.as_str()
+                    .and_then(|s| s.trim().trim_start_matches("bot_").parse::<u64>().ok())
+            })
+    });
     let bot_user_id = explicit_bot_id
         .map(UserId)
         .filter(|uid| {
@@ -8286,7 +9224,9 @@ async fn chats_agent_runs(
         })
         .unwrap_or_else(|| ensure_default_ai_bot(&state.db));
 
-    let owns_bot = crate::routes::hermes::caller_owns_bot_or_admin(&state, auth.user_id, bot_user_id.0).is_ok();
+    let owns_bot =
+        crate::routes::hermes::caller_owns_bot_or_admin(&state, auth.user_id, bot_user_id.0)
+            .is_ok();
     let skip_slash_commands = payload
         .get("skip_slash_commands")
         .and_then(|v| v.as_bool())
@@ -8348,7 +9288,8 @@ async fn chats_agent_runs(
         None,
     );
 
-    let (bot_sp, bot_model, _) = crate::routes::hermes::load_bot_persona_config(&state, bot_user_id);
+    let (bot_sp, bot_model, _) =
+        crate::routes::hermes::load_bot_persona_config(&state, bot_user_id);
     let explicit_model = crate::routes::hermes::sanitize_model_override_for_user(
         &state,
         Some(auth.user_id.0),
@@ -8521,7 +9462,10 @@ async fn chats_agent_runs(
 
     if let Some(ref key) = scoped_idem_key {
         if let Ok(raw) = serde_json::to_string(&resp_json) {
-            let _ = state.fabushi_core().store().kv_set("chat_agent_run_idem", key, &raw);
+            let _ = state
+                .fabushi_core()
+                .store()
+                .kv_set("chat_agent_run_idem", key, &raw);
         }
     }
 
@@ -8585,7 +9529,11 @@ async fn agent_turn(
     }
 
     let (final_response, error_msg) = summarize_agent_outputs(&outputs);
-    let status = if error_msg.is_some() { "error" } else { "executed" };
+    let status = if error_msg.is_some() {
+        "error"
+    } else {
+        "executed"
+    };
 
     (
         StatusCode::OK,
@@ -8603,10 +9551,7 @@ async fn agent_turn(
         .into_response()
 }
 
-async fn mcp_tools_list(
-    _auth: AuthBearer,
-    State(state): State<Arc<AppState>>,
-) -> Json<Value> {
+async fn mcp_tools_list(_auth: AuthBearer, State(state): State<Arc<AppState>>) -> Json<Value> {
     let tools = state
         .mcp_registry
         .read()
@@ -8655,7 +9600,8 @@ async fn mcp_tool_call(
             })
     };
 
-    let (assessed_risk, auto_verdict) = state.permission_dock.evaluate_auto_review(&tool_def, &args);
+    let (assessed_risk, auto_verdict) =
+        state.permission_dock.evaluate_auto_review(&tool_def, &args);
     match auto_verdict {
         gpui_telegram_agent::AutoReviewVerdict::Block { reason } => {
             return (
@@ -8669,7 +9615,9 @@ async fn mcp_tool_call(
             )
                 .into_response();
         }
-        gpui_telegram_agent::AutoReviewVerdict::Ask { proposed_allow_rule } => {
+        gpui_telegram_agent::AutoReviewVerdict::Ask {
+            proposed_allow_rule,
+        } => {
             let req_id = format!("req_{}", Uuid::new_v4().simple());
             let perm_req = gpui_telegram_agent::ToolPermissionRequest::new(
                 req_id.clone(),
@@ -8740,7 +9688,10 @@ async fn mcp_permission_approve(
         }
     };
 
-    let allow = payload.get("allow").and_then(|v| v.as_bool()).unwrap_or(true);
+    let allow = payload
+        .get("allow")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
     let resolved = state.permission_dock.resolve_shared(req_id, allow);
 
     match resolved {
@@ -8791,7 +9742,10 @@ async fn computer_action_execute(
     let current_gen = broker.current_generation();
     let active_lease = broker.active_lease();
 
-    let req_gen = payload.get("generation").and_then(|v| v.as_u64()).unwrap_or(0);
+    let req_gen = payload
+        .get("generation")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
     if req_gen != current_gen {
         return (
             StatusCode::FORBIDDEN,
@@ -8839,8 +9793,7 @@ fn resolve_authorized_talk_session_id(
 ) -> std::result::Result<String, Response> {
     let is_admin = crate::routes::hermes::caller_is_admin(state, user_id);
     if let Some(sid) = requested_sid.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some(reserved_uid) =
-            crate::routes::hermes::extract_reserved_talk_session_owner(sid)
+        if let Some(reserved_uid) = crate::routes::hermes::extract_reserved_talk_session_owner(sid)
         {
             if reserved_uid != user_id.0 && !is_admin {
                 return Err(crate::routes::err_resp(
@@ -8899,7 +9852,12 @@ fn resolve_authorized_talk_session_id(
             Err(e) => return Err(crate::routes::map_telegram_err(e)),
         }
     }
-    if let Some(active_sid) = state.user_active_talk_sessions.read().get(&user_id).cloned() {
+    if let Some(active_sid) = state
+        .user_active_talk_sessions
+        .read()
+        .get(&user_id)
+        .cloned()
+    {
         match state.db.get_talk_session_owner(&active_sid) {
             Ok(Some(owner_uid)) if owner_uid != user_id.0 && !is_admin => {}
             Ok(_) => return Ok(active_sid),
@@ -8915,7 +9873,9 @@ fn resolve_authorized_talk_session_id(
     let candidate_held_by_other_mem = {
         let active = state.user_active_talk_sessions.read();
         let owned = active.get(&user_id).is_some_and(|s| s == &candidate_sid);
-        let active_other = active.iter().any(|(uid, s)| *uid != user_id && s == &candidate_sid);
+        let active_other = active
+            .iter()
+            .any(|(uid, s)| *uid != user_id && s == &candidate_sid);
         drop(active);
         active_other
             || (candidate_db_owner.is_none()
@@ -8934,13 +9894,11 @@ fn resolve_authorized_talk_session_id(
     };
     if needs_persist {
         let now_ms = Utc::now().timestamp_millis();
-        if let Err(e) = state.db.upsert_talk_session(
-            &fallback_sid,
-            user_id.0,
-            "listening",
-            &json!([]),
-            now_ms,
-        ) {
+        if let Err(e) =
+            state
+                .db
+                .upsert_talk_session(&fallback_sid, user_id.0, "listening", &json!([]), now_ms)
+        {
             return Err(crate::routes::map_telegram_err(e));
         }
     }
@@ -8958,9 +9916,11 @@ async fn talk_barge_in(
     body: Bytes,
 ) -> Response {
     let body_sid = if !body.is_empty() {
-        serde_json::from_slice::<Value>(&body)
-            .ok()
-            .and_then(|v| v.get("session_id").and_then(|s| s.as_str()).map(str::to_string))
+        serde_json::from_slice::<Value>(&body).ok().and_then(|v| {
+            v.get("session_id")
+                .and_then(|s| s.as_str())
+                .map(str::to_string)
+        })
     } else {
         None
     };
@@ -9002,9 +9962,11 @@ async fn talk_audio_enqueue(
     body: Bytes,
 ) -> Response {
     let body_sid = if q.session_id.is_none() && body.starts_with(b"{") {
-        serde_json::from_slice::<Value>(&body)
-            .ok()
-            .and_then(|v| v.get("session_id").and_then(|s| s.as_str()).map(str::to_string))
+        serde_json::from_slice::<Value>(&body).ok().and_then(|v| {
+            v.get("session_id")
+                .and_then(|s| s.as_str())
+                .map(str::to_string)
+        })
     } else {
         None
     };
@@ -9054,7 +10016,8 @@ mod ws_shutdown_tests {
     use tokio_tungstenite::tungstenite::Message as WsMessage;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_ws_shutdown_while_client_connected_releases_tantivy_lock_and_allows_immediate_reboot() {
+    async fn test_ws_shutdown_while_client_connected_releases_tantivy_lock_and_allows_immediate_reboot()
+     {
         let dir = tempfile::Builder::new()
             .prefix("gpui_ws_shutdown_")
             .tempdir()
@@ -9123,9 +10086,21 @@ mod ws_shutdown_tests {
             .expect("srv_task shutdown timeout")
             .expect("srv_task join");
 
-        assert_eq!(w_app.strong_count(), 0, "AppState leaked across WS shutdown");
-        assert_eq!(w_hub.strong_count(), 0, "GatewayHub leaked across WS shutdown");
-        assert_eq!(w_search.strong_count(), 0, "TantivyIndexer leaked across WS shutdown");
+        assert_eq!(
+            w_app.strong_count(),
+            0,
+            "AppState leaked across WS shutdown"
+        );
+        assert_eq!(
+            w_hub.strong_count(),
+            0,
+            "GatewayHub leaked across WS shutdown"
+        );
+        assert_eq!(
+            w_search.strong_count(),
+            0,
+            "TantivyIndexer leaked across WS shutdown"
+        );
 
         // Zero-retry single-shot Tantivy writer lock acquisition must succeed immediately
         let idx = tantivy::Index::open_in_dir(&tantivy_dir).expect("open tantivy dir");
@@ -9139,7 +10114,8 @@ mod ws_shutdown_tests {
         drop(rebooted);
 
         // Open client socket should observe server-side close/EOF promptly
-        let closed = tokio::time::timeout(std::time::Duration::from_millis(500), ws_stream.next()).await;
+        let closed =
+            tokio::time::timeout(std::time::Duration::from_millis(500), ws_stream.next()).await;
         match closed {
             Ok(None) | Ok(Some(Ok(WsMessage::Close(_)))) | Ok(Some(Err(_))) => {}
             other => panic!("expected WS client to observe server close/EOF, got {other:?}"),
@@ -9201,7 +10177,13 @@ mod alipay_rsa2_tests {
     /// at test runtime so zero key material is ever committed to source control.
     fn generate_ephemeral_rsa2048_keypair() -> (String, String, String) {
         let priv_out = Command::new("openssl")
-            .args(["genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"])
+            .args([
+                "genpkey",
+                "-algorithm",
+                "RSA",
+                "-pkeyopt",
+                "rsa_keygen_bits:2048",
+            ])
             .output()
             .expect("openssl genpkey must succeed");
         assert!(priv_out.status.success(), "openssl genpkey failed");
@@ -9240,7 +10222,10 @@ mod alipay_rsa2_tests {
         let pkcs1_out = pkcs1_child
             .wait_with_output()
             .expect("openssl rsa -RSAPublicKey_out");
-        assert!(pkcs1_out.status.success(), "openssl RSAPublicKey_out failed");
+        assert!(
+            pkcs1_out.status.success(),
+            "openssl RSAPublicKey_out failed"
+        );
         let pkcs1_pem = String::from_utf8(pkcs1_out.stdout).expect("utf8 pkcs1 pem");
 
         (priv_pem, spki_pem, pkcs1_pem)
@@ -9278,7 +10263,10 @@ mod alipay_rsa2_tests {
         let spki_b64 = strip_pem_armor(&spki_pem);
 
         let mut params = BTreeMap::new();
-        params.insert("out_trade_no".into(), "MEMBER_42_1700000000_abcd1234".into());
+        params.insert(
+            "out_trade_no".into(),
+            "MEMBER_42_1700000000_abcd1234".into(),
+        );
         params.insert("total_amount".into(), "21.00".into());
         params.insert("trade_status".into(), "TRADE_SUCCESS".into());
         let canonical = alipay_canonical_sign_content(&params);
@@ -9350,10 +10338,8 @@ mod alipay_rsa2_tests {
 
         // 2. Missing ALIPAY_PRIVATE_KEY MUST fail closed with 503
         {
-            let _guard = AlipayEnvGuard::new(&[
-                ("ALIPAY_PRIVATE_KEY", None),
-                ("ALIPAY_PUBLIC_KEY", None),
-            ]);
+            let _guard =
+                AlipayEnvGuard::new(&[("ALIPAY_PRIVATE_KEY", None), ("ALIPAY_PUBLIC_KEY", None)]);
             let resp = app
                 .clone()
                 .oneshot(
@@ -9399,25 +10385,35 @@ mod alipay_rsa2_tests {
                     .uri("/api/alipay/create-order")
                     .header("authorization", format!("Bearer {tok_a}"))
                     .header("content-type", "application/json")
-                    .body(Body::from(r#"{"plan":"monthly","platform":"app","user_id":999999}"#))
+                    .body(Body::from(
+                        r#"{"plan":"monthly","platform":"app","user_id":999999}"#,
+                    ))
                     .unwrap(),
             )
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
-        let body_bytes = axum::body::to_bytes(resp.into_body(), 1024 * 64).await.unwrap();
+        let body_bytes = axum::body::to_bytes(resp.into_body(), 1024 * 64)
+            .await
+            .unwrap();
         let created: Value = serde_json::from_slice(&body_bytes).unwrap();
         let order_id = created["orderId"].as_str().unwrap().to_string();
         let order_string = created["orderString"].as_str().unwrap();
 
         let stored = state.db.get_order(&order_id).unwrap().unwrap();
-        assert_eq!(stored.user_id, user_a.user_id, "order must bind to auth.user_id");
+        assert_eq!(
+            stored.user_id, user_a.user_id,
+            "order must bind to auth.user_id"
+        );
 
         let parsed_order_params: BTreeMap<String, String> =
             url::form_urlencoded::parse(order_string.as_bytes())
                 .map(|(k, v)| (k.into_owned(), v.into_owned()))
                 .collect();
-        assert_eq!(parsed_order_params.get("sign_type").map(String::as_str), Some("RSA2"));
+        assert_eq!(
+            parsed_order_params.get("sign_type").map(String::as_str),
+            Some("RSA2")
+        );
         let order_sig = parsed_order_params.get("sign").unwrap();
         let order_canonical = alipay_canonical_sign_content(&parsed_order_params);
         alipay_verify_rsa2(&order_canonical, order_sig, &spki_pem)
@@ -9473,7 +10469,9 @@ mod alipay_rsa2_tests {
                     .method("POST")
                     .uri("/api/alipay/notify")
                     .header("content-type", "application/x-www-form-urlencoded")
-                    .body(Body::from(format!("out_trade_no={order_id}&total_amount=21.00")))
+                    .body(Body::from(format!(
+                        "out_trade_no={order_id}&total_amount=21.00"
+                    )))
                     .unwrap(),
             )
             .await
@@ -9511,7 +10509,13 @@ mod alipay_rsa2_tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-        assert!(!state.db.get_user_membership(user_a.user_id).unwrap().is_active);
+        assert!(
+            !state
+                .db
+                .get_user_membership(user_a.user_id)
+                .unwrap()
+                .is_active
+        );
 
         // 6. Valid RSA2 WAIT_BUYER_PAY returns 200 "success" WITHOUT fulfilling membership
         let mut wait_params = BTreeMap::new();
@@ -9541,7 +10545,11 @@ mod alipay_rsa2_tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         assert!(
-            !state.db.get_user_membership(user_a.user_id).unwrap().is_active,
+            !state
+                .db
+                .get_user_membership(user_a.user_id)
+                .unwrap()
+                .is_active,
             "WAIT_BUYER_PAY must not fulfill membership"
         );
 
@@ -9573,7 +10581,11 @@ mod alipay_rsa2_tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         assert!(
-            state.db.get_user_membership(user_a.user_id).unwrap().is_active,
+            state
+                .db
+                .get_user_membership(user_a.user_id)
+                .unwrap()
+                .is_active,
             "Verified RSA2 TRADE_SUCCESS must fulfill membership"
         );
     }

@@ -20,9 +20,7 @@ use crate::engine::dag::{
 pub use crate::engine::session::SessionTurnContext;
 use crate::runtime_core::{RunSignals, SessionRunState, Ticket};
 use crate::security::approval::{ApprovalCheckResult, ApprovalLedger, sanitize_tool_arguments};
-use crate::security::capability::{
-    CapabilityError, CapabilityToken, SubagentCapabilityRequest,
-};
+use crate::security::capability::{CapabilityError, CapabilityToken, SubagentCapabilityRequest};
 use crate::tools::catalog::{
     FabushiToolCatalog, META_TOOL_CALL, META_TOOL_DESCRIBE, META_TOOL_SEARCH, ToolPromptPayload,
 };
@@ -54,7 +52,12 @@ pub enum EngineError {
 /// Async handler executing non-meta registered tools after sanitization and approval checks.
 #[async_trait]
 pub trait ToolExecutor: Send + Sync {
-    async fn execute(&self, session_id: &str, tool_name: &str, args: Value) -> Result<Value, String>;
+    async fn execute(
+        &self,
+        session_id: &str,
+        tool_name: &str,
+        args: Value,
+    ) -> Result<Value, String>;
 }
 
 /// Outcome of dispatching a tool call (either a progressive meta-tool or a concrete tool).
@@ -157,7 +160,11 @@ impl FabushiAgentEngine {
     }
 
     /// Starts a fenced turn using `opencode_core::AttemptCounter` + `SessionRunState`.
-    pub fn start_session_turn(&self, session_id: &str, signals: RunSignals) -> Ticket<&'static str> {
+    pub fn start_session_turn(
+        &self,
+        session_id: &str,
+        signals: RunSignals,
+    ) -> Ticket<&'static str> {
         self.with_session(session_id, |ctx| ctx.fence.start_turn(signals))
     }
 
@@ -212,13 +219,12 @@ impl FabushiAgentEngine {
 
         match tool_name.trim() {
             META_TOOL_SEARCH => {
-                let query = clean
-                    .get("query")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| EngineError::InvalidMetaToolArgs {
+                let query = clean.get("query").and_then(Value::as_str).ok_or_else(|| {
+                    EngineError::InvalidMetaToolArgs {
                         name: META_TOOL_SEARCH.into(),
                         reason: "missing string field `query`".into(),
-                    })?;
+                    }
+                })?;
                 let limit = clean
                     .get("limit")
                     .and_then(Value::as_u64)
@@ -233,20 +239,17 @@ impl FabushiAgentEngine {
                 });
             }
             META_TOOL_DESCRIBE => {
-                let target_name = clean
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| EngineError::InvalidMetaToolArgs {
+                let target_name = clean.get("name").and_then(Value::as_str).ok_or_else(|| {
+                    EngineError::InvalidMetaToolArgs {
                         name: META_TOOL_DESCRIBE.into(),
                         reason: "missing string field `name`".into(),
-                    })?;
-                let detail = self
-                    .catalog
-                    .lock()
-                    .describe(target_name)
-                    .ok_or_else(|| EngineError::UnknownTool {
+                    }
+                })?;
+                let detail = self.catalog.lock().describe(target_name).ok_or_else(|| {
+                    EngineError::UnknownTool {
                         name: target_name.to_string(),
-                    })?;
+                    }
+                })?;
                 self.with_session(session_id, |ctx| {
                     ctx.hydrated_tools.insert(detail.name.clone());
                 });
@@ -258,17 +261,13 @@ impl FabushiAgentEngine {
                 });
             }
             META_TOOL_CALL => {
-                let target_name = clean
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| EngineError::InvalidMetaToolArgs {
+                let target_name = clean.get("name").and_then(Value::as_str).ok_or_else(|| {
+                    EngineError::InvalidMetaToolArgs {
                         name: META_TOOL_CALL.into(),
                         reason: "missing string field `name`".into(),
-                    })?;
-                let inner_args = clean
-                    .get("arguments")
-                    .cloned()
-                    .unwrap_or_else(|| json!({}));
+                    }
+                })?;
+                let inner_args = clean.get("arguments").cloned().unwrap_or_else(|| json!({}));
                 return self
                     .execute_concrete_tool(
                         session_id,
@@ -304,7 +303,11 @@ impl FabushiAgentEngine {
         require_approval: bool,
         executor: &dyn ToolExecutor,
     ) -> Result<ToolDispatchOutcome, EngineError> {
-        let exists = self.catalog.lock().resolve_call_target(target_name).is_some();
+        let exists = self
+            .catalog
+            .lock()
+            .resolve_call_target(target_name)
+            .is_some();
         if !exists {
             return Err(EngineError::UnknownTool {
                 name: target_name.to_string(),
@@ -379,12 +382,12 @@ impl FabushiAgentEngine {
             let ready = plan.ready_task_ids();
             for task_id in ready {
                 let task_gen = plan.mark_running(&task_id)?;
-                let node = plan
-                    .get_node(&task_id)
-                    .cloned()
-                    .ok_or_else(|| DagError::TaskNotFound {
-                        task_id: task_id.clone(),
-                    })?;
+                let node =
+                    plan.get_node(&task_id)
+                        .cloned()
+                        .ok_or_else(|| DagError::TaskNotFound {
+                            task_id: task_id.clone(),
+                        })?;
 
                 let child_cap =
                     parent_capability.derive_child(&SubagentCapabilityRequest::default())?;
@@ -394,25 +397,27 @@ impl FabushiAgentEngine {
                 let slug = format!("{run_id}-{task_id}");
                 let requires_write = node.requires_write;
                 let preferred_branch = node.preferred_branch.clone();
-                let lease = tokio::task::spawn_blocking(move || -> Result<WorkspaceLease, WorkspaceError> {
-                    if requires_write {
-                        match WorkspaceManager::acquire_git_worktree(
-                            &ws_root_owned,
-                            &wt_root_owned,
-                            &slug,
-                            preferred_branch.as_deref(),
-                            true,
-                        ) {
-                            Ok(wt_lease) => Ok(wt_lease),
-                            Err(WorkspaceError::NotAGitRepository { .. }) => {
-                                WorkspaceManager::acquire_temp_sandbox(&slug)
+                let lease = tokio::task::spawn_blocking(
+                    move || -> Result<WorkspaceLease, WorkspaceError> {
+                        if requires_write {
+                            match WorkspaceManager::acquire_git_worktree(
+                                &ws_root_owned,
+                                &wt_root_owned,
+                                &slug,
+                                preferred_branch.as_deref(),
+                                true,
+                            ) {
+                                Ok(wt_lease) => Ok(wt_lease),
+                                Err(WorkspaceError::NotAGitRepository { .. }) => {
+                                    WorkspaceManager::acquire_temp_sandbox(&slug)
+                                }
+                                Err(err) => Err(err),
                             }
-                            Err(err) => Err(err),
+                        } else {
+                            WorkspaceManager::acquire_read_only_inherit(&ws_root_owned)
                         }
-                    } else {
-                        WorkspaceManager::acquire_read_only_inherit(&ws_root_owned)
-                    }
-                })
+                    },
+                )
                 .await
                 .map_err(|e| EngineError::ToolExecutionFailed {
                     name: "workspace_lease".into(),
@@ -534,215 +539,5 @@ impl FabushiAgentEngine {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::runtime_core::{Delivery, StepTiming};
-    use crate::tools::catalog::{ToolDefinition, ToolExposureTier, ToolSource};
-    use crate::workspace::WorkspaceLeaseKind;
-    use std::process::Command;
-
-    struct EchoToolExecutor;
-
-    #[async_trait]
-    impl ToolExecutor for EchoToolExecutor {
-        async fn execute(
-            &self,
-            _session_id: &str,
-            tool_name: &str,
-            args: Value,
-        ) -> Result<Value, String> {
-            Ok(json!({ "executed": tool_name, "args": args }))
-        }
-    }
-
-    struct DiamondDagWorker;
-
-    #[async_trait]
-    impl DagWorkerExecutor for DiamondDagWorker {
-        async fn execute_node(&self, ctx: &DagWorkerContext) -> Result<Value, String> {
-            if ctx.task.requires_write {
-                assert!(
-                    matches!(ctx.workspace_lease.kind(), WorkspaceLeaseKind::GitWorktree { .. }),
-                    "write task must receive an isolated GitWorktree lease"
-                );
-                let marker = ctx
-                    .workspace_lease
-                    .working_dir()
-                    .join(format!("{}.txt", ctx.task.task_id));
-                std::fs::write(&marker, format!("gen={}", ctx.consumer_generation))
-                    .map_err(|e| e.to_string())?;
-            } else {
-                assert!(
-                    matches!(ctx.workspace_lease.kind(), WorkspaceLeaseKind::ReadOnlyInherit { .. }),
-                    "read-only task must receive ReadOnlyInherit lease"
-                );
-            }
-            Ok(json!({
-                "task_id": ctx.task.task_id,
-                "working_dir": ctx.workspace_lease.working_dir().to_string_lossy(),
-                "dep_count": ctx.dependency_outputs.len(),
-            }))
-        }
-    }
-
-    fn init_git_repo() -> tempfile::TempDir {
-        let dir = tempfile::tempdir().expect("temp repo");
-        for args in [
-            vec!["init"],
-            vec!["config", "user.email", "engine@fabushi.local"],
-            vec!["config", "user.name", "Fabushi Engine"],
-        ] {
-            let status = Command::new("git")
-                .current_dir(dir.path())
-                .args(&args)
-                .status()
-                .expect("git cmd");
-            assert!(status.success());
-        }
-        std::fs::write(dir.path().join("README.md"), "# Engine Test\n").expect("write");
-        assert!(Command::new("git").current_dir(dir.path()).args(["add", "."]).status().expect("add").success());
-        assert!(Command::new("git").current_dir(dir.path()).args(["commit", "-m", "init"]).status().expect("commit").success());
-        dir
-    }
-
-    #[tokio::test]
-    async fn engine_integrates_opencode_core_and_progressive_tool_discovery() {
-        let wt_dir = tempfile::tempdir().expect("wt");
-        let mut catalog = FabushiToolCatalog::new();
-        catalog
-            .register(ToolDefinition {
-                name: "sql_migrate".into(),
-                short_summary: "Run database schema migration".into(),
-                description: "Executes pending SQLite schema migrations safely".into(),
-                parameters_schema: json!({"type": "object", "properties": {"version": {"type": "integer"}}}),
-                tags: vec!["sql".into(), "database".into()],
-                tier: ToolExposureTier::Deferred,
-                source: ToolSource::Builtin,
-                concurrency_safe: false,
-            })
-            .expect("register");
-
-        let approvals = Arc::new(ApprovalLedger::new());
-        let engine = FabushiAgentEngine::new(catalog, Arc::clone(&approvals), wt_dir.path());
-
-        // 1. opencode_core Attempt + QueueMachine + LineReveal + TurnTpsCalculator integration.
-        let _ticket = engine.start_session_turn("sess-1", RunSignals { thinking: true, ..Default::default() });
-        let tps = engine.with_session("sess-1", |ctx| {
-            let effects = ctx.enqueue_prompt("p1", "Follow up", Delivery::Queue, 1_000);
-            assert!(!effects.is_empty());
-            let attempt = ctx.queue.current_attempt();
-            ctx.confirm_queue_mutation(attempt);
-            assert_eq!(ctx.queue.items().len(), 1);
-
-            ctx.reveal.start_message("msg-1", "", false);
-            let _ = ctx.push_stream_delta("Hello **Fabushi**", 50.0);
-            ctx.reveal.finish();
-            assert_eq!(ctx.reveal.tick(100.0), "Hello **Fabushi**");
-
-            ctx.step_timings.push(StepTiming {
-                output_tokens: 100,
-                first_token_ms: Some(1_000),
-                streamed_ms: Some(3_000),
-                finished: true,
-            });
-            ctx.compute_turn_tps()
-        });
-        assert!((tps.expect("tps") - 50.0).abs() < 1e-6);
-
-        // 2. Progressive two-tier tool discovery: initially deferred, hydrated after tool_describe.
-        let before = engine.build_session_tool_payload("sess-1");
-        assert!(!before.direct_schemas.iter().any(|s| s.name == "sql_migrate"));
-
-        let exec = EchoToolExecutor;
-        let search_out = engine
-            .dispatch_tool_call("sess-1", META_TOOL_SEARCH, &json!({"query": "database migration"}), false, &exec)
-            .await
-            .expect("search");
-        assert_eq!(search_out.result["hits"][0]["name"], "sql_migrate");
-
-        let desc_out = engine
-            .dispatch_tool_call("sess-1", META_TOOL_DESCRIBE, &json!({"name": "sql_migrate"}), false, &exec)
-            .await
-            .expect("describe");
-        assert_eq!(desc_out.hydrated_tool.as_deref(), Some("sql_migrate"));
-
-        let after = engine.build_session_tool_payload("sess-1");
-        assert!(after.direct_schemas.iter().any(|s| s.name == "sql_migrate"));
-
-        // 3. tool_call requires approval when gated, then succeeds once approved.
-        let call_args = json!({"name": "sql_migrate", "arguments": {"version": 2}, "approveNode": true});
-        assert!(matches!(
-            engine.dispatch_tool_call("sess-1", META_TOOL_CALL, &call_args, true, &exec).await,
-            Err(EngineError::ApprovalRequired { .. })
-        ));
-        approvals.grant_once("sess-1", "sql_migrate", &json!({"version": 2}));
-        let call_out = engine
-            .dispatch_tool_call("sess-1", META_TOOL_CALL, &call_args, true, &exec)
-            .await
-            .expect("approved call");
-        assert_eq!(call_out.result["executed"], "sql_migrate");
-        assert_eq!(call_out.stripped_trust_fields, vec!["approveNode".to_string()]);
-    }
-
-    #[tokio::test]
-    async fn diamond_dag_executes_with_isolated_git_worktrees_and_mailbox() {
-        let repo = init_git_repo();
-        let wt_root = tempfile::tempdir().expect("wt root");
-        let engine = FabushiAgentEngine::new(
-            FabushiToolCatalog::new(),
-            Arc::new(ApprovalLedger::new()),
-            wt_root.path(),
-        );
-        let root_cap = CapabilityToken::new_root(["read", "write"], 3, false, None, repo.path());
-
-        let specs = vec![
-            DagTaskSpec {
-                task_id: "inspect".into(),
-                title: "Read repo".into(),
-                dependencies: vec![],
-                requires_write: false,
-                preferred_branch: None,
-                payload: Value::Null,
-            },
-            DagTaskSpec {
-                task_id: "writer-a".into(),
-                title: "Edit branch A".into(),
-                dependencies: vec!["inspect".into()],
-                requires_write: true,
-                preferred_branch: None,
-                payload: Value::Null,
-            },
-            DagTaskSpec {
-                task_id: "writer-b".into(),
-                title: "Edit branch B".into(),
-                dependencies: vec!["inspect".into()],
-                requires_write: true,
-                preferred_branch: None,
-                payload: Value::Null,
-            },
-            DagTaskSpec {
-                task_id: "verify".into(),
-                title: "Verify combined".into(),
-                dependencies: vec!["writer-a".into(), "writer-b".into()],
-                requires_write: false,
-                preferred_branch: None,
-                payload: Value::Null,
-            },
-        ];
-
-        let report = engine
-            .run_dag("dag-diamond", specs, &root_cap, repo.path(), Arc::new(DiamondDagWorker))
-            .await
-            .expect("run dag");
-
-        assert_eq!(report.node_statuses.len(), 4);
-        assert!(report.node_statuses.values().all(|&s| s == DagTaskStatus::Completed));
-        assert_eq!(report.node_outputs["verify"]["dep_count"], 2);
-        // Parallel write tasks received distinct isolated worktree paths.
-        assert_ne!(
-            report.node_outputs["writer-a"]["working_dir"],
-            report.node_outputs["writer-b"]["working_dir"]
-        );
-        assert_eq!(report.mailbox_messages.len(), 4);
-    }
-}
+#[path = "runner_tests.rs"]
+mod tests;

@@ -54,8 +54,9 @@ pub fn resolve_driver_program(
 ) -> Result<PathBuf, String> {
     let dirs = default_search_dirs();
     if let Some(raw) = override_bin.map(str::trim).filter(|s| !s.is_empty()) {
-        return resolve_binary_in_dirs(raw, &dirs)
-            .ok_or_else(|| format!("Configured executable `{raw}` was not found or is not executable"));
+        return resolve_binary_in_dirs(raw, &dirs).ok_or_else(|| {
+            format!("Configured executable `{raw}` was not found or is not executable")
+        });
     }
     find_driver_binary_in_dirs(kind, &dirs).ok_or_else(|| {
         format!(
@@ -114,9 +115,7 @@ pub async fn write_json_line<W: AsyncWriteExt + Unpin>(
 }
 
 /// Drains child stderr concurrently in a bounded ring so pipes never block on 64 KiB OS buffers.
-pub fn spawn_bounded_stderr_drain(
-    stderr: tokio::process::ChildStderr,
-) -> JoinHandle<Vec<String>> {
+pub fn spawn_bounded_stderr_drain(stderr: tokio::process::ChildStderr) -> JoinHandle<Vec<String>> {
     tokio::spawn(async move {
         let mut reader = BufReader::new(stderr);
         let mut tail = Vec::with_capacity(32);

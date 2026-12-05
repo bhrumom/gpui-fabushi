@@ -1,10 +1,16 @@
 use serde::{Deserialize, Serialize};
 
-fn default_true() -> bool { true }
+fn default_true() -> bool {
+    true
+}
 
-fn default_feed_limit() -> usize { 25 }
+fn default_feed_limit() -> usize {
+    25
+}
 
-fn default_thread_total() -> u32 { 1 }
+fn default_thread_total() -> u32 {
+    1
+}
 
 // =============================================================================
 // 1. Canonical Identity & First-Class Human + Bot Actor Types
@@ -21,7 +27,11 @@ pub enum ActorKind {
 
 impl ActorKind {
     pub const fn as_str(self) -> &'static str {
-        match self { Self::Human => "human", Self::Bot => "bot", Self::HybridAgent => "hybrid_agent", }
+        match self {
+            Self::Human => "human",
+            Self::Bot => "bot",
+            Self::HybridAgent => "hybrid_agent",
+        }
     }
 
     pub fn parse(raw: &str) -> Option<Self> {
@@ -33,7 +43,9 @@ impl ActorKind {
         }
     }
 
-    pub const fn is_bot_like(self) -> bool { matches!(self, Self::Bot | Self::HybridAgent) }
+    pub const fn is_bot_like(self) -> bool {
+        matches!(self, Self::Bot | Self::HybridAgent)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -312,7 +324,12 @@ pub enum MuteBlockActionKind {
 }
 
 impl MuteBlockActionKind {
-    pub const fn as_str(self) -> &'static str { match self { Self::Mute => "mute", Self::Block => "block", } }
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Mute => "mute",
+            Self::Block => "block",
+        }
+    }
 
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
@@ -1196,11 +1213,21 @@ pub struct AlgoPreferencesDto {
     pub allow_nsfw: bool,
 }
 
-fn default_recency_weight() -> f64 { 0.35 }
-fn default_affinity_weight() -> f64 { 0.35 }
-fn default_quality_weight() -> f64 { 0.30 }
-fn default_discovery_ratio() -> f64 { 0.15 }
-fn default_bot_content_ratio() -> f64 { 0.50 }
+fn default_recency_weight() -> f64 {
+    0.35
+}
+fn default_affinity_weight() -> f64 {
+    0.35
+}
+fn default_quality_weight() -> f64 {
+    0.30
+}
+fn default_discovery_ratio() -> f64 {
+    0.15
+}
+fn default_bot_content_ratio() -> f64 {
+    0.50
+}
 
 impl Default for AlgoPreferencesDto {
     fn default() -> Self {
@@ -1294,7 +1321,11 @@ pub struct FeedQueryParams {
 
 fn normalize_community_slug_param(raw: &str) -> String {
     let lower = raw.trim().to_ascii_lowercase();
-    lower.strip_prefix("c/").or_else(|| lower.strip_prefix("r/")).unwrap_or(&lower).to_string()
+    lower
+        .strip_prefix("c/")
+        .or_else(|| lower.strip_prefix("r/"))
+        .unwrap_or(&lower)
+        .to_string()
 }
 
 impl FeedQueryParams {
@@ -1329,14 +1360,32 @@ impl FeedQueryParams {
             }
         };
 
-        let sort = self.sort.as_deref().and_then(FeedSort::parse).unwrap_or_else(|| {
-                if self.tab.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("latest"))
-                { FeedSort::New } else { FeedSort::Algo }
+        let sort = self
+            .sort
+            .as_deref()
+            .and_then(FeedSort::parse)
+            .unwrap_or_else(|| {
+                if self
+                    .tab
+                    .as_deref()
+                    .is_some_and(|t| t.eq_ignore_ascii_case("latest"))
+                {
+                    FeedSort::New
+                } else {
+                    FeedSort::Algo
+                }
             });
 
-        let time_window = self.time.as_deref().and_then(TimeWindow::parse).unwrap_or(TimeWindow::All);
+        let time_window = self
+            .time
+            .as_deref()
+            .and_then(TimeWindow::parse)
+            .unwrap_or(TimeWindow::All);
 
-        let actor_filter = self.actor_filter.as_deref().and_then(ActorFilter::parse)
+        let actor_filter = self
+            .actor_filter
+            .as_deref()
+            .and_then(ActorFilter::parse)
             .unwrap_or(ActorFilter::AllCitizens);
 
         FeedRequestDto {
@@ -1502,7 +1551,9 @@ impl CommunityMemberRole {
         }
     }
 
-    pub const fn is_moderator(self) -> bool { matches!(self, Self::Owner | Self::Mod | Self::BotMod) }
+    pub const fn is_moderator(self) -> bool {
+        matches!(self, Self::Owner | Self::Mod | Self::BotMod)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -1951,7 +2002,11 @@ pub enum CommunityListKind {
 
 impl CommunityListKind {
     pub const fn as_str(self) -> &'static str {
-        match self { Self::ActorList => "actor_list", Self::CustomFeed => "custom_feed", Self::Mixed => "mixed", }
+        match self {
+            Self::ActorList => "actor_list",
+            Self::CustomFeed => "custom_feed",
+            Self::Mixed => "mixed",
+        }
     }
 
     pub fn parse(raw: &str) -> Option<Self> {
@@ -2321,4 +2376,3 @@ pub struct AtProtoCreationCrosspostDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ozone_label_val: Option<String>,
 }
-

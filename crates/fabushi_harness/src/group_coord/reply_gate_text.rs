@@ -94,8 +94,8 @@ pub(super) fn text_has_at_mention_label(text: &str, label_lower: &str) -> bool {
     let mut search_from = 0usize;
     while let Some(rel) = text_lower[search_from..].find('@') {
         let at_idx = search_from + rel;
-        let prev_ident = at_idx > 0
-            && (bytes[at_idx - 1].is_ascii_alphanumeric() || bytes[at_idx - 1] == b'_');
+        let prev_ident =
+            at_idx > 0 && (bytes[at_idx - 1].is_ascii_alphanumeric() || bytes[at_idx - 1] == b'_');
         if !prev_ident {
             let after = &text_lower[at_idx + 1..];
             if let Some(rem) = after.strip_prefix(label_lower) {
@@ -259,7 +259,9 @@ pub(super) fn contains_term(haystack_lower: &str, needle_lower: &str) -> bool {
 pub(super) fn is_low_signal_acknowledgement(trimmed: &str) -> bool {
     let lower = trimmed
         .to_lowercase()
-        .trim_matches(|c: char| matches!(c, '!' | '.' | '。' | '！' | '~' | '～' | ',' | '，' | ' '))
+        .trim_matches(|c: char| {
+            matches!(c, '!' | '.' | '。' | '！' | '~' | '～' | ',' | '，' | ' ')
+        })
         .to_string();
     if matches!(
         lower.as_str(),
@@ -414,9 +416,5 @@ pub(super) fn text_similarity(a: &str, b: &str) -> f32 {
     let gb = char_ngrams(&nb, 3);
     let inter = ga.intersection(&gb).count() as f32;
     let union = ga.union(&gb).count() as f32;
-    if union <= 0.0 {
-        0.0
-    } else {
-        inter / union
-    }
+    if union <= 0.0 { 0.0 } else { inter / union }
 }

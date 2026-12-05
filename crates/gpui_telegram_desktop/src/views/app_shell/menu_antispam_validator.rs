@@ -44,9 +44,9 @@ impl Default for MenuAntispamValidator {
 
 impl Render for MenuAntispamValidator {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .text_xs()
-            .text_color(rgb(0x82868A))
-            .child(format!("AntispamValidator: can_moderate={}", self.can_moderate()))
+        div().text_xs().text_color(rgb(0x82868A)).child(format!(
+            "AntispamValidator: can_moderate={}",
+            self.can_moderate()
+        ))
     }
 }

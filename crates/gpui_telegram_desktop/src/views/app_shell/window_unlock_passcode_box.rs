@@ -60,7 +60,12 @@ impl Render for WindowUnlockPasscodeBox {
             .p(px(20.0))
             .bg(rgb(0x17212B))
             .rounded(px(8.0))
-            .child(div().font_weight(FontWeight::BOLD).text_color(rgb(0xFFFFFF)).child("Enter Passcode"))
+            .child(
+                div()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(0xFFFFFF))
+                    .child("Enter Passcode"),
+            )
             .child(
                 div()
                     .h(px(36.0))
@@ -74,10 +79,12 @@ impl Render for WindowUnlockPasscodeBox {
                         "● ● ● ●".to_string()
                     } else {
                         "●".repeat(self.passcode_input.len())
-                    })
+                    }),
             )
-            .children(self.error_message.as_ref().map(|msg| {
-                div().text_xs().text_color(rgb(0xE53935)).child(msg.clone())
-            }))
+            .children(
+                self.error_message
+                    .as_ref()
+                    .map(|msg| div().text_xs().text_color(rgb(0xE53935)).child(msg.clone())),
+            )
     }
 }

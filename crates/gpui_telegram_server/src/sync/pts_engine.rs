@@ -1,7 +1,9 @@
 use crate::db::ServerDatabase;
 use gpui_telegram_core::error::{Result, TelegramError};
 use gpui_telegram_core::types::ChatId;
-use gpui_telegram_proto::sync::{PtsUpdate, SyncGetDifferenceRequest, SyncGetDifferenceResponse, UpdateEvent};
+use gpui_telegram_proto::sync::{
+    PtsUpdate, SyncGetDifferenceRequest, SyncGetDifferenceResponse, UpdateEvent,
+};
 use parking_lot::{ReentrantMutex, ReentrantMutexGuard};
 use rusqlite::params;
 use std::hash::{Hash, Hasher};
@@ -20,7 +22,10 @@ pub struct PtsEngine {
 
 impl std::fmt::Debug for PtsEngine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PtsEngine").field("db", &self.db).field("striped_buckets", &STRIPED_LOCK_BUCKETS).finish()
+        f.debug_struct("PtsEngine")
+            .field("db", &self.db)
+            .field("striped_buckets", &STRIPED_LOCK_BUCKETS)
+            .finish()
     }
 }
 
@@ -28,8 +33,13 @@ impl PtsEngine {
     /// Creates a new PtsEngine backed by `ServerDatabase`.
     pub fn new(db: Arc<ServerDatabase>) -> Self {
         let mut locks = Vec::with_capacity(STRIPED_LOCK_BUCKETS);
-        for _ in 0..STRIPED_LOCK_BUCKETS { locks.push(ReentrantMutex::new(())); }
-        Self { db, striped_locks: Arc::new(locks), }
+        for _ in 0..STRIPED_LOCK_BUCKETS {
+            locks.push(ReentrantMutex::new(()));
+        }
+        Self {
+            db,
+            striped_locks: Arc::new(locks),
+        }
     }
 
     /// Creates an in-memory PtsEngine instance (ideal for tests).
@@ -38,7 +48,9 @@ impl PtsEngine {
         Ok(Self::new(db))
     }
 
-    pub fn db(&self) -> &Arc<ServerDatabase> { &self.db }
+    pub fn db(&self) -> &Arc<ServerDatabase> {
+        &self.db
+    }
 
     /// Acquires the striped reentrant lock bucket for `chat_id`.
     pub fn lock_chat(&self, chat_id: ChatId) -> ReentrantMutexGuard<'_, ()> {
@@ -50,7 +62,12 @@ impl PtsEngine {
 
     /// Atomically increments the chat's monotonic PTS by `count` and records the update event.
     /// Invariant: Zero gaps, zero duplicates.
-    pub fn advance_pts(&self, chat_id: ChatId, count: u64, event: UpdateEvent) -> Result<(u64, PtsUpdate)> {
+    pub fn advance_pts(
+        &self,
+        chat_id: ChatId,
+        count: u64,
+        event: UpdateEvent,
+    ) -> Result<(u64, PtsUpdate)> {
         if count == 0 {
             let current = self.db.get_current_pts(chat_id)?;
             let update = PtsUpdate {
@@ -65,7 +82,8 @@ impl PtsEngine {
 
         let _guard = self.lock_chat(chat_id);
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let payload_json = serde_json::to_string(&event).map_err(|e| TelegramError::Serialization(e.to_string()))?;
+        let payload_json = serde_json::to_string(&event)
+            .map_err(|e| TelegramError::Serialization(e.to_string()))?;
 
         let event_type = match &event {
             UpdateEvent::NewMessage(_) => "new_message",
@@ -163,13 +181,20 @@ impl PtsEngine {
     }
 
     /// Returns the current monotonic PTS for `chat_id`.
-    pub fn current_pts(&self, chat_id: ChatId) -> Result<u64> { self.db.get_current_pts(chat_id) }
+    pub fn current_pts(&self, chat_id: ChatId) -> Result<u64> {
+        self.db.get_current_pts(chat_id)
+    }
 
     /// Returns the lowest retained PTS in the journal for `chat_id`.
-    pub fn journal_floor_pts(&self, chat_id: ChatId) -> Result<u64> { self.db.get_journal_floor_pts(chat_id) }
+    pub fn journal_floor_pts(&self, chat_id: ChatId) -> Result<u64> {
+        self.db.get_journal_floor_pts(chat_id)
+    }
 
     /// Delegates difference catch-up queries to `SyncDifferenceService`.
-    pub fn get_difference(&self, req: &SyncGetDifferenceRequest) -> Result<SyncGetDifferenceResponse> {
+    pub fn get_difference(
+        &self,
+        req: &SyncGetDifferenceRequest,
+    ) -> Result<SyncGetDifferenceResponse> {
         crate::sync::diff::SyncDifferenceService::new(self.db.clone()).get_difference(req)
     }
 
@@ -185,24 +210,35 @@ impl PtsEngine {
     }
 
     /// Manually prunes old journal entries preserving at least `keep_limit` latest updates.
-    pub fn prune_journal(&self, chat_id: ChatId, keep_limit: usize, max_age_ms: i64) -> Result<usize> {
+    pub fn prune_journal(
+        &self,
+        chat_id: ChatId,
+        keep_limit: usize,
+        max_age_ms: i64,
+    ) -> Result<usize> {
         let _guard = self.lock_chat(chat_id);
         let now_ms = chrono::Utc::now().timestamp_millis();
         let cutoff_ms = now_ms - max_age_ms;
 
         self.db.pool().with_transaction(|tx| {
             let current_pts: i64 = tx
-                .query_row("SELECT pts FROM pts_sequences WHERE chat_id = ?1", params![chat_id.0], |row| row.get(0),)
+                .query_row(
+                    "SELECT pts FROM pts_sequences WHERE chat_id = ?1",
+                    params![chat_id.0],
+                    |row| row.get(0),
+                )
                 .unwrap_or(0);
 
-            let deleted = tx.execute(
+            let deleted = tx
+                .execute(
                     r#"
                     DELETE FROM pts_updates
                     WHERE chat_id = ?1
                       AND (pts <= ?2 - ?3 OR date_ms < ?4)
                     "#,
                     params![chat_id.0, current_pts, keep_limit as i64, cutoff_ms],
-                ).map_err(|e| TelegramError::Database(e.to_string()))?;
+                )
+                .map_err(|e| TelegramError::Database(e.to_string()))?;
 
             Ok(deleted)
         })

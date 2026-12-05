@@ -389,7 +389,9 @@ pub fn evaluate_avatar_spec(req: &AvatarEvalRequest) -> Result<AvatarEvalReport,
 
     let effective_expr = if let Some(ex) = explicit_expr {
         ex
-    } else if req.working_faces && matches!(resolved_mood, AvatarMood::Working | AvatarMood::Connecting) {
+    } else if req.working_faces
+        && matches!(resolved_mood, AvatarMood::Working | AvatarMood::Connecting)
+    {
         let tick = ((t_sec.max(0.0) * 1000.0) / (WORKING_FACE_NOMINAL_MS as f64)).floor() as usize;
         working_cycle_for_seed(&req.seed, tick)
     } else {
@@ -411,7 +413,9 @@ pub fn evaluate_avatar_spec(req: &AvatarEvalRequest) -> Result<AvatarEvalReport,
             let param_state = match req.state.as_deref() {
                 Some(raw) => parse_parametric_state(raw)
                     .ok_or_else(|| AvatarEvalError::InvalidState(raw.to_string()))?,
-                None => avatar_mood_presentation(resolved_mood).state.to_parametric(),
+                None => avatar_mood_presentation(resolved_mood)
+                    .state
+                    .to_parametric(),
             };
             let mut engine = BloubBotEngine::new(
                 bloub_to_engine_shape(effective_shape),

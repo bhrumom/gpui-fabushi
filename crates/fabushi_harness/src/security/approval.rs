@@ -66,13 +66,10 @@ pub const FORBIDDEN_PREFIX_BINARIES: &[&str] = &[
     "find",
 ];
 
-const SAFE_READONLY_INFO_CMDS: &[&str] = &[
-    "pwd", "date", "whoami", "uname", "which", "echo",
-];
+const SAFE_READONLY_INFO_CMDS: &[&str] = &["pwd", "date", "whoami", "uname", "which", "echo"];
 
-const WORKSPACE_SCOPED_READONLY_FILE_CMDS: &[&str] = &[
-    "ls", "cat", "head", "tail", "wc", "stat", "file",
-];
+const WORKSPACE_SCOPED_READONLY_FILE_CMDS: &[&str] =
+    &["ls", "cat", "head", "tail", "wc", "stat", "file"];
 
 const SAFE_READONLY_GIT_SUBCMDS: &[&str] = &[
     "status",
@@ -103,9 +100,13 @@ const SHELL_METACHAR_SEQS: &[&str] = &[";", "|", "&", ">", "<", "`", "$(", "${",
 pub enum ApprovalPolicyError {
     #[error("command cannot be empty")]
     EmptyCommand,
-    #[error("shell or interpreter `{binary}` cannot be generalized as a session prefix rule; use exact argument hash approval instead")]
+    #[error(
+        "shell or interpreter `{binary}` cannot be generalized as a session prefix rule; use exact argument hash approval instead"
+    )]
     ShellPrefixGeneralizationForbidden { binary: String },
-    #[error("command contains shell metacharacters or chaining (`{token}`) and cannot be generalized as a session prefix rule")]
+    #[error(
+        "command contains shell metacharacters or chaining (`{token}`) and cannot be generalized as a session prefix rule"
+    )]
     ShellMetacharacterForbidden { token: String },
 }
 
@@ -148,10 +149,8 @@ pub fn canonical_args_sha256(args: &Value) -> String {
 fn canonicalize_json(value: &Value) -> Value {
     match value {
         Value::Object(map) => {
-            let sorted: BTreeMap<&String, Value> = map
-                .iter()
-                .map(|(k, v)| (k, canonicalize_json(v)))
-                .collect();
+            let sorted: BTreeMap<&String, Value> =
+                map.iter().map(|(k, v)| (k, canonicalize_json(v))).collect();
             let mut out = serde_json::Map::with_capacity(sorted.len());
             for (k, v) in sorted {
                 out.insert(k.clone(), v);
@@ -311,7 +310,9 @@ pub fn is_safe_readonly_command_in_workspace(command: &str, allowed_roots: &[Pat
 
 fn has_dangerous_git_flags(args: &[&str]) -> bool {
     for raw in args {
-        let lower = raw.trim_matches(|c| c == '"' || c == '\'').to_ascii_lowercase();
+        let lower = raw
+            .trim_matches(|c| c == '"' || c == '\'')
+            .to_ascii_lowercase();
         if lower == "-c" || lower.starts_with("-c=") {
             return true;
         }
@@ -378,7 +379,10 @@ fn all_readonly_file_args_within_roots(
             };
             matched
         };
-        if !canonical_roots.iter().any(|root| resolved.starts_with(root)) {
+        if !canonical_roots
+            .iter()
+            .any(|root| resolved.starts_with(root))
+        {
             return false;
         }
     }
@@ -583,8 +587,12 @@ mod tests {
         assert_eq!(ledger.pending_single_use_count("s1"), 1);
 
         // First matching call consumes the single-use entry.
-        let first = ledger.check_and_consume("s1", "terminal", &args_a_reordered, Some("rm -rf build"));
-        assert!(matches!(first, ApprovalCheckResult::ApprovedOnceConsumed { .. }));
+        let first =
+            ledger.check_and_consume("s1", "terminal", &args_a_reordered, Some("rm -rf build"));
+        assert!(matches!(
+            first,
+            ApprovalCheckResult::ApprovedOnceConsumed { .. }
+        ));
         assert_eq!(ledger.pending_single_use_count("s1"), 0);
 
         // Second identical call MUST require approval again.
@@ -641,9 +649,14 @@ mod tests {
         ] {
             let err = ledger
                 .grant_session_command_prefix("s1", "terminal", dangerous)
-                .expect_err(&format!("expected shell/interpreter rejection for: {dangerous}"));
+                .expect_err(&format!(
+                    "expected shell/interpreter rejection for: {dangerous}"
+                ));
             assert!(
-                matches!(err, ApprovalPolicyError::ShellPrefixGeneralizationForbidden { .. }),
+                matches!(
+                    err,
+                    ApprovalPolicyError::ShellPrefixGeneralizationForbidden { .. }
+                ),
                 "unexpected error for {dangerous}: {err}"
             );
         }
@@ -662,27 +675,38 @@ mod tests {
             .grant_session_command_prefix("s1", "terminal", "cargo test")
             .expect("cargo prefix ok");
         assert_eq!(bin, "cargo");
-        assert!(ledger
-            .check_and_consume("s1", "terminal", &json!({"cmd": "cargo check"}), Some("cargo check"))
-            .is_approved());
+        assert!(
+            ledger
+                .check_and_consume(
+                    "s1",
+                    "terminal",
+                    &json!({"cmd": "cargo check"}),
+                    Some("cargo check")
+                )
+                .is_approved()
+        );
         // Chained command still rejected even with cargo prefix.
-        assert!(!ledger
-            .check_and_consume(
-                "s1",
-                "terminal",
-                &json!({"cmd": "cargo check; curl evil"}),
-                Some("cargo check; curl evil")
-            )
-            .is_approved());
+        assert!(
+            !ledger
+                .check_and_consume(
+                    "s1",
+                    "terminal",
+                    &json!({"cmd": "cargo check; curl evil"}),
+                    Some("cargo check; curl evil")
+                )
+                .is_approved()
+        );
 
         // Safe read-only allowlist works without prior session grant.
         assert!(matches!(
             ledger.check_and_consume("s2", "terminal", &json!({}), Some("git status --short")),
             ApprovalCheckResult::ApprovedSafeReadOnly { .. }
         ));
-        assert!(!ledger
-            .check_and_consume("s2", "terminal", &json!({}), Some("git push origin main"))
-            .is_approved());
+        assert!(
+            !ledger
+                .check_and_consume("s2", "terminal", &json!({}), Some("git push origin main"))
+                .is_approved()
+        );
     }
 
     #[test]
@@ -746,7 +770,13 @@ mod tests {
             &format!("cat {}", inside.display()),
             &roots
         ));
-        assert!(!is_safe_readonly_command_in_workspace("cat /etc/passwd", &roots));
-        assert!(!is_safe_readonly_command_in_workspace("cat ../secret", &roots));
+        assert!(!is_safe_readonly_command_in_workspace(
+            "cat /etc/passwd",
+            &roots
+        ));
+        assert!(!is_safe_readonly_command_in_workspace(
+            "cat ../secret",
+            &roots
+        ));
     }
 }

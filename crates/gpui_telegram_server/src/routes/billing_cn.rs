@@ -1,11 +1,16 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use axum::{ body::Bytes, extract::State, http::{HeaderMap, StatusCode}, response::{IntoResponse, Json, Response}, };
+use axum::{
+    body::Bytes,
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Json, Response},
+};
 use fabushi_subscription::catalog::MICROS_PER_USD;
 use fabushi_subscription::payments::alipay::{
-    alipay_canonical_sign_content, alipay_sign_rsa2, alipay_verify_rsa2,
-    parse_alipay_amount_cents, parse_alipay_public_key_pkcs1,
+    alipay_canonical_sign_content, alipay_sign_rsa2, alipay_verify_rsa2, parse_alipay_amount_cents,
+    parse_alipay_public_key_pkcs1,
 };
 use fabushi_subscription::payments::iap::{
     AppleIapPolicy, IapVerificationKey, validate_apple_storekit_policy,
@@ -64,7 +69,10 @@ pub(crate) async fn create_alipay_checkout(
     let invoice_id = format!("inv_{}", Uuid::new_v4().simple());
     let order_id = format!("ord_ali_{}", Uuid::new_v4().simple());
     let amount_str = format_micros_decimal_2(total_micros);
-    let notify_url = format!("{}/api/v1/billing/webhooks/alipay", state.config.normalized_public_base_url());
+    let notify_url = format!(
+        "{}/api/v1/billing/webhooks/alipay",
+        state.config.normalized_public_base_url()
+    );
     let timestamp = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
 
     let biz_content = json!({
@@ -72,7 +80,8 @@ pub(crate) async fn create_alipay_checkout(
         "total_amount": amount_str,
         "subject": format!("Fabushi AI Billing - {entry_kind}"),
         "product_code": "FAST_INSTANT_TRADE_PAY",
-    }).to_string();
+    })
+    .to_string();
 
     let mut params = BTreeMap::new();
     params.insert("app_id".to_string(), app_id);
@@ -98,7 +107,8 @@ pub(crate) async fn create_alipay_checkout(
     };
     params.insert("sign".to_string(), signature);
 
-    let order_string: String = url::form_urlencoded::Serializer::new(String::new()).extend_pairs(params.iter())
+    let order_string: String = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(params.iter())
         .finish();
     let checkout_url = format!("https://openapi.alipay.com/gateway.do?{order_string}");
 
@@ -120,7 +130,9 @@ pub(crate) async fn create_alipay_checkout(
         paid_at_ms: None,
         created_at_ms: now_ms,
     };
-    if let Err(e) = state.db.billing_create_invoice(&invoice) { return map_telegram_err(e); }
+    if let Err(e) = state.db.billing_create_invoice(&invoice) {
+        return map_telegram_err(e);
+    }
 
     (
         StatusCode::OK,
@@ -139,12 +151,17 @@ pub(crate) async fn create_alipay_checkout(
             order_string: Some(order_string),
             expires_at_ms: Some(expires_at_ms),
         }),
-    ).into_response()
+    )
+        .into_response()
 }
 
 /// `POST /api/v1/billing/webhooks/alipay` — verifies real Alipay RSA2 signature (`ALIPAY_PUBLIC_KEY`),
 /// enforces replay guard in `billing_webhook_events`, checks exact amount, and atomically fulfills.
-pub async fn alipay_billing_webhook(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
+pub async fn alipay_billing_webhook(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     let public_key = match env_non_empty("ALIPAY_PUBLIC_KEY") {
         Some(k) => k,
         None => {
@@ -156,12 +173,18 @@ pub async fn alipay_billing_webhook(State(state): State<Arc<AppState>>, headers:
         }
     };
     if parse_alipay_public_key_pkcs1(&public_key).is_err() {
-        return err_resp(StatusCode::SERVICE_UNAVAILABLE, "alipay_not_configured", "ALIPAY_PUBLIC_KEY is malformed");
+        return err_resp(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "alipay_not_configured",
+            "ALIPAY_PUBLIC_KEY is malformed",
+        );
     }
 
     let mut params: BTreeMap<String, String> = BTreeMap::new();
     let body_str = String::from_utf8_lossy(&body);
-    let is_json = headers.get("content-type").and_then(|v| v.to_str().ok())
+    let is_json = headers
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
         .is_some_and(|s| s.to_ascii_lowercase().contains("json"))
         || body_str.trim_start().starts_with('{');
 
@@ -169,33 +192,68 @@ pub async fn alipay_billing_webhook(State(state): State<Arc<AppState>>, headers:
         let map = match serde_json::from_slice::<BTreeMap<String, Value>>(&body) {
             Ok(m) => m,
             Err(_) => {
-                return err_resp(StatusCode::BAD_REQUEST, "invalid_payload", "Invalid JSON Alipay webhook payload");
+                return err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_payload",
+                    "Invalid JSON Alipay webhook payload",
+                );
             }
         };
         for (k, v) in map {
             if !v.is_null() {
-                let s = v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string());
+                let s = v
+                    .as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| v.to_string());
                 params.insert(k, s);
             }
         }
     } else {
-        for (k, v) in url::form_urlencoded::parse(&body) { params.insert(k.into_owned(), v.into_owned()); }
+        for (k, v) in url::form_urlencoded::parse(&body) {
+            params.insert(k.into_owned(), v.into_owned());
+        }
     }
 
-    if let Some(sign_type) = params.get("sign_type").map(|s| s.trim()).filter(|s| !s.is_empty())
+    if let Some(sign_type) = params
+        .get("sign_type")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
         && !sign_type.eq_ignore_ascii_case("RSA2")
-    { return err_resp(StatusCode::BAD_REQUEST, "unsupported_sign_type", "Only RSA2 sign_type is supported",); }
+    {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "unsupported_sign_type",
+            "Only RSA2 sign_type is supported",
+        );
+    }
 
-    let sign = match params.get("sign").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+    let sign = match params
+        .get("sign")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
         Some(s) => s.to_string(),
-        None => { return err_resp(StatusCode::UNAUTHORIZED, "missing_signature", "Missing Alipay RSA2 signature",); }
+        None => {
+            return err_resp(
+                StatusCode::UNAUTHORIZED,
+                "missing_signature",
+                "Missing Alipay RSA2 signature",
+            );
+        }
     };
     let canonical = alipay_canonical_sign_content(&params);
     if canonical.is_empty() || alipay_verify_rsa2(&canonical, &sign, &public_key).is_err() {
-        return err_resp(StatusCode::UNAUTHORIZED, "invalid_signature", "Alipay RSA2 signature verification failed");
+        return err_resp(
+            StatusCode::UNAUTHORIZED,
+            "invalid_signature",
+            "Alipay RSA2 signature verification failed",
+        );
     }
 
-    let out_trade_no = match params.get("out_trade_no").or_else(|| params.get("order_id")).map(|s| s.trim())
+    let out_trade_no = match params
+        .get("out_trade_no")
+        .or_else(|| params.get("order_id"))
+        .map(|s| s.trim())
         .filter(|s| !s.is_empty())
     {
         Some(id) => id.to_string(),
@@ -211,16 +269,27 @@ pub async fn alipay_billing_webhook(State(state): State<Arc<AppState>>, headers:
     let invoice = match state.db.billing_get_invoice_by_order_id(&out_trade_no) {
         Ok(Some(inv)) => inv,
         Ok(None) => {
-            return err_resp(StatusCode::NOT_FOUND, "invoice_not_found", "No billing invoice matches out_trade_no");
+            return err_resp(
+                StatusCode::NOT_FOUND,
+                "invoice_not_found",
+                "No billing invoice matches out_trade_no",
+            );
         }
         Err(e) => return map_telegram_err(e),
     };
 
-    let total_amount = match params.get("total_amount").map(|s| s.trim()).filter(|s| !s.is_empty())
+    let total_amount = match params
+        .get("total_amount")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
     {
         Some(a) => a,
         None => {
-            return err_resp(StatusCode::BAD_REQUEST, "missing_amount", "Alipay notification missing total_amount");
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "missing_amount",
+                "Alipay notification missing total_amount",
+            );
         }
     };
     let expected_cents = invoice.total_micros.saturating_add(5_000) / 10_000;
@@ -232,7 +301,10 @@ pub async fn alipay_billing_webhook(State(state): State<Arc<AppState>>, headers:
         );
     }
 
-    let trade_status = match params.get("trade_status").map(|s| s.trim()).filter(|s| !s.is_empty())
+    let trade_status = match params
+        .get("trade_status")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
     {
         Some(ts) => ts,
         None => {
@@ -246,13 +318,27 @@ pub async fn alipay_billing_webhook(State(state): State<Arc<AppState>>, headers:
     match trade_status {
         "TRADE_SUCCESS" | "TRADE_FINISHED" => {}
         "WAIT_BUYER_PAY" | "TRADE_CLOSED" => {
-            return (StatusCode::OK, Json(json!({ "ok": true, "status": "success" }))).into_response();
+            return (
+                StatusCode::OK,
+                Json(json!({ "ok": true, "status": "success" })),
+            )
+                .into_response();
         }
-        _ => { return err_resp(StatusCode::BAD_REQUEST, "invalid_trade_status", "Unsupported Alipay trade_status",); }
+        _ => {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_trade_status",
+                "Unsupported Alipay trade_status",
+            );
+        }
     }
 
-    let event_id = params.get("notify_id").or_else(|| params.get("trade_no")).map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty()).unwrap_or_else(|| format!("{out_trade_no}:{trade_status}"));
+    let event_id = params
+        .get("notify_id")
+        .or_else(|| params.get("trade_no"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("{out_trade_no}:{trade_status}"));
     let payload_sha256 = sha256_hex(&body);
     let now_ms = chrono::Utc::now().timestamp_millis();
     let trade_no = params.get("trade_no").map(|s| s.as_str());
@@ -273,7 +359,8 @@ pub async fn alipay_billing_webhook(State(state): State<Arc<AppState>>, headers:
                 "deduplicated": !is_fresh,
                 "invoice_id": fulfilled.invoice_id,
             })),
-        ).into_response(),
+        )
+            .into_response(),
         Err(e) => map_telegram_err(e),
     }
 }
@@ -319,7 +406,10 @@ pub(crate) async fn create_wechat_checkout(
     let invoice_id = format!("inv_{}", Uuid::new_v4().simple());
     let order_id = format!("ord_wx_{}", Uuid::new_v4().simple());
     let total_fen = ((total_micros + 5_000) / 10_000).max(1);
-    let notify_url = format!("{}/api/v1/billing/webhooks/wechat", state.config.normalized_public_base_url());
+    let notify_url = format!(
+        "{}/api/v1/billing/webhooks/wechat",
+        state.config.normalized_public_base_url()
+    );
 
     let req_body = json!({
         "appid": app_id,
@@ -328,7 +418,8 @@ pub(crate) async fn create_wechat_checkout(
         "out_trade_no": order_id,
         "notify_url": notify_url,
         "amount": { "total": total_fen, "currency": currency, },
-    }).to_string();
+    })
+    .to_string();
 
     let nonce = Uuid::new_v4().simple().to_string();
     let canonical = wechat_canonical_request_message(
@@ -354,9 +445,17 @@ pub(crate) async fn create_wechat_checkout(
         let auth_header = format!(
             "WECHATPAY2-SHA256-RSA2048 mchid=\"{mch_id}\",nonce_str=\"{nonce}\",signature=\"{signature}\",timestamp=\"{now_secs}\",serial_no=\"{serial_no}\""
         );
-        let url = format!("{}/v3/pay/transactions/native", api_base.trim_end_matches('/'));
-        let resp = match crate::security::ssrf::shared_http_client().post(url).header("Authorization", auth_header)
-            .header("Content-Type", "application/json").header("Accept", "application/json").body(req_body).send()
+        let url = format!(
+            "{}/v3/pay/transactions/native",
+            api_base.trim_end_matches('/')
+        );
+        let resp = match crate::security::ssrf::shared_http_client()
+            .post(url)
+            .header("Authorization", auth_header)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json")
+            .body(req_body)
+            .send()
             .await
         {
             Ok(r) => r,
@@ -399,7 +498,9 @@ pub(crate) async fn create_wechat_checkout(
         paid_at_ms: None,
         created_at_ms: now_ms,
     };
-    if let Err(e) = state.db.billing_create_invoice(&invoice) { return map_telegram_err(e); }
+    if let Err(e) = state.db.billing_create_invoice(&invoice) {
+        return map_telegram_err(e);
+    }
 
     (
         StatusCode::OK,
@@ -418,7 +519,8 @@ pub(crate) async fn create_wechat_checkout(
             order_string: None,
             expires_at_ms: Some(expires_at_ms),
         }),
-    ).into_response()
+    )
+        .into_response()
 }
 
 const WECHAT_WEBHOOK_TOLERANCE_SECS: i64 = 300;
@@ -426,7 +528,11 @@ const WECHAT_WEBHOOK_TOLERANCE_SECS: i64 = 300;
 /// `POST /api/v1/billing/webhooks/wechat` — verifies WeChat Pay v3 timestamp (±300s) and
 /// RSA-SHA256 headers, decrypts `AEAD_AES_256_GCM` callback resource, validates trade_state and
 /// amount.total, and atomically records replay guard + fulfills invoice in ONE transaction.
-pub async fn wechat_billing_webhook(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
+pub async fn wechat_billing_webhook(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     let api_v3_key = match env_non_empty("WECHAT_API_V3_KEY") {
         Some(k) if k.len() == WECHAT_API_V3_KEY_LEN => k,
         _ => {
@@ -448,10 +554,20 @@ pub async fn wechat_billing_webhook(State(state): State<Arc<AppState>>, headers:
         }
     };
 
-    let timestamp = headers.get("wechatpay-timestamp").and_then(|v| v.to_str().ok()).map(str::trim)
+    let timestamp = headers
+        .get("wechatpay-timestamp")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
         .filter(|s| !s.is_empty());
-    let nonce = headers.get("wechatpay-nonce").and_then(|v| v.to_str().ok()).map(str::trim).filter(|s| !s.is_empty());
-    let signature = headers.get("wechatpay-signature").and_then(|v| v.to_str().ok()).map(str::trim)
+    let nonce = headers
+        .get("wechatpay-nonce")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let signature = headers
+        .get("wechatpay-signature")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
         .filter(|s| !s.is_empty());
 
     let (ts, nc, sig) = match (timestamp, nonce, signature) {
@@ -487,7 +603,11 @@ pub async fn wechat_billing_webhook(State(state): State<Arc<AppState>>, headers:
     let body_str = match std::str::from_utf8(&body) {
         Ok(s) => s,
         Err(_) => {
-            return err_resp(StatusCode::BAD_REQUEST, "invalid_payload", "WeChat webhook body must be valid UTF-8");
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_payload",
+                "WeChat webhook body must be valid UTF-8",
+            );
         }
     };
     let canonical = wechat_canonical_sign_message(ts, nc, body_str);
@@ -502,10 +622,19 @@ pub async fn wechat_billing_webhook(State(state): State<Arc<AppState>>, headers:
     let envelope: Value = match serde_json::from_slice::<Value>(&body) {
         Ok(v) if v.is_object() => v,
         _ => {
-            return err_resp(StatusCode::BAD_REQUEST, "invalid_payload", "WeChat webhook body must be valid JSON");
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_payload",
+                "WeChat webhook body must be valid JSON",
+            );
         }
     };
-    let event_id = envelope.get("id").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).unwrap_or("")
+    let event_id = envelope
+        .get("id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("")
         .to_string();
     let res_obj = match envelope.get("resource").and_then(|v| v.as_object()) {
         Some(r) => r,
@@ -517,9 +646,15 @@ pub async fn wechat_billing_webhook(State(state): State<Arc<AppState>>, headers:
             );
         }
     };
-    let ciphertext = res_obj.get("ciphertext").and_then(|v| v.as_str()).unwrap_or("");
+    let ciphertext = res_obj
+        .get("ciphertext")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
     let res_nonce = res_obj.get("nonce").and_then(|v| v.as_str()).unwrap_or("");
-    let aad = res_obj.get("associated_data").and_then(|v| v.as_str()).unwrap_or("");
+    let aad = res_obj
+        .get("associated_data")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
 
     let plaintext = match wechat_decrypt_aead_aes_256_gcm(
         api_v3_key.as_bytes(),
@@ -547,7 +682,10 @@ pub async fn wechat_billing_webhook(State(state): State<Arc<AppState>>, headers:
             );
         }
     };
-    let out_trade_no = match tx_json.get("out_trade_no").and_then(|v| v.as_str()).map(str::trim)
+    let out_trade_no = match tx_json
+        .get("out_trade_no")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
         .filter(|s| !s.is_empty())
     {
         Some(o) => o.to_string(),
@@ -559,9 +697,15 @@ pub async fn wechat_billing_webhook(State(state): State<Arc<AppState>>, headers:
             );
         }
     };
-    let transaction_id = tx_json.get("transaction_id").and_then(|v| v.as_str()).map(str::trim)
+    let transaction_id = tx_json
+        .get("transaction_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
         .filter(|s| !s.is_empty());
-    let trade_state = match tx_json.get("trade_state").and_then(|v| v.as_str()).map(str::trim)
+    let trade_state = match tx_json
+        .get("trade_state")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
         .filter(|s| !s.is_empty())
     {
         Some(s) => s,
@@ -575,14 +719,21 @@ pub async fn wechat_billing_webhook(State(state): State<Arc<AppState>>, headers:
     };
 
     if trade_state != "SUCCESS" {
-        return (StatusCode::OK, Json(json!({ "code": "SUCCESS", "message": "OK", "trade_state": trade_state })))
+        return (
+            StatusCode::OK,
+            Json(json!({ "code": "SUCCESS", "message": "OK", "trade_state": trade_state })),
+        )
             .into_response();
     }
 
     let invoice = match state.db.billing_get_invoice_by_order_id(&out_trade_no) {
         Ok(Some(inv)) => inv,
         Ok(None) => {
-            return err_resp(StatusCode::NOT_FOUND, "invoice_not_found", "No billing invoice matches out_trade_no");
+            return err_resp(
+                StatusCode::NOT_FOUND,
+                "invoice_not_found",
+                "No billing invoice matches out_trade_no",
+            );
         }
         Err(e) => return map_telegram_err(e),
     };
@@ -605,7 +756,9 @@ pub async fn wechat_billing_webhook(State(state): State<Arc<AppState>>, headers:
     let dedup_id = if !event_id.is_empty() {
         event_id
     } else {
-        transaction_id.map(str::to_string).unwrap_or_else(|| format!("{out_trade_no}:{trade_state}"))
+        transaction_id
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{out_trade_no}:{trade_state}"))
     };
     let payload_sha256 = sha256_hex(&body);
     let now_ms = chrono::Utc::now().timestamp_millis();
@@ -626,7 +779,8 @@ pub async fn wechat_billing_webhook(State(state): State<Arc<AppState>>, headers:
                 "deduplicated": !is_fresh,
                 "invoice_id": fulfilled.invoice_id,
             })),
-        ).into_response(),
+        )
+            .into_response(),
         Err(e) => map_telegram_err(e),
     }
 }
@@ -678,10 +832,16 @@ fn map_iap_product_id(product_id: &str) -> Option<IapFulfillmentKind> {
 }
 
 fn select_apple_iap_key(key_raw: &str, jws: &str) -> IapVerificationKey {
-    let is_rs256 = jws.trim().split('.').next()
-        .and_then(|h| { base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, h).ok() })
+    let is_rs256 = jws
+        .trim()
+        .split('.')
+        .next()
+        .and_then(|h| {
+            base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, h).ok()
+        })
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        .and_then(|v| v.get("alg").and_then(|a| a.as_str()).map(str::to_string)).is_some_and(|alg| alg == "RS256");
+        .and_then(|v| v.get("alg").and_then(|a| a.as_str()).map(str::to_string))
+        .is_some_and(|alg| alg == "RS256");
 
     if is_rs256 {
         IapVerificationKey::Rs256PemOrB64(key_raw.to_string())
@@ -718,7 +878,11 @@ pub async fn iap_verify(
                     );
                 }
             };
-            let jws = match body.signed_transaction_info.as_deref().or(body.jws.as_deref()).map(str::trim)
+            let jws = match body
+                .signed_transaction_info
+                .as_deref()
+                .or(body.jws.as_deref())
+                .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
                 Some(j) => j,
@@ -747,10 +911,26 @@ pub async fn iap_verify(
                 .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
             if let Err(e) = validate_apple_storekit_policy(
                 &tx,
-                &AppleIapPolicy { expected_bundle_id: &expected_bundle, allow_sandbox, now_ms, },
-            ) { return err_resp(StatusCode::BAD_REQUEST, "iap_policy_rejected", &e.to_string()); }
+                &AppleIapPolicy {
+                    expected_bundle_id: &expected_bundle,
+                    allow_sandbox,
+                    now_ms,
+                },
+            ) {
+                return err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "iap_policy_rejected",
+                    &e.to_string(),
+                );
+            }
             let hash = sha256_hex(jws.as_bytes());
-            (BillingPaymentRail::AppleIap, "apple_iap", tx.transaction_id, tx.product_id, hash)
+            (
+                BillingPaymentRail::AppleIap,
+                "apple_iap",
+                tx.transaction_id,
+                tx.product_id,
+                hash,
+            )
         }
         "google" | "google_play" => {
             let pub_key = match env_non_empty("GOOGLE_PLAY_PUBLIC_KEY") {
@@ -763,7 +943,11 @@ pub async fn iap_verify(
                     );
                 }
             };
-            let purchase_data = match body.purchase_data.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            let purchase_data = match body
+                .purchase_data
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
             {
                 Some(p) => p,
                 None => {
@@ -774,7 +958,11 @@ pub async fn iap_verify(
                     );
                 }
             };
-            let signature = match body.signature.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            let signature = match body
+                .signature
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
             {
                 Some(s) => s,
                 None => {
@@ -798,10 +986,20 @@ pub async fn iap_verify(
             let expected_pkg = env_non_empty("GOOGLE_PLAY_PACKAGE_NAME")
                 .unwrap_or_else(|| DEFAULT_IAP_APP_ID.to_string());
             if let Err(e) = validate_google_play_policy(&purchase, &expected_pkg) {
-                return err_resp(StatusCode::BAD_REQUEST, "iap_policy_rejected", &e.to_string());
+                return err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "iap_policy_rejected",
+                    &e.to_string(),
+                );
             }
             let hash = sha256_hex(purchase_data.as_bytes());
-            (BillingPaymentRail::GooglePlay, "google_play", purchase.purchase_token, purchase.product_id, hash)
+            (
+                BillingPaymentRail::GooglePlay,
+                "google_play",
+                purchase.purchase_token,
+                purchase.product_id,
+                hash,
+            )
         }
         other => {
             return err_resp(
@@ -849,7 +1047,13 @@ pub async fn iap_verify(
         created_at_ms: now_ms,
     };
 
-    match state.db.billing_record_iap_and_fulfill_atomic(provider_tag, &tx_id, &payload_hash, &invoice, now_ms) {
+    match state.db.billing_record_iap_and_fulfill_atomic(
+        provider_tag,
+        &tx_id,
+        &payload_hash,
+        &invoice,
+        now_ms,
+    ) {
         Ok((false, _)) => (
             StatusCode::OK,
             Json(json!({
@@ -859,7 +1063,8 @@ pub async fn iap_verify(
                 "transaction_id": tx_id,
                 "product_id": product_id,
             })),
-        ).into_response(),
+        )
+            .into_response(),
         Ok((true, Some(fulfilled))) => (
             StatusCode::OK,
             Json(json!({
@@ -870,7 +1075,8 @@ pub async fn iap_verify(
                 "product_id": product_id,
                 "invoice": fulfilled,
             })),
-        ).into_response(),
+        )
+            .into_response(),
         Ok((true, None)) => err_resp(
             StatusCode::INTERNAL_SERVER_ERROR,
             "iap_fulfillment_error",

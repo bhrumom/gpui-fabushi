@@ -52,14 +52,11 @@ impl Default for WindowThemeEditorThemes {
 
 impl Render for WindowThemeEditorThemes {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .text_xs()
-            .text_color(rgb(0x82868A))
-            .child(format!(
-                "ThemeEditor: '{}', {} overrides, dirty={}",
-                self.theme_name,
-                self.palette_overrides.len(),
-                self.is_dirty
-            ))
+        div().text_xs().text_color(rgb(0x82868A)).child(format!(
+            "ThemeEditor: '{}', {} overrides, dirty={}",
+            self.theme_name,
+            self.palette_overrides.len(),
+            self.is_dirty
+        ))
     }
 }

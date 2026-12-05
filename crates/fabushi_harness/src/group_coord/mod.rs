@@ -9,11 +9,11 @@ pub use capability_token::ScopedCapabilityToken;
 pub use floor_control::{
     FloorControlQueue, FloorPriority, FloorTurnGrant, RoomMemberTurnOutcome, TurnDeliveryIntake,
 };
-pub use loop_budget::{LoopBudget, LoopBudgetExceededError, DEFAULT_MAX_LOOP_HOPS};
+pub use loop_budget::{DEFAULT_MAX_LOOP_HOPS, LoopBudget, LoopBudgetExceededError};
 pub use reply_gate::{
-    evaluate_group_wake_gate, evaluate_outbound_turn_review, is_explicit_pass_sentinel,
     GroupWakeBotCandidate, GroupWakeBotScore, GroupWakeGateDecision, GroupWakeGateInput,
     GroupWakeReason, OutboundReviewReason, OutboundTurnReviewInput, OutboundTurnVerdict,
+    evaluate_group_wake_gate, evaluate_outbound_turn_review, is_explicit_pass_sentinel,
 };
 pub use workspace::{
     GroupWorkspaceBridge, InMemoryGroupWorkspaceBridge, SharedGroupWorkspace,
@@ -55,7 +55,10 @@ mod tests {
         let mut ws = SharedGroupWorkspace::new(77);
         let r1 = ws.set("plan", serde_json::json!({"step": 1}), "agent_x");
         assert_eq!(r1, 1);
-        assert!(ws.set_with_expected_revision(0, "plan", serde_json::json!({}), "a").is_err());
+        assert!(
+            ws.set_with_expected_revision(0, "plan", serde_json::json!({}), "a")
+                .is_err()
+        );
         assert_eq!(
             ws.set_with_expected_revision(1, "plan", serde_json::json!({"step": 2}), "agent_x")
                 .unwrap(),
@@ -108,6 +111,9 @@ mod tests {
                 break;
             }
         }
-        assert!(low_served, "low-priority agent must not starve under burst traffic");
+        assert!(
+            low_served,
+            "low-priority agent must not starve under burst traffic"
+        );
     }
 }

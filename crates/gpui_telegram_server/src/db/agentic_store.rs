@@ -9,12 +9,16 @@ use gpui_telegram_agent::hermes::tools_agentic::{
 use gpui_telegram_agent::hermes::toolsets::{AgenticStateBackend, BoxFuture, HermesUiAction};
 use gpui_telegram_agent::tasks::CronRoutine;
 use gpui_telegram_core::error::Result;
-use rusqlite::{params, OptionalExtension};
-use serde_json::{json, Value};
+use rusqlite::{OptionalExtension, params};
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use uuid::Uuid;
 
-fn dt_from_ms(ms: i64) -> DateTime<Utc> { Utc.timestamp_millis_opt(ms).single().unwrap_or_else(Utc::now) }
+fn dt_from_ms(ms: i64) -> DateTime<Utc> {
+    Utc.timestamp_millis_opt(ms)
+        .single()
+        .unwrap_or_else(Utc::now)
+}
 
 fn mask_secret_value(raw: &str) -> String {
     let trimmed = raw.trim();
@@ -31,24 +35,36 @@ fn mask_secret_value(raw: &str) -> String {
 /// Iterative JSON value parser supporting arbitrary nesting depth (>128 levels)
 /// without hitting `serde_json`'s default recursion limit.
 fn parse_json_value_deep(raw: &str) -> std::result::Result<Value, String> {
-    if let Ok(v) = serde_json::from_str::<Value>(raw) { return Ok(v); }
+    if let Ok(v) = serde_json::from_str::<Value>(raw) {
+        return Ok(v);
+    }
 
     enum Frame {
         Array(Vec<Value>),
         Object(serde_json::Map<String, Value>, Option<String>),
     }
 
-    fn attach(stack: &mut [Frame], val: Value, root: &mut Option<Value>) -> std::result::Result<(), String> {
+    fn attach(
+        stack: &mut [Frame],
+        val: Value,
+        root: &mut Option<Value>,
+    ) -> std::result::Result<(), String> {
         match stack.last_mut() {
-            Some(Frame::Array(arr)) => { arr.push(val); Ok(()) }
+            Some(Frame::Array(arr)) => {
+                arr.push(val);
+                Ok(())
+            }
             Some(Frame::Object(map, pending_key)) => {
-                let key = pending_key.take()
+                let key = pending_key
+                    .take()
                     .ok_or_else(|| "Unexpected value without key in JSON object".to_string())?;
                 map.insert(key, val);
                 Ok(())
             }
             None => {
-                if root.is_some() { return Err("Trailing JSON content".to_string()); }
+                if root.is_some() {
+                    return Err("Trailing JSON content".to_string());
+                }
                 *root = Some(val);
                 Ok(())
             }
@@ -61,27 +77,44 @@ fn parse_json_value_deep(raw: &str) -> std::result::Result<Value, String> {
     let mut root: Option<Value> = None;
 
     while i < bytes.len() {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() { i += 1; }
-        if i >= bytes.len() { break; }
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
         match bytes[i] {
-            b',' | b':' => { i += 1; }
+            b',' | b':' => {
+                i += 1;
+            }
             b'{' => {
                 stack.push(Frame::Object(serde_json::Map::new(), None));
                 i += 1;
             }
-            b'[' => { stack.push(Frame::Array(Vec::new())); i += 1; }
+            b'[' => {
+                stack.push(Frame::Array(Vec::new()));
+                i += 1;
+            }
             b'}' => {
-                let Frame::Object(map, pending_key) = stack.pop().ok_or_else(|| "Unmatched '}' in JSON".to_string())?
-                else { return Err("Mismatched '}' inside JSON array".to_string());
+                let Frame::Object(map, pending_key) = stack
+                    .pop()
+                    .ok_or_else(|| "Unmatched '}' in JSON".to_string())?
+                else {
+                    return Err("Mismatched '}' inside JSON array".to_string());
                 };
-                if pending_key.is_some() { return Err("Dangling key before '}' in JSON object".to_string());
+                if pending_key.is_some() {
+                    return Err("Dangling key before '}' in JSON object".to_string());
                 }
                 attach(&mut stack, Value::Object(map), &mut root)?;
                 i += 1;
             }
             b']' => {
-                let Frame::Array(arr) = stack.pop().ok_or_else(|| "Unmatched ']' in JSON".to_string())?
-                else { return Err("Mismatched ']' inside JSON object".to_string()); };
+                let Frame::Array(arr) = stack
+                    .pop()
+                    .ok_or_else(|| "Unmatched ']' in JSON".to_string())?
+                else {
+                    return Err("Mismatched ']' inside JSON object".to_string());
+                };
                 attach(&mut stack, Value::Array(arr), &mut root)?;
                 i += 1;
             }
@@ -106,7 +139,9 @@ fn parse_json_value_deep(raw: &str) -> std::result::Result<Value, String> {
                 let s: String = serde_json::from_str(&raw[start..i]).map_err(|e| e.to_string())?;
                 let is_object_key = matches!(stack.last(), Some(Frame::Object(_, None)));
                 if is_object_key {
-                    if let Some(Frame::Object(_, pending_key)) = stack.last_mut() { *pending_key = Some(s); }
+                    if let Some(Frame::Object(_, pending_key)) = stack.last_mut() {
+                        *pending_key = Some(s);
+                    }
                 } else {
                     attach(&mut stack, Value::String(s), &mut root)?;
                 }
@@ -116,21 +151,22 @@ fn parse_json_value_deep(raw: &str) -> std::result::Result<Value, String> {
                 while i < bytes.len()
                     && !bytes[i].is_ascii_whitespace()
                     && !matches!(bytes[i], b',' | b'}' | b']' | b':')
-                { i += 1; }
+                {
+                    i += 1;
+                }
                 let v: Value = serde_json::from_str(&raw[start..i]).map_err(|e| e.to_string())?;
                 attach(&mut stack, v, &mut root)?;
             }
         }
     }
 
-    if !stack.is_empty() { return Err("Unclosed container in JSON".to_string()); }
+    if !stack.is_empty() {
+        return Err("Unclosed container in JSON".to_string());
+    }
     root.ok_or_else(|| "Empty JSON input".to_string())
 }
 
-
 impl ServerDatabase {
-
-
     pub fn hermes_kv_set(&self, namespace: &str, key: &str, value: &str) -> Result<()> {
         let now_ms = Utc::now().timestamp_millis();
         self.pool.with_conn(|conn| {
@@ -141,7 +177,8 @@ impl ServerDatabase {
                        value = excluded.value,
                        updated_at = excluded.updated_at"#,
                 params![namespace, key, value, now_ms],
-            ).map_db()?;
+            )
+            .map_db()?;
             Ok(())
         })
     }
@@ -152,7 +189,9 @@ impl ServerDatabase {
                 "SELECT value FROM hermes_kv_state WHERE namespace = ?1 AND key = ?2",
                 params![namespace, key],
                 |r| r.get(0),
-            ).optional().map_db()
+            )
+            .optional()
+            .map_db()
         })
     }
 }
@@ -164,7 +203,11 @@ impl AgenticStateBackend for ServerDatabase {
         args: &'a Value,
     ) -> BoxFuture<'a, std::result::Result<Value, String>> {
         Box::pin(async move {
-            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("list").to_ascii_lowercase();
+            let action = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("list")
+                .to_ascii_lowercase();
             let now_ms = Utc::now().timestamp_millis();
 
             match action.as_str() {
@@ -274,7 +317,10 @@ impl AgenticStateBackend for ServerDatabase {
         })
     }
 
-    fn desktop_ui_inspect<'a>(&'a self, scope_key: &'a str) -> BoxFuture<'a, std::result::Result<Value, String>> {
+    fn desktop_ui_inspect<'a>(
+        &'a self,
+        scope_key: &'a str,
+    ) -> BoxFuture<'a, std::result::Result<Value, String>> {
         Box::pin(async move {
             self.pool.with_reader(|conn| {
                     let desktop_state = conn.query_row(
@@ -397,7 +443,11 @@ impl AgenticStateBackend for ServerDatabase {
         args: &'a Value,
     ) -> BoxFuture<'a, std::result::Result<Value, String>> {
         Box::pin(async move {
-            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("list").to_ascii_lowercase();
+            let action = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("list")
+                .to_ascii_lowercase();
             let now_ms = Utc::now().timestamp_millis();
             match action.as_str() {
                 "list" => self.pool.with_reader(|conn| {
@@ -1053,7 +1103,10 @@ impl AgenticStateBackend for ServerDatabase {
         key: &'a str,
         value: &'a str,
     ) -> BoxFuture<'a, std::result::Result<(), String>> {
-        Box::pin(async move { self.hermes_kv_set(namespace, key, value).map_err(|e| e.to_string()) })
+        Box::pin(async move {
+            self.hermes_kv_set(namespace, key, value)
+                .map_err(|e| e.to_string())
+        })
     }
 
     fn kv_get<'a>(
@@ -1061,7 +1114,10 @@ impl AgenticStateBackend for ServerDatabase {
         namespace: &'a str,
         key: &'a str,
     ) -> BoxFuture<'a, std::result::Result<Option<String>, String>> {
-        Box::pin(async move { self.hermes_kv_get(namespace, key).map_err(|e| e.to_string()) })
+        Box::pin(async move {
+            self.hermes_kv_get(namespace, key)
+                .map_err(|e| e.to_string())
+        })
     }
 
     fn record_checkpoint<'a>(
@@ -1088,7 +1144,10 @@ impl AgenticStateBackend for ServerDatabase {
         })
     }
 
-    fn record_approval<'a>(&'a self, approval: PendingApproval) -> BoxFuture<'a, std::result::Result<(), String>> {
+    fn record_approval<'a>(
+        &'a self,
+        approval: PendingApproval,
+    ) -> BoxFuture<'a, std::result::Result<(), String>> {
         Box::pin(async move {
             let now_ms = Utc::now().timestamp_millis();
             let pattern = approval.rule_id.unwrap_or(approval.tool_name);
@@ -1104,4 +1163,3 @@ impl AgenticStateBackend for ServerDatabase {
         })
     }
 }
-

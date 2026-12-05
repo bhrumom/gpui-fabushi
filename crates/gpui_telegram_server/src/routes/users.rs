@@ -2,21 +2,41 @@ use crate::auth::AuthBearer;
 use crate::db::schema::{ChatMemberRecord, ChatRecord, UserRecord};
 use crate::routes::{err_resp, map_telegram_err, user_record_to_profile};
 use crate::server::AppState;
-use axum::{ extract::{Path, Query, State}, http::StatusCode, response::{IntoResponse, Json, Response}, };
+use axum::{
+    extract::{Path, Query, State},
+    http::StatusCode,
+    response::{IntoResponse, Json, Response},
+};
 use chrono::Utc;
 use gpui_telegram_core::types::{ChatId, MsgId, PeerId, UserId};
 use gpui_telegram_proto::contracts::UpdateProfileRequest;
 use gpui_telegram_proto::message::{MessageContent, MessageItem};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-fn get_user_profile_response(state: &AppState, user_id: UserId, viewer: Option<UserId>) -> Response {
+fn get_user_profile_response(
+    state: &AppState,
+    user_id: UserId,
+    viewer: Option<UserId>,
+) -> Response {
     match state.db.get_user(user_id) {
-        Ok(Some(u)) => (StatusCode::OK, Json(crate::routes::user_record_to_profile_for_viewer(state, &u, viewer))).into_response(),
+        Ok(Some(u)) => (
+            StatusCode::OK,
+            Json(crate::routes::user_record_to_profile_for_viewer(
+                state, &u, viewer,
+            )),
+        )
+            .into_response(),
         Ok(None) => {
             if let Some(u) = crate::server::sync_mem_user_to_db(state, user_id) {
-                (StatusCode::OK, Json(crate::routes::user_record_to_profile_for_viewer(state, &u, viewer))).into_response()
+                (
+                    StatusCode::OK,
+                    Json(crate::routes::user_record_to_profile_for_viewer(
+                        state, &u, viewer,
+                    )),
+                )
+                    .into_response()
             } else {
                 err_resp(StatusCode::NOT_FOUND, "not_found", "User not found")
             }
@@ -25,18 +45,29 @@ fn get_user_profile_response(state: &AppState, user_id: UserId, viewer: Option<U
     }
 }
 
-pub async fn get_me_profile(auth: AuthBearer, State(state): State<Arc<AppState>>,) -> Response {
+pub async fn get_me_profile(auth: AuthBearer, State(state): State<Arc<AppState>>) -> Response {
     let user_opt = match state.db.get_user(auth.user_id) {
         Ok(Some(u)) => Some(u),
         Ok(None) => crate::server::sync_mem_user_to_db(&state, auth.user_id),
         Err(e) => return map_telegram_err(e),
     };
-    let Some(u) = user_opt else { return err_resp(StatusCode::NOT_FOUND, "not_found", "User not found"); };
-    let fence_gen = state.session_manager.get_or_create_fence(auth.user_id).current();
+    let Some(u) = user_opt else {
+        return err_resp(StatusCode::NOT_FOUND, "not_found", "User not found");
+    };
+    let fence_gen = state
+        .session_manager
+        .get_or_create_fence(auth.user_id)
+        .current();
     let mut val = serde_json::to_value(user_record_to_profile(&state, &u)).unwrap_or_default();
     if let Some(obj) = val.as_object_mut() {
-        obj.insert("account_generation".into(), serde_json::json!(u.account_generation.max(fence_gen)),);
-        obj.insert("session_id".into(), serde_json::json!(auth.session.session_id));
+        obj.insert(
+            "account_generation".into(),
+            serde_json::json!(u.account_generation.max(fence_gen)),
+        );
+        obj.insert(
+            "session_id".into(),
+            serde_json::json!(auth.session.session_id),
+        );
     }
     (StatusCode::OK, Json(val)).into_response()
 }
@@ -45,7 +76,9 @@ pub async fn get_user_by_id(
     auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Path(user_id): Path<u64>,
-) -> Response { get_user_profile_response(&state, UserId(user_id), Some(auth.user_id)) }
+) -> Response {
+    get_user_profile_response(&state, UserId(user_id), Some(auth.user_id))
+}
 
 pub async fn update_me_profile(
     auth: AuthBearer,
@@ -64,17 +97,29 @@ pub async fn update_me_profile(
     }
     if let Some(ref bio) = req.bio {
         if bio.chars().count() > 140 {
-            return err_resp(StatusCode::BAD_REQUEST, "invalid_bio", "bio must be at most 140 characters");
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_bio",
+                "bio must be at most 140 characters",
+            );
         }
     }
     if let Some(ref uname) = req.username {
         let clean = uname.trim().trim_start_matches('@');
         if clean.is_empty() || clean.chars().count() > 64 {
-            return err_resp(StatusCode::BAD_REQUEST, "invalid_username", "Username must be 1-64 chars");
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_username",
+                "Username must be 1-64 chars",
+            );
         }
         if let Ok(Some(existing)) = state.db.get_user_by_username(clean) {
             if existing.user_id != auth.user_id {
-                return err_resp(StatusCode::CONFLICT, "username_taken", "Username is already taken");
+                return err_resp(
+                    StatusCode::CONFLICT,
+                    "username_taken",
+                    "Username is already taken",
+                );
             }
         }
     }
@@ -83,13 +128,24 @@ pub async fn update_me_profile(
         if !clean_phone.is_empty() {
             if let Ok(Some(existing)) = state.db.get_user_by_phone(clean_phone) {
                 if existing.user_id != auth.user_id {
-                    return err_resp(StatusCode::CONFLICT, "phone_taken", "Phone number is already registered");
+                    return err_resp(
+                        StatusCode::CONFLICT,
+                        "phone_taken",
+                        "Phone number is already registered",
+                    );
                 }
             }
         }
     }
-    let uname_clean = req.username.as_deref().map(|s| s.trim().trim_start_matches('@'));
-    let phone_clean = req.phone.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let uname_clean = req
+        .username
+        .as_deref()
+        .map(|s| s.trim().trim_start_matches('@'));
+    let phone_clean = req
+        .phone
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     match state.db.update_user_profile(
         auth.user_id,
         req.first_name.as_deref(),
@@ -100,13 +156,24 @@ pub async fn update_me_profile(
     ) {
         Ok(mut user) => {
             if req.emoji_status.is_some() || phone_clean.is_some() {
-                let _ = state.db.update_user_emoji_and_phone(auth.user_id, req.emoji_status.as_deref(), phone_clean);
-                user = state.db.get_user(auth.user_id).ok().flatten().unwrap_or(user);
+                let _ = state.db.update_user_emoji_and_phone(
+                    auth.user_id,
+                    req.emoji_status.as_deref(),
+                    phone_clean,
+                );
+                user = state
+                    .db
+                    .get_user(auth.user_id)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(user);
             }
             if let Some(mut mem_u) = state.session_manager.get_user(auth.user_id) {
                 mem_u.first_name = user.first_name.clone();
                 mem_u.last_name = user.last_name.clone();
-                if let Some(ref un) = user.username { mem_u.username = un.clone(); }
+                if let Some(ref un) = user.username {
+                    mem_u.username = un.clone();
+                }
                 state.session_manager.insert_user(mem_u);
             }
             let profile = user_record_to_profile(&state, &user);
@@ -121,7 +188,11 @@ pub async fn resolve_peer(
     State(state): State<Arc<AppState>>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    if let Some(phone) = params.get("phone").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+    if let Some(phone) = params
+        .get("phone")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
         if let Ok(Some(u)) = state.db.get_user_by_phone(phone) {
             if !crate::routes::privacy::evaluate_privacy_rule(
                 &state.db,
@@ -129,7 +200,11 @@ pub async fn resolve_peer(
                 auth.user_id,
                 crate::routes::privacy::PrivacyCategory::PhoneDiscovery,
             ) {
-                return err_resp(StatusCode::NOT_FOUND, "peer_not_found", "No user or chat matches that identifier");
+                return err_resp(
+                    StatusCode::NOT_FOUND,
+                    "peer_not_found",
+                    "No user or chat matches that identifier",
+                );
             }
             return (
                 StatusCode::OK,
@@ -137,9 +212,16 @@ pub async fn resolve_peer(
             ).into_response();
         }
     }
-    let raw_uname = params.get("username").map(|s| s.trim().trim_start_matches('@')).unwrap_or("");
+    let raw_uname = params
+        .get("username")
+        .map(|s| s.trim().trim_start_matches('@'))
+        .unwrap_or("");
     if raw_uname.is_empty() {
-        return err_resp(StatusCode::BAD_REQUEST, "invalid_query", "username or phone query param required");
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid_query",
+            "username or phone query param required",
+        );
     }
     let uname = if raw_uname == "机器人之父" || raw_uname.eq_ignore_ascii_case("botfather") {
         "BotFather"
@@ -162,7 +244,8 @@ pub async fn resolve_peer(
                         "is_official": b.is_official,
                     })),
                 })),
-            ).into_response();
+            )
+                .into_response();
         }
     }
     if let Ok(Some(u)) = state.db.get_user_by_username(uname) {
@@ -182,7 +265,11 @@ pub async fn resolve_peer(
     if let Ok(Some(c)) = state.db.get_chat_by_username(uname) {
         return (StatusCode::OK, Json(json!({ "kind": "chat", "chat_id": c.chat_id.0, "title": c.title, "username": c.username }))).into_response();
     }
-    err_resp(StatusCode::NOT_FOUND, "peer_not_found", "No user or chat matches that identifier")
+    err_resp(
+        StatusCode::NOT_FOUND,
+        "peer_not_found",
+        "No user or chat matches that identifier",
+    )
 }
 
 pub async fn contacts_list_all(auth: AuthBearer, State(state): State<Arc<AppState>>) -> Response {
@@ -199,7 +286,9 @@ pub async fn contacts_list_all(auth: AuthBearer, State(state): State<Arc<AppStat
                     auth.user_id,
                     crate::routes::privacy::PrivacyCategory::Phone,
                 )
-            { c.phone = None; }
+            {
+                c.phone = None;
+            }
             contacts.push(serde_json::to_value(&c).unwrap_or(json!({})));
         }
     }
@@ -238,7 +327,11 @@ pub async fn contacts_list_all(auth: AuthBearer, State(state): State<Arc<AppStat
             }
         }
     }
-    (StatusCode::OK, Json(json!({ "contacts": contacts, "total": contacts.len() }))).into_response()
+    (
+        StatusCode::OK,
+        Json(json!({ "contacts": contacts, "total": contacts.len() })),
+    )
+        .into_response()
 }
 
 pub async fn contacts_add_or_upsert(
@@ -246,30 +339,70 @@ pub async fn contacts_add_or_upsert(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<Value>,
 ) -> Response {
-    let raw_first_name = payload.get("first_name").and_then(|v| v.as_str()).map(|s| s.trim())
+    let raw_first_name = payload
+        .get("first_name")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
         .filter(|s| !s.is_empty());
-    let last_name = payload.get("last_name").and_then(|v| v.as_str()).map(|s| s.trim().to_string())
+    let last_name = payload
+        .get("last_name")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let explicit_is_bot = payload.get("is_bot").and_then(|v| v.as_bool()).unwrap_or(false);
-    let require_existing = payload.get("require_existing").and_then(|v| v.as_bool()).unwrap_or(false);
-    let phone = payload.get("phone").and_then(|v| v.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-    let bot_prompt = payload.get("bot_system_prompt").or_else(|| payload.get("system_prompt"))
-        .and_then(|v| v.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-    let persona = payload.get("persona").and_then(|v| v.as_str()).map(|s| s.trim().to_string())
+    let explicit_is_bot = payload
+        .get("is_bot")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let require_existing = payload
+        .get("require_existing")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let phone = payload
+        .get("phone")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let model = payload.get("model").or_else(|| payload.get("bot_model")).and_then(|v| v.as_str())
-        .map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-    let welcome_message = payload.get("welcome_message").or_else(|| payload.get("greeting")).and_then(|v| v.as_str())
-        .map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-    let avatar_shape = payload.get("avatar_shape").and_then(|v| v.as_str()).map(|s| s.trim().to_string())
+    let bot_prompt = payload
+        .get("bot_system_prompt")
+        .or_else(|| payload.get("system_prompt"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let persona = payload
+        .get("persona")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let model = payload
+        .get("model")
+        .or_else(|| payload.get("bot_model"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let welcome_message = payload
+        .get("welcome_message")
+        .or_else(|| payload.get("greeting"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let avatar_shape = payload
+        .get("avatar_shape")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     let avatar_color = payload
         .get("avatar_color")
-        .and_then(|v| v.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-    let mut raw_un = payload.get("username").and_then(|v| v.as_str())
-        .map(|s| s.trim().trim_start_matches('@').to_string()).filter(|s| !s.is_empty());
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mut raw_un = payload
+        .get("username")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().trim_start_matches('@').to_string())
+        .filter(|s| !s.is_empty());
 
-    let is_botfather_alias = raw_un.as_deref()
+    let is_botfather_alias = raw_un
+        .as_deref()
         .is_some_and(|u| u.eq_ignore_ascii_case("botfather") || u == "机器人之父")
         || raw_first_name.is_some_and(|f| f.eq_ignore_ascii_case("botfather") || f == "机器人之父");
     if is_botfather_alias {
@@ -279,29 +412,48 @@ pub async fn contacts_add_or_upsert(
     let has_bot_config =
         bot_prompt.is_some() || persona.is_some() || model.is_some() || welcome_message.is_some();
     let username_looks_bot = is_botfather_alias
-        || raw_un.as_deref().is_some_and(|u| u.to_ascii_lowercase().ends_with("bot"));
+        || raw_un
+            .as_deref()
+            .is_some_and(|u| u.to_ascii_lowercase().ends_with("bot"));
 
     let now_ms = Utc::now().timestamp_millis();
     let pre_is_bot = explicit_is_bot || has_bot_config || username_looks_bot;
     let slug = raw_un.clone().unwrap_or_else(|| {
         let seed_name = raw_first_name.unwrap_or("New Contact");
-        let base: String = seed_name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').collect::<String>()
+        let base: String = seed_name
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect::<String>()
             .to_lowercase();
-        let s = if base.is_empty() { format!("peer_{}", now_ms.unsigned_abs() % 100_000) } else { base };
-        if pre_is_bot && !s.ends_with("bot") { format!("{}_bot", s) } else { s }
+        let s = if base.is_empty() {
+            format!("peer_{}", now_ms.unsigned_abs() % 100_000)
+        } else {
+            base
+        };
+        if pre_is_bot && !s.ends_with("bot") {
+            format!("{}_bot", s)
+        } else {
+            s
+        }
     });
 
-    let matched_before_phone = if let Some(uid_num) = payload.get("user_id").and_then(|v| v.as_u64()) {
-        Some(UserId(uid_num))
-    } else if is_botfather_alias {
-        Some(UserId(crate::db::miniapp_store::BOTFATHER_USER_ID))
-    } else if let Ok(Some(bot)) = state.db.get_bot_by_username(&slug) {
-        Some(UserId(bot.bot_user_id as u64))
-    } else if raw_un.is_some() {
-        state.db.get_user_by_username(&slug).ok().flatten().map(|ex| ex.user_id)
-    } else {
-        None
-    };
+    let matched_before_phone =
+        if let Some(uid_num) = payload.get("user_id").and_then(|v| v.as_u64()) {
+            Some(UserId(uid_num))
+        } else if is_botfather_alias {
+            Some(UserId(crate::db::miniapp_store::BOTFATHER_USER_ID))
+        } else if let Ok(Some(bot)) = state.db.get_bot_by_username(&slug) {
+            Some(UserId(bot.bot_user_id as u64))
+        } else if raw_un.is_some() {
+            state
+                .db
+                .get_user_by_username(&slug)
+                .ok()
+                .flatten()
+                .map(|ex| ex.user_id)
+        } else {
+            None
+        };
 
     let matched_existing_uid = if matched_before_phone.is_some() {
         matched_before_phone
@@ -322,7 +474,8 @@ pub async fn contacts_add_or_upsert(
                         "error": "user_not_found",
                         "message": "User not found. Please check the username or phone number."
                     })),
-                ).into_response();
+                )
+                    .into_response();
             }
             Some(ex.user_id)
         } else {
@@ -341,7 +494,8 @@ pub async fn contacts_add_or_upsert(
                         "error": "user_not_found",
                         "message": "User not found. Please check the username or phone number."
                     })),
-                ).into_response();
+                )
+                    .into_response();
             }
             Some(uid) if uid == auth.user_id => {
                 return (
@@ -350,7 +504,8 @@ pub async fn contacts_add_or_upsert(
                         "error": "cannot_add_self",
                         "message": "Cannot add yourself as a contact."
                     })),
-                ).into_response();
+                )
+                    .into_response();
             }
             Some(_) => {}
         }
@@ -362,7 +517,8 @@ pub async fn contacts_add_or_upsert(
     };
 
     let existing_user = state.db.get_user(target_uid).ok().flatten();
-    let first_name: String = raw_first_name.map(ToString::to_string)
+    let first_name: String = raw_first_name
+        .map(ToString::to_string)
         .or_else(|| existing_user.as_ref().map(|u| u.first_name.clone()))
         .unwrap_or_else(|| "New Contact".to_string());
     let is_bot = existing_user.as_ref().is_some_and(|u| u.is_bot)
@@ -370,10 +526,22 @@ pub async fn contacts_add_or_upsert(
         || has_bot_config
         || (existing_user.is_none() && username_looks_bot);
 
-    let db_un = if state.db.get_user_by_username(&slug).ok().flatten().is_some_and(|u| u.user_id != target_uid)
-    { format!("{}_{}", slug, target_uid.0) } else { slug.clone() };
+    let db_un = if state
+        .db
+        .get_user_by_username(&slug)
+        .ok()
+        .flatten()
+        .is_some_and(|u| u.user_id != target_uid)
+    {
+        format!("{}_{}", slug, target_uid.0)
+    } else {
+        slug.clone()
+    };
 
-    let full_title = match &last_name { Some(ln) => format!("{} {}", first_name, ln), None => first_name.clone(), };
+    let full_title = match &last_name {
+        Some(ln) => format!("{} {}", first_name, ln),
+        None => first_name.clone(),
+    };
     let effective_bio = if is_bot {
         Some(match (&persona, &bot_prompt) {
             (Some(p), Some(sp)) if p != sp => format!("{}\n{}", p, sp),
@@ -431,15 +599,24 @@ pub async fn contacts_add_or_upsert(
         target_uid,
         &first_name,
         last_name.as_deref(),
-        if existing_phone_visible { phone.as_deref() } else { None },
+        if existing_phone_visible {
+            phone.as_deref()
+        } else {
+            None
+        },
     );
 
-    let creator_global_ttl = state.db.get_user_privacy_settings(auth.user_id).map(|s| s.global_ttl_seconds)
+    let creator_global_ttl = state
+        .db
+        .get_user_privacy_settings(auth.user_id)
+        .map(|s| s.global_ttl_seconds)
         .unwrap_or(0);
 
     let chat_type: u8 = if is_bot { 4 } else { 0 };
     let direct_cid = if is_bot {
-        let (bot_cid, created_bot_chat) = state.db.ensure_companion_bot_chat_record(auth.user_id, target_uid)
+        let (bot_cid, created_bot_chat) = state
+            .db
+            .ensure_companion_bot_chat_record(auth.user_id, target_uid)
             .unwrap_or_else(|_| {
                 (
                     ChatId(
@@ -452,28 +629,36 @@ pub async fn contacts_add_or_upsert(
             });
         if creator_global_ttl > 0
             && (created_bot_chat || state.db.get_chat_ttl(bot_cid).unwrap_or(0) == 0)
-        { let _ = state.db.set_chat_ttl(bot_cid, creator_global_ttl); }
+        {
+            let _ = state.db.set_chat_ttl(bot_cid, creator_global_ttl);
+        }
         state.gateway_hub.subscribe_chat(bot_cid.0, auth.user_id);
         state.gateway_hub.subscribe_chat(bot_cid.0, target_uid);
 
-        let existing_msgs = state.db.list_messages_with_topic(bot_cid, None, None, 1).unwrap_or_default();
+        let existing_msgs = state
+            .db
+            .list_messages_with_topic(bot_cid, None, None, 1)
+            .unwrap_or_default();
         if existing_msgs.is_empty() {
             if target_uid.0 == crate::db::miniapp_store::BOTFATHER_USER_ID {
                 let text = crate::routes::bots_miniapps::build_botfather_welcome_text();
                 let kb = crate::routes::bots_miniapps::build_botfather_welcome_keyboard();
-                let _ = crate::routes::bots_miniapps::send_bot_chat_reply(&state, bot_cid, target_uid, &text, kb);
+                let _ = crate::routes::bots_miniapps::send_bot_chat_reply(
+                    &state, bot_cid, target_uid, &text, kb,
+                );
             } else if target_uid.0 == gpui_telegram_proto::CREATOR_STUDIO_BOT_USER_ID as u64 {
                 let reply = crate::routes::creator_bot::build_creator_studio_welcome_reply();
                 let _ = crate::routes::creator_bot::send_creator_bot_reply_in_topic(
-                    &state,
-                    bot_cid,
-                    target_uid,
-                    reply,
-                    None,
+                    &state, bot_cid, target_uid, reply, None,
                 );
             } else {
-                let bot_apps: Vec<_> = state.db.list_mini_apps_for_bot(target_uid.0 as i64).unwrap_or_default()
-                    .into_iter().filter(|a| a.is_published && a.category != "__bot_inline_webapp__").collect();
+                let bot_apps: Vec<_> = state
+                    .db
+                    .list_mini_apps_for_bot(target_uid.0 as i64)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|a| a.is_published && a.category != "__bot_inline_webapp__")
+                    .collect();
                 if welcome_message.is_none() && !bot_apps.is_empty() {
                     let (text, kb) =
                         crate::routes::bots_miniapps::build_companion_bot_welcome_text_and_keyboard_with_base(
@@ -483,7 +668,9 @@ pub async fn contacts_add_or_upsert(
                             &bot_apps,
                             state.config.normalized_public_base_url(),
                         );
-                    let _ = crate::routes::bots_miniapps::send_bot_chat_reply(&state, bot_cid, target_uid, &text, kb);
+                    let _ = crate::routes::bots_miniapps::send_bot_chat_reply(
+                        &state, bot_cid, target_uid, &text, kb,
+                    );
                 } else {
                     let initial_text = welcome_message.clone().unwrap_or_else(|| {
                         let focus = persona.as_deref().or(bot_prompt.as_deref())
@@ -516,8 +703,14 @@ pub async fn contacts_add_or_upsert(
                                     { "text": "🧠 Memory", "callback_data": "/memory" },
                                     { "text": "🛠️ Tools", "callback_data": "/tools" }
                                 ]
-                            ]).to_string();
-                            let _ = state.db.save_message_extras(bot_cid, saved.id, Some(&kb_json), None);
+                            ])
+                            .to_string();
+                            let _ = state.db.save_message_extras(
+                                bot_cid,
+                                saved.id,
+                                Some(&kb_json),
+                                None,
+                            );
                         }
                         crate::routes::broadcast_chat_pts(&state, bot_cid, pts_update);
                     }
@@ -527,7 +720,9 @@ pub async fn contacts_add_or_upsert(
         bot_cid
     } else {
         let human_cid = ChatId(
-            750_000_000 + ((auth.user_id.0 as i64 % 100_000) * 1_000_000) + (target_uid.0 as i64 % 1_000_000),
+            750_000_000
+                + ((auth.user_id.0 as i64 % 100_000) * 1_000_000)
+                + (target_uid.0 as i64 % 1_000_000),
         );
         if state.db.get_chat(human_cid).ok().flatten().is_none() {
             let ch = ChatRecord {
@@ -553,7 +748,9 @@ pub async fn contacts_add_or_upsert(
                 updated_at_ms: now_ms,
             };
             let _ = state.db.create_chat(&ch);
-            if creator_global_ttl > 0 { let _ = state.db.set_chat_ttl(human_cid, creator_global_ttl); }
+            if creator_global_ttl > 0 {
+                let _ = state.db.set_chat_ttl(human_cid, creator_global_ttl);
+            }
             let members: Vec<(UserId, &str)> = if auth.user_id == target_uid {
                 vec![(auth.user_id, "owner")]
             } else {
@@ -602,7 +799,11 @@ pub async fn contacts_add_or_upsert(
             model.as_deref(),
             welcome_message.as_deref(),
         );
-        let default_persona = bot_prompt.as_deref().or(persona.as_deref()).or(effective_bio.as_deref()).unwrap_or("");
+        let default_persona = bot_prompt
+            .as_deref()
+            .or(persona.as_deref())
+            .or(effective_bio.as_deref())
+            .unwrap_or("");
         if let Ok(Some(mut rec)) = state.db.ensure_bot_registry_for_existing_bot_user(
             target_uid.0 as i64,
             auth.user_id.0 as i64,
@@ -623,7 +824,9 @@ pub async fn contacts_add_or_upsert(
                     None,
                     None,
                     None,
-                ) { rec = updated; }
+                ) {
+                    rec = updated;
+                }
             }
             if let Some(inst) = crate::routes::bots_miniapps::provision_fabushi_bot_with_host(
                 &state.db,
@@ -671,7 +874,8 @@ pub async fn contacts_add_or_upsert(
             "avatar_shape": resolved_avatar_shape,
             "avatar_color_id": resolved_avatar_color_id,
         })),
-    ).into_response()
+    )
+        .into_response()
 }
 
 pub async fn contacts_delete_user(
@@ -680,14 +884,22 @@ pub async fn contacts_delete_user(
     Path(user_id): Path<u64>,
 ) -> Response {
     match state.db.delete_contact(auth.user_id, UserId(user_id)) {
-        Ok(deleted) => (StatusCode::OK, Json(json!({ "deleted": deleted, "user_id": user_id }))).into_response(),
+        Ok(deleted) => (
+            StatusCode::OK,
+            Json(json!({ "deleted": deleted, "user_id": user_id })),
+        )
+            .into_response(),
         Err(e) => map_telegram_err(e),
     }
 }
 
-pub async fn blocked_users_list(auth: AuthBearer, State(state): State<Arc<AppState>>,) -> Response {
+pub async fn blocked_users_list(auth: AuthBearer, State(state): State<Arc<AppState>>) -> Response {
     match state.db.list_blocked_users(auth.user_id) {
-        Ok(blocked) => (StatusCode::OK, Json(json!({ "blocked": blocked, "total": blocked.len() })),).into_response(),
+        Ok(blocked) => (
+            StatusCode::OK,
+            Json(json!({ "blocked": blocked, "total": blocked.len() })),
+        )
+            .into_response(),
         Err(e) => map_telegram_err(e),
     }
 }
@@ -709,13 +921,16 @@ pub async fn unblock_user_handler(
     Path(user_id): Path<u64>,
 ) -> Response {
     match state.db.unblock_user(auth.user_id, UserId(user_id)) {
-        Ok(unblocked) => (StatusCode::OK, Json(json!({ "unblocked": unblocked, "user_id": user_id })))
+        Ok(unblocked) => (
+            StatusCode::OK,
+            Json(json!({ "unblocked": unblocked, "user_id": user_id })),
+        )
             .into_response(),
         Err(e) => map_telegram_err(e),
     }
 }
 
-pub async fn get_my_settings(auth: AuthBearer, State(state): State<Arc<AppState>>,) -> Response {
+pub async fn get_my_settings(auth: AuthBearer, State(state): State<Arc<AppState>>) -> Response {
     let settings = crate::routes::privacy::get_extended_privacy(&state.db, auth.user_id);
     (StatusCode::OK, Json(settings)).into_response()
 }
@@ -725,7 +940,10 @@ pub async fn put_my_settings(
     State(state): State<Arc<AppState>>,
     body: axum::body::Bytes,
 ) -> Response {
-    let patch = match crate::routes::parse_json_object(&body) { Ok(v) => v, Err(r) => return r, };
+    let patch = match crate::routes::parse_json_object(&body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
     if let Err(msg) = crate::routes::privacy::validate_privacy_patch(&patch) {
         return err_resp(StatusCode::BAD_REQUEST, "invalid_privacy_scope", &msg);
     }

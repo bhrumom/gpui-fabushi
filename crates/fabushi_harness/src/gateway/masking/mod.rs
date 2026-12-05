@@ -2,8 +2,8 @@ use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -99,7 +99,8 @@ impl MaskingEngine {
         seed_inputs.extend_from_slice(&now.to_le_bytes());
         seed_inputs.extend_from_slice(&pid.to_le_bytes());
         seed_inputs.extend_from_slice(&seq.to_le_bytes());
-        if let Ok(mut mac) = <HmacSha256 as Mac>::new_from_slice(b"magpie-runtime-masking-salt-v1") {
+        if let Ok(mut mac) = <HmacSha256 as Mac>::new_from_slice(b"magpie-runtime-masking-salt-v1")
+        {
             mac.update(&seed_inputs);
             salt.copy_from_slice(&mac.finalize().into_bytes());
         }
@@ -447,7 +448,10 @@ fn detect_pem_private_keys(text: &str, out: &mut Vec<DetectedSpan>) {
             cursor = start + hdr_end + 5;
             continue;
         }
-        let end_marker = format!("-----END {}-----", label.strip_prefix("BEGIN ").unwrap_or(label));
+        let end_marker = format!(
+            "-----END {}-----",
+            label.strip_prefix("BEGIN ").unwrap_or(label)
+        );
         if let Some(end_rel) = rest.find(&end_marker) {
             let end = start + end_rel + end_marker.len();
             out.push(DetectedSpan {
@@ -588,7 +592,12 @@ fn detect_api_keys(text: &str, out: &mut Vec<DetectedSpan>) {
                     }
                 }
                 if end - i >= min_len {
-                    if prefix == "AKIA" && (end - i != 20 || !bytes[i..end].iter().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())) {
+                    if prefix == "AKIA"
+                        && (end - i != 20
+                            || !bytes[i..end]
+                                .iter()
+                                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()))
+                    {
                         break;
                     }
                     matched_end = Some(end);
@@ -649,7 +658,10 @@ fn detect_emails(text: &str, out: &mut Vec<DetectedSpan>) {
             || !domain.contains('.')
             || domain.starts_with('.')
             || domain.ends_with('.')
-            || domain.split('.').last().is_none_or(|tld| tld.len() < 2 || !tld.bytes().all(|c| c.is_ascii_alphabetic()))
+            || domain
+                .split('.')
+                .last()
+                .is_none_or(|tld| tld.len() < 2 || !tld.bytes().all(|c| c.is_ascii_alphabetic()))
         {
             continue;
         }
@@ -664,7 +676,6 @@ fn detect_emails(text: &str, out: &mut Vec<DetectedSpan>) {
     }
 }
 
-
 mod part_2;
-use part_2::detect_luhn_cards;
 use part_2::detect_custom_words;
+use part_2::detect_luhn_cards;

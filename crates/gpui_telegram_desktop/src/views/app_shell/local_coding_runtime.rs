@@ -94,10 +94,7 @@ impl LocalCodingHostRuntime {
         })
     }
 
-    pub fn new_ephemeral(
-        owner_user_id: u64,
-        device_id: impl Into<String>,
-    ) -> Result<Self, String> {
+    pub fn new_ephemeral(owner_user_id: u64, device_id: impl Into<String>) -> Result<Self, String> {
         let base = std::env::temp_dir().join(format!(
             "fabushi_coding_host_{}",
             uuid::Uuid::new_v4().simple()
@@ -234,7 +231,11 @@ impl LocalCodingHostRuntime {
             .clone()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| config.workspace_path.clone());
-        let ws_path = PathBuf::from(if ws_raw.trim().is_empty() { "." } else { ws_raw.trim() });
+        let ws_path = PathBuf::from(if ws_raw.trim().is_empty() {
+            "."
+        } else {
+            ws_raw.trim()
+        });
         let use_wt = state.use_worktree_override.unwrap_or(config.use_worktree);
 
         let lease_res = {
@@ -282,10 +283,10 @@ impl LocalCodingHostRuntime {
         };
 
         let effective_cwd = lease.working_dir().to_path_buf();
-        let _ = self
-            .inner
-            .state_db
-            .upsert_task(&turn_id, &thread_key, TaskStatus::InProgress, "{}");
+        let _ =
+            self.inner
+                .state_db
+                .upsert_task(&turn_id, &thread_key, TaskStatus::InProgress, "{}");
 
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let pending_approvals = Arc::new(Mutex::new(HashMap::new()));
@@ -323,7 +324,10 @@ impl LocalCodingHostRuntime {
             provider_kind: to_driver_kind(config.provider_kind),
             permission_mode: to_driver_perm(perm_mode),
             provider_session_id: state.provider_session_id.clone(),
-            model: state.model_override.clone().or(config.model_override.clone()),
+            model: state
+                .model_override
+                .clone()
+                .or(config.model_override.clone()),
             executable_override: config.executable_override.clone(),
             extra_args: config.extra_args.clone(),
             workspace_path_for_event: ws_path.display().to_string(),
@@ -351,7 +355,12 @@ impl LocalCodingHostRuntime {
                 if let Some(sid) = out.provider_session_id {
                     state.provider_session_id = Some(sid);
                 }
-                (out.ok, out.final_text, out.error, out.token_usage.map(to_proto_usage))
+                (
+                    out.ok,
+                    out.final_text,
+                    out.error,
+                    out.token_usage.map(to_proto_usage),
+                )
             }
             Err(e) => (false, String::new(), Some(e), None),
         };
@@ -463,7 +472,9 @@ impl LocalCodingHostRuntime {
                     reply = format!("Worktree operation `{op}` acknowledged.");
                 }
             }
-            CodingControlAction::BuildHandoffSummary { target_bot_username } => {
+            CodingControlAction::BuildHandoffSummary {
+                target_bot_username,
+            } => {
                 let summary = format!(
                     "Handoff to @{target_bot_username}: provider={}, turns={}, checkpoint={}",
                     config.provider_kind.display_name(),
@@ -510,7 +521,12 @@ impl LocalCodingHostRuntime {
     }
 }
 
-fn thread_kv_key(owner_user_id: u64, bot_user_id: i64, chat_id: i64, topic_id: Option<i64>) -> String {
+fn thread_kv_key(
+    owner_user_id: u64,
+    bot_user_id: i64,
+    chat_id: i64,
+    topic_id: Option<i64>,
+) -> String {
     format!(
         "coding:thread:{owner_user_id}:{bot_user_id}:{chat_id}:{}",
         topic_id.unwrap_or(0)

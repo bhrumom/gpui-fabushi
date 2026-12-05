@@ -1,6 +1,6 @@
-use crate::cache::sqlite_cache::{db_err, SqliteClientCache};
+use crate::cache::sqlite_cache::{SqliteClientCache, db_err};
 use gpui_telegram_core::error::{Result, TelegramError};
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Arc;
@@ -82,13 +82,16 @@ impl FileTransferStore {
         Ok(Self { cache })
     }
 
-    pub(crate) fn from_cache(cache: Arc<SqliteClientCache>) -> Self { Self { cache } }
+    pub(crate) fn from_cache(cache: Arc<SqliteClientCache>) -> Self {
+        Self { cache }
+    }
 
     fn row_to_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<FileTransferRecord> {
         let chunk_hashes_json: String = r.get(10)?;
         let uploaded_parts_json: String = r.get(11)?;
         let status_str: String = r.get(12)?;
-        let chunk_hashes: Vec<String> = serde_json::from_str(&chunk_hashes_json).unwrap_or_default();
+        let chunk_hashes: Vec<String> =
+            serde_json::from_str(&chunk_hashes_json).unwrap_or_default();
         let uploaded_parts: Vec<bool> =
             serde_json::from_str(&uploaded_parts_json).unwrap_or_default();
         Ok(FileTransferRecord {
@@ -158,7 +161,9 @@ impl FileTransferStore {
                FROM file_transfers WHERE transfer_id = ?1"#,
             params![transfer_id],
             Self::row_to_record,
-        ).optional().map_err(db_err)
+        )
+        .optional()
+        .map_err(db_err)
     }
 
     pub fn update_upload_session(
@@ -174,30 +179,44 @@ impl FileTransferStore {
                SET upload_id = ?1, status = ?2, last_error = NULL, updated_at_ms = ?3
                WHERE transfer_id = ?4"#,
             params![upload_id, status.as_str(), now_ms, transfer_id],
-        ).map_err(db_err)?;
+        )
+        .map_err(db_err)?;
         Ok(())
     }
 
-    pub fn update_uploaded_parts(&self, transfer_id: &str, uploaded_parts: &[bool], now_ms: i64) -> Result<()> {
-        let json = serde_json::to_string(uploaded_parts).map_err(|e| TelegramError::Serialization(e.to_string()))?;
+    pub fn update_uploaded_parts(
+        &self,
+        transfer_id: &str,
+        uploaded_parts: &[bool],
+        now_ms: i64,
+    ) -> Result<()> {
+        let json = serde_json::to_string(uploaded_parts)
+            .map_err(|e| TelegramError::Serialization(e.to_string()))?;
         let conn = self.cache.conn.lock();
         conn.execute(
             r#"UPDATE file_transfers
                SET uploaded_parts_json = ?1, updated_at_ms = ?2
                WHERE transfer_id = ?3"#,
             params![json, now_ms, transfer_id],
-        ).map_err(db_err)?;
+        )
+        .map_err(db_err)?;
         Ok(())
     }
 
-    pub fn mark_completed(&self, transfer_id: &str, server_file_id: &str, now_ms: i64) -> Result<()> {
+    pub fn mark_completed(
+        &self,
+        transfer_id: &str,
+        server_file_id: &str,
+        now_ms: i64,
+    ) -> Result<()> {
         let conn = self.cache.conn.lock();
         conn.execute(
             r#"UPDATE file_transfers
                SET status = 'Completed', server_file_id = ?1, last_error = NULL, updated_at_ms = ?2
                WHERE transfer_id = ?3"#,
             params![server_file_id, now_ms, transfer_id],
-        ).map_err(db_err)?;
+        )
+        .map_err(db_err)?;
         Ok(())
     }
 
@@ -214,22 +233,29 @@ impl FileTransferStore {
                SET status = ?1, last_error = ?2, updated_at_ms = ?3
                WHERE transfer_id = ?4"#,
             params![status.as_str(), error, now_ms, transfer_id],
-        ).map_err(db_err)?;
+        )
+        .map_err(db_err)?;
         Ok(())
     }
 
     pub fn list(&self) -> Result<Vec<FileTransferRecord>> {
         let conn = self.cache.conn.lock();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn
+            .prepare(
                 r#"SELECT transfer_id, upload_id, direction, file_path, filename, mime_type,
                           total_size, part_size, total_parts, file_sha256, chunk_hashes_json,
                           uploaded_parts_json, status, server_file_id, last_error,
                           created_at_ms, updated_at_ms
                    FROM file_transfers ORDER BY updated_at_ms DESC"#,
-            ).map_err(db_err)?;
+            )
+            .map_err(db_err)?;
         let rows = stmt.query_map([], Self::row_to_record).map_err(db_err)?;
-        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(db_err)
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(db_err)
     }
 
-    pub fn clear(&self) { let conn = self.cache.conn.lock(); let _ = conn.execute("DELETE FROM file_transfers", []); }
+    pub fn clear(&self) {
+        let conn = self.cache.conn.lock();
+        let _ = conn.execute("DELETE FROM file_transfers", []);
+    }
 }

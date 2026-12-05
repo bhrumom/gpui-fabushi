@@ -48,7 +48,6 @@ impl AppShell {
         cx.notify();
     }
 
-
     fn inject_prompt_into_active_chat_composer(
         &mut self,
         prompt_markdown: String,
@@ -83,8 +82,7 @@ impl AppShell {
             if c.text().trim().is_empty() {
                 c.set_text(prompt_markdown);
             } else {
-                c.ime_machine
-                    .insert_text(&format!("\n\n{prompt_markdown}"));
+                c.ime_machine.insert_text(&format!("\n\n{prompt_markdown}"));
             }
             c.sync_autocomplete();
             ccx.notify();
@@ -198,16 +196,13 @@ impl AppShell {
                         0
                     },
                 );
-                let local_path = (!file.path.trim().is_empty())
-                    .then(|| std::path::PathBuf::from(&file.path));
+                let local_path =
+                    (!file.path.trim().is_empty()).then(|| std::path::PathBuf::from(&file.path));
                 self.downloads_manager.update(cx, |dm, dcx| {
                     dm.upsert_transfer(ManagedTransferItem {
                         transfer_id: format!("browser:{}", file.id),
                         direction: TransferDirection::Download,
-                        file_id: file
-                            .source_url
-                            .clone()
-                            .unwrap_or_else(|| file.id.clone()),
+                        file_id: file.source_url.clone().unwrap_or_else(|| file.id.clone()),
                         file_name: file.name.clone(),
                         mime_type: if file.mime.trim().is_empty() {
                             "application/octet-stream".to_string()

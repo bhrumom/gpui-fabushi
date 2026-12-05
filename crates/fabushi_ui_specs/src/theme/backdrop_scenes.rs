@@ -1,8 +1,8 @@
 //! Pure-Rust procedural backdrop scenes: pond, jellyfish, sunset, snowfall, fireflies.
 
 use super::backdrop_core::{
-    cell, count_for, disc, hash, js_round, line, rgb_mix, sprite, twinkling_stars, wrap,
-    ChatBackdropCells, ChatBackdropFrame, ChatBackdropScene, JELLY_FRAMES, KOI_FRAMES,
+    ChatBackdropCells, ChatBackdropFrame, ChatBackdropScene, JELLY_FRAMES, KOI_FRAMES, cell,
+    count_for, disc, hash, js_round, line, rgb_mix, sprite, twinkling_stars, wrap,
 };
 use super::tokens::OpenBotColorScheme;
 
@@ -110,7 +110,10 @@ pub(crate) fn paint_pond<C: ChatBackdropCells + ?Sized>(cells: &mut C, frame: &C
     }
 }
 
-pub(crate) fn paint_jellyfish<C: ChatBackdropCells + ?Sized>(cells: &mut C, frame: &ChatBackdropFrame) {
+pub(crate) fn paint_jellyfish<C: ChatBackdropCells + ?Sized>(
+    cells: &mut C,
+    frame: &ChatBackdropFrame,
+) {
     let w = frame.width as f64;
     let h = frame.height as f64;
     let t = frame.time;
@@ -197,7 +200,10 @@ pub(crate) fn paint_jellyfish<C: ChatBackdropCells + ?Sized>(cells: &mut C, fram
     }
 }
 
-pub(crate) fn paint_sunset<C: ChatBackdropCells + ?Sized>(cells: &mut C, frame: &ChatBackdropFrame) {
+pub(crate) fn paint_sunset<C: ChatBackdropCells + ?Sized>(
+    cells: &mut C,
+    frame: &ChatBackdropFrame,
+) {
     let w = frame.width as f64;
     let h = frame.height as f64;
     let t = frame.time;
@@ -295,7 +301,10 @@ pub(crate) fn paint_sunset<C: ChatBackdropCells + ?Sized>(cells: &mut C, frame: 
     line(cells, 0.0, horizon, w, horizon, grid, 0.7);
 }
 
-pub(crate) fn paint_snowfall<C: ChatBackdropCells + ?Sized>(cells: &mut C, frame: &ChatBackdropFrame) {
+pub(crate) fn paint_snowfall<C: ChatBackdropCells + ?Sized>(
+    cells: &mut C,
+    frame: &ChatBackdropFrame,
+) {
     let w = frame.width as f64;
     let h = frame.height as f64;
     let t = frame.time;
@@ -356,7 +365,10 @@ pub(crate) fn paint_snowfall<C: ChatBackdropCells + ?Sized>(cells: &mut C, frame
     }
 }
 
-pub(crate) fn paint_fireflies<C: ChatBackdropCells + ?Sized>(cells: &mut C, frame: &ChatBackdropFrame) {
+pub(crate) fn paint_fireflies<C: ChatBackdropCells + ?Sized>(
+    cells: &mut C,
+    frame: &ChatBackdropFrame,
+) {
     let w = frame.width as f64;
     let h = frame.height as f64;
     let t = frame.time;
@@ -415,4 +427,3 @@ pub(crate) fn paint_fireflies<C: ChatBackdropCells + ?Sized>(cells: &mut C, fram
         cell(cells, x, y, glow, blink);
     }
 }
-

@@ -9,7 +9,9 @@ use sha2::{Digest, Sha256};
 
 pub const AUTOMATION_APP_SCHEMA_VERSION_V1: u32 = 1;
 
-fn default_true() -> bool { true }
+fn default_true() -> bool {
+    true
+}
 
 /// Wire-compatible summary mirror of `bot_browser::script_app::ScriptParameter`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -41,7 +43,13 @@ pub struct PublishAutomationAppRequest {
 }
 
 impl Default for PublishAutomationAppRequest {
-    fn default() -> Self { Self { manifest: serde_json::Value::Null, is_published: true, changelog: None, } }
+    fn default() -> Self {
+        Self {
+            manifest: serde_json::Value::Null,
+            is_published: true,
+            changelog: None,
+        }
+    }
 }
 
 /// Catalog summary item returned in `GET /api/v1/automation-apps`.
@@ -243,4 +251,3 @@ pub struct RecordAutomationRunResponse {
     #[serde(default)]
     pub last_run_at_ms: i64,
 }
-

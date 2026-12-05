@@ -1,12 +1,13 @@
 use crate::client::TelegramClient;
-use crate::e2ee::{compute_safety_number_emojis, E2eeError};
+use crate::e2ee::{E2eeError, compute_safety_number_emojis};
 use gpui_telegram_proto::e2ee::{EncryptedEnvelope, PublishPreKeysResponse};
 
 impl TelegramClient {
     pub fn e2ee_init_and_publish_prekeys<'a>(
         &'a self,
         otpk_batch_size: usize,
-    ) -> impl std::future::Future<Output = Result<PublishPreKeysResponse, E2eeError>> + Send + 'a {
+    ) -> impl std::future::Future<Output = Result<PublishPreKeysResponse, E2eeError>> + Send + 'a
+    {
         self.e2ee.init_and_publish_prekeys(otpk_batch_size)
     }
 
@@ -26,7 +27,7 @@ impl TelegramClient {
     ) -> impl std::future::Future<
         Output = Result<(Option<EncryptedEnvelope>, EncryptedEnvelope), E2eeError>,
     > + Send
-           + 'a { self.e2ee.encrypt_group(chat_id, member_user_ids, plaintext) }
-
-
+    + 'a {
+        self.e2ee.encrypt_group(chat_id, member_user_ids, plaintext)
+    }
 }

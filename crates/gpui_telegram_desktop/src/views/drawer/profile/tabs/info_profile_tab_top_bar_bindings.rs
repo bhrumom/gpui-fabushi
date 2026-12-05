@@ -2,9 +2,9 @@
 //! Upstream: `Telegram/SourceFiles/info/profile/tabs/info_profile_tab_top_bar_bindings.h:L1-L31`
 //! Subsystem: info | Feature ID: TCG-N22 | Disposition: gpui_ui_1to1
 
-use std::collections::HashMap;
 use gpui::*;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 /// Dynamic binding linking active tab selection to profile top bar titles, counts,
 /// search field activations, and selection actions.
@@ -93,63 +93,47 @@ impl Render for InfoProfileTabTopBarBindingsProfileTabs {
             .bg(rgb(0xFFFFFF))
             .border_b_1()
             .border_color(rgb(0xEBEEF2))
-            .child(
-                if is_selecting {
+            .child(if is_selecting {
+                div().flex().flex_row().items_center().gap(px(8.0)).child(
                     div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .font_weight(FontWeight::BOLD)
-                                .text_sm()
-                                .text_color(rgb(0x222222))
-                                .child(format!("{} selected", self.selected_count))
-                        )
-                } else if is_searching {
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .flex_1()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(0x707579))
-                                .child("🔍")
-                        )
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(rgb(0x222222))
-                                .child(if self.search_query.is_empty() {
-                                    format!("Search in {}...", self.current_tab_title)
-                                } else {
-                                    self.search_query.clone()
-                                })
-                        )
-                } else {
-                    div()
-                        .flex()
-                        .flex_col()
-                        .justify_center()
-                        .child(
-                            div()
-                                .font_weight(FontWeight::BOLD)
-                                .text_sm()
-                                .text_color(rgb(0x222222))
-                                .child(self.current_tab_title.clone())
-                        )
-                        .children(self.current_tab_subtitle.as_ref().map(|sub| {
-                            div()
-                                .text_xs()
-                                .text_color(rgb(0x707579))
-                                .child(sub.clone())
-                        }))
-                }
-            )
+                        .font_weight(FontWeight::BOLD)
+                        .text_sm()
+                        .text_color(rgb(0x222222))
+                        .child(format!("{} selected", self.selected_count)),
+                )
+            } else if is_searching {
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .flex_1()
+                    .child(div().text_xs().text_color(rgb(0x707579)).child("🔍"))
+                    .child(div().text_sm().text_color(rgb(0x222222)).child(
+                        if self.search_query.is_empty() {
+                            format!("Search in {}...", self.current_tab_title)
+                        } else {
+                            self.search_query.clone()
+                        },
+                    ))
+            } else {
+                div()
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .child(
+                        div()
+                            .font_weight(FontWeight::BOLD)
+                            .text_sm()
+                            .text_color(rgb(0x222222))
+                            .child(self.current_tab_title.clone()),
+                    )
+                    .children(
+                        self.current_tab_subtitle.as_ref().map(|sub| {
+                            div().text_xs().text_color(rgb(0x707579)).child(sub.clone())
+                        }),
+                    )
+            })
             .child(
                 div()
                     .flex()
@@ -168,11 +152,11 @@ impl Render for InfoProfileTabTopBarBindingsProfileTabs {
                                 .cursor_pointer()
                                 .text_xs()
                                 .text_color(rgb(0x555555))
-                                .child(if is_searching { "✕" } else { "🔍" })
+                                .child(if is_searching { "✕" } else { "🔍" }),
                         )
                     } else {
                         None
-                    })
+                    }),
             )
     }
 }

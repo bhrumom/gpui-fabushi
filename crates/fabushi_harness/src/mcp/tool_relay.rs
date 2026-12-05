@@ -147,7 +147,12 @@ impl RelayState {
         matched
     }
 
-    fn verify_or_bind_session(&mut self, session_id: &str, bot_id: &str, tool_handle: &str) -> bool {
+    fn verify_or_bind_session(
+        &mut self,
+        session_id: &str,
+        bot_id: &str,
+        tool_handle: &str,
+    ) -> bool {
         if let Some(existing) = self.sessions.get(session_id) {
             return existing.bot_id == bot_id && existing.tool_handle == tool_handle;
         }
@@ -196,7 +201,11 @@ impl RelayState {
         });
     }
 
-    fn admit_owner(&mut self, owner_id: &str, cfg: &LoopbackToolRelayConfig) -> Option<Arc<Semaphore>> {
+    fn admit_owner(
+        &mut self,
+        owner_id: &str,
+        cfg: &LoopbackToolRelayConfig,
+    ) -> Option<Arc<Semaphore>> {
         let now = Instant::now();
         if self.owner_rate_windows.len() >= MAX_TRACKED_OWNERS
             || self.owner_semaphores.len() >= MAX_TRACKED_OWNERS
@@ -316,10 +325,7 @@ impl LoopbackToolRelay {
                 reason: e.to_string(),
             }
         })?;
-        self.state
-            .lock()
-            .tools
-            .insert(reg.tool_handle.clone(), reg);
+        self.state.lock().tools.insert(reg.tool_handle.clone(), reg);
         Ok(())
     }
 
@@ -377,7 +383,13 @@ async fn handle_connection(
     let head = match parsed {
         Ok(Ok(head)) => head,
         Ok(Err(RelayError::LineTooLong { .. })) => {
-            write_simple_response(&mut write_half, 413, "Payload Too Large", "Header too large").await?;
+            write_simple_response(
+                &mut write_half,
+                413,
+                "Payload Too Large",
+                "Header too large",
+            )
+            .await?;
             return Ok(());
         }
         Ok(Err(_)) | Err(_) => {
@@ -393,14 +405,25 @@ async fn handle_connection(
     }
 
     // Gate 2: Require single valid loopback Host header.
-    if head.host_count != 1 || !head.host.as_deref().is_some_and(is_valid_loopback_host_header) {
+    if head.host_count != 1
+        || !head
+            .host
+            .as_deref()
+            .is_some_and(is_valid_loopback_host_header)
+    {
         write_simple_response(&mut write_half, 403, "Forbidden", "Not allowed.").await?;
         return Ok(());
     }
 
     // Gate 3: Allow ONLY POST, GET, DELETE.
     if !matches!(head.method.as_str(), "POST" | "GET" | "DELETE") {
-        write_simple_response(&mut write_half, 405, "Method Not Allowed", "Method not allowed").await?;
+        write_simple_response(
+            &mut write_half,
+            405,
+            "Method Not Allowed",
+            "Method not allowed",
+        )
+        .await?;
         return Ok(());
     }
 
@@ -424,16 +447,22 @@ async fn handle_connection(
         .unwrap_or("")
         .to_string();
 
-    let auth_result: Result<(BotRelayGrant, CancellationToken, RelayToolRegistration, Arc<Semaphore>), (u16, &'static str, &'static str)> = {
+    let auth_result: Result<
+        (
+            BotRelayGrant,
+            CancellationToken,
+            RelayToolRegistration,
+            Arc<Semaphore>,
+        ),
+        (u16, &'static str, &'static str),
+    > = {
         let mut guard = state.lock();
         if let Some((grant, cancel)) = guard.authenticate_token(bearer) {
             if cancel.is_cancelled() {
                 Err((401, "Unauthorized", "Bot grant revoked"))
-            } else if head
-                .mcp_session_id
-                .as_deref()
-                .is_some_and(|sess_id| !guard.verify_or_bind_session(sess_id, &grant.bot_id, &tool_handle))
-            {
+            } else if head.mcp_session_id.as_deref().is_some_and(|sess_id| {
+                !guard.verify_or_bind_session(sess_id, &grant.bot_id, &tool_handle)
+            }) {
                 // Gate 5: Cross-bot `mcp-session-id` ownership isolation.
                 Err((403, "Forbidden", "mcp-session-id belongs to another bot"))
             } else {
@@ -469,7 +498,13 @@ async fn handle_connection(
     };
 
     let Ok(_permit) = sem.try_acquire_owned() else {
-        write_simple_response(&mut write_half, 429, "Too Many Requests", "Concurrency limit").await?;
+        write_simple_response(
+            &mut write_half,
+            429,
+            "Too Many Requests",
+            "Concurrency limit",
+        )
+        .await?;
         return Ok(());
     };
 
@@ -484,15 +519,18 @@ async fn handle_connection(
         match tokio::time::timeout(cfg.body_read_timeout, limited.read_to_end(&mut body)).await {
             Ok(Ok(n)) if n == head.content_length => {}
             Ok(Ok(_)) => {
-                write_simple_response(&mut write_half, 400, "Bad Request", "Incomplete body").await?;
+                write_simple_response(&mut write_half, 400, "Bad Request", "Incomplete body")
+                    .await?;
                 return Ok(());
             }
             Ok(Err(_)) => {
-                write_simple_response(&mut write_half, 400, "Bad Request", "Body read failed").await?;
+                write_simple_response(&mut write_half, 400, "Bad Request", "Body read failed")
+                    .await?;
                 return Ok(());
             }
             Err(_) => {
-                write_simple_response(&mut write_half, 408, "Request Timeout", "Body read timeout").await?;
+                write_simple_response(&mut write_half, 408, "Request Timeout", "Body read timeout")
+                    .await?;
                 return Ok(());
             }
         }
@@ -554,13 +592,31 @@ async fn handle_connection(
             write_half.flush().await?;
         }
         Err(HttpPolicyError::UrlNotPublic { .. } | HttpPolicyError::NonPublicResolvedIp { .. }) => {
-            write_simple_response(&mut write_half, 403, "Forbidden", "Upstream blocked by SafeHttpPolicy").await?;
+            write_simple_response(
+                &mut write_half,
+                403,
+                "Forbidden",
+                "Upstream blocked by SafeHttpPolicy",
+            )
+            .await?;
         }
         Err(HttpPolicyError::ResponseTooLarge { .. }) => {
-            write_simple_response(&mut write_half, 502, "Bad Gateway", "Upstream response exceeded size limit").await?;
+            write_simple_response(
+                &mut write_half,
+                502,
+                "Bad Gateway",
+                "Upstream response exceeded size limit",
+            )
+            .await?;
         }
         Err(_) => {
-            write_simple_response(&mut write_half, 502, "Bad Gateway", "Upstream request failed").await?;
+            write_simple_response(
+                &mut write_half,
+                502,
+                "Bad Gateway",
+                "Upstream request failed",
+            )
+            .await?;
         }
     }
     Ok(())
@@ -608,7 +664,10 @@ mod tests {
                 auth: RelayToolAuth::None,
             })
             .expect_err("SSRF upstream must fail");
-        assert!(matches!(ssrf_err, RelayError::UpstreamPolicyRejected { .. }));
+        assert!(matches!(
+            ssrf_err,
+            RelayError::UpstreamPolicyRejected { .. }
+        ));
 
         relay
             .register_tool(RelayToolRegistration {
@@ -659,7 +718,10 @@ mod tests {
             "X".repeat(4096)
         );
         let r_413 = raw_http_call(addr, huge_hdr.as_bytes()).await;
-        assert!(r_413.starts_with("HTTP/1.1 413"), "expected 413, got: {r_413}");
+        assert!(
+            r_413.starts_with("HTTP/1.1 413"),
+            "expected 413, got: {r_413}"
+        );
 
         // 2. Origin header rejected with 403.
         let r_origin = raw_http_call(
@@ -683,7 +745,10 @@ mod tests {
             b"POST /github HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer tok-secret-empty\r\n\r\n",
         )
         .await;
-        assert!(r_empty.starts_with("HTTP/1.1 404"), "expected 404 fail-closed, got: {r_empty}");
+        assert!(
+            r_empty.starts_with("HTTP/1.1 404"),
+            "expected 404 fail-closed, got: {r_empty}"
+        );
 
         // 5. Cross-bot mcp-session-id hijacking blocked with 403.
         {
@@ -695,7 +760,10 @@ mod tests {
             b"POST /github HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer tok-secret-b\r\nMcp-Session-Id: sess-shared-1\r\n\r\n",
         )
         .await;
-        assert!(r_hijack.starts_with("HTTP/1.1 403"), "expected 403, got: {r_hijack}");
+        assert!(
+            r_hijack.starts_with("HTTP/1.1 403"),
+            "expected 403, got: {r_hijack}"
+        );
 
         relay.shutdown().await;
     }

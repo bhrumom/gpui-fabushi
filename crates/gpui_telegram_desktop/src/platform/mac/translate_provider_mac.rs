@@ -42,7 +42,14 @@ impl TranslateProviderMacMac {
         Self {
             is_available: true,
             total_translations: 0,
-            installed_language_packs: vec!["en".into(), "es".into(), "fr".into(), "de".into(), "ru".into(), "zh".into()],
+            installed_language_packs: vec![
+                "en".into(),
+                "es".into(),
+                "fr".into(),
+                "de".into(),
+                "ru".into(),
+                "zh".into(),
+            ],
         }
     }
 
@@ -64,7 +71,10 @@ impl TranslateProviderMacMac {
             });
         }
 
-        if !self.installed_language_packs.contains(&request.target_language) {
+        if !self
+            .installed_language_packs
+            .contains(&request.target_language)
+        {
             return Ok(MacTranslateResult {
                 translated_text: None,
                 error: MacTranslateError::LocalLanguagePackMissing,

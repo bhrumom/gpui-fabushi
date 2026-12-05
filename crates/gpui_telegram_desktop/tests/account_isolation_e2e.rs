@@ -12,6 +12,7 @@
 use std::fs;
 use std::sync::Arc;
 
+use fabushi_ui_specs::contracts::workflows::WorkflowGraph;
 use gpui::{App, AppContext as _, Application};
 use gpui_telegram_client::{
     AccountScopeKey, AuthResponse, ChatSummary, ClientConfig, HistoricalMessage, LocalStore,
@@ -20,15 +21,14 @@ use gpui_telegram_client::{
 use gpui_telegram_desktop::app::preferences::AppPreferences;
 use gpui_telegram_desktop::theme::TelegramAssetSource;
 use gpui_telegram_desktop::views::app_shell::account_isolation::AccountStorageLayout;
+use gpui_telegram_desktop::views::app_shell::bot_fusion_runtime::FabushiBotFusionRuntime;
+use gpui_telegram_desktop::views::app_shell::bot_fusion_runtime::WorkflowSaveRequest;
 use gpui_telegram_desktop::views::apple_sidebar::{
     AppleSidebarSection, DEFAULT_PINNED_SECTIONS, load_page_rail_pins, save_page_rail_pins,
 };
 use gpui_telegram_desktop::views::browser::{BrowserWorkspace, BrowserWorkspaceConfig};
 use gpui_telegram_desktop::views::shell::AppShell;
 use gpui_telegram_proto::ws::frames::WsServerFrame;
-use fabushi_ui_specs::contracts::workflows::WorkflowGraph;
-use gpui_telegram_desktop::views::app_shell::bot_fusion_runtime::FabushiBotFusionRuntime;
-use gpui_telegram_desktop::views::app_shell::bot_fusion_runtime::WorkflowSaveRequest;
 
 fn make_chat(chat_id: u64, title: &str) -> ChatSummary {
     serde_json::from_value(serde_json::json!({
@@ -161,7 +161,8 @@ fn test_desktop_account_storage_layout_hermetic_sandboxes_and_owner_verified_leg
     )
     .expect("save legacy session");
 
-    let legacy_openbot = FabushiBotFusionRuntime::open(&root.join("openbot")).expect("legacy openbot");
+    let legacy_openbot =
+        FabushiBotFusionRuntime::open(&root.join("openbot")).expect("legacy openbot");
     legacy_openbot
         .workflows()
         .save_workflow(WorkflowSaveRequest {
@@ -191,7 +192,10 @@ fn test_desktop_account_storage_layout_hermetic_sandboxes_and_owner_verified_leg
     assert!(!dir_b.join("openbot").exists());
     assert!(!dir_b.join("client_cache.db").exists());
     assert!(!dir_b.join("preferences.json").exists());
-    assert_eq!(load_page_rail_pins(&dir_b), DEFAULT_PINNED_SECTIONS.to_vec());
+    assert_eq!(
+        load_page_rail_pins(&dir_b),
+        DEFAULT_PINNED_SECTIONS.to_vec()
+    );
 
     // Account A prepares its sandbox -> legacy owner matches -> migrated cleanly into Account A!
     let dir_a = layout.prepare_account_dir(&scope_a);
@@ -199,11 +203,16 @@ fn test_desktop_account_storage_layout_hermetic_sandboxes_and_owner_verified_leg
     assert!(dir_a.join("openbot").exists());
     assert!(dir_a.join("preferences.json").exists());
     assert!(dir_a.join("orca").join("marker.txt").exists());
-    assert_eq!(load_page_rail_pins(&dir_a), vec![AppleSidebarSection::Workflows]);
+    assert_eq!(
+        load_page_rail_pins(&dir_a),
+        vec![AppleSidebarSection::Workflows]
+    );
 
-    let rt_a = FabushiBotFusionRuntime::open(&dir_a.join("openbot")).expect("open migrated openbot A");
+    let rt_a =
+        FabushiBotFusionRuntime::open(&dir_a.join("openbot")).expect("open migrated openbot A");
     assert_eq!(rt_a.workflows().list_workflows().unwrap().len(), 1);
-    let rt_b = FabushiBotFusionRuntime::open(&dir_b.join("openbot")).expect("open isolated openbot B");
+    let rt_b =
+        FabushiBotFusionRuntime::open(&dir_b.join("openbot")).expect("open isolated openbot B");
     assert!(rt_b.workflows().list_workflows().unwrap().is_empty());
 
     // Multi-account registry persistence: save A & B, deactivate, switch, remove A while preserving B
@@ -264,9 +273,11 @@ fn run_headless_appshell_account_isolation_body(cx: &mut App) {
         s.client
             .local_store
             .replace_cached_dialog_summaries(&[make_chat(5001, "Alice Private Dialog")]);
-        s.client
-            .local_store
-            .replace_cached_chat_history(5001, &[make_msg(10, 999, "Alice top secret msg")], &[]);
+        s.client.local_store.replace_cached_chat_history(
+            5001,
+            &[make_msg(10, 999, "Alice top secret msg")],
+            &[],
+        );
         s.client.local_store.set_last_active_chat_id(Some(5001));
 
         // OpenBot Workflows persisted inside Account A's isolated openbot.db
@@ -310,7 +321,12 @@ fn run_headless_appshell_account_isolation_body(cx: &mut App) {
         assert!(s.inspector.read(cx).memory_draft.is_empty());
         assert!(s.stage.read(cx).direct_dm_draft.is_empty());
         assert!(!s.stage.read(cx).is_bot_companion_open);
-        assert!(s.client.local_store.get_cached_dialog_summaries().is_empty());
+        assert!(
+            s.client
+                .local_store
+                .get_cached_dialog_summaries()
+                .is_empty()
+        );
     }
 
     // 3. Account B (2002) logs in -> ZERO Account A workflows, chats, passcode, pins, or drafts!
@@ -330,7 +346,12 @@ fn run_headless_appshell_account_isolation_body(cx: &mut App) {
             !s.overlays.is_passcode_locked,
             "Account B must NOT inherit Account A passcode lock"
         );
-        assert!(s.client.local_store.get_cached_dialog_summaries().is_empty());
+        assert!(
+            s.client
+                .local_store
+                .get_cached_dialog_summaries()
+                .is_empty()
+        );
         assert!(s.sidebar.read(cx).dialogs.is_empty());
         assert!(s.stage.read(cx).messages.is_empty());
         assert_eq!(
@@ -389,8 +410,16 @@ fn run_headless_appshell_account_isolation_body(cx: &mut App) {
         assert!(!s.is_authenticated);
         assert!(!s.overlays.is_passcode_locked);
         assert_eq!(s.preferences_dir, s.storage_layout().global_dir());
-        assert!(s.storage_layout().find_saved_account(server, 1001).is_none());
-        assert!(s.storage_layout().find_saved_account(server, 2002).is_some());
+        assert!(
+            s.storage_layout()
+                .find_saved_account(server, 1001)
+                .is_none()
+        );
+        assert!(
+            s.storage_layout()
+                .find_saved_account(server, 2002)
+                .is_some()
+        );
     }
 
     let _ = (

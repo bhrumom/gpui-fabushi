@@ -1,11 +1,15 @@
 use crate::cache::LocalStore;
 use crate::sync::{ClientSyncCoordinator, SyncOutcome};
 use gpui_telegram_core::types::{ChatId, MessageId, PeerId, UserId, UserStatus};
-use gpui_telegram_proto::contracts::{ CallSignalRequest, ChatFolderDto, DraftDto, ForumTopicDto, StoryDto, };
+use gpui_telegram_proto::contracts::{
+    CallSignalRequest, ChatFolderDto, DraftDto, ForumTopicDto, StoryDto,
+};
 use gpui_telegram_proto::creations::{CreationKind, CreationReviewStatus};
 use gpui_telegram_proto::message::{MessageItem, ReactionCount};
 use gpui_telegram_proto::miniapp_contracts::{MiniAppControlMode, MiniAppWebMcpCommand};
-use gpui_telegram_proto::sync::{ ChatActionEvent, GroupCallParticipantDto, TypingEvent, UpdateEvent, };
+use gpui_telegram_proto::sync::{
+    ChatActionEvent, GroupCallParticipantDto, TypingEvent, UpdateEvent,
+};
 use gpui_telegram_proto::ws::WsServerFrame;
 use gpui_telegram_proto::{CodingHostCommand, PollCard, TodoCard};
 
@@ -13,20 +17,68 @@ use gpui_telegram_proto::{CodingHostCommand, PollCard, TodoCard};
 pub enum ClientDomainEvent {
     NewMessage(MessageItem),
     EditMessage(MessageItem),
-    DeleteMessages { chat_id: ChatId, message_ids: Vec<MessageId>, for_everyone: bool, },
-    ReactionsUpdated { chat_id: ChatId, message_id: MessageId, user_id: UserId, reactions: Vec<ReactionCount>, },
-    PollUpdated { chat_id: ChatId, message_id: MessageId, poll: PollCard, },
-    TodoUpdated { chat_id: ChatId, message_id: MessageId, todo: TodoCard, },
-    ReadHistory { chat_id: ChatId, max_id: MessageId, is_outbox: bool, unread_count: Option<u32>, },
+    DeleteMessages {
+        chat_id: ChatId,
+        message_ids: Vec<MessageId>,
+        for_everyone: bool,
+    },
+    ReactionsUpdated {
+        chat_id: ChatId,
+        message_id: MessageId,
+        user_id: UserId,
+        reactions: Vec<ReactionCount>,
+    },
+    PollUpdated {
+        chat_id: ChatId,
+        message_id: MessageId,
+        poll: PollCard,
+    },
+    TodoUpdated {
+        chat_id: ChatId,
+        message_id: MessageId,
+        todo: TodoCard,
+    },
+    ReadHistory {
+        chat_id: ChatId,
+        max_id: MessageId,
+        is_outbox: bool,
+        unread_count: Option<u32>,
+    },
     Typing(TypingEvent),
-    UserStatusChanged { user_id: UserId, status: UserStatus, },
-    PinnedMessagesChanged { chat_id: ChatId, pinned_ids: Vec<MessageId>, },
-    DraftUpdated { chat_id: ChatId, topic_id: Option<i64>, draft: Option<DraftDto>, },
-    ForumTopicChanged { chat_id: ChatId, topic: ForumTopicDto, },
-    FolderChanged { folder: ChatFolderDto, },
-    CallUpdated { call_id: String, state: String, signal: Option<CallSignalRequest>, },
-    StoryUpdated { story: StoryDto, },
-    AgentFloorChanged { chat_id: ChatId, current_speaker: Option<String>, queued_count: usize, loop_hops: u32, },
+    UserStatusChanged {
+        user_id: UserId,
+        status: UserStatus,
+    },
+    PinnedMessagesChanged {
+        chat_id: ChatId,
+        pinned_ids: Vec<MessageId>,
+    },
+    DraftUpdated {
+        chat_id: ChatId,
+        topic_id: Option<i64>,
+        draft: Option<DraftDto>,
+    },
+    ForumTopicChanged {
+        chat_id: ChatId,
+        topic: ForumTopicDto,
+    },
+    FolderChanged {
+        folder: ChatFolderDto,
+    },
+    CallUpdated {
+        call_id: String,
+        state: String,
+        signal: Option<CallSignalRequest>,
+    },
+    StoryUpdated {
+        story: StoryDto,
+    },
+    AgentFloorChanged {
+        chat_id: ChatId,
+        current_speaker: Option<String>,
+        queued_count: usize,
+        loop_hops: u32,
+    },
     AgentWorkspaceUpdated {
         chat_id: ChatId,
         revision: u64,
@@ -34,8 +86,19 @@ pub enum ClientDomainEvent {
         value: serde_json::Value,
         updated_by: String,
     },
-    AgentHandoffEvent { chat_id: ChatId, from_agent: String, to_agent: String, hop: u32, max_hops: u32, },
-    BotActivityChanged { chat_id: ChatId, bot_user_id: UserId, state: String, detail: Option<String>, },
+    AgentHandoffEvent {
+        chat_id: ChatId,
+        from_agent: String,
+        to_agent: String,
+        hop: u32,
+        max_hops: u32,
+    },
+    BotActivityChanged {
+        chat_id: ChatId,
+        bot_user_id: UserId,
+        state: String,
+        detail: Option<String>,
+    },
     MiniAppWebMcpCommand(MiniAppWebMcpCommand),
     MiniAppControlStatus {
         bot_username: String,
@@ -55,7 +118,11 @@ pub enum ClientDomainEvent {
         review_status: CreationReviewStatus,
         cloud_revision: i64,
     },
-    PublicCatalogChanged { creation_id: String, kind: CreationKind, action: String, },
+    PublicCatalogChanged {
+        creation_id: String,
+        kind: CreationKind,
+        action: String,
+    },
     CommunityEvent {
         event_kind: String,
         community_id: Option<String>,
@@ -87,13 +154,37 @@ pub enum ClientDomainEvent {
         key_fingerprint: Option<String>,
         ttl_seconds: Option<u32>,
     },
-    AdminLogEntryAdded { chat_id: ChatId, entry_id: i64, },
-    JoinRequestUpdated { chat_id: ChatId, user_id: UserId, status: String, },
-    ChatAction { chat_id: Option<ChatId>, action: ChatActionEvent, },
-    MessageAck { correlation_id: u64, client_nonce: u64, message_id: MessageId, pts: u64, },
-    SyncGapDetected { chat_id: ChatId, from_pts: u64, },
-    ServerError { code: u16, message: String, details: Option<String>, },
-    Pong { nonce: u64, },
+    AdminLogEntryAdded {
+        chat_id: ChatId,
+        entry_id: i64,
+    },
+    JoinRequestUpdated {
+        chat_id: ChatId,
+        user_id: UserId,
+        status: String,
+    },
+    ChatAction {
+        chat_id: Option<ChatId>,
+        action: ChatActionEvent,
+    },
+    MessageAck {
+        correlation_id: u64,
+        client_nonce: u64,
+        message_id: MessageId,
+        pts: u64,
+    },
+    SyncGapDetected {
+        chat_id: ChatId,
+        from_pts: u64,
+    },
+    ServerError {
+        code: u16,
+        message: String,
+        details: Option<String>,
+    },
+    Pong {
+        nonce: u64,
+    },
 }
 
 impl ClientDomainEvent {
@@ -103,7 +194,9 @@ impl ClientDomainEvent {
         match self {
             Self::CommunityEvent { payload_json, .. } => {
                 let trimmed = payload_json.trim();
-                if trimmed.is_empty() { return None; }
+                if trimmed.is_empty() {
+                    return None;
+                }
                 serde_json::from_str::<serde_json::Value>(trimmed).ok()
             }
             _ => None,
@@ -189,10 +282,18 @@ pub(crate) fn apply_update_event(
             let cid = if ev.chat_id.0 > 0 {
                 ev.chat_id
             } else {
-                fallback_chat_id.filter(|c| c.0 > 0).or_else(|| store.find_chat_id_for_message(ev.message_id))
+                fallback_chat_id
+                    .filter(|c| c.0 > 0)
+                    .or_else(|| store.find_chat_id_for_message(ev.message_id))
                     .unwrap_or(ev.chat_id)
             };
-            store.update_reactions_for_actor(cid, ev.message_id, ev.user_id, viewer_user_id, ev.reactions.clone(),);
+            store.update_reactions_for_actor(
+                cid,
+                ev.message_id,
+                ev.user_id,
+                viewer_user_id,
+                ev.reactions.clone(),
+            );
             out_events.push(ClientDomainEvent::ReactionsUpdated {
                 chat_id: cid,
                 message_id: ev.message_id,
@@ -207,24 +308,57 @@ pub(crate) fn apply_update_event(
             if let Some(cid) = fallback_chat_id {
                 let ids = message_id.into_iter().collect::<Vec<_>>();
                 store.set_pinned_messages(cid, ids.clone());
-                out_events.push(ClientDomainEvent::PinnedMessagesChanged { chat_id: cid, pinned_ids: ids, });
+                out_events.push(ClientDomainEvent::PinnedMessagesChanged {
+                    chat_id: cid,
+                    pinned_ids: ids,
+                });
             }
         }
-        UpdateEvent::PinnedMessagesChanged { chat_id, pinned_ids } => {
+        UpdateEvent::PinnedMessagesChanged {
+            chat_id,
+            pinned_ids,
+        } => {
             store.set_pinned_messages(chat_id, pinned_ids.clone());
-            out_events.push(ClientDomainEvent::PinnedMessagesChanged { chat_id, pinned_ids });
+            out_events.push(ClientDomainEvent::PinnedMessagesChanged {
+                chat_id,
+                pinned_ids,
+            });
         }
-        UpdateEvent::PollUpdated { chat_id, message_id, poll } => {
+        UpdateEvent::PollUpdated {
+            chat_id,
+            message_id,
+            poll,
+        } => {
             store.update_poll(chat_id, message_id, poll.clone());
-            out_events.push(ClientDomainEvent::PollUpdated { chat_id, message_id, poll });
+            out_events.push(ClientDomainEvent::PollUpdated {
+                chat_id,
+                message_id,
+                poll,
+            });
         }
-        UpdateEvent::TodoUpdated { chat_id, message_id, todo } => {
+        UpdateEvent::TodoUpdated {
+            chat_id,
+            message_id,
+            todo,
+        } => {
             store.update_todo(chat_id, message_id, todo.clone());
-            out_events.push(ClientDomainEvent::TodoUpdated { chat_id, message_id, todo });
+            out_events.push(ClientDomainEvent::TodoUpdated {
+                chat_id,
+                message_id,
+                todo,
+            });
         }
-        UpdateEvent::DraftUpdated { chat_id, topic_id, draft } => {
+        UpdateEvent::DraftUpdated {
+            chat_id,
+            topic_id,
+            draft,
+        } => {
             store.set_draft(chat_id, draft.clone());
-            out_events.push(ClientDomainEvent::DraftUpdated { chat_id, topic_id, draft });
+            out_events.push(ClientDomainEvent::DraftUpdated {
+                chat_id,
+                topic_id,
+                draft,
+            });
         }
         UpdateEvent::ForumTopicChanged { chat_id, topic } => {
             out_events.push(ClientDomainEvent::ForumTopicChanged { chat_id, topic });
@@ -233,10 +367,20 @@ pub(crate) fn apply_update_event(
             store.upsert_folder(folder.clone());
             out_events.push(ClientDomainEvent::FolderChanged { folder });
         }
-        UpdateEvent::CallUpdated { call_id, state, signal } => {
-            out_events.push(ClientDomainEvent::CallUpdated { call_id, state, signal });
+        UpdateEvent::CallUpdated {
+            call_id,
+            state,
+            signal,
+        } => {
+            out_events.push(ClientDomainEvent::CallUpdated {
+                call_id,
+                state,
+                signal,
+            });
         }
-        UpdateEvent::StoryUpdated { story } => { out_events.push(ClientDomainEvent::StoryUpdated { story }); }
+        UpdateEvent::StoryUpdated { story } => {
+            out_events.push(ClientDomainEvent::StoryUpdated { story });
+        }
         UpdateEvent::AgentFloorChanged {
             chat_id,
             current_speaker,
@@ -257,7 +401,13 @@ pub(crate) fn apply_update_event(
             value,
             updated_by,
         } => {
-            out_events.push(ClientDomainEvent::AgentWorkspaceUpdated { chat_id, revision, key, value, updated_by, });
+            out_events.push(ClientDomainEvent::AgentWorkspaceUpdated {
+                chat_id,
+                revision,
+                key,
+                value,
+                updated_by,
+            });
         }
         UpdateEvent::AgentHandoffEvent {
             chat_id,
@@ -266,7 +416,13 @@ pub(crate) fn apply_update_event(
             hop,
             max_hops,
         } => {
-            out_events.push(ClientDomainEvent::AgentHandoffEvent { chat_id, from_agent, to_agent, hop, max_hops, });
+            out_events.push(ClientDomainEvent::AgentHandoffEvent {
+                chat_id,
+                from_agent,
+                to_agent,
+                hop,
+                max_hops,
+            });
         }
         UpdateEvent::BotActivityChanged {
             chat_id,
@@ -274,9 +430,16 @@ pub(crate) fn apply_update_event(
             state,
             detail,
         } => {
-            out_events.push(ClientDomainEvent::BotActivityChanged { chat_id, bot_user_id, state, detail, });
+            out_events.push(ClientDomainEvent::BotActivityChanged {
+                chat_id,
+                bot_user_id,
+                state,
+                detail,
+            });
         }
-        UpdateEvent::MiniAppWebMcpCommand(cmd) => { out_events.push(ClientDomainEvent::MiniAppWebMcpCommand(cmd)); }
+        UpdateEvent::MiniAppWebMcpCommand(cmd) => {
+            out_events.push(ClientDomainEvent::MiniAppWebMcpCommand(cmd));
+        }
         UpdateEvent::MiniAppControlStatus {
             bot_username,
             short_name,
@@ -298,7 +461,9 @@ pub(crate) fn apply_update_event(
                 active_tool,
             });
         }
-        UpdateEvent::CodingHostCommand(cmd) => { out_events.push(ClientDomainEvent::CodingHostCommand(cmd)); }
+        UpdateEvent::CodingHostCommand(cmd) => {
+            out_events.push(ClientDomainEvent::CodingHostCommand(cmd));
+        }
         UpdateEvent::UserCreationChanged {
             creation_id,
             owner_user_id,
@@ -319,8 +484,14 @@ pub(crate) fn apply_update_event(
             kind,
             action,
         } => {
-            if action.trim().eq_ignore_ascii_case("removed") { store.remove_public_catalog_item(&creation_id); }
-            out_events.push(ClientDomainEvent::PublicCatalogChanged { creation_id, kind, action, });
+            if action.trim().eq_ignore_ascii_case("removed") {
+                store.remove_public_catalog_item(&creation_id);
+            }
+            out_events.push(ClientDomainEvent::PublicCatalogChanged {
+                creation_id,
+                kind,
+                action,
+            });
         }
         UpdateEvent::CommunityEvent {
             event_kind,
@@ -333,7 +504,10 @@ pub(crate) fn apply_update_event(
         } => {
             let normalized_kind = event_kind.trim();
             if normalized_kind.is_empty() {
-                tracing::warn!(timestamp_ms, "Dropping malformed CommunityEvent frame with empty event_kind");
+                tracing::warn!(
+                    timestamp_ms,
+                    "Dropping malformed CommunityEvent frame with empty event_kind"
+                );
                 return;
             }
             if !payload_json.trim().is_empty()
@@ -411,7 +585,11 @@ pub(crate) fn apply_update_event(
             user_id,
             status,
         } => {
-            out_events.push(ClientDomainEvent::JoinRequestUpdated { chat_id, user_id, status, });
+            out_events.push(ClientDomainEvent::JoinRequestUpdated {
+                chat_id,
+                user_id,
+                status,
+            });
         }
     }
 }
@@ -426,21 +604,32 @@ pub(crate) fn apply_ws_frame(
     let mut gaps = Vec::new();
     match frame {
         WsServerFrame::Pong { nonce } => out_events.push(ClientDomainEvent::Pong { nonce }),
-        WsServerFrame::Update(ev) => apply_update_event(store, None, viewer_user_id, ev, out_events),
+        WsServerFrame::Update(ev) => {
+            apply_update_event(store, None, viewer_user_id, ev, out_events)
+        }
         WsServerFrame::PtsPush(update) => match sync.evaluate_update(&update) {
             SyncOutcome::Contiguous => {
                 let cid = update.chat_id;
                 apply_update_event(store, Some(cid), viewer_user_id, update.event, out_events);
                 for buffered in sync.drain_contiguous_buffer(cid) {
                     let bcid = buffered.chat_id;
-                    apply_update_event(store, Some(bcid), viewer_user_id, buffered.event, out_events);
+                    apply_update_event(
+                        store,
+                        Some(bcid),
+                        viewer_user_id,
+                        buffered.event,
+                        out_events,
+                    );
                 }
             }
             SyncOutcome::Duplicate => {}
             SyncOutcome::GapDetected { last_seen, .. } => {
                 let cid = update.chat_id;
                 sync.buffer_gap_update(update);
-                out_events.push(ClientDomainEvent::SyncGapDetected { chat_id: cid, from_pts: last_seen, });
+                out_events.push(ClientDomainEvent::SyncGapDetected {
+                    chat_id: cid,
+                    from_pts: last_seen,
+                });
                 gaps.push(cid);
             }
         },
@@ -450,7 +639,9 @@ pub(crate) fn apply_ws_frame(
             let mut emitted_msg_ids: std::collections::HashSet<(ChatId, MessageId)> =
                 std::collections::HashSet::new();
             for ev in diff.other_updates {
-                if let UpdateEvent::NewMessage(ref msg) = ev { emitted_msg_ids.insert((msg.chat_id, msg.id)); }
+                if let UpdateEvent::NewMessage(ref msg) = ev {
+                    emitted_msg_ids.insert((msg.chat_id, msg.id));
+                }
                 apply_update_event(store, Some(diff.chat_id), viewer_user_id, ev, out_events);
             }
             for pts_up in diff.updates {
@@ -467,19 +658,45 @@ pub(crate) fn apply_ws_frame(
                 }
             }
             let target_pts = diff.pts.max(diff.current_pts);
-            if target_pts > sync.last_pts(diff.chat_id) { sync.set_pts(diff.chat_id, target_pts); }
+            if target_pts > sync.last_pts(diff.chat_id) {
+                sync.set_pts(diff.chat_id, target_pts);
+            }
             for buffered in sync.drain_contiguous_buffer(diff.chat_id) {
                 let bcid = buffered.chat_id;
-                apply_update_event(store, Some(bcid), viewer_user_id, buffered.event, out_events);
+                apply_update_event(
+                    store,
+                    Some(bcid),
+                    viewer_user_id,
+                    buffered.event,
+                    out_events,
+                );
             }
         }
-        WsServerFrame::Ack { correlation_id, client_nonce, message_id, pts } => {
+        WsServerFrame::Ack {
+            correlation_id,
+            client_nonce,
+            message_id,
+            pts,
+        } => {
             let msg_id = MessageId(message_id);
             store.ack_client_nonce(client_nonce, msg_id);
-            out_events.push(ClientDomainEvent::MessageAck { correlation_id, client_nonce, message_id: msg_id, pts, });
+            out_events.push(ClientDomainEvent::MessageAck {
+                correlation_id,
+                client_nonce,
+                message_id: msg_id,
+                pts,
+            });
         }
-        WsServerFrame::Error { code, message, details } => {
-            out_events.push(ClientDomainEvent::ServerError { code, message, details });
+        WsServerFrame::Error {
+            code,
+            message,
+            details,
+        } => {
+            out_events.push(ClientDomainEvent::ServerError {
+                code,
+                message,
+                details,
+            });
         }
     }
     gaps
@@ -581,7 +798,8 @@ mod tests {
                 post_id,
                 comment_id,
                 actor_id,
-                timestamp_ms,..
+                timestamp_ms,
+                ..
             } => {
                 assert_eq!(event_kind, "post_created");
                 assert_eq!(community_id.as_deref(), Some("comm_rust"));
@@ -592,7 +810,9 @@ mod tests {
             }
             other => panic!("expected CommunityEvent, got {other:?}"),
         }
-        let parsed = events[0].community_payload_json().expect("valid JSON payload");
+        let parsed = events[0]
+            .community_payload_json()
+            .expect("valid JSON payload");
         assert_eq!(parsed["score"], 7);
 
         let pts_frame = WsServerFrame::PtsPush(gpui_telegram_proto::sync::PtsUpdate {
@@ -615,7 +835,9 @@ mod tests {
         assert_eq!(pts_events.len(), 1);
         assert!(pts_events[0].community_payload_json().is_none());
         match &pts_events[0] {
-            ClientDomainEvent::CommunityEvent { event_kind, .. } => { assert_eq!(event_kind, "future_v99_event"); }
+            ClientDomainEvent::CommunityEvent { event_kind, .. } => {
+                assert_eq!(event_kind, "future_v99_event");
+            }
             other => panic!("expected forward-compatible CommunityEvent, got {other:?}"),
         }
     }
@@ -651,7 +873,12 @@ mod tests {
             deep_link: "tg://apple/games/cr_game_7".to_string(),
             payload: None,
         }]);
-        assert_eq!(store.load_public_catalog_items(Some(CreationKind::Game)).len(), 1);
+        assert_eq!(
+            store
+                .load_public_catalog_items(Some(CreationKind::Game))
+                .len(),
+            1
+        );
 
         let mut events = Vec::new();
         apply_ws_frame(
@@ -672,7 +899,11 @@ mod tests {
             &mut events,
         );
 
-        assert!(store.load_public_catalog_items(Some(CreationKind::Game)).is_empty());
+        assert!(
+            store
+                .load_public_catalog_items(Some(CreationKind::Game))
+                .is_empty()
+        );
         assert_eq!(events.len(), 1);
         match &events[0] {
             ClientDomainEvent::PublicCatalogChanged {

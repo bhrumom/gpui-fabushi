@@ -86,10 +86,7 @@ pub struct DagExecutionPlan {
 
 impl DagExecutionPlan {
     /// Builds and topologically validates an acyclic execution plan (rejecting missing deps & cycles).
-    pub fn build(
-        run_id: impl Into<String>,
-        specs: Vec<DagTaskSpec>,
-    ) -> Result<Self, DagError> {
+    pub fn build(run_id: impl Into<String>, specs: Vec<DagTaskSpec>) -> Result<Self, DagError> {
         let mut nodes = BTreeMap::new();
         for spec in specs {
             let id = spec.task_id.trim().to_string();
@@ -481,7 +478,8 @@ mod tests {
         let gen2 = plan.bump_generation();
         assert_eq!(gen2, 2);
         assert_eq!(
-            plan.complete_task("read", gen1, json!({"ok": true})).unwrap_err(),
+            plan.complete_task("read", gen1, json!({"ok": true}))
+                .unwrap_err(),
             DagError::StaleGeneration {
                 received: 1,
                 current: 2

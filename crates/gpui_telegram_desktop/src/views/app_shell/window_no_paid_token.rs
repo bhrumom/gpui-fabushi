@@ -21,7 +21,12 @@ impl WindowNoPaidToken {
         }
     }
 
-    pub fn prompt_insufficient_stars(&mut self, bot: impl Into<String>, required: u64, current: u64) {
+    pub fn prompt_insufficient_stars(
+        &mut self,
+        bot: impl Into<String>,
+        required: u64,
+        current: u64,
+    ) {
         self.bot_username = bot.into();
         self.required_stars = required;
         self.current_stars = current;
@@ -52,7 +57,12 @@ impl Render for WindowNoPaidToken {
             .p(px(20.0))
             .bg(rgb(0x17212B))
             .rounded(px(8.0))
-            .child(div().font_weight(FontWeight::BOLD).text_color(rgb(0xFFD700)).child("Insufficient Credits Balance"))
+            .child(
+                div()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(0xFFD700))
+                    .child("Insufficient Credits Balance"),
+            )
             .child(format!(
                 "Need {} more Fabushi Credits to message @{}",
                 self.stars_needed(),

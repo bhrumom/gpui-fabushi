@@ -4,10 +4,15 @@ use crate::db::automation_app_store::{
 };
 use crate::routes::{err_resp, map_telegram_err};
 use crate::server::{AppState, AuthBearer, OptionalAuthBearer};
-use axum::{ body::Bytes, extract::{Path, Query, State}, http::StatusCode, response::{IntoResponse, Json, Response}, };
+use axum::{
+    body::Bytes,
+    extract::{Path, Query, State},
+    http::StatusCode,
+    response::{IntoResponse, Json, Response},
+};
 use bot_browser::{
-    scan_json_value_for_secret_leaks, scan_text_for_secret_leaks,
-    validate_script_app_safe_for_publish, AutomationScriptApp, BotBrowserError,
+    AutomationScriptApp, BotBrowserError, scan_json_value_for_secret_leaks,
+    scan_text_for_secret_leaks, validate_script_app_safe_for_publish,
 };
 use chrono::Utc;
 use gpui_telegram_proto::automation_apps::{
@@ -33,7 +38,9 @@ fn validate_app_id(raw: &str) -> Result<&str, Response> {
     if trimmed.is_empty()
         || trimmed.len() > MAX_APP_ID_LEN
         || trimmed.eq_ignore_ascii_case("installed")
-        || !trimmed.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     {
         return Err(err_resp(
             StatusCode::BAD_REQUEST,
@@ -53,14 +60,23 @@ fn extract_manifest_summary_fields(
     Vec<AutomationAppParameterDto>,
 ) {
     if let Ok(app) = serde_json::from_str::<AutomationScriptApp>(manifest_json) {
-        let params = app.parameters.into_iter().map(|p| AutomationAppParameterDto {
+        let params = app
+            .parameters
+            .into_iter()
+            .map(|p| AutomationAppParameterDto {
                 name: p.name,
                 description: p.description,
                 required: p.required,
                 default_value: p.default_value,
                 is_secret: p.is_secret,
-            }).collect();
-        (app.target_domains, app.required_capabilities, app.steps.len(), params)
+            })
+            .collect();
+        (
+            app.target_domains,
+            app.required_capabilities,
+            app.steps.len(),
+            params,
+        )
     } else {
         (Vec::new(), Vec::new(), 0, Vec::new())
     }
@@ -128,8 +144,18 @@ fn record_to_detail(
     }
 }
 
-pub async fn automation_apps_publish(auth: AuthBearer, State(state): State<Arc<AppState>>, body: Bytes) -> Response {
-    if body.is_empty() { return err_resp(StatusCode::BAD_REQUEST, "empty_body", "Request body cannot be empty",); }
+pub async fn automation_apps_publish(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    body: Bytes,
+) -> Response {
+    if body.is_empty() {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "empty_body",
+            "Request body cannot be empty",
+        );
+    }
     if body.len() > MAX_PUBLISH_PAYLOAD_BYTES {
         return err_resp(
             StatusCode::BAD_REQUEST,
@@ -140,8 +166,20 @@ pub async fn automation_apps_publish(auth: AuthBearer, State(state): State<Arc<A
 
     let raw_val: Value = match serde_json::from_slice::<Value>(&body) {
         Ok(v) if v.is_object() => v,
-        Ok(_) => { return err_resp(StatusCode::BAD_REQUEST, "invalid_payload", "Expected JSON object",); }
-        Err(e) => { return err_resp(StatusCode::BAD_REQUEST, "invalid_json", &format!("Malformed JSON: {e}"),); }
+        Ok(_) => {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_payload",
+                "Expected JSON object",
+            );
+        }
+        Err(e) => {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_json",
+                &format!("Malformed JSON: {e}"),
+            );
+        }
     };
 
     let req: PublishAutomationAppRequest = match serde_json::from_value(raw_val.clone()) {
@@ -156,7 +194,11 @@ pub async fn automation_apps_publish(auth: AuthBearer, State(state): State<Arc<A
     };
 
     if !req.manifest.is_object() {
-        return err_resp(StatusCode::BAD_REQUEST, "invalid_manifest", "manifest must be a JSON object");
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid_manifest",
+            "manifest must be a JSON object",
+        );
     }
 
     let mut manifest_val = req.manifest.clone();
@@ -171,7 +213,10 @@ pub async fn automation_apps_publish(auth: AuthBearer, State(state): State<Arc<A
         }
     };
 
-    let app_id = match validate_app_id(&app.app_id) { Ok(id) => id.to_string(), Err(resp) => return resp, };
+    let app_id = match validate_app_id(&app.app_id) {
+        Ok(id) => id.to_string(),
+        Err(resp) => return resp,
+    };
     app.app_id = app_id.clone();
 
     if app.steps.len() > MAX_STEPS_COUNT {
@@ -237,20 +282,37 @@ pub async fn automation_apps_publish(auth: AuthBearer, State(state): State<Arc<A
     // 1. Server-side defense-in-depth scan over raw request JSON (catches unknown fields,
     //    changelog, and standalone `Basic <b64>` credentials).
     if let Err(err) = scan_json_value_for_secret_leaks(&raw_val, "request", &app.parameters) {
-        return err_resp(StatusCode::UNPROCESSABLE_ENTITY, "secret_leak_detected", &err.to_string(),);
+        return err_resp(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "secret_leak_detected",
+            &err.to_string(),
+        );
     }
     if let Some(ref changelog) = req.changelog {
-        if let Err(err) = scan_text_for_secret_leaks(changelog, "request.changelog", &app.parameters)
-        { return err_resp(StatusCode::UNPROCESSABLE_ENTITY, "secret_leak_detected", &err.to_string(),); }
+        if let Err(err) =
+            scan_text_for_secret_leaks(changelog, "request.changelog", &app.parameters)
+        {
+            return err_resp(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "secret_leak_detected",
+                &err.to_string(),
+            );
+        }
     }
 
     // 2. Canonical `bot-browser` publish safety validator.
     if let Err(err) = validate_script_app_safe_for_publish(&app) {
         return match err {
-            BotBrowserError::SecretLeakDetected(msg) => {
-                err_resp(StatusCode::UNPROCESSABLE_ENTITY, "secret_leak_detected", &msg)
-            }
-            other => err_resp(StatusCode::BAD_REQUEST, "invalid_manifest", &other.to_string(),),
+            BotBrowserError::SecretLeakDetected(msg) => err_resp(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "secret_leak_detected",
+                &msg,
+            ),
+            other => err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_manifest",
+                &other.to_string(),
+            ),
         };
     }
 
@@ -266,7 +328,10 @@ pub async fn automation_apps_publish(auth: AuthBearer, State(state): State<Arc<A
         obj.insert("app_id".to_string(), Value::String(app.app_id.clone()));
         obj.insert("slug".to_string(), Value::String(trimmed_slug.clone()));
         obj.insert("name".to_string(), Value::String(trimmed_name.clone()));
-        obj.insert("version".to_string(), Value::String(trimmed_version.clone()));
+        obj.insert(
+            "version".to_string(),
+            Value::String(trimmed_version.clone()),
+        );
         obj.insert("category".to_string(), Value::String(category.clone()));
     }
 
@@ -296,7 +361,10 @@ pub async fn automation_apps_publish(auth: AuthBearer, State(state): State<Arc<A
         &manifest_json,
         req.is_published,
         now_ms,
-    ) { Ok(o) => o, Err(e) => return map_telegram_err(e), };
+    ) {
+        Ok(o) => o,
+        Err(e) => return map_telegram_err(e),
+    };
 
     match outcome {
         PublishAutomationAppOutcome::ForbiddenOwner => err_resp(
@@ -314,12 +382,22 @@ pub async fn automation_apps_publish(auth: AuthBearer, State(state): State<Arc<A
             version: ver,
             created_new_app,
         } => {
-            let versions = state.db.list_automation_app_versions(&rec.app_id)
-                .map(|vs| vs.into_iter().map(|v| v.version).collect()).unwrap_or_else(|_| vec![ver.version.clone()]);
-            let installed_version = state.db.is_automation_app_installed_map(auth.user_id.0 as i64).ok()
+            let versions = state
+                .db
+                .list_automation_app_versions(&rec.app_id)
+                .map(|vs| vs.into_iter().map(|v| v.version).collect())
+                .unwrap_or_else(|_| vec![ver.version.clone()]);
+            let installed_version = state
+                .db
+                .is_automation_app_installed_map(auth.user_id.0 as i64)
+                .ok()
                 .and_then(|m| m.get(&rec.app_id).map(|u| u.installed_version.clone()));
             let detail = record_to_detail(&rec, versions, ver.content_sha256, installed_version);
-            let status = if created_new_app { StatusCode::CREATED } else { StatusCode::OK };
+            let status = if created_new_app {
+                StatusCode::CREATED
+            } else {
+                StatusCode::OK
+            };
             (status, Json(detail)).into_response()
         }
     }
@@ -350,33 +428,86 @@ pub async fn automation_apps_list(
         query.domain.as_deref(),
         limit as usize,
         offset as usize,
-    ) { Ok(r) => r, Err(e) => return map_telegram_err(e), };
+    ) {
+        Ok(r) => r,
+        Err(e) => return map_telegram_err(e),
+    };
 
-    let installed_map = maybe_auth.and_then(|a| state.db.is_automation_app_installed_map(a.user_id.0 as i64).ok())
+    let installed_map = maybe_auth
+        .and_then(|a| {
+            state
+                .db
+                .is_automation_app_installed_map(a.user_id.0 as i64)
+                .ok()
+        })
         .unwrap_or_default();
 
-    let apps = records.iter().map(|rec| record_to_summary(rec, installed_map.contains_key(&rec.app_id))).collect();
+    let apps = records
+        .iter()
+        .map(|rec| record_to_summary(rec, installed_map.contains_key(&rec.app_id)))
+        .collect();
 
-    (StatusCode::OK, Json(ListAutomationAppsResponse { apps, total, limit, offset, })).into_response()
+    (
+        StatusCode::OK,
+        Json(ListAutomationAppsResponse {
+            apps,
+            total,
+            limit,
+            offset,
+        }),
+    )
+        .into_response()
 }
 
-pub async fn automation_apps_installed(auth: AuthBearer, State(state): State<Arc<AppState>>,) -> Response {
-    let rows = match state.db.list_user_installed_automation_apps(auth.user_id.0 as i64)
-    { Ok(r) => r, Err(e) => return map_telegram_err(e), };
+pub async fn automation_apps_installed(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    let rows = match state
+        .db
+        .list_user_installed_automation_apps(auth.user_id.0 as i64)
+    {
+        Ok(r) => r,
+        Err(e) => return map_telegram_err(e),
+    };
 
-    let apps: Vec<InstalledAutomationApp> = rows.into_iter().map(|(rec, ua, sha, local_runs)| {
+    let apps: Vec<InstalledAutomationApp> = rows
+        .into_iter()
+        .map(|(rec, ua, sha, local_runs)| {
             let manifest: Value = serde_json::from_str(&rec.manifest_json).unwrap_or(Value::Null);
-            let slug = manifest.get("slug").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
-                .map(String::from).unwrap_or(rec.slug);
-            let name = manifest.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
-                .map(String::from).unwrap_or(rec.name);
-            let description = manifest.get("description").and_then(Value::as_str).map(str::trim).map(String::from)
+            let slug = manifest
+                .get("slug")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or(rec.slug);
+            let name = manifest
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or(rec.name);
+            let description = manifest
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .map(String::from)
                 .unwrap_or(rec.description);
-            let category = manifest.get("category").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
-                .map(String::from).unwrap_or(rec.category);
-            let target_domains = manifest.get("target_domains")
+            let category = manifest
+                .get("category")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or(rec.category);
+            let target_domains = manifest
+                .get("target_domains")
                 .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
-                .unwrap_or_else(|| { serde_json::from_str(&rec.target_domains_json).unwrap_or_default() });
+                .unwrap_or_else(|| {
+                    serde_json::from_str(&rec.target_domains_json).unwrap_or_default()
+                });
             InstalledAutomationApp {
                 app_id: rec.app_id,
                 slug,
@@ -392,10 +523,15 @@ pub async fn automation_apps_installed(auth: AuthBearer, State(state): State<Arc
                 last_run_at_ms: ua.last_run_at_ms,
                 local_run_count: local_runs,
             }
-        }).collect();
+        })
+        .collect();
     let total = apps.len();
 
-    (StatusCode::OK, Json(ListInstalledAutomationAppsResponse { apps, total })).into_response()
+    (
+        StatusCode::OK,
+        Json(ListInstalledAutomationAppsResponse { apps, total }),
+    )
+        .into_response()
 }
 
 pub async fn automation_app_get(
@@ -403,25 +539,44 @@ pub async fn automation_app_get(
     State(state): State<Arc<AppState>>,
     Path(raw_app_id): Path<String>,
 ) -> Response {
-    let app_id = match validate_app_id(&raw_app_id) { Ok(id) => id, Err(resp) => return resp, };
+    let app_id = match validate_app_id(&raw_app_id) {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
     let rec = match state.db.get_automation_app(app_id) {
         Ok(Some(r)) => r,
-        Ok(None) => { return err_resp(StatusCode::NOT_FOUND, "not_found", "Automation app not found",); }
+        Ok(None) => {
+            return err_resp(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "Automation app not found",
+            );
+        }
         Err(e) => return map_telegram_err(e),
     };
 
     let caller_id = maybe_auth.as_ref().map(|a| a.user_id.0 as i64);
     if !rec.is_published && caller_id != Some(rec.author_user_id) {
-        return err_resp(StatusCode::NOT_FOUND, "not_found", "Automation app not found");
+        return err_resp(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "Automation app not found",
+        );
     }
 
-    let version_rows = state.db.list_automation_app_versions(&rec.app_id).unwrap_or_default();
-    let content_sha256 = version_rows.iter().find(|v| v.version == rec.latest_version)
+    let version_rows = state
+        .db
+        .list_automation_app_versions(&rec.app_id)
+        .unwrap_or_default();
+    let content_sha256 = version_rows
+        .iter()
+        .find(|v| v.version == rec.latest_version)
         .map(|v| v.content_sha256.clone())
         .unwrap_or_else(|| crate::db::mcp_oauth_store::sha256_hex(&rec.manifest_json));
     let versions: Vec<String> = version_rows.into_iter().map(|v| v.version).collect();
 
-    let installed_version = caller_id.and_then(|uid| state.db.is_automation_app_installed_map(uid).ok())
+    let installed_version = caller_id
+        .and_then(|uid| state.db.is_automation_app_installed_map(uid).ok())
         .and_then(|m| m.get(&rec.app_id).map(|u| u.installed_version.clone()));
 
     let detail = record_to_detail(&rec, versions, content_sha256, installed_version);
@@ -433,10 +588,18 @@ pub async fn automation_app_install(
     State(state): State<Arc<AppState>>,
     Path(raw_app_id): Path<String>,
 ) -> Response {
-    let app_id = match validate_app_id(&raw_app_id) { Ok(id) => id, Err(resp) => return resp, };
+    let app_id = match validate_app_id(&raw_app_id) {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
     let now_ms = Utc::now().timestamp_millis();
-    let outcome = match state.db.install_automation_app(auth.user_id.0 as i64, app_id, now_ms)
-    { Ok(o) => o, Err(e) => return map_telegram_err(e), };
+    let outcome = match state
+        .db
+        .install_automation_app(auth.user_id.0 as i64, app_id, now_ms)
+    {
+        Ok(o) => o,
+        Err(e) => return map_telegram_err(e),
+    };
 
     match outcome {
         InstallAutomationAppOutcome::NotFound => err_resp(
@@ -474,7 +637,8 @@ pub async fn automation_app_install(
                     install_count: app.install_count.max(0) as u64,
                     newly_installed,
                 }),
-            ).into_response()
+            )
+                .into_response()
         }
     }
 }
@@ -484,15 +648,29 @@ pub async fn automation_app_uninstall(
     State(state): State<Arc<AppState>>,
     Path(raw_app_id): Path<String>,
 ) -> Response {
-    let app_id = match validate_app_id(&raw_app_id) { Ok(id) => id, Err(resp) => return resp, };
+    let app_id = match validate_app_id(&raw_app_id) {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
     let now_ms = Utc::now().timestamp_millis();
-    match state.db.uninstall_automation_app(auth.user_id.0 as i64, app_id, now_ms)
+    match state
+        .db
+        .uninstall_automation_app(auth.user_id.0 as i64, app_id, now_ms)
     {
-        Ok(None) => err_resp(StatusCode::NOT_FOUND, "not_found", "Automation app not found"),
+        Ok(None) => err_resp(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "Automation app not found",
+        ),
         Ok(Some(removed)) => (
             StatusCode::OK,
-            Json(UninstallAutomationAppResponse { ok: true, app_id: app_id.to_string(), removed, }),
-        ).into_response(),
+            Json(UninstallAutomationAppResponse {
+                ok: true,
+                app_id: app_id.to_string(),
+                removed,
+            }),
+        )
+            .into_response(),
         Err(e) => map_telegram_err(e),
     }
 }
@@ -503,7 +681,10 @@ pub async fn automation_app_record_run(
     Path(raw_app_id): Path<String>,
     Json(req): Json<RecordAutomationRunRequest>,
 ) -> Response {
-    let app_id = match validate_app_id(&raw_app_id) { Ok(id) => id, Err(resp) => return resp, };
+    let app_id = match validate_app_id(&raw_app_id) {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
     let trimmed_version = match req.version.as_deref() {
         Some(raw_v) => {
             let v = raw_v.trim();
@@ -529,7 +710,10 @@ pub async fn automation_app_record_run(
         req.used_llm,
         req.error.as_deref(),
         now_ms,
-    ) { Ok(o) => o, Err(e) => return map_telegram_err(e), };
+    ) {
+        Ok(o) => o,
+        Err(e) => return map_telegram_err(e),
+    };
 
     match outcome {
         RecordAutomationRunOutcome::NotFound => err_resp(
@@ -542,7 +726,10 @@ pub async fn automation_app_record_run(
             "validation_error",
             &format!("Unknown version '{version}' for automation app '{app_id}'"),
         ),
-        RecordAutomationRunOutcome::Recorded { app, last_run_at_ms, } => (
+        RecordAutomationRunOutcome::Recorded {
+            app,
+            last_run_at_ms,
+        } => (
             StatusCode::OK,
             Json(RecordAutomationRunResponse {
                 ok: true,
@@ -550,6 +737,7 @@ pub async fn automation_app_record_run(
                 run_count: app.run_count.max(0) as u64,
                 last_run_at_ms,
             }),
-        ).into_response(),
+        )
+            .into_response(),
     }
 }

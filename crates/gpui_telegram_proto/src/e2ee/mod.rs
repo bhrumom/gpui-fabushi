@@ -108,8 +108,12 @@ pub struct GroupCiphertext {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "payload")]
 pub enum EncryptedPayloadKind {
-    PairwiseFanout { recipients: Vec<PerDeviceCiphertext>, },
-    SenderKeyDistribution { recipients: Vec<PerDeviceCiphertext>, },
+    PairwiseFanout {
+        recipients: Vec<PerDeviceCiphertext>,
+    },
+    SenderKeyDistribution {
+        recipients: Vec<PerDeviceCiphertext>,
+    },
     GroupSenderKey(GroupCiphertext),
 }
 
@@ -122,4 +126,3 @@ pub struct EncryptedEnvelope {
     pub sender_signing_key: String,
     pub kind: EncryptedPayloadKind,
 }
-

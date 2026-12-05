@@ -5,8 +5,8 @@
 //! `SkillLoadError`, and layered `opencode.json(c)` parsing/merging (`OC-F22`).
 
 use crate::opencode_ops::permissions::{
-    evaluate_permission_policy, EvaluateOptions, PermissionEffect, PermissionEvaluation,
-    PermissionRule,
+    EvaluateOptions, PermissionEffect, PermissionEvaluation, PermissionRule,
+    evaluate_permission_policy,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -177,11 +177,6 @@ impl SkillLoadError {
         }
     }
 
-    pub fn with_path(mut self, path: impl Into<PathBuf>) -> Self {
-        self.path = Some(path.into());
-        self
-    }
-
     /// Skill load errors are always definitive failures (`failed_for_sure() == true`).
     pub const fn failed_for_sure(&self) -> bool {
         true
@@ -190,45 +185,6 @@ impl SkillLoadError {
     /// Skill load errors are never transient retries (`transient() == false`).
     pub const fn transient(&self) -> bool {
         false
-    }
-
-    /// Extracts a failing skill name from a JSON or plaintext `SkillLoadError` payload.
-    pub fn extract_skill_name(raw: &str) -> Option<String> {
-        if let Ok(val) = serde_json::from_str::<Value>(raw) {
-            let is_skill_err = val
-                .get("error")
-                .or_else(|| val.get("type"))
-                .or_else(|| val.get("code"))
-                .and_then(Value::as_str)
-                .is_some_and(|s| {
-                    s.eq_ignore_ascii_case("SkillLoadError")
-                        || s.eq_ignore_ascii_case("skill_load_error")
-                });
-            if is_skill_err {
-                let name = val
-                    .get("skill")
-                    .or_else(|| val.get("name"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("unknown");
-                return Some(name.to_string());
-            }
-        }
-        if let Some(idx) = raw.find("SkillLoadError") {
-            let tail = raw[idx + "SkillLoadError".len()..]
-                .trim_start_matches([':', ' ', '-', '\t', '(']);
-            let name: String = tail
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/'))
-                .collect();
-            return Some(if name.is_empty() {
-                "unknown".to_string()
-            } else {
-                name
-            });
-        }
-        None
     }
 }
 
@@ -283,7 +239,10 @@ pub struct AgentDefinition {
 pub fn plan_mode_rules(plan_dir: &Path) -> Vec<PermissionRule> {
     let plan_glob = format!(
         "{}/*",
-        plan_dir.to_string_lossy().replace('\\', "/").trim_end_matches('/')
+        plan_dir
+            .to_string_lossy()
+            .replace('\\', "/")
+            .trim_end_matches('/')
     );
     vec![
         PermissionRule::deny("edit", "*")
@@ -318,16 +277,12 @@ pub fn plan_mode_rules(plan_dir: &Path) -> Vec<PermissionRule> {
 /// Builds the read-only permission ruleset for `Explore` agent / subagent with `.env` ask guards.
 pub fn explore_mode_rules() -> Vec<PermissionRule> {
     vec![
-        PermissionRule::deny("*", "*")
-            .with_reason("Explore agent is strictly read-only"),
-        PermissionRule::allow("read", "*")
-            .with_reason("Explore agent may read source files"),
+        PermissionRule::deny("*", "*").with_reason("Explore agent is strictly read-only"),
+        PermissionRule::allow("read", "*").with_reason("Explore agent may read source files"),
         PermissionRule::allow("glob", "*")
             .with_reason("Explore agent may search file names with glob"),
-        PermissionRule::allow("grep", "*")
-            .with_reason("Explore agent may search code with grep"),
-        PermissionRule::allow("list", "*")
-            .with_reason("Explore agent may list directories"),
+        PermissionRule::allow("grep", "*").with_reason("Explore agent may search code with grep"),
+        PermissionRule::allow("list", "*").with_reason("Explore agent may list directories"),
         PermissionRule::ask("read", "*.env*")
             .with_reason("Explore agent must prompt before reading .env secret files"),
     ]
@@ -355,7 +310,8 @@ pub fn check_plan_mode_action(
     resource: &str,
 ) -> Result<PermissionEvaluation, BlockedError> {
     let rules = plan_mode_rules(plan_dir);
-    let eval = evaluate_permission_policy(action, resource, &rules, &[], EvaluateOptions::default());
+    let eval =
+        evaluate_permission_policy(action, resource, &rules, &[], EvaluateOptions::default());
     if eval.decision == PermissionEffect::Deny {
         return Err(BlockedError::plan_mode_write_blocked(
             action, resource, plan_dir,
@@ -558,14 +514,6 @@ impl SessionAgentModeState {
             active_mode: self.active_mode.as_str().to_string(),
             queued_mode: None,
             mutated_running_turn: false,
-        }
-    }
-
-    /// Promotes any `queued_mode` to `active_mode` once the active turn finishes.
-    pub fn on_turn_finished(&mut self) {
-        self.turn_running = false;
-        if let Some(next) = self.queued_mode.take() {
-            self.active_mode = next;
         }
     }
 }

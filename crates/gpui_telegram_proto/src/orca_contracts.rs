@@ -26,7 +26,12 @@ pub struct OrcaErrorEnvelope {
 
 impl OrcaErrorEnvelope {
     pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
-        Self { error: OrcaErrorDetail { code: code.into(), message: message.into(), }, }
+        Self {
+            error: OrcaErrorDetail {
+                code: code.into(),
+                message: message.into(),
+            },
+        }
     }
 }
 
@@ -65,7 +70,9 @@ pub struct OrcaRpcRequest {
     pub operation_id: Option<String>,
 }
 
-fn default_rpc_protocol_version() -> u32 { RUNTIME_PROTOCOL_VERSION }
+fn default_rpc_protocol_version() -> u32 {
+    RUNTIME_PROTOCOL_VERSION
+}
 
 /// Unified RPC v3 response envelope.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -81,7 +88,12 @@ pub struct OrcaRpcResponse {
 
 impl OrcaRpcResponse {
     pub fn ok(result: Value) -> Self {
-        Self { ok: true, protocol_version: RUNTIME_PROTOCOL_VERSION, result: Some(result), error: None, }
+        Self {
+            ok: true,
+            protocol_version: RUNTIME_PROTOCOL_VERSION,
+            result: Some(result),
+            error: None,
+        }
     }
 
     pub fn err(code: impl Into<String>, message: impl Into<String>) -> Self {
@@ -89,7 +101,11 @@ impl OrcaRpcResponse {
             ok: false,
             protocol_version: RUNTIME_PROTOCOL_VERSION,
             result: None,
-            error: Some(OrcaRpcErrorPayload { code: code.into(), message: message.into(), retryable: None, }),
+            error: Some(OrcaRpcErrorPayload {
+                code: code.into(),
+                message: message.into(),
+                retryable: None,
+            }),
         }
     }
 }
@@ -105,7 +121,11 @@ pub struct OrcaCreateBotRequest {
     pub soul_md: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar: Option<String>,
-    #[serde(default, alias = "avatar_color", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "avatar_color",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub avatar_color: Option<String>,
     #[serde(default, alias = "first_run", skip_serializing_if = "Option::is_none")]
     pub first_run: Option<bool>,
@@ -125,7 +145,11 @@ pub struct OrcaUpdateBotRequest {
     pub soul_md: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar: Option<String>,
-    #[serde(default, alias = "avatar_color", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "avatar_color",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub avatar_color: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<BTreeMap<String, Value>>,

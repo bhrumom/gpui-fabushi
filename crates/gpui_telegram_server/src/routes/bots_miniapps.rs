@@ -1,8 +1,8 @@
-use crate::db::miniapp_store::{
-    normalize_bot_slug, percent_decode_component, sign_webapp_init_data, verify_webapp_init_data,
-    BotRegistryRecord, MiniAppRecord, MiniAppSessionRecord, BOTFATHER_USER_ID,
-};
 use crate::db::ServerDatabase;
+use crate::db::miniapp_store::{
+    BOTFATHER_USER_ID, BotRegistryRecord, MiniAppRecord, MiniAppSessionRecord, normalize_bot_slug,
+    percent_decode_component, sign_webapp_init_data, verify_webapp_init_data,
+};
 use crate::routes::telegram_bot_api::{
     enqueue_web_app_data_update, enqueue_write_access_allowed_update,
     record_incoming_callback_query_for_bot,
@@ -24,20 +24,20 @@ use gpui_telegram_proto::coding_agent_contracts::{
 };
 use gpui_telegram_proto::message::{InlineKeyboardButton, MessageContent, MessageItem};
 use gpui_telegram_proto::miniapp_contracts::{
-    derive_safe_agent_id, normalize_fabushi_avatar_color, normalize_fabushi_avatar_shape,
-    validate_bot_command, validate_bot_username, AcceptMiniAppTosRequest, AllowSendMessageRequest,
-    AllowSendMessageResponse, BlockBotRequest, BotCommandSpec, BotPublicProfileDto,
-    BotRegistryEntry, BotTokenResponse, CanSendMessageResponse, ChatCallbackRequest,
+    AcceptMiniAppTosRequest, AllowSendMessageRequest, AllowSendMessageResponse, BlockBotRequest,
+    BotCommandSpec, BotPublicProfileDto, BotRegistryEntry, BotTokenResponse,
+    CLASSIC_INITIALS_AVATAR_SHAPE, CanSendMessageResponse, ChatCallbackRequest,
     CloudStorageSetRequest, CreateBotRequest, CreateFabushiBotRequest, CreateMiniAppRequest,
-    FabushiBotCreateResponse, FabushiBotSummaryDto, InstallMiniAppRequest, LaunchMiniAppRequest,
-    MiniAppActionButton, MiniAppActionRequest, MiniAppActionResponse, MiniAppEntry,
-    MiniAppInitDataDto, MiniAppLaunchContext, MiniAppThemeParams, MiniAppUiSchema,
-    MiniAppUiWidget, MiniAppWidgetType, NaturalLanguageCreateRequest,
-    NaturalLanguageCreateResponse, PatchFabushiBotRequest, PeerBotActionResult,
-    ValidateInitDataRequest, ValidateInitDataResponse, CLASSIC_INITIALS_AVATAR_SHAPE,
-    GROK_AVATAR_COLOR_IDS, GROK_AVATAR_SHAPES,
+    FabushiBotCreateResponse, FabushiBotSummaryDto, GROK_AVATAR_COLOR_IDS, GROK_AVATAR_SHAPES,
+    InstallMiniAppRequest, LaunchMiniAppRequest, MiniAppActionButton, MiniAppActionRequest,
+    MiniAppActionResponse, MiniAppEntry, MiniAppInitDataDto, MiniAppLaunchContext,
+    MiniAppThemeParams, MiniAppUiSchema, MiniAppUiWidget, MiniAppWidgetType,
+    NaturalLanguageCreateRequest, NaturalLanguageCreateResponse, PatchFabushiBotRequest,
+    PeerBotActionResult, ValidateInitDataRequest, ValidateInitDataResponse, derive_safe_agent_id,
+    normalize_fabushi_avatar_color, normalize_fabushi_avatar_shape, validate_bot_command,
+    validate_bot_username,
 };
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -73,7 +73,11 @@ pub fn bot_record_to_entry(bot: &BotRegistryRecord) -> BotRegistryEntry {
         bot.toolset_preset.clone()
     };
     let menu_button_type = if bot.menu_button_type.trim().is_empty() {
-        if !bot.menu_button_url.trim().is_empty() { "web_app".to_string() } else { "default".to_string() }
+        if !bot.menu_button_url.trim().is_empty() {
+            "web_app".to_string()
+        } else {
+            "default".to_string()
+        }
     } else {
         bot.menu_button_type.trim().to_string()
     };
@@ -123,9 +127,17 @@ pub(crate) fn bot_record_to_entry_for_viewer(
     let mut entry = bot_record_to_entry(bot);
     entry.mau_count = state.db.compute_bot_mau_30d(bot.bot_user_id).unwrap_or(0);
     if viewer_user_id > 0 {
-        let blocked = state.db.is_user_blocked(UserId(viewer_user_id as u64), UserId(bot.bot_user_id as u64))
+        let blocked = state
+            .db
+            .is_user_blocked(
+                UserId(viewer_user_id as u64),
+                UserId(bot.bot_user_id as u64),
+            )
             .unwrap_or(false);
-        let perm = state.db.get_user_bot_permission(viewer_user_id, bot.bot_user_id).ok();
+        let perm = state
+            .db
+            .get_user_bot_permission(viewer_user_id, bot.bot_user_id)
+            .ok();
         entry.is_blocked_by_viewer = blocked;
         entry.allows_write_to_pm = !blocked && perm.as_ref().is_some_and(|p| p.allows_write_to_pm);
         entry.app_tos_accepted = perm.as_ref().is_some_and(|p| p.app_tos_accepted_at > 0);
@@ -136,8 +148,11 @@ pub(crate) fn bot_record_to_entry_for_viewer(
                 state,
                 UserId(viewer_user_id as u64),
                 bot.bot_user_id.max(0) as u64,
-            ).is_err())
-    { entry.ai_persona.clear(); }
+            )
+            .is_err())
+    {
+        entry.ai_persona.clear();
+    }
     entry
 }
 
@@ -146,7 +161,9 @@ pub(crate) fn provision_fabushi_bot_with_host(
     host: &FabushiBotHost,
     bot: &BotRegistryRecord,
 ) -> Option<Arc<FabushiBotInstance>> {
-    if bot.bot_user_id == BOTFATHER_USER_ID as i64 || bot.is_standard_bot { return None; }
+    if bot.bot_user_id == BOTFATHER_USER_ID as i64 || bot.is_standard_bot {
+        return None;
+    }
     let commands: Vec<BotCommandSpec> =
         serde_json::from_str(&bot.commands_json).unwrap_or_default();
     let persona_desc = if !bot.ai_persona.trim().is_empty() {
@@ -173,7 +190,8 @@ pub(crate) fn provision_fabushi_bot_with_host(
         agent_id: (!bot.agent_id.trim().is_empty()).then(|| bot.agent_id.clone()),
         avatar_shape: (!bot.avatar_shape.trim().is_empty()).then(|| bot.avatar_shape.clone()),
         avatar_color: (!bot.avatar_color.trim().is_empty()).then(|| bot.avatar_color.clone()),
-        preferred_model: (!bot.preferred_model.trim().is_empty()).then(|| bot.preferred_model.clone()),
+        preferred_model: (!bot.preferred_model.trim().is_empty())
+            .then(|| bot.preferred_model.clone()),
         thinking_level: (!bot.thinking_level.trim().is_empty()).then(|| bot.thinking_level.clone()),
         approval_mode: (!bot.approval_mode.trim().is_empty()).then(|| bot.approval_mode.clone()),
         toolset_preset: (!bot.toolset_preset.trim().is_empty()).then(|| bot.toolset_preset.clone()),
@@ -219,11 +237,24 @@ pub(crate) fn provision_fabushi_bot_with_host(
     Some(inst)
 }
 
-pub(crate) fn ensure_fabushi_bot_hydrated(state: &AppState, bot_user_id: i64) -> Option<Arc<FabushiBotInstance>> {
-    if bot_user_id == BOTFATHER_USER_ID as i64 { return None; }
-    if let Some(inst) = state.fabushi_bots.get_by_user_id(bot_user_id) { return Some(inst); }
-    let rec = state.db.ensure_bot_registry_for_existing_bot_user(bot_user_id, 0, "").ok().flatten()?;
-    if rec.is_standard_bot { return None; }
+pub(crate) fn ensure_fabushi_bot_hydrated(
+    state: &AppState,
+    bot_user_id: i64,
+) -> Option<Arc<FabushiBotInstance>> {
+    if bot_user_id == BOTFATHER_USER_ID as i64 {
+        return None;
+    }
+    if let Some(inst) = state.fabushi_bots.get_by_user_id(bot_user_id) {
+        return Some(inst);
+    }
+    let rec = state
+        .db
+        .ensure_bot_registry_for_existing_bot_user(bot_user_id, 0, "")
+        .ok()
+        .flatten()?;
+    if rec.is_standard_bot {
+        return None;
+    }
     provision_fabushi_bot_with_host(&state.db, &state.fabushi_bots, &rec)
 }
 
@@ -233,59 +264,104 @@ pub(crate) fn build_fabushi_bot_summary(
     bot: &BotRegistryRecord,
     inst_opt: Option<&FabushiBotInstance>,
 ) -> FabushiBotSummaryDto {
-    let hydrated = if inst_opt.is_none() { ensure_fabushi_bot_hydrated(state, bot.bot_user_id) } else { None };
+    let hydrated = if inst_opt.is_none() {
+        ensure_fabushi_bot_hydrated(state, bot.bot_user_id)
+    } else {
+        None
+    };
     let inst_ref = inst_opt.or(hydrated.as_deref());
     let fallback_agent_id = if bot.agent_id.trim().is_empty() {
         derive_safe_agent_id(None, &bot.username, bot.bot_user_id)
     } else {
         bot.agent_id.clone()
     };
-    let (agent_id, display_name, description, title, avatar_shape, avatar_color, preferred_model, thinking_level, approval_mode, toolset_preset, notify_on_agent_updates, hidden_from_sidebar, memory_entries_count, skills_count, execution_state) =
-        if let Some(inst) = inst_ref {
-            let prof = inst.profile();
-            let st = inst.settings();
-            let mem_count = inst.hermes().memory().read(MemoryTarget::Memory).map(|m| m.entries.len()).unwrap_or(0);
-            let skills_count = inst.hermes().skills().skills_list(None).len();
-            let exec_state = inst.execution_state_label().to_string();
-            (
-                inst.agent_id.clone(),
-                prof.name,
-                prof.description,
-                prof.title,
-                prof.avatar_shape,
-                prof.avatar_color,
-                st.preferred_model,
-                st.thinking_level,
-                st.approval_mode,
-                st.toolset_preset,
-                st.sand.notify_on_agent_updates,
-                st.sand.hidden_from_sidebar,
-                mem_count,
-                skills_count,
-                exec_state,
-            )
-        } else {
-            (
-                fallback_agent_id.clone(),
-                bot.display_name.clone(),
-                if !bot.ai_persona.is_empty() { bot.ai_persona.clone() } else { bot.description.clone() },
-                bot.about.clone(),
-                normalize_fabushi_avatar_shape(&bot.avatar_shape, &fallback_agent_id),
-                normalize_fabushi_avatar_color(&bot.avatar_color, &fallback_agent_id),
-                bot.preferred_model.clone(),
-                if bot.thinking_level.is_empty() { "medium".to_string() } else { bot.thinking_level.clone() },
-                if bot.approval_mode.is_empty() { "prompt".to_string() } else { bot.approval_mode.clone() },
-                if bot.toolset_preset.is_empty() { "full".to_string() } else { bot.toolset_preset.clone() },
-                true,
-                false,
-                0,
-                0,
-                "idle".to_string(),
-            )
-        };
+    let (
+        agent_id,
+        display_name,
+        description,
+        title,
+        avatar_shape,
+        avatar_color,
+        preferred_model,
+        thinking_level,
+        approval_mode,
+        toolset_preset,
+        notify_on_agent_updates,
+        hidden_from_sidebar,
+        memory_entries_count,
+        skills_count,
+        execution_state,
+    ) = if let Some(inst) = inst_ref {
+        let prof = inst.profile();
+        let st = inst.settings();
+        let mem_count = inst
+            .hermes()
+            .memory()
+            .read(MemoryTarget::Memory)
+            .map(|m| m.entries.len())
+            .unwrap_or(0);
+        let skills_count = inst.hermes().skills().skills_list(None).len();
+        let exec_state = inst.execution_state_label().to_string();
+        (
+            inst.agent_id.clone(),
+            prof.name,
+            prof.description,
+            prof.title,
+            prof.avatar_shape,
+            prof.avatar_color,
+            st.preferred_model,
+            st.thinking_level,
+            st.approval_mode,
+            st.toolset_preset,
+            st.sand.notify_on_agent_updates,
+            st.sand.hidden_from_sidebar,
+            mem_count,
+            skills_count,
+            exec_state,
+        )
+    } else {
+        (
+            fallback_agent_id.clone(),
+            bot.display_name.clone(),
+            if !bot.ai_persona.is_empty() {
+                bot.ai_persona.clone()
+            } else {
+                bot.description.clone()
+            },
+            bot.about.clone(),
+            normalize_fabushi_avatar_shape(&bot.avatar_shape, &fallback_agent_id),
+            normalize_fabushi_avatar_color(&bot.avatar_color, &fallback_agent_id),
+            bot.preferred_model.clone(),
+            if bot.thinking_level.is_empty() {
+                "medium".to_string()
+            } else {
+                bot.thinking_level.clone()
+            },
+            if bot.approval_mode.is_empty() {
+                "prompt".to_string()
+            } else {
+                bot.approval_mode.clone()
+            },
+            if bot.toolset_preset.is_empty() {
+                "full".to_string()
+            } else {
+                bot.toolset_preset.clone()
+            },
+            true,
+            false,
+            0,
+            0,
+            "idle".to_string(),
+        )
+    };
 
     let companion_chat_id = if viewer_user_id > 0 {
-        state.db.find_companion_chat_id_for_user(bot.bot_user_id, viewer_user_id).ok().flatten().map(|c| c.0)
+        state
+            .db
+            .find_companion_chat_id_for_user(bot.bot_user_id, viewer_user_id)
+            .ok()
+            .flatten()
+            .map(|c| c.0)
     } else {
         None
     };
@@ -321,43 +397,80 @@ pub fn miniapp_record_to_entry(
     installed_map: Option<&HashMap<String, (i64, bool)>>,
 ) -> MiniAppEntry {
     let bot_opt = state.db.get_bot_by_user_id(app.bot_user_id).ok().flatten();
-    let bot_display_name = bot_opt.as_ref().map(|b| b.display_name.clone())
+    let bot_display_name = bot_opt
+        .as_ref()
+        .map(|b| b.display_name.clone())
         .unwrap_or_else(|| app.bot_username.clone());
 
     let (direct_chat_id, is_installed, install_write_access) = if let Some(map) = installed_map {
-        match map.get(&app.app_id) { Some(&(cid, write)) => (Some(cid), true, write), None => (None, false, false), }
+        match map.get(&app.app_id) {
+            Some(&(cid, write)) => (Some(cid), true, write),
+            None => (None, false, false),
+        }
     } else {
-        let installs = state.db.list_user_installed_mini_apps(user_id).unwrap_or_default();
-        match installs.into_iter().find(|(a, _, _)| a.app_id == app.app_id) {
+        let installs = state
+            .db
+            .list_user_installed_mini_apps(user_id)
+            .unwrap_or_default();
+        match installs
+            .into_iter()
+            .find(|(a, _, _)| a.app_id == app.app_id)
+        {
             Some((_, inst, _)) => (Some(inst.companion_chat_id), true, inst.allow_write_access),
             None => (None, false, false),
         }
     };
 
     let blocked = if user_id > 0 {
-        state.db.is_user_blocked(UserId(user_id as u64), UserId(app.bot_user_id as u64)).unwrap_or(false)
+        state
+            .db
+            .is_user_blocked(UserId(user_id as u64), UserId(app.bot_user_id as u64))
+            .unwrap_or(false)
     } else {
         false
     };
-    let perm = if user_id > 0 { state.db.get_user_bot_permission(user_id, app.bot_user_id).ok() } else { None };
+    let perm = if user_id > 0 {
+        state
+            .db
+            .get_user_bot_permission(user_id, app.bot_user_id)
+            .ok()
+    } else {
+        None
+    };
     let has_write_access = !blocked
         && (perm.as_ref().is_some_and(|p| p.allows_write_to_pm)
             || (perm.is_none() && install_write_access));
     let app_tos_accepted = perm.as_ref().is_some_and(|p| p.app_tos_accepted_at > 0);
     let last_launched_opt = if user_id > 0 {
-        state.db.get_mini_app_usage_for_user(user_id, &app.app_id).ok().flatten()
+        state
+            .db
+            .get_mini_app_usage_for_user(user_id, &app.app_id)
+            .ok()
+            .flatten()
     } else {
         None
     };
     let mau_count = state.db.compute_app_mau_30d(&app.app_id).unwrap_or(0);
-    let is_main_app = bot_opt.as_ref().is_some_and(|b| b.has_main_app && b.main_app_short_name == app.short_name);
-    let privacy_policy_url = bot_opt.as_ref().map(|b| b.privacy_policy_url.clone()).unwrap_or_default();
+    let is_main_app = bot_opt
+        .as_ref()
+        .is_some_and(|b| b.has_main_app && b.main_app_short_name == app.short_name);
+    let privacy_policy_url = bot_opt
+        .as_ref()
+        .map(|b| b.privacy_policy_url.clone())
+        .unwrap_or_default();
 
     let mut ui_schema: MiniAppUiSchema =
         serde_json::from_str(&app.ui_schema_json).unwrap_or_else(|_| fallback_schema_for_app(app));
-    if ui_schema.title.trim().is_empty() { ui_schema.title = app.title.clone(); }
-    if ui_schema.subtitle.trim().is_empty() { ui_schema.subtitle = app.description.clone(); }
-    if let Ok(Some(sess)) = state.db.get_latest_mini_app_session_for_user(user_id, &app.app_id) {
+    if ui_schema.title.trim().is_empty() {
+        ui_schema.title = app.title.clone();
+    }
+    if ui_schema.subtitle.trim().is_empty() {
+        ui_schema.subtitle = app.description.clone();
+    }
+    if let Ok(Some(sess)) = state
+        .db
+        .get_latest_mini_app_session_for_user(user_id, &app.app_id)
+    {
         if let Ok(st) = serde_json::from_str::<Value>(&sess.state_json) {
             ui_schema = sync_ui_schema_with_state(&ui_schema, &st);
         }
@@ -391,7 +504,11 @@ pub fn miniapp_record_to_entry(
         last_launched_at: last_launched_opt.unwrap_or(0),
         privacy_policy_url,
         app_tos_accepted,
-        header_color: if app.header_color.trim().is_empty() { None } else { Some(app.header_color.clone()) },
+        header_color: if app.header_color.trim().is_empty() {
+            None
+        } else {
+            Some(app.header_color.clone())
+        },
         background_color: if app.background_color.trim().is_empty() {
             None
         } else {
@@ -410,21 +527,25 @@ fn fallback_schema_for_app(app: &MiniAppRecord) -> MiniAppUiSchema {
             kind: MiniAppWidgetType::Text,
             label: "小程序状态".to_string(),
             value: app.description.clone(),
-            variant: Some("callout".to_string()),..Default::default()
+            variant: Some("callout".to_string()),
+            ..Default::default()
         }],
         main_button: Some(MiniAppActionButton {
             text: format!("打开 {}", app.title),
             is_visible: true,
             is_active: true,
-            action_id: "submit".to_string(),..Default::default()
+            action_id: "submit".to_string(),
+            ..Default::default()
         }),
         secondary_button: Some(MiniAppActionButton {
             text: "发送结果到伴生机器人".to_string(),
             is_visible: true,
             is_active: true,
             action_id: "send_data".to_string(),
-            sends_data: true,..Default::default()
-        }),..Default::default()
+            sends_data: true,
+            ..Default::default()
+        }),
+        ..Default::default()
     }
 }
 
@@ -458,13 +579,15 @@ pub fn build_botfather_welcome_keyboard() -> Vec<Vec<InlineKeyboardButton>> {
                 text: "🤖 新建机器人 (/newbot)".to_string(),
                 callback_data: Some("bf:/newbot".to_string()),
                 url: None,
-                web_app_url: None,..Default::default()
+                web_app_url: None,
+                ..Default::default()
             },
             InlineKeyboardButton {
                 text: "🧩 新建小程序 (/newapp)".to_string(),
                 callback_data: Some("bf:/newapp".to_string()),
                 url: None,
-                web_app_url: None,..Default::default()
+                web_app_url: None,
+                ..Default::default()
             },
         ],
         vec![
@@ -472,30 +595,44 @@ pub fn build_botfather_welcome_keyboard() -> Vec<Vec<InlineKeyboardButton>> {
                 text: "📋 我的机器人 (/mybots)".to_string(),
                 callback_data: Some("bf:/mybots".to_string()),
                 url: None,
-                web_app_url: None,..Default::default()
+                web_app_url: None,
+                ..Default::default()
             },
             InlineKeyboardButton {
                 text: "📱 我的小程序 (/myapps)".to_string(),
                 callback_data: Some("bf:/myapps".to_string()),
                 url: None,
-                web_app_url: None,..Default::default()
+                web_app_url: None,
+                ..Default::default()
             },
         ],
         vec![InlineKeyboardButton {
             text: "✨ 一句话 AI 创建机器人+小程序".to_string(),
             callback_data: Some("bf:nl_guide".to_string()),
             url: None,
-            web_app_url: None,..Default::default()
+            web_app_url: None,
+            ..Default::default()
         }],
     ]
 }
 
-fn format_miniapp_public_link(public_base_url: &str, bot_username: &str, short_name: &str) -> String {
+fn format_miniapp_public_link(
+    public_base_url: &str,
+    bot_username: &str,
+    short_name: &str,
+) -> String {
     let clean_base = public_base_url.trim().trim_end_matches('/');
-    let base = if clean_base.is_empty() { crate::config::DEFAULT_PUBLIC_BASE_URL } else { clean_base };
-    format!("{base}/miniapps/{}/{}", bot_username.trim().trim_start_matches('@'), short_name.trim())
+    let base = if clean_base.is_empty() {
+        crate::config::DEFAULT_PUBLIC_BASE_URL
+    } else {
+        clean_base
+    };
+    format!(
+        "{base}/miniapps/{}/{}",
+        bot_username.trim().trim_start_matches('@'),
+        short_name.trim()
+    )
 }
-
 
 pub fn build_companion_bot_welcome_text_and_keyboard_with_base(
     bot_title: &str,
@@ -504,18 +641,32 @@ pub fn build_companion_bot_welcome_text_and_keyboard_with_base(
     apps: &[MiniAppRecord],
     public_base_url: &str,
 ) -> (String, Vec<Vec<InlineKeyboardButton>>) {
-    let mut lines = vec![format!("👋 你好！我是 **{}** (`@{}`)。", bot_title, bot_username)];
-    if !bot_desc.trim().is_empty() { lines.push(bot_desc.trim().to_string()); }
+    let mut lines = vec![format!(
+        "👋 你好！我是 **{}** (`@{}`)。",
+        bot_title, bot_username
+    )];
+    if !bot_desc.trim().is_empty() {
+        lines.push(bot_desc.trim().to_string());
+    }
     if !apps.is_empty() {
         lines.push(String::new());
         lines.push("📱 **已关联伴生小程序（Mini App）**：".to_string());
         for a in apps {
             let link = format_miniapp_public_link(public_base_url, &a.bot_username, &a.short_name);
-            lines.push(format!("• {} **{}** (`{}`) — {}", a.icon_emoji, a.title, link, a.description));
+            lines.push(format!(
+                "• {} **{}** (`{}`) — {}",
+                a.icon_emoji, a.title, link, a.description
+            ));
         }
-        lines.push("你可以点击下方按钮直接启动小程序，也可以直接向我提问或发送 `/app`、`/help`！".to_string());
+        lines.push(
+            "你可以点击下方按钮直接启动小程序，也可以直接向我提问或发送 `/app`、`/help`！"
+                .to_string(),
+        );
     } else {
-        lines.push("我已接入 Fabushi AI 大脑，随时可以与你自然语言对话，也可以发送 `/help` 查看指令。".to_string());
+        lines.push(
+            "我已接入 Fabushi AI 大脑，随时可以与你自然语言对话，也可以发送 `/help` 查看指令。"
+                .to_string(),
+        );
     }
 
     let mut rows: Vec<Vec<InlineKeyboardButton>> = Vec::new();
@@ -524,7 +675,10 @@ pub fn build_companion_bot_welcome_text_and_keyboard_with_base(
             text: format!("{} 打开 {}", a.icon_emoji, a.title),
             callback_data: None,
             url: None,
-            web_app_url: Some(format!("gpui-miniapp://{}/{}", a.bot_username, a.short_name)),
+            web_app_url: Some(format!(
+                "gpui-miniapp://{}/{}",
+                a.bot_username, a.short_name
+            )),
             ..Default::default()
         }]);
     }
@@ -533,13 +687,15 @@ pub fn build_companion_bot_welcome_text_and_keyboard_with_base(
             text: "✨ /help".to_string(),
             callback_data: Some("/help".to_string()),
             url: None,
-            web_app_url: None,..Default::default()
+            web_app_url: None,
+            ..Default::default()
         },
         InlineKeyboardButton {
             text: "🎙️ Talk Mode".to_string(),
             callback_data: Some("talk:start".to_string()),
             url: None,
-            web_app_url: None,..Default::default()
+            web_app_url: None,
+            ..Default::default()
         },
     ]);
     (lines.join("\n"), rows)
@@ -565,20 +721,40 @@ pub struct NlBlueprint {
     pub ui_schema: MiniAppUiSchema,
 }
 
-fn contains_any(haystack: &str, needles: &[&str]) -> bool { needles.iter().any(|n| haystack.contains(n)) }
+fn contains_any(haystack: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|n| haystack.contains(n))
+}
 
 fn derive_ascii_bot_base(prompt: &str, domain_prefix: &str) -> String {
-    let mut tokens: Vec<String> = prompt.split(|c: char| !c.is_ascii_alphanumeric()).filter(|s| s.len() >= 2)
+    let mut tokens: Vec<String> = prompt
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| s.len() >= 2)
         .map(|s| s.to_ascii_lowercase())
-        .filter(|s| !matches!(s.as_str(), "ai" | "bot" | "app" | "mini" | "create" | "build" | "make")).take(2)
+        .filter(|s| {
+            !matches!(
+                s.as_str(),
+                "ai" | "bot" | "app" | "mini" | "create" | "build" | "make"
+            )
+        })
+        .take(2)
         .collect();
-    if tokens.is_empty() { tokens.push(domain_prefix.to_string()); }
+    if tokens.is_empty() {
+        tokens.push(domain_prefix.to_string());
+    }
     let mut joined = tokens.join("_");
-    if !joined.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
+    if !joined
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic())
+    {
         joined = format!("{domain_prefix}_{joined}");
     }
-    if !joined.ends_with("bot") { joined.push_str("_bot"); }
-    if joined.len() < 6 { joined = format!("{domain_prefix}_ai_bot"); }
+    if !joined.ends_with("bot") {
+        joined.push_str("_bot");
+    }
+    if joined.len() < 6 {
+        joined = format!("{domain_prefix}_ai_bot");
+    }
     joined.chars().take(26).collect()
 }
 
@@ -598,10 +774,18 @@ pub fn extract_clean_subject(prompt: &str, fallback: &str) -> String {
         "create a ",
         "build a ",
         "make a ",
-    ] { if let Some(rest) = cleaned.strip_prefix(prefix) { cleaned = rest.trim().to_string(); break; } }
+    ] {
+        if let Some(rest) = cleaned.strip_prefix(prefix) {
+            cleaned = rest.trim().to_string();
+            break;
+        }
+    }
     for sep in ['，', ',', '。', '；', ';', '\n'] {
         if let Some((head, _)) = cleaned.split_once(sep) {
-            if head.chars().count() >= 2 { cleaned = head.trim().to_string(); break; }
+            if head.chars().count() >= 2 {
+                cleaned = head.trim().to_string();
+                break;
+            }
         }
     }
     for tail in [
@@ -619,11 +803,18 @@ pub fn extract_clean_subject(prompt: &str, fallback: &str) -> String {
         if let Some(pos) = cleaned.to_ascii_lowercase().find(tail) {
             if let Some(head_raw) = cleaned.get(..pos) {
                 let head = head_raw.trim();
-                if head.chars().count() >= 2 { cleaned = head.to_string(); break; }
+                if head.chars().count() >= 2 {
+                    cleaned = head.to_string();
+                    break;
+                }
             }
         }
     }
-    if cleaned.chars().count() < 2 || cleaned.chars().count() > 28 { fallback.to_string() } else { cleaned }
+    if cleaned.chars().count() < 2 || cleaned.chars().count() > 28 {
+        fallback.to_string()
+    } else {
+        cleaned
+    }
 }
 
 pub fn synthesize_nl_blueprint(prompt: &str) -> NlBlueprint {
@@ -632,36 +823,64 @@ pub fn synthesize_nl_blueprint(prompt: &str) -> NlBlueprint {
 
     if contains_any(
         &lower,
-        &["咖啡", "点单", "奶茶", "饮品", "外卖", "餐厅", "coffee", "cafe", "latte", "order"],
+        &[
+            "咖啡", "点单", "奶茶", "饮品", "外卖", "餐厅", "coffee", "cafe", "latte", "order",
+        ],
     ) {
         let mut items: Vec<String> = Vec::new();
-        if lower.contains("美式") || lower.contains("americano") { items.push("经典美式 ¥22".to_string()); }
-        if lower.contains("拿铁") || lower.contains("latte") { items.push("丝绒拿铁 ¥28".to_string()); }
-        if lower.contains("卡布") || lower.contains("cappuccino") { items.push("香浓卡布 ¥28".to_string()); }
-        if lower.contains("生椰") { items.push("生椰拿铁 ¥30".to_string()); }
-        if items.is_empty() { items = vec!["经典美式 ¥22".to_string(), "丝绒拿铁 ¥28".to_string(), "生椰冷萃 ¥32".to_string()]; }
+        if lower.contains("美式") || lower.contains("americano") {
+            items.push("经典美式 ¥22".to_string());
+        }
+        if lower.contains("拿铁") || lower.contains("latte") {
+            items.push("丝绒拿铁 ¥28".to_string());
+        }
+        if lower.contains("卡布") || lower.contains("cappuccino") {
+            items.push("香浓卡布 ¥28".to_string());
+        }
+        if lower.contains("生椰") {
+            items.push("生椰拿铁 ¥30".to_string());
+        }
+        if items.is_empty() {
+            items = vec![
+                "经典美式 ¥22".to_string(),
+                "丝绒拿铁 ¥28".to_string(),
+                "生椰冷萃 ¥32".to_string(),
+            ];
+        }
         let subject = extract_clean_subject(trimmed, "精品咖啡点单");
-        let bot_name = if subject.contains("助手") { subject.clone() } else { format!("{}助手", subject) };
+        let bot_name = if subject.contains("助手") {
+            subject.clone()
+        } else {
+            format!("{}助手", subject)
+        };
         let app_title = format!("{}小程序", subject);
         let first_item = items[0].clone();
         let schema = MiniAppUiSchema {
             title: app_title.clone(),
             subtitle: format!("由 AI 一句话生成 · 实时点单与订单汇总 ({})", trimmed),
-            theme: MiniAppThemeParams { button_color: "#92400e".to_string(),..Default::default() },
+            theme: MiniAppThemeParams {
+                button_color: "#92400e".to_string(),
+                ..Default::default()
+            },
             widgets: vec![
                 MiniAppUiWidget {
                     id: "selected_item".to_string(),
                     kind: MiniAppWidgetType::Select,
                     label: "招牌饮品菜单".to_string(),
                     value: first_item,
-                    options: items,..Default::default()
+                    options: items,
+                    ..Default::default()
                 },
                 MiniAppUiWidget {
                     id: "temperature".to_string(),
                     kind: MiniAppWidgetType::Select,
                     label: "温度与甜度".to_string(),
                     value: "冰 · 标准糖".to_string(),
-                    options: vec!["冰 · 标准糖".to_string(), "热 · 少糖".to_string(), "去冰 · 无糖".to_string()],
+                    options: vec![
+                        "冰 · 标准糖".to_string(),
+                        "热 · 少糖".to_string(),
+                        "去冰 · 无糖".to_string(),
+                    ],
                     ..Default::default()
                 },
                 MiniAppUiWidget {
@@ -671,14 +890,16 @@ pub fn synthesize_nl_blueprint(prompt: &str) -> NlBlueprint {
                     value: "1 杯".to_string(),
                     count: 1,
                     min: Some(1),
-                    max: Some(20),..Default::default()
+                    max: Some(20),
+                    ..Default::default()
                 },
                 MiniAppUiWidget {
                     id: "note".to_string(),
                     kind: MiniAppWidgetType::TextInput,
                     label: "口味备注".to_string(),
                     value: String::new(),
-                    placeholder: Some("如：双份浓缩 / 燕麦奶".to_string()),..Default::default()
+                    placeholder: Some("如：双份浓缩 / 燕麦奶".to_string()),
+                    ..Default::default()
                 },
                 MiniAppUiWidget {
                     id: "order_stats".to_string(),
@@ -686,14 +907,17 @@ pub fn synthesize_nl_blueprint(prompt: &str) -> NlBlueprint {
                     label: "已点总计".to_string(),
                     value: "¥0.00".to_string(),
                     subtitle: Some("共 0 笔订单".to_string()),
-                    count: 0,..Default::default()
+                    count: 0,
+                    ..Default::default()
                 },
                 MiniAppUiWidget {
                     id: "ai_summary".to_string(),
                     kind: MiniAppWidgetType::Text,
                     label: "订单与 AI 店员总结".to_string(),
-                    value: "请选择饮品与温度后点击「立即确认下单」，AI 店员将为你汇总订单。".to_string(),
-                    variant: Some("callout".to_string()),..Default::default()
+                    value: "请选择饮品与温度后点击「立即确认下单」，AI 店员将为你汇总订单。"
+                        .to_string(),
+                    variant: Some("callout".to_string()),
+                    ..Default::default()
                 },
             ],
             main_button: Some(MiniAppActionButton {
@@ -703,16 +927,22 @@ pub fn synthesize_nl_blueprint(prompt: &str) -> NlBlueprint {
                 is_visible: true,
                 is_active: true,
                 action_id: "submit_order".to_string(),
-                sends_data: false,..Default::default()
+                sends_data: false,
+                ..Default::default()
             }),
             secondary_button: Some(MiniAppActionButton {
                 text: "发送订单总结到对话".to_string(),
                 is_visible: true,
                 is_active: true,
                 action_id: "send_order_summary".to_string(),
-                sends_data: true,..Default::default()
+                sends_data: true,
+                ..Default::default()
             }),
-            copilot_suggestions: vec!["总结我今天已下的所有咖啡订单".to_string(), "推荐一杯适合下午提神的饮品".to_string()],..Default::default()
+            copilot_suggestions: vec![
+                "总结我今天已下的所有咖啡订单".to_string(),
+                "推荐一杯适合下午提神的饮品".to_string(),
+            ],
+            ..Default::default()
         };
         return NlBlueprint {
             bot_display_name: bot_name.clone(),
@@ -724,11 +954,26 @@ pub fn synthesize_nl_blueprint(prompt: &str) -> NlBlueprint {
                 bot_name, trimmed
             ),
             commands: vec![
-                BotCommandSpec { command: "start".into(), description: "开始点单并打开伴生小程序".into() },
-                BotCommandSpec { command: "app".into(), description: "启动点单小程序".into() },
-                BotCommandSpec { command: "menu".into(), description: "查看精选菜单".into() },
-                BotCommandSpec { command: "orders".into(), description: "AI 总结当前订单".into() },
-                BotCommandSpec { command: "help".into(), description: "查看帮助".into() },
+                BotCommandSpec {
+                    command: "start".into(),
+                    description: "开始点单并打开伴生小程序".into(),
+                },
+                BotCommandSpec {
+                    command: "app".into(),
+                    description: "启动点单小程序".into(),
+                },
+                BotCommandSpec {
+                    command: "menu".into(),
+                    description: "查看精选菜单".into(),
+                },
+                BotCommandSpec {
+                    command: "orders".into(),
+                    description: "AI 总结当前订单".into(),
+                },
+                BotCommandSpec {
+                    command: "help".into(),
+                    description: "查看帮助".into(),
+                },
             ],
             app_short_name: "order".into(),
             app_title,
@@ -739,27 +984,44 @@ pub fn synthesize_nl_blueprint(prompt: &str) -> NlBlueprint {
         };
     }
 
-    if contains_any(&lower, &["待办", "任务", "清单", "打卡", "todo", "task", "habit", "checklist"]) {
+    if contains_any(
+        &lower,
+        &[
+            "待办",
+            "任务",
+            "清单",
+            "打卡",
+            "todo",
+            "task",
+            "habit",
+            "checklist",
+        ],
+    ) {
         let subject = extract_clean_subject(trimmed, "智能待办清单");
         let app_title = format!("{}小程序", subject);
         let schema = MiniAppUiSchema {
             title: app_title.clone(),
             subtitle: format!("任务管理 + AI 优先级规划 ({})", trimmed),
-            theme: MiniAppThemeParams { button_color: "#059669".to_string(),..Default::default() },
+            theme: MiniAppThemeParams {
+                button_color: "#059669".to_string(),
+                ..Default::default()
+            },
             widgets: vec![
                 MiniAppUiWidget {
                     id: "new_task".to_string(),
                     kind: MiniAppWidgetType::TextInput,
                     label: "新增待办任务".to_string(),
                     value: "整理今日关键交付项".to_string(),
-                    placeholder: Some("输入待办任务...".to_string()),..Default::default()
+                    placeholder: Some("输入待办任务...".to_string()),
+                    ..Default::default()
                 },
                 MiniAppUiWidget {
                     id: "priority".to_string(),
                     kind: MiniAppWidgetType::Select,
                     label: "优先级".to_string(),
                     value: "高优先级".to_string(),
-                    options: vec!["高优先级".into(), "普通".into(), "可延后".into()],..Default::default()
+                    options: vec!["高优先级".into(), "普通".into(), "可延后".into()],
+                    ..Default::default()
                 },
                 MiniAppUiWidget {
                     id: "todo_stats".to_string(),
@@ -767,14 +1029,16 @@ pub fn synthesize_nl_blueprint(prompt: &str) -> NlBlueprint {
                     label: "待办总数".to_string(),
                     value: "1 项".to_string(),
                     subtitle: Some("优先处理高优任务".to_string()),
-                    count: 1,..Default::default()
+                    count: 1,
+                    ..Default::default()
                 },
                 MiniAppUiWidget {
                     id: "ai_summary".to_string(),
                     kind: MiniAppWidgetType::Text,
                     label: "清单与 AI 建议".to_string(),
                     value: "当前有 1 项待办任务，建议先集中完成高优先级事项。".to_string(),
-                    variant: Some("callout".to_string()),..Default::default()
+                    variant: Some("callout".to_string()),
+                    ..Default::default()
                 },
             ],
             main_button: Some(MiniAppActionButton {
@@ -783,28 +1047,46 @@ pub fn synthesize_nl_blueprint(prompt: &str) -> NlBlueprint {
                 text_color: Some("#ffffff".to_string()),
                 is_visible: true,
                 is_active: true,
-                action_id: "add_todo".to_string(),..Default::default()
+                action_id: "add_todo".to_string(),
+                ..Default::default()
             }),
             secondary_button: Some(MiniAppActionButton {
                 text: "AI 规划并同步到聊天".to_string(),
                 is_visible: true,
                 is_active: true,
                 action_id: "send_todo_summary".to_string(),
-                sends_data: true,..Default::default()
+                sends_data: true,
+                ..Default::default()
             }),
-            copilot_suggestions: vec!["按优先级帮我排序今天所有任务".into()],..Default::default()
+            copilot_suggestions: vec!["按优先级帮我排序今天所有任务".into()],
+            ..Default::default()
         };
         return NlBlueprint {
             bot_display_name: format!("{}助手", subject),
             bot_username_base: derive_ascii_bot_base(trimmed, "todo_coach"),
             bot_description: format!("{}：追踪待办任务并使用 AI 自动排优先级。", subject),
             bot_about: format!("AI 生成待办助手：{}", trimmed),
-            ai_persona: format!("你是「{}」AI 效率管家。用户需求：{}。随时读取用户的待办小程序状态，协助拆解任务、排期和复盘。", subject, trimmed),
+            ai_persona: format!(
+                "你是「{}」AI 效率管家。用户需求：{}。随时读取用户的待办小程序状态，协助拆解任务、排期和复盘。",
+                subject, trimmed
+            ),
             commands: vec![
-                BotCommandSpec { command: "start".into(), description: "打开效率助手".into() },
-                BotCommandSpec { command: "app".into(), description: "打开待办小程序".into() },
-                BotCommandSpec { command: "summary".into(), description: "汇总待办状态".into() },
-                BotCommandSpec { command: "help".into(), description: "帮助".into() },
+                BotCommandSpec {
+                    command: "start".into(),
+                    description: "打开效率助手".into(),
+                },
+                BotCommandSpec {
+                    command: "app".into(),
+                    description: "打开待办小程序".into(),
+                },
+                BotCommandSpec {
+                    command: "summary".into(),
+                    description: "汇总待办状态".into(),
+                },
+                BotCommandSpec {
+                    command: "help".into(),
+                    description: "帮助".into(),
+                },
             ],
             app_short_name: "tasks".into(),
             app_title,
@@ -817,12 +1099,15 @@ pub fn synthesize_nl_blueprint(prompt: &str) -> NlBlueprint {
 
     if contains_any(
         &lower,
-        &["记账", "账单", "分账", "报销", "预算", "expense", "bill", "split", "ledger"],
+        &[
+            "记账", "账单", "分账", "报销", "预算", "expense", "bill", "split", "ledger",
+        ],
     ) {
         let subject = extract_clean_subject(trimmed, "智能记账");
         let app_title = format!("{}小程序", subject);
         let mut schema: MiniAppUiSchema =
-            serde_json::from_value(crate::db::miniapp_store::default_splitbill_ui_schema()).unwrap_or_default();
+            serde_json::from_value(crate::db::miniapp_store::default_splitbill_ui_schema())
+                .unwrap_or_default();
         schema.title = app_title.clone();
         schema.subtitle = format!("由 BotFather AI 生成 · {}", trimmed);
         return NlBlueprint {
@@ -830,12 +1115,27 @@ pub fn synthesize_nl_blueprint(prompt: &str) -> NlBlueprint {
             bot_username_base: derive_ascii_bot_base(trimmed, "smart_ledger"),
             bot_description: format!("{}：随时记一笔、分摊与 AI 财务汇总。", subject),
             bot_about: format!("AI 生成记账机器人：{}", trimmed),
-            ai_persona: format!("你是「{}」AI 财务助手。需求背景：{}。读取用户记账小程序明细并快速统计收支与 AA 分账。", subject, trimmed),
+            ai_persona: format!(
+                "你是「{}」AI 财务助手。需求背景：{}。读取用户记账小程序明细并快速统计收支与 AA 分账。",
+                subject, trimmed
+            ),
             commands: vec![
-                BotCommandSpec { command: "start".into(), description: "启动财务助手".into() },
-                BotCommandSpec { command: "app".into(), description: "打开记账小程序".into() },
-                BotCommandSpec { command: "ledger".into(), description: "查看最新账本汇总".into() },
-                BotCommandSpec { command: "help".into(), description: "帮助".into() },
+                BotCommandSpec {
+                    command: "start".into(),
+                    description: "启动财务助手".into(),
+                },
+                BotCommandSpec {
+                    command: "app".into(),
+                    description: "打开记账小程序".into(),
+                },
+                BotCommandSpec {
+                    command: "ledger".into(),
+                    description: "查看最新账本汇总".into(),
+                },
+                BotCommandSpec {
+                    command: "help".into(),
+                    description: "帮助".into(),
+                },
             ],
             app_short_name: "ledger".into(),
             app_title,
@@ -846,11 +1146,17 @@ pub fn synthesize_nl_blueprint(prompt: &str) -> NlBlueprint {
         };
     }
 
-    if contains_any(&lower, &["投票", "问卷", "调研", "报名", "form", "poll", "vote", "survey", "rsvp"]) {
+    if contains_any(
+        &lower,
+        &[
+            "投票", "问卷", "调研", "报名", "form", "poll", "vote", "survey", "rsvp",
+        ],
+    ) {
         let subject = extract_clean_subject(trimmed, "快捷投票调研");
         let app_title = format!("{}小程序", subject);
         let mut schema: MiniAppUiSchema =
-            serde_json::from_value(crate::db::miniapp_store::default_pollmaster_ui_schema()).unwrap_or_default();
+            serde_json::from_value(crate::db::miniapp_store::default_pollmaster_ui_schema())
+                .unwrap_or_default();
         schema.title = app_title.clone();
         schema.subtitle = format!("由 BotFather AI 生成 · {}", trimmed);
         return NlBlueprint {
@@ -858,12 +1164,27 @@ pub fn synthesize_nl_blueprint(prompt: &str) -> NlBlueprint {
             bot_username_base: derive_ascii_bot_base(trimmed, "poll_helper"),
             bot_description: format!("{}：收集选项投票并用 AI 归纳团队意见。", subject),
             bot_about: format!("AI 生成投票助手：{}", trimmed),
-            ai_persona: format!("你是「{}」AI 调研分析助手。需求：{}。根据小程序投票票数给出清晰结论。", subject, trimmed),
+            ai_persona: format!(
+                "你是「{}」AI 调研分析助手。需求：{}。根据小程序投票票数给出清晰结论。",
+                subject, trimmed
+            ),
             commands: vec![
-                BotCommandSpec { command: "start".into(), description: "启动投票助手".into() },
-                BotCommandSpec { command: "app".into(), description: "打开投票小程序".into() },
-                BotCommandSpec { command: "summary".into(), description: "AI 统计票数结论".into() },
-                BotCommandSpec { command: "help".into(), description: "帮助".into() },
+                BotCommandSpec {
+                    command: "start".into(),
+                    description: "启动投票助手".into(),
+                },
+                BotCommandSpec {
+                    command: "app".into(),
+                    description: "打开投票小程序".into(),
+                },
+                BotCommandSpec {
+                    command: "summary".into(),
+                    description: "AI 统计票数结论".into(),
+                },
+                BotCommandSpec {
+                    command: "help".into(),
+                    description: "帮助".into(),
+                },
             ],
             app_short_name: "poll".into(),
             app_title,
@@ -884,35 +1205,45 @@ pub fn synthesize_nl_blueprint(prompt: &str) -> NlBlueprint {
     let schema = MiniAppUiSchema {
         title: app_title.clone(),
         subtitle: format!("由 BotFather AI 定制生成 · {}", trimmed),
-        theme: MiniAppThemeParams { button_color: "#2563eb".to_string(),..Default::default() },
+        theme: MiniAppThemeParams {
+            button_color: "#2563eb".to_string(),
+            ..Default::default()
+        },
         widgets: vec![
             MiniAppUiWidget {
                 id: "input_text".to_string(),
                 kind: MiniAppWidgetType::TextInput,
                 label: "输入内容 / 需求".to_string(),
                 value: String::new(),
-                placeholder: Some("填写数据或想让 AI 处理的内容...".to_string()),..Default::default()
+                placeholder: Some("填写数据或想让 AI 处理的内容...".to_string()),
+                ..Default::default()
             },
             MiniAppUiWidget {
                 id: "mode".to_string(),
                 kind: MiniAppWidgetType::Select,
                 label: "处理模式".to_string(),
                 value: "标准模式".to_string(),
-                options: vec!["标准模式".into(), "深度分析".into(), "精简总结".into()],..Default::default()
+                options: vec!["标准模式".into(), "深度分析".into(), "精简总结".into()],
+                ..Default::default()
             },
             MiniAppUiWidget {
                 id: "record_stats".to_string(),
                 kind: MiniAppWidgetType::MetricCard,
                 label: "累计处理记录".to_string(),
                 value: "0 条".to_string(),
-                count: 0,..Default::default()
+                count: 0,
+                ..Default::default()
             },
             MiniAppUiWidget {
                 id: "ai_summary".to_string(),
                 kind: MiniAppWidgetType::Text,
                 label: "实时状态与 AI 输出".to_string(),
-                value: format!("已为你初始化「{}」交互空间。提交记录后可召唤 AI 实时分析并同步至聊天。", subject),
-                variant: Some("callout".to_string()),..Default::default()
+                value: format!(
+                    "已为你初始化「{}」交互空间。提交记录后可召唤 AI 实时分析并同步至聊天。",
+                    subject
+                ),
+                variant: Some("callout".to_string()),
+                ..Default::default()
             },
         ],
         main_button: Some(MiniAppActionButton {
@@ -921,16 +1252,19 @@ pub fn synthesize_nl_blueprint(prompt: &str) -> NlBlueprint {
             text_color: Some("#ffffff".to_string()),
             is_visible: true,
             is_active: true,
-            action_id: "submit_studio".to_string(),..Default::default()
+            action_id: "submit_studio".to_string(),
+            ..Default::default()
         }),
         secondary_button: Some(MiniAppActionButton {
             text: "发送结果到伴生机器人聊天".to_string(),
             is_visible: true,
             is_active: true,
             action_id: "send_studio_summary".to_string(),
-            sends_data: true,..Default::default()
+            sends_data: true,
+            ..Default::default()
         }),
-        copilot_suggestions: vec!["用 AI 总结并输出可执行建议".into()],..Default::default()
+        copilot_suggestions: vec!["用 AI 总结并输出可执行建议".into()],
+        ..Default::default()
     };
 
     NlBlueprint {
@@ -943,10 +1277,22 @@ pub fn synthesize_nl_blueprint(prompt: &str) -> NlBlueprint {
             bot_name, trimmed
         ),
         commands: vec![
-            BotCommandSpec { command: "start".into(), description: "开始对话并了解能力".into() },
-            BotCommandSpec { command: "app".into(), description: "打开专属工作台小程序".into() },
-            BotCommandSpec { command: "summary".into(), description: "汇总小程序最新数据".into() },
-            BotCommandSpec { command: "help".into(), description: "使用帮助".into() },
+            BotCommandSpec {
+                command: "start".into(),
+                description: "开始对话并了解能力".into(),
+            },
+            BotCommandSpec {
+                command: "app".into(),
+                description: "打开专属工作台小程序".into(),
+            },
+            BotCommandSpec {
+                command: "summary".into(),
+                description: "汇总小程序最新数据".into(),
+            },
+            BotCommandSpec {
+                command: "help".into(),
+                description: "使用帮助".into(),
+            },
         ],
         app_short_name: "app".into(),
         app_title,
@@ -973,21 +1319,40 @@ pub fn execute_nl_create_with_avatar(
     avatar_color: Option<&str>,
 ) -> Result<(BotRegistryRecord, MiniAppRecord), String> {
     let bp = synthesize_nl_blueprint(prompt);
-    let base_stem = bp.bot_username_base.strip_suffix("_bot").unwrap_or(&bp.bot_username_base).chars().take(22)
+    let base_stem = bp
+        .bot_username_base
+        .strip_suffix("_bot")
+        .unwrap_or(&bp.bot_username_base)
+        .chars()
+        .take(22)
         .collect::<String>();
 
     let mut chosen_username = bp.bot_username_base.clone();
     for idx in 0..50 {
-        let candidate = if idx == 0 { chosen_username.clone() } else { format!("{}_{}_bot", base_stem, idx + 1) };
-        if state.db.get_user_by_username(&candidate).ok().flatten().is_none()
-        { chosen_username = candidate; break; }
+        let candidate = if idx == 0 {
+            chosen_username.clone()
+        } else {
+            format!("{}_{}_bot", base_stem, idx + 1)
+        };
+        if state
+            .db
+            .get_user_by_username(&candidate)
+            .ok()
+            .flatten()
+            .is_none()
+        {
+            chosen_username = candidate;
+            break;
+        }
     }
 
     let commands_json = serde_json::to_string(&bp.commands).unwrap_or_else(|_| "[]".into());
     let menu_url = format!("/miniapps/{}/{}", chosen_username, bp.app_short_name);
     let menu_text = format!("打开 {}", bp.app_title);
 
-    let mut bot = state.db.create_registered_bot(
+    let mut bot = state
+        .db
+        .create_registered_bot(
             owner_user_id.0 as i64,
             &chosen_username,
             &bp.bot_display_name,
@@ -999,7 +1364,8 @@ pub fn execute_nl_create_with_avatar(
             &commands_json,
             true,
             true,
-        ).map_err(|e| e.to_string())?;
+        )
+        .map_err(|e| e.to_string())?;
 
     if avatar_shape.is_some() || avatar_color.is_some() {
         if let Ok(updated) = state.db.update_bot_fabushi_fields(
@@ -1015,7 +1381,9 @@ pub fn execute_nl_create_with_avatar(
             None,
             None,
             None,
-        ) { bot = updated; }
+        ) {
+            bot = updated;
+        }
     }
 
     crate::routes::hermes::save_bot_persona_kv(
@@ -1031,7 +1399,9 @@ pub fn execute_nl_create_with_avatar(
     let _ = provision_fabushi_bot_with_host(&state.db, &state.fabushi_bots, &bot);
 
     let schema_str = serde_json::to_string(&bp.ui_schema).unwrap_or_else(|_| "{}".into());
-    let app = state.db.create_or_upsert_mini_app(
+    let app = state
+        .db
+        .create_or_upsert_mini_app(
             bot.bot_user_id,
             &bot.username,
             &bp.app_short_name,
@@ -1044,15 +1414,20 @@ pub fn execute_nl_create_with_avatar(
             true,
             true,
             true,
-        ).map_err(|e| e.to_string())?;
+        )
+        .map_err(|e| e.to_string())?;
 
     Ok((bot, app))
 }
 
 fn should_trigger_nl_from_text(text: &str) -> bool {
     let lower = text.trim().to_lowercase();
-    if lower.starts_with("/aibuild") { return true; }
-    if lower.starts_with('/') || lower.chars().count() < 6 { return false; }
+    if lower.starts_with("/aibuild") {
+        return true;
+    }
+    if lower.starts_with('/') || lower.chars().count() < 6 {
+        return false;
+    }
     contains_any(
         &lower,
         &[
@@ -1085,15 +1460,22 @@ fn should_trigger_nl_from_text(text: &str) -> bool {
 // BotFather Full Command FSM & Callback Handler
 // ============================================================================
 
-fn format_bot_pick_keyboard(action_prefix: &str, bots: &[BotRegistryRecord]) -> Vec<Vec<InlineKeyboardButton>> {
-    bots.iter().take(8).map(|b| {
+fn format_bot_pick_keyboard(
+    action_prefix: &str,
+    bots: &[BotRegistryRecord],
+) -> Vec<Vec<InlineKeyboardButton>> {
+    bots.iter()
+        .take(8)
+        .map(|b| {
             vec![InlineKeyboardButton {
                 text: format!("@{} ({})", b.username, b.display_name),
                 callback_data: Some(format!("bf:{}:{}", action_prefix, b.username)),
                 url: None,
-                web_app_url: None,..Default::default()
+                web_app_url: None,
+                ..Default::default()
             }]
-        }).collect()
+        })
+        .collect()
 }
 
 fn format_nl_created_reply(
@@ -1105,7 +1487,10 @@ fn format_nl_created_reply(
     let text = [
         "🎉 **已为你用自然语言一键生成 AI 机器人 + 伴生小程序！**".to_string(),
         String::new(),
-        format!("🤖 **AI 机器人**：{} (`@{}`)", bot.display_name, bot.username),
+        format!(
+            "🤖 **AI 机器人**：{} (`@{}`)",
+            bot.display_name, bot.username
+        ),
         format!("🔑 **Bot Token**：`{}`", bot.bot_token),
         format!("📝 **AI 人设**：{}", bot.description),
         String::new(),
@@ -1117,14 +1502,18 @@ fn format_nl_created_reply(
         format!("🌐 **WebApp URL**：`{}`", app.web_url),
         String::new(),
         "你可以点击下方按钮直接启动小程序，或打开伴生 AI 机器人对话测试效果！".to_string(),
-    ].join("\n");
+    ]
+    .join("\n");
 
     let kb = vec![
         vec![InlineKeyboardButton {
             text: format!("{} 打开小程序: {}", app.icon_emoji, app.title),
             callback_data: None,
             url: None,
-            web_app_url: Some(format!("gpui-miniapp://{}/{}", bot.username, app.short_name)),
+            web_app_url: Some(format!(
+                "gpui-miniapp://{}/{}",
+                bot.username, app.short_name
+            )),
             ..Default::default()
         }],
         vec![
@@ -1132,13 +1521,15 @@ fn format_nl_created_reply(
                 text: format!("💬 打开 @{} AI 对话", bot.username),
                 callback_data: Some(format!("bf:open_bot:{}", bot.username)),
                 url: None,
-                web_app_url: None,..Default::default()
+                web_app_url: None,
+                ..Default::default()
             },
             InlineKeyboardButton {
                 text: "📋 我的机器人".to_string(),
                 callback_data: Some("bf:/mybots".to_string()),
                 url: None,
-                web_app_url: None,..Default::default()
+                web_app_url: None,
+                ..Default::default()
             },
         ],
     ];
@@ -1149,7 +1540,9 @@ fn parse_commands_text(input: &str) -> Option<String> {
     let mut cmds = Vec::new();
     for line in input.lines() {
         let l = line.trim();
-        if l.is_empty() { continue; }
+        if l.is_empty() {
+            continue;
+        }
         let (raw_cmd, raw_desc) = if let Some((c, d)) = l.split_once(" - ") {
             (c, d)
         } else if let Some((c, d)) = l.split_once('-') {
@@ -1163,10 +1556,19 @@ fn parse_commands_text(input: &str) -> Option<String> {
         };
         if let Ok(cmd) = validate_bot_command(&raw_cmd.to_ascii_lowercase()) {
             let desc = raw_desc.trim();
-            if !desc.is_empty() { cmds.push(BotCommandSpec { command: cmd, description: desc.to_string(), }); }
+            if !desc.is_empty() {
+                cmds.push(BotCommandSpec {
+                    command: cmd,
+                    description: desc.to_string(),
+                });
+            }
         }
     }
-    if cmds.is_empty() { None } else { serde_json::to_string(&cmds).ok() }
+    if cmds.is_empty() {
+        None
+    } else {
+        serde_json::to_string(&cmds).ok()
+    }
 }
 
 pub async fn handle_botfather_message(
@@ -1189,7 +1591,10 @@ pub async fn handle_botfather_message(
     }
     if lower == "/start" || lower == "/help" {
         let _ = state.db.clear_botfather_session(uid);
-        return (build_botfather_welcome_text(), build_botfather_welcome_keyboard());
+        return (
+            build_botfather_welcome_text(),
+            build_botfather_welcome_keyboard(),
+        );
     }
     if lower.starts_with("/aibuild") {
         let _ = state.db.clear_botfather_session(uid);
@@ -1198,12 +1603,16 @@ pub async fn handle_botfather_message(
             return ("请直接告诉我你想创建什么！例如：`/aibuild 帮我创建一个咖啡店点单助手机器人和点单小程序，支持美式和拿铁下单并总结订单`".to_string(), Vec::new(),);
         }
         return match execute_nl_create(state, sender_id, prompt) {
-            Ok((bot, app)) => { format_nl_created_reply(&bot, &app, state.config.normalized_public_base_url()) }
+            Ok((bot, app)) => {
+                format_nl_created_reply(&bot, &app, state.config.normalized_public_base_url())
+            }
             Err(err) => (format!("❌ AI 创建失败: {}", err), Vec::new()),
         };
     }
     if lower == "/newbot" {
-        let _ = state.db.upsert_botfather_session(uid, cid, "awaiting_bot_name", "{}");
+        let _ = state
+            .db
+            .upsert_botfather_session(uid, cid, "awaiting_bot_name", "{}");
         return (
             "Alright, a new bot. How are we going to call it? Please choose a display name for your bot.\n\n好！我们要创建一个新机器人。请发送它的**显示名称**（例如：`Coffee Helper` 或 `咖啡点单助手`）。".to_string(),
             Vec::new(),
@@ -1217,7 +1626,9 @@ pub async fn handle_botfather_message(
                 build_botfather_welcome_keyboard(),
             );
         }
-        let _ = state.db.upsert_botfather_session(uid, cid, "awaiting_app_bot", "{}");
+        let _ = state
+            .db
+            .upsert_botfather_session(uid, cid, "awaiting_app_bot", "{}");
         return (
             "请选择或发送要挂载 Mini App 的机器人 `@username`：".to_string(),
             format_bot_pick_keyboard("newapp_for", &bots),
@@ -1228,7 +1639,8 @@ pub async fn handle_botfather_message(
         let bots = state.db.list_bots_by_owner(uid).unwrap_or_default();
         if bots.is_empty() {
             return (
-                "你名下还没有机器人。点击下方按钮发送 `/newbot` 创建，或直接输入自然语言一键生成！".to_string(),
+                "你名下还没有机器人。点击下方按钮发送 `/newbot` 创建，或直接输入自然语言一键生成！"
+                    .to_string(),
                 build_botfather_welcome_keyboard(),
             );
         }
@@ -1244,7 +1656,8 @@ pub async fn handle_botfather_message(
             text: "🤖 新建机器人".to_string(),
             callback_data: Some("bf:/newbot".to_string()),
             url: None,
-            web_app_url: None,..Default::default()
+            web_app_url: None,
+            ..Default::default()
         }]);
         return (lines.join("\n"), kb);
     }
@@ -1262,20 +1675,30 @@ pub async fn handle_botfather_message(
         let base = state.config.normalized_public_base_url();
         for a in &apps {
             let link = format_miniapp_public_link(base, &a.bot_username, &a.short_name);
-            lines.push(format!("• {} **{}** (`{}`) — 安装数 {}", a.icon_emoji, a.title, link, a.install_count));
+            lines.push(format!(
+                "• {} **{}** (`{}`) — 安装数 {}",
+                a.icon_emoji, a.title, link, a.install_count
+            ));
             kb.push(vec![
                 InlineKeyboardButton {
                     text: format!("{} 启动 {}", a.icon_emoji, a.title),
                     callback_data: None,
                     url: None,
-                    web_app_url: Some(format!("gpui-miniapp://{}/{}", a.bot_username, a.short_name)),
+                    web_app_url: Some(format!(
+                        "gpui-miniapp://{}/{}",
+                        a.bot_username, a.short_name
+                    )),
                     ..Default::default()
                 },
                 InlineKeyboardButton {
                     text: "🗑️ 删除".to_string(),
-                    callback_data: Some(format!("bf:deleteapp:{}:{}", a.bot_username, a.short_name)),
+                    callback_data: Some(format!(
+                        "bf:deleteapp:{}:{}",
+                        a.bot_username, a.short_name
+                    )),
                     url: None,
-                    web_app_url: None,..Default::default()
+                    web_app_url: None,
+                    ..Default::default()
                 },
             ]);
         }
@@ -1283,15 +1706,24 @@ pub async fn handle_botfather_message(
     }
 
     let cmd_action = match lower.as_str() {
-        "/token" => Some(("token", "选择要查看 API Token 的机器人，或发送 `@bot_username`：")),
+        "/token" => Some((
+            "token",
+            "选择要查看 API Token 的机器人，或发送 `@bot_username`：",
+        )),
         "/revoke" => Some(("revoke", "选择要重置（Revoke）Token 的机器人：")),
         "/setname" => Some(("setname", "选择要修改名称的机器人：")),
         "/setdescription" => Some(("setdescription", "选择要修改描述（Description）的机器人：")),
         "/setabouttext" => Some(("setabouttext", "选择要修改 About 资料的机器人：")),
         "/setcommands" => Some(("setcommands", "选择要设置斜杠命令的机器人：")),
         "/setmenubutton" => Some(("setmenubutton", "选择要配置 Menu Button 的机器人：")),
-        "/setprivacypolicy" => Some(("setprivacypolicy", "选择要设置 Privacy Policy URL 的机器人：")),
-        "/setprivacy" => Some(("setprivacy", "选择要切换群聊隐私模式（Privacy Mode）的机器人：")),
+        "/setprivacypolicy" => Some((
+            "setprivacypolicy",
+            "选择要设置 Privacy Policy URL 的机器人：",
+        )),
+        "/setprivacy" => Some((
+            "setprivacy",
+            "选择要切换群聊隐私模式（Privacy Mode）的机器人：",
+        )),
         "/setmainapp" => Some(("setmainapp", "选择要配置 Main Mini App 的机器人：")),
         "/setinline" => Some(("setinline", "选择要切换 Inline 模式的机器人：")),
         "/setavatar" => Some(("setavatar", "选择要配置 Grok 动态角色头像的机器人：")),
@@ -1301,25 +1733,48 @@ pub async fn handle_botfather_message(
     if let Some((act, prompt_msg)) = cmd_action {
         let bots = state.db.list_bots_by_owner(uid).unwrap_or_default();
         if bots.is_empty() {
-            return ("你还没有创建的机器人，请先发送 `/newbot` 创建一个机器人。".to_string(), build_botfather_welcome_keyboard(),);
+            return (
+                "你还没有创建的机器人，请先发送 `/newbot` 创建一个机器人。".to_string(),
+                build_botfather_welcome_keyboard(),
+            );
         }
         let state_str = format!("awaiting_target_bot_for:{act}");
-        let _ = state.db.upsert_botfather_session(uid, cid, &state_str, "{}");
-        return (prompt_msg.to_string(), format_bot_pick_keyboard(&format!("pick:{act}"), &bots));
+        let _ = state
+            .db
+            .upsert_botfather_session(uid, cid, &state_str, "{}");
+        return (
+            prompt_msg.to_string(),
+            format_bot_pick_keyboard(&format!("pick:{act}"), &bots),
+        );
     }
     if lower == "/deleteapp" {
         let apps = state.db.list_mini_apps_by_owner(uid).unwrap_or_default();
-        if apps.is_empty() { return ("你名下还没有可删除的小程序。".to_string(), Vec::new()); }
-        let _ = state.db.upsert_botfather_session(uid, cid, "awaiting_delete_app", "{}");
-        let kb: Vec<Vec<InlineKeyboardButton>> = apps.iter().take(8).map(|a| {
+        if apps.is_empty() {
+            return ("你名下还没有可删除的小程序。".to_string(), Vec::new());
+        }
+        let _ = state
+            .db
+            .upsert_botfather_session(uid, cid, "awaiting_delete_app", "{}");
+        let kb: Vec<Vec<InlineKeyboardButton>> = apps
+            .iter()
+            .take(8)
+            .map(|a| {
                 vec![InlineKeyboardButton {
                     text: format!("🗑️ 删除 {} ({}/{})", a.title, a.bot_username, a.short_name),
-                    callback_data: Some(format!("bf:deleteapp:{}:{}", a.bot_username, a.short_name)),
+                    callback_data: Some(format!(
+                        "bf:deleteapp:{}:{}",
+                        a.bot_username, a.short_name
+                    )),
                     url: None,
-                    web_app_url: None,..Default::default()
+                    web_app_url: None,
+                    ..Default::default()
                 }]
-            }).collect();
-        return ("点击按钮或发送 `<bot_username>/<short_name>` 来删除指定小程序：".to_string(), kb);
+            })
+            .collect();
+        return (
+            "点击按钮或发送 `<bot_username>/<short_name>` 来删除指定小程序：".to_string(),
+            kb,
+        );
     }
 
     if let Ok(Some(sess)) = state.db.get_botfather_session(uid) {
@@ -1328,11 +1783,20 @@ pub async fn handle_botfather_message(
         match sess.state.as_str() {
             "awaiting_bot_name" => {
                 if text.starts_with('/') {
-                    return ("名称不能以 `/` 开头。请输入机器人显示名称，或发送 `/cancel` 取消。".to_string(), Vec::new(),);
+                    return (
+                        "名称不能以 `/` 开头。请输入机器人显示名称，或发送 `/cancel` 取消。"
+                            .to_string(),
+                        Vec::new(),
+                    );
                 }
                 draft.insert("display_name".into(), json!(text));
                 let draft_str = Value::Object(draft).to_string();
-                let _ = state.db.upsert_botfather_session(uid, cid, "awaiting_bot_username", &draft_str);
+                let _ = state.db.upsert_botfather_session(
+                    uid,
+                    cid,
+                    "awaiting_bot_username",
+                    &draft_str,
+                );
                 return (
                     "Good. Now let's choose a username for your bot. It must end in `bot`. Like this, for example: `TetrisBot` or `tetris_bot`.\n\n现在请发送机器人的 **username**（5-32位字母/数字/下划线，必须以 `bot` 结尾）：".to_string(),
                     Vec::new(),
@@ -1341,9 +1805,17 @@ pub async fn handle_botfather_message(
             "awaiting_bot_username" => {
                 let candidate = match validate_bot_username(text) {
                     Ok(valid) => valid,
-                    Err(reason) => { return (format!("❌ {} Try again or send `/cancel`.", reason), Vec::new()); }
+                    Err(reason) => {
+                        return (
+                            format!("❌ {} Try again or send `/cancel`.", reason),
+                            Vec::new(),
+                        );
+                    }
                 };
-                let display_name = draft.get("display_name").and_then(|v| v.as_str()).unwrap_or(&candidate)
+                let display_name = draft
+                    .get("display_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&candidate)
                     .to_string();
                 return match state.db.create_registered_bot_with_options(
                     uid,
@@ -1378,33 +1850,51 @@ pub async fn handle_botfather_message(
                                     text: format!("💬 立即打开 @{}", bot.username),
                                     callback_data: Some(format!("bf:open_bot:{}", bot.username)),
                                     url: None,
-                                    web_app_url: None,..Default::default()
+                                    web_app_url: None,
+                                    ..Default::default()
                                 },
                                 InlineKeyboardButton {
                                     text: "🧩 创建小程序 (/newapp)".to_string(),
                                     callback_data: Some(format!("bf:newapp_for:{}", bot.username)),
                                     url: None,
-                                    web_app_url: None,..Default::default()
+                                    web_app_url: None,
+                                    ..Default::default()
                                 },
                             ],
                             vec![InlineKeyboardButton {
                                 text: "🎨 动态角色头像 (Grok Avatar)".into(),
                                 callback_data: Some(format!("bf:avatar_menu:{}", bot.username)),
                                 url: None,
-                                web_app_url: None,..Default::default()
+                                web_app_url: None,
+                                ..Default::default()
                             }],
                         ];
                         (reply, kb)
                     }
-                    Err(e) => (format!("❌ {} 请换一个 username 再试一次，或发送 `/cancel` 取消。", e), Vec::new(),),
+                    Err(e) => (
+                        format!(
+                            "❌ {} 请换一个 username 再试一次，或发送 `/cancel` 取消。",
+                            e
+                        ),
+                        Vec::new(),
+                    ),
                 };
             }
             "awaiting_app_bot" => {
                 let slug = normalize_bot_slug(text);
                 let Some(bot) = state.db.get_bot_by_username(&slug).ok().flatten() else {
-                    return (format!("找不到机器人 `@{}`，请检查拼写或发送 `/cancel`。", slug), Vec::new(),);
+                    return (
+                        format!("找不到机器人 `@{}`，请检查拼写或发送 `/cancel`。", slug),
+                        Vec::new(),
+                    );
                 };
-                if bot.owner_user_id != uid { return ("请选择你名下创建的机器人（不能修改其他人的或官方内置机器人）。".to_string(), Vec::new(),); }
+                if bot.owner_user_id != uid {
+                    return (
+                        "请选择你名下创建的机器人（不能修改其他人的或官方内置机器人）。"
+                            .to_string(),
+                        Vec::new(),
+                    );
+                }
                 draft.insert("bot_user_id".into(), json!(bot.bot_user_id));
                 draft.insert("bot_username".into(), json!(bot.username));
                 let _ = state.db.upsert_botfather_session(
@@ -1413,7 +1903,13 @@ pub async fn handle_botfather_message(
                     "awaiting_app_title",
                     &Value::Object(draft).to_string(),
                 );
-                return (format!("已选定机器人 `@{}`！请输入新 Mini App 的**标题**（Title，例如 `咖啡点单`）：", bot.username), Vec::new(),);
+                return (
+                    format!(
+                        "已选定机器人 `@{}`！请输入新 Mini App 的**标题**（Title，例如 `咖啡点单`）：",
+                        bot.username
+                    ),
+                    Vec::new(),
+                );
             }
             "awaiting_app_title" => {
                 draft.insert("title".into(), json!(text));
@@ -1423,7 +1919,10 @@ pub async fn handle_botfather_message(
                     "awaiting_app_description",
                     &Value::Object(draft).to_string(),
                 );
-                return ("请输入该小程序的一句话**功能简介**（Description）：".to_string(), Vec::new());
+                return (
+                    "请输入该小程序的一句话**功能简介**（Description）：".to_string(),
+                    Vec::new(),
+                );
             }
             "awaiting_app_description" => {
                 draft.insert("description".into(), json!(text));
@@ -1439,10 +1938,16 @@ pub async fn handle_botfather_message(
                 );
             }
             "awaiting_app_url" => {
-                let url_val = if matches!(lower.as_str(), "auto" | "default" | "默认" | "跳过" | "skip") {
+                let url_val = if matches!(
+                    lower.as_str(),
+                    "auto" | "default" | "默认" | "跳过" | "skip"
+                ) {
                     ""
                 } else {
-                    if !text.starts_with("http://") && !text.starts_with("https://") && !text.starts_with('/') {
+                    if !text.starts_with("http://")
+                        && !text.starts_with("https://")
+                        && !text.starts_with('/')
+                    {
                         return (
                             "Web App URL 必须以 `https://` 或 `http://` 开头（或发送 `auto` 使用托管页面）。请重新发送或 `/cancel`：".to_string(),
                             Vec::new(),
@@ -1466,23 +1971,50 @@ pub async fn handle_botfather_message(
                 );
             }
             "awaiting_app_short_name" => {
-                let bot_id = draft.get("bot_user_id").and_then(|v| v.as_i64()).unwrap_or(0);
-                let bot_un = draft.get("bot_username").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let title = draft.get("title").and_then(|v| v.as_str()).unwrap_or("Mini App").to_string();
-                let desc = draft.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let web_url_raw = draft.get("web_url").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let bot_id = draft
+                    .get("bot_user_id")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                let bot_un = draft
+                    .get("bot_username")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let title = draft
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Mini App")
+                    .to_string();
+                let desc = draft
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let web_url_raw = draft
+                    .get("web_url")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
                 let target_bot = state.db.get_bot_by_user_id(bot_id).ok().flatten();
                 let is_standard = target_bot.as_ref().is_some_and(|b| b.is_standard_bot);
-                let set_main = if target_bot.as_ref().is_some_and(|b| !b.has_main_app) { Some(true) } else { None };
+                let set_main = if target_bot.as_ref().is_some_and(|b| !b.has_main_app) {
+                    Some(true)
+                } else {
+                    None
+                };
                 let schema_str = if !web_url_raw.is_empty() {
                     serde_json::to_string(&MiniAppUiSchema {
                         title: title.clone(),
-                        subtitle: desc.clone(),..Default::default()
-                    }).unwrap_or_else(|_| "{}".into())
+                        subtitle: desc.clone(),
+                        ..Default::default()
+                    })
+                    .unwrap_or_else(|_| "{}".into())
                 } else {
                     let mut bp = synthesize_nl_blueprint(&format!("{} {}", title, desc));
                     bp.ui_schema.title = title.clone();
-                    if !desc.trim().is_empty() { bp.ui_schema.subtitle = desc.clone(); }
+                    if !desc.trim().is_empty() {
+                        bp.ui_schema.subtitle = desc.clone();
+                    }
                     serde_json::to_string(&bp.ui_schema).unwrap_or_else(|_| "{}".into())
                 };
                 return match state.db.create_or_upsert_mini_app_with_options(
@@ -1493,7 +2025,11 @@ pub async fn handle_botfather_message(
                     &desc,
                     "apps",
                     "🧩",
-                    if web_url_raw.is_empty() { None } else { Some(&web_url_raw) },
+                    if web_url_raw.is_empty() {
+                        None
+                    } else {
+                        Some(&web_url_raw)
+                    },
                     &schema_str,
                     true,
                     true,
@@ -1504,7 +2040,8 @@ pub async fn handle_botfather_message(
                     !is_standard,
                 ) {
                     Ok(app) => {
-                        if is_external_miniapp_url(&app.web_url, &app.bot_username, &app.short_name) {
+                        if is_external_miniapp_url(&app.web_url, &app.bot_username, &app.short_name)
+                        {
                             let _ = state.db.delete_mini_app_hosted_bundle(&app.app_id);
                         }
                         let _ = state.db.clear_botfather_session(uid);
@@ -1526,12 +2063,21 @@ pub async fn handle_botfather_message(
                             text: format!("{} 立即打开 {}", app.icon_emoji, app.title),
                             callback_data: None,
                             url: None,
-                            web_app_url: Some(format!("gpui-miniapp://{}/{}", app.bot_username, app.short_name)),
+                            web_app_url: Some(format!(
+                                "gpui-miniapp://{}/{}",
+                                app.bot_username, app.short_name
+                            )),
                             ..Default::default()
                         }]];
                         (reply, kb)
                     }
-                    Err(e) => (format!("❌ {} 请发送一个有效的 short_name（如 `order`），或发送 `/cancel` 取消。", e), Vec::new(),),
+                    Err(e) => (
+                        format!(
+                            "❌ {} 请发送一个有效的 short_name（如 `order`），或发送 `/cancel` 取消。",
+                            e
+                        ),
+                        Vec::new(),
+                    ),
                 };
             }
             "awaiting_delete_app" => {
@@ -1539,7 +2085,10 @@ pub async fn handle_botfather_message(
                     (normalize_bot_slug(b), s.trim().to_string())
                 } else {
                     let apps = state.db.list_mini_apps_by_owner(uid).unwrap_or_default();
-                    if let Some(found) = apps.into_iter().find(|a| a.short_name.eq_ignore_ascii_case(text)) {
+                    if let Some(found) = apps
+                        .into_iter()
+                        .find(|a| a.short_name.eq_ignore_ascii_case(text))
+                    {
                         (found.bot_username, found.short_name)
                     } else {
                         return ("请按 `BotUsername/short_name` 格式指定要删除的小程序，或发送 `/cancel`。".to_string(), Vec::new(),);
@@ -1568,27 +2117,45 @@ pub async fn handle_botfather_message(
             }
             s if s.starts_with("awaiting_value_for:") => {
                 let act = &s["awaiting_value_for:".len()..];
-                let bot_id = draft.get("bot_user_id").and_then(|v| v.as_i64()).unwrap_or(0);
+                let bot_id = draft
+                    .get("bot_user_id")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
                 let _ = state.db.clear_botfather_session(uid);
                 return match act {
                     "setname" => match state.db.update_bot_name(bot_id, text) {
                         Ok(b) => {
-                            let _ = provision_fabushi_bot_with_host(&state.db, &state.fabushi_bots, &b);
-                            (format!("✅ 已将 `@{}` 名称更新为 **{}**。", b.username, b.display_name), Vec::new())
+                            let _ =
+                                provision_fabushi_bot_with_host(&state.db, &state.fabushi_bots, &b);
+                            (
+                                format!(
+                                    "✅ 已将 `@{}` 名称更新为 **{}**。",
+                                    b.username, b.display_name
+                                ),
+                                Vec::new(),
+                            )
                         }
                         Err(e) => (format!("❌ {}", e), Vec::new()),
                     },
                     "setdescription" => match state.db.update_bot_description(bot_id, text) {
                         Ok(b) => {
-                            let _ = provision_fabushi_bot_with_host(&state.db, &state.fabushi_bots, &b);
-                            (format!("✅ 已更新 `@{}` 的 Description。", b.username), Vec::new())
+                            let _ =
+                                provision_fabushi_bot_with_host(&state.db, &state.fabushi_bots, &b);
+                            (
+                                format!("✅ 已更新 `@{}` 的 Description。", b.username),
+                                Vec::new(),
+                            )
                         }
                         Err(e) => (format!("❌ {}", e), Vec::new()),
                     },
                     "setabouttext" => match state.db.update_bot_about(bot_id, text) {
                         Ok(b) => {
-                            let _ = provision_fabushi_bot_with_host(&state.db, &state.fabushi_bots, &b);
-                            (format!("✅ 已更新 `@{}` 的 About 资料。", b.username), Vec::new())
+                            let _ =
+                                provision_fabushi_bot_with_host(&state.db, &state.fabushi_bots, &b);
+                            (
+                                format!("✅ 已更新 `@{}` 的 About 资料。", b.username),
+                                Vec::new(),
+                            )
                         }
                         Err(e) => (format!("❌ {}", e), Vec::new()),
                     },
@@ -1600,34 +2167,67 @@ pub async fn handle_botfather_message(
                             );
                         };
                         match state.db.update_bot_commands(bot_id, &cmds_json) {
-                            Ok(b) => (format!("✅ 已更新 `@{}` 的斜杠命令列表。", b.username), Vec::new()),
+                            Ok(b) => (
+                                format!("✅ 已更新 `@{}` 的斜杠命令列表。", b.username),
+                                Vec::new(),
+                            ),
                             Err(e) => (format!("❌ {}", e), Vec::new()),
                         }
                     }
                     "setmenubutton" => {
                         if matches!(lower.as_str(), "default" | "reset" | "none" | "关闭") {
-                            match state.db.update_bot_menu_button_typed(bot_id, "default", "", "") {
-                                Ok(b) => (format!("✅ 已将 `@{}` 的 Menu Button 重置为 `default`。", b.username), Vec::new()),
+                            match state
+                                .db
+                                .update_bot_menu_button_typed(bot_id, "default", "", "")
+                            {
+                                Ok(b) => (
+                                    format!(
+                                        "✅ 已将 `@{}` 的 Menu Button 重置为 `default`。",
+                                        b.username
+                                    ),
+                                    Vec::new(),
+                                ),
                                 Err(e) => (format!("❌ {}", e), Vec::new()),
                             }
                         } else if matches!(lower.as_str(), "commands" | "menu") {
-                            match state.db.update_bot_menu_button_typed(bot_id, "commands", "", "") {
-                                Ok(b) => (format!("✅ 已将 `@{}` 的 Menu Button 设置为 `commands`。", b.username), Vec::new()),
+                            match state
+                                .db
+                                .update_bot_menu_button_typed(bot_id, "commands", "", "")
+                            {
+                                Ok(b) => (
+                                    format!(
+                                        "✅ 已将 `@{}` 的 Menu Button 设置为 `commands`。",
+                                        b.username
+                                    ),
+                                    Vec::new(),
+                                ),
                                 Err(e) => (format!("❌ {}", e), Vec::new()),
                             }
                         } else {
                             let (btn_text, btn_url) = if let Some((t, u)) = text.split_once('|') {
                                 (t.trim().to_string(), u.trim().to_string())
-                            } else if text.starts_with("http://") || text.starts_with("https://") || text.starts_with('/') {
+                            } else if text.starts_with("http://")
+                                || text.starts_with("https://")
+                                || text.starts_with('/')
+                            {
                                 ("Open App".to_string(), text.to_string())
                             } else {
-                                let existing_url = state.db.list_mini_apps_for_bot(bot_id).ok().and_then(|apps| {
-                                        apps.into_iter().filter(|a| a.category != "__bot_inline_webapp__").last()
+                                let existing_url = state
+                                    .db
+                                    .list_mini_apps_for_bot(bot_id)
+                                    .ok()
+                                    .and_then(|apps| {
+                                        apps.into_iter()
+                                            .filter(|a| a.category != "__bot_inline_webapp__")
+                                            .last()
                                             .map(|a| a.web_url)
-                                    }).unwrap_or_default();
+                                    })
+                                    .unwrap_or_default();
                                 (text.to_string(), existing_url)
                             };
-                            match state.db.update_bot_menu_button_typed(bot_id, "web_app", &btn_text, &btn_url) {
+                            match state.db.update_bot_menu_button_typed(
+                                bot_id, "web_app", &btn_text, &btn_url,
+                            ) {
                                 Ok(b) => (
                                     format!(
                                         "✅ 已更新 `@{}` 的 Menu Button (`web_app`)：`{}` -> `{}`",
@@ -1647,7 +2247,10 @@ pub async fn handle_botfather_message(
                         };
                         match state.db.update_bot_privacy_policy(bot_id, url) {
                             Ok(b) => (
-                                format!("✅ 已更新 `@{}` 的 Privacy Policy URL：`{}`", b.username, b.privacy_policy_url),
+                                format!(
+                                    "✅ 已更新 `@{}` 的 Privacy Policy URL：`{}`",
+                                    b.username, b.privacy_policy_url
+                                ),
                                 Vec::new(),
                             ),
                             Err(e) => (format!("❌ {}", e), Vec::new()),
@@ -1656,15 +2259,26 @@ pub async fn handle_botfather_message(
                     "setmainapp" => {
                         if matches!(lower.as_str(), "none" | "clear" | "off" | "关闭") {
                             match state.db.update_bot_main_app(bot_id, false, "") {
-                                Ok(b) => (format!("✅ 已取消 `@{}` 的 Main Mini App。", b.username), Vec::new()),
+                                Ok(b) => (
+                                    format!("✅ 已取消 `@{}` 的 Main Mini App。", b.username),
+                                    Vec::new(),
+                                ),
                                 Err(e) => (format!("❌ {}", e), Vec::new()),
                             }
                         } else {
-                            let apps: Vec<_> = state.db.list_mini_apps_for_bot(bot_id).unwrap_or_default().into_iter()
-                                .filter(|a| a.category != "__bot_inline_webapp__").collect();
+                            let apps: Vec<_> = state
+                                .db
+                                .list_mini_apps_for_bot(bot_id)
+                                .unwrap_or_default()
+                                .into_iter()
+                                .filter(|a| a.category != "__bot_inline_webapp__")
+                                .collect();
                             if !apps.iter().any(|a| a.short_name == text) {
                                 return (
-                                    format!("❌ 未在该机器人名下找到 short_name 为 `{}` 的 Mini App。请先 `/newapp` 创建，或发送正确 short_name。", text),
+                                    format!(
+                                        "❌ 未在该机器人名下找到 short_name 为 `{}` 的 Mini App。请先 `/newapp` 创建，或发送正确 short_name。",
+                                        text
+                                    ),
                                     Vec::new(),
                                 );
                             }
@@ -1684,16 +2298,23 @@ pub async fn handle_botfather_message(
                             }
                         }
                     }
-                    _ => (build_botfather_welcome_text(), build_botfather_welcome_keyboard()),
+                    _ => (
+                        build_botfather_welcome_text(),
+                        build_botfather_welcome_keyboard(),
+                    ),
                 };
             }
-            _ => { let _ = state.db.clear_botfather_session(uid); }
+            _ => {
+                let _ = state.db.clear_botfather_session(uid);
+            }
         }
     }
 
     if should_trigger_nl_from_text(text) {
         return match execute_nl_create(state, sender_id, text) {
-            Ok((bot, app)) => { format_nl_created_reply(&bot, &app, state.config.normalized_public_base_url()) }
+            Ok((bot, app)) => {
+                format_nl_created_reply(&bot, &app, state.config.normalized_public_base_url())
+            }
             Err(e) => (format!("❌ 创建失败：{}", e), Vec::new()),
         };
     }
@@ -1708,10 +2329,15 @@ pub async fn handle_botfather_message(
         );
     }
 
-    (build_botfather_welcome_text(), build_botfather_welcome_keyboard())
+    (
+        build_botfather_welcome_text(),
+        build_botfather_welcome_keyboard(),
+    )
 }
 
-fn build_botfather_avatar_menu(bot: &BotRegistryRecord) -> (String, Vec<Vec<InlineKeyboardButton>>) {
+fn build_botfather_avatar_menu(
+    bot: &BotRegistryRecord,
+) -> (String, Vec<Vec<InlineKeyboardButton>>) {
     let agent_id = if bot.agent_id.trim().is_empty() {
         derive_safe_agent_id(None, &bot.username, bot.bot_user_id)
     } else {
@@ -1721,30 +2347,48 @@ fn build_botfather_avatar_menu(bot: &BotRegistryRecord) -> (String, Vec<Vec<Inli
     let current_color = normalize_fabushi_avatar_color(&bot.avatar_color, &agent_id);
 
     let text = [
-        format!("🎨 **配置 @{} ({}) 的 Grok 动态角色头像**", bot.username, bot.display_name),
+        format!(
+            "🎨 **配置 @{} ({}) 的 Grok 动态角色头像**",
+            bot.username, bot.display_name
+        ),
         format!("• 当前形状：`{}`", current_shape),
         format!("• 当前配色：`{}`", current_color),
         String::new(),
-        "点击下方按钮即时切换形状（8种动态几何体 + `classic` 字母头像）或 11 种 Grok 配色：".to_string(),
-    ].join("\n");
+        "点击下方按钮即时切换形状（8种动态几何体 + `classic` 字母头像）或 11 种 Grok 配色："
+            .to_string(),
+    ]
+    .join("\n");
 
     let mut kb = Vec::new();
-    let all_shapes: Vec<&str> = GROK_AVATAR_SHAPES.iter().copied()
-        .chain(std::iter::once(CLASSIC_INITIALS_AVATAR_SHAPE)).collect();
+    let all_shapes: Vec<&str> = GROK_AVATAR_SHAPES
+        .iter()
+        .copied()
+        .chain(std::iter::once(CLASSIC_INITIALS_AVATAR_SHAPE))
+        .collect();
     for chunk in all_shapes.chunks(3) {
-        let row = chunk.iter().map(|&shape| {
-                let label = if current_shape == shape { format!("✓ {shape}") } else { shape.to_string() };
+        let row = chunk
+            .iter()
+            .map(|&shape| {
+                let label = if current_shape == shape {
+                    format!("✓ {shape}")
+                } else {
+                    shape.to_string()
+                };
                 InlineKeyboardButton {
                     text: label,
                     callback_data: Some(format!("bf:set_shape:{}:{}", bot.username, shape)),
                     url: None,
-                    web_app_url: None,..Default::default()
+                    web_app_url: None,
+                    ..Default::default()
                 }
-            }).collect();
+            })
+            .collect();
         kb.push(row);
     }
     for chunk in GROK_AVATAR_COLOR_IDS.chunks(4) {
-        let row = chunk.iter().map(|&color| {
+        let row = chunk
+            .iter()
+            .map(|&color| {
                 let label = if current_color.eq_ignore_ascii_case(color) {
                     format!("✓ {color}")
                 } else {
@@ -1754,16 +2398,19 @@ fn build_botfather_avatar_menu(bot: &BotRegistryRecord) -> (String, Vec<Vec<Inli
                     text: label,
                     callback_data: Some(format!("bf:set_color:{}:{}", bot.username, color)),
                     url: None,
-                    web_app_url: None,..Default::default()
+                    web_app_url: None,
+                    ..Default::default()
                 }
-            }).collect();
+            })
+            .collect();
         kb.push(row);
     }
     kb.push(vec![InlineKeyboardButton {
         text: format!("💬 打开 @{} 对话", bot.username),
         callback_data: Some(format!("bf:open_bot:{}", bot.username)),
         url: None,
-        web_app_url: None,..Default::default()
+        web_app_url: None,
+        ..Default::default()
     }]);
 
     (text, kb)
@@ -1782,14 +2429,16 @@ fn apply_botfather_avatar_update(
         return PeerBotActionResult {
             ok: false,
             companion_chat_id: Some(chat_id.0),
-            toast: Some(format!("未找到机器人 @{}", clean)),..Default::default()
+            toast: Some(format!("未找到机器人 @{}", clean)),
+            ..Default::default()
         };
     };
     if bot.owner_user_id != uid {
         return PeerBotActionResult {
             ok: false,
             companion_chat_id: Some(chat_id.0),
-            toast: Some("仅机器人创建者可修改头像".into()),..Default::default()
+            toast: Some("仅机器人创建者可修改头像".into()),
+            ..Default::default()
         };
     }
 
@@ -1812,7 +2461,8 @@ fn apply_botfather_avatar_update(
             return PeerBotActionResult {
                 ok: false,
                 companion_chat_id: Some(chat_id.0),
-                toast: Some(format!("头像更新失败: {e}")),..Default::default()
+                toast: Some(format!("头像更新失败: {e}")),
+                ..Default::default()
             };
         }
     };
@@ -1822,7 +2472,8 @@ fn apply_botfather_avatar_update(
         updated.bot_user_id,
         FabushiBotPatch {
             avatar_shape: avatar_shape.map(|_| updated.avatar_shape.clone()),
-            avatar_color: avatar_color.map(|_| updated.avatar_color.clone()),..Default::default()
+            avatar_color: avatar_color.map(|_| updated.avatar_color.clone()),
+            ..Default::default()
         },
     );
 
@@ -1831,7 +2482,14 @@ fn apply_botfather_avatar_update(
         "✅ 已更新 `@{}` 动态角色头像：`{}` · `{}`\n\n{}",
         updated.username, updated.avatar_shape, updated.avatar_color, reply
     );
-    let mid = send_bot_chat_reply(state, chat_id, UserId(BOTFATHER_USER_ID), &full_reply, kb.clone(),).map(|m| m.0)
+    let mid = send_bot_chat_reply(
+        state,
+        chat_id,
+        UserId(BOTFATHER_USER_ID),
+        &full_reply,
+        kb.clone(),
+    )
+    .map(|m| m.0)
     .ok();
 
     PeerBotActionResult {
@@ -1840,9 +2498,13 @@ fn apply_botfather_avatar_update(
         companion_chat_id: Some(chat_id.0),
         system_message: Some(full_reply.clone()),
         reply_message_id: mid,
-        toast: Some(format!("已更新 @{} 头像: {} / {}", updated.username, updated.avatar_shape, updated.avatar_color)),
+        toast: Some(format!(
+            "已更新 @{} 头像: {} / {}",
+            updated.username, updated.avatar_shape, updated.avatar_color
+        )),
         updated_text: Some(full_reply),
-        inline_keyboard: Some(kb),..Default::default()
+        inline_keyboard: Some(kb),
+        ..Default::default()
     }
 }
 
@@ -1855,14 +2517,28 @@ fn handle_botfather_pick_bot_for_action(
 ) -> (String, Vec<Vec<InlineKeyboardButton>>) {
     let clean = normalize_bot_slug(bot_slug);
     let Some(bot) = state.db.get_bot_by_username(&clean).ok().flatten() else {
-        return (format!("未找到机器人 `@{}`，请重新输入或发送 `/cancel`。", clean), Vec::new(),);
+        return (
+            format!("未找到机器人 `@{}`，请重新输入或发送 `/cancel`。", clean),
+            Vec::new(),
+        );
     };
-    if bot.owner_user_id != uid { return ("Permission denied: 你只能管理自己创建的机器人。".to_string(), Vec::new()); }
+    if bot.owner_user_id != uid {
+        return (
+            "Permission denied: 你只能管理自己创建的机器人。".to_string(),
+            Vec::new(),
+        );
+    }
 
     match action {
         "token" => {
             let _ = state.db.clear_botfather_session(uid);
-            (format!("🔑 `@{}` 的 Bot API Token：\n`{}`", bot.username, bot.bot_token), Vec::new(),)
+            (
+                format!(
+                    "🔑 `@{}` 的 Bot API Token：\n`{}`",
+                    bot.username, bot.bot_token
+                ),
+                Vec::new(),
+            )
         }
         "revoke" => {
             let _ = state.db.clear_botfather_session(uid);
@@ -1887,7 +2563,11 @@ fn handle_botfather_pick_bot_for_action(
                     format!(
                         "✅ `@{}` Inline 模式已切换为：**{}**",
                         updated.username,
-                        if updated.is_inline { "已开启" } else { "已关闭" }
+                        if updated.is_inline {
+                            "已开启"
+                        } else {
+                            "已关闭"
+                        }
                     ),
                     Vec::new(),
                 ),
@@ -1896,7 +2576,9 @@ fn handle_botfather_pick_bot_for_action(
         }
         "setprivacy" => {
             let _ = state.db.clear_botfather_session(uid);
-            match state.db.update_bot_privacy(bot.bot_user_id, !bot.can_read_all_group_messages)
+            match state
+                .db
+                .update_bot_privacy(bot.bot_user_id, !bot.can_read_all_group_messages)
             {
                 Ok(updated) => (
                     format!(
@@ -1913,7 +2595,13 @@ fn handle_botfather_pick_bot_for_action(
             match state.db.delete_registered_bot(bot.bot_user_id, uid) {
                 Ok(true) => {
                     state.bot_event_hub.disconnect_bot_ws(bot.bot_user_id);
-                    (format!("🗑️ 已删除机器人 `@{}` 及其关联小程序与伴生对话。", bot.username), Vec::new())
+                    (
+                        format!(
+                            "🗑️ 已删除机器人 `@{}` 及其关联小程序与伴生对话。",
+                            bot.username
+                        ),
+                        Vec::new(),
+                    )
                 }
                 Ok(false) => ("未找到机器人。".to_string(), Vec::new()),
                 Err(e) => (format!("❌ {}", e), Vec::new()),
@@ -1921,20 +2609,25 @@ fn handle_botfather_pick_bot_for_action(
         }
         "manage_bot" => {
             let _ = state.db.clear_botfather_session(uid);
-            let apps = state.db.list_mini_apps_for_bot(bot.bot_user_id).unwrap_or_default();
+            let apps = state
+                .db
+                .list_mini_apps_for_bot(bot.bot_user_id)
+                .unwrap_or_default();
             let mut kb = vec![
                 vec![
                     InlineKeyboardButton {
                         text: "🔑 Token".into(),
                         callback_data: Some(format!("bf:pick:token:{}", bot.username)),
                         url: None,
-                        web_app_url: None,..Default::default()
+                        web_app_url: None,
+                        ..Default::default()
                     },
                     InlineKeyboardButton {
                         text: "♻️ 重置 Token".into(),
                         callback_data: Some(format!("bf:pick:revoke:{}", bot.username)),
                         url: None,
-                        web_app_url: None,..Default::default()
+                        web_app_url: None,
+                        ..Default::default()
                     },
                 ],
                 vec![
@@ -1942,13 +2635,15 @@ fn handle_botfather_pick_bot_for_action(
                         text: "💬 打开对话".into(),
                         callback_data: Some(format!("bf:open_bot:{}", bot.username)),
                         url: None,
-                        web_app_url: None,..Default::default()
+                        web_app_url: None,
+                        ..Default::default()
                     },
                     InlineKeyboardButton {
                         text: "🧩 新建小程序".into(),
                         callback_data: Some(format!("bf:newapp_for:{}", bot.username)),
                         url: None,
-                        web_app_url: None,..Default::default()
+                        web_app_url: None,
+                        ..Default::default()
                     },
                 ],
                 vec![
@@ -1956,19 +2651,29 @@ fn handle_botfather_pick_bot_for_action(
                         text: format!("⚡ Inline: {}", if bot.is_inline { "ON" } else { "OFF" }),
                         callback_data: Some(format!("bf:pick:setinline:{}", bot.username)),
                         url: None,
-                        web_app_url: None,..Default::default()
+                        web_app_url: None,
+                        ..Default::default()
                     },
                     InlineKeyboardButton {
-                        text: format!("🔒 群隐私: {}", if bot.can_read_all_group_messages { "读取全部" } else { "隐私开启" }),
+                        text: format!(
+                            "🔒 群隐私: {}",
+                            if bot.can_read_all_group_messages {
+                                "读取全部"
+                            } else {
+                                "隐私开启"
+                            }
+                        ),
                         callback_data: Some(format!("bf:pick:setprivacy:{}", bot.username)),
                         url: None,
-                        web_app_url: None,..Default::default()
+                        web_app_url: None,
+                        ..Default::default()
                     },
                     InlineKeyboardButton {
                         text: "🗑️ 删除".into(),
                         callback_data: Some(format!("bf:pick:deletebot:{}", bot.username)),
                         url: None,
-                        web_app_url: None,..Default::default()
+                        web_app_url: None,
+                        ..Default::default()
                     },
                 ],
             ];
@@ -1977,7 +2682,10 @@ fn handle_botfather_pick_bot_for_action(
                     text: format!("{} 启动小程序 {}", first_app.icon_emoji, first_app.title),
                     callback_data: None,
                     url: None,
-                    web_app_url: Some(format!("gpui-miniapp://{}/{}", first_app.bot_username, first_app.short_name)),
+                    web_app_url: Some(format!(
+                        "gpui-miniapp://{}/{}",
+                        first_app.bot_username, first_app.short_name
+                    )),
                     ..Default::default()
                 }]);
             }
@@ -1993,18 +2701,21 @@ fn handle_botfather_pick_bot_for_action(
                 kb,
             )
         }
-        "setname"
-        | "setdescription"
-        | "setabouttext"
-        | "setcommands"
-        | "setmenubutton"
-        | "setprivacypolicy"
-        | "setmainapp" => {
-            let draft = json!({ "bot_user_id": bot.bot_user_id, "username": bot.username }).to_string();
-            let _ = state.db.upsert_botfather_session(uid, cid, &format!("awaiting_value_for:{action}"), &draft);
+        "setname" | "setdescription" | "setabouttext" | "setcommands" | "setmenubutton"
+        | "setprivacypolicy" | "setmainapp" => {
+            let draft =
+                json!({ "bot_user_id": bot.bot_user_id, "username": bot.username }).to_string();
+            let _ = state.db.upsert_botfather_session(
+                uid,
+                cid,
+                &format!("awaiting_value_for:{action}"),
+                &draft,
+            );
             let prompt = match action {
                 "setname" => format!("请发送 `@{}` 的新**显示名称**：", bot.username),
-                "setdescription" => format!("请发送 `@{}` 的新**简介（Description）**：", bot.username),
+                "setdescription" => {
+                    format!("请发送 `@{}` 的新**简介（Description）**：", bot.username)
+                }
                 "setabouttext" => format!("请发送 `@{}` 的新 **About 资料**：", bot.username),
                 "setcommands" => format!(
                     "请发送 `@{}` 的命令列表，每行一条 `command - description`（例如：\n`start - 开始使用`\n`app - 打开小程序`）：",
@@ -2018,7 +2729,10 @@ fn handle_botfather_pick_bot_for_action(
                     "请发送要设为 `@{}` **Main Mini App** 的 `short_name`（或发送 `none` 取消）：",
                     bot.username
                 ),
-                _ => format!("请发送 `@{}` 的 Menu Button 配置（格式 `按钮文案 | URL`，或发送 `default` / `commands`）：", bot.username),
+                _ => format!(
+                    "请发送 `@{}` 的 Menu Button 配置（格式 `按钮文案 | URL`，或发送 `default` / `commands`）：",
+                    bot.username
+                ),
             };
             (prompt, Vec::new())
         }
@@ -2026,7 +2740,10 @@ fn handle_botfather_pick_bot_for_action(
             let _ = state.db.clear_botfather_session(uid);
             build_botfather_avatar_menu(&bot)
         }
-        _ => (build_botfather_welcome_text(), build_botfather_welcome_keyboard()),
+        _ => (
+            build_botfather_welcome_text(),
+            build_botfather_welcome_keyboard(),
+        ),
     }
 }
 
@@ -2041,58 +2758,85 @@ pub async fn handle_botfather_callback(
 
     if data == "bf:nl_guide" {
         let reply = "✨ 请直接向我发送一句自然语言描述！\n例如：\n• `帮我创建一个咖啡店点单助手机器人和点单小程序，支持美式和拿铁下单并总结订单`\n• `做一个每日待办与习惯打卡机器人和小程序`";
-        let mid = send_bot_chat_reply(state, chat_id, UserId(BOTFATHER_USER_ID), reply, Vec::new()).map(|m| m.0).ok();
+        let mid = send_bot_chat_reply(state, chat_id, UserId(BOTFATHER_USER_ID), reply, Vec::new())
+            .map(|m| m.0)
+            .ok();
         return PeerBotActionResult {
             ok: true,
             companion_chat_id: Some(cid),
             system_message: Some(reply.to_string()),
             reply_message_id: mid,
-            toast: Some("发送自然语言即可一键生成".into()),..Default::default()
+            toast: Some("发送自然语言即可一键生成".into()),
+            ..Default::default()
         };
     }
 
     if let Some(username) = data.strip_prefix("bf:open_bot:") {
         if let Ok(Some(bot)) = state.db.get_bot_by_username(username) {
-            if let Ok((dm_cid, _)) =
-                ensure_companion_bot_dm_with_welcome(state, sender_id, UserId(bot.bot_user_id as u64))
-            {
+            if let Ok((dm_cid, _)) = ensure_companion_bot_dm_with_welcome(
+                state,
+                sender_id,
+                UserId(bot.bot_user_id as u64),
+            ) {
                 return PeerBotActionResult {
                     ok: true,
                     companion_bot: Some(bot_record_to_entry_for_viewer(state, &bot, uid)),
                     companion_chat_id: Some(dm_cid.0),
-                    toast: Some(format!("已打开 @{} 对话", bot.username)),..Default::default()
+                    toast: Some(format!("已打开 @{} 对话", bot.username)),
+                    ..Default::default()
                 };
             }
         }
-        return PeerBotActionResult { ok: false, toast: Some("未找到该机器人".into()),..Default::default() };
+        return PeerBotActionResult {
+            ok: false,
+            toast: Some("未找到该机器人".into()),
+            ..Default::default()
+        };
     }
 
     if let Some(username) = data.strip_prefix("bf:newapp_for:") {
         if let Ok(Some(bot)) = state.db.get_bot_by_username(username) {
             if bot.owner_user_id == uid {
-                let draft = json!({ "bot_user_id": bot.bot_user_id, "bot_username": bot.username }).to_string();
-                let _ = state.db.upsert_botfather_session(uid, cid, "awaiting_app_title", &draft);
-                let prompt = format!("已选择机器人 `@{}`！请输入新 Mini App 的**标题**（Title）：", bot.username);
-                let mid = send_bot_chat_reply(state, chat_id, UserId(BOTFATHER_USER_ID), &prompt, Vec::new())
-                    .map(|m| m.0).ok();
+                let draft = json!({ "bot_user_id": bot.bot_user_id, "bot_username": bot.username })
+                    .to_string();
+                let _ = state
+                    .db
+                    .upsert_botfather_session(uid, cid, "awaiting_app_title", &draft);
+                let prompt = format!(
+                    "已选择机器人 `@{}`！请输入新 Mini App 的**标题**（Title）：",
+                    bot.username
+                );
+                let mid = send_bot_chat_reply(
+                    state,
+                    chat_id,
+                    UserId(BOTFATHER_USER_ID),
+                    &prompt,
+                    Vec::new(),
+                )
+                .map(|m| m.0)
+                .ok();
                 return PeerBotActionResult {
                     ok: true,
                     companion_bot: Some(bot_record_to_entry(&bot)),
                     companion_chat_id: Some(cid),
                     system_message: Some(prompt),
                     reply_message_id: mid,
-                    toast: Some(format!("为 @{} 创建小程序", bot.username)),..Default::default()
+                    toast: Some(format!("为 @{} 创建小程序", bot.username)),
+                    ..Default::default()
                 };
             }
         }
         let (reply, kb) = handle_botfather_message(state, chat_id, sender_id, "/newapp").await;
-        let mid = send_bot_chat_reply(state, chat_id, UserId(BOTFATHER_USER_ID), &reply, kb).map(|m| m.0).ok();
+        let mid = send_bot_chat_reply(state, chat_id, UserId(BOTFATHER_USER_ID), &reply, kb)
+            .map(|m| m.0)
+            .ok();
         return PeerBotActionResult {
             ok: true,
             companion_chat_id: Some(cid),
             system_message: Some(reply),
             reply_message_id: mid,
-            toast: Some("已进入 /newapp 流程".into()),..Default::default()
+            toast: Some("已进入 /newapp 流程".into()),
+            ..Default::default()
         };
     }
 
@@ -2101,19 +2845,31 @@ pub async fn handle_botfather_callback(
             let reply = match state.db.delete_mini_app(bot_un, short, uid) {
                 Ok(true) => format!(
                     "🗑️ 已删除小程序 `{}`。",
-                    format_miniapp_public_link(state.config.normalized_public_base_url(), bot_un, short)
+                    format_miniapp_public_link(
+                        state.config.normalized_public_base_url(),
+                        bot_un,
+                        short
+                    )
                 ),
                 Ok(false) => "小程序不存在或已删除。".to_string(),
                 Err(e) => format!("❌ {}", e),
             };
-            let mid = send_bot_chat_reply(state, chat_id, UserId(BOTFATHER_USER_ID), &reply, Vec::new()).map(|m| m.0)
-                .ok();
+            let mid = send_bot_chat_reply(
+                state,
+                chat_id,
+                UserId(BOTFATHER_USER_ID),
+                &reply,
+                Vec::new(),
+            )
+            .map(|m| m.0)
+            .ok();
             return PeerBotActionResult {
                 ok: true,
                 companion_chat_id: Some(cid),
                 system_message: Some(reply.clone()),
                 reply_message_id: mid,
-                toast: Some(reply),..Default::default()
+                toast: Some(reply),
+                ..Default::default()
             };
         }
     }
@@ -2121,15 +2877,22 @@ pub async fn handle_botfather_callback(
     if let Some(rest) = data.strip_prefix("bf:pick:") {
         if let Some((act, bot_un)) = rest.split_once(':') {
             let (reply, kb) = handle_botfather_pick_bot_for_action(state, uid, cid, act, bot_un);
-            let kb_opt = if kb.is_empty() { None } else { Some(kb.clone()) };
-            let mid = send_bot_chat_reply(state, chat_id, UserId(BOTFATHER_USER_ID), &reply, kb).map(|m| m.0).ok();
+            let kb_opt = if kb.is_empty() {
+                None
+            } else {
+                Some(kb.clone())
+            };
+            let mid = send_bot_chat_reply(state, chat_id, UserId(BOTFATHER_USER_ID), &reply, kb)
+                .map(|m| m.0)
+                .ok();
             return PeerBotActionResult {
                 ok: true,
                 companion_chat_id: Some(cid),
                 system_message: Some(reply),
                 reply_message_id: mid,
                 toast: Some(format!("已选择 @{}", bot_un)),
-                inline_keyboard: kb_opt,..Default::default()
+                inline_keyboard: kb_opt,
+                ..Default::default()
             };
         }
     }
@@ -2141,11 +2904,19 @@ pub async fn handle_botfather_callback(
                 return PeerBotActionResult {
                     ok: false,
                     companion_chat_id: Some(cid),
-                    toast: Some("仅机器人创建者可配置头像".into()),..Default::default()
+                    toast: Some("仅机器人创建者可配置头像".into()),
+                    ..Default::default()
                 };
             }
             let (reply, kb) = build_botfather_avatar_menu(&bot);
-            let mid = send_bot_chat_reply(state, chat_id, UserId(BOTFATHER_USER_ID), &reply, kb.clone(),).map(|m| m.0)
+            let mid = send_bot_chat_reply(
+                state,
+                chat_id,
+                UserId(BOTFATHER_USER_ID),
+                &reply,
+                kb.clone(),
+            )
+            .map(|m| m.0)
             .ok();
             return PeerBotActionResult {
                 ok: true,
@@ -2155,13 +2926,15 @@ pub async fn handle_botfather_callback(
                 reply_message_id: mid,
                 toast: Some(format!("配置 @{} 动态头像", bot.username)),
                 updated_text: Some(reply),
-                inline_keyboard: Some(kb),..Default::default()
+                inline_keyboard: Some(kb),
+                ..Default::default()
             };
         }
         return PeerBotActionResult {
             ok: false,
             companion_chat_id: Some(cid),
-            toast: Some("未找到该机器人".into()),..Default::default()
+            toast: Some("未找到该机器人".into()),
+            ..Default::default()
         };
     }
 
@@ -2180,22 +2953,30 @@ pub async fn handle_botfather_callback(
     if let Some(cmd) = data.strip_prefix("bf:/") {
         let slash = format!("/{}", cmd);
         let (reply, kb) = handle_botfather_message(state, chat_id, sender_id, &slash).await;
-        let kb_opt = if kb.is_empty() { None } else { Some(kb.clone()) };
-        let mid = send_bot_chat_reply(state, chat_id, UserId(BOTFATHER_USER_ID), &reply, kb).map(|m| m.0).ok();
+        let kb_opt = if kb.is_empty() {
+            None
+        } else {
+            Some(kb.clone())
+        };
+        let mid = send_bot_chat_reply(state, chat_id, UserId(BOTFATHER_USER_ID), &reply, kb)
+            .map(|m| m.0)
+            .ok();
         return PeerBotActionResult {
             ok: true,
             companion_chat_id: Some(cid),
             system_message: Some(reply),
             reply_message_id: mid,
             toast: Some(format!("已执行 {}", slash)),
-            inline_keyboard: kb_opt,..Default::default()
+            inline_keyboard: kb_opt,
+            ..Default::default()
         };
     }
 
     PeerBotActionResult {
         ok: true,
         companion_chat_id: Some(cid),
-        toast: Some("BotFather 已处理".into()),..Default::default()
+        toast: Some("BotFather 已处理".into()),
+        ..Default::default()
     }
 }
 
@@ -2226,14 +3007,18 @@ pub fn send_bot_chat_reply_in_topic(
     );
     bot_msg.topic_id = topic_id;
     bot_msg.flags.is_out = false;
-    if !kb_rows.is_empty() { bot_msg.inline_keyboard = Some(kb_rows.clone()); }
+    if !kb_rows.is_empty() {
+        bot_msg.inline_keyboard = Some(kb_rows.clone());
+    }
     let pts_update = state.message_pipeline.process_incoming_message(bot_msg)?;
     let mut saved_id = MsgId(0);
     if let gpui_telegram_proto::sync::UpdateEvent::NewMessage(saved) = &pts_update.event {
         saved_id = saved.id;
         if !kb_rows.is_empty() {
             if let Ok(kb_json) = serde_json::to_string(&kb_rows) {
-                let _ = state.db.save_message_extras(chat_id, saved.id, Some(&kb_json), None);
+                let _ = state
+                    .db
+                    .save_message_extras(chat_id, saved.id, Some(&kb_json), None);
             }
         }
     }
@@ -2250,14 +3035,23 @@ pub fn ensure_companion_bot_dm_with_welcome(
     user_id: UserId,
     bot_user_id: UserId,
 ) -> gpui_telegram_core::error::Result<(ChatId, bool)> {
-    let (chat_id, created_chat) = state.db.ensure_companion_bot_chat_record(user_id, bot_user_id)?;
+    let (chat_id, created_chat) = state
+        .db
+        .ensure_companion_bot_chat_record(user_id, bot_user_id)?;
 
     state.gateway_hub.subscribe_chat(chat_id.0, user_id);
     state.gateway_hub.subscribe_chat(chat_id.0, bot_user_id);
 
-    let existing_msgs = state.db.list_messages_with_topic(chat_id, None, None, 1).unwrap_or_default();
+    let existing_msgs = state
+        .db
+        .list_messages_with_topic(chat_id, None, None, 1)
+        .unwrap_or_default();
     if existing_msgs.is_empty() {
-        let reg_opt = state.db.get_bot_by_user_id(bot_user_id.0 as i64).ok().flatten();
+        let reg_opt = state
+            .db
+            .get_bot_by_user_id(bot_user_id.0 as i64)
+            .ok()
+            .flatten();
         let is_standard = reg_opt.as_ref().is_some_and(|r| r.is_standard_bot);
         if !is_standard {
             if bot_user_id.0 == gpui_telegram_proto::CREATOR_STUDIO_BOT_USER_ID as u64 {
@@ -2271,12 +3065,18 @@ pub fn ensure_companion_bot_dm_with_welcome(
                 );
             } else {
                 let (welcome_text, kb) = if bot_user_id.0 == BOTFATHER_USER_ID {
-                    (build_botfather_welcome_text(), build_botfather_welcome_keyboard())
+                    (
+                        build_botfather_welcome_text(),
+                        build_botfather_welcome_keyboard(),
+                    )
                 } else if let Some(reg) = reg_opt {
                     if let Some(cfg) = reg.coding_agent_config() {
                         build_coding_agent_status_card_and_kb(state, &reg, &cfg)
                     } else {
-                        let apps = state.db.list_mini_apps_for_bot(bot_user_id.0 as i64).unwrap_or_default();
+                        let apps = state
+                            .db
+                            .list_mini_apps_for_bot(bot_user_id.0 as i64)
+                            .unwrap_or_default();
                         build_companion_bot_welcome_text_and_keyboard_with_base(
                             &reg.display_name,
                             &reg.username,
@@ -2287,8 +3087,14 @@ pub fn ensure_companion_bot_dm_with_welcome(
                     }
                 } else {
                     let user = state.db.get_user(bot_user_id).ok().flatten();
-                    let title = user.as_ref().map(|u| u.first_name.as_str()).unwrap_or("AI Assistant");
-                    let uname = user.as_ref().and_then(|u| u.username.as_deref()).unwrap_or("bot");
+                    let title = user
+                        .as_ref()
+                        .map(|u| u.first_name.as_str())
+                        .unwrap_or("AI Assistant");
+                    let uname = user
+                        .as_ref()
+                        .and_then(|u| u.username.as_deref())
+                        .unwrap_or("bot");
                     let bio = user.as_ref().and_then(|u| u.bio.as_deref()).unwrap_or("");
                     build_companion_bot_welcome_text_and_keyboard_with_base(
                         title,
@@ -2335,15 +3141,36 @@ pub(crate) fn apply_miniapp_state_patches_for_bot_user(
     apps: &[MiniAppRecord],
     patches: &[Value],
 ) {
-    if apps.is_empty() || patches.is_empty() { return; }
-    let latest_session = state.db.get_latest_mini_app_state_for_bot_user(uid, bot_user_id).ok().flatten();
-    let target_app = latest_session.as_ref().and_then(|s| apps.iter().find(|a| a.app_id == s.app_id))
+    if apps.is_empty() || patches.is_empty() {
+        return;
+    }
+    let latest_session = state
+        .db
+        .get_latest_mini_app_state_for_bot_user(uid, bot_user_id)
+        .ok()
+        .flatten();
+    let target_app = latest_session
+        .as_ref()
+        .and_then(|s| apps.iter().find(|a| a.app_id == s.app_id))
         .unwrap_or(&apps[0]);
-    let mut current_state = latest_session.as_ref().and_then(|s| serde_json::from_str::<Value>(&s.state_json).ok())
+    let mut current_state = latest_session
+        .as_ref()
+        .and_then(|s| serde_json::from_str::<Value>(&s.state_json).ok())
         .unwrap_or_else(|| json!({}));
-    if !current_state.is_object() { current_state = json!({}); }
-    for patch in patches { merge_json_patch(&mut current_state, patch); }
-    persist_session_state(state, latest_session.as_ref(), uid, target_app, companion_cid, &current_state);
+    if !current_state.is_object() {
+        current_state = json!({});
+    }
+    for patch in patches {
+        merge_json_patch(&mut current_state, patch);
+    }
+    persist_session_state(
+        state,
+        latest_session.as_ref(),
+        uid,
+        target_app,
+        companion_cid,
+        &current_state,
+    );
 }
 
 pub async fn handle_ai_bot_reply(
@@ -2352,7 +3179,9 @@ pub async fn handle_ai_bot_reply(
     sender_id: UserId,
     bot_user_id: UserId,
     text: &str,
-) { handle_ai_bot_reply_in_topic(state, chat_id, sender_id, bot_user_id, text, None).await; }
+) {
+    handle_ai_bot_reply_in_topic(state, chat_id, sender_id, bot_user_id, text, None).await;
+}
 
 pub async fn handle_ai_bot_reply_in_topic(
     state: &Arc<AppState>,
@@ -2361,7 +3190,18 @@ pub async fn handle_ai_bot_reply_in_topic(
     bot_user_id: UserId,
     text: &str,
     topic_id: Option<TopicId>,
-) { handle_ai_bot_reply_with_floor_fence(state, chat_id, sender_id, bot_user_id, text, topic_id, None).await; }
+) {
+    handle_ai_bot_reply_with_floor_fence(
+        state,
+        chat_id,
+        sender_id,
+        bot_user_id,
+        text,
+        topic_id,
+        None,
+    )
+    .await;
+}
 
 pub(crate) async fn handle_ai_bot_reply_with_floor_fence(
     state: &Arc<AppState>,
@@ -2372,7 +3212,16 @@ pub(crate) async fn handle_ai_bot_reply_with_floor_fence(
     topic_id: Option<TopicId>,
     floor_fence: Option<crate::routes::hermes::BotTurnFloorFence>,
 ) {
-    handle_ai_bot_reply_with_options(state, chat_id, sender_id, bot_user_id, text, topic_id, floor_fence, false)
+    handle_ai_bot_reply_with_options(
+        state,
+        chat_id,
+        sender_id,
+        bot_user_id,
+        text,
+        topic_id,
+        floor_fence,
+        false,
+    )
     .await;
 }
 
@@ -2388,7 +3237,9 @@ pub(crate) async fn handle_ai_bot_reply_with_options(
     is_explicitly_addressed: bool,
 ) {
     let _ = state.self_weak.set(Arc::downgrade(state));
-    if floor_fence.as_ref().is_some_and(|f| !f.is_active()) { return; }
+    if floor_fence.as_ref().is_some_and(|f| !f.is_active()) {
+        return;
+    }
     if bot_user_id.0 == BOTFATHER_USER_ID {
         let typing_guard =
             crate::routes::hermes::BotTypingGuard::start(Arc::clone(state), chat_id, bot_user_id);
@@ -2402,7 +3253,10 @@ pub(crate) async fn handle_ai_bot_reply_with_options(
     if bot_user_id.0 == gpui_telegram_proto::CREATOR_STUDIO_BOT_USER_ID as u64 {
         let typing_guard =
             crate::routes::hermes::BotTypingGuard::start(Arc::clone(state), chat_id, bot_user_id);
-        let reply = crate::routes::creator_bot::handle_creator_studio_message(state, chat_id, sender_id, text).await;
+        let reply = crate::routes::creator_bot::handle_creator_studio_message(
+            state, chat_id, sender_id, text,
+        )
+        .await;
         if floor_fence.as_ref().is_none_or(|f| f.is_active()) {
             let _ = crate::routes::creator_bot::send_creator_bot_reply_in_topic(
                 state,
@@ -2416,28 +3270,52 @@ pub(crate) async fn handle_ai_bot_reply_with_options(
         return;
     }
 
-    let reg_bot = state.db.get_bot_by_user_id(bot_user_id.0 as i64).ok().flatten();
-    if reg_bot.as_ref().is_some_and(|b| b.is_standard_bot) { return; }
+    let reg_bot = state
+        .db
+        .get_bot_by_user_id(bot_user_id.0 as i64)
+        .ok()
+        .flatten();
+    if reg_bot.as_ref().is_some_and(|b| b.is_standard_bot) {
+        return;
+    }
     if let Some(ref b) = reg_bot {
         if let Some(cfg) = b.coding_agent_config() {
             handle_coding_agent_bot_reply(state, chat_id, sender_id, b, cfg, text, topic_id).await;
             return;
         }
     }
-    let apps = state.db.list_mini_apps_for_bot(bot_user_id.0 as i64).unwrap_or_default();
-    let latest_session = state.db.get_latest_mini_app_state_for_bot_user(sender_id.0 as i64, bot_user_id.0 as i64)
-        .ok().flatten();
-    let latest_state_val: Option<Value> = latest_session.as_ref()
+    let apps = state
+        .db
+        .list_mini_apps_for_bot(bot_user_id.0 as i64)
+        .unwrap_or_default();
+    let latest_session = state
+        .db
+        .get_latest_mini_app_state_for_bot_user(sender_id.0 as i64, bot_user_id.0 as i64)
+        .ok()
+        .flatten();
+    let latest_state_val: Option<Value> = latest_session
+        .as_ref()
         .and_then(|s| serde_json::from_str(&s.state_json).ok());
-    let cloud_kv = state.db.list_cloud_storage(sender_id.0 as i64, bot_user_id.0 as i64).unwrap_or_default();
+    let cloud_kv = state
+        .db
+        .list_cloud_storage(sender_id.0 as i64, bot_user_id.0 as i64)
+        .unwrap_or_default();
 
-    let effective_trimmed = reg_bot.as_ref().map(|b| strip_leading_bot_mention(text, b))
+    let effective_trimmed = reg_bot
+        .as_ref()
+        .map(|b| strip_leading_bot_mention(text, b))
         .unwrap_or_else(|| text.trim());
     let lower = effective_trimmed.to_ascii_lowercase();
     let matches_bot_slash = |cmd: &str, bot: &BotRegistryRecord| -> bool {
         let base = format!("/{cmd}");
-        if lower == base { return true; }
-        let un = bot.username.trim().trim_start_matches('@').to_ascii_lowercase();
+        if lower == base {
+            return true;
+        }
+        let un = bot
+            .username
+            .trim()
+            .trim_start_matches('@')
+            .to_ascii_lowercase();
         let aid = bot.agent_id.trim().to_ascii_lowercase();
         (!un.is_empty() && lower == format!("{base}@{un}"))
             || (!aid.is_empty() && lower == format!("{base}@{aid}"))
@@ -2445,7 +3323,11 @@ pub(crate) async fn handle_ai_bot_reply_with_options(
 
     if let Some(ref b) = reg_bot {
         if matches_bot_slash("start", b) {
-            let typing_guard = crate::routes::hermes::BotTypingGuard::start(Arc::clone(state), chat_id, bot_user_id);
+            let typing_guard = crate::routes::hermes::BotTypingGuard::start(
+                Arc::clone(state),
+                chat_id,
+                bot_user_id,
+            );
             let (mut welcome, kb) = build_companion_bot_welcome_text_and_keyboard_with_base(
                 &b.display_name,
                 &b.username,
@@ -2461,7 +3343,14 @@ pub(crate) async fn handle_ai_bot_reply_with_options(
             welcome.push_str("\n\n");
             welcome.push_str(&live_runtime);
             if floor_fence.as_ref().is_none_or(|f| f.is_active()) {
-                let _ = send_bot_chat_reply_in_topic(state, chat_id, bot_user_id, &welcome, kb, topic_id);
+                let _ = send_bot_chat_reply_in_topic(
+                    state,
+                    chat_id,
+                    bot_user_id,
+                    &welcome,
+                    kb,
+                    topic_id,
+                );
             }
             typing_guard.finish();
             return;
@@ -2483,12 +3372,14 @@ pub(crate) async fn handle_ai_bot_reply_with_options(
         }
         extra_context_sections.push(app_lines.join("\n"));
     }
-    let inject_schema_state = latest_state_val.is_some()
-        && apps.iter().any(|a| app_uses_schema_state_patch(state, a));
+    let inject_schema_state =
+        latest_state_val.is_some() && apps.iter().any(|a| app_uses_schema_state_patch(state, a));
     if inject_schema_state || !cloud_kv.is_empty() {
         let mut ctx_note = vec!["## Live Companion Mini App State".to_string()];
         if inject_schema_state {
-            if let Some(ref st) = latest_state_val { ctx_note.push(format!("- [User Live Mini App State]: {st}")); }
+            if let Some(ref st) = latest_state_val {
+                ctx_note.push(format!("- [User Live Mini App State]: {st}"));
+            }
         }
         if !cloud_kv.is_empty() {
             if let Ok(kv_str) = serde_json::to_string(&cloud_kv) {
@@ -2502,15 +3393,22 @@ pub(crate) async fn handle_ai_bot_reply_with_options(
         if matches_bot_slash("help", b) {
             let cmds: Vec<BotCommandSpec> =
                 serde_json::from_str(&b.commands_json).unwrap_or_default();
-            let mut lines = vec![format!("🤖 **{} (`@{}`) 专属命令**：", b.display_name, b.username)];
-            for c in cmds { lines.push(format!("• `/{}` — {}", c.command, c.description)); }
+            let mut lines = vec![format!(
+                "🤖 **{} (`@{}`) 专属命令**：",
+                b.display_name, b.username
+            )];
+            for c in cmds {
+                lines.push(format!("• `/{}` — {}", c.command, c.description));
+            }
             Some(lines.join("\n"))
         } else {
             None
         }
     });
 
-    let bot_display_name = reg_bot.as_ref().map(|b| b.display_name.clone())
+    let bot_display_name = reg_bot
+        .as_ref()
+        .map(|b| b.display_name.clone())
         .or_else(|| crate::routes::hermes::resolve_bot_display_name(state, bot_user_id));
 
     crate::routes::hermes::execute_bot_turn_streamed(
@@ -2523,14 +3421,19 @@ pub(crate) async fn handle_ai_bot_reply_with_options(
             base_system_prompt: bot_sp,
             bot_display_name,
             explicit_model: None,
-            bot_model: crate::routes::hermes::sanitize_model_override_for_user(state, Some(sender_id.0), bot_model),
+            bot_model: crate::routes::hermes::sanitize_model_override_for_user(
+                state,
+                Some(sender_id.0),
+                bot_model,
+            ),
             extra_context_sections,
             companion_apps: apps,
             help_bot_commands_suffix,
             floor_fence,
             is_explicitly_addressed,
         },
-    ).await;
+    )
+    .await;
 }
 
 // ============================================================================
@@ -2542,25 +3445,70 @@ const CODING_AGENT_OWNER_ONLY_MSG: &str =
 
 fn coding_agent_bot_commands() -> Vec<BotCommandSpec> {
     vec![
-        BotCommandSpec { command: "start".into(), description: "查看编程智能体状态与工作区".into(), },
-        BotCommandSpec { command: "workspace".into(), description: "绑定或切换本地项目目录".into(), },
-        BotCommandSpec { command: "worktree".into(), description: "开关或管理 Git Worktree 隔离".into(), },
-        BotCommandSpec { command: "model".into(), description: "查看或切换模型".into(), },
-        BotCommandSpec { command: "mode".into(), description: "切换权限模式 (ask/auto_edit/full_access)".into(), },
-        BotCommandSpec { command: "diff".into(), description: "查看本轮或指定回合的代码变更".into(), },
-        BotCommandSpec { command: "rollback".into(), description: "回滚到指定检查点".into(), },
-        BotCommandSpec { command: "handoff".into(), description: "交接当前上下文给其他 @Bot".into(), },
-        BotCommandSpec { command: "stop".into(), description: "停止当前正在执行的任务".into(), },
-        BotCommandSpec { command: "new".into(), description: "重置会话开启新对话".into(), },
-        BotCommandSpec { command: "status".into(), description: "查看当前运行与主机连接状态".into(), },
-        BotCommandSpec { command: "login".into(), description: "检查本地 CLI 登录授权状态".into(), },
-        BotCommandSpec { command: "help".into(), description: "查看所有编程智能体命令说明".into(), },
+        BotCommandSpec {
+            command: "start".into(),
+            description: "查看编程智能体状态与工作区".into(),
+        },
+        BotCommandSpec {
+            command: "workspace".into(),
+            description: "绑定或切换本地项目目录".into(),
+        },
+        BotCommandSpec {
+            command: "worktree".into(),
+            description: "开关或管理 Git Worktree 隔离".into(),
+        },
+        BotCommandSpec {
+            command: "model".into(),
+            description: "查看或切换模型".into(),
+        },
+        BotCommandSpec {
+            command: "mode".into(),
+            description: "切换权限模式 (ask/auto_edit/full_access)".into(),
+        },
+        BotCommandSpec {
+            command: "diff".into(),
+            description: "查看本轮或指定回合的代码变更".into(),
+        },
+        BotCommandSpec {
+            command: "rollback".into(),
+            description: "回滚到指定检查点".into(),
+        },
+        BotCommandSpec {
+            command: "handoff".into(),
+            description: "交接当前上下文给其他 @Bot".into(),
+        },
+        BotCommandSpec {
+            command: "stop".into(),
+            description: "停止当前正在执行的任务".into(),
+        },
+        BotCommandSpec {
+            command: "new".into(),
+            description: "重置会话开启新对话".into(),
+        },
+        BotCommandSpec {
+            command: "status".into(),
+            description: "查看当前运行与主机连接状态".into(),
+        },
+        BotCommandSpec {
+            command: "login".into(),
+            description: "检查本地 CLI 登录授权状态".into(),
+        },
+        BotCommandSpec {
+            command: "help".into(),
+            description: "查看所有编程智能体命令说明".into(),
+        },
     ]
 }
 
-fn persist_coding_agent_config(state: &Arc<AppState>, bot_user_id: i64, cfg: &CodingAgentBotConfig) {
+fn persist_coding_agent_config(
+    state: &Arc<AppState>,
+    bot_user_id: i64,
+    cfg: &CodingAgentBotConfig,
+) {
     if let Ok(json_str) = serde_json::to_string(cfg) {
-        let _ = state.db.update_bot_coding_agent_json(bot_user_id, &json_str);
+        let _ = state
+            .db
+            .update_bot_coding_agent_json(bot_user_id, &json_str);
     }
 }
 
@@ -2570,19 +3518,22 @@ fn coding_mode_inline_keyboard(bot_user_id: i64) -> Vec<Vec<InlineKeyboardButton
             text: "🛡️ 每次询问 (ask)".to_string(),
             callback_data: Some(format!("coding:mode:{bot_user_id}:ask")),
             url: None,
-            web_app_url: None,..Default::default()
+            web_app_url: None,
+            ..Default::default()
         },
         InlineKeyboardButton {
             text: "✏️ 自动编辑 (auto_edit)".to_string(),
             callback_data: Some(format!("coding:mode:{bot_user_id}:auto_edit")),
             url: None,
-            web_app_url: None,..Default::default()
+            web_app_url: None,
+            ..Default::default()
         },
         InlineKeyboardButton {
             text: "⚡ 完全访问 (full_access)".to_string(),
             callback_data: Some(format!("coding:mode:{bot_user_id}:full_access")),
             url: None,
-            web_app_url: None,..Default::default()
+            web_app_url: None,
+            ..Default::default()
         },
     ]]
 }
@@ -2592,9 +3543,16 @@ fn build_coding_agent_status_card_and_kb(
     reg_bot: &BotRegistryRecord,
     cfg: &CodingAgentBotConfig,
 ) -> (String, Vec<Vec<InlineKeyboardButton>>) {
-    let hosts = state.coding_agent_broker.hosts_for_user(reg_bot.owner_user_id.max(0) as u64);
-    let target_host = cfg.bound_device_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
-        .and_then(|dev| hosts.iter().find(|h| h.device_id == dev)).or_else(|| hosts.iter().find(|h| h.online))
+    let hosts = state
+        .coding_agent_broker
+        .hosts_for_user(reg_bot.owner_user_id.max(0) as u64);
+    let target_host = cfg
+        .bound_device_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|dev| hosts.iter().find(|h| h.device_id == dev))
+        .or_else(|| hosts.iter().find(|h| h.online))
         .or_else(|| hosts.first());
     let host_line = match (cfg.bound_device_id.as_deref(), target_host) {
         (_, Some(h)) if h.online => format!("🟢 在线 — {} (`{}`)", h.display_name, h.device_id),
@@ -2607,9 +3565,18 @@ fn build_coding_agent_status_card_and_kb(
     } else {
         format!("`{}`", cfg.workspace_path.trim())
     };
-    let model_display = cfg.model_override.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("CLI 默认");
+    let model_display = cfg
+        .model_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("CLI 默认");
     let worktree_display = if cfg.use_worktree { "开启" } else { "关闭" };
-    let group_display = if cfg.allow_group_members { "允许群成员" } else { "仅限所有者" };
+    let group_display = if cfg.allow_group_members {
+        "允许群成员"
+    } else {
+        "仅限所有者"
+    };
 
     let text = format!(
         "💻 **{}** (`@{}`) — 本地编程智能体\n\n\
@@ -2643,7 +3610,9 @@ fn build_coding_agent_help_text(reg_bot: &BotRegistryRecord, cfg: &CodingAgentBo
         reg_bot.username,
         cfg.provider_kind.display_name()
     )];
-    for spec in coding_agent_bot_commands() { lines.push(format!("• `/{}` — {}", spec.command, spec.description)); }
+    for spec in coding_agent_bot_commands() {
+        lines.push(format!("• `/{}` — {}", spec.command, spec.description));
+    }
     lines.push(String::new());
     lines.push("常用示例：`/workspace /Users/dev/repo` · `/worktree on` · `/mode auto_edit` · `/diff` · `/rollback 1` · `/handoff @codex_bot`".to_string());
     lines.join("\n")
@@ -2651,7 +3620,9 @@ fn build_coding_agent_help_text(reg_bot: &BotRegistryRecord, cfg: &CodingAgentBo
 
 fn strip_leading_bot_mention<'a>(raw: &'a str, reg_bot: &BotRegistryRecord) -> &'a str {
     let trimmed = raw.trim();
-    if !trimmed.starts_with('@') { return trimmed; }
+    if !trimmed.starts_with('@') {
+        return trimmed;
+    }
     let after_at = &trimmed[1..];
     let display = reg_bot.display_name.trim();
     if !display.is_empty() && after_at.len() > display.len() {
@@ -2660,7 +3631,9 @@ fn strip_leading_bot_mention<'a>(raw: &'a str, reg_bot: &BotRegistryRecord) -> &
                 let tail = &after_at[display.len()..];
                 if tail.starts_with(char::is_whitespace) {
                     let rest = tail.trim();
-                    if !rest.is_empty() { return rest; }
+                    if !rest.is_empty() {
+                        return rest;
+                    }
                 }
             }
         }
@@ -2670,7 +3643,12 @@ fn strip_leading_bot_mention<'a>(raw: &'a str, reg_bot: &BotRegistryRecord) -> &
     if token.eq_ignore_ascii_case(&reg_bot.username)
         || (!reg_bot.agent_id.trim().is_empty() && token.eq_ignore_ascii_case(&reg_bot.agent_id))
         || (!display.is_empty() && token.eq_ignore_ascii_case(display))
-    { let rest = after_at[split_idx..].trim(); if !rest.is_empty() { return rest; } }
+    {
+        let rest = after_at[split_idx..].trim();
+        if !rest.is_empty() {
+            return rest;
+        }
+    }
     trimmed
 }
 
@@ -2684,7 +3662,9 @@ async fn apply_coding_config_control(
     action: CodingControlAction,
 ) -> (bool, String) {
     let action_clone = action.clone();
-    match state.coding_agent_broker.send_control(
+    match state
+        .coding_agent_broker
+        .send_control(
             reg_bot,
             cfg,
             chat_id,
@@ -2692,7 +3672,8 @@ async fn apply_coding_config_control(
             is_forum_topic,
             action,
             crate::coding_agent_broker::DEFAULT_CODING_CONTROL_TIMEOUT,
-        ).await
+        )
+        .await
     {
         Ok(CodingHostEvent::ControlResult {
             ok,
@@ -2700,15 +3681,22 @@ async fn apply_coding_config_control(
             updated_workspace,
             updated_use_worktree,
             updated_model,
-            updated_permission_mode,..
+            updated_permission_mode,
+            ..
         }) => {
             if ok {
-                if let Some(ws) = updated_workspace { cfg.workspace_path = ws; }
-                if let Some(wt) = updated_use_worktree { cfg.use_worktree = wt; }
+                if let Some(ws) = updated_workspace {
+                    cfg.workspace_path = ws;
+                }
+                if let Some(wt) = updated_use_worktree {
+                    cfg.use_worktree = wt;
+                }
                 if let Some(m) = updated_model {
                     cfg.model_override = if m.trim().is_empty() { None } else { Some(m) };
                 }
-                if let Some(pm) = updated_permission_mode { cfg.permission_mode = pm; }
+                if let Some(pm) = updated_permission_mode {
+                    cfg.permission_mode = pm;
+                }
                 match action_clone {
                     CodingControlAction::SetWorkspace { path } if cfg.workspace_path.is_empty() => {
                         cfg.workspace_path = path;
@@ -2716,9 +3704,15 @@ async fn apply_coding_config_control(
                     CodingControlAction::SetModel { model } if cfg.model_override.is_none() => {
                         cfg.model_override = Some(model);
                     }
-                    CodingControlAction::SetPermissionMode { mode } => { cfg.permission_mode = mode; }
-                    CodingControlAction::WorktreeOp { op, .. } if op == "on" => { cfg.use_worktree = true; }
-                    CodingControlAction::WorktreeOp { op, .. } if op == "off" => { cfg.use_worktree = false; }
+                    CodingControlAction::SetPermissionMode { mode } => {
+                        cfg.permission_mode = mode;
+                    }
+                    CodingControlAction::WorktreeOp { op, .. } if op == "on" => {
+                        cfg.use_worktree = true;
+                    }
+                    CodingControlAction::WorktreeOp { op, .. } if op == "off" => {
+                        cfg.use_worktree = false;
+                    }
                     _ => {}
                 }
                 persist_coding_agent_config(state, reg_bot.bot_user_id, cfg);
@@ -2732,18 +3726,36 @@ async fn apply_coding_config_control(
                 CodingControlAction::SetPermissionMode { mode } => {
                     cfg.permission_mode = mode;
                     persist_coding_agent_config(state, reg_bot.bot_user_id, cfg);
-                    (true, format!("✅ 权限模式已切换为 **{}** (`{}`)\n注：{}", mode.label_zh(), mode.as_str(), offline_err))
+                    (
+                        true,
+                        format!(
+                            "✅ 权限模式已切换为 **{}** (`{}`)\n注：{}",
+                            mode.label_zh(),
+                            mode.as_str(),
+                            offline_err
+                        ),
+                    )
                 }
                 CodingControlAction::SetModel { model } => {
                     cfg.model_override = Some(model.clone());
                     persist_coding_agent_config(state, reg_bot.bot_user_id, cfg);
-                    (true, format!("✅ 模型已切换为 `{model}`\n注：{offline_err}"),)
+                    (
+                        true,
+                        format!("✅ 模型已切换为 `{model}`\n注：{offline_err}"),
+                    )
                 }
                 CodingControlAction::WorktreeOp { op, .. } if op == "on" || op == "off" => {
                     let enable = op == "on";
                     cfg.use_worktree = enable;
                     persist_coding_agent_config(state, reg_bot.bot_user_id, cfg);
-                    (true, format!("✅ Worktree 隔离已设为 **{}**\n注：{}", if enable { "开启" } else { "关闭" }, offline_err))
+                    (
+                        true,
+                        format!(
+                            "✅ Worktree 隔离已设为 **{}**\n注：{}",
+                            if enable { "开启" } else { "关闭" },
+                            offline_err
+                        ),
+                    )
                 }
                 _ => (false, offline_err),
             }
@@ -2761,128 +3773,82 @@ fn handle_coding_agent_bot_reply<'a>(
     topic_id: Option<TopicId>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
     Box::pin(async move {
-    let bot_uid = UserId(reg_bot.bot_user_id as u64);
+        let bot_uid = UserId(reg_bot.bot_user_id as u64);
 
-    // SECURITY INVARIANT (Owner-Only): reject non-owners unless `allow_group_members` is explicitly enabled.
-    if sender_id.0 as i64 != reg_bot.owner_user_id && !cfg.allow_group_members {
-        let _ = send_bot_chat_reply_in_topic(
-            state,
-            chat_id,
-            bot_uid,
-            CODING_AGENT_OWNER_ONLY_MSG,
-            Vec::new(),
-            topic_id,
-        );
-        return;
-    }
+        // SECURITY INVARIANT (Owner-Only): reject non-owners unless `allow_group_members` is explicitly enabled.
+        if sender_id.0 as i64 != reg_bot.owner_user_id && !cfg.allow_group_members {
+            let _ = send_bot_chat_reply_in_topic(
+                state,
+                chat_id,
+                bot_uid,
+                CODING_AGENT_OWNER_ONLY_MSG,
+                Vec::new(),
+                topic_id,
+            );
+            return;
+        }
 
-    let chat_is_forum = state.db.get_chat(chat_id).ok().flatten().is_some_and(|c| c.is_forum);
-    let topic_raw = topic_id.map(|t| t.0);
-    let is_forum_topic = topic_raw.is_some() || chat_is_forum;
+        let chat_is_forum = state
+            .db
+            .get_chat(chat_id)
+            .ok()
+            .flatten()
+            .is_some_and(|c| c.is_forum);
+        let topic_raw = topic_id.map(|t| t.0);
+        let is_forum_topic = topic_raw.is_some() || chat_is_forum;
 
-    let effective_text = strip_leading_bot_mention(text, reg_bot);
-    if effective_text.starts_with('/') {
-        let mut split = effective_text.splitn(2, char::is_whitespace);
-        let cmd_token = split.next().unwrap_or("");
-        let rest = split.next().unwrap_or("").trim();
-        let cmd = cmd_token.trim_start_matches('/').split('@').next().unwrap_or("").to_ascii_lowercase();
+        let effective_text = strip_leading_bot_mention(text, reg_bot);
+        if effective_text.starts_with('/') {
+            let mut split = effective_text.splitn(2, char::is_whitespace);
+            let cmd_token = split.next().unwrap_or("");
+            let rest = split.next().unwrap_or("").trim();
+            let cmd = cmd_token
+                .trim_start_matches('/')
+                .split('@')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
 
-        match cmd.as_str() {
-            "start" => {
-                let (card, kb) = build_coding_agent_status_card_and_kb(state, reg_bot, &cfg);
-                let _ = send_bot_chat_reply_in_topic(state, chat_id, bot_uid, &card, kb, topic_id);
-                return;
-            }
-            "help" => {
-                let help = build_coding_agent_help_text(reg_bot, &cfg);
-                let _ = send_bot_chat_reply_in_topic(state, chat_id, bot_uid, &help, Vec::new(), topic_id);
-                return;
-            }
-            "workspace" => {
-                if rest.is_empty() {
-                    let msg = format!(
-                        "📂 当前工作区：`{}`\n用法：`/workspace <本地项目路径>`",
-                        if cfg.workspace_path.trim().is_empty() { "未绑定" } else { cfg.workspace_path.trim() }
-                    );
-                    let _ = send_bot_chat_reply_in_topic(state, chat_id, bot_uid, &msg, Vec::new(), topic_id);
+            match cmd.as_str() {
+                "start" => {
+                    let (card, kb) = build_coding_agent_status_card_and_kb(state, reg_bot, &cfg);
+                    let _ =
+                        send_bot_chat_reply_in_topic(state, chat_id, bot_uid, &card, kb, topic_id);
                     return;
                 }
-                let path = rest
-                    .trim_matches('"')
-                    .trim_matches('\'').trim().to_string();
-                let (_, reply) = apply_coding_config_control(
-                    state,
-                    reg_bot,
-                    &mut cfg,
-                    chat_id,
-                    topic_raw,
-                    is_forum_topic,
-                    CodingControlAction::SetWorkspace { path },
-                ).await;
-                let _ = send_bot_chat_reply_in_topic(state, chat_id, bot_uid, &reply, Vec::new(), topic_id);
-                return;
-            }
-            "worktree" => {
-                let mut parts = rest.split_whitespace();
-                let Some(sub) = parts.next() else {
-                    let msg = format!(
-                        "🌿 Worktree 隔离状态：**{}**\n用法：`/worktree <on|off|new [branch]|list|clean>`",
-                        if cfg.use_worktree { "开启" } else { "关闭" }
+                "help" => {
+                    let help = build_coding_agent_help_text(reg_bot, &cfg);
+                    let _ = send_bot_chat_reply_in_topic(
+                        state,
+                        chat_id,
+                        bot_uid,
+                        &help,
+                        Vec::new(),
+                        topic_id,
                     );
-                    let _ = send_bot_chat_reply_in_topic(state, chat_id, bot_uid, &msg, Vec::new(), topic_id);
                     return;
-                };
-                let sub_lower = sub.to_ascii_lowercase();
-                let op_norm = match sub_lower.as_str() {
-                    "on" | "enable" | "true" => "on",
-                    "off" | "disable" | "false" => "off",
-                    "new" | "create" => "new",
-                    "list" | "ls" => "list",
-                    "clean" | "prune" | "remove" => "clean",
-                    _ => {
+                }
+                "workspace" => {
+                    if rest.is_empty() {
+                        let msg = format!(
+                            "📂 当前工作区：`{}`\n用法：`/workspace <本地项目路径>`",
+                            if cfg.workspace_path.trim().is_empty() {
+                                "未绑定"
+                            } else {
+                                cfg.workspace_path.trim()
+                            }
+                        );
                         let _ = send_bot_chat_reply_in_topic(
                             state,
                             chat_id,
                             bot_uid,
-                            "❌ 无效参数，用法：`/worktree <on|off|new [branch]|list|clean>`",
+                            &msg,
                             Vec::new(),
                             topic_id,
                         );
                         return;
                     }
-                };
-                let branch = parts.next().map(str::to_string);
-                let (_, reply) = apply_coding_config_control(
-                    state,
-                    reg_bot,
-                    &mut cfg,
-                    chat_id,
-                    topic_raw,
-                    is_forum_topic,
-                    CodingControlAction::WorktreeOp { op: op_norm.to_string(), branch, },
-                ).await;
-                let _ = send_bot_chat_reply_in_topic(state, chat_id, bot_uid, &reply, Vec::new(), topic_id);
-                return;
-            }
-            "model" => {
-                if rest.is_empty() {
-                    let reply = match state.coding_agent_broker.send_control(
-                            reg_bot,
-                            &cfg,
-                            chat_id,
-                            topic_raw,
-                            is_forum_topic,
-                            CodingControlAction::ListModels,
-                            crate::coding_agent_broker::DEFAULT_CODING_CONTROL_TIMEOUT,
-                        ).await
-                    {
-                        Ok(CodingHostEvent::ControlResult { markdown_reply, .. }) => markdown_reply,
-                        Ok(_) => "⚠️ 主机返回了非预期响应。".to_string(),
-                        Err(e) => e,
-                    };
-                    let _ = send_bot_chat_reply_in_topic(state, chat_id, bot_uid, &reply, Vec::new(), topic_id);
-                } else {
-                    let model = rest.to_string();
+                    let path = rest.trim_matches('"').trim_matches('\'').trim().to_string();
                     let (_, reply) = apply_coding_config_control(
                         state,
                         reg_bot,
@@ -2890,380 +3856,627 @@ fn handle_coding_agent_bot_reply<'a>(
                         chat_id,
                         topic_raw,
                         is_forum_topic,
-                        CodingControlAction::SetModel { model },
-                    ).await;
-                    let _ = send_bot_chat_reply_in_topic(state, chat_id, bot_uid, &reply, Vec::new(), topic_id);
-                }
-                return;
-            }
-            "mode" => {
-                if rest.is_empty() {
-                    let msg = format!(
-                        "🛡️ 当前权限模式：**{}** (`{}`)\n请选择或发送 `/mode <ask|auto_edit|full_access>`：",
-                        cfg.permission_mode.label_zh(),
-                        cfg.permission_mode.as_str()
-                    );
+                        CodingControlAction::SetWorkspace { path },
+                    )
+                    .await;
                     let _ = send_bot_chat_reply_in_topic(
                         state,
                         chat_id,
                         bot_uid,
-                        &msg,
-                        coding_mode_inline_keyboard(reg_bot.bot_user_id),
+                        &reply,
+                        Vec::new(),
                         topic_id,
                     );
                     return;
                 }
-                let Some(mode) = CodingPermissionMode::parse(rest) else {
-                    let _ = send_bot_chat_reply_in_topic(
-                        state,
-                        chat_id,
-                        bot_uid,
-                        "❌ 无效权限模式，可选：`ask`、`auto_edit`、`full_access`",
-                        Vec::new(),
-                        topic_id,
-                    );
-                    return;
-                };
-                let (_, reply) = apply_coding_config_control(
-                    state,
-                    reg_bot,
-                    &mut cfg,
-                    chat_id,
-                    topic_raw,
-                    is_forum_topic,
-                    CodingControlAction::SetPermissionMode { mode },
-                ).await;
-                let _ = send_bot_chat_reply_in_topic(state, chat_id, bot_uid, &reply, Vec::new(), topic_id);
-                return;
-            }
-            "diff" => {
-                let turn_idx = if rest.is_empty() {
-                    None
-                } else if let Ok(n) = rest.parse::<u64>() {
-                    Some(n)
-                } else {
-                    let _ = send_bot_chat_reply_in_topic(
-                        state,
-                        chat_id,
-                        bot_uid,
-                        "❌ 回合编号格式无效，用法：`/diff [turn_idx]`",
-                        Vec::new(),
-                        topic_id,
-                    );
-                    return;
-                };
-                let reply = match state.coding_agent_broker.send_control(
-                        reg_bot,
-                        &cfg,
-                        chat_id,
-                        topic_raw,
-                        is_forum_topic,
-                        CodingControlAction::GetDiff { turn_idx },
-                        crate::coding_agent_broker::DEFAULT_CODING_CONTROL_TIMEOUT,
-                    ).await
-                {
-                    Ok(CodingHostEvent::ControlResult { markdown_reply, .. }) => markdown_reply,
-                    Ok(_) => "⚠️ 主机返回了非预期响应。".to_string(),
-                    Err(e) => e,
-                };
-                let _ = send_bot_chat_reply_in_topic(state, chat_id, bot_uid, &reply, Vec::new(), topic_id);
-                return;
-            }
-            "rollback" => {
-                let turn_idx = if rest.is_empty() {
-                    None
-                } else if let Ok(n) = rest.parse::<u64>() {
-                    Some(n)
-                } else {
-                    let _ = send_bot_chat_reply_in_topic(
-                        state,
-                        chat_id,
-                        bot_uid,
-                        "❌ 回合编号格式无效，用法：`/rollback [turn_idx]`",
-                        Vec::new(),
-                        topic_id,
-                    );
-                    return;
-                };
-                let reply = match state.coding_agent_broker.send_control(
-                        reg_bot,
-                        &cfg,
-                        chat_id,
-                        topic_raw,
-                        is_forum_topic,
-                        CodingControlAction::RollbackCheckpoint { turn_idx },
-                        crate::coding_agent_broker::DEFAULT_CODING_CONTROL_TIMEOUT,
-                    ).await
-                {
-                    Ok(CodingHostEvent::ControlResult { markdown_reply, .. }) => markdown_reply,
-                    Ok(_) => "⚠️ 主机返回了非预期响应。".to_string(),
-                    Err(e) => e,
-                };
-                let _ = send_bot_chat_reply_in_topic(state, chat_id, bot_uid, &reply, Vec::new(), topic_id);
-                return;
-            }
-            "stop" => {
-                let reply = match state.coding_agent_broker
-                    .cancel_active_turn_for_thread(sender_id, reg_bot.bot_user_id, chat_id.0, topic_raw) {
-                    Ok(Some(tid)) => format!("⏹️ 已向运行中的任务 `{tid}` 发送停止指令。"),
-                    Ok(None) => "ℹ️ 当前会话没有正在执行的编程任务。".to_string(),
-                    Err(e) => e,
-                };
-                let _ = send_bot_chat_reply_in_topic(state, chat_id, bot_uid, &reply, Vec::new(), topic_id);
-                return;
-            }
-            "new" => {
-                let reply = match state.coding_agent_broker.send_control(
-                        reg_bot,
-                        &cfg,
-                        chat_id,
-                        topic_raw,
-                        is_forum_topic,
-                        CodingControlAction::ResetSession,
-                        crate::coding_agent_broker::DEFAULT_CODING_CONTROL_TIMEOUT,
-                    ).await
-                {
-                    Ok(CodingHostEvent::ControlResult { markdown_reply, .. }) => markdown_reply,
-                    Ok(_) => "⚠️ 主机返回了非预期响应。".to_string(),
-                    Err(e) => e,
-                };
-                let _ = send_bot_chat_reply_in_topic(state, chat_id, bot_uid, &reply, Vec::new(), topic_id);
-                return;
-            }
-            "status" => {
-                match state.coding_agent_broker.send_control(
-                        reg_bot,
-                        &cfg,
-                        chat_id,
-                        topic_raw,
-                        is_forum_topic,
-                        CodingControlAction::GetStatus,
-                        crate::coding_agent_broker::DEFAULT_CODING_CONTROL_TIMEOUT,
-                    ).await
-                {
-                    Ok(CodingHostEvent::ControlResult { markdown_reply, .. }) => {
-                        let _ = send_bot_chat_reply_in_topic(
-                            state,
-                            chat_id,
-                            bot_uid,
-                            &markdown_reply,
-                            Vec::new(),
-                            topic_id,
+                "worktree" => {
+                    let mut parts = rest.split_whitespace();
+                    let Some(sub) = parts.next() else {
+                        let msg = format!(
+                            "🌿 Worktree 隔离状态：**{}**\n用法：`/worktree <on|off|new [branch]|list|clean>`",
+                            if cfg.use_worktree { "开启" } else { "关闭" }
                         );
-                    }
-                    Ok(_) => {
                         let _ = send_bot_chat_reply_in_topic(
                             state,
                             chat_id,
                             bot_uid,
-                            "⚠️ 主机返回了非预期响应。",
-                            Vec::new(),
-                            topic_id,
-                        );
-                    }
-                    Err(err) => {
-                        let (card, kb) =
-                            build_coding_agent_status_card_and_kb(state, reg_bot, &cfg);
-                        let combined = format!("{card}\n\n{err}");
-                        let _ = send_bot_chat_reply_in_topic(state, chat_id, bot_uid, &combined, kb, topic_id);
-                    }
-                }
-                return;
-            }
-            "login" => {
-                let reply = match state.coding_agent_broker.send_control(
-                        reg_bot,
-                        &cfg,
-                        chat_id,
-                        topic_raw,
-                        is_forum_topic,
-                        CodingControlAction::CheckLogin,
-                        crate::coding_agent_broker::DEFAULT_CODING_CONTROL_TIMEOUT,
-                    ).await
-                {
-                    Ok(CodingHostEvent::ControlResult { markdown_reply, .. }) => markdown_reply,
-                    Ok(_) => "⚠️ 主机返回了非预期响应。".to_string(),
-                    Err(e) => e,
-                };
-                let _ = send_bot_chat_reply_in_topic(state, chat_id, bot_uid, &reply, Vec::new(), topic_id);
-                return;
-            }
-            "handoff" => {
-                let mut parts = rest.splitn(2, char::is_whitespace);
-                let target_raw = parts.next().unwrap_or("").trim();
-                let extra_note = parts.next().unwrap_or("").trim();
-                if target_raw.is_empty() {
-                    let _ = send_bot_chat_reply_in_topic(
-                        state,
-                        chat_id,
-                        bot_uid,
-                        "用法：`/handoff @target_bot [附言]`",
-                        Vec::new(),
-                        topic_id,
-                    );
-                    return;
-                }
-                let target_bot = match resolve_bot_record_by_key(state, target_raw) {
-                    Ok(Some(t)) => t,
-                    _ => {
-                        let _ = send_bot_chat_reply_in_topic(
-                            state,
-                            chat_id,
-                            bot_uid,
-                            &format!("❌ 未找到目标 Bot `{target_raw}`。"),
+                            &msg,
                             Vec::new(),
                             topic_id,
                         );
                         return;
-                    }
-                };
-                if target_bot.bot_user_id == reg_bot.bot_user_id {
-                    let _ = send_bot_chat_reply_in_topic(
+                    };
+                    let sub_lower = sub.to_ascii_lowercase();
+                    let op_norm = match sub_lower.as_str() {
+                        "on" | "enable" | "true" => "on",
+                        "off" | "disable" | "false" => "off",
+                        "new" | "create" => "new",
+                        "list" | "ls" => "list",
+                        "clean" | "prune" | "remove" => "clean",
+                        _ => {
+                            let _ = send_bot_chat_reply_in_topic(
+                                state,
+                                chat_id,
+                                bot_uid,
+                                "❌ 无效参数，用法：`/worktree <on|off|new [branch]|list|clean>`",
+                                Vec::new(),
+                                topic_id,
+                            );
+                            return;
+                        }
+                    };
+                    let branch = parts.next().map(str::to_string);
+                    let (_, reply) = apply_coding_config_control(
                         state,
-                        chat_id,
-                        bot_uid,
-                        "ℹ️ 不能将上下文交接给当前 Bot 自身。",
-                        Vec::new(),
-                        topic_id,
-                    );
-                    return;
-                }
-
-                let summary = match state.coding_agent_broker.send_control(
                         reg_bot,
-                        &cfg,
+                        &mut cfg,
                         chat_id,
                         topic_raw,
                         is_forum_topic,
-                        CodingControlAction::BuildHandoffSummary {
-                            target_bot_username: target_bot.username.clone(),
+                        CodingControlAction::WorktreeOp {
+                            op: op_norm.to_string(),
+                            branch,
                         },
-                        crate::coding_agent_broker::DEFAULT_CODING_CONTROL_TIMEOUT,
-                    ).await
-                {
-                    Ok(CodingHostEvent::ControlResult {
-                        ok: true,
-                        handoff_summary,
-                        markdown_reply,..
-                    }) => handoff_summary.filter(|s| !s.trim().is_empty()).unwrap_or(markdown_reply),
-                    Ok(CodingHostEvent::ControlResult {
-                        ok: false,
-                        markdown_reply,..
-                    }) => {
+                    )
+                    .await;
+                    let _ = send_bot_chat_reply_in_topic(
+                        state,
+                        chat_id,
+                        bot_uid,
+                        &reply,
+                        Vec::new(),
+                        topic_id,
+                    );
+                    return;
+                }
+                "model" => {
+                    if rest.is_empty() {
+                        let reply = match state
+                            .coding_agent_broker
+                            .send_control(
+                                reg_bot,
+                                &cfg,
+                                chat_id,
+                                topic_raw,
+                                is_forum_topic,
+                                CodingControlAction::ListModels,
+                                crate::coding_agent_broker::DEFAULT_CODING_CONTROL_TIMEOUT,
+                            )
+                            .await
+                        {
+                            Ok(CodingHostEvent::ControlResult { markdown_reply, .. }) => {
+                                markdown_reply
+                            }
+                            Ok(_) => "⚠️ 主机返回了非预期响应。".to_string(),
+                            Err(e) => e,
+                        };
                         let _ = send_bot_chat_reply_in_topic(
                             state,
                             chat_id,
                             bot_uid,
-                            &markdown_reply,
+                            &reply,
+                            Vec::new(),
+                            topic_id,
+                        );
+                    } else {
+                        let model = rest.to_string();
+                        let (_, reply) = apply_coding_config_control(
+                            state,
+                            reg_bot,
+                            &mut cfg,
+                            chat_id,
+                            topic_raw,
+                            is_forum_topic,
+                            CodingControlAction::SetModel { model },
+                        )
+                        .await;
+                        let _ = send_bot_chat_reply_in_topic(
+                            state,
+                            chat_id,
+                            bot_uid,
+                            &reply,
+                            Vec::new(),
+                            topic_id,
+                        );
+                    }
+                    return;
+                }
+                "mode" => {
+                    if rest.is_empty() {
+                        let msg = format!(
+                            "🛡️ 当前权限模式：**{}** (`{}`)\n请选择或发送 `/mode <ask|auto_edit|full_access>`：",
+                            cfg.permission_mode.label_zh(),
+                            cfg.permission_mode.as_str()
+                        );
+                        let _ = send_bot_chat_reply_in_topic(
+                            state,
+                            chat_id,
+                            bot_uid,
+                            &msg,
+                            coding_mode_inline_keyboard(reg_bot.bot_user_id),
+                            topic_id,
+                        );
+                        return;
+                    }
+                    let Some(mode) = CodingPermissionMode::parse(rest) else {
+                        let _ = send_bot_chat_reply_in_topic(
+                            state,
+                            chat_id,
+                            bot_uid,
+                            "❌ 无效权限模式，可选：`ask`、`auto_edit`、`full_access`",
+                            Vec::new(),
+                            topic_id,
+                        );
+                        return;
+                    };
+                    let (_, reply) = apply_coding_config_control(
+                        state,
+                        reg_bot,
+                        &mut cfg,
+                        chat_id,
+                        topic_raw,
+                        is_forum_topic,
+                        CodingControlAction::SetPermissionMode { mode },
+                    )
+                    .await;
+                    let _ = send_bot_chat_reply_in_topic(
+                        state,
+                        chat_id,
+                        bot_uid,
+                        &reply,
+                        Vec::new(),
+                        topic_id,
+                    );
+                    return;
+                }
+                "diff" => {
+                    let turn_idx = if rest.is_empty() {
+                        None
+                    } else if let Ok(n) = rest.parse::<u64>() {
+                        Some(n)
+                    } else {
+                        let _ = send_bot_chat_reply_in_topic(
+                            state,
+                            chat_id,
+                            bot_uid,
+                            "❌ 回合编号格式无效，用法：`/diff [turn_idx]`",
+                            Vec::new(),
+                            topic_id,
+                        );
+                        return;
+                    };
+                    let reply = match state
+                        .coding_agent_broker
+                        .send_control(
+                            reg_bot,
+                            &cfg,
+                            chat_id,
+                            topic_raw,
+                            is_forum_topic,
+                            CodingControlAction::GetDiff { turn_idx },
+                            crate::coding_agent_broker::DEFAULT_CODING_CONTROL_TIMEOUT,
+                        )
+                        .await
+                    {
+                        Ok(CodingHostEvent::ControlResult { markdown_reply, .. }) => markdown_reply,
+                        Ok(_) => "⚠️ 主机返回了非预期响应。".to_string(),
+                        Err(e) => e,
+                    };
+                    let _ = send_bot_chat_reply_in_topic(
+                        state,
+                        chat_id,
+                        bot_uid,
+                        &reply,
+                        Vec::new(),
+                        topic_id,
+                    );
+                    return;
+                }
+                "rollback" => {
+                    let turn_idx = if rest.is_empty() {
+                        None
+                    } else if let Ok(n) = rest.parse::<u64>() {
+                        Some(n)
+                    } else {
+                        let _ = send_bot_chat_reply_in_topic(
+                            state,
+                            chat_id,
+                            bot_uid,
+                            "❌ 回合编号格式无效，用法：`/rollback [turn_idx]`",
+                            Vec::new(),
+                            topic_id,
+                        );
+                        return;
+                    };
+                    let reply = match state
+                        .coding_agent_broker
+                        .send_control(
+                            reg_bot,
+                            &cfg,
+                            chat_id,
+                            topic_raw,
+                            is_forum_topic,
+                            CodingControlAction::RollbackCheckpoint { turn_idx },
+                            crate::coding_agent_broker::DEFAULT_CODING_CONTROL_TIMEOUT,
+                        )
+                        .await
+                    {
+                        Ok(CodingHostEvent::ControlResult { markdown_reply, .. }) => markdown_reply,
+                        Ok(_) => "⚠️ 主机返回了非预期响应。".to_string(),
+                        Err(e) => e,
+                    };
+                    let _ = send_bot_chat_reply_in_topic(
+                        state,
+                        chat_id,
+                        bot_uid,
+                        &reply,
+                        Vec::new(),
+                        topic_id,
+                    );
+                    return;
+                }
+                "stop" => {
+                    let reply = match state.coding_agent_broker.cancel_active_turn_for_thread(
+                        sender_id,
+                        reg_bot.bot_user_id,
+                        chat_id.0,
+                        topic_raw,
+                    ) {
+                        Ok(Some(tid)) => format!("⏹️ 已向运行中的任务 `{tid}` 发送停止指令。"),
+                        Ok(None) => "ℹ️ 当前会话没有正在执行的编程任务。".to_string(),
+                        Err(e) => e,
+                    };
+                    let _ = send_bot_chat_reply_in_topic(
+                        state,
+                        chat_id,
+                        bot_uid,
+                        &reply,
+                        Vec::new(),
+                        topic_id,
+                    );
+                    return;
+                }
+                "new" => {
+                    let reply = match state
+                        .coding_agent_broker
+                        .send_control(
+                            reg_bot,
+                            &cfg,
+                            chat_id,
+                            topic_raw,
+                            is_forum_topic,
+                            CodingControlAction::ResetSession,
+                            crate::coding_agent_broker::DEFAULT_CODING_CONTROL_TIMEOUT,
+                        )
+                        .await
+                    {
+                        Ok(CodingHostEvent::ControlResult { markdown_reply, .. }) => markdown_reply,
+                        Ok(_) => "⚠️ 主机返回了非预期响应。".to_string(),
+                        Err(e) => e,
+                    };
+                    let _ = send_bot_chat_reply_in_topic(
+                        state,
+                        chat_id,
+                        bot_uid,
+                        &reply,
+                        Vec::new(),
+                        topic_id,
+                    );
+                    return;
+                }
+                "status" => {
+                    match state
+                        .coding_agent_broker
+                        .send_control(
+                            reg_bot,
+                            &cfg,
+                            chat_id,
+                            topic_raw,
+                            is_forum_topic,
+                            CodingControlAction::GetStatus,
+                            crate::coding_agent_broker::DEFAULT_CODING_CONTROL_TIMEOUT,
+                        )
+                        .await
+                    {
+                        Ok(CodingHostEvent::ControlResult { markdown_reply, .. }) => {
+                            let _ = send_bot_chat_reply_in_topic(
+                                state,
+                                chat_id,
+                                bot_uid,
+                                &markdown_reply,
+                                Vec::new(),
+                                topic_id,
+                            );
+                        }
+                        Ok(_) => {
+                            let _ = send_bot_chat_reply_in_topic(
+                                state,
+                                chat_id,
+                                bot_uid,
+                                "⚠️ 主机返回了非预期响应。",
+                                Vec::new(),
+                                topic_id,
+                            );
+                        }
+                        Err(err) => {
+                            let (card, kb) =
+                                build_coding_agent_status_card_and_kb(state, reg_bot, &cfg);
+                            let combined = format!("{card}\n\n{err}");
+                            let _ = send_bot_chat_reply_in_topic(
+                                state, chat_id, bot_uid, &combined, kb, topic_id,
+                            );
+                        }
+                    }
+                    return;
+                }
+                "login" => {
+                    let reply = match state
+                        .coding_agent_broker
+                        .send_control(
+                            reg_bot,
+                            &cfg,
+                            chat_id,
+                            topic_raw,
+                            is_forum_topic,
+                            CodingControlAction::CheckLogin,
+                            crate::coding_agent_broker::DEFAULT_CODING_CONTROL_TIMEOUT,
+                        )
+                        .await
+                    {
+                        Ok(CodingHostEvent::ControlResult { markdown_reply, .. }) => markdown_reply,
+                        Ok(_) => "⚠️ 主机返回了非预期响应。".to_string(),
+                        Err(e) => e,
+                    };
+                    let _ = send_bot_chat_reply_in_topic(
+                        state,
+                        chat_id,
+                        bot_uid,
+                        &reply,
+                        Vec::new(),
+                        topic_id,
+                    );
+                    return;
+                }
+                "handoff" => {
+                    let mut parts = rest.splitn(2, char::is_whitespace);
+                    let target_raw = parts.next().unwrap_or("").trim();
+                    let extra_note = parts.next().unwrap_or("").trim();
+                    if target_raw.is_empty() {
+                        let _ = send_bot_chat_reply_in_topic(
+                            state,
+                            chat_id,
+                            bot_uid,
+                            "用法：`/handoff @target_bot [附言]`",
                             Vec::new(),
                             topic_id,
                         );
                         return;
                     }
-                    Ok(_) => "⚠️ 主机返回了非预期的 Handoff 响应。".to_string(),
-                    Err(e) => {
-                        let _ = send_bot_chat_reply_in_topic(state, chat_id, bot_uid, &e, Vec::new(), topic_id);
+                    let target_bot = match resolve_bot_record_by_key(state, target_raw) {
+                        Ok(Some(t)) => t,
+                        _ => {
+                            let _ = send_bot_chat_reply_in_topic(
+                                state,
+                                chat_id,
+                                bot_uid,
+                                &format!("❌ 未找到目标 Bot `{target_raw}`。"),
+                                Vec::new(),
+                                topic_id,
+                            );
+                            return;
+                        }
+                    };
+                    if target_bot.bot_user_id == reg_bot.bot_user_id {
+                        let _ = send_bot_chat_reply_in_topic(
+                            state,
+                            chat_id,
+                            bot_uid,
+                            "ℹ️ 不能将上下文交接给当前 Bot 自身。",
+                            Vec::new(),
+                            topic_id,
+                        );
                         return;
                     }
-                };
 
-                if let Ok(Some(chat)) = state.db.get_chat(chat_id) {
-                    if chat.chat_type != 0 && chat.chat_type != 4 {
-                        let members = state.db.get_chat_members(chat_id).unwrap_or_default();
-                        let target_uid = UserId(target_bot.bot_user_id as u64);
-                        if !members.contains(&target_uid) {
-                            if target_bot.owner_user_id == sender_id.0 as i64
-                                || target_bot.is_official
-                            {
-                                let now_ms = chrono::Utc::now().timestamp_millis();
-                                let _ = state.db.add_chat_member(&crate::db::ChatMemberRecord {
-                                    chat_id,
-                                    user_id: target_uid,
-                                    role: "member".to_string(),
-                                    permissions_bitmask: 0,
-                                    admin_title: None,
-                                    admin_rights: 0,
-                                    banned_rights: 0,
-                                    until_date_ms: None,
-                                    joined_at_ms: now_ms,
-                                    invited_by: Some(sender_id),
-                                    updated_at_ms: now_ms,
-                                });
-                            } else {
-                                let _ = send_bot_chat_reply_in_topic(
-                                    state,
-                                    chat_id,
-                                    bot_uid,
-                                    &format!("⚠️ 目标 Bot `@{}` 不在当前群聊中，且你无权邀请。", target_bot.username),
-                                    Vec::new(),
-                                    topic_id,
-                                );
-                                return;
+                    let summary = match state
+                        .coding_agent_broker
+                        .send_control(
+                            reg_bot,
+                            &cfg,
+                            chat_id,
+                            topic_raw,
+                            is_forum_topic,
+                            CodingControlAction::BuildHandoffSummary {
+                                target_bot_username: target_bot.username.clone(),
+                            },
+                            crate::coding_agent_broker::DEFAULT_CODING_CONTROL_TIMEOUT,
+                        )
+                        .await
+                    {
+                        Ok(CodingHostEvent::ControlResult {
+                            ok: true,
+                            handoff_summary,
+                            markdown_reply,
+                            ..
+                        }) => handoff_summary
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or(markdown_reply),
+                        Ok(CodingHostEvent::ControlResult {
+                            ok: false,
+                            markdown_reply,
+                            ..
+                        }) => {
+                            let _ = send_bot_chat_reply_in_topic(
+                                state,
+                                chat_id,
+                                bot_uid,
+                                &markdown_reply,
+                                Vec::new(),
+                                topic_id,
+                            );
+                            return;
+                        }
+                        Ok(_) => "⚠️ 主机返回了非预期的 Handoff 响应。".to_string(),
+                        Err(e) => {
+                            let _ = send_bot_chat_reply_in_topic(
+                                state,
+                                chat_id,
+                                bot_uid,
+                                &e,
+                                Vec::new(),
+                                topic_id,
+                            );
+                            return;
+                        }
+                    };
+
+                    if let Ok(Some(chat)) = state.db.get_chat(chat_id) {
+                        if chat.chat_type != 0 && chat.chat_type != 4 {
+                            let members = state.db.get_chat_members(chat_id).unwrap_or_default();
+                            let target_uid = UserId(target_bot.bot_user_id as u64);
+                            if !members.contains(&target_uid) {
+                                if target_bot.owner_user_id == sender_id.0 as i64
+                                    || target_bot.is_official
+                                {
+                                    let now_ms = chrono::Utc::now().timestamp_millis();
+                                    let _ =
+                                        state.db.add_chat_member(&crate::db::ChatMemberRecord {
+                                            chat_id,
+                                            user_id: target_uid,
+                                            role: "member".to_string(),
+                                            permissions_bitmask: 0,
+                                            admin_title: None,
+                                            admin_rights: 0,
+                                            banned_rights: 0,
+                                            until_date_ms: None,
+                                            joined_at_ms: now_ms,
+                                            invited_by: Some(sender_id),
+                                            updated_at_ms: now_ms,
+                                        });
+                                } else {
+                                    let _ = send_bot_chat_reply_in_topic(
+                                        state,
+                                        chat_id,
+                                        bot_uid,
+                                        &format!(
+                                            "⚠️ 目标 Bot `@{}` 不在当前群聊中，且你无权邀请。",
+                                            target_bot.username
+                                        ),
+                                        Vec::new(),
+                                        topic_id,
+                                    );
+                                    return;
+                                }
                             }
                         }
                     }
-                }
 
-                let mut handoff_msg = format!(
-                    "@{} 📋 **来自 @{} 的上下文交接**\n\n{}",
-                    target_bot.username,
-                    reg_bot.username,
-                    summary.trim()
-                );
-                if !extra_note.is_empty() { handoff_msg.push_str(&format!("\n\n**交接说明**：{extra_note}")); }
+                    let mut handoff_msg = format!(
+                        "@{} 📋 **来自 @{} 的上下文交接**\n\n{}",
+                        target_bot.username,
+                        reg_bot.username,
+                        summary.trim()
+                    );
+                    if !extra_note.is_empty() {
+                        handoff_msg.push_str(&format!("\n\n**交接说明**：{extra_note}"));
+                    }
 
-                let _ = send_bot_chat_reply_in_topic(state, chat_id, bot_uid, &handoff_msg, Vec::new(), topic_id);
-
-                // Spawn asynchronously so the source bot's floor guard releases before target acquires floor.
-                let state_bg = Arc::clone(state);
-                let from_label = reg_bot.username.clone();
-                let to_label = target_bot.username.clone();
-                let target_uid = UserId(target_bot.bot_user_id as u64);
-                tokio::spawn(async move {
-                    crate::server::dispatch_bot_handoff_to_target(
-                        &state_bg,
+                    let _ = send_bot_chat_reply_in_topic(
+                        state,
                         chat_id,
-                        sender_id,
-                        &from_label,
-                        target_uid,
-                        &to_label,
+                        bot_uid,
                         &handoff_msg,
+                        Vec::new(),
                         topic_id,
-                    ).await;
-                });
-                return;
-            }
-            _ => {}
-        }
-    }
+                    );
 
-    // Regular prompt (or unrecognized CLI-specific slash prompt): dispatch turn to bound local host.
-    if let Err(err_msg) = state.coding_agent_broker
-        .dispatch_turn(reg_bot, &cfg, chat_id, topic_raw, is_forum_topic, effective_text).await
-    { let _ = send_bot_chat_reply_in_topic(state, chat_id, bot_uid, &err_msg, Vec::new(), topic_id,); }
+                    // Spawn asynchronously so the source bot's floor guard releases before target acquires floor.
+                    let state_bg = Arc::clone(state);
+                    let from_label = reg_bot.username.clone();
+                    let to_label = target_bot.username.clone();
+                    let target_uid = UserId(target_bot.bot_user_id as u64);
+                    tokio::spawn(async move {
+                        crate::server::dispatch_bot_handoff_to_target(
+                            &state_bg,
+                            chat_id,
+                            sender_id,
+                            &from_label,
+                            target_uid,
+                            &to_label,
+                            &handoff_msg,
+                            topic_id,
+                        )
+                        .await;
+                    });
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        // Regular prompt (or unrecognized CLI-specific slash prompt): dispatch turn to bound local host.
+        if let Err(err_msg) = state
+            .coding_agent_broker
+            .dispatch_turn(
+                reg_bot,
+                &cfg,
+                chat_id,
+                topic_raw,
+                is_forum_topic,
+                effective_text,
+            )
+            .await
+        {
+            let _ = send_bot_chat_reply_in_topic(
+                state,
+                chat_id,
+                bot_uid,
+                &err_msg,
+                Vec::new(),
+                topic_id,
+            );
+        }
     })
 }
 
 /// POST /api/v1/coding-agents/probe
-pub async fn coding_agents_probe(auth: AuthBearer, State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+pub async fn coding_agents_probe(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    body: Bytes,
+) -> Response {
     let _ = state.self_weak.set(Arc::downgrade(&state));
     let payload: Value = if body.is_empty() {
         json!({})
     } else {
         serde_json::from_slice(&body).unwrap_or_else(|_| json!({}))
     };
-    let target_device_id = payload.get("device_id").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty())
+    let target_device_id = payload
+        .get("device_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(ToString::to_string);
-    let timeout_ms = payload.get("timeout_ms").and_then(|v| v.as_u64())
-        .unwrap_or(crate::coding_agent_broker::DEFAULT_CODING_PROBE_TIMEOUT.as_millis() as u64,).clamp(500, 15_000);
+    let timeout_ms = payload
+        .get("timeout_ms")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(crate::coding_agent_broker::DEFAULT_CODING_PROBE_TIMEOUT.as_millis() as u64)
+        .clamp(500, 15_000);
 
-    match state.coding_agent_broker
-        .probe_host(auth.user_id, target_device_id.as_deref(), std::time::Duration::from_millis(timeout_ms),).await
+    match state
+        .coding_agent_broker
+        .probe_host(
+            auth.user_id,
+            target_device_id.as_deref(),
+            std::time::Duration::from_millis(timeout_ms),
+        )
+        .await
     {
         Ok((device_id, providers)) => (
             StatusCode::OK,
             Json(json!({ "ok": true, "device_id": device_id, "providers": providers, })),
-        ).into_response(),
+        )
+            .into_response(),
         Err(err) => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({
@@ -3272,7 +4485,8 @@ pub async fn coding_agents_probe(auth: AuthBearer, State(state): State<Arc<AppSt
                 "message": err,
                 "hosts": state.coding_agent_broker.hosts_for_user(auth.user_id.0),
             })),
-        ).into_response(),
+        )
+            .into_response(),
     }
 }
 
@@ -3284,17 +4498,33 @@ fn authorize_coding_callback_bot(
     bot_id: i64,
 ) -> Result<(BotRegistryRecord, CodingAgentBotConfig), Response> {
     let Some(reg_bot) = state.db.get_bot_by_user_id(bot_id).ok().flatten() else {
-        return Err(err_resp(StatusCode::NOT_FOUND, "bot_not_found", "Coding Agent Bot not found"));
+        return Err(err_resp(
+            StatusCode::NOT_FOUND,
+            "bot_not_found",
+            "Coding Agent Bot not found",
+        ));
     };
     let Some(cfg) = reg_bot.coding_agent_config() else {
-        return Err(err_resp(StatusCode::BAD_REQUEST, "not_coding_agent", "Bot is not configured as a Coding Agent"));
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            "not_coding_agent",
+            "Bot is not configured as a Coding Agent",
+        ));
     };
     if caller_uid.0 as i64 != reg_bot.owner_user_id && !cfg.allow_group_members {
-        return Err(err_resp(StatusCode::FORBIDDEN, "forbidden", CODING_AGENT_OWNER_ONLY_MSG));
+        return Err(err_resp(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            CODING_AGENT_OWNER_ONLY_MSG,
+        ));
     }
     let bot_uid = UserId(bot_id as u64);
     if !members.contains(&bot_uid) && caller_uid.0 as i64 != reg_bot.owner_user_id {
-        return Err(err_resp(StatusCode::FORBIDDEN, "forbidden", "Target bot is not a member of this chat"));
+        return Err(err_resp(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Target bot is not a member of this chat",
+        ));
     }
     Ok((reg_bot, cfg))
 }
@@ -3309,38 +4539,68 @@ async fn handle_coding_callback(
 ) -> Response {
     let _ = state.self_weak.set(Arc::downgrade(state));
     let topic_id = if req.message_id > 0 {
-        state.db.get_message(cid, MsgId(req.message_id)).ok().flatten().and_then(|m| m.topic_id)
+        state
+            .db
+            .get_message(cid, MsgId(req.message_id))
+            .ok()
+            .flatten()
+            .and_then(|m| m.topic_id)
     } else {
         None
     };
     let topic_raw = topic_id.map(|t| t.0);
     let is_forum_topic = topic_raw.is_some()
-        || state.db.get_chat(cid).ok().flatten().is_some_and(|c| c.is_forum);
+        || state
+            .db
+            .get_chat(cid)
+            .ok()
+            .flatten()
+            .is_some_and(|c| c.is_forum);
 
     if let Some(rest) = data.strip_prefix("coding:approve:") {
         let Some((turn_id, rem)) = rest.split_once(':') else {
-            return err_resp(StatusCode::BAD_REQUEST, "invalid_callback", "Malformed approval callback");
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_callback",
+                "Malformed approval callback",
+            );
         };
         let Some((request_id, dec_str)) = rem.rsplit_once(':') else {
-            return err_resp(StatusCode::BAD_REQUEST, "invalid_callback", "Malformed approval callback");
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_callback",
+                "Malformed approval callback",
+            );
         };
         let decision = match dec_str {
             "once" => CodingApprovalDecision::AllowOnce,
             "session" => CodingApprovalDecision::AllowSession,
             "deny" => CodingApprovalDecision::Deny,
             _ => {
-                return err_resp(StatusCode::BAD_REQUEST, "invalid_decision", "Unsupported coding approval decision");
+                return err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_decision",
+                    "Unsupported coding approval decision",
+                );
             }
         };
         if let Some(meta) = state.coding_agent_broker.get_turn_meta(turn_id) {
             if meta.chat_id != cid.0 {
-                return err_resp(StatusCode::FORBIDDEN, "forbidden", "Turn does not belong to this chat");
+                return err_resp(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    "Turn does not belong to this chat",
+                );
             }
-            if let Err(resp) = authorize_coding_callback_bot(state, cid, caller_uid, members, meta.bot_user_id) {
+            if let Err(resp) =
+                authorize_coding_callback_bot(state, cid, caller_uid, members, meta.bot_user_id)
+            {
                 return resp;
             }
         }
-        match state.coding_agent_broker.resolve_approval(caller_uid, turn_id, request_id, decision)
+        match state
+            .coding_agent_broker
+            .resolve_approval(caller_uid, turn_id, request_id, decision)
         {
             Ok(outcome) => {
                 let dec_label = match decision {
@@ -3355,9 +4615,11 @@ async fn handle_coding_callback(
                             ok: true,
                             companion_chat_id: Some(cid.0),
                             toast: Some("该审批已处理".to_string()),
-                            inline_keyboard: Some(Vec::new()),..Default::default()
+                            inline_keyboard: Some(Vec::new()),
+                            ..Default::default()
                         }),
-                    ).into_response();
+                    )
+                        .into_response();
                 }
                 let updated_text = format!(
                     "🔐 **权限审批已处理** (`{}`)\n**操作**：{}\n**结果**：**{}**",
@@ -3384,30 +4646,47 @@ async fn handle_coding_callback(
                         companion_chat_id: Some(cid.0),
                         toast: Some(dec_label.to_string()),
                         updated_text: Some(updated_text),
-                        inline_keyboard: Some(Vec::new()),..Default::default()
+                        inline_keyboard: Some(Vec::new()),
+                        ..Default::default()
                     }),
-                ).into_response();
+                )
+                    .into_response();
             }
             Err(err) if err == "FORBIDDEN" => {
-                return err_resp(StatusCode::FORBIDDEN, "forbidden", CODING_AGENT_OWNER_ONLY_MSG);
+                return err_resp(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    CODING_AGENT_OWNER_ONLY_MSG,
+                );
             }
-            Err(err) => { return err_resp(StatusCode::BAD_REQUEST, "approval_failed", &err); }
+            Err(err) => {
+                return err_resp(StatusCode::BAD_REQUEST, "approval_failed", &err);
+            }
         }
     }
 
     if let Some(turn_id) = data.strip_prefix("coding:stop:") {
         if let Some(meta) = state.coding_agent_broker.get_turn_meta(turn_id) {
             if meta.chat_id != cid.0 {
-                return err_resp(StatusCode::FORBIDDEN, "forbidden", "Turn does not belong to this chat");
+                return err_resp(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    "Turn does not belong to this chat",
+                );
             }
-            if let Err(resp) = authorize_coding_callback_bot(state, cid, caller_uid, members, meta.bot_user_id) {
+            if let Err(resp) =
+                authorize_coding_callback_bot(state, cid, caller_uid, members, meta.bot_user_id)
+            {
                 return resp;
             }
         }
         match state.coding_agent_broker.cancel_turn(caller_uid, turn_id) {
             Ok(()) => {
                 if req.message_id > 0 {
-                    let _ = state.db.save_message_extras(cid, MsgId(req.message_id), Some("[]"), None);
+                    let _ =
+                        state
+                            .db
+                            .save_message_extras(cid, MsgId(req.message_id), Some("[]"), None);
                 }
                 return (
                     StatusCode::OK,
@@ -3415,12 +4694,18 @@ async fn handle_coding_callback(
                         ok: true,
                         companion_chat_id: Some(cid.0),
                         toast: Some("⏹️ 已发送停止指令".to_string()),
-                        inline_keyboard: Some(Vec::new()),..Default::default()
+                        inline_keyboard: Some(Vec::new()),
+                        ..Default::default()
                     }),
-                ).into_response();
+                )
+                    .into_response();
             }
             Err(err) if err == "FORBIDDEN" => {
-                return err_resp(StatusCode::FORBIDDEN, "forbidden", CODING_AGENT_OWNER_ONLY_MSG);
+                return err_resp(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    CODING_AGENT_OWNER_ONLY_MSG,
+                );
             }
             Err(err) => {
                 return (
@@ -3429,43 +4714,67 @@ async fn handle_coding_callback(
                         ok: false,
                         companion_chat_id: Some(cid.0),
                         toast: Some(err),
-                        inline_keyboard: Some(Vec::new()),..Default::default()
+                        inline_keyboard: Some(Vec::new()),
+                        ..Default::default()
                     }),
-                ).into_response();
+                )
+                    .into_response();
             }
         }
     }
 
     if let Some(rest) = data.strip_prefix("coding:diff:") {
         let Some((bot_id_str, turn_idx_str)) = rest.split_once(':') else {
-            return err_resp(StatusCode::BAD_REQUEST, "invalid_callback", "Malformed diff callback");
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_callback",
+                "Malformed diff callback",
+            );
         };
         let Ok(bot_id) = bot_id_str.parse::<i64>() else {
             return err_resp(StatusCode::BAD_REQUEST, "invalid_bot_id", "Invalid bot id");
         };
         let Ok(turn_idx) = turn_idx_str.parse::<u64>() else {
-            return err_resp(StatusCode::BAD_REQUEST, "invalid_turn_idx", "Invalid turn index");
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_turn_idx",
+                "Invalid turn index",
+            );
         };
-        let (reg_bot, cfg) = match authorize_coding_callback_bot(state, cid, caller_uid, members, bot_id) {
-            Ok(v) => v,
-            Err(resp) => return resp,
-        };
-        let reply = match state.coding_agent_broker.send_control(
+        let (reg_bot, cfg) =
+            match authorize_coding_callback_bot(state, cid, caller_uid, members, bot_id) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+        let reply = match state
+            .coding_agent_broker
+            .send_control(
                 &reg_bot,
                 &cfg,
                 cid,
                 topic_raw,
                 is_forum_topic,
-                CodingControlAction::GetDiff { turn_idx: Some(turn_idx), },
+                CodingControlAction::GetDiff {
+                    turn_idx: Some(turn_idx),
+                },
                 crate::coding_agent_broker::DEFAULT_CODING_CONTROL_TIMEOUT,
-            ).await
+            )
+            .await
         {
             Ok(CodingHostEvent::ControlResult { markdown_reply, .. }) => markdown_reply,
             Ok(_) => "⚠️ 主机返回了非预期响应。".to_string(),
             Err(e) => e,
         };
-        let mid = send_bot_chat_reply_in_topic(state, cid, UserId(bot_id as u64), &reply, Vec::new(), topic_id)
-        .map(|m| m.0).ok();
+        let mid = send_bot_chat_reply_in_topic(
+            state,
+            cid,
+            UserId(bot_id as u64),
+            &reply,
+            Vec::new(),
+            topic_id,
+        )
+        .map(|m| m.0)
+        .ok();
         return (
             StatusCode::OK,
             Json(PeerBotActionResult {
@@ -3473,39 +4782,63 @@ async fn handle_coding_callback(
                 companion_chat_id: Some(cid.0),
                 system_message: Some(reply),
                 reply_message_id: mid,
-                toast: Some(format!("已获取 Turn #{turn_idx} Diff")),..Default::default()
+                toast: Some(format!("已获取 Turn #{turn_idx} Diff")),
+                ..Default::default()
             }),
-        ).into_response();
+        )
+            .into_response();
     }
 
     if let Some(rest) = data.strip_prefix("coding:rollback:") {
         let Some((bot_id_str, turn_idx_str)) = rest.split_once(':') else {
-            return err_resp(StatusCode::BAD_REQUEST, "invalid_callback", "Malformed rollback callback");
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_callback",
+                "Malformed rollback callback",
+            );
         };
         let Ok(bot_id) = bot_id_str.parse::<i64>() else {
             return err_resp(StatusCode::BAD_REQUEST, "invalid_bot_id", "Invalid bot id");
         };
         let Ok(turn_idx) = turn_idx_str.parse::<u64>() else {
-            return err_resp(StatusCode::BAD_REQUEST, "invalid_turn_idx", "Invalid turn index");
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_turn_idx",
+                "Invalid turn index",
+            );
         };
-        if let Err(resp) = authorize_coding_callback_bot(state, cid, caller_uid, members, bot_id) { return resp; }
-        let confirm_text = format!("⚠️ **确认回滚工作区到 Turn #{turn_idx} 检查点？**\n此操作将还原该轮引入的文件变更。");
+        if let Err(resp) = authorize_coding_callback_bot(state, cid, caller_uid, members, bot_id) {
+            return resp;
+        }
+        let confirm_text = format!(
+            "⚠️ **确认回滚工作区到 Turn #{turn_idx} 检查点？**\n此操作将还原该轮引入的文件变更。"
+        );
         let kb = vec![vec![
             InlineKeyboardButton {
                 text: format!("⚠️ 确认回滚 (Turn #{turn_idx})"),
                 callback_data: Some(format!("coding:rollback_confirm:{bot_id}:{turn_idx}")),
                 url: None,
-                web_app_url: None,..Default::default()
+                web_app_url: None,
+                ..Default::default()
             },
             InlineKeyboardButton {
                 text: "❎ 取消".to_string(),
                 callback_data: Some(format!("coding:rollback_cancel:{bot_id}:{turn_idx}")),
                 url: None,
-                web_app_url: None,..Default::default()
+                web_app_url: None,
+                ..Default::default()
             },
         ]];
-        let mid = send_bot_chat_reply_in_topic(state, cid, UserId(bot_id as u64), &confirm_text, kb.clone(), topic_id)
-        .map(|m| m.0).ok();
+        let mid = send_bot_chat_reply_in_topic(
+            state,
+            cid,
+            UserId(bot_id as u64),
+            &confirm_text,
+            kb.clone(),
+            topic_id,
+        )
+        .map(|m| m.0)
+        .ok();
         return (
             StatusCode::OK,
             Json(PeerBotActionResult {
@@ -3514,25 +4847,36 @@ async fn handle_coding_callback(
                 system_message: Some(confirm_text),
                 reply_message_id: mid,
                 inline_keyboard: Some(kb),
-                toast: Some("请点击确认按钮以执行回滚".to_string()),..Default::default()
+                toast: Some("请点击确认按钮以执行回滚".to_string()),
+                ..Default::default()
             }),
-        ).into_response();
+        )
+            .into_response();
     }
 
     if let Some(rest) = data.strip_prefix("coding:rollback_confirm:") {
         let Some((bot_id_str, turn_idx_str)) = rest.split_once(':') else {
-            return err_resp(StatusCode::BAD_REQUEST, "invalid_callback", "Malformed rollback_confirm callback");
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_callback",
+                "Malformed rollback_confirm callback",
+            );
         };
         let Ok(bot_id) = bot_id_str.parse::<i64>() else {
             return err_resp(StatusCode::BAD_REQUEST, "invalid_bot_id", "Invalid bot id");
         };
         let Ok(turn_idx) = turn_idx_str.parse::<u64>() else {
-            return err_resp(StatusCode::BAD_REQUEST, "invalid_turn_idx", "Invalid turn index");
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_turn_idx",
+                "Invalid turn index",
+            );
         };
-        let (reg_bot, cfg) = match authorize_coding_callback_bot(state, cid, caller_uid, members, bot_id) {
-            Ok(v) => v,
-            Err(resp) => return resp,
-        };
+        let (reg_bot, cfg) =
+            match authorize_coding_callback_bot(state, cid, caller_uid, members, bot_id) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
         if req.message_id > 0 {
             if let Ok((Some(ikb_raw), _, _)) =
                 state.db.get_message_extras(cid, MsgId(req.message_id))
@@ -3544,22 +4888,31 @@ async fn handle_coding_callback(
                             ok: true,
                             companion_chat_id: Some(cid.0),
                             toast: Some("该回滚确认已处理".to_string()),
-                            inline_keyboard: Some(Vec::new()),..Default::default()
+                            inline_keyboard: Some(Vec::new()),
+                            ..Default::default()
                         }),
-                    ).into_response();
+                    )
+                        .into_response();
                 }
             }
-            let _ = state.db.save_message_extras(cid, MsgId(req.message_id), Some("[]"), None);
+            let _ = state
+                .db
+                .save_message_extras(cid, MsgId(req.message_id), Some("[]"), None);
         }
-        let reply = match state.coding_agent_broker.send_control(
+        let reply = match state
+            .coding_agent_broker
+            .send_control(
                 &reg_bot,
                 &cfg,
                 cid,
                 topic_raw,
                 is_forum_topic,
-                CodingControlAction::RollbackCheckpoint { turn_idx: Some(turn_idx), },
+                CodingControlAction::RollbackCheckpoint {
+                    turn_idx: Some(turn_idx),
+                },
                 crate::coding_agent_broker::DEFAULT_CODING_CONTROL_TIMEOUT,
-            ).await
+            )
+            .await
         {
             Ok(CodingHostEvent::ControlResult { markdown_reply, .. }) => markdown_reply,
             Ok(_) => "⚠️ 主机返回了非预期响应。".to_string(),
@@ -3574,7 +4927,14 @@ async fn handle_coding_callback(
                 Some(Vec::new()),
             );
         } else {
-            let _ = send_bot_chat_reply_in_topic(state, cid, UserId(bot_id as u64), &reply, Vec::new(), topic_id);
+            let _ = send_bot_chat_reply_in_topic(
+                state,
+                cid,
+                UserId(bot_id as u64),
+                &reply,
+                Vec::new(),
+                topic_id,
+            );
         }
         return (
             StatusCode::OK,
@@ -3583,19 +4943,27 @@ async fn handle_coding_callback(
                 companion_chat_id: Some(cid.0),
                 updated_text: Some(reply),
                 inline_keyboard: Some(Vec::new()),
-                toast: Some(format!("已执行 Turn #{turn_idx} 回滚")),..Default::default()
+                toast: Some(format!("已执行 Turn #{turn_idx} 回滚")),
+                ..Default::default()
             }),
-        ).into_response();
+        )
+            .into_response();
     }
 
     if let Some(rest) = data.strip_prefix("coding:rollback_cancel:") {
         let Some((bot_id_str, _turn_idx_str)) = rest.split_once(':') else {
-            return err_resp(StatusCode::BAD_REQUEST, "invalid_callback", "Malformed rollback_cancel callback");
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_callback",
+                "Malformed rollback_cancel callback",
+            );
         };
         let Ok(bot_id) = bot_id_str.parse::<i64>() else {
             return err_resp(StatusCode::BAD_REQUEST, "invalid_bot_id", "Invalid bot id");
         };
-        if let Err(resp) = authorize_coding_callback_bot(state, cid, caller_uid, members, bot_id) { return resp; }
+        if let Err(resp) = authorize_coding_callback_bot(state, cid, caller_uid, members, bot_id) {
+            return resp;
+        }
         let text = "❎ 已取消回滚操作。".to_string();
         if req.message_id > 0 {
             let _ = crate::coding_agent_broker::edit_bot_chat_message(
@@ -3613,38 +4981,59 @@ async fn handle_coding_callback(
                 companion_chat_id: Some(cid.0),
                 updated_text: Some(text),
                 inline_keyboard: Some(Vec::new()),
-                toast: Some("已取消回滚".to_string()),..Default::default()
+                toast: Some("已取消回滚".to_string()),
+                ..Default::default()
             }),
-        ).into_response();
+        )
+            .into_response();
     }
 
     if let Some(rest) = data.strip_prefix("coding:pr:") {
         let Some((bot_id_str, _turn_idx_str)) = rest.split_once(':') else {
-            return err_resp(StatusCode::BAD_REQUEST, "invalid_callback", "Malformed pr callback");
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_callback",
+                "Malformed pr callback",
+            );
         };
         let Ok(bot_id) = bot_id_str.parse::<i64>() else {
             return err_resp(StatusCode::BAD_REQUEST, "invalid_bot_id", "Invalid bot id");
         };
-        let (reg_bot, cfg) = match authorize_coding_callback_bot(state, cid, caller_uid, members, bot_id) {
-            Ok(v) => v,
-            Err(resp) => return resp,
-        };
-        let reply = match state.coding_agent_broker.send_control(
+        let (reg_bot, cfg) =
+            match authorize_coding_callback_bot(state, cid, caller_uid, members, bot_id) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+        let reply = match state
+            .coding_agent_broker
+            .send_control(
                 &reg_bot,
                 &cfg,
                 cid,
                 topic_raw,
                 is_forum_topic,
-                CodingControlAction::CommitAndPr { message: None, title: None, },
+                CodingControlAction::CommitAndPr {
+                    message: None,
+                    title: None,
+                },
                 crate::coding_agent_broker::DEFAULT_CODING_CONTROL_TIMEOUT,
-            ).await
+            )
+            .await
         {
             Ok(CodingHostEvent::ControlResult { markdown_reply, .. }) => markdown_reply,
             Ok(_) => "⚠️ 主机返回了非预期响应。".to_string(),
             Err(e) => e,
         };
-        let mid = send_bot_chat_reply_in_topic(state, cid, UserId(bot_id as u64), &reply, Vec::new(), topic_id)
-        .map(|m| m.0).ok();
+        let mid = send_bot_chat_reply_in_topic(
+            state,
+            cid,
+            UserId(bot_id as u64),
+            &reply,
+            Vec::new(),
+            topic_id,
+        )
+        .map(|m| m.0)
+        .ok();
         return (
             StatusCode::OK,
             Json(PeerBotActionResult {
@@ -3652,22 +5041,29 @@ async fn handle_coding_callback(
                 companion_chat_id: Some(cid.0),
                 system_message: Some(reply),
                 reply_message_id: mid,
-                toast: Some("已执行 Commit & PR".to_string()),..Default::default()
+                toast: Some("已执行 Commit & PR".to_string()),
+                ..Default::default()
             }),
-        ).into_response();
+        )
+            .into_response();
     }
 
     if let Some(rest) = data.strip_prefix("coding:model:") {
         let Some((bot_id_str, model)) = rest.split_once(':') else {
-            return err_resp(StatusCode::BAD_REQUEST, "invalid_callback", "Malformed model callback");
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_callback",
+                "Malformed model callback",
+            );
         };
         let Ok(bot_id) = bot_id_str.parse::<i64>() else {
             return err_resp(StatusCode::BAD_REQUEST, "invalid_bot_id", "Invalid bot id");
         };
-        let (reg_bot, mut cfg) = match authorize_coding_callback_bot(state, cid, caller_uid, members, bot_id) {
-            Ok(v) => v,
-            Err(resp) => return resp,
-        };
+        let (reg_bot, mut cfg) =
+            match authorize_coding_callback_bot(state, cid, caller_uid, members, bot_id) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
         let (_, reply) = apply_coding_config_control(
             state,
             &reg_bot,
@@ -3675,8 +5071,11 @@ async fn handle_coding_callback(
             cid,
             topic_raw,
             is_forum_topic,
-            CodingControlAction::SetModel { model: model.to_string(), },
-        ).await;
+            CodingControlAction::SetModel {
+                model: model.to_string(),
+            },
+        )
+        .await;
         if req.message_id > 0 {
             let _ = crate::coding_agent_broker::edit_bot_chat_message(
                 state,
@@ -3693,25 +5092,36 @@ async fn handle_coding_callback(
                 companion_chat_id: Some(cid.0),
                 updated_text: Some(reply),
                 inline_keyboard: Some(Vec::new()),
-                toast: Some(format!("已切换模型为 {model}")),..Default::default()
+                toast: Some(format!("已切换模型为 {model}")),
+                ..Default::default()
             }),
-        ).into_response();
+        )
+            .into_response();
     }
 
     if let Some(rest) = data.strip_prefix("coding:mode:") {
         let Some((bot_id_str, mode_str)) = rest.split_once(':') else {
-            return err_resp(StatusCode::BAD_REQUEST, "invalid_callback", "Malformed mode callback");
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_callback",
+                "Malformed mode callback",
+            );
         };
         let Ok(bot_id) = bot_id_str.parse::<i64>() else {
             return err_resp(StatusCode::BAD_REQUEST, "invalid_bot_id", "Invalid bot id");
         };
         let Some(mode) = CodingPermissionMode::parse(mode_str) else {
-            return err_resp(StatusCode::BAD_REQUEST, "invalid_mode", "Invalid permission mode");
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_mode",
+                "Invalid permission mode",
+            );
         };
-        let (reg_bot, mut cfg) = match authorize_coding_callback_bot(state, cid, caller_uid, members, bot_id) {
-            Ok(v) => v,
-            Err(resp) => return resp,
-        };
+        let (reg_bot, mut cfg) =
+            match authorize_coding_callback_bot(state, cid, caller_uid, members, bot_id) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
         let (_, reply) = apply_coding_config_control(
             state,
             &reg_bot,
@@ -3720,9 +5130,18 @@ async fn handle_coding_callback(
             topic_raw,
             is_forum_topic,
             CodingControlAction::SetPermissionMode { mode },
-        ).await;
-        let mid = send_bot_chat_reply_in_topic(state, cid, UserId(bot_id as u64), &reply, Vec::new(), topic_id)
-        .map(|m| m.0).ok();
+        )
+        .await;
+        let mid = send_bot_chat_reply_in_topic(
+            state,
+            cid,
+            UserId(bot_id as u64),
+            &reply,
+            Vec::new(),
+            topic_id,
+        )
+        .map(|m| m.0)
+        .ok();
         return (
             StatusCode::OK,
             Json(PeerBotActionResult {
@@ -3730,12 +5149,18 @@ async fn handle_coding_callback(
                 companion_chat_id: Some(cid.0),
                 system_message: Some(reply),
                 reply_message_id: mid,
-                toast: Some(format!("已切换权限模式: {}", mode.label_zh())),..Default::default()
+                toast: Some(format!("已切换权限模式: {}", mode.label_zh())),
+                ..Default::default()
             }),
-        ).into_response();
+        )
+            .into_response();
     }
 
-    err_resp(StatusCode::BAD_REQUEST, "unknown_coding_callback", "Unsupported coding callback action")
+    err_resp(
+        StatusCode::BAD_REQUEST,
+        "unknown_coding_callback",
+        "Unsupported coding callback action",
+    )
 }
 
 // ============================================================================
@@ -3770,8 +5195,12 @@ pub fn initial_state_for_app(app: &MiniAppRecord) -> Value {
     let mut map = Map::new();
     for w in &schema.widgets {
         match w.kind {
-            MiniAppWidgetType::Counter => { map.insert(w.id.clone(), json!(w.count)); }
-            MiniAppWidgetType::Toggle => { map.insert(w.id.clone(), json!(w.checked)); }
+            MiniAppWidgetType::Counter => {
+                map.insert(w.id.clone(), json!(w.count));
+            }
+            MiniAppWidgetType::Toggle => {
+                map.insert(w.id.clone(), json!(w.checked));
+            }
             MiniAppWidgetType::MetricCard => {
                 if w.count != 0 {
                     map.insert(w.id.clone(), json!(w.count));
@@ -3779,14 +5208,17 @@ pub fn initial_state_for_app(app: &MiniAppRecord) -> Value {
                     map.insert(w.id.clone(), json!(w.value));
                 }
             }
-            _ => { map.insert(w.id.clone(), json!(w.value)); }
+            _ => {
+                map.insert(w.id.clone(), json!(w.value));
+            }
         }
     }
     match detect_app_domain(&schema, app) {
         "pomodoro_focus" => {
             map.entry("duration_minutes").or_insert_with(|| json!(25));
             map.entry("completed_sessions").or_insert_with(|| json!(3));
-            map.entry("focus_minutes_today").or_insert_with(|| json!(75));
+            map.entry("focus_minutes_today")
+                .or_insert_with(|| json!(75));
             map.entry("status").or_insert_with(|| json!("ready"));
         }
         "split_bill" => {
@@ -3808,9 +5240,9 @@ pub fn initial_state_for_app(app: &MiniAppRecord) -> Value {
             map.entry("total_amount").or_insert_with(|| json!(0.0));
         }
         "todo_tracker" => {
-            map.entry("tasks").or_insert_with(|| {
-                json!([{ "title": "确认核心目标", "priority": "高优先级", "done": false }])
-            });
+            map.entry("tasks").or_insert_with(
+                || json!([{ "title": "确认核心目标", "priority": "高优先级", "done": false }]),
+            );
         }
         _ => {
             if app.short_name.eq_ignore_ascii_case("fabushi") {
@@ -3818,9 +5250,12 @@ pub fn initial_state_for_app(app: &MiniAppRecord) -> Value {
                 map.entry("sutra").or_insert_with(|| json!("心经"));
                 map.entry("target_country").or_insert_with(|| json!("ALL"));
                 map.entry("chant_count").or_insert_with(|| json!(108));
-                map.entry("total_transfer_bytes").or_insert_with(|| json!(0));
-                map.entry("total_practice_sessions").or_insert_with(|| json!(0));
-                map.entry("total_practice_chants").or_insert_with(|| json!(0));
+                map.entry("total_transfer_bytes")
+                    .or_insert_with(|| json!(0));
+                map.entry("total_practice_sessions")
+                    .or_insert_with(|| json!(0));
+                map.entry("total_practice_chants")
+                    .or_insert_with(|| json!(0));
             }
             map.entry("records").or_insert_with(|| json!([]));
         }
@@ -3830,7 +5265,9 @@ pub fn initial_state_for_app(app: &MiniAppRecord) -> Value {
 
 pub fn sync_ui_schema_with_state(schema: &MiniAppUiSchema, state_val: &Value) -> MiniAppUiSchema {
     let mut next = schema.clone();
-    let Some(obj) = state_val.as_object() else { return next; };
+    let Some(obj) = state_val.as_object() else {
+        return next;
+    };
     for w in &mut next.widgets {
         if let Some(val) = obj.get(&w.id) {
             match w.kind {
@@ -3839,11 +5276,17 @@ pub fn sync_ui_schema_with_state(schema: &MiniAppUiSchema, state_val: &Value) ->
                         w.count = n;
                         w.value = format!("{n}");
                     } else if let Some(s) = val.as_str() {
-                        if let Ok(n) = s.trim().parse::<i64>() { w.count = n; }
+                        if let Ok(n) = s.trim().parse::<i64>() {
+                            w.count = n;
+                        }
                         w.value = s.to_string();
                     }
                 }
-                MiniAppWidgetType::Toggle => { if let Some(b) = val.as_bool() { w.checked = b; } }
+                MiniAppWidgetType::Toggle => {
+                    if let Some(b) = val.as_bool() {
+                        w.checked = b;
+                    }
+                }
                 MiniAppWidgetType::MetricCard => {
                     if let Some(n) = val.as_i64() {
                         w.count = n;
@@ -3866,17 +5309,29 @@ pub fn sync_ui_schema_with_state(schema: &MiniAppUiSchema, state_val: &Value) ->
                 w.count = mins;
                 w.value = format!("{mins} 分钟");
             }
-            if let Some(st) = obj.get("status").and_then(|v| v.as_str()) { w.subtitle = Some(format!("状态: {st}")); }
+            if let Some(st) = obj.get("status").and_then(|v| v.as_str()) {
+                w.subtitle = Some(format!("状态: {st}"));
+            }
         } else if w.id == "per_person" {
-            if let Some(pp) = obj.get("per_person").and_then(|v| v.as_f64()) { w.value = format!("¥{pp:.2}"); }
-            if let Some(cnt) = obj.get("entries").and_then(|v| v.as_array()).map(|a| a.len()) {
+            if let Some(pp) = obj.get("per_person").and_then(|v| v.as_f64()) {
+                w.value = format!("¥{pp:.2}");
+            }
+            if let Some(cnt) = obj
+                .get("entries")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+            {
                 w.subtitle = Some(format!("累计 {cnt} 笔消费"));
             }
         } else if w.id == "order_stats" {
             if let Some(total) = obj.get("total_amount").and_then(|v| v.as_f64()) {
                 w.value = format!("¥{total:.2}");
             }
-            if let Some(cnt) = obj.get("orders").and_then(|v| v.as_array()).map(|a| a.len()) {
+            if let Some(cnt) = obj
+                .get("orders")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+            {
                 w.count = cnt as i64;
                 w.subtitle = Some(format!("共 {cnt} 笔订单"));
             }
@@ -3886,7 +5341,11 @@ pub fn sync_ui_schema_with_state(schema: &MiniAppUiSchema, state_val: &Value) ->
                 w.value = format!("{cnt} 项");
             }
         } else if w.id == "record_stats" {
-            if let Some(cnt) = obj.get("records").and_then(|v| v.as_array()).map(|a| a.len()) {
+            if let Some(cnt) = obj
+                .get("records")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+            {
                 w.count = cnt as i64;
                 w.value = format!("{cnt} 条");
             }
@@ -3904,7 +5363,10 @@ pub fn sync_ui_schema_with_state(schema: &MiniAppUiSchema, state_val: &Value) ->
 fn parse_number_from_label(label: &str) -> Option<f64> {
     let pos = label.find('¥').or_else(|| label.find('$'))?;
     let after = &label[pos + label[pos..].chars().next()?.len_utf8()..];
-    let digits: String = after.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+    let digits: String = after
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
     digits.parse::<f64>().ok()
 }
 
@@ -3920,7 +5382,10 @@ fn value_as_i64(v: Option<&Value>, default: i64) -> i64 {
     match v {
         Some(Value::Number(n)) => n.as_i64().unwrap_or(default),
         Some(Value::String(s)) => {
-            let digits: String = s.chars().take_while(|c| c.is_ascii_digit() || *c == '-').collect();
+            let digits: String = s
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '-')
+                .collect();
             digits.parse::<i64>().unwrap_or(default)
         }
         _ => default,
@@ -3934,7 +5399,10 @@ pub fn reduce_mini_app_action(
 ) -> (Value, String, Option<String>, bool) {
     let mut state = match current_state {
         Value::Object(m) => m,
-        _ => match initial_state_for_app(app) { Value::Object(m) => m, _ => Map::new(), },
+        _ => match initial_state_for_app(app) {
+            Value::Object(m) => m,
+            _ => Map::new(),
+        },
     };
     let schema: MiniAppUiSchema =
         serde_json::from_str(&app.ui_schema_json).unwrap_or_else(|_| fallback_schema_for_app(app));
@@ -3946,7 +5414,10 @@ pub fn reduce_mini_app_action(
             let val = req.value.clone().unwrap_or(Value::Null);
             state.insert(wid.to_string(), val.clone());
             if wid == "preset" && domain == "pomodoro_focus" {
-                let mins = val.as_str().and_then(|s| s.split_whitespace().next()).and_then(|s| s.parse::<i64>().ok())
+                let mins = val
+                    .as_str()
+                    .and_then(|s| s.split_whitespace().next())
+                    .and_then(|s| s.parse::<i64>().ok())
                     .unwrap_or(25);
                 state.insert("duration_minutes".into(), json!(mins));
             }
@@ -3957,7 +5428,10 @@ pub fn reduce_mini_app_action(
                 state.insert("per_person".into(), json!(pp));
                 state.insert(
                     "ai_summary".into(),
-                    json!(format!("当前消费 ¥{amount:.2}，按 {} 人 AA，每人应付 ¥{pp:.2}。", count as i64)),
+                    json!(format!(
+                        "当前消费 ¥{amount:.2}，按 {} 人 AA，每人应付 ¥{pp:.2}。",
+                        count as i64
+                    )),
                 );
             }
             return (Value::Object(state), format!("已更新 {}", wid), None, false);
@@ -3970,24 +5444,43 @@ pub fn reduce_mini_app_action(
                 let dur = value_as_i64(state.get("duration_minutes"), 25);
                 let prev_count = value_as_i64(state.get("completed_sessions"), 0);
                 let prev_mins = value_as_i64(state.get("focus_minutes_today"), 0);
-                let task = state.get("task").and_then(|v| v.as_str()).unwrap_or("专注任务").to_string();
+                let task = state
+                    .get("task")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("专注任务")
+                    .to_string();
                 let new_count = prev_count + 1;
                 let new_mins = prev_mins + dur;
                 state.insert("completed_sessions".into(), json!(new_count));
                 state.insert("focus_minutes_today".into(), json!(new_mins));
                 state.insert("status".into(), json!("completed"));
-                let tip = format!("太棒了！刚完成「{task}」{dur} 分钟。今日已累计 {new_count} 个番茄（{new_mins} 分钟），建议站起来喝口水休息一下。");
+                let tip = format!(
+                    "太棒了！刚完成「{task}」{dur} 分钟。今日已累计 {new_count} 个番茄（{new_mins} 分钟），建议站起来喝口水休息一下。"
+                );
                 state.insert("ai_summary".into(), json!(tip));
                 return (Value::Object(state), tip, None, false);
             }
             "split_bill" => {
-                let item = state.get("item_name").and_then(|v| v.as_str()).unwrap_or("聚会消费").to_string();
+                let item = state
+                    .get("item_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("聚会消费")
+                    .to_string();
                 let amount = value_as_f64(state.get("amount"), 60.0);
                 let people = value_as_i64(state.get("split_count"), 3).max(1);
                 let pp = (amount / people as f64 * 100.0).round() / 100.0;
-                let mut entries = state.get("entries").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-                entries.push(json!({ "item": item, "amount": amount, "people": people, "per_person": pp }));
-                let total: f64 = entries.iter().filter_map(|e| e.get("amount").and_then(|v| v.as_f64())).sum();
+                let mut entries = state
+                    .get("entries")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                entries.push(
+                    json!({ "item": item, "amount": amount, "people": people, "per_person": pp }),
+                );
+                let total: f64 = entries
+                    .iter()
+                    .filter_map(|e| e.get("amount").and_then(|v| v.as_f64()))
+                    .sum();
                 let summary = format!(
                     "已记入「{item}」¥{amount:.2}（{people} 人每人 ¥{pp:.2}）。账本共 {} 笔，累计 ¥{total:.2}。",
                     entries.len()
@@ -3998,27 +5491,60 @@ pub fn reduce_mini_app_action(
                 return (Value::Object(state), summary, None, false);
             }
             "team_poll" => {
-                let topic = state.get("topic").and_then(|v| v.as_str()).unwrap_or("团队投票").to_string();
-                let selected = state.get("selected_option").and_then(|v| v.as_str()).unwrap_or("方案 A").to_string();
-                let mut votes = state.get("votes").and_then(|v| v.as_object()).cloned().unwrap_or_default();
+                let topic = state
+                    .get("topic")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("团队投票")
+                    .to_string();
+                let selected = state
+                    .get("selected_option")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("方案 A")
+                    .to_string();
+                let mut votes = state
+                    .get("votes")
+                    .and_then(|v| v.as_object())
+                    .cloned()
+                    .unwrap_or_default();
                 let next_val = votes.get(&selected).and_then(|v| v.as_i64()).unwrap_or(0) + 1;
                 votes.insert(selected.clone(), json!(next_val));
                 let total_votes: i64 = votes.values().filter_map(|v| v.as_i64()).sum();
-                let leader = votes.iter().max_by_key(|(_, v)| v.as_i64().unwrap_or(0))
-                    .map(|(k, v)| format!("{} ({} 票)", k, v.as_i64().unwrap_or(0))).unwrap_or_default();
-                let summary = format!("已为「{selected}」投票 +1！当前议题《{topic}》累计 {total_votes} 票，领先选项：{leader}。");
+                let leader = votes
+                    .iter()
+                    .max_by_key(|(_, v)| v.as_i64().unwrap_or(0))
+                    .map(|(k, v)| format!("{} ({} 票)", k, v.as_i64().unwrap_or(0)))
+                    .unwrap_or_default();
+                let summary = format!(
+                    "已为「{selected}」投票 +1！当前议题《{topic}》累计 {total_votes} 票，领先选项：{leader}。"
+                );
                 state.insert("votes".into(), Value::Object(votes));
                 state.insert("ai_summary".into(), json!(summary));
                 return (Value::Object(state), summary, None, false);
             }
             "order_store" => {
-                let item = state.get("selected_item").and_then(|v| v.as_str()).unwrap_or("经典美式 ¥22").to_string();
-                let temp = state.get("temperature").and_then(|v| v.as_str()).unwrap_or("标准").to_string();
+                let item = state
+                    .get("selected_item")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("经典美式 ¥22")
+                    .to_string();
+                let temp = state
+                    .get("temperature")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("标准")
+                    .to_string();
                 let qty = value_as_i64(state.get("quantity"), 1).max(1);
                 let unit_price = parse_number_from_label(&item).unwrap_or(25.0);
                 let line_total = unit_price * qty as f64;
-                let note = state.get("note").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let mut orders = state.get("orders").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                let note = state
+                    .get("note")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let mut orders = state
+                    .get("orders")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
                 orders.push(json!({
                     "item": item,
                     "temperature": temp,
@@ -4026,7 +5552,10 @@ pub fn reduce_mini_app_action(
                     "note": note,
                     "subtotal": line_total,
                 }));
-                let total: f64 = orders.iter().filter_map(|o| o.get("subtotal").and_then(|v| v.as_f64())).sum();
+                let total: f64 = orders
+                    .iter()
+                    .filter_map(|o| o.get("subtotal").and_then(|v| v.as_f64()))
+                    .sum();
                 let summary = format!(
                     "✅ 已下单：{item} × {qty}（{temp}）小计 ¥{line_total:.2}。当前共 {} 笔订单，合计 ¥{total:.2}。",
                     orders.len()
@@ -4037,22 +5566,52 @@ pub fn reduce_mini_app_action(
                 return (Value::Object(state), summary, None, false);
             }
             "todo_tracker" => {
-                let task = state.get("new_task").and_then(|v| v.as_str()).unwrap_or("新任务").to_string();
-                let prio = state.get("priority").and_then(|v| v.as_str()).unwrap_or("普通").to_string();
-                let mut tasks = state.get("tasks").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                let task = state
+                    .get("new_task")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("新任务")
+                    .to_string();
+                let prio = state
+                    .get("priority")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("普通")
+                    .to_string();
+                let mut tasks = state
+                    .get("tasks")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
                 tasks.push(json!({ "title": task, "priority": prio, "done": false }));
-                let summary = format!("✅ 已添加「{task}」（{prio}），目前清单共 {} 项待办。", tasks.len());
+                let summary = format!(
+                    "✅ 已添加「{task}」（{prio}），目前清单共 {} 项待办。",
+                    tasks.len()
+                );
                 state.insert("tasks".into(), Value::Array(tasks));
                 state.insert("ai_summary".into(), json!(summary));
                 return (Value::Object(state), summary, None, false);
             }
             _ => {
-                let input = state.get("input_text").and_then(|v| v.as_str()).filter(|s| !s.is_empty())
-                    .unwrap_or("工作区更新").to_string();
-                let mode = state.get("mode").and_then(|v| v.as_str()).unwrap_or("标准模式").to_string();
-                let mut records = state.get("records").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                let input = state
+                    .get("input_text")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("工作区更新")
+                    .to_string();
+                let mode = state
+                    .get("mode")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("标准模式")
+                    .to_string();
+                let mut records = state
+                    .get("records")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
                 records.push(json!({ "input": input, "mode": mode }));
-                let summary = format!("✨ AI 已按「{mode}」处理输入「{input}」，累计保存 {} 条工作区记录。", records.len());
+                let summary = format!(
+                    "✨ AI 已按「{mode}」处理输入「{input}」，累计保存 {} 条工作区记录。",
+                    records.len()
+                );
                 state.insert("records".into(), Value::Array(records));
                 state.insert("ai_summary".into(), json!(summary));
                 return (Value::Object(state), summary, None, false);
@@ -4061,12 +5620,29 @@ pub fn reduce_mini_app_action(
     }
 
     if matches!(action_type, "secondary_button_click" | "send_data") {
-        let data_text = req.data.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string)
+        let data_text = req
+            .data
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
             .unwrap_or_else(|| {
-                state.get("ai_summary").and_then(|v| v.as_str()).unwrap_or("已同步小程序数据").to_string()
+                state
+                    .get("ai_summary")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("已同步小程序数据")
+                    .to_string()
             });
-        let chat_message = format!("{} 来自小程序 **{}** 的同步：\n{}", app.icon_emoji, app.title, data_text);
-        return (Value::Object(state), "已将结果发送到伴生机器人对话".into(), Some(chat_message), action_type == "send_data");
+        let chat_message = format!(
+            "{} 来自小程序 **{}** 的同步：\n{}",
+            app.icon_emoji, app.title, data_text
+        );
+        return (
+            Value::Object(state),
+            "已将结果发送到伴生机器人对话".into(),
+            Some(chat_message),
+            action_type == "send_data",
+        );
     }
 
     (Value::Object(state), "操作已执行".to_string(), None, false)
@@ -4083,7 +5659,9 @@ pub fn render_miniapp_html(
     schema: &MiniAppUiSchema,
     initial_state: &Value,
 ) -> String {
-    let schema_json = escape_json_for_inline_script(&serde_json::to_string(schema).unwrap_or_else(|_| "{}".into()),);
+    let schema_json = escape_json_for_inline_script(
+        &serde_json::to_string(schema).unwrap_or_else(|_| "{}".into()),
+    );
     let state_json = escape_json_for_inline_script(
         &serde_json::to_string(initial_state).unwrap_or_else(|_| "{}".into()),
     );
@@ -4274,13 +5852,18 @@ pub fn render_miniapp_html(
 }
 
 pub(crate) fn escape_json_for_inline_script(json: &str) -> String {
-    json.replace('&', "\\u0026").replace('<', "\\u003c").replace('>', "\\u003e").replace('\u{2028}', "\\u2028")
+    json.replace('&', "\\u0026")
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('\u{2028}', "\\u2028")
         .replace('\u{2029}', "\\u2029")
 }
 
 pub(crate) fn sanitize_css_color(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() { return None; }
+    if trimmed.is_empty() {
+        return None;
+    }
     if let Some(hex) = trimmed.strip_prefix('#') {
         if matches!(hex.len(), 3 | 4 | 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Some(format!("#{hex}"));
@@ -4303,7 +5886,10 @@ pub(crate) fn sanitize_css_color(raw: &str) -> Option<String> {
 }
 
 fn html_escape(input: &str) -> String {
-    input.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&#39;")
 }
@@ -4313,8 +5899,13 @@ fn html_escape(input: &str) -> String {
 // ============================================================================
 
 fn build_installed_map(state: &AppState, user_id: i64) -> HashMap<String, (i64, bool)> {
-    state.db.list_user_installed_mini_apps(user_id).unwrap_or_default().into_iter()
-        .map(|(a, inst, _)| (a.app_id, (inst.companion_chat_id, inst.allow_write_access))).collect()
+    state
+        .db
+        .list_user_installed_mini_apps(user_id)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(a, inst, _)| (a.app_id, (inst.companion_chat_id, inst.allow_write_access)))
+        .collect()
 }
 
 /// GET /api/v1/miniapps
@@ -4329,9 +5920,15 @@ pub async fn miniapps_list(
     let installed_map = build_installed_map(&state, uid);
     match state.db.search_published_mini_apps(q, cat) {
         Ok(list) => {
-            let apps: Vec<MiniAppEntry> = list.iter()
-                .map(|a| miniapp_record_to_entry(&state, a, uid, Some(&installed_map))).collect();
-            (StatusCode::OK, Json(json!({ "apps": apps, "total": apps.len() })),).into_response()
+            let apps: Vec<MiniAppEntry> = list
+                .iter()
+                .map(|a| miniapp_record_to_entry(&state, a, uid, Some(&installed_map)))
+                .collect();
+            (
+                StatusCode::OK,
+                Json(json!({ "apps": apps, "total": apps.len() })),
+            )
+                .into_response()
         }
         Err(e) => map_telegram_err(e),
     }
@@ -4343,9 +5940,15 @@ pub async fn miniapps_installed(auth: AuthBearer, State(state): State<Arc<AppSta
     let installed_map = build_installed_map(&state, uid);
     match state.db.list_user_installed_mini_apps(uid) {
         Ok(list) => {
-            let apps: Vec<MiniAppEntry> = list.iter()
-                .map(|(a, _, _)| miniapp_record_to_entry(&state, a, uid, Some(&installed_map))).collect();
-            (StatusCode::OK, Json(json!({ "apps": apps, "total": apps.len() })),).into_response()
+            let apps: Vec<MiniAppEntry> = list
+                .iter()
+                .map(|(a, _, _)| miniapp_record_to_entry(&state, a, uid, Some(&installed_map)))
+                .collect();
+            (
+                StatusCode::OK,
+                Json(json!({ "apps": apps, "total": apps.len() })),
+            )
+                .into_response()
         }
         Err(e) => map_telegram_err(e),
     }
@@ -4357,14 +5960,22 @@ pub async fn bots_list(auth: AuthBearer, State(state): State<Arc<AppState>>) -> 
     let uid = auth.user_id.0 as i64;
     match state.db.list_all_bots() {
         Ok(records) => {
-            let bots: Vec<BotRegistryEntry> = records.iter().filter(|b| {
+            let bots: Vec<BotRegistryEntry> = records
+                .iter()
+                .filter(|b| {
                     is_admin
                         || b.is_official
                         || b.owner_user_id == uid
                         || state.db.bot_has_published_miniapp(b.bot_user_id)
                         || state.db.user_has_dm_with_bot(uid, b.bot_user_id)
-                }).map(|b| bot_record_to_entry_for_viewer(&state, b, uid)).collect();
-            (StatusCode::OK, Json(json!({ "bots": bots, "total": bots.len() })),).into_response()
+                })
+                .map(|b| bot_record_to_entry_for_viewer(&state, b, uid))
+                .collect();
+            (
+                StatusCode::OK,
+                Json(json!({ "bots": bots, "total": bots.len() })),
+            )
+                .into_response()
         }
         Err(e) => map_telegram_err(e),
     }
@@ -4375,7 +5986,11 @@ pub async fn bots_my(auth: AuthBearer, State(state): State<Arc<AppState>>) -> Re
     match state.db.list_bots_by_owner(auth.user_id.0 as i64) {
         Ok(list) => {
             let bots: Vec<BotRegistryEntry> = list.iter().map(bot_record_to_entry).collect();
-            (StatusCode::OK, Json(json!({ "bots": bots, "total": bots.len() })),).into_response()
+            (
+                StatusCode::OK,
+                Json(json!({ "bots": bots, "total": bots.len() })),
+            )
+                .into_response()
         }
         Err(e) => map_telegram_err(e),
     }
@@ -4386,9 +6001,15 @@ pub async fn bots_attach_menu(auth: AuthBearer, State(state): State<Arc<AppState
     let viewer_uid = auth.user_id.0 as i64;
     match state.db.list_attach_menu_bots(viewer_uid) {
         Ok(list) => {
-            let bots: Vec<BotRegistryEntry> = list.into_iter()
-                .map(|(b, _, _)| bot_record_to_entry_for_viewer(&state, &b, viewer_uid)).collect();
-            (StatusCode::OK, Json(json!({ "bots": bots, "total": bots.len() })),).into_response()
+            let bots: Vec<BotRegistryEntry> = list
+                .into_iter()
+                .map(|(b, _, _)| bot_record_to_entry_for_viewer(&state, &b, viewer_uid))
+                .collect();
+            (
+                StatusCode::OK,
+                Json(json!({ "bots": bots, "total": bots.len() })),
+            )
+                .into_response()
         }
         Err(e) => map_telegram_err(e),
     }
@@ -4425,7 +6046,10 @@ pub async fn bots_create(
         &cmds_json,
         false,
         req.allow_attach_menu,
-    ) { Ok(b) => b, Err(e) => return map_telegram_err(e), };
+    ) {
+        Ok(b) => b,
+        Err(e) => return map_telegram_err(e),
+    };
 
     if req.agent_id.is_some()
         || req.avatar_shape.is_some()
@@ -4448,7 +6072,9 @@ pub async fn bots_create(
             req.thinking_level.as_deref(),
             req.approval_mode.as_deref(),
             req.toolset_preset.as_deref(),
-        ) { bot = updated; }
+        ) {
+            bot = updated;
+        }
     }
 
     crate::routes::hermes::save_bot_persona_kv(
@@ -4463,8 +6089,10 @@ pub async fn bots_create(
     );
     let _ = provision_fabushi_bot_with_host(&state.db, &state.fabushi_bots, &bot);
 
-    let companion_cid = ensure_companion_bot_dm_with_welcome(&state, auth.user_id, UserId(bot.bot_user_id as u64),)
-    .ok().map(|(cid, _)| cid.0);
+    let companion_cid =
+        ensure_companion_bot_dm_with_welcome(&state, auth.user_id, UserId(bot.bot_user_id as u64))
+            .ok()
+            .map(|(cid, _)| cid.0);
 
     let resp = BotTokenResponse {
         bot: bot_record_to_entry(&bot),
@@ -4479,23 +6107,31 @@ fn resolve_bot_record_by_key(
     key: &str,
 ) -> gpui_telegram_core::error::Result<Option<BotRegistryRecord>> {
     let trimmed = key.trim().trim_start_matches('@');
-    if trimmed.is_empty() { return Ok(None); }
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
     if let Ok(uid) = trimmed.parse::<i64>() {
-        if let Some(found) = state.db.get_bot_by_user_id(uid)? { return Ok(Some(found)); }
+        if let Some(found) = state.db.get_bot_by_user_id(uid)? {
+            return Ok(Some(found));
+        }
     }
     if let Some(inst) = state.fabushi_bots.get_by_agent_id_or_username(trimmed) {
-        if let Some(found) = state.db.get_bot_by_user_id(inst.bot_user_id)? { return Ok(Some(found)); }
+        if let Some(found) = state.db.get_bot_by_user_id(inst.bot_user_id)? {
+            return Ok(Some(found));
+        }
     }
     state.db.get_bot_by_username(trimmed)
 }
 
 /// GET /api/v1/fabushi-bots
-pub async fn fabushi_bots_list(auth: AuthBearer, State(state): State<Arc<AppState>>,) -> Response {
+pub async fn fabushi_bots_list(auth: AuthBearer, State(state): State<Arc<AppState>>) -> Response {
     let is_admin = crate::routes::hermes::caller_is_admin(&state, auth.user_id);
     let uid = auth.user_id.0 as i64;
     match state.db.list_all_bots() {
         Ok(records) => {
-            let bots: Vec<FabushiBotSummaryDto> = records.iter().filter(|b| {
+            let bots: Vec<FabushiBotSummaryDto> = records
+                .iter()
+                .filter(|b| {
                     b.bot_user_id != BOTFATHER_USER_ID as i64
                         && !b.is_standard_bot
                         && (is_admin
@@ -4503,8 +6139,14 @@ pub async fn fabushi_bots_list(auth: AuthBearer, State(state): State<Arc<AppStat
                             || b.owner_user_id == uid
                             || state.db.bot_has_published_miniapp(b.bot_user_id)
                             || state.db.user_has_dm_with_bot(uid, b.bot_user_id))
-                }).map(|b| build_fabushi_bot_summary(&state, uid, b, None)).collect();
-            (StatusCode::OK, Json(json!({ "bots": bots, "total": bots.len() })),).into_response()
+                })
+                .map(|b| build_fabushi_bot_summary(&state, uid, b, None))
+                .collect();
+            (
+                StatusCode::OK,
+                Json(json!({ "bots": bots, "total": bots.len() })),
+            )
+                .into_response()
         }
         Err(e) => map_telegram_err(e),
     }
@@ -4518,10 +6160,19 @@ pub async fn fabushi_bots_create(
 ) -> Response {
     let display_name = req.display_name.trim();
     if display_name.is_empty() {
-        return err_resp(StatusCode::BAD_REQUEST, "invalid_display_name", "display_name cannot be empty");
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid_display_name",
+            "display_name cannot be empty",
+        );
     }
 
-    let desired_un = req.username.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(display_name);
+    let desired_un = req
+        .username
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(display_name);
     let username = match state.db.generate_unique_bot_username(desired_un) {
         Ok(u) => u,
         Err(e) => return map_telegram_err(e),
@@ -4531,9 +6182,18 @@ pub async fn fabushi_bots_create(
         coding_agent_bot_commands()
     } else {
         vec![
-            BotCommandSpec { command: "start".into(), description: "开始使用智能体".into(), },
-            BotCommandSpec { command: "help".into(), description: "查看使用帮助".into(), },
-            BotCommandSpec { command: "new".into(), description: "开启全新会话".into(), },
+            BotCommandSpec {
+                command: "start".into(),
+                description: "开始使用智能体".into(),
+            },
+            BotCommandSpec {
+                command: "help".into(),
+                description: "查看使用帮助".into(),
+            },
+            BotCommandSpec {
+                command: "new".into(),
+                description: "开启全新会话".into(),
+            },
         ]
     };
     let cmds_json = serde_json::to_string(&cmds).unwrap_or_else(|_| "[]".into());
@@ -4549,22 +6209,36 @@ pub async fn fabushi_bots_create(
     let description = req.description.trim().to_string();
     let ai_persona = if description.is_empty() {
         if let Some(ref cfg) = req.coding_agent {
-            format!("你是 {} (@{})，运行在本地 {} 工作区的编程智能体。", display_name, username, cfg.provider_kind.display_name())
+            format!(
+                "你是 {} (@{})，运行在本地 {} 工作区的编程智能体。",
+                display_name,
+                username,
+                cfg.provider_kind.display_name()
+            )
         } else {
-            format!("你是 {} (@{})，一个拥有独立记忆与技能空间的 Fabushi Agent 智能体。", display_name, username)
+            format!(
+                "你是 {} (@{})，一个拥有独立记忆与技能空间的 Fabushi Agent 智能体。",
+                display_name, username
+            )
         }
     } else {
         description.clone()
     };
     let effective_pref_model = req.preferred_model.clone().or_else(|| {
-        req.coding_agent.as_ref().and_then(|c| c.model_override.clone())
+        req.coding_agent
+            .as_ref()
+            .and_then(|c| c.model_override.clone())
     });
 
     let mut bot = match state.db.create_registered_bot(
         auth.user_id.0 as i64,
         &username,
         display_name,
-        if description.is_empty() { &title } else { &description },
+        if description.is_empty() {
+            &title
+        } else {
+            &description
+        },
         &title,
         &ai_persona,
         "",
@@ -4572,12 +6246,19 @@ pub async fn fabushi_bots_create(
         &cmds_json,
         false,
         false,
-    ) { Ok(b) => b, Err(e) => return map_telegram_err(e), };
+    ) {
+        Ok(b) => b,
+        Err(e) => return map_telegram_err(e),
+    };
 
     if let Ok(updated) = state.db.update_bot_fabushi_fields(
         bot.bot_user_id,
         Some(display_name),
-        Some(if description.is_empty() { title.as_str() } else { description.as_str() }),
+        Some(if description.is_empty() {
+            title.as_str()
+        } else {
+            description.as_str()
+        }),
         Some(&title),
         Some(&ai_persona),
         req.agent_id.as_deref(),
@@ -4587,13 +6268,19 @@ pub async fn fabushi_bots_create(
         req.thinking_level.as_deref(),
         req.approval_mode.as_deref(),
         req.toolset_preset.as_deref(),
-    ) { bot = updated; }
+    ) {
+        bot = updated;
+    }
 
     if let Some(mut coding_cfg) = req.coding_agent.clone() {
         coding_cfg.workspace_path = coding_cfg.workspace_path.trim().to_string();
         if let Ok(json_str) = serde_json::to_string(&coding_cfg) {
-            if let Ok(updated) = state.db.update_bot_coding_agent_json(bot.bot_user_id, &json_str)
-            { bot = updated; }
+            if let Ok(updated) = state
+                .db
+                .update_bot_coding_agent_json(bot.bot_user_id, &json_str)
+            {
+                bot = updated;
+            }
         }
     }
 
@@ -4609,11 +6296,13 @@ pub async fn fabushi_bots_create(
     );
     let inst = provision_fabushi_bot_with_host(&state.db, &state.fabushi_bots, &bot);
 
-    let companion_cid = ensure_companion_bot_dm_with_welcome(&state, auth.user_id, UserId(bot.bot_user_id as u64),)
-    .ok().map(|(cid, _)| cid.0).unwrap_or(0);
+    let companion_cid =
+        ensure_companion_bot_dm_with_welcome(&state, auth.user_id, UserId(bot.bot_user_id as u64))
+            .ok()
+            .map(|(cid, _)| cid.0)
+            .unwrap_or(0);
 
-    let summary =
-        build_fabushi_bot_summary(&state, auth.user_id.0 as i64, &bot, inst.as_deref());
+    let summary = build_fabushi_bot_summary(&state, auth.user_id.0 as i64, &bot, inst.as_deref());
     let resp = FabushiBotCreateResponse {
         bot: summary,
         registry: bot_record_to_entry(&bot),
@@ -4640,12 +6329,18 @@ pub async fn fabushi_bot_get(
                     &state,
                     auth.user_id,
                     bot.bot_user_id as u64,
-                ) { return resp; }
+                ) {
+                    return resp;
+                }
             }
             let summary = build_fabushi_bot_summary(&state, uid, &bot, None);
             (StatusCode::OK, Json(summary)).into_response()
         }
-        Ok(_) => err_resp(StatusCode::NOT_FOUND, "bot_not_found", "Fabushi bot not found"),
+        Ok(_) => err_resp(
+            StatusCode::NOT_FOUND,
+            "bot_not_found",
+            "Fabushi bot not found",
+        ),
         Err(e) => map_telegram_err(e),
     }
 }
@@ -4659,11 +6354,21 @@ pub async fn fabushi_bot_patch(
 ) -> Response {
     let bot = match resolve_bot_record_by_key(&state, &bot_id) {
         Ok(Some(b)) if b.bot_user_id != BOTFATHER_USER_ID as i64 => b,
-        Ok(_) => return err_resp(StatusCode::NOT_FOUND, "bot_not_found", "Fabushi bot not found"),
+        Ok(_) => {
+            return err_resp(
+                StatusCode::NOT_FOUND,
+                "bot_not_found",
+                "Fabushi bot not found",
+            );
+        }
         Err(e) => return map_telegram_err(e),
     };
 
-    if let Err(resp) = crate::routes::hermes::caller_owns_bot_or_admin(&state, auth.user_id, bot.bot_user_id as u64) {
+    if let Err(resp) = crate::routes::hermes::caller_owns_bot_or_admin(
+        &state,
+        auth.user_id,
+        bot.bot_user_id as u64,
+    ) {
         return resp;
     }
 
@@ -4680,27 +6385,44 @@ pub async fn fabushi_bot_patch(
         req.thinking_level.as_deref(),
         req.approval_mode.as_deref(),
         req.toolset_preset.as_deref(),
-    ) { Ok(u) => u, Err(e) => return map_telegram_err(e), };
+    ) {
+        Ok(u) => u,
+        Err(e) => return map_telegram_err(e),
+    };
 
     if let Some(mut coding_cfg) = req.coding_agent.clone() {
         coding_cfg.workspace_path = coding_cfg.workspace_path.trim().to_string();
         if let Ok(json_str) = serde_json::to_string(&coding_cfg) {
-            if let Ok(coding_updated) = state.db.update_bot_coding_agent_json(updated.bot_user_id, &json_str)
-            { updated = coding_updated; }
+            if let Ok(coding_updated) = state
+                .db
+                .update_bot_coding_agent_json(updated.bot_user_id, &json_str)
+            {
+                updated = coding_updated;
+            }
         }
     } else if req.preferred_model.is_some() {
         if let Some(mut coding_cfg) = updated.coding_agent_config() {
-            coding_cfg.model_override = req.preferred_model.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            coding_cfg.model_override = req
+                .preferred_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
             if let Ok(json_str) = serde_json::to_string(&coding_cfg) {
-                if let Ok(coding_updated) = state.db.update_bot_coding_agent_json(updated.bot_user_id, &json_str)
-                { updated = coding_updated; }
+                if let Ok(coding_updated) = state
+                    .db
+                    .update_bot_coding_agent_json(updated.bot_user_id, &json_str)
+                {
+                    updated = coding_updated;
+                }
             }
         }
     }
 
     let _ = ensure_fabushi_bot_hydrated(&state, updated.bot_user_id);
-    let inst = state.fabushi_bots.update_bot(
+    let inst = state
+        .fabushi_bots
+        .update_bot(
             updated.bot_user_id,
             FabushiBotPatch {
                 display_name: req.display_name.clone(),
@@ -4715,7 +6437,8 @@ pub async fn fabushi_bot_patch(
                 notify_on_agent_updates: req.notify_on_agent_updates,
                 hidden_from_sidebar: req.hidden_from_sidebar,
             },
-        ).ok();
+        )
+        .ok();
 
     crate::routes::hermes::save_bot_persona_kv(
         &state,
@@ -4724,13 +6447,18 @@ pub async fn fabushi_bot_patch(
         &updated.display_name,
         Some(&updated.ai_persona),
         Some(&updated.ai_persona),
-        if updated.preferred_model.trim().is_empty() { None } else { Some(updated.preferred_model.as_str()) },
+        if updated.preferred_model.trim().is_empty() {
+            None
+        } else {
+            Some(updated.preferred_model.as_str())
+        },
         None,
     );
     if req.preferred_model.is_some() {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let sync_req = gpui_telegram_proto::UpdateBotComputerRequest {
-            preferred_model: Some(updated.preferred_model.clone()),..Default::default()
+            preferred_model: Some(updated.preferred_model.clone()),
+            ..Default::default()
         };
         let _ = state.db.upsert_bot_computer_profile(
             auth.user_id.0,
@@ -4753,7 +6481,11 @@ pub async fn miniapps_create(
 ) -> Response {
     let slug = normalize_bot_slug(&req.bot_username);
     let Some(bot) = state.db.get_bot_by_username(&slug).ok().flatten() else {
-        return err_resp(StatusCode::NOT_FOUND, "bot_not_found", "Companion bot not found");
+        return err_resp(
+            StatusCode::NOT_FOUND,
+            "bot_not_found",
+            "Companion bot not found",
+        );
     };
     if bot.owner_user_id != auth.user_id.0 as i64 {
         return err_resp(
@@ -4766,14 +6498,20 @@ pub async fn miniapps_create(
     let bp = synthesize_nl_blueprint(&format!("{} {}", req.title, req.description));
     let schema = match req.ui_schema {
         Some(mut s) if !s.widgets.is_empty() || !s.title.is_empty() => {
-            if s.title.is_empty() { s.title = req.title.clone(); }
-            if s.subtitle.is_empty() { s.subtitle = req.description.clone(); }
+            if s.title.is_empty() {
+                s.title = req.title.clone();
+            }
+            if s.subtitle.is_empty() {
+                s.subtitle = req.description.clone();
+            }
             s
         }
         _ => {
             let mut s = bp.ui_schema;
             s.title = req.title.clone();
-            if !req.description.trim().is_empty() { s.subtitle = req.description.clone(); }
+            if !req.description.trim().is_empty() {
+                s.subtitle = req.description.clone();
+            }
             s
         }
     };
@@ -4785,8 +6523,16 @@ pub async fn miniapps_create(
         &req.short_name,
         &req.title,
         &req.description,
-        if req.category.trim().is_empty() { &bp.app_category } else { &req.category },
-        if req.icon_emoji.trim().is_empty() { &bp.app_icon } else { &req.icon_emoji },
+        if req.category.trim().is_empty() {
+            &bp.app_category
+        } else {
+            &req.category
+        },
+        if req.icon_emoji.trim().is_empty() {
+            &bp.app_icon
+        } else {
+            &req.icon_emoji
+        },
         req.web_url.as_deref(),
         &schema_str,
         true,
@@ -4811,26 +6557,38 @@ pub async fn botfather_nl_create(
     Json(req): Json<NaturalLanguageCreateRequest>,
 ) -> Response {
     let prompt = req.prompt.trim();
-    if prompt.is_empty() { return err_resp(StatusCode::BAD_REQUEST, "invalid_prompt", "prompt cannot be empty"); }
+    if prompt.is_empty() {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid_prompt",
+            "prompt cannot be empty",
+        );
+    }
     let (bot, app) = match execute_nl_create_with_avatar(
         &state,
         auth.user_id,
         prompt,
         req.avatar_shape.as_deref(),
         req.avatar_color.as_deref(),
-    ) { Ok(res) => res, Err(e) => return err_resp(StatusCode::BAD_REQUEST, "nl_create_failed", &e), };
+    ) {
+        Ok(res) => res,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, "nl_create_failed", &e),
+    };
 
-    let (companion_cid, _) = ensure_companion_bot_dm_with_welcome(
-        &state,
-        auth.user_id,
-        UserId(bot.bot_user_id as u64),
-    ).unwrap_or((ChatId(0), false));
+    let (companion_cid, _) =
+        ensure_companion_bot_dm_with_welcome(&state, auth.user_id, UserId(bot.bot_user_id as u64))
+            .unwrap_or((ChatId(0), false));
 
     let (summary_markdown, _) =
         format_nl_created_reply(&bot, &app, state.config.normalized_public_base_url());
     let resp = NaturalLanguageCreateResponse {
         bot: bot_record_to_entry(&bot),
-        app: Some(miniapp_record_to_entry(&state, &app, auth.user_id.0 as i64, None)),
+        app: Some(miniapp_record_to_entry(
+            &state,
+            &app,
+            auth.user_id.0 as i64,
+            None,
+        )),
         bot_token: bot.bot_token,
         companion_chat_id: companion_cid.0,
         summary_markdown,
@@ -4846,16 +6604,33 @@ pub async fn miniapps_install(
     body: Bytes,
 ) -> Response {
     let req: InstallMiniAppRequest = if body.is_empty() {
-        InstallMiniAppRequest { allow_write_access: true }
+        InstallMiniAppRequest {
+            allow_write_access: true,
+        }
     } else {
-        serde_json::from_slice(&body).unwrap_or(InstallMiniAppRequest { allow_write_access: true })
+        serde_json::from_slice(&body).unwrap_or(InstallMiniAppRequest {
+            allow_write_access: true,
+        })
     };
 
-    let Some(app) = state.db.get_mini_app(&bot_username, &short_name).ok().flatten() else {
-        return err_resp(StatusCode::NOT_FOUND, "miniapp_not_found", "Mini App not found");
+    let Some(app) = state
+        .db
+        .get_mini_app(&bot_username, &short_name)
+        .ok()
+        .flatten()
+    else {
+        return err_resp(
+            StatusCode::NOT_FOUND,
+            "miniapp_not_found",
+            "Mini App not found",
+        );
     };
     let Some(bot) = state.db.get_bot_by_user_id(app.bot_user_id).ok().flatten() else {
-        return err_resp(StatusCode::NOT_FOUND, "bot_not_found", "Companion bot not found");
+        return err_resp(
+            StatusCode::NOT_FOUND,
+            "bot_not_found",
+            "Companion bot not found",
+        );
     };
 
     let bot_uid_u64 = bot.bot_user_id.max(0) as u64;
@@ -4874,7 +6649,10 @@ pub async fn miniapps_install(
         &state,
         auth.user_id,
         UserId(app.bot_user_id as u64),
-    ) { Ok(res) => res, Err(e) => return map_telegram_err(e), };
+    ) {
+        Ok(res) => res,
+        Err(e) => return map_telegram_err(e),
+    };
 
     if let Err(e) = state.db.install_or_touch_user_mini_app(
         auth.user_id.0 as i64,
@@ -4882,14 +6660,28 @@ pub async fn miniapps_install(
         app.bot_user_id,
         companion_cid.0,
         req.allow_write_access,
-    ) { return map_telegram_err(e); }
-    let _ = state.db.set_user_bot_write_access(auth.user_id.0 as i64, app.bot_user_id, req.allow_write_access);
+    ) {
+        return map_telegram_err(e);
+    }
+    let _ = state.db.set_user_bot_write_access(
+        auth.user_id.0 as i64,
+        app.bot_user_id,
+        req.allow_write_access,
+    );
 
-    let updated_app = state.db.get_mini_app(&bot.username, &app.short_name).ok().flatten().unwrap_or(app);
+    let updated_app = state
+        .db
+        .get_mini_app(&bot.username, &app.short_name)
+        .ok()
+        .flatten()
+        .unwrap_or(app);
 
     let entry = miniapp_record_to_entry(&state, &updated_app, auth.user_id.0 as i64, None);
     let bot_entry = bot_record_to_entry_for_viewer(&state, &bot, auth.user_id.0 as i64);
-    let toast = format!("已添加「{}」，并为你开通伴生 AI 机器人 @{}", entry.title, bot_entry.username);
+    let toast = format!(
+        "已添加「{}」，并为你开通伴生 AI 机器人 @{}",
+        entry.title, bot_entry.username
+    );
 
     (
         StatusCode::OK,
@@ -4899,9 +6691,11 @@ pub async fn miniapps_install(
             companion_bot: Some(bot_entry),
             companion_chat_id: Some(companion_cid.0),
             system_message: Some(toast.clone()),
-            toast: Some(toast),..Default::default()
+            toast: Some(toast),
+            ..Default::default()
         }),
-    ).into_response()
+    )
+        .into_response()
 }
 
 /// DELETE /api/v1/miniapps/{bot_username}/{short_name}/install
@@ -4910,12 +6704,35 @@ pub async fn miniapps_uninstall(
     State(state): State<Arc<AppState>>,
     Path((bot_username, short_name)): Path<(String, String)>,
 ) -> Response {
-    let Some(app) = state.db.get_mini_app(&bot_username, &short_name).ok().flatten() else {
-        return err_resp(StatusCode::NOT_FOUND, "miniapp_not_found", "Mini App not found");
+    let Some(app) = state
+        .db
+        .get_mini_app(&bot_username, &short_name)
+        .ok()
+        .flatten()
+    else {
+        return err_resp(
+            StatusCode::NOT_FOUND,
+            "miniapp_not_found",
+            "Mini App not found",
+        );
     };
-    let deleted = state.db.uninstall_user_mini_app(auth.user_id.0 as i64, &app.app_id).unwrap_or(false);
-    let msg = if deleted { format!("已从我的小程序移除「{}」", app.title) } else { "小程序未安装".to_string() };
-    (StatusCode::OK, Json(PeerBotActionResult { ok: deleted, toast: Some(msg),..Default::default() }),)
+    let deleted = state
+        .db
+        .uninstall_user_mini_app(auth.user_id.0 as i64, &app.app_id)
+        .unwrap_or(false);
+    let msg = if deleted {
+        format!("已从我的小程序移除「{}」", app.title)
+    } else {
+        "小程序未安装".to_string()
+    };
+    (
+        StatusCode::OK,
+        Json(PeerBotActionResult {
+            ok: deleted,
+            toast: Some(msg),
+            ..Default::default()
+        }),
+    )
         .into_response()
 }
 
@@ -4929,14 +6746,30 @@ fn resolve_app_and_bot(
     persist_for_session: bool,
 ) -> Option<(MiniAppRecord, BotRegistryRecord)> {
     let clean_short = short_name.trim().trim_start_matches('/');
-    let clean_custom = custom_url_hint.and_then(gpui_telegram_proto::miniapp_contracts::sanitize_webapp_custom_url);
+    let clean_custom = custom_url_hint
+        .and_then(gpui_telegram_proto::miniapp_contracts::sanitize_webapp_custom_url);
 
-    if let Some(mut app) = state.db.get_mini_app(bot_target, clean_short).ok().flatten() {
-        let bot = state.db.get_bot_by_user_id(app.bot_user_id).ok().flatten()?;
+    if let Some(mut app) = state
+        .db
+        .get_mini_app(bot_target, clean_short)
+        .ok()
+        .flatten()
+    {
+        let bot = state
+            .db
+            .get_bot_by_user_id(app.bot_user_id)
+            .ok()
+            .flatten()?;
         if app.category == ADHOC_WEBAPP_CATEGORY {
-            if let Some(ref u) = clean_custom { app.web_url = u.clone(); } else if let Some(menu_url) =
-                gpui_telegram_proto::miniapp_contracts::sanitize_webapp_custom_url(&bot.menu_button_url,)
-            { app.web_url = menu_url; }
+            if let Some(ref u) = clean_custom {
+                app.web_url = u.clone();
+            } else if let Some(menu_url) =
+                gpui_telegram_proto::miniapp_contracts::sanitize_webapp_custom_url(
+                    &bot.menu_button_url,
+                )
+            {
+                app.web_url = menu_url;
+            }
         }
         return Some((app, bot));
     }
@@ -4952,13 +6785,25 @@ fn resolve_app_and_bot(
         None
     }?;
 
-    let apps = state.db.list_mini_apps_for_bot(bot.bot_user_id).unwrap_or_default();
-    if let Some(mut found) = apps.iter().find(|a| a.short_name.eq_ignore_ascii_case(clean_short)).cloned()
+    let apps = state
+        .db
+        .list_mini_apps_for_bot(bot.bot_user_id)
+        .unwrap_or_default();
+    if let Some(mut found) = apps
+        .iter()
+        .find(|a| a.short_name.eq_ignore_ascii_case(clean_short))
+        .cloned()
     {
         if found.category == ADHOC_WEBAPP_CATEGORY {
-            if let Some(ref u) = clean_custom { found.web_url = u.clone(); } else if let Some(menu_url) =
-                gpui_telegram_proto::miniapp_contracts::sanitize_webapp_custom_url(&bot.menu_button_url,)
-            { found.web_url = menu_url; }
+            if let Some(ref u) = clean_custom {
+                found.web_url = u.clone();
+            } else if let Some(menu_url) =
+                gpui_telegram_proto::miniapp_contracts::sanitize_webapp_custom_url(
+                    &bot.menu_button_url,
+                )
+            {
+                found.web_url = menu_url;
+            }
         }
         return Some((found, bot));
     }
@@ -4969,23 +6814,44 @@ fn resolve_app_and_bot(
         || clean_short.eq_ignore_ascii_case("webview");
     if is_alias {
         if !bot.main_app_short_name.trim().is_empty() {
-            if let Some(main_app) = apps.iter().find(|a| {
-                    a.short_name.eq_ignore_ascii_case(bot.main_app_short_name.trim())
+            if let Some(main_app) = apps
+                .iter()
+                .find(|a| {
+                    a.short_name
+                        .eq_ignore_ascii_case(bot.main_app_short_name.trim())
                         && a.category != ADHOC_WEBAPP_CATEGORY
-                }).cloned()
-            { return Some((main_app, bot)); }
+                })
+                .cloned()
+            {
+                return Some((main_app, bot));
+            }
         }
-        if let Some(first_pub) = apps.iter().find(|a| a.is_published && a.category != ADHOC_WEBAPP_CATEGORY).cloned()
-        { return Some((first_pub, bot)); }
+        if let Some(first_pub) = apps
+            .iter()
+            .find(|a| a.is_published && a.category != ADHOC_WEBAPP_CATEGORY)
+            .cloned()
+        {
+            return Some((first_pub, bot));
+        }
     }
 
-    if !is_alias { return None; }
-    let menu_url = gpui_telegram_proto::miniapp_contracts::sanitize_webapp_custom_url(&bot.menu_button_url,)
-    .filter(|u| !u.starts_with("/miniapps/"));
-    if clean_custom.is_none() && menu_url.is_none() { return None; }
+    if !is_alias {
+        return None;
+    }
+    let menu_url =
+        gpui_telegram_proto::miniapp_contracts::sanitize_webapp_custom_url(&bot.menu_button_url)
+            .filter(|u| !u.starts_with("/miniapps/"));
+    if clean_custom.is_none() && menu_url.is_none() {
+        return None;
+    }
 
-    let resolved_short = if gpui_telegram_proto::miniapp_contracts::validate_miniapp_short_name(clean_short,).is_ok()
-    { clean_short.to_string() } else { "app".to_string() };
+    let resolved_short =
+        if gpui_telegram_proto::miniapp_contracts::validate_miniapp_short_name(clean_short).is_ok()
+        {
+            clean_short.to_string()
+        } else {
+            "app".to_string()
+        };
     let resolved_title = if !bot.menu_button_text.trim().is_empty() {
         bot.menu_button_text.trim().to_string()
     } else if !bot.display_name.trim().is_empty() {
@@ -5004,7 +6870,11 @@ fn resolve_app_and_bot(
             &bot.about,
             ADHOC_WEBAPP_CATEGORY,
             "🧩",
-            if resolved_url.is_empty() { None } else { Some(&resolved_url) },
+            if resolved_url.is_empty() {
+                None
+            } else {
+                Some(&resolved_url)
+            },
             "{}",
             false,
             bot.allow_attach_menu,
@@ -5013,12 +6883,18 @@ fn resolve_app_and_bot(
             "",
             Some(false),
             false,
-        ) { return Some((persisted, bot)); }
+        ) {
+            return Some((persisted, bot));
+        }
     }
 
     let now_ms = chrono::Utc::now().timestamp_millis();
     let app = MiniAppRecord {
-        app_id: format!("{}_{}", bot.bot_user_id, resolved_short.to_ascii_lowercase()),
+        app_id: format!(
+            "{}_{}",
+            bot.bot_user_id,
+            resolved_short.to_ascii_lowercase()
+        ),
         bot_user_id: bot.bot_user_id,
         bot_username: bot.username.clone(),
         short_name: resolved_short,
@@ -5060,14 +6936,20 @@ pub async fn miniapps_launch(
         &short_name,
         req.custom_url.as_deref(),
         false,
-    ) else { return err_resp(StatusCode::NOT_FOUND, "miniapp_not_found", "Mini App not found"); };
+    ) else {
+        return err_resp(
+            StatusCode::NOT_FOUND,
+            "miniapp_not_found",
+            "Mini App not found",
+        );
+    };
 
     let bot_uid_u64 = bot.bot_user_id.max(0) as u64;
     let owns_bot =
         crate::routes::hermes::caller_owns_bot_or_admin(&state, auth.user_id, bot_uid_u64).is_ok();
-    let has_external_menu_url = gpui_telegram_proto::miniapp_contracts::sanitize_webapp_custom_url(
-        &bot.menu_button_url,
-    ).is_some_and(|u| !u.starts_with("/miniapps/"));
+    let has_external_menu_url =
+        gpui_telegram_proto::miniapp_contracts::sanitize_webapp_custom_url(&bot.menu_button_url)
+            .is_some_and(|u| !u.starts_with("/miniapps/"));
     let is_published_real_app = app.is_published && app.category != ADHOC_WEBAPP_CATEGORY;
 
     if !owns_bot && !is_published_real_app {
@@ -5089,25 +6971,37 @@ pub async fn miniapps_launch(
     }
 
     if app.category == ADHOC_WEBAPP_CATEGORY && (owns_bot || has_external_menu_url) {
-        let persist_custom_url = if owns_bot { req.custom_url.as_deref() } else { None };
-        if let Some((persisted_app, _)) = resolve_app_and_bot(
-            &state,
-            &bot_username,
-            &short_name,
-            persist_custom_url,
-            true,
-        ) { app = persisted_app; }
+        let persist_custom_url = if owns_bot {
+            req.custom_url.as_deref()
+        } else {
+            None
+        };
+        if let Some((persisted_app, _)) =
+            resolve_app_and_bot(&state, &bot_username, &short_name, persist_custom_url, true)
+        {
+            app = persisted_app;
+        }
     }
 
     let uid = auth.user_id.0 as i64;
     if app.is_published && app.category != ADHOC_WEBAPP_CATEGORY {
-        let _ = state.db.record_mini_app_launch(uid, &app.app_id, app.bot_user_id);
+        let _ = state
+            .db
+            .record_mini_app_launch(uid, &app.app_id, app.bot_user_id);
     }
 
-    let existing_chat_id = state.db.find_companion_chat_id_for_user(app.bot_user_id, uid).ok().flatten().map(|c| c.0)
+    let existing_chat_id = state
+        .db
+        .find_companion_chat_id_for_user(app.bot_user_id, uid)
+        .ok()
+        .flatten()
+        .map(|c| c.0)
         .unwrap_or(0);
 
-    let is_blocked = state.db.is_user_blocked(auth.user_id, UserId(app.bot_user_id as u64)).unwrap_or(false);
+    let is_blocked = state
+        .db
+        .is_user_blocked(auth.user_id, UserId(app.bot_user_id as u64))
+        .unwrap_or(false);
     let perm = state.db.get_user_bot_permission(uid, app.bot_user_id).ok();
     let allows_write_to_pm = !is_blocked && perm.as_ref().is_some_and(|p| p.allows_write_to_pm);
 
@@ -5150,11 +7044,16 @@ pub async fn miniapps_launch(
     let (raw_query_string, _data_check_string, hash) =
         sign_webapp_init_data(&bot.bot_token, &sign_params);
 
-    let initial_state = state.db.get_latest_mini_app_session_for_user(uid, &app.app_id).ok().flatten()
+    let initial_state = state
+        .db
+        .get_latest_mini_app_session_for_user(uid, &app.app_id)
+        .ok()
+        .flatten()
         .and_then(|s| serde_json::from_str::<Value>(&s.state_json).ok())
         .unwrap_or_else(|| initial_state_for_app(&app));
 
-    let launch_mode_str = serde_json::to_string(&req.launch_mode).unwrap_or_else(|_| "\"CompactSheet\"".into())
+    let launch_mode_str = serde_json::to_string(&req.launch_mode)
+        .unwrap_or_else(|_| "\"CompactSheet\"".into())
         .trim_matches('"')
         .to_string();
 
@@ -5174,16 +7073,30 @@ pub async fn miniapps_launch(
     let updated_app = if app.category == ADHOC_WEBAPP_CATEGORY {
         app.clone()
     } else {
-        state.db.get_mini_app(&bot.username, &app.short_name).ok().flatten().unwrap_or(app)
+        state
+            .db
+            .get_mini_app(&bot.username, &app.short_name)
+            .ok()
+            .flatten()
+            .unwrap_or(app)
     };
     let mut app_entry = miniapp_record_to_entry(&state, &updated_app, uid, None);
-    if let Some(override_url) = req.custom_url.as_deref()
+    if let Some(override_url) = req
+        .custom_url
+        .as_deref()
         .and_then(gpui_telegram_proto::miniapp_contracts::sanitize_webapp_custom_url)
-    { app_entry.web_url = override_url; }
-    let cloud_storage = state.db.list_cloud_storage_items(uid, bot.bot_user_id).unwrap_or_default();
+    {
+        app_entry.web_url = override_url;
+    }
+    let cloud_storage = state
+        .db
+        .list_cloud_storage_items(uid, bot.bot_user_id)
+        .unwrap_or_default();
 
     let mut companion_bot_entry = bot_record_to_entry_for_viewer(&state, &bot, uid);
-    if !bot.is_official && !owns_bot { companion_bot_entry.ai_persona.clear(); }
+    if !bot.is_official && !owns_bot {
+        companion_bot_entry.ai_persona.clear();
+    }
 
     let ctx = MiniAppLaunchContext {
         app: app_entry,
@@ -5217,7 +7130,13 @@ pub async fn miniapps_validate_init_data(
     Json(req): Json<ValidateInitDataRequest>,
 ) -> Response {
     let Some((app, bot)) = resolve_app_and_bot(&state, &bot_username, &short_name, None, false)
-    else { return err_resp(StatusCode::NOT_FOUND, "miniapp_not_found", "Mini App not found"); };
+    else {
+        return err_resp(
+            StatusCode::NOT_FOUND,
+            "miniapp_not_found",
+            "Mini App not found",
+        );
+    };
 
     match verify_webapp_init_data(&bot.bot_token, &req.init_data) {
         Ok(params) => {
@@ -5238,7 +7157,8 @@ pub async fn miniapps_validate_init_data(
                     auth_date,
                     reason: None,
                 }),
-            ).into_response()
+            )
+                .into_response()
         }
         Err(e) => (
             StatusCode::OK,
@@ -5251,7 +7171,8 @@ pub async fn miniapps_validate_init_data(
                 auth_date: None,
                 reason: Some(e.to_string()),
             }),
-        ).into_response(),
+        )
+            .into_response(),
     }
 }
 
@@ -5263,14 +7184,25 @@ pub async fn miniapps_action(
     Json(req): Json<MiniAppActionRequest>,
 ) -> Response {
     let Some((app, bot)) = resolve_app_and_bot(&state, &bot_username, &short_name, None, false)
-    else { return err_resp(StatusCode::NOT_FOUND, "miniapp_not_found", "Mini App not found"); };
+    else {
+        return err_resp(
+            StatusCode::NOT_FOUND,
+            "miniapp_not_found",
+            "Mini App not found",
+        );
+    };
     let uid = auth.user_id.0 as i64;
 
-    let companion_cid = state.db.find_companion_chat_id_for_user(bot.bot_user_id, uid).ok().flatten()
+    let companion_cid = state
+        .db
+        .find_companion_chat_id_for_user(bot.bot_user_id, uid)
+        .ok()
+        .flatten()
         .unwrap_or(ChatId(0));
 
     let bot_uid_u64 = bot.bot_user_id.max(0) as u64;
-    let owns_bot = crate::routes::hermes::caller_owns_bot_or_admin(&state, auth.user_id, bot_uid_u64).is_ok();
+    let owns_bot =
+        crate::routes::hermes::caller_owns_bot_or_admin(&state, auth.user_id, bot_uid_u64).is_ok();
     let is_published_real_app = app.is_published && app.category != ADHOC_WEBAPP_CATEGORY;
     if !owns_bot && !is_published_real_app {
         return err_resp(
@@ -5286,15 +7218,26 @@ pub async fn miniapps_action(
     });
     let has_companion_or_shared_chat = companion_cid.0 > 0 || in_shared_chat;
 
-    let existing_session = req.query_id.as_deref().and_then(|qid| state.db.get_mini_app_session(qid).ok().flatten())
+    let existing_session = req
+        .query_id
+        .as_deref()
+        .and_then(|qid| state.db.get_mini_app_session(qid).ok().flatten())
         .filter(|s| s.user_id == uid)
-        .or_else(|| { state.db.get_latest_mini_app_session_for_user(uid, &app.app_id).ok().flatten() });
+        .or_else(|| {
+            state
+                .db
+                .get_latest_mini_app_session_for_user(uid, &app.app_id)
+                .ok()
+                .flatten()
+        });
 
-    let current_state = existing_session.as_ref().and_then(|s| serde_json::from_str::<Value>(&s.state_json).ok())
+    let current_state = existing_session
+        .as_ref()
+        .and_then(|s| serde_json::from_str::<Value>(&s.state_json).ok())
         .unwrap_or_else(|| initial_state_for_app(&app));
 
-    let base_schema: MiniAppUiSchema = serde_json::from_str(&app.ui_schema_json)
-        .unwrap_or_else(|_| fallback_schema_for_app(&app));
+    let base_schema: MiniAppUiSchema =
+        serde_json::from_str(&app.ui_schema_json).unwrap_or_else(|_| fallback_schema_for_app(&app));
 
     if req.action_type.trim() == "ai_copilot" {
         if !owns_bot && !bot.is_official && !has_companion_or_shared_chat {
@@ -5304,7 +7247,12 @@ pub async fn miniapps_action(
                 "Install the Mini App or share a chat with the bot to use AI Copilot",
             );
         }
-        let user_prompt = req.prompt.as_deref().or(req.data.as_deref()).map(str::trim).filter(|s| !s.is_empty())
+        let user_prompt = req
+            .prompt
+            .as_deref()
+            .or(req.data.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .unwrap_or("请总结当前状态并给出下一步建议");
 
         let bot_user_id = UserId(bot_uid_u64);
@@ -5316,18 +7264,21 @@ pub async fn miniapps_action(
         };
         let copilot_persona = allow_bot_persona.then(|| bot.ai_persona.clone());
         let use_schema_patch = app_uses_schema_state_patch(&state, &app);
-        let (enriched_sp, effective_model) =
-            crate::routes::hermes::build_enriched_bot_turn_context(
+        let (enriched_sp, effective_model) = crate::routes::hermes::build_enriched_bot_turn_context(
+            &state,
+            uid.max(0) as u64,
+            Some(bot_uid_u64),
+            Some(&bot.display_name),
+            copilot_persona,
+            None,
+            crate::routes::hermes::sanitize_model_override_for_user(
                 &state,
-                uid.max(0) as u64,
-                Some(bot_uid_u64),
-                Some(&bot.display_name),
-                copilot_persona,
-                None,
-                crate::routes::hermes::sanitize_model_override_for_user(&state, Some(auth.user_id.0), bot_model),
-                &[],
-                use_schema_patch,
-            );
+                Some(auth.user_id.0),
+                bot_model,
+            ),
+            &[],
+            use_schema_patch,
+        );
         let session_id_opt = crate::routes::hermes::resolve_and_apply_bot_session_policy(
             &state,
             uid.max(0) as u64,
@@ -5337,7 +7288,9 @@ pub async fn miniapps_action(
             "miniapp_copilot",
             effective_model.as_deref(),
             false,
-        ).ok().map(|(sid, _)| sid);
+        )
+        .ok()
+        .map(|(sid, _)| sid);
 
         let caller_scope = crate::routes::hermes::build_caller_scope(&state, auth.user_id);
         let engine = crate::routes::hermes::resolve_hermes_for_bot(&state, Some(bot_uid_u64));
@@ -5345,7 +7298,8 @@ pub async fn miniapps_action(
         let mut h_req = gpui_telegram_agent::hermes::HermesTurnRequest::new(format!(
             "[MiniApp: {} (@{}/{})]\nCurrent state: {}\nUser request: {}",
             app.title, bot.username, app.short_name, current_state, user_prompt
-        )).with_chat_bot(companion_cid.0, bot.bot_user_id.to_string());
+        ))
+        .with_chat_bot(companion_cid.0, bot.bot_user_id.to_string());
         h_req.session_id = session_id_opt;
         h_req.bot_name = Some(bot.display_name.clone());
         h_req.user_id = Some(auth.user_id.0.to_string());
@@ -5364,10 +7318,23 @@ pub async fn miniapps_action(
                 let patches = crate::routes::hermes::extract_state_patches(raw);
                 let cleaned = crate::routes::hermes::strip_state_patches_for_display(raw);
                 let mut next_state = current_state.clone();
-                if !next_state.is_object() { next_state = json!({}); }
-                for p in &patches { merge_json_patch(&mut next_state, p); }
-                if let Some(obj) = next_state.as_object_mut() { obj.insert("ai_summary".into(), json!(cleaned)); }
-                persist_session_state(&state, existing_session.as_ref(), uid, &app, companion_cid.0, &next_state);
+                if !next_state.is_object() {
+                    next_state = json!({});
+                }
+                for p in &patches {
+                    merge_json_patch(&mut next_state, p);
+                }
+                if let Some(obj) = next_state.as_object_mut() {
+                    obj.insert("ai_summary".into(), json!(cleaned));
+                }
+                persist_session_state(
+                    &state,
+                    existing_session.as_ref(),
+                    uid,
+                    &app,
+                    companion_cid.0,
+                    &next_state,
+                );
                 (true, cleaned, next_state, "AI Copilot 已更新建议")
             }
             Ok(_) => (
@@ -5376,7 +7343,12 @@ pub async fn miniapps_action(
                 current_state,
                 "AI Copilot 未返回有效内容",
             ),
-            Err(err) => (false, format!("⚠️ AI Copilot 调用失败：{err}"), current_state, "AI Copilot 调用失败"),
+            Err(err) => (
+                false,
+                format!("⚠️ AI Copilot 调用失败：{err}"),
+                current_state,
+                "AI Copilot 调用失败",
+            ),
         };
         let synced_schema = sync_ui_schema_with_state(&base_schema, &next_state);
 
@@ -5392,22 +7364,37 @@ pub async fn miniapps_action(
                 close_app: false,
                 ai_reply: Some(ai_reply),
             }),
-        ).into_response();
+        )
+            .into_response();
     }
 
     let (next_state, toast, chat_sync_msg, close_app) =
         reduce_mini_app_action(&app, current_state, &req);
-    persist_session_state(&state, existing_session.as_ref(), uid, &app, companion_cid.0, &next_state);
+    persist_session_state(
+        &state,
+        existing_session.as_ref(),
+        uid,
+        &app,
+        companion_cid.0,
+        &next_state,
+    );
     let synced_schema = sync_ui_schema_with_state(&base_schema, &next_state);
 
     if req.action_type.trim() == "send_data" && bot.is_standard_bot {
-        let raw_data = req.data.as_deref().or_else(|| next_state.get("last_sent_data").and_then(|v| v.as_str()))
-            .unwrap_or("").trim();
+        let raw_data = req
+            .data
+            .as_deref()
+            .or_else(|| next_state.get("last_sent_data").and_then(|v| v.as_str()))
+            .unwrap_or("")
+            .trim();
         let dm_cid = if companion_cid.0 > 0 {
             companion_cid
         } else {
-            state.db.ensure_companion_bot_chat_record(auth.user_id, UserId(bot.bot_user_id as u64))
-                .map(|(cid, _)| cid).unwrap_or(ChatId(0))
+            state
+                .db
+                .ensure_companion_bot_chat_record(auth.user_id, UserId(bot.bot_user_id as u64))
+                .map(|(cid, _)| cid)
+                .unwrap_or(ChatId(0))
         };
         let _ = state.db.mark_user_started_bot_chat(uid, bot.bot_user_id);
         let msg_id = if dm_cid.0 > 0 {
@@ -5416,7 +7403,11 @@ pub async fn miniapps_action(
                 dm_cid,
                 auth.user_id,
                 PeerId::User(auth.user_id),
-                MessageContent::plain_text(if raw_data.is_empty() { app.title.as_str() } else { raw_data }),
+                MessageContent::plain_text(if raw_data.is_empty() {
+                    app.title.as_str()
+                } else {
+                    raw_data
+                }),
             );
             item.flags.is_out = true;
             if let Ok(pts) = state.message_pipeline.process_incoming_message(item) {
@@ -5435,21 +7426,36 @@ pub async fn miniapps_action(
         enqueue_web_app_data_update(&state, &bot, &app, auth.user_id, msg_id, raw_data);
     }
 
-    let mut delivered_chat_id = if companion_cid.0 > 0 { Some(companion_cid.0) } else { None };
+    let mut delivered_chat_id = if companion_cid.0 > 0 {
+        Some(companion_cid.0)
+    } else {
+        None
+    };
     if !bot.is_standard_bot {
         if let Some(ref msg_text) = chat_sync_msg {
-            let target_cid = req.chat_id.filter(|&cid| {
+            let target_cid = req
+                .chat_id
+                .filter(|&cid| {
                     cid > 0
                         && check_active_membership(&state, ChatId(cid), auth.user_id).is_ok()
-                        && crate::routes::hermes::is_bot_member_of_chat(&state, bot.bot_user_id as u64, ChatId(cid),)
-                }).map(ChatId).unwrap_or(companion_cid);
+                        && crate::routes::hermes::is_bot_member_of_chat(
+                            &state,
+                            bot.bot_user_id as u64,
+                            ChatId(cid),
+                        )
+                })
+                .map(ChatId)
+                .unwrap_or(companion_cid);
             if target_cid.0 > 0 {
                 delivered_chat_id = Some(target_cid.0);
                 let kb = vec![vec![InlineKeyboardButton {
                     text: format!("{} 打开 {}", app.icon_emoji, app.title),
                     callback_data: None,
                     url: None,
-                    web_app_url: Some(format!("gpui-miniapp://{}/{}", bot.username, app.short_name)),
+                    web_app_url: Some(format!(
+                        "gpui-miniapp://{}/{}",
+                        bot.username, app.short_name
+                    )),
                     ..Default::default()
                 }]];
                 let _ = send_bot_chat_reply(
@@ -5460,7 +7466,13 @@ pub async fn miniapps_action(
                     kb.clone(),
                 );
                 if target_cid != companion_cid && companion_cid.0 > 0 {
-                    let _ = send_bot_chat_reply(&state, companion_cid, UserId(bot.bot_user_id as u64), msg_text, kb);
+                    let _ = send_bot_chat_reply(
+                        &state,
+                        companion_cid,
+                        UserId(bot.bot_user_id as u64),
+                        msg_text,
+                        kb,
+                    );
                 }
             }
         }
@@ -5478,7 +7490,8 @@ pub async fn miniapps_action(
             close_app,
             ai_reply: None,
         }),
-    ).into_response()
+    )
+        .into_response()
 }
 
 fn persist_session_state(
@@ -5491,7 +7504,9 @@ fn persist_session_state(
 ) {
     let serialized = next_state.to_string();
     if let Some(sess) = existing {
-        let _ = state.db.update_mini_app_session_state(&sess.query_id, &serialized);
+        let _ = state
+            .db
+            .update_mini_app_session_state(&sess.query_id, &serialized);
     } else {
         let qid = format!("AAH{}", &uuid::Uuid::new_v4().simple().to_string()[..16]);
         let now_sec = chrono::Utc::now().timestamp();
@@ -5517,12 +7532,24 @@ pub async fn miniapps_storage_get(
     Path((bot_username, short_name)): Path<(String, String)>,
 ) -> Response {
     let Some((app, _bot)) = resolve_app_and_bot(&state, &bot_username, &short_name, None, false)
-    else { return err_resp(StatusCode::NOT_FOUND, "miniapp_not_found", "Mini App not found"); };
+    else {
+        return err_resp(
+            StatusCode::NOT_FOUND,
+            "miniapp_not_found",
+            "Mini App not found",
+        );
+    };
     let uid = auth.user_id.0 as i64;
     match state.db.list_cloud_storage_items(uid, app.bot_user_id) {
         Ok(items) => {
-            let entries: BTreeMap<String, String> = items.iter().map(|i| (i.key.clone(), i.value.clone())).collect();
-            (StatusCode::OK, Json(json!({ "items": items, "entries": entries, "total": items.len() })),)
+            let entries: BTreeMap<String, String> = items
+                .iter()
+                .map(|i| (i.key.clone(), i.value.clone()))
+                .collect();
+            (
+                StatusCode::OK,
+                Json(json!({ "items": items, "entries": entries, "total": items.len() })),
+            )
                 .into_response()
         }
         Err(e) => map_telegram_err(e),
@@ -5537,13 +7564,22 @@ pub async fn miniapps_storage_put(
     body: Bytes,
 ) -> Response {
     let Some((app, _bot)) = resolve_app_and_bot(&state, &bot_username, &short_name, None, false)
-    else { return err_resp(StatusCode::NOT_FOUND, "miniapp_not_found", "Mini App not found"); };
+    else {
+        return err_resp(
+            StatusCode::NOT_FOUND,
+            "miniapp_not_found",
+            "Mini App not found",
+        );
+    };
     let uid = auth.user_id.0 as i64;
 
     if let Ok(single) = serde_json::from_slice::<CloudStorageSetRequest>(&body) {
         let mut map = BTreeMap::new();
         map.insert(single.key, single.value);
-        return match state.db.put_cloud_storage_entries(uid, app.bot_user_id, &map) {
+        return match state
+            .db
+            .put_cloud_storage_entries(uid, app.bot_user_id, &map)
+        {
             Ok(mut items) => {
                 let item = items.pop().unwrap_or_default();
                 (StatusCode::OK, Json(item)).into_response()
@@ -5563,14 +7599,24 @@ pub async fn miniapps_storage_put(
         }
     };
     let Some(obj) = val.get("entries").and_then(|v| v.as_object()) else {
-        return err_resp(StatusCode::BAD_REQUEST, "invalid_payload", "Missing key/value or entries object");
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid_payload",
+            "Missing key/value or entries object",
+        );
     };
     let mut map = BTreeMap::new();
     for (k, v) in obj {
-        let v_str = match v.as_str() { Some(s) => s.to_string(), None => v.to_string(), };
+        let v_str = match v.as_str() {
+            Some(s) => s.to_string(),
+            None => v.to_string(),
+        };
         map.insert(k.clone(), v_str);
     }
-    match state.db.put_cloud_storage_entries(uid, app.bot_user_id, &map) {
+    match state
+        .db
+        .put_cloud_storage_entries(uid, app.bot_user_id, &map)
+    {
         Ok(items) => (StatusCode::OK, Json(json!({ "ok": true, "items": items }))).into_response(),
         Err(e) => map_telegram_err(e),
     }
@@ -5585,25 +7631,56 @@ pub async fn miniapps_storage_delete(
     body: Bytes,
 ) -> Response {
     let Some((app, _bot)) = resolve_app_and_bot(&state, &bot_username, &short_name, None, false)
-    else { return err_resp(StatusCode::NOT_FOUND, "miniapp_not_found", "Mini App not found"); };
+    else {
+        return err_resp(
+            StatusCode::NOT_FOUND,
+            "miniapp_not_found",
+            "Mini App not found",
+        );
+    };
     let uid = auth.user_id.0 as i64;
     let mut keys: Vec<String> = Vec::new();
-    if let Some(k) = params.get("key").map(|s| s.trim()).filter(|s| !s.is_empty()) { keys.push(k.to_string()); }
+    if let Some(k) = params
+        .get("key")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        keys.push(k.to_string());
+    }
     if !body.is_empty() {
         if let Ok(val) = serde_json::from_slice::<Value>(&body) {
-            if let Some(k) = val.get("key").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            if let Some(k) = val
+                .get("key")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
                 keys.push(k.to_string());
             }
             if let Some(arr) = val.get("keys").and_then(|v| v.as_array()) {
                 for item in arr {
-                    if let Some(s) = item.as_str().filter(|s| !s.is_empty()) { keys.push(s.to_string()); }
+                    if let Some(s) = item.as_str().filter(|s| !s.is_empty()) {
+                        keys.push(s.to_string());
+                    }
                 }
             }
         }
     }
-    if keys.is_empty() { return err_resp(StatusCode::BAD_REQUEST, "missing_key", "Provide ?key=... or JSON key"); }
-    match state.db.delete_cloud_storage_keys(uid, app.bot_user_id, &keys) {
-        Ok(()) => (StatusCode::OK, Json(json!({ "deleted": true, "ok": true, "keys": keys }))).into_response(),
+    if keys.is_empty() {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "missing_key",
+            "Provide ?key=... or JSON key",
+        );
+    }
+    match state
+        .db
+        .delete_cloud_storage_keys(uid, app.bot_user_id, &keys)
+    {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(json!({ "deleted": true, "ok": true, "keys": keys })),
+        )
+            .into_response(),
         Err(e) => map_telegram_err(e),
     }
 }
@@ -5616,8 +7693,15 @@ pub(crate) fn is_external_miniapp_url(web_url: &str, bot_username: &str, short_n
 }
 
 pub(crate) fn app_uses_schema_state_patch(state: &AppState, app: &MiniAppRecord) -> bool {
-    if is_external_miniapp_url(&app.web_url, &app.bot_username, &app.short_name) { return false; }
-    state.db.get_mini_app_hosted_bundle(&app.app_id).ok().flatten().is_none()
+    if is_external_miniapp_url(&app.web_url, &app.bot_username, &app.short_name) {
+        return false;
+    }
+    state
+        .db
+        .get_mini_app_hosted_bundle(&app.app_id)
+        .ok()
+        .flatten()
+        .is_none()
 }
 
 /// GET /miniapps/{bot_username}/{short_name}
@@ -5629,7 +7713,13 @@ pub async fn serve_miniapp_html(
     let custom_hint = params.get("url").map(String::as_str);
     let Some((app, bot)) =
         resolve_app_and_bot(&state, &bot_username, &short_name, custom_hint, false)
-    else { return (StatusCode::NOT_FOUND, Html("<h1>404 Mini App Not Found</h1>".to_string())).into_response(); };
+    else {
+        return (
+            StatusCode::NOT_FOUND,
+            Html("<h1>404 Mini App Not Found</h1>".to_string()),
+        )
+            .into_response();
+    };
     let init_data = params.get("init_data").cloned().unwrap_or_default();
 
     let trimmed_url = app.web_url.trim();
@@ -5879,7 +7969,11 @@ pub async fn serve_miniapp_html(
         return (StatusCode::OK, Html(html)).into_response();
     }
 
-    let hosted_bundle = state.db.get_mini_app_hosted_bundle(&app.app_id).ok().flatten();
+    let hosted_bundle = state
+        .db
+        .get_mini_app_hosted_bundle(&app.app_id)
+        .ok()
+        .flatten();
     if let Some(bundle_html) = hosted_bundle {
         let init_escaped = escape_json_for_inline_script(
             &serde_json::to_string(&init_data).unwrap_or_else(|_| "\"\"".into()),
@@ -5937,10 +8031,16 @@ pub async fn chat_callback(
     Json(req): Json<ChatCallbackRequest>,
 ) -> Response {
     let cid = ChatId(chat_id);
-    if let Err(r) = check_active_membership(&state, cid, auth.user_id) { return r; }
+    if let Err(r) = check_active_membership(&state, cid, auth.user_id) {
+        return r;
+    }
     let data = req.callback_data.trim();
     if data.is_empty() {
-        return err_resp(StatusCode::BAD_REQUEST, "invalid_callback", "callback_data cannot be empty");
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid_callback",
+            "callback_data cannot be empty",
+        );
     }
 
     let members = state.db.get_chat_members(cid).unwrap_or_default();
@@ -5959,9 +8059,11 @@ pub async fn chat_callback(
             Json(PeerBotActionResult {
                 ok: true,
                 companion_chat_id: Some(chat_id),
-                toast: Some("请打开「设置 → AI 订阅与模型供应商」选择或配置模型供应商".to_string()),..Default::default()
+                toast: Some("请打开「设置 → AI 订阅与模型供应商」选择或配置模型供应商".to_string()),
+                ..Default::default()
             }),
-        ).into_response();
+        )
+            .into_response();
     }
 
     if let Some(rest) = data.strip_prefix("hermes:approve:") {
@@ -5975,14 +8077,20 @@ pub async fn chat_callback(
                 None,
             ) {
                 Ok((status_str, _)) => {
-                    let updated_text = format!("🛡️ 审批 `{}` 已更新为：**{}**", approval_id, status_str);
+                    let updated_text =
+                        format!("🛡️ 审批 `{}` 已更新为：**{}**", approval_id, status_str);
                     if req.message_id > 0 {
                         if let Ok(pts) = state.message_pipeline.edit_message(
                             cid,
                             MsgId(req.message_id),
                             MessageContent::plain_text(&updated_text),
                         ) {
-                            let _ = state.db.save_message_extras(cid, MsgId(req.message_id), Some("[]"), None);
+                            let _ = state.db.save_message_extras(
+                                cid,
+                                MsgId(req.message_id),
+                                Some("[]"),
+                                None,
+                            );
                             broadcast_chat_pts(&state, cid, pts);
                         }
                     }
@@ -5993,31 +8101,59 @@ pub async fn chat_callback(
                             companion_chat_id: Some(chat_id),
                             toast: Some(format!("审批已提交: {}", status_str)),
                             updated_text: Some(updated_text),
-                            inline_keyboard: Some(Vec::new()),..Default::default()
+                            inline_keyboard: Some(Vec::new()),
+                            ..Default::default()
                         }),
-                    ).into_response();
+                    )
+                        .into_response();
                 }
                 Err(resp) => return resp,
             }
         }
     }
 
-    if let Some(rest) = data.strip_prefix("orca:").or_else(|| data.strip_prefix("fabushi:")) {
-        return crate::routes::fabushi_harness::handle_harness_chat_callback(&state, cid, auth.user_id, &req, rest)
+    if let Some(rest) = data
+        .strip_prefix("orca:")
+        .or_else(|| data.strip_prefix("fabushi:"))
+    {
+        return crate::routes::fabushi_harness::handle_harness_chat_callback(
+            &state,
+            cid,
+            auth.user_id,
+            &req,
+            rest,
+        )
         .await;
     }
 
     let bot_member = if req.message_id > 0 {
-        state.db.get_message(cid, MsgId(req.message_id)).ok().flatten().map(|m| m.sender_id).filter(|uid| {
+        state
+            .db
+            .get_message(cid, MsgId(req.message_id))
+            .ok()
+            .flatten()
+            .map(|m| m.sender_id)
+            .filter(|uid| {
                 *uid != auth.user_id
-                    && state.db.get_user(*uid).ok().flatten().is_some_and(|u| u.is_bot)
+                    && state
+                        .db
+                        .get_user(*uid)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|u| u.is_bot)
             })
     } else {
         None
     }
     .or_else(|| {
         members.into_iter().find(|uid| {
-            *uid != auth.user_id && state.db.get_user(*uid).ok().flatten().is_some_and(|u| u.is_bot)
+            *uid != auth.user_id
+                && state
+                    .db
+                    .get_user(*uid)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|u| u.is_bot)
         })
     });
 
@@ -6040,10 +8176,17 @@ pub async fn chat_callback(
                 Json(PeerBotActionResult {
                     ok: true,
                     companion_chat_id: Some(chat_id),
-                    toast: Some(format!("已发送回调至 @{}", reg_bot.as_ref().map(|b| b.username.as_str()).unwrap_or("bot"))),
+                    toast: Some(format!(
+                        "已发送回调至 @{}",
+                        reg_bot
+                            .as_ref()
+                            .map(|b| b.username.as_str())
+                            .unwrap_or("bot")
+                    )),
                     ..Default::default()
                 }),
-            ).into_response();
+            )
+                .into_response();
         }
 
         if data == "talk:start" || data == "computer:start" {
@@ -6052,7 +8195,9 @@ pub async fn chat_callback(
             } else {
                 "🖥️ Remote Computer 面板已就绪！请通过工具栏或指令下发需要执行的操作。"
             };
-            let mid = send_bot_chat_reply(&state, cid, bot_uid, reply, Vec::new()).map(|m| m.0).ok();
+            let mid = send_bot_chat_reply(&state, cid, bot_uid, reply, Vec::new())
+                .map(|m| m.0)
+                .ok();
             return (
                 StatusCode::OK,
                 Json(PeerBotActionResult {
@@ -6060,9 +8205,11 @@ pub async fn chat_callback(
                     companion_chat_id: Some(chat_id),
                     system_message: Some(reply.to_string()),
                     reply_message_id: mid,
-                    toast: Some(reply.to_string()),..Default::default()
+                    toast: Some(reply.to_string()),
+                    ..Default::default()
                 }),
-            ).into_response();
+            )
+                .into_response();
         }
 
         if data.starts_with('/') {
@@ -6072,9 +8219,11 @@ pub async fn chat_callback(
                 Json(PeerBotActionResult {
                     ok: true,
                     companion_chat_id: Some(chat_id),
-                    toast: Some(format!("已执行 {}", data)),..Default::default()
+                    toast: Some(format!("已执行 {}", data)),
+                    ..Default::default()
                 }),
-            ).into_response();
+            )
+                .into_response();
         }
     }
 
@@ -6083,9 +8232,11 @@ pub async fn chat_callback(
         Json(PeerBotActionResult {
             ok: true,
             companion_chat_id: Some(chat_id),
-            toast: Some(format!("已触发操作: {}", data)),..Default::default()
+            toast: Some(format!("已触发操作: {}", data)),
+            ..Default::default()
         }),
-    ).into_response()
+    )
+        .into_response()
 }
 
 // ============================================================================
@@ -6095,9 +8246,13 @@ pub async fn chat_callback(
 fn resolve_target_bot_for_profile(state: &AppState, raw_target: &str) -> Option<BotRegistryRecord> {
     let decoded = percent_decode_component(raw_target);
     let clean = decoded.trim().trim_start_matches('@');
-    if clean.is_empty() { return None; }
+    if clean.is_empty() {
+        return None;
+    }
     if let Ok(bot_id) = clean.parse::<i64>() {
-        if let Ok(Some(found)) = state.db.get_bot_by_user_id(bot_id) { return Some(found); }
+        if let Ok(Some(found)) = state.db.get_bot_by_user_id(bot_id) {
+            return Some(found);
+        }
     }
     state.db.get_bot_by_username(clean).ok().flatten()
 }
@@ -6114,9 +8269,13 @@ pub(crate) fn grant_bot_write_access_internal(
     if state.db.is_user_blocked(user_id, bot_uid).unwrap_or(false) {
         let _ = state.db.unblock_user(user_id, bot_uid);
     }
-    state.db.set_user_bot_write_access(user_id.0 as i64, bot.bot_user_id, true)?;
+    state
+        .db
+        .set_user_bot_write_access(user_id.0 as i64, bot.bot_user_id, true)?;
 
-    let (cid, _) = state.db.ensure_companion_bot_chat_record(user_id, bot_uid)?;
+    let (cid, _) = state
+        .db
+        .ensure_companion_bot_chat_record(user_id, bot_uid)?;
     state.gateway_hub.subscribe_chat(cid.0, user_id);
     state.gateway_hub.subscribe_chat(cid.0, bot_uid);
 
@@ -6136,7 +8295,11 @@ pub(crate) fn grant_bot_write_access_internal(
     Ok(AllowSendMessageResponse {
         ok: true,
         chat_id: cid.0,
-        service_message_id: if saved_id.0 > 0 { Some(saved_id.0) } else { None },
+        service_message_id: if saved_id.0 > 0 {
+            Some(saved_id.0)
+        } else {
+            None
+        },
         service_text: service_text.to_string(),
     })
 }
@@ -6153,22 +8316,51 @@ pub async fn bots_public_profile(
     let uid = auth.user_id.0 as i64;
     let mut bot_entry = bot_record_to_entry_for_viewer(&state, &bot, uid);
     if !bot.is_official
-        && crate::routes::hermes::caller_owns_bot_or_admin(&state, auth.user_id, bot.bot_user_id as u64).is_err()
-    { bot_entry.ai_persona.clear(); }
+        && crate::routes::hermes::caller_owns_bot_or_admin(
+            &state,
+            auth.user_id,
+            bot.bot_user_id as u64,
+        )
+        .is_err()
+    {
+        bot_entry.ai_persona.clear();
+    }
     let installed_map = build_installed_map(&state, uid);
-    let raw_apps = state.db.list_mini_apps_for_bot(bot.bot_user_id).unwrap_or_default();
-    let apps: Vec<MiniAppEntry> = raw_apps.into_iter().filter(|a| a.is_published)
-        .map(|a| miniapp_record_to_entry(&state, &a, uid, Some(&installed_map))).collect();
+    let raw_apps = state
+        .db
+        .list_mini_apps_for_bot(bot.bot_user_id)
+        .unwrap_or_default();
+    let apps: Vec<MiniAppEntry> = raw_apps
+        .into_iter()
+        .filter(|a| a.is_published)
+        .map(|a| miniapp_record_to_entry(&state, &a, uid, Some(&installed_map)))
+        .collect();
     let main_app = if bot.has_main_app && !bot.main_app_short_name.trim().is_empty() {
-        apps.iter().find(|a| a.short_name == bot.main_app_short_name).cloned()
+        apps.iter()
+            .find(|a| a.short_name == bot.main_app_short_name)
+            .cloned()
     } else {
         None
     };
 
-    let existing_chat_id = state.db.find_companion_chat_id_for_user(bot.bot_user_id, uid).ok().flatten().map(|c| c.0);
+    let existing_chat_id = state
+        .db
+        .find_companion_chat_id_for_user(bot.bot_user_id, uid)
+        .ok()
+        .flatten()
+        .map(|c| c.0);
     let perm = state.db.get_user_bot_permission(uid, bot.bot_user_id).ok();
-    let is_blocked = state.db.is_user_blocked(auth.user_id, UserId(bot.bot_user_id as u64)).unwrap_or(false);
-    let is_muted = existing_chat_id.and_then(|cid| state.db.get_user_chat_setting(auth.user_id, ChatId(cid)).ok())
+    let is_blocked = state
+        .db
+        .is_user_blocked(auth.user_id, UserId(bot.bot_user_id as u64))
+        .unwrap_or(false);
+    let is_muted = existing_chat_id
+        .and_then(|cid| {
+            state
+                .db
+                .get_user_chat_setting(auth.user_id, ChatId(cid))
+                .ok()
+        })
         .is_some_and(|(_, _, muted, _)| muted);
 
     let dto = BotPublicProfileDto {
@@ -6186,19 +8378,25 @@ pub async fn bots_public_profile(
 }
 
 /// GET /api/v1/miniapps/recent
-pub async fn miniapps_recent(auth: AuthBearer, State(state): State<Arc<AppState>>,) -> Response {
+pub async fn miniapps_recent(auth: AuthBearer, State(state): State<Arc<AppState>>) -> Response {
     let uid = auth.user_id.0 as i64;
     let installed_map = build_installed_map(&state, uid);
     match state.db.list_recent_mini_apps(uid, 30) {
         Ok(list) => {
-            let apps: Vec<MiniAppEntry> = list.into_iter().map(|(a, last_ts)| {
-                    let mut entry =
-                        miniapp_record_to_entry(&state, &a, uid, Some(&installed_map));
+            let apps: Vec<MiniAppEntry> = list
+                .into_iter()
+                .map(|(a, last_ts)| {
+                    let mut entry = miniapp_record_to_entry(&state, &a, uid, Some(&installed_map));
                     entry.is_recent_used = true;
                     entry.last_launched_at = last_ts;
                     entry
-                }).collect();
-            (StatusCode::OK, Json(json!({ "apps": apps, "total": apps.len() })),).into_response()
+                })
+                .collect();
+            (
+                StatusCode::OK,
+                Json(json!({ "apps": apps, "total": apps.len() })),
+            )
+                .into_response()
         }
         Err(e) => map_telegram_err(e),
     }
@@ -6214,13 +8412,24 @@ pub async fn bots_can_send_message(
         return err_resp(StatusCode::NOT_FOUND, "bot_not_found", "Bot not found");
     };
     let uid = auth.user_id.0 as i64;
-    let is_blocked = state.db.is_user_blocked(auth.user_id, UserId(bot.bot_user_id as u64)).unwrap_or(false);
+    let is_blocked = state
+        .db
+        .is_user_blocked(auth.user_id, UserId(bot.bot_user_id as u64))
+        .unwrap_or(false);
     let perm = state.db.get_user_bot_permission(uid, bot.bot_user_id).ok();
     let allows_write_to_pm = !is_blocked && perm.as_ref().is_some_and(|p| p.allows_write_to_pm);
     let has_started_chat = perm.as_ref().is_some_and(|p| p.has_started_chat);
     let can_send = !is_blocked && (allows_write_to_pm || has_started_chat);
 
-    (StatusCode::OK, Json(CanSendMessageResponse { can_send, allows_write_to_pm, has_started_chat, is_blocked, }))
+    (
+        StatusCode::OK,
+        Json(CanSendMessageResponse {
+            can_send,
+            allows_write_to_pm,
+            has_started_chat,
+            is_blocked,
+        }),
+    )
         .into_response()
 }
 
@@ -6242,8 +8451,11 @@ pub async fn bots_allow_send_message(
 
     let resolved_name = req.web_app_name.clone().or_else(|| {
         req.app_id.as_deref().and_then(|aid| {
-            state.db.list_mini_apps_for_bot(bot.bot_user_id).ok()
-                .and_then(|apps| { apps.into_iter().find(|a| a.app_id == aid).map(|a| a.title) })
+            state
+                .db
+                .list_mini_apps_for_bot(bot.bot_user_id)
+                .ok()
+                .and_then(|apps| apps.into_iter().find(|a| a.app_id == aid).map(|a| a.title))
         })
     });
 
@@ -6254,7 +8466,10 @@ pub async fn bots_allow_send_message(
         resolved_name.as_deref(),
         req.from_attachment_menu,
         !req.from_attachment_menu,
-    ) { Ok(resp) => (StatusCode::OK, Json(resp)).into_response(), Err(e) => map_telegram_err(e), }
+    ) {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(e) => map_telegram_err(e),
+    }
 }
 
 /// POST /api/v1/bots/{bot_id}/accept-app-tos
@@ -6273,11 +8488,16 @@ pub async fn bots_accept_app_tos(
         return err_resp(StatusCode::NOT_FOUND, "bot_not_found", "Bot not found");
     };
     let uid = auth.user_id.0 as i64;
-    if let Err(e) = state.db.set_user_bot_tos_accepted(uid, bot.bot_user_id) { return map_telegram_err(e); }
+    if let Err(e) = state.db.set_user_bot_tos_accepted(uid, bot.bot_user_id) {
+        return map_telegram_err(e);
+    }
 
     if req.allow_write_access == Some(true) {
         let app_name = req.app_id.as_deref().and_then(|aid| {
-            state.db.list_mini_apps_for_bot(bot.bot_user_id).ok()
+            state
+                .db
+                .list_mini_apps_for_bot(bot.bot_user_id)
+                .ok()
                 .and_then(|apps| apps.into_iter().find(|a| a.app_id == aid).map(|a| a.title))
         });
         if let Err(e) = grant_bot_write_access_internal(
@@ -6287,10 +8507,16 @@ pub async fn bots_accept_app_tos(
             app_name.as_deref(),
             false,
             true,
-        ) { return map_telegram_err(e); }
+        ) {
+            return map_telegram_err(e);
+        }
     }
 
-    (StatusCode::OK, Json(json!({ "ok": true, "app_tos_accepted": true }))).into_response()
+    (
+        StatusCode::OK,
+        Json(json!({ "ok": true, "app_tos_accepted": true })),
+    )
+        .into_response()
 }
 
 /// POST /api/v1/bots/{bot_id}/block
@@ -6306,13 +8532,21 @@ pub async fn bots_block(
     let uid = auth.user_id.0 as i64;
     let bot_uid = UserId(bot.bot_user_id as u64);
     if req.blocked {
-        if let Err(e) = state.db.block_user(auth.user_id, bot_uid) { return map_telegram_err(e); }
-        let _ = state.db.set_user_bot_write_access(uid, bot.bot_user_id, false);
+        if let Err(e) = state.db.block_user(auth.user_id, bot_uid) {
+            return map_telegram_err(e);
+        }
+        let _ = state
+            .db
+            .set_user_bot_write_access(uid, bot.bot_user_id, false);
     } else if let Err(e) = state.db.unblock_user(auth.user_id, bot_uid) {
         return map_telegram_err(e);
     }
 
-    (StatusCode::OK, Json(json!({ "ok": true, "blocked": req.blocked }))).into_response()
+    (
+        StatusCode::OK,
+        Json(json!({ "ok": true, "blocked": req.blocked })),
+    )
+        .into_response()
 }
 
 // ============================================================================
@@ -6330,7 +8564,11 @@ pub async fn bots_rotate_token(
         return err_resp(StatusCode::NOT_FOUND, "bot_not_found", "Bot not found");
     };
     if bot.owner_user_id != auth.user_id.0 as i64 {
-        return err_resp(StatusCode::FORBIDDEN, "forbidden", "Only the bot owner can rotate the bot token");
+        return err_resp(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Only the bot owner can rotate the bot token",
+        );
     }
     match state.db.regenerate_bot_token(bot.bot_user_id) {
         Ok(updated) => {
@@ -6343,7 +8581,8 @@ pub async fn bots_rotate_token(
                     "bot_token": updated.bot_token,
                     "token": updated.bot_token,
                 })),
-            ).into_response()
+            )
+                .into_response()
         }
         Err(e) => map_telegram_err(e),
     }
@@ -6360,10 +8599,19 @@ pub async fn bots_set_privacy(
         return err_resp(StatusCode::NOT_FOUND, "bot_not_found", "Bot not found");
     };
     if bot.owner_user_id != auth.user_id.0 as i64 {
-        return err_resp(StatusCode::FORBIDDEN, "forbidden", "Only the bot owner can change privacy mode");
+        return err_resp(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Only the bot owner can change privacy mode",
+        );
     }
-    let payload = match crate::routes::parse_json_object(&body) { Ok(v) => v, Err(r) => return r, };
-    let can_read_all = if let Some(v) = payload.get("can_read_all_group_messages").and_then(|x| x.as_bool())
+    let payload = match crate::routes::parse_json_object(&body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let can_read_all = if let Some(v) = payload
+        .get("can_read_all_group_messages")
+        .and_then(|x| x.as_bool())
     {
         v
     } else if let Some(pm) = payload.get("privacy_mode").and_then(|x| x.as_bool()) {
@@ -6384,7 +8632,8 @@ pub async fn bots_set_privacy(
                 "can_read_all_group_messages": updated.can_read_all_group_messages,
                 "privacy_mode": !updated.can_read_all_group_messages,
             })),
-        ).into_response(),
+        )
+            .into_response(),
         Err(e) => map_telegram_err(e),
     }
 }
@@ -6399,8 +8648,14 @@ pub async fn bots_localized_info_get(
     let Some(bot) = state.db.get_bot_by_user_id(bot_id).ok().flatten() else {
         return err_resp(StatusCode::NOT_FOUND, "bot_not_found", "Bot not found");
     };
-    let lang_filter = query.get("language_code").map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
-    let mut items = state.db.list_bot_localized_info(bot.bot_user_id).unwrap_or_default();
+    let lang_filter = query
+        .get("language_code")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let mut items = state
+        .db
+        .list_bot_localized_info(bot.bot_user_id)
+        .unwrap_or_default();
     if let Some(ref lang) = lang_filter {
         items.retain(|i| i.language_code.eq_ignore_ascii_case(lang));
         if items.is_empty() {
@@ -6426,7 +8681,10 @@ pub async fn bots_localized_info_get(
             },
         );
     }
-    (StatusCode::OK, Json(json!({ "bot_user_id": bot.bot_user_id, "items": items, "entries": items, })))
+    (
+        StatusCode::OK,
+        Json(json!({ "bot_user_id": bot.bot_user_id, "items": items, "entries": items, })),
+    )
         .into_response()
 }
 
@@ -6441,19 +8699,49 @@ pub async fn bots_localized_info_put(
         return err_resp(StatusCode::NOT_FOUND, "bot_not_found", "Bot not found");
     };
     if bot.owner_user_id != auth.user_id.0 as i64 {
-        return err_resp(StatusCode::FORBIDDEN, "forbidden", "Only the bot owner can update localized info");
+        return err_resp(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Only the bot owner can update localized info",
+        );
     }
-    let payload = match crate::routes::parse_json_object(&body) { Ok(v) => v, Err(r) => return r, };
-    let lang = payload.get("language_code").and_then(|v| v.as_str()).unwrap_or("").trim().to_ascii_lowercase();
+    let payload = match crate::routes::parse_json_object(&body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let lang = payload
+        .get("language_code")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
     let name = payload.get("name").and_then(|v| v.as_str()).map(str::trim);
-    let description = payload.get("description").and_then(|v| v.as_str()).map(str::trim);
-    let short_description = payload.get("short_description").and_then(|v| v.as_str()).map(str::trim);
+    let description = payload
+        .get("description")
+        .and_then(|v| v.as_str())
+        .map(str::trim);
+    let short_description = payload
+        .get("short_description")
+        .and_then(|v| v.as_str())
+        .map(str::trim);
     if lang.is_empty() {
-        if let Some(n) = name.filter(|s| !s.is_empty()) { let _ = state.db.update_bot_name(bot.bot_user_id, n); }
-        if let Some(d) = description { let _ = state.db.update_bot_description(bot.bot_user_id, d); }
-        if let Some(sd) = short_description { let _ = state.db.update_bot_about(bot.bot_user_id, sd); }
+        if let Some(n) = name.filter(|s| !s.is_empty()) {
+            let _ = state.db.update_bot_name(bot.bot_user_id, n);
+        }
+        if let Some(d) = description {
+            let _ = state.db.update_bot_description(bot.bot_user_id, d);
+        }
+        if let Some(sd) = short_description {
+            let _ = state.db.update_bot_about(bot.bot_user_id, sd);
+        }
     }
-    match state.db.upsert_bot_localized_info(bot.bot_user_id, &lang, name, description, short_description) {
+    match state.db.upsert_bot_localized_info(
+        bot.bot_user_id,
+        &lang,
+        name,
+        description,
+        short_description,
+    ) {
         Ok(rec) => (
             StatusCode::OK,
             Json(json!({
@@ -6466,7 +8754,8 @@ pub async fn bots_localized_info_put(
                 "updated_at_ms": rec.updated_at_ms,
                 "item": rec,
             })),
-        ).into_response(),
+        )
+            .into_response(),
         Err(e) => map_telegram_err(e),
     }
 }
@@ -6505,22 +8794,61 @@ pub async fn bots_media_previews_create(
         return err_resp(StatusCode::NOT_FOUND, "bot_not_found", "Bot not found");
     };
     if bot.owner_user_id != auth.user_id.0 as i64 {
-        return err_resp(StatusCode::FORBIDDEN, "forbidden", "Only the bot owner can manage media previews");
+        return err_resp(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Only the bot owner can manage media previews",
+        );
     }
-    let payload = match crate::routes::parse_json_object(&body) { Ok(v) => v, Err(r) => return r, };
-    let file_id = payload.get("file_id").or_else(|| payload.get("media_id")).and_then(|v| v.as_str()).unwrap_or("")
+    let payload = match crate::routes::parse_json_object(&body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let file_id = payload
+        .get("file_id")
+        .or_else(|| payload.get("media_id"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
         .trim();
-    if file_id.is_empty() { return err_resp(StatusCode::BAD_REQUEST, "invalid_file_id", "file_id is required",); }
-    if !state.db.user_can_access_media(auth.user_id, file_id).unwrap_or(false) {
-        return err_resp(StatusCode::FORBIDDEN, "forbidden", "You do not have access to the referenced media file");
+    if file_id.is_empty() {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid_file_id",
+            "file_id is required",
+        );
     }
-    let kind = payload.get("kind").or_else(|| payload.get("media_type")).and_then(|v| v.as_str()).unwrap_or("photo");
-    let language_code = payload.get("language_code").and_then(|v| v.as_str()).unwrap_or("");
-    let caption = payload.get("caption").and_then(|v| v.as_str()).unwrap_or("");
-    let is_story = payload.get("is_story").and_then(|v| v.as_bool()).unwrap_or(false);
+    if !state
+        .db
+        .user_can_access_media(auth.user_id, file_id)
+        .unwrap_or(false)
+    {
+        return err_resp(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "You do not have access to the referenced media file",
+        );
+    }
+    let kind = payload
+        .get("kind")
+        .or_else(|| payload.get("media_type"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("photo");
+    let language_code = payload
+        .get("language_code")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let caption = payload
+        .get("caption")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let is_story = payload
+        .get("is_story")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let sort_order = payload
         .get("sort_order")
-        .and_then(|v| v.as_i64()).unwrap_or(0);
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
     match state.db.create_bot_media_preview(
         bot.bot_user_id,
         language_code,
@@ -6546,7 +8874,8 @@ pub async fn bots_media_previews_create(
                 "created_at_ms": rec.created_at_ms,
                 "preview": rec,
             })),
-        ).into_response(),
+        )
+            .into_response(),
         Err(e) => map_telegram_err(e),
     }
 }
@@ -6561,10 +8890,20 @@ pub async fn bots_media_previews_delete(
         return err_resp(StatusCode::NOT_FOUND, "bot_not_found", "Bot not found");
     };
     if bot.owner_user_id != auth.user_id.0 as i64 {
-        return err_resp(StatusCode::FORBIDDEN, "forbidden", "Only the bot owner can delete media previews");
+        return err_resp(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Only the bot owner can delete media previews",
+        );
     }
-    match state.db.delete_bot_media_preview(bot.bot_user_id, &preview_id) {
-        Ok(true) => (StatusCode::OK, Json(json!({ "ok": true, "deleted": true, "preview_id": preview_id })))
+    match state
+        .db
+        .delete_bot_media_preview(bot.bot_user_id, &preview_id)
+    {
+        Ok(true) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "deleted": true, "preview_id": preview_id })),
+        )
             .into_response(),
         Ok(false) => err_resp(StatusCode::NOT_FOUND, "not_found", "Preview not found"),
         Err(e) => map_telegram_err(e),
@@ -6578,9 +8917,16 @@ pub async fn bots_media_previews_delete_query(
     Path(bot_id): Path<i64>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    let Some(pid) = query.get("preview_id").map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    let Some(pid) = query
+        .get("preview_id")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
     else {
-        return err_resp(StatusCode::BAD_REQUEST, "invalid_preview_id", "preview_id query parameter is required");
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid_preview_id",
+            "preview_id query parameter is required",
+        );
     };
     bots_media_previews_delete(auth, State(state), Path((bot_id, pid))).await
 }
@@ -6596,14 +8942,33 @@ pub async fn bots_transfer_ownership(
         return err_resp(StatusCode::NOT_FOUND, "bot_not_found", "Bot not found");
     };
     if bot.owner_user_id != auth.user_id.0 as i64 {
-        return err_resp(StatusCode::FORBIDDEN, "forbidden", "Only the bot owner can transfer ownership");
+        return err_resp(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Only the bot owner can transfer ownership",
+        );
     }
-    let payload = match crate::routes::parse_json_object(&body) { Ok(v) => v, Err(r) => return r, };
-    let target_user = if let Some(uid) = payload.get("new_owner_user_id").or_else(|| payload.get("new_owner_id"))
-        .and_then(|v| v.as_i64()).filter(|&v| v > 0)
-    { state.db.get_user(UserId(uid as u64)).ok().flatten() } else if let Some(un) = payload.get("new_owner_username")
-        .and_then(|v| v.as_str()).map(|s| s.trim().trim_start_matches('@')).filter(|s| !s.is_empty())
-    { state.db.get_user_by_username(un).ok().flatten() } else { None };
+    let payload = match crate::routes::parse_json_object(&body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let target_user = if let Some(uid) = payload
+        .get("new_owner_user_id")
+        .or_else(|| payload.get("new_owner_id"))
+        .and_then(|v| v.as_i64())
+        .filter(|&v| v > 0)
+    {
+        state.db.get_user(UserId(uid as u64)).ok().flatten()
+    } else if let Some(un) = payload
+        .get("new_owner_username")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().trim_start_matches('@'))
+        .filter(|s| !s.is_empty())
+    {
+        state.db.get_user_by_username(un).ok().flatten()
+    } else {
+        None
+    };
 
     let Some(target) = target_user else {
         return err_resp(
@@ -6620,7 +8985,9 @@ pub async fn bots_transfer_ownership(
         );
     }
 
-    match state.db.transfer_bot_ownership(bot.bot_user_id, target.user_id.0 as i64)
+    match state
+        .db
+        .transfer_bot_ownership(bot.bot_user_id, target.user_id.0 as i64)
     {
         Ok(updated) => (
             StatusCode::OK,
@@ -6630,8 +8997,8 @@ pub async fn bots_transfer_ownership(
                 "owner_user_id": updated.owner_user_id,
                 "new_owner_user_id": updated.owner_user_id,
             })),
-        ).into_response(),
+        )
+            .into_response(),
         Err(e) => map_telegram_err(e),
     }
 }
-

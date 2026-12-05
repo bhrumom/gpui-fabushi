@@ -4,9 +4,9 @@
 //! Sidebar + Stage/Composer + Inspector, lazy `SettingsRouter`, and `shell_overlays_render` overlays.
 
 pub use crate::views::app_shell::shell_state::{
-    reconcile_stage_message_list, should_switch_to_chats_on_sidebar_selection,
     ShellCodingHostState, ShellComputersState, ShellMiniAppState, ShellOverlayState,
     ShellRemoteHostRuntime, ShellRtcTalkState, ShellSessionSyncState, ShellThemeVisualState,
+    reconcile_stage_message_list, should_switch_to_chats_on_sidebar_selection,
 };
 pub use crate::views::app_shell::shell_truth::*;
 pub use crate::views::auth::{
@@ -28,62 +28,61 @@ use gpui_telegram_core::types::ChatId;
 
 use crate::app::session::send_as_peers::SendAsKey;
 use crate::app::{
-    preferences::{AppPreferences, ThemeMode},
     DesktopUpdateState, TelegramApp,
+    preferences::{AppPreferences, ThemeMode},
 };
 use crate::components::ui::TextInputController;
 use crate::i18n::tr_str;
 use crate::theme::{
-    tg_icon, tg_icon_rgba, IconName, OpenBotColorScheme, TdesktopThemeMode, TdesktopThemePalette,
+    IconName, OpenBotColorScheme, TdesktopThemeMode, TdesktopThemePalette, tg_icon, tg_icon_rgba,
 };
-use crate::views::boxes::modal_types::ModalDialogKind;
 use crate::views::app_shell::account_isolation::AccountStorageLayout;
 use crate::views::app_shell::{
-    build_account_record, compute_shell_palette,
-    local_subscription_bridge::ShellMagpieLocalState,
+    FabushiLocalHarness, ModalContainer, ShellBotBrowserState, ShellBotFusionState,
+    ShellContentHubState, ShellPanelState, ShellThemeTargets, build_account_record,
+    compute_shell_palette, local_subscription_bridge::ShellMagpieLocalState,
     propagate_theme_and_locale, resolve_active_target_chat_id,
     shell_theme::tdesktop_mode_for_window_appearance,
-    window_connecting_widget::ConnectionStatus as BannerConnectionStatus, FabushiLocalHarness,
-    ModalContainer, ShellBotBrowserState, ShellBotFusionState, ShellContentHubState,
-    ShellPanelState, ShellThemeTargets,
+    window_connecting_widget::ConnectionStatus as BannerConnectionStatus,
 };
 use crate::views::apple_sidebar::{
     AppleSidebarEvent, PINNABLE_SECTIONS, RailHelpAction, load_page_rail_pins,
 };
+use crate::views::boxes::modal_types::ModalDialogKind;
 use crate::views::chat_sidebar::{
     BotGrokAvatarVisual, DialogDeliveryStatus, DialogItemModel, PendingCreateGroupRequest,
 };
+use crate::views::composer::BotKeyboard;
 use crate::views::composer::field_autocomplete::MentionRow;
 use crate::views::composer::limit_tray::{
     LimitTrayEvent, SessionFreeLimitPanel, SessionGoLimitTray,
 };
-use crate::views::composer::BotKeyboard;
 use crate::views::nav_rail::NavDestination;
-use crate::views::openbot::{
-    CreditLedgerEntry, OpenBotWorkspaceEvent, OpenBotWorkspaceShell,
-    UsageAndCreditsState, UsageAndCreditsUiAction, load_openbot_host_analytics_scoped,
-};
 use crate::views::openbot::agent_studio::{
     GlobalSearchResultItem, GlobalSearchSectionKind, GlobalSearchTab,
 };
 use crate::views::openbot::channel_editor::{
     ChannelCreateDialogModal, ChannelCreateMemberCandidate, ChannelCreateSubmission,
 };
+use crate::views::openbot::command_palette::{
+    CommandPaletteAction, MOD_HOLD_TAB_HINT_DELAY_MS, ModHoldTabHintState, PaletteScope,
+    UnifiedCommandPalette, build_default_overlay_stack, render_tab_hints_overlay,
+};
+use crate::views::openbot::{
+    CreditLedgerEntry, OpenBotWorkspaceEvent, OpenBotWorkspaceShell, UsageAndCreditsState,
+    UsageAndCreditsUiAction, load_openbot_host_analytics_scoped,
+};
 use crate::views::settings::{
+    SettingsRouter,
     sections::{BillingCenterTab, SettingsLocalPasscodeSections},
     settings_type::SettingsSectionType,
-    SettingsRouter,
 };
 use crate::views::sidebar::global_search_modal::GlobalSearchModal;
 use crate::views::sidebar::openbot_sidebar_chrome::render_openbot_sidebar_topbar;
 use crate::views::stage::cards::models::MessageContent;
 use crate::views::stage::stage_bars::{
-    render_openbot_conversation_header, render_openbot_right_panel_top_slot, OpenBotHeaderProps,
-    TopBarUiAction,
-};
-use crate::views::openbot::command_palette::{
-    CommandPaletteAction, MOD_HOLD_TAB_HINT_DELAY_MS, ModHoldTabHintState, PaletteScope,
-    UnifiedCommandPalette, build_default_overlay_stack, render_tab_hints_overlay,
+    OpenBotHeaderProps, TopBarUiAction, render_openbot_conversation_header,
+    render_openbot_right_panel_top_slot,
 };
 use crate::views::theme::global_theme_registry;
 use crate::views::{
@@ -134,7 +133,11 @@ pub fn next_tdesktop_theme_cycle(current: TdesktopThemeMode) -> TdesktopThemeMod
 
 /// Toggles the UI language code between `zh-CN` and `en-US`.
 pub fn toggled_language_code(current: &str) -> &'static str {
-    if current.starts_with("zh") { "en-US" } else { "zh-CN" }
+    if current.starts_with("zh") {
+        "en-US"
+    } else {
+        "zh-CN"
+    }
 }
 
 /// Maps `Cmd+1..9` keystrokes to primary `NavDestination` tabs when authenticated.
@@ -224,8 +227,10 @@ pub struct AppShell {
     pub proxy_op_generation: u64,
     pub(crate) compose_isolation_snapshot: Option<ComposeIsolationSnapshot>,
     pub(crate) prev_composer_focused: std::cell::Cell<bool>,
-    pub(crate) last_ime_modal_snapshot:
-        Option<(crate::views::boxes::modal_types::ActiveTextField, Option<ModalDialogKind>)>,
+    pub(crate) last_ime_modal_snapshot: Option<(
+        crate::views::boxes::modal_types::ActiveTextField,
+        Option<ModalDialogKind>,
+    )>,
     /// Floating `Cmd/Ctrl+K` OpenBot `GlobalSearch` modal (`UI-F07`).
     pub global_search_modal: Option<Entity<GlobalSearchModal>>,
     /// Floating `440px` OpenBot `ChannelCreateDialog` modal (`UI-F11`).
@@ -366,9 +371,8 @@ impl AppShell {
         });
 
         let init_pins = load_page_rail_pins(&init_prefs_dir);
-        let apple_sidebar = cx.new(|_| {
-            AppleAppSidebar::new_with_pins(init_palette, init_lang, init_pins)
-        });
+        let apple_sidebar =
+            cx.new(|_| AppleAppSidebar::new_with_pins(init_palette, init_lang, init_pins));
         let content_hub = cx.new(|_| ContentHubWorkspace::new(init_palette, init_lang));
         let main_menu_drawer = cx.new(|_| {
             let mut m = MainMenuDrawer::new(Vec::new(), 0);
@@ -395,7 +399,8 @@ impl AppShell {
             AuthWizardView::new(client.clone(), init_palette, is_chinese_locale, cx)
                 .with_app_root_dir(&init_prefs_dir)
         });
-        let settings_router = cx.new(|_| SettingsRouter::new(init_palette, is_chinese_locale, preferences.clone()));
+        let settings_router =
+            cx.new(|_| SettingsRouter::new(init_palette, is_chinese_locale, preferences.clone()));
 
         let mut init_theme_state =
             ShellThemeVisualState::new(init_palette, theme_mode, is_chinese_locale);
@@ -562,125 +567,135 @@ impl AppShell {
             let verify_session_id = stored.session_id.clone();
             let verify_username = stored.username.clone();
 
-            cx.spawn(async move |weak_shell: WeakEntity<Self>, app: &mut AsyncApp| {
-                let verify_res = verify_client.http_client.get_me(&verify_token).await;
-                let _ = weak_shell.update(app, |shell, cx| {
-                    if !shell.is_authenticated
-                        || shell.session_sync.account_generation() != verify_auth_gen
-                        || shell.session_sync.session_token.as_deref() != Some(verify_token.as_str())
-                        || shell.session_sync.user_id != Some(verify_user_id)
-                        || !Arc::ptr_eq(&shell.client, &verify_client)
-                    {
-                        return;
-                    }
-                    match verify_res {
-                        Ok(me) => {
-                            let resolved_username = me
-                                .username
-                                .clone()
-                                .filter(|u| !u.trim().is_empty())
-                                .unwrap_or_else(|| {
-                                    shell
-                                        .session_sync
-                                        .username
-                                        .clone()
-                                        .unwrap_or_else(|| verify_username.clone())
-                                });
-                            if me.user_id > 0 && me.user_id != verify_user_id {
-                                let auth = AuthResponse {
-                                    token: verify_token,
-                                    session_id: verify_session_id,
-                                    user_id: me.user_id,
-                                    username: resolved_username,
-                                    first_name: me.first_name,
-                                    created_at: me.created_at,
-                                    expires_at: me.expires_at,
-                                };
-                                shell.apply_authenticated_session(auth, cx);
-                                return;
-                            }
-                            if let Some(ref fname) = me.first_name {
-                                if !fname.trim().is_empty() {
-                                    shell
-                                        .client
-                                        .local_store
-                                        .set_cached_user_display_name(Some(fname.trim().to_string()));
+            cx.spawn(
+                async move |weak_shell: WeakEntity<Self>, app: &mut AsyncApp| {
+                    let verify_res = verify_client.http_client.get_me(&verify_token).await;
+                    let _ = weak_shell.update(app, |shell, cx| {
+                        if !shell.is_authenticated
+                            || shell.session_sync.account_generation() != verify_auth_gen
+                            || shell.session_sync.session_token.as_deref()
+                                != Some(verify_token.as_str())
+                            || shell.session_sync.user_id != Some(verify_user_id)
+                            || !Arc::ptr_eq(&shell.client, &verify_client)
+                        {
+                            return;
+                        }
+                        match verify_res {
+                            Ok(me) => {
+                                let resolved_username = me
+                                    .username
+                                    .clone()
+                                    .filter(|u| !u.trim().is_empty())
+                                    .unwrap_or_else(|| {
+                                        shell
+                                            .session_sync
+                                            .username
+                                            .clone()
+                                            .unwrap_or_else(|| verify_username.clone())
+                                    });
+                                if me.user_id > 0 && me.user_id != verify_user_id {
+                                    let auth = AuthResponse {
+                                        token: verify_token,
+                                        session_id: verify_session_id,
+                                        user_id: me.user_id,
+                                        username: resolved_username,
+                                        first_name: me.first_name,
+                                        created_at: me.created_at,
+                                        expires_at: me.expires_at,
+                                    };
+                                    shell.apply_authenticated_session(auth, cx);
+                                    return;
                                 }
+                                if let Some(ref fname) = me.first_name {
+                                    if !fname.trim().is_empty() {
+                                        shell.client.local_store.set_cached_user_display_name(
+                                            Some(fname.trim().to_string()),
+                                        );
+                                    }
+                                }
+                                shell.client.update_auth_profile(
+                                    verify_user_id,
+                                    resolved_username.clone(),
+                                    me.first_name.clone(),
+                                    me.created_at,
+                                    me.expires_at,
+                                );
+                                shell.session_sync.username = Some(resolved_username.clone());
+                                let full_name = me
+                                    .first_name
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or(resolved_username.as_str())
+                                    .to_string();
+                                let acc = build_account_record(
+                                    verify_user_id,
+                                    &full_name,
+                                    &resolved_username,
+                                    "",
+                                    "",
+                                );
+                                shell.app.bind_authenticated_session(
+                                    verify_user_id,
+                                    &full_name,
+                                    "",
+                                );
+                                shell.window_runtime.bind_session_user(
+                                    verify_user_id,
+                                    &full_name,
+                                    "",
+                                );
+                                shell.nav_rail.update(cx, |r, _| {
+                                    r.set_account(&acc.avatar_initials, &acc.display_name);
+                                });
+                                shell.save_stored_session_for_shell(
+                                    &StoredSession {
+                                        server_url: shell.client.config.server_url.clone(),
+                                        user_id: verify_user_id,
+                                        username: resolved_username.clone(),
+                                        token: verify_token.clone(),
+                                        session_id: verify_session_id.clone(),
+                                        created_at_ms: stored.created_at_ms,
+                                    },
+                                    Some(&full_name),
+                                );
+                                shell.refresh_main_menu_accounts(
+                                    verify_user_id,
+                                    &full_name,
+                                    &resolved_username,
+                                    cx,
+                                );
+                                cx.notify();
                             }
-                            shell.client.update_auth_profile(
-                                verify_user_id,
-                                resolved_username.clone(),
-                                me.first_name.clone(),
-                                me.created_at,
-                                me.expires_at,
-                            );
-                            shell.session_sync.username = Some(resolved_username.clone());
-                            let full_name = me
-                                .first_name
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or(resolved_username.as_str())
-                                .to_string();
-                            let acc = build_account_record(
-                                verify_user_id,
-                                &full_name,
-                                &resolved_username,
-                                "",
-                                "",
-                            );
-                            shell.app.bind_authenticated_session(verify_user_id, &full_name, "");
-                            shell.window_runtime.bind_session_user(verify_user_id, &full_name, "");
-                            shell.nav_rail.update(cx, |r, _| {
-                                r.set_account(&acc.avatar_initials, &acc.display_name);
-                            });
-                            shell.save_stored_session_for_shell(
-                                &StoredSession {
-                                    server_url: shell.client.config.server_url.clone(),
-                                    user_id: verify_user_id,
-                                    username: resolved_username.clone(),
-                                    token: verify_token.clone(),
-                                    session_id: verify_session_id.clone(),
-                                    created_at_ms: stored.created_at_ms,
+                            Err(
+                                gpui_telegram_client::HttpClientError::Unauthorized(_)
+                                | gpui_telegram_client::HttpClientError::Api {
+                                    status: 401 | 403,
+                                    ..
                                 },
-                                Some(&full_name),
-                            );
-                            shell.refresh_main_menu_accounts(
-                                verify_user_id,
-                                &full_name,
-                                &resolved_username,
-                                cx,
-                            );
-                            cx.notify();
+                            ) => {
+                                shell.logout(cx);
+                                shell.auth_wizard.update(cx, |w, wcx| {
+                                    w.set_login_error(Some(
+                                        "Saved session expired. Please sign in again.".to_string(),
+                                    ));
+                                    wcx.notify();
+                                });
+                                cx.notify();
+                            }
+                            Err(_) => {
+                                // Transient network/timeout/5xx: preserve cached workspace offline
+                                // just like Telegram Desktop instead of wiping the user's session.
+                                shell.window_runtime.set_connection_status(
+                                    BannerConnectionStatus::WaitingForNetwork,
+                                    None,
+                                );
+                                cx.notify();
+                            }
                         }
-                        Err(
-                            gpui_telegram_client::HttpClientError::Unauthorized(_)
-                            | gpui_telegram_client::HttpClientError::Api {
-                                status: 401 | 403,
-                                ..
-                            },
-                        ) => {
-                            shell.logout(cx);
-                            shell.auth_wizard.update(cx, |w, wcx| {
-                                w.set_login_error(Some(
-                                    "Saved session expired. Please sign in again.".to_string(),
-                                ));
-                                wcx.notify();
-                            });
-                            cx.notify();
-                        }
-                        Err(_) => {
-                            // Transient network/timeout/5xx: preserve cached workspace offline
-                            // just like Telegram Desktop instead of wiping the user's session.
-                            shell.window_runtime.set_connection_status(
-                                BannerConnectionStatus::WaitingForNetwork,
-                                None,
-                            );
-                            cx.notify();
-                        }
-                    }
-                });
-            })
+                    });
+                },
+            )
             .detach();
         }
 
@@ -754,11 +769,7 @@ impl AppShell {
             .load_active_session(&self.client.config.server_url)
     }
 
-    fn save_stored_session_for_shell(
-        &self,
-        session: &StoredSession,
-        display_name: Option<&str>,
-    ) {
+    fn save_stored_session_for_shell(&self, session: &StoredSession, display_name: Option<&str>) {
         if !self.persist_account_stores {
             return;
         }
@@ -785,14 +796,16 @@ impl AppShell {
         let delay = std::time::Duration::from_millis(
             crate::views::app_shell::window_connecting_widget::CONNECTING_BANNER_GRACE_MS + 50,
         );
-        cx.spawn(async move |weak_shell: WeakEntity<Self>, app: &mut AsyncApp| {
-            app.background_executor().timer(delay).await;
-            let _ = weak_shell.update(app, |shell, cx| {
-                if shell.window_runtime.connecting_widget.is_visible {
-                    cx.notify();
-                }
-            });
-        })
+        cx.spawn(
+            async move |weak_shell: WeakEntity<Self>, app: &mut AsyncApp| {
+                app.background_executor().timer(delay).await;
+                let _ = weak_shell.update(app, |shell, cx| {
+                    if shell.window_runtime.connecting_widget.is_visible {
+                        cx.notify();
+                    }
+                });
+            },
+        )
         .detach();
     }
 
@@ -832,7 +845,8 @@ impl AppShell {
         }
 
         if let Some(max_local_id) = self.client.local_store.max_local_chat_message_id() {
-            self.bot_browser.ensure_next_local_msg_id_above(max_local_id);
+            self.bot_browser
+                .ensure_next_local_msg_id_above(max_local_id);
         }
 
         let cached_dialogs = self.client.local_store.get_cached_dialog_summaries();
@@ -1085,7 +1099,12 @@ impl AppShell {
         (true, restored_chat_id)
     }
 
-    pub(crate) fn reset_conversation_views(&mut self, srv_url: &str, username: Option<&str>, cx: &mut Context<Self>) {
+    pub(crate) fn reset_conversation_views(
+        &mut self,
+        srv_url: &str,
+        username: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
         self.sidebar.update(cx, |sb, sb_cx| {
             let had_sb_tracked = sb.search_focused
                 || sb.is_plus_menu_open
@@ -1253,7 +1272,8 @@ impl AppShell {
     pub(crate) fn cleanup_settings_panel_if_active(&mut self, cx: &mut Context<Self>) {
         if self.active_panel == ActiveWorkspacePanel::Settings {
             self.stop_settings_mic_test_capture(cx);
-            self.settings_router.update(cx, |r, rcx| r.close_silent(rcx));
+            self.settings_router
+                .update(cx, |r, rcx| r.close_silent(rcx));
         }
     }
 
@@ -1294,7 +1314,11 @@ impl AppShell {
         self.local_storage = storage;
         self.preferences = prefs;
 
-        let is_zh = self.preferences.localization.language_code.starts_with("zh");
+        let is_zh = self
+            .preferences
+            .localization
+            .language_code
+            .starts_with("zh");
         let radius = self.preferences.appearance.bubble_radius;
         let system_mode = self
             .last_window_appearance
@@ -1343,9 +1367,13 @@ impl AppShell {
         let prev_force_local = self.client.community().is_force_local();
         let keep_pinned_local_client = prev_force_local
             && prev_scope_was_none
-            && self.client.local_store.owner_scope().is_some_and(|(srv, uid)| {
-                uid == scope.user_id && ClientConfig::server_urls_match(&srv, &scope.server_url)
-            });
+            && self
+                .client
+                .local_store
+                .owner_scope()
+                .is_some_and(|(srv, uid)| {
+                    uid == scope.user_id && ClientConfig::server_urls_match(&srv, &scope.server_url)
+                });
         self.active_account_scope = Some(scope.clone());
         if !self.persist_account_stores {
             self.client
@@ -1367,12 +1395,8 @@ impl AppShell {
             return;
         }
         let account_dir = layout.prepare_account_dir(scope);
-        let needs_reopen = self
-            .client
-            .local_store
-            .cache_dir()
-            .as_deref()
-            != Some(account_dir.as_path());
+        let needs_reopen =
+            self.client.local_store.cache_dir().as_deref() != Some(account_dir.as_path());
         if needs_reopen {
             let cfg = self.client.config.clone();
             let next_client = Arc::new(
@@ -1418,13 +1442,8 @@ impl AppShell {
         active_username: &str,
         cx: &mut Context<Self>,
     ) {
-        let active_record = build_account_record(
-            active_user_id,
-            active_display_name,
-            active_username,
-            "",
-            "",
-        );
+        let active_record =
+            build_account_record(active_user_id, active_display_name, active_username, "", "");
         let accounts = if self.persist_account_stores {
             let srv = self.client.config.server_url.clone();
             let mut list: Vec<_> = self
@@ -1504,8 +1523,10 @@ impl AppShell {
         self.magpie_local.reset_on_logout();
         self.magpie_local.discovered_items.clear();
         self.magpie_local.bootstrapped_auth_generation = None;
-        self.magpie_local.legacy_keepalive_generation =
-            self.magpie_local.legacy_keepalive_generation.wrapping_add(1);
+        self.magpie_local.legacy_keepalive_generation = self
+            .magpie_local
+            .legacy_keepalive_generation
+            .wrapping_add(1);
         self.magpie_local.active_legacy_subscription_id = None;
         self.magpie_local.active_legacy_model = None;
         self.sync_remote_tray_status(cx);
@@ -1646,7 +1667,8 @@ impl AppShell {
         let prev_user_id = self.session_sync.user_id;
         let prev_scope = self.active_account_scope.clone();
         let is_user_switch = prev_user_id.is_some_and(|p| p != auth.user_id);
-        let is_scope_boundary = prev_scope.as_ref() != Some(&new_scope) || prev_user_id != Some(auth.user_id);
+        let is_scope_boundary =
+            prev_scope.as_ref() != Some(&new_scope) || prev_user_id != Some(auth.user_id);
 
         if is_scope_boundary {
             let clear_in_memory_store = !self.persist_account_stores && is_user_switch;
@@ -1699,11 +1721,16 @@ impl AppShell {
             .unwrap_or(auth.username.as_str())
             .to_string();
         let acc = build_account_record(auth.user_id, &full_name, &auth.username, "", "");
-        self.app.bind_authenticated_session(auth.user_id, &full_name, "");
-        self.window_runtime.bind_session_user(auth.user_id, &full_name, "");
-        self.window_runtime.set_connection_status(BannerConnectionStatus::Connecting, None);
+        self.app
+            .bind_authenticated_session(auth.user_id, &full_name, "");
+        self.window_runtime
+            .bind_session_user(auth.user_id, &full_name, "");
+        self.window_runtime
+            .set_connection_status(BannerConnectionStatus::Connecting, None);
         self.schedule_connecting_banner_grace_refresh(cx);
-        self.nav_rail.update(cx, |r, _| r.set_account(&acc.avatar_initials, &acc.display_name));
+        self.nav_rail.update(cx, |r, _| {
+            r.set_account(&acc.avatar_initials, &acc.display_name)
+        });
 
         self.save_stored_session_for_shell(
             &StoredSession {
@@ -1885,18 +1912,34 @@ impl AppShell {
 
     /// Returns `"zh-CN"` if Chinese locale is active, otherwise `"en"`.
     pub fn active_lang_id(&self) -> &'static str {
-        if self.theme_state.is_chinese_locale || self.preferences.localization.language_code.starts_with("zh") {
+        if self.theme_state.is_chinese_locale
+            || self
+                .preferences
+                .localization
+                .language_code
+                .starts_with("zh")
+        {
             "zh-CN"
         } else {
             "en"
         }
     }
 
-    pub fn nav_rail(&self) -> &Entity<NavRail> { &self.nav_rail }
-    pub fn sidebar(&self) -> &Entity<ChatSidebar> { &self.sidebar }
-    pub fn stage(&self) -> &Entity<ConversationStage> { &self.stage }
-    pub fn composer(&self) -> &Entity<CanonicalComposer> { &self.composer }
-    pub fn inspector(&self) -> &Entity<ContextInspector> { &self.inspector }
+    pub fn nav_rail(&self) -> &Entity<NavRail> {
+        &self.nav_rail
+    }
+    pub fn sidebar(&self) -> &Entity<ChatSidebar> {
+        &self.sidebar
+    }
+    pub fn stage(&self) -> &Entity<ConversationStage> {
+        &self.stage
+    }
+    pub fn composer(&self) -> &Entity<CanonicalComposer> {
+        &self.composer
+    }
+    pub fn inspector(&self) -> &Entity<ContextInspector> {
+        &self.inspector
+    }
 
     fn attach_overlay_close_observer<V: 'static>(
         &self,
@@ -2000,7 +2043,12 @@ impl AppShell {
         }
     }
 
-    pub fn show_media_viewer(&mut self, url: impl Into<String>, is_video: bool, cx: &mut Context<Self>) {
+    pub fn show_media_viewer(
+        &mut self,
+        url: impl Into<String>,
+        is_video: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.show_media_viewer_with_no_forwards(url.into(), is_video, false, cx);
     }
 
@@ -2057,9 +2105,14 @@ impl AppShell {
         } else {
             self.sync_compose_state_to_composer(true, cx);
         }
-        self.stage.update(cx, |st, st_cx| { st.more_menu_open = false; st.ttl_submenu_open = false; st_cx.notify(); });
+        self.stage.update(cx, |st, st_cx| {
+            st.more_menu_open = false;
+            st.ttl_submenu_open = false;
+            st_cx.notify();
+        });
 
-        self.settings_router.update(cx, |r, rcx| r.navigate_to(target, was_outside, rcx));
+        self.settings_router
+            .update(cx, |r, rcx| r.navigate_to(target, was_outside, rcx));
         self.sync_nav_rail_destination_silent(NavDestination::Settings, cx);
         self.sync_apple_sidebar_to_active_panel(cx);
         self.reconcile_chat_scoped_toasts(cx);
@@ -2074,9 +2127,13 @@ impl AppShell {
         if self.is_settings_unoccluded(cx) {
             self.clear_all_ime_preedits(cx);
         } else {
-            self.settings_router.update(cx, |sr, scx| sr.clear_all_preedits(scx));
+            self.settings_router
+                .update(cx, |sr, scx| sr.clear_all_preedits(scx));
         }
-        if !self.settings_router.update(cx, |r, rcx| r.navigate_back(rcx)) {
+        if !self
+            .settings_router
+            .update(cx, |r, rcx| r.navigate_back(rcx))
+        {
             self.close_settings(cx);
         } else {
             cx.notify();
@@ -2088,7 +2145,8 @@ impl AppShell {
         if self.is_settings_unoccluded(cx) {
             self.clear_all_ime_preedits(cx);
         } else {
-            self.settings_router.update(cx, |sr, scx| sr.clear_all_preedits(scx));
+            self.settings_router
+                .update(cx, |sr, scx| sr.clear_all_preedits(scx));
         }
         self.stop_settings_mic_test_capture(cx);
         let was_in_settings = self.active_panel == ActiveWorkspacePanel::Settings;
@@ -2110,7 +2168,8 @@ impl AppShell {
                 || !r.settings_stack.is_empty()
         };
         if needs_router_close {
-            self.settings_router.update(cx, |r, rcx| r.close_silent(rcx));
+            self.settings_router
+                .update(cx, |r, rcx| r.close_silent(rcx));
         }
         if was_in_settings || needs_router_close {
             cx.notify();
@@ -2123,7 +2182,9 @@ impl AppShell {
             .as_ref()
             .filter(|h| h.storage_root() == self.preferences_dir.as_path())
             .map(|h| h.agent_workspace_dir())
-            .unwrap_or_else(|| FabushiLocalHarness::resolve_agent_workspace_dir(&self.preferences_dir))
+            .unwrap_or_else(|| {
+                FabushiLocalHarness::resolve_agent_workspace_dir(&self.preferences_dir)
+            })
     }
 
     /// Lazily constructs and hydrates the mounted [`OpenBotWorkspaceShell`] GPUI entity,
@@ -2255,7 +2316,12 @@ impl AppShell {
             .magpie_local
             .active_local_provider_id
             .clone()
-            .or_else(|| self.magpie_local.provider_prefs.active_subscription_id.clone());
+            .or_else(|| {
+                self.magpie_local
+                    .provider_prefs
+                    .active_subscription_id
+                    .clone()
+            });
         let home = crate::views::app_shell::local_subscription_bridge::resolve_local_home_dir();
         let runtime = self.client.runtime().clone();
         let Some(fence) = self.capture_client_fence() else {
@@ -2298,7 +2364,9 @@ impl AppShell {
     fn start_usage_machine_metrics_poller(&mut self, cx: &mut Context<Self>) {
         use std::sync::atomic::{AtomicU64, Ordering};
         static MACHINE_POLL_GEN: AtomicU64 = AtomicU64::new(0);
-        let poll_gen = MACHINE_POLL_GEN.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+        let poll_gen = MACHINE_POLL_GEN
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1);
         let pref_dir = self.preferences_dir.clone();
         let runtime = self.client.runtime().clone();
 
@@ -2365,9 +2433,6 @@ impl AppShell {
         range_days: u32,
         agent_filter: Option<&str>,
     ) -> Option<gpui_telegram_client::net::HermesUsageSummaryDto> {
-        use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-        use std::path::PathBuf;
-        use std::sync::Arc;
         use chrono::{Duration as ChronoDuration, Local, TimeZone, Utc};
         use gpui_telegram_agent::hermes::HermesEngine;
         use gpui_telegram_agent::hermes::providers::{
@@ -2379,6 +2444,9 @@ impl AppShell {
         use gpui_telegram_client::net::{
             HermesAgentUsageDto, HermesDailyUsageDto, HermesProviderUsageDto, HermesUsageSummaryDto,
         };
+        use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+        use std::path::PathBuf;
+        use std::sync::Arc;
 
         let clamped = range_days.clamp(1, 365);
         let since_ms =
@@ -2415,7 +2483,9 @@ impl AppShell {
                 let profile_name = inst.profile().name.trim().to_string();
                 let uid_str = inst.bot_user_id.to_string();
                 if !profile_name.is_empty() {
-                    bot_name_map.entry(uid_str.clone()).or_insert_with(|| profile_name.clone());
+                    bot_name_map
+                        .entry(uid_str.clone())
+                        .or_insert_with(|| profile_name.clone());
                     if !inst.agent_id.trim().is_empty() {
                         bot_name_map
                             .entry(inst.agent_id.trim().to_string())
@@ -2475,7 +2545,8 @@ impl AppShell {
                                 for sub_ent in sub.flatten() {
                                     let sp = sub_ent.path();
                                     if sp.is_dir() {
-                                        let slug = sub_ent.file_name().to_string_lossy().to_string();
+                                        let slug =
+                                            sub_ent.file_name().to_string_lossy().to_string();
                                         candidate_dirs.push((sp, Some(slug)));
                                     }
                                 }
@@ -2512,10 +2583,14 @@ impl AppShell {
                 }
                 if let Some(ref name) = disk_name {
                     if let Some(ref uid) = disk_uid {
-                        bot_name_map.entry(uid.clone()).or_insert_with(|| name.clone());
+                        bot_name_map
+                            .entry(uid.clone())
+                            .or_insert_with(|| name.clone());
                     }
                     if let Some(ref slug) = dir_slug {
-                        bot_name_map.entry(slug.clone()).or_insert_with(|| name.clone());
+                        bot_name_map
+                            .entry(slug.clone())
+                            .or_insert_with(|| name.clone());
                     }
                 }
 
@@ -2538,8 +2613,8 @@ impl AppShell {
                             alts.push(slug);
                         }
                     }
-                    let fallback_name = disk_name
-                        .or_else(|| bot_name_map.get(&fallback_key).cloned());
+                    let fallback_name =
+                        disk_name.or_else(|| bot_name_map.get(&fallback_key).cloned());
                     stores.push(StoreTarget {
                         handle: StoreHandle::Owned(store),
                         fallback_agent_key: fallback_key,
@@ -2686,8 +2761,7 @@ impl AppShell {
                     target.fallback_agent_key.clone()
                 };
                 if let Some(f) = filter_trimmed {
-                    let matches = agent_key == f
-                        || target.alt_agent_keys.iter().any(|k| k == f);
+                    let matches = agent_key == f || target.alt_agent_keys.iter().any(|k| k == f);
                     if !matches {
                         continue;
                     }
@@ -2887,8 +2961,7 @@ impl AppShell {
                     .map(ToString::to_string)
                     .unwrap_or_else(|| target.fallback_agent_key.clone());
                 if let Some(f) = filter_trimmed {
-                    let matches = agent_key == f
-                        || target.alt_agent_keys.iter().any(|k| k == f);
+                    let matches = agent_key == f || target.alt_agent_keys.iter().any(|k| k == f);
                     if !matches {
                         continue;
                     }
@@ -3125,10 +3198,11 @@ impl AppShell {
 
         let collection_started_at = earliest_ms
             .and_then(|ms| {
-                Local
-                    .timestamp_millis_opt(ms)
-                    .single()
-                    .or_else(|| Utc.timestamp_millis_opt(ms).single().map(|u| u.with_timezone(&Local)))
+                Local.timestamp_millis_opt(ms).single().or_else(|| {
+                    Utc.timestamp_millis_opt(ms)
+                        .single()
+                        .map(|u| u.with_timezone(&Local))
+                })
             })
             .map(|dt| dt.format("%Y-%m-%d").to_string());
 
@@ -3196,7 +3270,11 @@ impl AppShell {
             let m = model.trim().to_ascii_lowercase();
             if m.contains("claude") {
                 "claude".to_string()
-            } else if m.contains("gpt-") || m.contains("codex") || m.starts_with("o3") || m.starts_with("o4") {
+            } else if m.contains("gpt-")
+                || m.contains("codex")
+                || m.starts_with("o3")
+                || m.starts_with("o4")
+            {
                 "codex".to_string()
             } else if m.contains("grok") {
                 "grok".to_string()
@@ -3225,8 +3303,14 @@ impl AppShell {
             for inst in host.list_instances() {
                 let uid_str = inst.bot_user_id.to_string();
                 let name = inst.profile().name.trim().to_string();
-                let display = if !name.is_empty() { name } else { uid_str.clone() };
-                known_bot_names.entry(uid_str.clone()).or_insert_with(|| display.clone());
+                let display = if !name.is_empty() {
+                    name
+                } else {
+                    uid_str.clone()
+                };
+                known_bot_names
+                    .entry(uid_str.clone())
+                    .or_insert_with(|| display.clone());
                 if !inst.agent_id.trim().is_empty() {
                     known_bot_names
                         .entry(inst.agent_id.trim().to_string())
@@ -3249,7 +3333,11 @@ impl AppShell {
                         .entry(a.id.trim().to_string())
                         .or_insert_with(|| a.name.trim().to_string());
                     if !known_agents.iter().any(|(id, _, _)| id == a.id.trim()) {
-                        known_agents.push((a.id.trim().to_string(), a.name.trim().to_string(), String::new()));
+                        known_agents.push((
+                            a.id.trim().to_string(),
+                            a.name.trim().to_string(),
+                            String::new(),
+                        ));
                     }
                 }
             }
@@ -3397,10 +3485,7 @@ impl AppShell {
                 }
                 if let Some(ref b) = bal_res {
                     crate::views::app_shell::shell_settings_sync::apply_wallet_to_shell(
-                        shell,
-                        b,
-                        &txs_res,
-                        cx,
+                        shell, b, &txs_res, cx,
                     );
                     let credits_chip = (b.stars_balance > 0).then(|| b.stars_balance.to_string());
                     shell.apple_sidebar.update(cx, |sb, scx| {
@@ -3489,13 +3574,18 @@ impl AppShell {
         if let Err(e) = self.preferences.save_to_dir(&self.preferences_dir) {
             eprintln!("[AppShell] Failed to persist preferences.json: {e}");
         }
-        if let Err(e) = self.preferences.sync_to_localstorage(&mut self.local_storage) {
+        if let Err(e) = self
+            .preferences
+            .sync_to_localstorage(&mut self.local_storage)
+        {
             eprintln!("[AppShell] Failed to sync Localstorage TDF settings: {e}");
         }
         let prefs_snapshot = self.preferences.clone();
-        self.theme_state.is_chinese_locale = prefs_snapshot.localization.language_code.starts_with("zh");
+        self.theme_state.is_chinese_locale =
+            prefs_snapshot.localization.language_code.starts_with("zh");
         self.theme_state.bubble_radius_px = prefs_snapshot.appearance.bubble_radius;
-        self.settings_router.update(cx, |r, rcx| r.sync_preferences(prefs_snapshot, rcx));
+        self.settings_router
+            .update(cx, |r, rcx| r.sync_preferences(prefs_snapshot, rcx));
         self.sync_theme_and_locale_to_views(cx);
         self.ensure_openbot_chrome_palette(cx);
         self.refresh_whats_new_for_locale_change(cx);
@@ -3644,7 +3734,10 @@ impl AppShell {
         if let Some(lockout_until) = self.overlays.passcode_lockout_until {
             let now = std::time::Instant::now();
             if now < lockout_until {
-                let remaining = lockout_until.saturating_duration_since(now).as_secs().max(1);
+                let remaining = lockout_until
+                    .saturating_duration_since(now)
+                    .as_secs()
+                    .max(1);
                 let err = if self.active_lang_id().starts_with("zh") {
                     format!("尝试次数过多，请等待 {remaining} 秒后再试")
                 } else {
@@ -4022,14 +4115,10 @@ impl AppShell {
             .as_ref()
             .is_some_and(|b| b.read(cx).is_visible);
         let miniapp_input_focused = !self.miniapps.is_miniapp_minimized
-            && self
-                .miniapps
-                .miniapp_overlay
-                .as_ref()
-                .is_some_and(|w| {
-                    let ov = w.read(cx);
-                    ov.is_open && ov.has_focused_text_input()
-                });
+            && self.miniapps.miniapp_overlay.as_ref().is_some_and(|w| {
+                let ov = w.read(cx);
+                ov.is_open && ov.has_focused_text_input()
+            });
         if !create_bot_visible && !miniapp_input_focused {
             self.clear_ime_if_no_tier2_to_5_overlay(cx);
         }
@@ -4199,7 +4288,8 @@ impl AppShell {
             if restore_same_chat_draft {
                 c.submitted_attachment = None;
                 c.pending_attached_files = None;
-                if let Some(ref snap) = snapshot.as_ref().filter(|snap| snap.chat_id == active_cid) {
+                if let Some(ref snap) = snapshot.as_ref().filter(|snap| snap.chat_id == active_cid)
+                {
                     c.replying_to = snap.replying_to.clone();
                     c.editing_message = snap.editing_message.clone();
                     c.editor.attachments = snap.attachments.clone();
@@ -4232,11 +4322,7 @@ impl AppShell {
 
     /// Syncs dynamic compose placeholder and send-disabled state onto `CanonicalComposer`
     /// while Apple/Grok compose mode is active, resetting both when leaving compose mode.
-    pub fn sync_compose_state_to_composer(
-        &self,
-        notify_composer: bool,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn sync_compose_state_to_composer(&self, notify_composer: bool, cx: &mut Context<Self>) {
         let pal = self.theme_state.palette;
         let lang = self.active_lang_id().to_string();
         let is_isolated_mode = self.is_compose_or_creation_modal_active(cx);
@@ -4488,16 +4574,22 @@ impl AppShell {
 
         self.scheduled_toast_id = Some(target_id);
         let delay = std::time::Duration::from_millis(duration_ms.max(80));
-        cx.spawn(async move |weak_shell: WeakEntity<Self>, app: &mut AsyncApp| {
-            app.background_executor().timer(delay).await;
-            let _ = weak_shell.update(app, |shell, cx| {
-                if shell.window_runtime.controller.dismiss_toast_if_id(target_id) {
-                    shell.scheduled_toast_id = None;
-                    shell.schedule_current_toast_dismiss(cx);
-                    cx.notify();
-                }
-            });
-        })
+        cx.spawn(
+            async move |weak_shell: WeakEntity<Self>, app: &mut AsyncApp| {
+                app.background_executor().timer(delay).await;
+                let _ = weak_shell.update(app, |shell, cx| {
+                    if shell
+                        .window_runtime
+                        .controller
+                        .dismiss_toast_if_id(target_id)
+                    {
+                        shell.scheduled_toast_id = None;
+                        shell.schedule_current_toast_dismiss(cx);
+                        cx.notify();
+                    }
+                });
+            },
+        )
         .detach();
     }
 
@@ -4601,11 +4693,14 @@ impl AppShell {
             .flex()
             .items_start()
             .gap(px(pal.scaled_px(8.0)))
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                this.window_runtime.controller.dismiss_current_toast();
-                this.schedule_current_toast_dismiss(cx);
-                cx.notify();
-            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.window_runtime.controller.dismiss_current_toast();
+                    this.schedule_current_toast_dismiss(cx);
+                    cx.notify();
+                }),
+            )
             .when(is_err, |row| {
                 row.child(
                     div()
@@ -4630,7 +4725,11 @@ impl AppShell {
                     .min_w(px(0.0))
                     .text_size(px(pal.scaled_px(12.5)))
                     .line_height(px(pal.scaled_px(17.5)))
-                    .font_weight(if is_apple { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+                    .font_weight(if is_apple {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
                     .text_color(rgb(pal.text_primary))
                     .child(text),
             )
@@ -4646,13 +4745,20 @@ impl AppShell {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.window_runtime.controller.dismiss_current_toast();
-                        this.schedule_current_toast_dismiss(cx);
-                        cx.notify();
-                    }))
-                    .child(tg_icon(IconName::Close, pal.scaled_px(11.0), pal.text_secondary)),
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.window_runtime.controller.dismiss_current_toast();
+                            this.schedule_current_toast_dismiss(cx);
+                            cx.notify();
+                        }),
+                    )
+                    .child(tg_icon(
+                        IconName::Close,
+                        pal.scaled_px(11.0),
+                        pal.text_secondary,
+                    )),
             );
 
         deferred(
@@ -4758,8 +4864,7 @@ impl Render for AppShell {
             || rail_help_open
             || global_search_open
             || channel_create_open;
-        let browser_occluded =
-            modal_occluded || self.active_panel != ActiveWorkspacePanel::Browser;
+        let browser_occluded = modal_occluded || self.active_panel != ActiveWorkspacePanel::Browser;
         let want_side_panel_browser = self.is_authenticated
             && self.active_panel == ActiveWorkspacePanel::Chats
             && self.is_side_panel_browser_visible();
@@ -4771,7 +4876,8 @@ impl Render for AppShell {
                 || (browser_occluded && !bw_read.is_externally_occluded())
                 || (browser_occluded
                     && bw_read.active_input != crate::views::browser::ActiveBrowserInput::None);
-            let needs_fabushi_sync = match (&bw_read.local_fabushi, &self.bot_browser.local_fabushi) {
+            let needs_fabushi_sync = match (&bw_read.local_fabushi, &self.bot_browser.local_fabushi)
+            {
                 (Some(cur), Some(host)) => !Arc::ptr_eq(cur, host),
                 (None, Some(_)) => true,
                 _ => false,
@@ -4879,7 +4985,12 @@ impl Render for AppShell {
                     .active_chat_id
                     .map(|id| id.to_string())
                     .unwrap_or_default();
-                self.preserve_reading_anchor_on_narrow_resize(vp_w, active_sid, "viewport_resize", 0.0);
+                self.preserve_reading_anchor_on_narrow_resize(
+                    vp_w,
+                    active_sid,
+                    "viewport_resize",
+                    0.0,
+                );
             }
             if let Some(ref ws) = self.openbot_workspace {
                 ws.update(cx, |shell, _| shell.set_window_width(vp_w.round() as u32));
@@ -4988,7 +5099,8 @@ impl Render for AppShell {
             }
         }
 
-        let cdp_surface_focused = self.is_authenticated && self.is_browser_cdp_viewport_focused(window, cx);
+        let cdp_surface_focused =
+            self.is_authenticated && self.is_browser_cdp_viewport_focused(window, cx);
         if let Some(ref cc) = self.channel_create_dialog {
             let cc_fh = cc.read(cx).focus_handle.clone();
             if self.is_authenticated && !cc_fh.is_focused(window) {
@@ -4999,7 +5111,10 @@ impl Render for AppShell {
             if self.is_authenticated && !gs_fh.is_focused(window) {
                 gs_fh.focus(window);
             }
-        } else if self.is_authenticated && !cdp_surface_focused && !self.focus_handle.is_focused(window) {
+        } else if self.is_authenticated
+            && !cdp_surface_focused
+            && !self.focus_handle.is_focused(window)
+        {
             self.focus_handle.focus(window);
         }
         if window.is_window_active() && !self.should_native_webview_own_keyboard(cx) {
@@ -5019,7 +5134,11 @@ impl Render for AppShell {
             .controller
             .current_toast
             .clone()
-            .filter(|toast| toast.chat_id.is_none_or(|cid| self.is_chat_visible_for_toast(cid, cx)));
+            .filter(|toast| {
+                toast
+                    .chat_id
+                    .is_none_or(|cid| self.is_chat_visible_for_toast(cid, cx))
+            });
         let update_banner = self.render_in_app_update_banner(cx);
 
         if !self.is_authenticated {
@@ -5053,7 +5172,9 @@ impl Render for AppShell {
                         .justify_center()
                         .child(self.auth_wizard.clone()),
                 )
-                .when_some(current_toast, |el, toast| el.child(self.render_toast_banner(toast.text, pal, cx)))
+                .when_some(current_toast, |el, toast| {
+                    el.child(self.render_toast_banner(toast.text, pal, cx))
+                })
                 .into_any_element();
         }
 
@@ -5062,7 +5183,11 @@ impl Render for AppShell {
         let ime_canvas = canvas(
             |bounds, _, _| bounds,
             move |bounds, _, window, cx| {
-                window.handle_input(&focus_handle, ElementInputHandler::new(bounds, view.clone()), cx);
+                window.handle_input(
+                    &focus_handle,
+                    ElementInputHandler::new(bounds, view.clone()),
+                    cx,
+                );
             },
         )
         .absolute()
@@ -5117,8 +5242,7 @@ impl Render for AppShell {
         );
         let show_chat_sidebar = !in_content_hub && !in_full_workspace;
         let want_external_topbar = show_chat_sidebar && !is_narrow_viewport && pal.is_apple_style();
-        let want_external_stage_header =
-            want_external_topbar && !is_apple_compose_mode;
+        let want_external_stage_header = want_external_topbar && !is_apple_compose_mode;
         if self.sidebar.read(cx).external_topbar_hosted != want_external_topbar {
             self.sidebar.update(cx, |sb, _| {
                 sb.external_topbar_hosted = want_external_topbar;
@@ -5131,8 +5255,7 @@ impl Render for AppShell {
         }
         let stage_agent_busy = {
             let st = self.stage.read(cx);
-            !st.bot_activity_state.is_empty()
-                && !st.bot_activity_state.eq_ignore_ascii_case("idle")
+            !st.bot_activity_state.is_empty() && !st.bot_activity_state.eq_ignore_ascii_case("idle")
         };
         if self.composer.read(cx).is_agent_busy != stage_agent_busy {
             self.composer.update(cx, |c, _| {
@@ -5199,8 +5322,8 @@ impl Render for AppShell {
         let settings_target = self.side_panel_settings_target(cx);
         let stage_window_glass = self.stage.read(cx).window_glass;
         let rail_w_for_frame = self.apple_sidebar.read(cx).effective_width();
-        let legacy_comp_open = self.bot_fusion.companion_open
-            && self.stage.read(cx).active_fabushi_bot.is_some();
+        let legacy_comp_open =
+            self.bot_fusion.companion_open && self.stage.read(cx).active_fabushi_bot.is_some();
         let legacy_insp_open =
             self.inspector.read(cx).is_open && !self.inspector.read(cx).floating_card_mode;
         let effective_vp_h = if vp_h > 0.0 { vp_h } else { 800.0 };
@@ -5293,10 +5416,11 @@ impl Render for AppShell {
                 == crate::views::app_shell::shell_bot_fusion::FullViewBotDockMode::ExpandedChat;
         {
             let st_r = self.stage.read(cx);
-            let need_stage_sync = (st_r.active_side_panel_width_px - active_side_panel_w).abs() > 0.5
+            let need_stage_sync = (st_r.active_side_panel_width_px - active_side_panel_w).abs()
+                > 0.5
                 || st_r.compact_floating_overlay != want_compact_stage;
-            let cmp_vis = (st_r.is_bot_chat || st_r.active_fabushi_bot.is_some())
-                && !st_r.is_group_chat;
+            let cmp_vis =
+                (st_r.is_bot_chat || st_r.active_fabushi_bot.is_some()) && !st_r.is_group_chat;
             let cmp_open = st_r.model_picker_open;
             let cmp_side_chat = st_r.active_thread_label().map(str::to_string);
             let cmp_ctx_usage = if cmp_vis {
@@ -6635,8 +6759,7 @@ impl AppShell {
                 seen_user_ids.insert(uid);
             }
             let (avatar_seed, avatar_shape, avatar_color) = if is_bot {
-                if let Some((seed, shape, color)) =
-                    self.resolve_bot_avatar_spec(d.id, user_id, &sb)
+                if let Some((seed, shape, color)) = self.resolve_bot_avatar_spec(d.id, user_id, &sb)
                 {
                     (
                         Some(seed),
@@ -6699,11 +6822,9 @@ impl AppShell {
                 description: fb.description.clone(),
                 is_bot: true,
                 avatar_seed: Some(seed),
-                avatar_shape: (!fb.avatar_shape.trim().is_empty())
-                    .then(|| fb.avatar_shape.clone()),
+                avatar_shape: (!fb.avatar_shape.trim().is_empty()).then(|| fb.avatar_shape.clone()),
                 avatar_hue: None,
-                avatar_color: (!fb.avatar_color.trim().is_empty())
-                    .then(|| fb.avatar_color.clone()),
+                avatar_color: (!fb.avatar_color.trim().is_empty()).then(|| fb.avatar_color.clone()),
                 avatar_url: None,
             });
         }
@@ -6739,7 +6860,11 @@ impl AppShell {
                     .map(|u| u.trim().trim_start_matches('@').to_string())
                     .filter(|u| !u.is_empty()),
                 name,
-                description: c.username.as_deref().map(|u| format!("@{u}")).unwrap_or_default(),
+                description: c
+                    .username
+                    .as_deref()
+                    .map(|u| format!("@{u}"))
+                    .unwrap_or_default(),
                 is_bot: c.is_bot,
                 avatar_seed: c.is_bot.then(|| format!("bot-{}", c.user_id)),
                 avatar_shape: None,
@@ -6763,9 +6888,8 @@ impl AppShell {
         let candidates = self.collect_channel_create_candidates(cx);
         let modal = cx.new(|mcx| ChannelCreateDialogModal::new(candidates, pal, lang, mcx));
         cx.observe(&modal, |shell, ent, cx| {
-            let (submit, close) = ent.update(cx, |m, _| {
-                (m.take_pending_submit(), m.take_pending_close())
-            });
+            let (submit, close) =
+                ent.update(cx, |m, _| (m.take_pending_submit(), m.take_pending_close()));
             if close {
                 shell.channel_create_dialog = None;
             }
@@ -6793,13 +6917,12 @@ impl AppShell {
         sub: ChannelCreateSubmission,
         cx: &mut Context<Self>,
     ) {
-        let local_id = 900_000_000u64
-            .wrapping_add(
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis() as u64 % 99_999_999)
-                    .unwrap_or(1),
-            );
+        let local_id = 900_000_000u64.wrapping_add(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64 % 99_999_999)
+                .unwrap_or(1),
+        );
         let lang = self.active_lang_id().to_string();
         let initials = {
             let derived = derive_initials(&sub.name);
@@ -6955,7 +7078,8 @@ impl AppShell {
                 && (sb.group_chat_ids.contains(&d.id)
                     || d.folder == "Groups"
                     || d.folder == "Work");
-            let is_bot = !is_channel && !is_group && (sb.bot_ids.contains(&d.id) || d.folder == "Bots");
+            let is_bot =
+                !is_channel && !is_group && (sb.bot_ids.contains(&d.id) || d.folder == "Bots");
             let section = if is_bot {
                 GlobalSearchSectionKind::Agents
             } else {
@@ -7065,11 +7189,39 @@ impl AppShell {
 
         // 6: Quick Actions
         let actions = [
-            ("action:new_agent", tr_str(lang, "新建助手", "New Agent"), tr_str(lang, "打开助手创建工作室", "Open Create Agent Studio")),
-            ("action:new_group", tr_str(lang, "新建群聊", "New Group"), tr_str(lang, "创建多人或智能体群组", "Create a new group chat")),
-            ("action:new_folder", tr_str(lang, "新建分组", "New Section"), tr_str(lang, "管理聊天分组标签", "Manage sidebar chat folders")),
-            ("action:toggle_theme", tr_str(lang, "切换深浅外观", "Toggle Theme"), tr_str(lang, "在深色与浅色主题间切换", "Switch between dark and light theme")),
-            ("action:toggle_lang", tr_str(lang, "切换界面语言", "Switch Language"), tr_str(lang, "在中文与 English 间切换", "Toggle Chinese / English locale")),
+            (
+                "action:new_agent",
+                tr_str(lang, "新建助手", "New Agent"),
+                tr_str(lang, "打开助手创建工作室", "Open Create Agent Studio"),
+            ),
+            (
+                "action:new_group",
+                tr_str(lang, "新建群聊", "New Group"),
+                tr_str(lang, "创建多人或智能体群组", "Create a new group chat"),
+            ),
+            (
+                "action:new_folder",
+                tr_str(lang, "新建分组", "New Section"),
+                tr_str(lang, "管理聊天分组标签", "Manage sidebar chat folders"),
+            ),
+            (
+                "action:toggle_theme",
+                tr_str(lang, "切换深浅外观", "Toggle Theme"),
+                tr_str(
+                    lang,
+                    "在深色与浅色主题间切换",
+                    "Switch between dark and light theme",
+                ),
+            ),
+            (
+                "action:toggle_lang",
+                tr_str(lang, "切换界面语言", "Switch Language"),
+                tr_str(
+                    lang,
+                    "在中文与 English 间切换",
+                    "Toggle Chinese / English locale",
+                ),
+            ),
         ];
         for (id, title, sub) in actions {
             out.push(GlobalSearchResultItem {
@@ -7085,13 +7237,61 @@ impl AppShell {
 
         // 7: Settings shortcuts
         let settings_entries = [
-            ("setting:main", tr_str(lang, "通用设置", "General Settings"), tr_str(lang, "应用偏好与账号设置", "Preferences & account")),
-            ("setting:billing", tr_str(lang, "订阅与账单", "Subscription & Billing"), tr_str(lang, "Fabushi Go 方案、预充额度、发票与预算", "Fabushi Go plans, credits, invoices & budgets")),
-            ("setting:chat", tr_str(lang, "外观与主题", "Appearance & Chat"), tr_str(lang, "主题、缩放与消息样式", "Theme, scale, and chat layout")),
-            ("setting:folders", tr_str(lang, "聊天分组", "Chat Folders"), tr_str(lang, "管理侧边栏标签页", "Manage sidebar folder tabs")),
-            ("setting:ai_providers", tr_str(lang, "AI 模型提供商", "AI Providers"), tr_str(lang, "配置模型密钥与默认模型", "Configure model providers & keys")),
-            ("setting:privacy", tr_str(lang, "隐私与安全", "Privacy & Security"), tr_str(lang, "密码锁、会话与加密", "Passcode, sessions & encryption")),
-            ("setting:shortcuts", tr_str(lang, "键盘快捷键", "Keyboard Shortcuts"), tr_str(lang, "查看全局快捷键列表", "View desktop keyboard shortcuts")),
+            (
+                "setting:main",
+                tr_str(lang, "通用设置", "General Settings"),
+                tr_str(lang, "应用偏好与账号设置", "Preferences & account"),
+            ),
+            (
+                "setting:billing",
+                tr_str(lang, "订阅与账单", "Subscription & Billing"),
+                tr_str(
+                    lang,
+                    "Fabushi Go 方案、预充额度、发票与预算",
+                    "Fabushi Go plans, credits, invoices & budgets",
+                ),
+            ),
+            (
+                "setting:chat",
+                tr_str(lang, "外观与主题", "Appearance & Chat"),
+                tr_str(
+                    lang,
+                    "主题、缩放与消息样式",
+                    "Theme, scale, and chat layout",
+                ),
+            ),
+            (
+                "setting:folders",
+                tr_str(lang, "聊天分组", "Chat Folders"),
+                tr_str(lang, "管理侧边栏标签页", "Manage sidebar folder tabs"),
+            ),
+            (
+                "setting:ai_providers",
+                tr_str(lang, "AI 模型提供商", "AI Providers"),
+                tr_str(
+                    lang,
+                    "配置模型密钥与默认模型",
+                    "Configure model providers & keys",
+                ),
+            ),
+            (
+                "setting:privacy",
+                tr_str(lang, "隐私与安全", "Privacy & Security"),
+                tr_str(
+                    lang,
+                    "密码锁、会话与加密",
+                    "Passcode, sessions & encryption",
+                ),
+            ),
+            (
+                "setting:shortcuts",
+                tr_str(lang, "键盘快捷键", "Keyboard Shortcuts"),
+                tr_str(
+                    lang,
+                    "查看全局快捷键列表",
+                    "View desktop keyboard shortcuts",
+                ),
+            ),
         ];
         for (id, title, sub) in settings_entries {
             out.push(GlobalSearchResultItem {
@@ -7536,7 +7736,11 @@ impl AppShell {
     }
 
     /// Flushes the crash-safe composer [`DraftJournal`] on lifecycle hide/close/session switch.
-    pub fn flush_draft_journal_on_lifecycle(&mut self, reason: FlushReason, cx: &mut Context<Self>) {
+    pub fn flush_draft_journal_on_lifecycle(
+        &mut self,
+        reason: FlushReason,
+        cx: &mut Context<Self>,
+    ) {
         let _ = self.draft_journal.flush_now(reason);
         self.composer.update(cx, |c, _| {
             let _ = c.flush_draft_journal(reason);
@@ -7561,7 +7765,11 @@ impl AppShell {
     }
 
     /// Safe `Ctrl+B` background detach hook: strictly no-op when `!can_background`.
-    pub fn try_background_active_work(&mut self, can_background: bool, cx: &mut Context<Self>) -> bool {
+    pub fn try_background_active_work(
+        &mut self,
+        can_background: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if !can_background {
             return false;
         }
@@ -7611,7 +7819,10 @@ impl AppShell {
         {
             let mut parts = rest.split(':');
             if let Some(cid) = parts.next().and_then(|s| s.parse::<u64>().ok()) {
-                let mid = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                let mid = parts
+                    .next()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
                 self.active_panel = ActiveWorkspacePanel::Chats;
                 if mid > 0 {
                     self.jump_to_chat_message(cid, mid, Some(item.title), false, cx);
@@ -7622,7 +7833,10 @@ impl AppShell {
             }
         } else if let Some(rest) = item.id.strip_prefix("peer:bot:") {
             let mut parts = rest.splitn(2, ':');
-            let _pid = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+            let _pid = parts
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
             let uname = parts.next().unwrap_or("").trim();
             self.active_panel = ActiveWorkspacePanel::Chats;
             if !uname.is_empty() {
@@ -7633,14 +7847,21 @@ impl AppShell {
             cx.notify();
         } else if let Some(rest) = item.id.strip_prefix("peer:chat:") {
             let mut parts = rest.splitn(2, ':');
-            if let Some(cid) = parts.next().and_then(|s| s.parse::<u64>().ok()).filter(|&c| c > 0) {
+            if let Some(cid) = parts
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|&c| c > 0)
+            {
                 self.active_panel = ActiveWorkspacePanel::Chats;
                 self.open_or_select_chat(cid, Some(item.title), false, cx);
                 cx.notify();
             }
         } else if let Some(rest) = item.id.strip_prefix("peer:user:") {
             let mut parts = rest.splitn(2, ':');
-            let uid = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+            let uid = parts
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
             let uname = parts.next().unwrap_or("").trim();
             self.active_panel = ActiveWorkspacePanel::Chats;
             if uid > 0 {
@@ -7680,7 +7901,8 @@ impl AppShell {
                     if self.theme_state.palette.is_apple_style() {
                         self.open_channel_create_dialog(cx);
                     } else {
-                        let title = tr_str(self.active_lang_id(), "新建群聊", "New Group").to_string();
+                        let title =
+                            tr_str(self.active_lang_id(), "新建群聊", "New Group").to_string();
                         self.open_modal_dialog(title, ModalDialogKind::NewGroup, 420.0, 520.0, cx);
                     }
                 }
@@ -7693,7 +7915,9 @@ impl AppShell {
                 }
                 "action:toggle_lang" => self.toggle_language(cx),
                 _ => {
-                    if let Some(sec) = SettingsRouter::resolve_global_search_settings_section(&item.id) {
+                    if let Some(sec) =
+                        SettingsRouter::resolve_global_search_settings_section(&item.id)
+                    {
                         self.navigate_settings_to(sec, cx);
                         self.settings_router.update(cx, |r, rcx| {
                             let _ = r.open_from_global_search_hit(&item);

@@ -2,17 +2,17 @@
 //! WebSocket `ClientDomainEvent::CommunityEvent` dispatch, account-scoped `LocalCommunityRuntime`,
 //! online-first + transparent offline/legacy-404 fallback, local reactive bots, and concurrency).
 
+use axum::Router;
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{any, get, patch, post, put};
-use axum::Router;
 use gpui_telegram_client::{
-    AuthResponse, ClientConfig, ClientDomainEvent, CommunityAuth, CommunityRuntimeMode,
-    TelegramBotSyncInput, TelegramClient, TelegramHumanSyncInput, COMMUNITY_DB_FILENAME,
-    HEADER_COMMUNITY_ACTOR_ID,
+    AuthResponse, COMMUNITY_DB_FILENAME, ClientConfig, ClientDomainEvent, CommunityAuth,
+    CommunityRuntimeMode, HEADER_COMMUNITY_ACTOR_ID, TelegramBotSyncInput, TelegramClient,
+    TelegramHumanSyncInput,
 };
 use gpui_telegram_core::error::TelegramError;
 use gpui_telegram_proto::community_contracts::{
@@ -338,156 +338,291 @@ fn build_full_mock_router(state: MockState) -> Router {
     Router::new()
         .route(
             "/api/v1/community/identities",
-            get(|State(st): State<MockState>, h: HeaderMap, Query(q): Query<HashMap<String, String>>, b: Bytes| async move {
-                st.record("GET", "/api/v1/community/identities", q, &h, &b);
-                let bot = sample_actor("b:42", "rust_bot", ActorKind::Bot);
-                Json(CommunityIdentitiesResponse {
-                    active_actor_id: "b:42".to_string(),
-                    human_actor: Some(sample_actor("u:1001", "alice", ActorKind::Human)),
-                    bot_actors: vec![bot.clone()],
-                    all_actors: vec![sample_actor("u:1001", "alice", ActorKind::Human), bot],
-                })
-            }),
+            get(
+                |State(st): State<MockState>,
+                 h: HeaderMap,
+                 Query(q): Query<HashMap<String, String>>,
+                 b: Bytes| async move {
+                    st.record("GET", "/api/v1/community/identities", q, &h, &b);
+                    let bot = sample_actor("b:42", "rust_bot", ActorKind::Bot);
+                    Json(CommunityIdentitiesResponse {
+                        active_actor_id: "b:42".to_string(),
+                        human_actor: Some(sample_actor("u:1001", "alice", ActorKind::Human)),
+                        bot_actors: vec![bot.clone()],
+                        all_actors: vec![sample_actor("u:1001", "alice", ActorKind::Human), bot],
+                    })
+                },
+            ),
         )
         .route(
             "/api/v1/community/identities/human",
-            post(|State(st): State<MockState>, h: HeaderMap, Query(q): Query<HashMap<String, String>>, b: Bytes| async move {
-                st.record("POST", "/api/v1/community/identities/human", q, &h, &b);
-                Json(sample_actor("u:1001", "alice", ActorKind::Human))
-            }),
+            post(
+                |State(st): State<MockState>,
+                 h: HeaderMap,
+                 Query(q): Query<HashMap<String, String>>,
+                 b: Bytes| async move {
+                    st.record("POST", "/api/v1/community/identities/human", q, &h, &b);
+                    Json(sample_actor("u:1001", "alice", ActorKind::Human))
+                },
+            ),
         )
         .route(
             "/api/v1/community/identities/bot",
-            post(|State(st): State<MockState>, h: HeaderMap, Query(q): Query<HashMap<String, String>>, b: Bytes| async move {
-                st.record("POST", "/api/v1/community/identities/bot", q, &h, &b);
-                let dto = sample_actor("b:42", "rust_bot", ActorKind::Bot);
-                if *st.bare_bot_register.lock() {
-                    Json(serde_json::to_value(dto).unwrap()).into_response()
-                } else {
-                    Json(json!({
-                        "actor": dto,
-                        "bot_token": "tok_bot_42",
-                        "bot_user_id": 42,
-                        "username": "rust_bot"
-                    }))
-                    .into_response()
-                }
-            }),
+            post(
+                |State(st): State<MockState>,
+                 h: HeaderMap,
+                 Query(q): Query<HashMap<String, String>>,
+                 b: Bytes| async move {
+                    st.record("POST", "/api/v1/community/identities/bot", q, &h, &b);
+                    let dto = sample_actor("b:42", "rust_bot", ActorKind::Bot);
+                    if *st.bare_bot_register.lock() {
+                        Json(serde_json::to_value(dto).unwrap()).into_response()
+                    } else {
+                        Json(json!({
+                            "actor": dto,
+                            "bot_token": "tok_bot_42",
+                            "bot_user_id": 42,
+                            "username": "rust_bot"
+                        }))
+                        .into_response()
+                    }
+                },
+            ),
         )
         .route(
             "/api/v1/community/actors/{handle_or_id}",
-            get(|State(st): State<MockState>, Path(id): Path<String>, h: HeaderMap, Query(q): Query<HashMap<String, String>>, b: Bytes| async move {
-                st.record("GET", &format!("/api/v1/community/actors/{id}"), q, &h, &b);
-                Json(ActorProfileResponse {
-                    actor: sample_actor(&id, "rust_bot", ActorKind::Bot),
-                    recent_posts: vec![sample_post("p_remote_1")],
-                    recent_comments: vec![],
-                    moderated_communities: vec!["rust".to_string()],
-                })
-            })
-            .patch(|State(st): State<MockState>, Path(id): Path<String>, h: HeaderMap, Query(q): Query<HashMap<String, String>>, b: Bytes| async move {
-                st.record("PATCH", &format!("/api/v1/community/actors/{id}"), q, &h, &b);
-                Json(sample_actor(&id, "rust_bot", ActorKind::Bot))
-            }),
+            get(
+                |State(st): State<MockState>,
+                 Path(id): Path<String>,
+                 h: HeaderMap,
+                 Query(q): Query<HashMap<String, String>>,
+                 b: Bytes| async move {
+                    st.record("GET", &format!("/api/v1/community/actors/{id}"), q, &h, &b);
+                    Json(ActorProfileResponse {
+                        actor: sample_actor(&id, "rust_bot", ActorKind::Bot),
+                        recent_posts: vec![sample_post("p_remote_1")],
+                        recent_comments: vec![],
+                        moderated_communities: vec!["rust".to_string()],
+                    })
+                },
+            )
+            .patch(
+                |State(st): State<MockState>,
+                 Path(id): Path<String>,
+                 h: HeaderMap,
+                 Query(q): Query<HashMap<String, String>>,
+                 b: Bytes| async move {
+                    st.record(
+                        "PATCH",
+                        &format!("/api/v1/community/actors/{id}"),
+                        q,
+                        &h,
+                        &b,
+                    );
+                    Json(sample_actor(&id, "rust_bot", ActorKind::Bot))
+                },
+            ),
         )
         .route(
             "/api/v1/community/actors/{actor_id}/follow",
-            post(|State(st): State<MockState>, Path(id): Path<String>, h: HeaderMap, Query(q): Query<HashMap<String, String>>, b: Bytes| async move {
-                st.record("POST", &format!("/api/v1/community/actors/{id}/follow"), q, &h, &b);
-                Json(FollowActionResponse { actor_id: id, is_following: true, followers_count: 4 })
-            })
-            .delete(|State(st): State<MockState>, Path(id): Path<String>, h: HeaderMap, Query(q): Query<HashMap<String, String>>, b: Bytes| async move {
-                st.record("DELETE", &format!("/api/v1/community/actors/{id}/follow"), q, &h, &b);
-                Json(FollowActionResponse { actor_id: id, is_following: false, followers_count: 3 })
-            }),
+            post(
+                |State(st): State<MockState>,
+                 Path(id): Path<String>,
+                 h: HeaderMap,
+                 Query(q): Query<HashMap<String, String>>,
+                 b: Bytes| async move {
+                    st.record(
+                        "POST",
+                        &format!("/api/v1/community/actors/{id}/follow"),
+                        q,
+                        &h,
+                        &b,
+                    );
+                    Json(FollowActionResponse {
+                        actor_id: id,
+                        is_following: true,
+                        followers_count: 4,
+                    })
+                },
+            )
+            .delete(
+                |State(st): State<MockState>,
+                 Path(id): Path<String>,
+                 h: HeaderMap,
+                 Query(q): Query<HashMap<String, String>>,
+                 b: Bytes| async move {
+                    st.record(
+                        "DELETE",
+                        &format!("/api/v1/community/actors/{id}/follow"),
+                        q,
+                        &h,
+                        &b,
+                    );
+                    Json(FollowActionResponse {
+                        actor_id: id,
+                        is_following: false,
+                        followers_count: 3,
+                    })
+                },
+            ),
         )
         .route(
             "/api/v1/community/mutes-blocks",
-            get(|State(st): State<MockState>, h: HeaderMap, Query(q): Query<HashMap<String, String>>, b: Bytes| async move {
-                st.record("GET", "/api/v1/community/mutes-blocks", q, &h, &b);
-                Json(MuteBlockListResponse { items: vec![] })
-            })
-            .post(|State(st): State<MockState>, h: HeaderMap, Query(q): Query<HashMap<String, String>>, b: Bytes| async move {
-                st.record("POST", "/api/v1/community/mutes-blocks", q, &h, &b);
-                Json(CommunityMuteBlockDto {
-                    id: "mb_1".to_string(),
-                    owner_actor_id: "b:42".to_string(),
-                    target_kind: MuteBlockTargetKind::Keyword,
-                    target_value: "spam".to_string(),
-                    action: MuteBlockActionKind::Mute,
-                    reason: None,
-                    created_at_ms: 1,
-                })
-            })
-            .delete(|State(st): State<MockState>, h: HeaderMap, Query(q): Query<HashMap<String, String>>, b: Bytes| async move {
-                st.record("DELETE", "/api/v1/community/mutes-blocks", q, &h, &b);
-                Json(DeleteEntityResponse { id: "keyword:mute:spam".to_string(), deleted: true })
-            }),
+            get(
+                |State(st): State<MockState>,
+                 h: HeaderMap,
+                 Query(q): Query<HashMap<String, String>>,
+                 b: Bytes| async move {
+                    st.record("GET", "/api/v1/community/mutes-blocks", q, &h, &b);
+                    Json(MuteBlockListResponse { items: vec![] })
+                },
+            )
+            .post(
+                |State(st): State<MockState>,
+                 h: HeaderMap,
+                 Query(q): Query<HashMap<String, String>>,
+                 b: Bytes| async move {
+                    st.record("POST", "/api/v1/community/mutes-blocks", q, &h, &b);
+                    Json(CommunityMuteBlockDto {
+                        id: "mb_1".to_string(),
+                        owner_actor_id: "b:42".to_string(),
+                        target_kind: MuteBlockTargetKind::Keyword,
+                        target_value: "spam".to_string(),
+                        action: MuteBlockActionKind::Mute,
+                        reason: None,
+                        created_at_ms: 1,
+                    })
+                },
+            )
+            .delete(
+                |State(st): State<MockState>,
+                 h: HeaderMap,
+                 Query(q): Query<HashMap<String, String>>,
+                 b: Bytes| async move {
+                    st.record("DELETE", "/api/v1/community/mutes-blocks", q, &h, &b);
+                    Json(DeleteEntityResponse {
+                        id: "keyword:mute:spam".to_string(),
+                        deleted: true,
+                    })
+                },
+            ),
         )
         .route(
             "/api/v1/community/feed",
-            get(|State(st): State<MockState>, h: HeaderMap, Query(q): Query<HashMap<String, String>>, b: Bytes| async move {
-                st.record("GET", "/api/v1/community/feed", q, &h, &b);
-                Json(FeedResponseDto {
-                    items: vec![],
-                    next_cursor: None,
-                    total_candidates: 0,
-                    applied_preset: AlgoPreset::Balanced,
-                    generated_at_ms: 100,
-                })
-            }),
+            get(
+                |State(st): State<MockState>,
+                 h: HeaderMap,
+                 Query(q): Query<HashMap<String, String>>,
+                 b: Bytes| async move {
+                    st.record("GET", "/api/v1/community/feed", q, &h, &b);
+                    Json(FeedResponseDto {
+                        items: vec![],
+                        next_cursor: None,
+                        total_candidates: 0,
+                        applied_preset: AlgoPreset::Balanced,
+                        generated_at_ms: 100,
+                    })
+                },
+            ),
         )
         .route(
             "/api/v1/community/algo-prefs",
-            get(|State(st): State<MockState>, h: HeaderMap, Query(q): Query<HashMap<String, String>>, b: Bytes| async move {
-                st.record("GET", "/api/v1/community/algo-prefs", q, &h, &b);
-                Json(AlgoPreferencesDto::default())
-            })
-            .put(|State(st): State<MockState>, h: HeaderMap, Query(q): Query<HashMap<String, String>>, b: Bytes| async move {
-                st.record("PUT", "/api/v1/community/algo-prefs", q, &h, &b);
-                let parsed: AlgoPreferencesDto = serde_json::from_slice(&b).unwrap_or_default();
-                Json(parsed)
-            }),
+            get(
+                |State(st): State<MockState>,
+                 h: HeaderMap,
+                 Query(q): Query<HashMap<String, String>>,
+                 b: Bytes| async move {
+                    st.record("GET", "/api/v1/community/algo-prefs", q, &h, &b);
+                    Json(AlgoPreferencesDto::default())
+                },
+            )
+            .put(
+                |State(st): State<MockState>,
+                 h: HeaderMap,
+                 Query(q): Query<HashMap<String, String>>,
+                 b: Bytes| async move {
+                    st.record("PUT", "/api/v1/community/algo-prefs", q, &h, &b);
+                    let parsed: AlgoPreferencesDto = serde_json::from_slice(&b).unwrap_or_default();
+                    Json(parsed)
+                },
+            ),
         )
         .route(
             "/api/v1/community/signals",
-            post(|State(st): State<MockState>, h: HeaderMap, Query(q): Query<HashMap<String, String>>, b: Bytes| async move {
-                st.record("POST", "/api/v1/community/signals", q, &h, &b);
-                Json(RecordSignalResponse { recorded: true, signal_id: "sig_1".to_string() })
-            }),
+            post(
+                |State(st): State<MockState>,
+                 h: HeaderMap,
+                 Query(q): Query<HashMap<String, String>>,
+                 b: Bytes| async move {
+                    st.record("POST", "/api/v1/community/signals", q, &h, &b);
+                    Json(RecordSignalResponse {
+                        recorded: true,
+                        signal_id: "sig_1".to_string(),
+                    })
+                },
+            ),
         )
         .route(
             "/api/v1/community/posts",
-            post(|State(st): State<MockState>, h: HeaderMap, Query(q): Query<HashMap<String, String>>, b: Bytes| async move {
-                st.record("POST", "/api/v1/community/posts", q, &h, &b);
-                Json(CreatePostResponse {
-                    post: sample_post("p_remote_1"),
-                    thread_posts: vec![],
-                    automod_action: Default::default(),
-                    automod_note: None,
-                })
-            }),
+            post(
+                |State(st): State<MockState>,
+                 h: HeaderMap,
+                 Query(q): Query<HashMap<String, String>>,
+                 b: Bytes| async move {
+                    st.record("POST", "/api/v1/community/posts", q, &h, &b);
+                    Json(CreatePostResponse {
+                        post: sample_post("p_remote_1"),
+                        thread_posts: vec![],
+                        automod_action: Default::default(),
+                        automod_note: None,
+                    })
+                },
+            ),
         )
         .route(
             "/api/v1/community/posts/{post_id}",
-            get(|State(st): State<MockState>, Path(id): Path<String>, h: HeaderMap, Query(q): Query<HashMap<String, String>>, b: Bytes| async move {
-                st.record("GET", &format!("/api/v1/community/posts/{id}"), q, &h, &b);
-                Json(PostDetailResponse {
-                    post: sample_post(&id),
-                    thread_chain: vec![],
-                    quote_chain: vec![],
-                    comments: vec![],
-                    total_comments: 0,
-                })
-            })
-            .patch(|State(st): State<MockState>, Path(id): Path<String>, h: HeaderMap, Query(q): Query<HashMap<String, String>>, b: Bytes| async move {
-                st.record("PATCH", &format!("/api/v1/community/posts/{id}"), q, &h, &b);
-                Json(sample_post(&id))
-            })
-            .delete(|State(st): State<MockState>, Path(id): Path<String>, h: HeaderMap, Query(q): Query<HashMap<String, String>>, b: Bytes| async move {
-                st.record("DELETE", &format!("/api/v1/community/posts/{id}"), q, &h, &b);
-                Json(DeleteEntityResponse { id, deleted: true })
-            }),
+            get(
+                |State(st): State<MockState>,
+                 Path(id): Path<String>,
+                 h: HeaderMap,
+                 Query(q): Query<HashMap<String, String>>,
+                 b: Bytes| async move {
+                    st.record("GET", &format!("/api/v1/community/posts/{id}"), q, &h, &b);
+                    Json(PostDetailResponse {
+                        post: sample_post(&id),
+                        thread_chain: vec![],
+                        quote_chain: vec![],
+                        comments: vec![],
+                        total_comments: 0,
+                    })
+                },
+            )
+            .patch(
+                |State(st): State<MockState>,
+                 Path(id): Path<String>,
+                 h: HeaderMap,
+                 Query(q): Query<HashMap<String, String>>,
+                 b: Bytes| async move {
+                    st.record("PATCH", &format!("/api/v1/community/posts/{id}"), q, &h, &b);
+                    Json(sample_post(&id))
+                },
+            )
+            .delete(
+                |State(st): State<MockState>,
+                 Path(id): Path<String>,
+                 h: HeaderMap,
+                 Query(q): Query<HashMap<String, String>>,
+                 b: Bytes| async move {
+                    st.record(
+                        "DELETE",
+                        &format!("/api/v1/community/posts/{id}"),
+                        q,
+                        &h,
+                        &b,
+                    );
+                    Json(DeleteEntityResponse { id, deleted: true })
+                },
+            ),
         )
         .merge(build_full_mock_router_part2())
         .with_state(state)
@@ -495,170 +630,668 @@ fn build_full_mock_router(state: MockState) -> Router {
 
 fn build_full_mock_router_part2() -> Router<MockState> {
     Router::new()
-        .route("/api/v1/community/posts/{id}/vote", post(|State(st): State<MockState>, Path(id): Path<String>, h: HeaderMap, Query(q): Query<HashMap<String, String>>, b: Bytes| async move {
-            st.record("POST", &format!("/api/v1/community/posts/{id}/vote"), q, &h, &b);
-            Json(VoteResponse { target_id: id, direction: 1, upvotes: 6, downvotes: 0, score: 6 })
-        }))
-        .route("/api/v1/community/posts/{id}/like", post(|State(st): State<MockState>, Path(id): Path<String>, h: HeaderMap, Query(q): Query<HashMap<String, String>>, b: Bytes| async move {
-            st.record("POST", &format!("/api/v1/community/posts/{id}/like"), q, &h, &b);
-            Json(ToggleActionResponse { target_id: id, active: true, count: 3 })
-        }))
-        .route("/api/v1/community/posts/{id}/repost", post(|State(st): State<MockState>, Path(id): Path<String>, h: HeaderMap, Query(q): Query<HashMap<String, String>>, b: Bytes| async move {
-            st.record("POST", &format!("/api/v1/community/posts/{id}/repost"), q, &h, &b);
-            Json(RepostResponse { post_id: id, reposted: true, reposts_count: 2, repost_post_id: None })
-        }))
-        .route("/api/v1/community/posts/{id}/bookmark", post(|State(st): State<MockState>, Path(id): Path<String>, h: HeaderMap, Query(q): Query<HashMap<String, String>>, b: Bytes| async move {
-            st.record("POST", &format!("/api/v1/community/posts/{id}/bookmark"), q, &h, &b);
-            Json(BookmarkResponse { post_id: id, bookmarked: true, folder: "All".into(), bookmarks_count: 1 })
-        }))
-        .route("/api/v1/community/posts/{id}/poll-vote", post(|State(st): State<MockState>, Path(id): Path<String>, h: HeaderMap, Query(q): Query<HashMap<String, String>>, b: Bytes| async move {
-            st.record("POST", &format!("/api/v1/community/posts/{id}/poll-vote"), q, &h, &b);
-            Json(PollDto {
-                poll_id: "poll_1".into(), question: "Q?".into(), options: vec![], multi_select: false,
-                expires_at_ms: 9_999_999_999_999, is_closed: false, total_votes: 1, total_human_votes: 0,
-                total_bot_votes: 1, viewer_voted_option_ids: vec!["opt_1".into()],
-            })
-        }))
-        .route("/api/v1/community/posts/{id}/award", post(|State(st): State<MockState>, Path(id): Path<String>, h: HeaderMap, Query(q): Query<HashMap<String, String>>, b: Bytes| async move {
-            st.record("POST", &format!("/api/v1/community/posts/{id}/award"), q, &h, &b);
-            Json(AwardResponse { target_id: id, awards: vec![] })
-        }))
-        .route("/api/v1/community/posts/{id}/summon-bot", post(|State(st): State<MockState>, Path(id): Path<String>, h: HeaderMap, Query(q): Query<HashMap<String, String>>, b: Bytes| async move {
-            st.record("POST", &format!("/api/v1/community/posts/{id}/summon-bot"), q, &h, &b);
-            Json(SummonBotResponse {
-                summoned_bot_actor_id: "b:42".into(), triggered: true, reason: "ok".into(),
-                created_comment: Some(sample_comment("c_bot_1", &id)),
-            })
-        }))
-        .route("/api/v1/community/posts/{id}/comments",
-            get(|State(st): State<MockState>, Path(id): Path<String>, h: HeaderMap, Query(q): Query<HashMap<String, String>>, b: Bytes| async move {
-                st.record("GET", &format!("/api/v1/community/posts/{id}/comments"), q, &h, &b);
-                Json(CommentsListResponse {
-                    post_id: id, sort: CommentSort::Top, comments: vec![], total_count: 0, has_more: false, next_cursor: None,
-                })
-            })
-            .post(|State(st): State<MockState>, Path(id): Path<String>, h: HeaderMap, Query(q): Query<HashMap<String, String>>, b: Bytes| async move {
-                st.record("POST", &format!("/api/v1/community/posts/{id}/comments"), q, &h, &b);
-                Json(CreateCommentResponse {
-                    comment: sample_comment("c_1", &id), automod_action: Default::default(), automod_note: None,
-                })
-            }),
+        .route(
+            "/api/v1/community/posts/{id}/vote",
+            post(
+                |State(st): State<MockState>,
+                 Path(id): Path<String>,
+                 h: HeaderMap,
+                 Query(q): Query<HashMap<String, String>>,
+                 b: Bytes| async move {
+                    st.record(
+                        "POST",
+                        &format!("/api/v1/community/posts/{id}/vote"),
+                        q,
+                        &h,
+                        &b,
+                    );
+                    Json(VoteResponse {
+                        target_id: id,
+                        direction: 1,
+                        upvotes: 6,
+                        downvotes: 0,
+                        score: 6,
+                    })
+                },
+            ),
         )
-        .route("/api/v1/community/comments/{id}",
-            patch(|State(st): State<MockState>, Path(id): Path<String>, h: HeaderMap, Query(q): Query<HashMap<String, String>>, b: Bytes| async move {
-                st.record("PATCH", &format!("/api/v1/community/comments/{id}"), q, &h, &b);
-                Json(sample_comment(&id, "p_remote_1"))
-            })
-            .delete(|State(st): State<MockState>, Path(id): Path<String>, h: HeaderMap, Query(q): Query<HashMap<String, String>>, b: Bytes| async move {
-                st.record("DELETE", &format!("/api/v1/community/comments/{id}"), q, &h, &b);
-                Json(DeleteEntityResponse { id, deleted: true })
-            }),
+        .route(
+            "/api/v1/community/posts/{id}/like",
+            post(
+                |State(st): State<MockState>,
+                 Path(id): Path<String>,
+                 h: HeaderMap,
+                 Query(q): Query<HashMap<String, String>>,
+                 b: Bytes| async move {
+                    st.record(
+                        "POST",
+                        &format!("/api/v1/community/posts/{id}/like"),
+                        q,
+                        &h,
+                        &b,
+                    );
+                    Json(ToggleActionResponse {
+                        target_id: id,
+                        active: true,
+                        count: 3,
+                    })
+                },
+            ),
         )
-        .route("/api/v1/community/comments/{id}/vote", post(|State(st): State<MockState>, Path(id): Path<String>, h: HeaderMap, Query(q): Query<HashMap<String, String>>, b: Bytes| async move {
-            st.record("POST", &format!("/api/v1/community/comments/{id}/vote"), q, &h, &b);
-            Json(VoteResponse { target_id: id, direction: 1, upvotes: 2, downvotes: 0, score: 2 })
-        }))
-        .route("/api/v1/community/comments/{id}/like", post(|State(st): State<MockState>, Path(id): Path<String>, h: HeaderMap, Query(q): Query<HashMap<String, String>>, b: Bytes| async move {
-            st.record("POST", &format!("/api/v1/community/comments/{id}/like"), q, &h, &b);
-            Json(ToggleActionResponse { target_id: id, active: true, count: 1 })
-        }))
-        .route("/api/v1/community/comments/{id}/award", post(|State(st): State<MockState>, Path(id): Path<String>, h: HeaderMap, Query(q): Query<HashMap<String, String>>, b: Bytes| async move {
-            st.record("POST", &format!("/api/v1/community/comments/{id}/award"), q, &h, &b);
-            Json(AwardResponse { target_id: id, awards: vec![] })
-        }))
-        .route("/api/v1/community/communities",
-            get(|State(st): State<MockState>, h: HeaderMap, Query(q): Query<HashMap<String, String>>, b: Bytes| async move {
-                st.record("GET", "/api/v1/community/communities", q, &h, &b);
-                Json(ListCommunitiesResponse { communities: vec![sample_community("rust")] })
-            })
-            .post(|State(st): State<MockState>, h: HeaderMap, Query(q): Query<HashMap<String, String>>, b: Bytes| async move {
-                st.record("POST", "/api/v1/community/communities", q, &h, &b);
-                Json(sample_community("rust"))
-            }),
+        .route(
+            "/api/v1/community/posts/{id}/repost",
+            post(
+                |State(st): State<MockState>,
+                 Path(id): Path<String>,
+                 h: HeaderMap,
+                 Query(q): Query<HashMap<String, String>>,
+                 b: Bytes| async move {
+                    st.record(
+                        "POST",
+                        &format!("/api/v1/community/posts/{id}/repost"),
+                        q,
+                        &h,
+                        &b,
+                    );
+                    Json(RepostResponse {
+                        post_id: id,
+                        reposted: true,
+                        reposts_count: 2,
+                        repost_post_id: None,
+                    })
+                },
+            ),
         )
-        .route("/api/v1/community/communities/{slug}",
-            get(|State(st): State<MockState>, Path(slug): Path<String>, h: HeaderMap, Query(q): Query<HashMap<String, String>>, b: Bytes| async move {
-                st.record("GET", &format!("/api/v1/community/communities/{slug}"), q, &h, &b);
-                Json(CommunityDetailResponse { community: sample_community(&slug), pinned_posts: vec![], moderators: vec![], wiki_revisions: vec![] })
-            })
-            .patch(|State(st): State<MockState>, Path(slug): Path<String>, h: HeaderMap, Query(q): Query<HashMap<String, String>>, b: Bytes| async move {
-                st.record("PATCH", &format!("/api/v1/community/communities/{slug}"), q, &h, &b);
-                Json(sample_community(&slug))
-            }),
+        .route(
+            "/api/v1/community/posts/{id}/bookmark",
+            post(
+                |State(st): State<MockState>,
+                 Path(id): Path<String>,
+                 h: HeaderMap,
+                 Query(q): Query<HashMap<String, String>>,
+                 b: Bytes| async move {
+                    st.record(
+                        "POST",
+                        &format!("/api/v1/community/posts/{id}/bookmark"),
+                        q,
+                        &h,
+                        &b,
+                    );
+                    Json(BookmarkResponse {
+                        post_id: id,
+                        bookmarked: true,
+                        folder: "All".into(),
+                        bookmarks_count: 1,
+                    })
+                },
+            ),
         )
-        .route("/api/v1/community/communities/{slug}/join",
-            post(|State(st): State<MockState>, Path(slug): Path<String>, h: HeaderMap, Query(q): Query<HashMap<String, String>>, b: Bytes| async move {
-                st.record("POST", &format!("/api/v1/community/communities/{slug}/join"), q, &h, &b);
-                Json(JoinCommunityResponse { community_slug: slug, is_joined: true, member_count: 11, viewer_role: None })
-            })
-            .delete(|State(st): State<MockState>, Path(slug): Path<String>, h: HeaderMap, Query(q): Query<HashMap<String, String>>, b: Bytes| async move {
-                st.record("DELETE", &format!("/api/v1/community/communities/{slug}/join"), q, &h, &b);
-                Json(JoinCommunityResponse { community_slug: slug, is_joined: false, member_count: 10, viewer_role: None })
-            }),
+        .route(
+            "/api/v1/community/posts/{id}/poll-vote",
+            post(
+                |State(st): State<MockState>,
+                 Path(id): Path<String>,
+                 h: HeaderMap,
+                 Query(q): Query<HashMap<String, String>>,
+                 b: Bytes| async move {
+                    st.record(
+                        "POST",
+                        &format!("/api/v1/community/posts/{id}/poll-vote"),
+                        q,
+                        &h,
+                        &b,
+                    );
+                    Json(PollDto {
+                        poll_id: "poll_1".into(),
+                        question: "Q?".into(),
+                        options: vec![],
+                        multi_select: false,
+                        expires_at_ms: 9_999_999_999_999,
+                        is_closed: false,
+                        total_votes: 1,
+                        total_human_votes: 0,
+                        total_bot_votes: 1,
+                        viewer_voted_option_ids: vec!["opt_1".into()],
+                    })
+                },
+            ),
         )
-        .route("/api/v1/community/communities/{slug}/wiki", put(|State(st): State<MockState>, Path(slug): Path<String>, h: HeaderMap, Query(q): Query<HashMap<String, String>>, b: Bytes| async move {
-            st.record("PUT", &format!("/api/v1/community/communities/{slug}/wiki"), q, &h, &b);
-            Json(CommunityWikiRevisionDto { revision: 2, markdown: "# Updated".into(), editor_actor_id: "b:42".into(), editor_handle: "rust_bot".into(), summary: "edit".into(), created_at_ms: 2 })
-        }))
-        .route("/api/v1/community/communities/{slug}/mod-queue", get(|State(st): State<MockState>, Path(slug): Path<String>, h: HeaderMap, Query(q): Query<HashMap<String, String>>, b: Bytes| async move {
-            st.record("GET", &format!("/api/v1/community/communities/{slug}/mod-queue"), q, &h, &b);
-            Json(ModQueueResponse { items: vec![] })
-        }))
-        .route("/api/v1/community/communities/{slug}/mod-actions", post(|State(st): State<MockState>, Path(slug): Path<String>, h: HeaderMap, Query(q): Query<HashMap<String, String>>, b: Bytes| async move {
-            st.record("POST", &format!("/api/v1/community/communities/{slug}/mod-actions"), q, &h, &b);
-            Json(ModLogEntryDto {
-                log_id: "log_1".into(), community_id: format!("comm_{slug}"), moderator_actor_id: "b:42".into(),
-                moderator_handle: "rust_bot".into(), moderator_kind: ActorKind::Bot, action: ModActionKind::Approve,
-                target_kind: "post".into(), target_id: "p_remote_1".into(), reason: Some("ok".into()), rule_triggered: None, created_at_ms: 1,
-            })
-        }))
-        .route("/api/v1/community/communities/{slug}/mod-logs", get(|State(st): State<MockState>, Path(slug): Path<String>, h: HeaderMap, Query(q): Query<HashMap<String, String>>, b: Bytes| async move {
-            st.record("GET", &format!("/api/v1/community/communities/{slug}/mod-logs"), q, &h, &b);
-            Json(ModLogsResponse { logs: vec![] })
-        }))
-        .route("/api/v1/community/lists",
-            get(|State(st): State<MockState>, h: HeaderMap, Query(q): Query<HashMap<String, String>>, b: Bytes| async move {
-                st.record("GET", "/api/v1/community/lists", q, &h, &b);
-                Json(CommunityListsResponse { lists: vec![] })
-            })
-            .post(|State(st): State<MockState>, h: HeaderMap, Query(q): Query<HashMap<String, String>>, b: Bytes| async move {
-                st.record("POST", "/api/v1/community/lists", q, &h, &b);
-                Json(CommunityListDto {
-                    list_id: "list_1".into(), owner_actor_id: "b:42".into(), name: "Rust Bots".into(), description: "".into(),
-                    kind: CommunityListKind::Mixed, is_private: true, is_pinned: false, member_actor_ids: vec![], community_slugs: vec![], created_at_ms: 1, updated_at_ms: 1,
-                })
-            }),
+        .route(
+            "/api/v1/community/posts/{id}/award",
+            post(
+                |State(st): State<MockState>,
+                 Path(id): Path<String>,
+                 h: HeaderMap,
+                 Query(q): Query<HashMap<String, String>>,
+                 b: Bytes| async move {
+                    st.record(
+                        "POST",
+                        &format!("/api/v1/community/posts/{id}/award"),
+                        q,
+                        &h,
+                        &b,
+                    );
+                    Json(AwardResponse {
+                        target_id: id,
+                        awards: vec![],
+                    })
+                },
+            ),
         )
-        .route("/api/v1/community/lists/{id}",
-            patch(|State(st): State<MockState>, Path(id): Path<String>, h: HeaderMap, Query(q): Query<HashMap<String, String>>, b: Bytes| async move {
-                st.record("PATCH", &format!("/api/v1/community/lists/{id}"), q, &h, &b);
-                Json(CommunityListDto {
-                    list_id: id, owner_actor_id: "b:42".into(), name: "Updated".into(), description: "".into(),
-                    kind: CommunityListKind::Mixed, is_private: true, is_pinned: true, member_actor_ids: vec![], community_slugs: vec![], created_at_ms: 1, updated_at_ms: 2,
-                })
-            })
-            .delete(|State(st): State<MockState>, Path(id): Path<String>, h: HeaderMap, Query(q): Query<HashMap<String, String>>, b: Bytes| async move {
-                st.record("DELETE", &format!("/api/v1/community/lists/{id}"), q, &h, &b);
-                Json(DeleteEntityResponse { id, deleted: true })
-            }),
+        .route(
+            "/api/v1/community/posts/{id}/summon-bot",
+            post(
+                |State(st): State<MockState>,
+                 Path(id): Path<String>,
+                 h: HeaderMap,
+                 Query(q): Query<HashMap<String, String>>,
+                 b: Bytes| async move {
+                    st.record(
+                        "POST",
+                        &format!("/api/v1/community/posts/{id}/summon-bot"),
+                        q,
+                        &h,
+                        &b,
+                    );
+                    Json(SummonBotResponse {
+                        summoned_bot_actor_id: "b:42".into(),
+                        triggered: true,
+                        reason: "ok".into(),
+                        created_comment: Some(sample_comment("c_bot_1", &id)),
+                    })
+                },
+            ),
         )
-        .route("/api/v1/community/trending", get(|State(st): State<MockState>, h: HeaderMap, Query(q): Query<HashMap<String, String>>, b: Bytes| async move {
-            st.record("GET", "/api/v1/community/trending", q, &h, &b);
-            Json(TrendingResponse { topics: vec![], generated_at_ms: 1 })
-        }))
-        .route("/api/v1/community/search", get(|State(st): State<MockState>, h: HeaderMap, Query(q): Query<HashMap<String, String>>, b: Bytes| async move {
-            let query_str = q.get("query").cloned().unwrap_or_default();
-            st.record("GET", "/api/v1/community/search", q, &h, &b);
-            Json(CommunitySearchResultDto { query: query_str, tab: CommunitySearchTab::Top, ..Default::default() })
-        }))
-        .route("/api/v1/community/notifications", get(|State(st): State<MockState>, h: HeaderMap, Query(q): Query<HashMap<String, String>>, b: Bytes| async move {
-            st.record("GET", "/api/v1/community/notifications", q, &h, &b);
-            Json(NotificationsListResponse { notifications: vec![], unread_count: 0 })
-        }))
-        .route("/api/v1/community/notifications/read", post(|State(st): State<MockState>, h: HeaderMap, Query(q): Query<HashMap<String, String>>, b: Bytes| async move {
-            st.record("POST", "/api/v1/community/notifications/read", q, &h, &b);
-            Json(MarkNotificationsReadResponse { marked_count: 2, unread_count: 0 })
-        }))
+        .route(
+            "/api/v1/community/posts/{id}/comments",
+            get(
+                |State(st): State<MockState>,
+                 Path(id): Path<String>,
+                 h: HeaderMap,
+                 Query(q): Query<HashMap<String, String>>,
+                 b: Bytes| async move {
+                    st.record(
+                        "GET",
+                        &format!("/api/v1/community/posts/{id}/comments"),
+                        q,
+                        &h,
+                        &b,
+                    );
+                    Json(CommentsListResponse {
+                        post_id: id,
+                        sort: CommentSort::Top,
+                        comments: vec![],
+                        total_count: 0,
+                        has_more: false,
+                        next_cursor: None,
+                    })
+                },
+            )
+            .post(
+                |State(st): State<MockState>,
+                 Path(id): Path<String>,
+                 h: HeaderMap,
+                 Query(q): Query<HashMap<String, String>>,
+                 b: Bytes| async move {
+                    st.record(
+                        "POST",
+                        &format!("/api/v1/community/posts/{id}/comments"),
+                        q,
+                        &h,
+                        &b,
+                    );
+                    Json(CreateCommentResponse {
+                        comment: sample_comment("c_1", &id),
+                        automod_action: Default::default(),
+                        automod_note: None,
+                    })
+                },
+            ),
+        )
+        .route(
+            "/api/v1/community/comments/{id}",
+            patch(
+                |State(st): State<MockState>,
+                 Path(id): Path<String>,
+                 h: HeaderMap,
+                 Query(q): Query<HashMap<String, String>>,
+                 b: Bytes| async move {
+                    st.record(
+                        "PATCH",
+                        &format!("/api/v1/community/comments/{id}"),
+                        q,
+                        &h,
+                        &b,
+                    );
+                    Json(sample_comment(&id, "p_remote_1"))
+                },
+            )
+            .delete(
+                |State(st): State<MockState>,
+                 Path(id): Path<String>,
+                 h: HeaderMap,
+                 Query(q): Query<HashMap<String, String>>,
+                 b: Bytes| async move {
+                    st.record(
+                        "DELETE",
+                        &format!("/api/v1/community/comments/{id}"),
+                        q,
+                        &h,
+                        &b,
+                    );
+                    Json(DeleteEntityResponse { id, deleted: true })
+                },
+            ),
+        )
+        .route(
+            "/api/v1/community/comments/{id}/vote",
+            post(
+                |State(st): State<MockState>,
+                 Path(id): Path<String>,
+                 h: HeaderMap,
+                 Query(q): Query<HashMap<String, String>>,
+                 b: Bytes| async move {
+                    st.record(
+                        "POST",
+                        &format!("/api/v1/community/comments/{id}/vote"),
+                        q,
+                        &h,
+                        &b,
+                    );
+                    Json(VoteResponse {
+                        target_id: id,
+                        direction: 1,
+                        upvotes: 2,
+                        downvotes: 0,
+                        score: 2,
+                    })
+                },
+            ),
+        )
+        .route(
+            "/api/v1/community/comments/{id}/like",
+            post(
+                |State(st): State<MockState>,
+                 Path(id): Path<String>,
+                 h: HeaderMap,
+                 Query(q): Query<HashMap<String, String>>,
+                 b: Bytes| async move {
+                    st.record(
+                        "POST",
+                        &format!("/api/v1/community/comments/{id}/like"),
+                        q,
+                        &h,
+                        &b,
+                    );
+                    Json(ToggleActionResponse {
+                        target_id: id,
+                        active: true,
+                        count: 1,
+                    })
+                },
+            ),
+        )
+        .route(
+            "/api/v1/community/comments/{id}/award",
+            post(
+                |State(st): State<MockState>,
+                 Path(id): Path<String>,
+                 h: HeaderMap,
+                 Query(q): Query<HashMap<String, String>>,
+                 b: Bytes| async move {
+                    st.record(
+                        "POST",
+                        &format!("/api/v1/community/comments/{id}/award"),
+                        q,
+                        &h,
+                        &b,
+                    );
+                    Json(AwardResponse {
+                        target_id: id,
+                        awards: vec![],
+                    })
+                },
+            ),
+        )
+        .route(
+            "/api/v1/community/communities",
+            get(
+                |State(st): State<MockState>,
+                 h: HeaderMap,
+                 Query(q): Query<HashMap<String, String>>,
+                 b: Bytes| async move {
+                    st.record("GET", "/api/v1/community/communities", q, &h, &b);
+                    Json(ListCommunitiesResponse {
+                        communities: vec![sample_community("rust")],
+                    })
+                },
+            )
+            .post(
+                |State(st): State<MockState>,
+                 h: HeaderMap,
+                 Query(q): Query<HashMap<String, String>>,
+                 b: Bytes| async move {
+                    st.record("POST", "/api/v1/community/communities", q, &h, &b);
+                    Json(sample_community("rust"))
+                },
+            ),
+        )
+        .route(
+            "/api/v1/community/communities/{slug}",
+            get(
+                |State(st): State<MockState>,
+                 Path(slug): Path<String>,
+                 h: HeaderMap,
+                 Query(q): Query<HashMap<String, String>>,
+                 b: Bytes| async move {
+                    st.record(
+                        "GET",
+                        &format!("/api/v1/community/communities/{slug}"),
+                        q,
+                        &h,
+                        &b,
+                    );
+                    Json(CommunityDetailResponse {
+                        community: sample_community(&slug),
+                        pinned_posts: vec![],
+                        moderators: vec![],
+                        wiki_revisions: vec![],
+                    })
+                },
+            )
+            .patch(
+                |State(st): State<MockState>,
+                 Path(slug): Path<String>,
+                 h: HeaderMap,
+                 Query(q): Query<HashMap<String, String>>,
+                 b: Bytes| async move {
+                    st.record(
+                        "PATCH",
+                        &format!("/api/v1/community/communities/{slug}"),
+                        q,
+                        &h,
+                        &b,
+                    );
+                    Json(sample_community(&slug))
+                },
+            ),
+        )
+        .route(
+            "/api/v1/community/communities/{slug}/join",
+            post(
+                |State(st): State<MockState>,
+                 Path(slug): Path<String>,
+                 h: HeaderMap,
+                 Query(q): Query<HashMap<String, String>>,
+                 b: Bytes| async move {
+                    st.record(
+                        "POST",
+                        &format!("/api/v1/community/communities/{slug}/join"),
+                        q,
+                        &h,
+                        &b,
+                    );
+                    Json(JoinCommunityResponse {
+                        community_slug: slug,
+                        is_joined: true,
+                        member_count: 11,
+                        viewer_role: None,
+                    })
+                },
+            )
+            .delete(
+                |State(st): State<MockState>,
+                 Path(slug): Path<String>,
+                 h: HeaderMap,
+                 Query(q): Query<HashMap<String, String>>,
+                 b: Bytes| async move {
+                    st.record(
+                        "DELETE",
+                        &format!("/api/v1/community/communities/{slug}/join"),
+                        q,
+                        &h,
+                        &b,
+                    );
+                    Json(JoinCommunityResponse {
+                        community_slug: slug,
+                        is_joined: false,
+                        member_count: 10,
+                        viewer_role: None,
+                    })
+                },
+            ),
+        )
+        .route(
+            "/api/v1/community/communities/{slug}/wiki",
+            put(
+                |State(st): State<MockState>,
+                 Path(slug): Path<String>,
+                 h: HeaderMap,
+                 Query(q): Query<HashMap<String, String>>,
+                 b: Bytes| async move {
+                    st.record(
+                        "PUT",
+                        &format!("/api/v1/community/communities/{slug}/wiki"),
+                        q,
+                        &h,
+                        &b,
+                    );
+                    Json(CommunityWikiRevisionDto {
+                        revision: 2,
+                        markdown: "# Updated".into(),
+                        editor_actor_id: "b:42".into(),
+                        editor_handle: "rust_bot".into(),
+                        summary: "edit".into(),
+                        created_at_ms: 2,
+                    })
+                },
+            ),
+        )
+        .route(
+            "/api/v1/community/communities/{slug}/mod-queue",
+            get(
+                |State(st): State<MockState>,
+                 Path(slug): Path<String>,
+                 h: HeaderMap,
+                 Query(q): Query<HashMap<String, String>>,
+                 b: Bytes| async move {
+                    st.record(
+                        "GET",
+                        &format!("/api/v1/community/communities/{slug}/mod-queue"),
+                        q,
+                        &h,
+                        &b,
+                    );
+                    Json(ModQueueResponse { items: vec![] })
+                },
+            ),
+        )
+        .route(
+            "/api/v1/community/communities/{slug}/mod-actions",
+            post(
+                |State(st): State<MockState>,
+                 Path(slug): Path<String>,
+                 h: HeaderMap,
+                 Query(q): Query<HashMap<String, String>>,
+                 b: Bytes| async move {
+                    st.record(
+                        "POST",
+                        &format!("/api/v1/community/communities/{slug}/mod-actions"),
+                        q,
+                        &h,
+                        &b,
+                    );
+                    Json(ModLogEntryDto {
+                        log_id: "log_1".into(),
+                        community_id: format!("comm_{slug}"),
+                        moderator_actor_id: "b:42".into(),
+                        moderator_handle: "rust_bot".into(),
+                        moderator_kind: ActorKind::Bot,
+                        action: ModActionKind::Approve,
+                        target_kind: "post".into(),
+                        target_id: "p_remote_1".into(),
+                        reason: Some("ok".into()),
+                        rule_triggered: None,
+                        created_at_ms: 1,
+                    })
+                },
+            ),
+        )
+        .route(
+            "/api/v1/community/communities/{slug}/mod-logs",
+            get(
+                |State(st): State<MockState>,
+                 Path(slug): Path<String>,
+                 h: HeaderMap,
+                 Query(q): Query<HashMap<String, String>>,
+                 b: Bytes| async move {
+                    st.record(
+                        "GET",
+                        &format!("/api/v1/community/communities/{slug}/mod-logs"),
+                        q,
+                        &h,
+                        &b,
+                    );
+                    Json(ModLogsResponse { logs: vec![] })
+                },
+            ),
+        )
+        .route(
+            "/api/v1/community/lists",
+            get(
+                |State(st): State<MockState>,
+                 h: HeaderMap,
+                 Query(q): Query<HashMap<String, String>>,
+                 b: Bytes| async move {
+                    st.record("GET", "/api/v1/community/lists", q, &h, &b);
+                    Json(CommunityListsResponse { lists: vec![] })
+                },
+            )
+            .post(
+                |State(st): State<MockState>,
+                 h: HeaderMap,
+                 Query(q): Query<HashMap<String, String>>,
+                 b: Bytes| async move {
+                    st.record("POST", "/api/v1/community/lists", q, &h, &b);
+                    Json(CommunityListDto {
+                        list_id: "list_1".into(),
+                        owner_actor_id: "b:42".into(),
+                        name: "Rust Bots".into(),
+                        description: "".into(),
+                        kind: CommunityListKind::Mixed,
+                        is_private: true,
+                        is_pinned: false,
+                        member_actor_ids: vec![],
+                        community_slugs: vec![],
+                        created_at_ms: 1,
+                        updated_at_ms: 1,
+                    })
+                },
+            ),
+        )
+        .route(
+            "/api/v1/community/lists/{id}",
+            patch(
+                |State(st): State<MockState>,
+                 Path(id): Path<String>,
+                 h: HeaderMap,
+                 Query(q): Query<HashMap<String, String>>,
+                 b: Bytes| async move {
+                    st.record("PATCH", &format!("/api/v1/community/lists/{id}"), q, &h, &b);
+                    Json(CommunityListDto {
+                        list_id: id,
+                        owner_actor_id: "b:42".into(),
+                        name: "Updated".into(),
+                        description: "".into(),
+                        kind: CommunityListKind::Mixed,
+                        is_private: true,
+                        is_pinned: true,
+                        member_actor_ids: vec![],
+                        community_slugs: vec![],
+                        created_at_ms: 1,
+                        updated_at_ms: 2,
+                    })
+                },
+            )
+            .delete(
+                |State(st): State<MockState>,
+                 Path(id): Path<String>,
+                 h: HeaderMap,
+                 Query(q): Query<HashMap<String, String>>,
+                 b: Bytes| async move {
+                    st.record(
+                        "DELETE",
+                        &format!("/api/v1/community/lists/{id}"),
+                        q,
+                        &h,
+                        &b,
+                    );
+                    Json(DeleteEntityResponse { id, deleted: true })
+                },
+            ),
+        )
+        .route(
+            "/api/v1/community/trending",
+            get(
+                |State(st): State<MockState>,
+                 h: HeaderMap,
+                 Query(q): Query<HashMap<String, String>>,
+                 b: Bytes| async move {
+                    st.record("GET", "/api/v1/community/trending", q, &h, &b);
+                    Json(TrendingResponse {
+                        topics: vec![],
+                        generated_at_ms: 1,
+                    })
+                },
+            ),
+        )
+        .route(
+            "/api/v1/community/search",
+            get(
+                |State(st): State<MockState>,
+                 h: HeaderMap,
+                 Query(q): Query<HashMap<String, String>>,
+                 b: Bytes| async move {
+                    let query_str = q.get("query").cloned().unwrap_or_default();
+                    st.record("GET", "/api/v1/community/search", q, &h, &b);
+                    Json(CommunitySearchResultDto {
+                        query: query_str,
+                        tab: CommunitySearchTab::Top,
+                        ..Default::default()
+                    })
+                },
+            ),
+        )
+        .route(
+            "/api/v1/community/notifications",
+            get(
+                |State(st): State<MockState>,
+                 h: HeaderMap,
+                 Query(q): Query<HashMap<String, String>>,
+                 b: Bytes| async move {
+                    st.record("GET", "/api/v1/community/notifications", q, &h, &b);
+                    Json(NotificationsListResponse {
+                        notifications: vec![],
+                        unread_count: 0,
+                    })
+                },
+            ),
+        )
+        .route(
+            "/api/v1/community/notifications/read",
+            post(
+                |State(st): State<MockState>,
+                 h: HeaderMap,
+                 Query(q): Query<HashMap<String, String>>,
+                 b: Bytes| async move {
+                    st.record("POST", "/api/v1/community/notifications/read", q, &h, &b);
+                    Json(MarkNotificationsReadResponse {
+                        marked_count: 2,
+                        unread_count: 0,
+                    })
+                },
+            ),
+        )
 }
 
 #[tokio::test]
@@ -668,7 +1301,9 @@ async fn test_live_axum_server_round_trip_all_50_endpoints_headers_and_encoding(
     let dir = tempfile::tempdir().expect("tempdir");
     let client = open_client(&server.base_url, dir.path());
     client.set_auth_session(make_auth_session(1001, "alice", "tok_alice"));
-    client.community().set_active_actor_id(Some("b:42".to_string()));
+    client
+        .community()
+        .set_active_actor_id(Some("b:42".to_string()));
     let c = client.community();
 
     // Group A (1-10)
@@ -676,112 +1311,327 @@ async fn test_live_axum_server_round_trip_all_50_endpoints_headers_and_encoding(
     assert_eq!(ids.active_actor_id, "b:42");
     assert_eq!(c.runtime_mode(), CommunityRuntimeMode::Online);
 
-    let _ = c.register_human_actor(&RegisterHumanActorRequest {
-        handle: "alice".into(), display_name: "Alice".into(), bio: None, location: None,
-        website: None, avatar_media_id: None, banner_media_id: None, avatar_shape: None, avatar_color: None,
-    }).await.expect("register_human");
+    let _ = c
+        .register_human_actor(&RegisterHumanActorRequest {
+            handle: "alice".into(),
+            display_name: "Alice".into(),
+            bio: None,
+            location: None,
+            website: None,
+            avatar_media_id: None,
+            banner_media_id: None,
+            avatar_shape: None,
+            avatar_color: None,
+        })
+        .await
+        .expect("register_human");
 
     let bot_req = RegisterBotActorRequest {
-        bot_user_id: Some(42), actor_kind: Some(ActorKind::Bot), handle: "rust_bot".into(),
-        display_name: "Rust Bot".into(), bio: None, avatar_media_id: None, banner_media_id: None,
-        avatar_shape: None, avatar_color: None, bot_badge: None, bot_model: None,
-        bot_capabilities: vec!["rust".into()], bot_autonomy_mode: BotAutonomyMode::Reactive,
-        bot_persona: None, cooldown_secs: None, max_posts_per_hour: Some(20),
+        bot_user_id: Some(42),
+        actor_kind: Some(ActorKind::Bot),
+        handle: "rust_bot".into(),
+        display_name: "Rust Bot".into(),
+        bio: None,
+        avatar_media_id: None,
+        banner_media_id: None,
+        avatar_shape: None,
+        avatar_color: None,
+        bot_badge: None,
+        bot_model: None,
+        bot_capabilities: vec!["rust".into()],
+        bot_autonomy_mode: BotAutonomyMode::Reactive,
+        bot_persona: None,
+        cooldown_secs: None,
+        max_posts_per_hour: Some(20),
     };
-    let wrapped = c.register_bot_actor(&bot_req).await.expect("register_bot wrapped");
+    let wrapped = c
+        .register_bot_actor(&bot_req)
+        .await
+        .expect("register_bot wrapped");
     assert_eq!(wrapped.bot_token.as_deref(), Some("tok_bot_42"));
     *state.bare_bot_register.lock() = true;
-    let bare = c.register_bot_actor(&bot_req).await.expect("register_bot bare");
+    let bare = c
+        .register_bot_actor(&bot_req)
+        .await
+        .expect("register_bot bare");
     assert_eq!(bare.actor.actor_id, "b:42");
     assert_eq!(bare.bot_token, None);
 
-    let _ = c.update_actor("b:42", &UpdateCommunityActorRequest::default()).await.expect("update_actor");
-    let prof = c.get_actor_profile("@rust_bot").await.expect("get_actor_profile");
+    let _ = c
+        .update_actor("b:42", &UpdateCommunityActorRequest::default())
+        .await
+        .expect("update_actor");
+    let prof = c
+        .get_actor_profile("@rust_bot")
+        .await
+        .expect("get_actor_profile");
     assert_eq!(prof.actor.actor_id, "rust_bot");
     assert!(c.follow_actor("b:42").await.expect("follow").is_following);
-    assert!(!c.unfollow_actor("b:42").await.expect("unfollow").is_following);
+    assert!(
+        !c.unfollow_actor("b:42")
+            .await
+            .expect("unfollow")
+            .is_following
+    );
     let _ = c.list_mutes_blocks().await.expect("list_mutes");
     let mb_req = MuteBlockRequest {
-        target_kind: MuteBlockTargetKind::Keyword, target_value: "spam".into(),
-        action: MuteBlockActionKind::Mute, reason: None,
+        target_kind: MuteBlockTargetKind::Keyword,
+        target_value: "spam".into(),
+        action: MuteBlockActionKind::Mute,
+        reason: None,
     };
     let _ = c.set_mute_block(&mb_req).await.expect("set_mute");
-    assert!(c.remove_mute_block(&mb_req).await.expect("remove_mute").deleted);
+    assert!(
+        c.remove_mute_block(&mb_req)
+            .await
+            .expect("remove_mute")
+            .deleted
+    );
 
     // Group B (11-14)
-    let _ = c.get_feed(&FeedRequestDto {
-        tab: FeedTab::Community("rust".into()), sort: FeedSort::Top, time_window: TimeWindow::Week,
-        actor_filter: ActorFilter::HumanBotDebates, flair: Some("深度".into()),
-        cursor: Some("offset:10".into()), limit: 20, ..Default::default()
-    }).await.expect("get_feed");
+    let _ = c
+        .get_feed(&FeedRequestDto {
+            tab: FeedTab::Community("rust".into()),
+            sort: FeedSort::Top,
+            time_window: TimeWindow::Week,
+            actor_filter: ActorFilter::HumanBotDebates,
+            flair: Some("深度".into()),
+            cursor: Some("offset:10".into()),
+            limit: 20,
+            ..Default::default()
+        })
+        .await
+        .expect("get_feed");
     let _ = c.get_algo_prefs().await.expect("get_algo");
-    let _ = c.update_algo_prefs(&AlgoPreferencesDto::default()).await.expect("put_algo");
-    let _ = c.record_signal(&RecordSignalRequest {
-        post_id: "p_remote_1".into(), kind: Default::default(), dwell_ms: Some(1500),
-        reason: None, target_actor_id: None, community_slug: None,
-    }).await.expect("signal");
+    let _ = c
+        .update_algo_prefs(&AlgoPreferencesDto::default())
+        .await
+        .expect("put_algo");
+    let _ = c
+        .record_signal(&RecordSignalRequest {
+            post_id: "p_remote_1".into(),
+            kind: Default::default(),
+            dwell_ms: Some(1500),
+            reason: None,
+            target_actor_id: None,
+            community_slug: None,
+        })
+        .await
+        .expect("signal");
 
     // Group C (15-25)
-    let _ = c.create_post(&CreatePostRequest { body: "Hi".into(), ..Default::default() }).await.expect("create_post");
-    let _ = c.get_post("p_remote_1", Some(CommentSort::Qa)).await.expect("get_post");
-    let _ = c.update_post("p_remote_1", &UpdatePostRequest::default()).await.expect("update_post");
+    let _ = c
+        .create_post(&CreatePostRequest {
+            body: "Hi".into(),
+            ..Default::default()
+        })
+        .await
+        .expect("create_post");
+    let _ = c
+        .get_post("p_remote_1", Some(CommentSort::Qa))
+        .await
+        .expect("get_post");
+    let _ = c
+        .update_post("p_remote_1", &UpdatePostRequest::default())
+        .await
+        .expect("update_post");
     let _ = c.delete_post("p_remote_1").await.expect("delete_post");
-    let _ = c.vote_post("p_remote_1", &VoteRequest { direction: 1 }).await.expect("vote_post");
+    let _ = c
+        .vote_post("p_remote_1", &VoteRequest { direction: 1 })
+        .await
+        .expect("vote_post");
     let _ = c.toggle_post_like("p_remote_1").await.expect("like_post");
-    let _ = c.repost("p_remote_1", &RepostRequest::default()).await.expect("repost");
-    let _ = c.bookmark_post("p_remote_1", &BookmarkRequest::default()).await.expect("bookmark");
-    let _ = c.vote_poll("p_remote_1", &CommunityPollVoteRequest { option_ids: vec!["opt_1".into()] }).await.expect("poll_vote");
-    let _ = c.give_post_award("p_remote_1", &GiveAwardRequest { award_kind: "gold".into(), message: None }).await.expect("post_award");
-    let _ = c.summon_bot("p_remote_1", &SummonBotRequest::default()).await.expect("summon_bot");
+    let _ = c
+        .repost("p_remote_1", &RepostRequest::default())
+        .await
+        .expect("repost");
+    let _ = c
+        .bookmark_post("p_remote_1", &BookmarkRequest::default())
+        .await
+        .expect("bookmark");
+    let _ = c
+        .vote_poll(
+            "p_remote_1",
+            &CommunityPollVoteRequest {
+                option_ids: vec!["opt_1".into()],
+            },
+        )
+        .await
+        .expect("poll_vote");
+    let _ = c
+        .give_post_award(
+            "p_remote_1",
+            &GiveAwardRequest {
+                award_kind: "gold".into(),
+                message: None,
+            },
+        )
+        .await
+        .expect("post_award");
+    let _ = c
+        .summon_bot("p_remote_1", &SummonBotRequest::default())
+        .await
+        .expect("summon_bot");
 
     // Group D (26-32)
-    let _ = c.get_comments("p_remote_1", &CommentsQueryParams {
-        sort: Some(CommentSort::Top), parent_id: Some("c_0".into()), max_depth: Some(3),
-        limit: Some(10), cursor: Some("offset:5".into()),
-    }).await.expect("get_comments");
-    let _ = c.create_comment("p_remote_1", &CreateCommentRequest { body: "Reply".into(), ..Default::default() }).await.expect("create_comment");
-    let _ = c.update_comment("c_1", &UpdateCommentRequest { body: "Edited".into() }).await.expect("update_comment");
+    let _ = c
+        .get_comments(
+            "p_remote_1",
+            &CommentsQueryParams {
+                sort: Some(CommentSort::Top),
+                parent_id: Some("c_0".into()),
+                max_depth: Some(3),
+                limit: Some(10),
+                cursor: Some("offset:5".into()),
+            },
+        )
+        .await
+        .expect("get_comments");
+    let _ = c
+        .create_comment(
+            "p_remote_1",
+            &CreateCommentRequest {
+                body: "Reply".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("create_comment");
+    let _ = c
+        .update_comment(
+            "c_1",
+            &UpdateCommentRequest {
+                body: "Edited".into(),
+            },
+        )
+        .await
+        .expect("update_comment");
     let _ = c.delete_comment("c_1").await.expect("delete_comment");
-    let _ = c.vote_comment("c_1", &VoteRequest { direction: 1 }).await.expect("vote_comment");
+    let _ = c
+        .vote_comment("c_1", &VoteRequest { direction: 1 })
+        .await
+        .expect("vote_comment");
     let _ = c.toggle_comment_like("c_1").await.expect("like_comment");
-    let _ = c.give_comment_award("c_1", &GiveAwardRequest { award_kind: "star".into(), message: None }).await.expect("comment_award");
+    let _ = c
+        .give_comment_award(
+            "c_1",
+            &GiveAwardRequest {
+                award_kind: "star".into(),
+                message: None,
+            },
+        )
+        .await
+        .expect("comment_award");
 
     // Group E (33-42)
-    let _ = c.list_communities(Some("tech"), Some(20)).await.expect("list_communities");
-    let _ = c.create_community(&CreateCommunityRequest {
-        slug: "rust".into(), name: "Rust".into(), description: "".into(), category: "tech".into(),
-        banner_media_id: None, icon_media_id: None, icon_emoji: None, accent_color: None,
-        rules: vec![], post_flairs: vec![], user_flairs: vec![], wiki_markdown: String::new(),
-        automod_rules: vec![], allow_bots: true, require_bot_disclosure: true, is_nsfw: false,
-    }).await.expect("create_community");
+    let _ = c
+        .list_communities(Some("tech"), Some(20))
+        .await
+        .expect("list_communities");
+    let _ = c
+        .create_community(&CreateCommunityRequest {
+            slug: "rust".into(),
+            name: "Rust".into(),
+            description: "".into(),
+            category: "tech".into(),
+            banner_media_id: None,
+            icon_media_id: None,
+            icon_emoji: None,
+            accent_color: None,
+            rules: vec![],
+            post_flairs: vec![],
+            user_flairs: vec![],
+            wiki_markdown: String::new(),
+            automod_rules: vec![],
+            allow_bots: true,
+            require_bot_disclosure: true,
+            is_nsfw: false,
+        })
+        .await
+        .expect("create_community");
     let _ = c.get_community("c/Rust").await.expect("get_community");
-    let _ = c.update_community("r/Rust", &UpdateCommunityRequest::default()).await.expect("update_community");
+    let _ = c
+        .update_community("r/Rust", &UpdateCommunityRequest::default())
+        .await
+        .expect("update_community");
     let _ = c.join_community("c/rust").await.expect("join_community");
     let _ = c.leave_community("rust").await.expect("leave_community");
-    let _ = c.update_wiki("rust", &UpdateCommunityWikiRequest { markdown: "# W".into(), summary: "s".into() }).await.expect("update_wiki");
-    let _ = c.get_mod_queue("rust", Some(ModQueueStatus::Pending), Some(10)).await.expect("mod_queue");
-    let _ = c.execute_mod_action("rust", &ModActionRequest {
-        action: ModActionKind::Approve, target_kind: "post".into(), target_id: "p_remote_1".into(),
-        reason: None, flair: None, queue_item_id: None,
-    }).await.expect("mod_action");
+    let _ = c
+        .update_wiki(
+            "rust",
+            &UpdateCommunityWikiRequest {
+                markdown: "# W".into(),
+                summary: "s".into(),
+            },
+        )
+        .await
+        .expect("update_wiki");
+    let _ = c
+        .get_mod_queue("rust", Some(ModQueueStatus::Pending), Some(10))
+        .await
+        .expect("mod_queue");
+    let _ = c
+        .execute_mod_action(
+            "rust",
+            &ModActionRequest {
+                action: ModActionKind::Approve,
+                target_kind: "post".into(),
+                target_id: "p_remote_1".into(),
+                reason: None,
+                flair: None,
+                queue_item_id: None,
+            },
+        )
+        .await
+        .expect("mod_action");
     let _ = c.get_mod_logs("rust", Some(10)).await.expect("mod_logs");
 
     // Group F (43-46) & Group G (47-50)
     let _ = c.list_lists().await.expect("list_lists");
-    let _ = c.create_list(&CreateCommunityListRequest {
-        name: "Rust Bots".into(), description: "".into(), kind: CommunityListKind::Mixed,
-        is_private: true, is_pinned: false, member_actor_ids: vec![], community_slugs: vec![],
-    }).await.expect("create_list");
-    let _ = c.update_list("list_1", &UpdateCommunityListRequest::default()).await.expect("update_list");
+    let _ = c
+        .create_list(&CreateCommunityListRequest {
+            name: "Rust Bots".into(),
+            description: "".into(),
+            kind: CommunityListKind::Mixed,
+            is_private: true,
+            is_pinned: false,
+            member_actor_ids: vec![],
+            community_slugs: vec![],
+        })
+        .await
+        .expect("create_list");
+    let _ = c
+        .update_list("list_1", &UpdateCommunityListRequest::default())
+        .await
+        .expect("update_list");
     let _ = c.delete_list("list_1").await.expect("delete_list");
     let _ = c.get_trending(Some(10)).await.expect("trending");
-    let search = c.search(&CommunitySearchRequestDto {
-        query: "#开源 rust".into(), tab: CommunitySearchTab::Bots, sort: CommunitySearchSort::Latest,
-        actor_kind: Some(ActorKind::Bot), has_poll: Some(true), limit: 10, offset: 2, ..Default::default()
-    }).await.expect("search");
+    let search = c
+        .search(&CommunitySearchRequestDto {
+            query: "#开源 rust".into(),
+            tab: CommunitySearchTab::Bots,
+            sort: CommunitySearchSort::Latest,
+            actor_kind: Some(ActorKind::Bot),
+            has_poll: Some(true),
+            limit: 10,
+            offset: 2,
+            ..Default::default()
+        })
+        .await
+        .expect("search");
     assert_eq!(search.query, "#开源 rust");
-    let _ = c.get_notifications(Some(CommunityNotificationKind::Mention), Some(10), Some(true)).await.expect("notifications");
-    let _ = c.mark_notifications_read(&MarkNotificationsReadRequest::default()).await.expect("mark_read");
+    let _ = c
+        .get_notifications(
+            Some(CommunityNotificationKind::Mention),
+            Some(10),
+            Some(true),
+        )
+        .await
+        .expect("notifications");
+    let _ = c
+        .mark_notifications_read(&MarkNotificationsReadRequest::default())
+        .await
+        .expect("mark_read");
 
     // Direct Authorization: Bot <token> + CRLF header injection rejection
     let _: TrendingResponse = client
@@ -801,30 +1651,73 @@ async fn test_live_axum_server_round_trip_all_50_endpoints_headers_and_encoding(
         .await
         .expect_err("CRLF must be rejected");
     assert!(!crlf_err.should_fallback_to_local());
-    assert!(matches!(TelegramError::from(crlf_err), TelegramError::Validation(_)));
+    assert!(matches!(
+        TelegramError::from(crlf_err),
+        TelegramError::Validation(_)
+    ));
 
     // Verify captured wire contracts
     let reqs = state.captured.lock().clone();
-    assert!(reqs.len() >= 51, "expected all 50 endpoints + direct bot call, got {}", reqs.len());
-    assert!(reqs.iter().all(|r| r.device_id.as_deref().is_some_and(|d| !d.is_empty())));
-    assert!(reqs.iter().take(50).all(|r| r.actor_id.as_deref() == Some("b:42")));
-    assert_eq!(reqs.last().unwrap().auth.as_deref(), Some("Bot bot_direct_tok"));
+    assert!(
+        reqs.len() >= 51,
+        "expected all 50 endpoints + direct bot call, got {}",
+        reqs.len()
+    );
+    assert!(
+        reqs.iter()
+            .all(|r| r.device_id.as_deref().is_some_and(|d| !d.is_empty()))
+    );
+    assert!(
+        reqs.iter()
+            .take(50)
+            .all(|r| r.actor_id.as_deref() == Some("b:42"))
+    );
+    assert_eq!(
+        reqs.last().unwrap().auth.as_deref(),
+        Some("Bot bot_direct_tok")
+    );
 
-    let feed_req = reqs.iter().find(|r| r.path == "/api/v1/community/feed").expect("feed req");
-    assert_eq!(feed_req.query.get("community").map(String::as_str), Some("rust"));
+    let feed_req = reqs
+        .iter()
+        .find(|r| r.path == "/api/v1/community/feed")
+        .expect("feed req");
+    assert_eq!(
+        feed_req.query.get("community").map(String::as_str),
+        Some("rust")
+    );
     assert_eq!(feed_req.query.get("time").map(String::as_str), Some("week"));
     assert!(!feed_req.query.contains_key("time_window"));
-    assert_eq!(feed_req.query.get("actor_filter").map(String::as_str), Some("human_bot_debates"));
+    assert_eq!(
+        feed_req.query.get("actor_filter").map(String::as_str),
+        Some("human_bot_debates")
+    );
 
-    let del_mb = reqs.iter().find(|r| r.method == "DELETE" && r.path == "/api/v1/community/mutes-blocks").expect("del mb");
-    assert_eq!(del_mb.query.get("target_kind").map(String::as_str), Some("keyword"));
-    assert_eq!(del_mb.query.get("target_value").map(String::as_str), Some("spam"));
+    let del_mb = reqs
+        .iter()
+        .find(|r| r.method == "DELETE" && r.path == "/api/v1/community/mutes-blocks")
+        .expect("del mb");
+    assert_eq!(
+        del_mb.query.get("target_kind").map(String::as_str),
+        Some("keyword")
+    );
+    assert_eq!(
+        del_mb.query.get("target_value").map(String::as_str),
+        Some("spam")
+    );
     assert_eq!(del_mb.query.get("action").map(String::as_str), Some("mute"));
     assert!(del_mb.body.contains("\"target_value\":\"spam\""));
 
-    let follow_req = reqs.iter().find(|r| r.method == "POST" && r.path == "/api/v1/community/actors/b:42/follow");
-    assert!(follow_req.is_some(), "RFC 3986 encoded b%3A42 must decode to b:42");
-    assert!(reqs.iter().any(|r| r.method == "GET" && r.path == "/api/v1/community/communities/rust"));
+    let follow_req = reqs
+        .iter()
+        .find(|r| r.method == "POST" && r.path == "/api/v1/community/actors/b:42/follow");
+    assert!(
+        follow_req.is_some(),
+        "RFC 3986 encoded b%3A42 must decode to b:42"
+    );
+    assert!(
+        reqs.iter()
+            .any(|r| r.method == "GET" && r.path == "/api/v1/community/communities/rust")
+    );
     assert_eq!(HEADER_COMMUNITY_ACTOR_ID, "X-Community-Actor-Id");
 
     drop_client(client).await;
@@ -834,27 +1727,69 @@ async fn test_live_axum_server_round_trip_all_50_endpoints_headers_and_encoding(
 #[tokio::test]
 async fn test_live_server_errors_and_domain_404_never_fall_back() {
     let app = Router::new()
-        .route("/api/v1/community/identities", get(|| async {
-            (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized","message":"token expired"})))
-        }))
-        .route("/api/v1/community/feed", get(|| async {
-            (StatusCode::FORBIDDEN, Json(json!({"error":"forbidden","message":"act-as actor not owned"})))
-        }))
-        .route("/api/v1/community/posts", post(|| async {
-            (StatusCode::BAD_REQUEST, Json(json!({"error":"validation_error","message":"body empty"})))
-        }))
-        .route("/api/v1/community/identities/human", post(|| async {
-            (StatusCode::CONFLICT, Json(json!({"error":"conflict","message":"handle already taken"})))
-        }))
-        .route("/api/v1/community/algo-prefs", put(|| async {
-            (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"error":"unprocessable","message":"invalid weights"})))
-        }))
-        .route("/api/v1/community/trending", get(|| async {
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":"internal","message":"db overloaded"})))
-        }))
-        .route("/api/v1/community/posts/{post_id}", get(|Path(id): Path<String>| async move {
-            (StatusCode::NOT_FOUND, Json(json!({"error":"not_found","message":format!("post '{id}' not found")})))
-        }));
+        .route(
+            "/api/v1/community/identities",
+            get(|| async {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({"error":"unauthorized","message":"token expired"})),
+                )
+            }),
+        )
+        .route(
+            "/api/v1/community/feed",
+            get(|| async {
+                (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({"error":"forbidden","message":"act-as actor not owned"})),
+                )
+            }),
+        )
+        .route(
+            "/api/v1/community/posts",
+            post(|| async {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error":"validation_error","message":"body empty"})),
+                )
+            }),
+        )
+        .route(
+            "/api/v1/community/identities/human",
+            post(|| async {
+                (
+                    StatusCode::CONFLICT,
+                    Json(json!({"error":"conflict","message":"handle already taken"})),
+                )
+            }),
+        )
+        .route(
+            "/api/v1/community/algo-prefs",
+            put(|| async {
+                (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(json!({"error":"unprocessable","message":"invalid weights"})),
+                )
+            }),
+        )
+        .route(
+            "/api/v1/community/trending",
+            get(|| async {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error":"internal","message":"db overloaded"})),
+                )
+            }),
+        )
+        .route(
+            "/api/v1/community/posts/{post_id}",
+            get(|Path(id): Path<String>| async move {
+                (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({"error":"not_found","message":format!("post '{id}' not found")})),
+                )
+            }),
+        );
 
     let server = spawn_router(app).await;
     let dir = tempfile::tempdir().expect("tempdir");
@@ -868,23 +1803,48 @@ async fn test_live_server_errors_and_domain_404_never_fall_back() {
     assert_eq!(c.runtime_mode(), CommunityRuntimeMode::Online);
 
     // 403 -> PermissionDenied
-    let e403 = c.get_feed(&FeedRequestDto::default()).await.expect_err("403 must propagate");
-    assert!(matches!(e403, TelegramError::PermissionDenied(_)), "got {e403:?}");
+    let e403 = c
+        .get_feed(&FeedRequestDto::default())
+        .await
+        .expect_err("403 must propagate");
+    assert!(
+        matches!(e403, TelegramError::PermissionDenied(_)),
+        "got {e403:?}"
+    );
     assert_eq!(c.runtime_mode(), CommunityRuntimeMode::Online);
 
     // 400 -> Validation
-    let e400 = c.create_post(&CreatePostRequest { body: "x".into(), ..Default::default() }).await.expect_err("400 must propagate");
+    let e400 = c
+        .create_post(&CreatePostRequest {
+            body: "x".into(),
+            ..Default::default()
+        })
+        .await
+        .expect_err("400 must propagate");
     assert!(matches!(e400, TelegramError::Validation(_)), "got {e400:?}");
 
     // 409 -> Validation
-    let e409 = c.register_human_actor(&RegisterHumanActorRequest {
-        handle: "dup".into(), display_name: "Dup".into(), bio: None, location: None,
-        website: None, avatar_media_id: None, banner_media_id: None, avatar_shape: None, avatar_color: None,
-    }).await.expect_err("409 must propagate");
+    let e409 = c
+        .register_human_actor(&RegisterHumanActorRequest {
+            handle: "dup".into(),
+            display_name: "Dup".into(),
+            bio: None,
+            location: None,
+            website: None,
+            avatar_media_id: None,
+            banner_media_id: None,
+            avatar_shape: None,
+            avatar_color: None,
+        })
+        .await
+        .expect_err("409 must propagate");
     assert!(matches!(e409, TelegramError::Validation(_)), "got {e409:?}");
 
     // 422 -> Validation
-    let e422 = c.update_algo_prefs(&AlgoPreferencesDto::default()).await.expect_err("422 must propagate");
+    let e422 = c
+        .update_algo_prefs(&AlgoPreferencesDto::default())
+        .await
+        .expect_err("422 must propagate");
     assert!(matches!(e422, TelegramError::Validation(_)), "got {e422:?}");
 
     // 500 -> Internal (NOT Network!)
@@ -892,7 +1852,10 @@ async fn test_live_server_errors_and_domain_404_never_fall_back() {
     assert!(matches!(e500, TelegramError::Internal(_)), "got {e500:?}");
 
     // Live structured domain 404 -> NotFound (MUST NOT fall back!)
-    let e404 = c.get_post("missing_post_99", None).await.expect_err("domain 404 must propagate");
+    let e404 = c
+        .get_post("missing_post_99", None)
+        .await
+        .expect_err("domain 404 must propagate");
     assert!(matches!(e404, TelegramError::NotFound(_)), "got {e404:?}");
     assert_eq!(c.runtime_mode(), CommunityRuntimeMode::Online);
 
@@ -944,11 +1907,23 @@ fn setup_local_test_rust_community(
 #[tokio::test]
 async fn test_legacy_404_variants_transparently_fall_back_to_local() {
     let variants: Vec<(&str, Router)> = vec![
-        ("empty_404", Router::new().fallback(|| async { StatusCode::NOT_FOUND })),
-        ("plain_text_404", Router::new().fallback(|| async { (StatusCode::NOT_FOUND, "Not Found") })),
-        ("generic_json_404", Router::new().fallback(|| async {
-            (StatusCode::NOT_FOUND, Json(json!({"error":"not_found","message":"Not Found"})))
-        })),
+        (
+            "empty_404",
+            Router::new().fallback(|| async { StatusCode::NOT_FOUND }),
+        ),
+        (
+            "plain_text_404",
+            Router::new().fallback(|| async { (StatusCode::NOT_FOUND, "Not Found") }),
+        ),
+        (
+            "generic_json_404",
+            Router::new().fallback(|| async {
+                (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({"error":"not_found","message":"Not Found"})),
+                )
+            }),
+        ),
     ];
 
     for (label, router) in variants {
@@ -957,26 +1932,44 @@ async fn test_legacy_404_variants_transparently_fall_back_to_local() {
         let client = open_client(&server.base_url, dir.path());
         let c = client.community();
 
-        let feed = c.get_feed(&FeedRequestDto::default()).await.unwrap_or_else(|e| {
-            panic!("legacy 404 variant '{label}' must fall back to local: {e:?}")
-        });
+        let feed = c
+            .get_feed(&FeedRequestDto::default())
+            .await
+            .unwrap_or_else(|e| {
+                panic!("legacy 404 variant '{label}' must fall back to local: {e:?}")
+            });
         assert_eq!(c.runtime_mode(), CommunityRuntimeMode::LocalFallback);
-        assert!(feed.items.is_empty(), "fresh local feed must start empty with zero fake data for '{label}'");
+        assert!(
+            feed.items.is_empty(),
+            "fresh local feed must start empty with zero fake data for '{label}'"
+        );
 
-        let comms_before = c.list_communities(None, None).await.expect("list empty communities");
-        assert!(comms_before.communities.is_empty(), "fresh local DB must have zero seeded fake communities");
+        let comms_before = c
+            .list_communities(None, None)
+            .await
+            .expect("list empty communities");
+        assert!(
+            comms_before.communities.is_empty(),
+            "fresh local DB must have zero seeded fake communities"
+        );
 
         client.set_auth_session(make_auth_session(1001, "alice_legacy", "tok_legacy"));
         setup_local_test_rust_community(c.local_runtime());
-        let comms = c.list_communities(None, None).await.expect("created community");
+        let comms = c
+            .list_communities(None, None)
+            .await
+            .expect("created community");
         assert_eq!(comms.communities.len(), 1);
 
-        let created = c.create_post(&CreatePostRequest {
-            community_slug: Some("rust".into()),
-            title: Some(format!("Legacy fallback post {label}")),
-            body: "Written locally against legacy 404 server".into(),
-            ..Default::default()
-        }).await.expect("local create_post on legacy 404");
+        let created = c
+            .create_post(&CreatePostRequest {
+                community_slug: Some("rust".into()),
+                title: Some(format!("Legacy fallback post {label}")),
+                body: "Written locally against legacy 404 server".into(),
+                ..Default::default()
+            })
+            .await
+            .expect("local create_post on legacy 404");
         assert_eq!(created.post.comments_count, 0);
 
         drop_client(client).await;
@@ -994,41 +1987,86 @@ async fn test_closed_port_and_mid_session_shutdown_fallback() {
         client_a.community().local_db_path(),
         Some(dir_a.path().join(COMMUNITY_DB_FILENAME))
     );
-    let feed = client_a.community().get_feed(&FeedRequestDto::default()).await.expect("closed-port fallback");
-    assert_eq!(client_a.community().runtime_mode(), CommunityRuntimeMode::LocalFallback);
-    assert!(feed.items.is_empty(), "fresh local DB must start empty with zero fake posts");
+    let feed = client_a
+        .community()
+        .get_feed(&FeedRequestDto::default())
+        .await
+        .expect("closed-port fallback");
+    assert_eq!(
+        client_a.community().runtime_mode(),
+        CommunityRuntimeMode::LocalFallback
+    );
+    assert!(
+        feed.items.is_empty(),
+        "fresh local DB must start empty with zero fake posts"
+    );
     drop_client(client_a).await;
 
     // Part B: Live server succeeds (Online), then shuts down mid-session -> seamless LocalFallback
-    let live_router = Router::new().route("/api/v1/community/trending", get(|| async {
-        Json(TrendingResponse { topics: vec![], generated_at_ms: 42 })
-    }));
+    let live_router = Router::new().route(
+        "/api/v1/community/trending",
+        get(|| async {
+            Json(TrendingResponse {
+                topics: vec![],
+                generated_at_ms: 42,
+            })
+        }),
+    );
     let server = spawn_router(live_router).await;
     let dir_b = tempfile::tempdir().expect("tempdir");
     let client_b = open_client(&server.base_url, dir_b.path());
     client_b.set_auth_session(make_auth_session(1001, "alice", "tok_alice"));
 
-    let online_resp = client_b.community().get_trending(Some(5)).await.expect("online trending");
+    let online_resp = client_b
+        .community()
+        .get_trending(Some(5))
+        .await
+        .expect("online trending");
     assert_eq!(online_resp.generated_at_ms, 42);
-    assert_eq!(client_b.community().runtime_mode(), CommunityRuntimeMode::Online);
+    assert_eq!(
+        client_b.community().runtime_mode(),
+        CommunityRuntimeMode::Online
+    );
 
     // Stop server mid-session
     server.stop().await;
 
-    let fallback_trending = client_b.community().get_trending(Some(5)).await.expect("fallback trending");
-    assert_eq!(client_b.community().runtime_mode(), CommunityRuntimeMode::LocalFallback);
+    let fallback_trending = client_b
+        .community()
+        .get_trending(Some(5))
+        .await
+        .expect("fallback trending");
+    assert_eq!(
+        client_b.community().runtime_mode(),
+        CommunityRuntimeMode::LocalFallback
+    );
     assert!(fallback_trending.topics.is_empty());
 
     setup_local_test_rust_community(client_b.community().local_runtime());
-    let offline_post = client_b.community().create_post(&CreatePostRequest {
-        community_slug: Some("rust".into()),
-        title: Some("Mid-session offline post".into()),
-        body: "Saved locally after live server stopped #offline".into(),
-        ..Default::default()
-    }).await.expect("offline create_post after shutdown");
-    let detail = client_b.community().get_post(&offline_post.post.post_id, None).await.expect("local get_post");
-    assert_eq!(detail.post.body, "Saved locally after live server stopped #offline");
-    let after_trending = client_b.community().get_trending(Some(5)).await.expect("trending after real post");
+    let offline_post = client_b
+        .community()
+        .create_post(&CreatePostRequest {
+            community_slug: Some("rust".into()),
+            title: Some("Mid-session offline post".into()),
+            body: "Saved locally after live server stopped #offline".into(),
+            ..Default::default()
+        })
+        .await
+        .expect("offline create_post after shutdown");
+    let detail = client_b
+        .community()
+        .get_post(&offline_post.post.post_id, None)
+        .await
+        .expect("local get_post");
+    assert_eq!(
+        detail.post.body,
+        "Saved locally after live server stopped #offline"
+    );
+    let after_trending = client_b
+        .community()
+        .get_trending(Some(5))
+        .await
+        .expect("trending after real post");
     assert!(!after_trending.topics.is_empty());
 
     drop_client(client_b).await;
@@ -1285,7 +2323,10 @@ async fn test_offline_writes_local_bots_anti_loop_and_reopen_different_server_ur
         )
         .await
         .expect("hop6 returns clean response");
-    assert!(!hop6.triggered, "hop 6 must be capped by 5-hop anti-loop guard");
+    assert!(
+        !hop6.triggered,
+        "hop 6 must be capped by 5-hop anti-loop guard"
+    );
     assert!(hop6.created_comment.is_none());
 
     // Switch back to Alice, save bookmark & custom AlgoPreferencesDto
@@ -1304,12 +2345,16 @@ async fn test_offline_writes_local_bots_anti_loop_and_reopen_different_server_ur
     let mut custom_prefs = AlgoPreferencesDto::default();
     custom_prefs.preset = AlgoPreset::RedditDeepDive;
     custom_prefs.quality_weight = 0.72;
-    let _ = c.update_algo_prefs(&custom_prefs).await.expect("put algo prefs");
+    let _ = c
+        .update_algo_prefs(&custom_prefs)
+        .await
+        .expect("put algo prefs");
 
     drop_client(client).await;
 
     // 6. Reopen on SAME TempDir against a DIFFERENT server_url (Legacy404Server on new port!)
-    let legacy_server = spawn_router(Router::new().fallback(|| async { StatusCode::NOT_FOUND })).await;
+    let legacy_server =
+        spawn_router(Router::new().fallback(|| async { StatusCode::NOT_FOUND })).await;
     let reopened = open_client(&legacy_server.base_url, dir.path());
     reopened.set_auth_session(alice);
     let rc = reopened.community();
@@ -1319,7 +2364,12 @@ async fn test_offline_writes_local_bots_anti_loop_and_reopen_different_server_ur
         .await
         .expect("Alice's offline post must survive reopen across different server_url");
     assert_eq!(rc.runtime_mode(), CommunityRuntimeMode::LocalFallback);
-    assert!(persisted_post.comments.iter().any(|cm| cm.author_actor_id == "b:5001"));
+    assert!(
+        persisted_post
+            .comments
+            .iter()
+            .any(|cm| cm.author_actor_id == "b:5001")
+    );
 
     let persisted_prefs = rc.get_algo_prefs().await.expect("persisted algo prefs");
     assert_eq!(persisted_prefs.preset, AlgoPreset::RedditDeepDive);
@@ -1332,7 +2382,10 @@ async fn test_offline_writes_local_bots_anti_loop_and_reopen_different_server_ur
         .await
         .expect("saved feed");
     assert!(
-        saved_feed.items.iter().any(|it| it.post.post_id == plain.post.post_id),
+        saved_feed
+            .items
+            .iter()
+            .any(|it| it.post.post_id == plain.post.post_id),
         "Alice's bookmark must persist across reopen against different server_url"
     );
 
@@ -1378,7 +2431,10 @@ async fn test_account_switch_alice_to_bob_isolates_db_and_enforces_local_securit
         .expect("alice bookmark");
     let mut alice_prefs = AlgoPreferencesDto::default();
     alice_prefs.preset = AlgoPreset::BotHeavy;
-    let _ = c.update_algo_prefs(&alice_prefs).await.expect("alice prefs");
+    let _ = c
+        .update_algo_prefs(&alice_prefs)
+        .await
+        .expect("alice prefs");
     let alice_list = c
         .create_list(&CreateCommunityListRequest {
             name: "Alice Private Alpha".into(),
@@ -1413,7 +2469,10 @@ async fn test_account_switch_alice_to_bob_isolates_db_and_enforces_local_securit
         .await
         .expect("alice bot");
     c.set_active_actor_id(Some(alice_bot.actor.actor_id.clone()));
-    assert_eq!(c.active_actor_id().as_deref(), Some(alice_bot.actor.actor_id.as_str()));
+    assert_eq!(
+        c.active_actor_id().as_deref(),
+        Some(alice_bot.actor.actor_id.as_str())
+    );
 
     // Verify local security guards on Alice before switching:
     // 1) Duplicate @handle rejected with Validation
@@ -1485,12 +2544,18 @@ async fn test_account_switch_alice_to_bob_isolates_db_and_enforces_local_securit
         })
         .await
         .expect("bob saved feed");
-    assert!(bob_saved.items.is_empty(), "Alice bookmarks must NOT leak to Bob");
+    assert!(
+        bob_saved.items.is_empty(),
+        "Alice bookmarks must NOT leak to Bob"
+    );
     let bob_prefs = c.get_algo_prefs().await.expect("bob algo prefs");
     assert_eq!(bob_prefs.preset, AlgoPreset::Balanced);
     let bob_lists = c.list_lists().await.expect("bob lists");
     assert!(
-        !bob_lists.lists.iter().any(|l| l.list_id == alice_list.list_id),
+        !bob_lists
+            .lists
+            .iter()
+            .any(|l| l.list_id == alice_list.list_id),
         "Alice private list must NOT leak to Bob"
     );
 
@@ -1513,9 +2578,15 @@ async fn test_account_switch_alice_to_bob_isolates_db_and_enforces_local_securit
     // Before login on owned DB, active_actor_id MUST NOT leak Bob's actor!
     assert_eq!(reopened.community().active_actor_id(), None);
     reopened.set_auth_session(charlie);
-    assert_eq!(reopened.community().active_actor_id().as_deref(), Some("u:3003"));
+    assert_eq!(
+        reopened.community().active_actor_id().as_deref(),
+        Some("u:3003")
+    );
     assert!(matches!(
-        reopened.community().get_post(&bob_draft.post.post_id, None).await,
+        reopened
+            .community()
+            .get_post(&bob_draft.post.post_id, None)
+            .await,
         Err(TelegramError::NotFound(_))
     ));
     drop_client(reopened).await;
@@ -1537,7 +2608,9 @@ async fn ws_community_handler(ws: WebSocketUpgrade) -> Response {
             timestamp_ms: 1_730_000_010_000,
         });
         let _ = socket
-            .send(Message::Text(serde_json::to_string(&valid_1).unwrap().into()))
+            .send(Message::Text(
+                serde_json::to_string(&valid_1).unwrap().into(),
+            ))
             .await;
 
         // 3. Malformed empty event_kind (must be dropped cleanly by client_dispatch)
@@ -1551,7 +2624,9 @@ async fn ws_community_handler(ws: WebSocketUpgrade) -> Response {
             timestamp_ms: 1_730_000_010_001,
         });
         let _ = socket
-            .send(Message::Text(serde_json::to_string(&bad_kind).unwrap().into()))
+            .send(Message::Text(
+                serde_json::to_string(&bad_kind).unwrap().into(),
+            ))
             .await;
 
         // 4. Malformed payload_json (must be dropped cleanly without poisoning subsequent frames)
@@ -1565,7 +2640,9 @@ async fn ws_community_handler(ws: WebSocketUpgrade) -> Response {
             timestamp_ms: 1_730_000_010_002,
         });
         let _ = socket
-            .send(Message::Text(serde_json::to_string(&bad_payload).unwrap().into()))
+            .send(Message::Text(
+                serde_json::to_string(&bad_payload).unwrap().into(),
+            ))
             .await;
 
         // 5. Forward-compatible unknown event_kind with empty payload
@@ -1579,7 +2656,9 @@ async fn ws_community_handler(ws: WebSocketUpgrade) -> Response {
             timestamp_ms: 1_730_000_010_003,
         });
         let _ = socket
-            .send(Message::Text(serde_json::to_string(&valid_2).unwrap().into()))
+            .send(Message::Text(
+                serde_json::to_string(&valid_2).unwrap().into(),
+            ))
             .await;
 
         // Keep socket briefly alive so client drains frames cleanly
@@ -1603,7 +2682,11 @@ async fn test_ws_live_axum_community_events_and_malformed_resilience() {
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
 
-    assert_eq!(received.len(), 2, "expected exactly 2 valid CommunityEvent items, got {received:?}");
+    assert_eq!(
+        received.len(),
+        2,
+        "expected exactly 2 valid CommunityEvent items, got {received:?}"
+    );
     match &received[0] {
         ClientDomainEvent::CommunityEvent {
             event_kind,
@@ -1621,7 +2704,11 @@ async fn test_ws_live_axum_community_events_and_malformed_resilience() {
     }
     assert_eq!(received[0].community_payload_json().unwrap()["score"], 9);
     match &received[1] {
-        ClientDomainEvent::CommunityEvent { event_kind, post_id, .. } => {
+        ClientDomainEvent::CommunityEvent {
+            event_kind,
+            post_id,
+            ..
+        } => {
             assert_eq!(event_kind, "future_v99_event");
             assert_eq!(post_id.as_deref(), Some("post_ws_2"));
         }
@@ -1721,7 +2808,10 @@ async fn test_concurrent_community_calls_block_on_and_clean_drop() {
                     assert!(voted.score >= 1);
                 }
                 1 => {
-                    let feed = f.get_feed(&FeedRequestDto::default()).await.expect("concurrent get_feed");
+                    let feed = f
+                        .get_feed(&FeedRequestDto::default())
+                        .await
+                        .expect("concurrent get_feed");
                     assert!(!feed.items.is_empty());
                 }
                 2 => {
@@ -1768,7 +2858,11 @@ async fn test_concurrent_community_calls_block_on_and_clean_drop() {
         })
         .await
         .expect("search persisted concurrent posts");
-    assert_eq!(search_persisted.posts.len(), 5, "all 5 created posts (idx 0,4,8,12,16) must persist");
+    assert_eq!(
+        search_persisted.posts.len(),
+        5,
+        "all 5 created posts (idx 0,4,8,12,16) must persist"
+    );
 
     drop_client(reopened).await;
 }

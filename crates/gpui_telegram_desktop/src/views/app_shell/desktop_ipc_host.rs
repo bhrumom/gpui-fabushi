@@ -7,7 +7,9 @@ use base64::Engine as _;
 use fabushi_remote_engine::ipc::{BoxFuture, LocalIpcHandler};
 use fabushi_remote_engine::terminal::handle_terminal_ipc_method;
 use gpui_telegram_client::TelegramClient;
-use gpui_telegram_client::net::{LocalRemoteEngine, execute_local_computer_op, shared_remote_engine};
+use gpui_telegram_client::net::{
+    LocalRemoteEngine, execute_local_computer_op, shared_remote_engine,
+};
 use gpui_telegram_proto::computer_contracts::{
     RemoteComputerCommandRequest, RemoteComputerOp, UpsertCloudComputerRequest,
 };
@@ -61,7 +63,9 @@ impl DesktopLocalIpcHandler {
         client
             .token()
             .filter(|t| !t.trim().is_empty())
-            .ok_or_else(|| LocalIpcResponse::err(id, "unauthenticated", "desktop session not authenticated"))
+            .ok_or_else(|| {
+                LocalIpcResponse::err(id, "unauthenticated", "desktop session not authenticated")
+            })
     }
 
     fn target_node_id(&self, params: &serde_json::Value) -> Option<String> {
@@ -103,7 +107,9 @@ impl DesktopLocalIpcHandler {
                     .execute_remote_computer_op_with_token(&token, epoch, &req)
                     .await
                 {
-                    Ok(res) => LocalIpcResponse::ok(id, serde_json::to_value(res).unwrap_or_default()),
+                    Ok(res) => {
+                        LocalIpcResponse::ok(id, serde_json::to_value(res).unwrap_or_default())
+                    }
                     Err(e) => LocalIpcResponse::err(id, "remote_exec_failed", e.to_string()),
                 };
             }
@@ -224,11 +230,17 @@ impl DesktopLocalIpcHandler {
                                 .map(str::to_string),
                             shell: p.get("shell").and_then(|v| v.as_str()).map(str::to_string),
                             input: p.get("input").and_then(|v| v.as_str()).map(str::to_string),
-                            command: p.get("command").and_then(|v| v.as_str()).map(str::to_string),
+                            command: p
+                                .get("command")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string),
                             cols: p.get("cols").and_then(|v| v.as_u64()).map(|n| n as u16),
                             rows: p.get("rows").and_then(|v| v.as_u64()).map(|n| n as u16),
                             timeout_ms: p.get("timeout_ms").and_then(|v| v.as_u64()),
-                            new_name: p.get("new_name").and_then(|v| v.as_str()).map(str::to_string),
+                            new_name: p
+                                .get("new_name")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string),
                         };
                         return self.exec_computer_op(&id, p, op).await;
                     }
@@ -256,7 +268,11 @@ impl DesktopLocalIpcHandler {
             if let Some(resp) = handle_terminal_ipc_method(&self.engine.pty_mux, &norm_req).await {
                 return resp;
             }
-            return LocalIpcResponse::err(id, "method_not_found", format!("unknown method: {method}"));
+            return LocalIpcResponse::err(
+                id,
+                "method_not_found",
+                format!("unknown method: {method}"),
+            );
         }
 
         // User domain
@@ -275,7 +291,9 @@ impl DesktopLocalIpcHandler {
                         Err(resp) => return resp,
                     };
                     match client.http_client.get_me(&token).await {
-                        Ok(me) => LocalIpcResponse::ok(id, serde_json::to_value(me).unwrap_or_default()),
+                        Ok(me) => {
+                            LocalIpcResponse::ok(id, serde_json::to_value(me).unwrap_or_default())
+                        }
                         Err(e) => LocalIpcResponse::err(id, "user_me_failed", e.to_string()),
                     }
                 }
@@ -292,7 +310,11 @@ impl DesktopLocalIpcHandler {
                         }),
                     )
                 }
-                _ => LocalIpcResponse::err(id, "method_not_found", format!("unknown method: {method}")),
+                _ => LocalIpcResponse::err(
+                    id,
+                    "method_not_found",
+                    format!("unknown method: {method}"),
+                ),
             };
         }
 
@@ -300,14 +322,20 @@ impl DesktopLocalIpcHandler {
         if method.starts_with("device.") {
             return match method {
                 "device.list" => match client.list_computers_async().await {
-                    Ok(list) => LocalIpcResponse::ok(id, serde_json::to_value(list).unwrap_or_default()),
+                    Ok(list) => {
+                        LocalIpcResponse::ok(id, serde_json::to_value(list).unwrap_or_default())
+                    }
                     Err(e) => LocalIpcResponse::err(id, "device_list_failed", e.to_string()),
                 },
                 "device.current" => {
                     let (start_epoch, start_token) = match client.snapshot_pinned_session() {
                         Ok(pinned) => pinned,
                         Err(e) => {
-                            return LocalIpcResponse::err(id, "device_current_failed", e.to_string())
+                            return LocalIpcResponse::err(
+                                id,
+                                "device_current_failed",
+                                e.to_string(),
+                            );
                         }
                     };
                     match client
@@ -316,7 +344,9 @@ impl DesktopLocalIpcHandler {
                     {
                         Ok(node) => {
                             if !Arc::ptr_eq(&self.client(), &client)
-                                || client.ensure_pinned_session(start_epoch, &start_token).is_err()
+                                || client
+                                    .ensure_pinned_session(start_epoch, &start_token)
+                                    .is_err()
                             {
                                 return LocalIpcResponse::err(
                                     id,
@@ -330,12 +360,28 @@ impl DesktopLocalIpcHandler {
                         Err(e) => LocalIpcResponse::err(id, "device_current_failed", e.to_string()),
                     }
                 }
-                "device.test" => self.exec_computer_op(&id, p, RemoteComputerOp::TestConnection).await,
+                "device.test" => {
+                    self.exec_computer_op(&id, p, RemoteComputerOp::TestConnection)
+                        .await
+                }
                 "device.exec" => {
-                    let cmd = p.get("command").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let cmd = p
+                        .get("command")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
                     let cwd = p.get("cwd").and_then(|v| v.as_str()).map(str::to_string);
                     let timeout_ms = p.get("timeout_ms").and_then(|v| v.as_u64());
-                    self.exec_computer_op(&id, p, RemoteComputerOp::ShellExec { command: cmd, cwd, timeout_ms }).await
+                    self.exec_computer_op(
+                        &id,
+                        p,
+                        RemoteComputerOp::ShellExec {
+                            command: cmd,
+                            cwd,
+                            timeout_ms,
+                        },
+                    )
+                    .await
                 }
                 "device.power" => {
                     let kind = p.get("action").and_then(|v| v.as_str()).unwrap_or("lock");
@@ -356,9 +402,14 @@ impl DesktopLocalIpcHandler {
                         },
                         _ => PowerActionKind::Lock,
                     };
-                    self.exec_computer_op(&id, p, RemoteComputerOp::PowerAction { action }).await
+                    self.exec_computer_op(&id, p, RemoteComputerOp::PowerAction { action })
+                        .await
                 }
-                _ => LocalIpcResponse::err(id, "method_not_found", format!("unknown method: {method}")),
+                _ => LocalIpcResponse::err(
+                    id,
+                    "method_not_found",
+                    format!("unknown method: {method}"),
+                ),
             };
         }
 
@@ -367,26 +418,46 @@ impl DesktopLocalIpcHandler {
             return match method {
                 "cloudpc.list" => match client.list_computers_async().await {
                     Ok(mut list) => {
-                        list.computers.retain(|c| c.kind != gpui_telegram_proto::ComputerNodeKind::LocalDevice);
+                        list.computers.retain(|c| {
+                            c.kind != gpui_telegram_proto::ComputerNodeKind::LocalDevice
+                        });
                         LocalIpcResponse::ok(id, serde_json::to_value(list).unwrap_or_default())
                     }
                     Err(e) => LocalIpcResponse::err(id, "cloudpc_list_failed", e.to_string()),
                 },
-                "cloudpc.upsert" => match serde_json::from_value::<UpsertCloudComputerRequest>(p.clone()) {
-                    Ok(req_dto) => match client.upsert_cloud_computer_async(&req_dto).await {
-                        Ok(node) => LocalIpcResponse::ok(id, serde_json::to_value(node).unwrap_or_default()),
-                        Err(e) => LocalIpcResponse::err(id, "cloudpc_upsert_failed", e.to_string()),
-                    },
-                    Err(e) => LocalIpcResponse::err(id, "invalid_params", format!("invalid cloudpc.upsert params: {e}")),
-                },
+                "cloudpc.upsert" => {
+                    match serde_json::from_value::<UpsertCloudComputerRequest>(p.clone()) {
+                        Ok(req_dto) => match client.upsert_cloud_computer_async(&req_dto).await {
+                            Ok(node) => LocalIpcResponse::ok(
+                                id,
+                                serde_json::to_value(node).unwrap_or_default(),
+                            ),
+                            Err(e) => {
+                                LocalIpcResponse::err(id, "cloudpc_upsert_failed", e.to_string())
+                            }
+                        },
+                        Err(e) => LocalIpcResponse::err(
+                            id,
+                            "invalid_params",
+                            format!("invalid cloudpc.upsert params: {e}"),
+                        ),
+                    }
+                }
                 "cloudpc.delete" => {
                     let node_id = p.get("node_id").and_then(|v| v.as_str()).unwrap_or("");
                     match client.delete_computer_async(node_id).await {
-                        Ok(()) => LocalIpcResponse::ok(id, serde_json::json!({ "deleted": true, "node_id": node_id })),
+                        Ok(()) => LocalIpcResponse::ok(
+                            id,
+                            serde_json::json!({ "deleted": true, "node_id": node_id }),
+                        ),
                         Err(e) => LocalIpcResponse::err(id, "cloudpc_delete_failed", e.to_string()),
                     }
                 }
-                _ => LocalIpcResponse::err(id, "method_not_found", format!("unknown method: {method}")),
+                _ => LocalIpcResponse::err(
+                    id,
+                    "method_not_found",
+                    format!("unknown method: {method}"),
+                ),
             };
         }
 
@@ -394,33 +465,52 @@ impl DesktopLocalIpcHandler {
         if method.starts_with("assist.") {
             return match method {
                 "assist.info" | "assist.id" => match client.get_remote_assist_info_async().await {
-                    Ok(info) => LocalIpcResponse::ok(id, serde_json::to_value(info).unwrap_or_default()),
+                    Ok(info) => {
+                        LocalIpcResponse::ok(id, serde_json::to_value(info).unwrap_or_default())
+                    }
                     Err(e) => LocalIpcResponse::err(id, "assist_info_failed", e.to_string()),
                 },
                 "assist.reset_code" => match client.reset_remote_assist_code_async().await {
-                    Ok(info) => LocalIpcResponse::ok(id, serde_json::to_value(info).unwrap_or_default()),
+                    Ok(info) => {
+                        LocalIpcResponse::ok(id, serde_json::to_value(info).unwrap_or_default())
+                    }
                     Err(e) => LocalIpcResponse::err(id, "assist_reset_failed", e.to_string()),
                 },
                 "assist.set_code" => {
                     let code = p.get("code").and_then(|v| v.as_str()).unwrap_or("");
                     match client.set_remote_assist_code_async(code).await {
-                        Ok(info) => LocalIpcResponse::ok(id, serde_json::to_value(info).unwrap_or_default()),
-                        Err(e) => LocalIpcResponse::err(id, "assist_set_code_failed", e.to_string()),
+                        Ok(info) => {
+                            LocalIpcResponse::ok(id, serde_json::to_value(info).unwrap_or_default())
+                        }
+                        Err(e) => {
+                            LocalIpcResponse::err(id, "assist_set_code_failed", e.to_string())
+                        }
                     }
                 }
                 "assist.allow" => {
-                    let allow = p.get("allow_assist").and_then(|v| v.as_bool()).unwrap_or(true);
+                    let allow = p
+                        .get("allow_assist")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
                     match client.set_remote_assist_allow_async(allow).await {
-                        Ok(info) => LocalIpcResponse::ok(id, serde_json::to_value(info).unwrap_or_default()),
+                        Ok(info) => {
+                            LocalIpcResponse::ok(id, serde_json::to_value(info).unwrap_or_default())
+                        }
                         Err(e) => LocalIpcResponse::err(id, "assist_allow_failed", e.to_string()),
                     }
                 }
                 "assist.start" => match serde_json::from_value::<AssistStartRequest>(p.clone()) {
                     Ok(start_req) => match client.start_remote_assist_async(&start_req).await {
-                        Ok(res) => LocalIpcResponse::ok(id, serde_json::to_value(res).unwrap_or_default()),
+                        Ok(res) => {
+                            LocalIpcResponse::ok(id, serde_json::to_value(res).unwrap_or_default())
+                        }
                         Err(e) => LocalIpcResponse::err(id, "assist_start_failed", e.to_string()),
                     },
-                    Err(e) => LocalIpcResponse::err(id, "invalid_params", format!("invalid assist.start params: {e}")),
+                    Err(e) => LocalIpcResponse::err(
+                        id,
+                        "invalid_params",
+                        format!("invalid assist.start params: {e}"),
+                    ),
                 },
                 "assist.sessions" => {
                     let mut combined = self.engine.hub.list_sessions();
@@ -450,25 +540,49 @@ impl DesktopLocalIpcHandler {
                         serde_json::json!({ "local_disconnected": local_count, "remote": remote_val }),
                     )
                 }
-                _ => LocalIpcResponse::err(id, "method_not_found", format!("unknown method: {method}")),
+                _ => LocalIpcResponse::err(
+                    id,
+                    "method_not_found",
+                    format!("unknown method: {method}"),
+                ),
             };
         }
 
         // Screen domain
         if method.starts_with("screen.") {
             return match method {
-                "screen.capture" => self.exec_computer_op(&id, p, RemoteComputerOp::CaptureScreen).await,
-                "screen.displays" => self.exec_computer_op(&id, p, RemoteComputerOp::DisplayList).await,
+                "screen.capture" => {
+                    self.exec_computer_op(&id, p, RemoteComputerOp::CaptureScreen)
+                        .await
+                }
+                "screen.displays" => {
+                    self.exec_computer_op(&id, p, RemoteComputerOp::DisplayList)
+                        .await
+                }
                 "screen.switch" => {
-                    let display_index = p.get("display_index").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                    self.exec_computer_op(&id, p, RemoteComputerOp::DisplaySwitch { display_index }).await
+                    let display_index =
+                        p.get("display_index").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                    self.exec_computer_op(&id, p, RemoteComputerOp::DisplaySwitch { display_index })
+                        .await
                 }
                 "screen.privacy" => {
                     let enabled = p.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
-                    let message = p.get("message").and_then(|v| v.as_str()).map(str::to_string);
-                    self.exec_computer_op(&id, p, RemoteComputerOp::PrivacyScreenToggle { enabled, message }).await
+                    let message = p
+                        .get("message")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    self.exec_computer_op(
+                        &id,
+                        p,
+                        RemoteComputerOp::PrivacyScreenToggle { enabled, message },
+                    )
+                    .await
                 }
-                _ => LocalIpcResponse::err(id, "method_not_found", format!("unknown method: {method}")),
+                _ => LocalIpcResponse::err(
+                    id,
+                    "method_not_found",
+                    format!("unknown method: {method}"),
+                ),
             };
         }
 
@@ -515,7 +629,11 @@ impl DesktopLocalIpcHandler {
                     self.exec_computer_op(&id, p, op).await
                 }
                 "input.type" => {
-                    let text = p.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let text = p
+                        .get("text")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
                     self.exec_computer_op(
                         &id,
                         p,
@@ -542,7 +660,10 @@ impl DesktopLocalIpcHandler {
                         action: if method == "input.hotkey" {
                             "hotkey".to_string()
                         } else {
-                            p.get("action").and_then(|v| v.as_str()).unwrap_or("press").to_string()
+                            p.get("action")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("press")
+                                .to_string()
                         },
                         text: None,
                         key: p.get("key").and_then(|v| v.as_str()).map(str::to_string),
@@ -550,7 +671,11 @@ impl DesktopLocalIpcHandler {
                     };
                     self.exec_computer_op(&id, p, op).await
                 }
-                _ => LocalIpcResponse::err(id, "method_not_found", format!("unknown method: {method}")),
+                _ => LocalIpcResponse::err(
+                    id,
+                    "method_not_found",
+                    format!("unknown method: {method}"),
+                ),
             };
         }
 
@@ -558,19 +683,52 @@ impl DesktopLocalIpcHandler {
         if method.starts_with("file.") {
             return match method {
                 "file.ls" | "file.list" => {
-                    let path = p.get("path").and_then(|v| v.as_str()).unwrap_or("~").to_string();
-                    self.exec_computer_op(&id, p, RemoteComputerOp::ListDir { path }).await
+                    let path = p
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("~")
+                        .to_string();
+                    self.exec_computer_op(&id, p, RemoteComputerOp::ListDir { path })
+                        .await
                 }
                 "file.read" => {
-                    let path = p.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    let max_bytes = p.get("max_bytes").and_then(|v| v.as_u64()).map(|n| n as usize);
-                    self.exec_computer_op(&id, p, RemoteComputerOp::ReadFile { path, max_bytes }).await
+                    let path = p
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let max_bytes = p
+                        .get("max_bytes")
+                        .and_then(|v| v.as_u64())
+                        .map(|n| n as usize);
+                    self.exec_computer_op(&id, p, RemoteComputerOp::ReadFile { path, max_bytes })
+                        .await
                 }
                 "file.write" => {
-                    let path = p.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    let content = p.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    let create_dirs = p.get("create_dirs").and_then(|v| v.as_bool()).unwrap_or(true);
-                    self.exec_computer_op(&id, p, RemoteComputerOp::WriteFile { path, content, create_dirs }).await
+                    let path = p
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let content = p
+                        .get("content")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let create_dirs = p
+                        .get("create_dirs")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+                    self.exec_computer_op(
+                        &id,
+                        p,
+                        RemoteComputerOp::WriteFile {
+                            path,
+                            content,
+                            create_dirs,
+                        },
+                    )
+                    .await
                 }
                 "file.push" => {
                     let remote_path = p
@@ -581,7 +739,11 @@ impl DesktopLocalIpcHandler {
                         .trim()
                         .to_string();
                     if remote_path.is_empty() {
-                        return LocalIpcResponse::err(id, "invalid_params", "missing remote_path or path");
+                        return LocalIpcResponse::err(
+                            id,
+                            "invalid_params",
+                            "missing remote_path or path",
+                        );
                     }
                     let raw_b64_opt = p.get("data_b64").and_then(|v| v.as_str());
                     let bytes = if let Some(b64) = raw_b64_opt {
@@ -645,7 +807,9 @@ impl DesktopLocalIpcHandler {
                                     return LocalIpcResponse::err(
                                         id,
                                         "file_push_failed",
-                                        format!("failed to create directories for '{remote_path}': {e}"),
+                                        format!(
+                                            "failed to create directories for '{remote_path}': {e}"
+                                        ),
                                     );
                                 }
                             }
@@ -677,9 +841,16 @@ impl DesktopLocalIpcHandler {
                         .trim()
                         .to_string();
                     if remote_path.is_empty() {
-                        return LocalIpcResponse::err(id, "invalid_params", "missing remote_path or path");
+                        return LocalIpcResponse::err(
+                            id,
+                            "invalid_params",
+                            "missing remote_path or path",
+                        );
                     }
-                    let max_bytes = p.get("max_bytes").and_then(|v| v.as_u64()).map(|n| n as usize);
+                    let max_bytes = p
+                        .get("max_bytes")
+                        .and_then(|v| v.as_u64())
+                        .map(|n| n as usize);
                     let is_remote = self
                         .target_node_id(p)
                         .as_deref()
@@ -702,7 +873,8 @@ impl DesktopLocalIpcHandler {
                                         bytes.truncate(limit);
                                     }
                                 }
-                                let data_b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                                let data_b64 =
+                                    base64::engine::general_purpose::STANDARD.encode(&bytes);
                                 LocalIpcResponse::ok(
                                     id,
                                     serde_json::json!({
@@ -746,29 +918,49 @@ impl DesktopLocalIpcHandler {
                             .unwrap_or("")
                             .to_string(),
                         offset: p.get("offset").and_then(|v| v.as_u64()).unwrap_or(0),
-                        data_b64: p.get("data_b64").and_then(|v| v.as_str()).map(str::to_string),
+                        data_b64: p
+                            .get("data_b64")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string),
                         sha256: p.get("sha256").and_then(|v| v.as_str()).map(str::to_string),
                         total_size: p.get("total_size").and_then(|v| v.as_u64()),
                     };
                     self.exec_computer_op(&id, p, op).await
                 }
-                _ => LocalIpcResponse::err(id, "method_not_found", format!("unknown method: {method}")),
+                _ => LocalIpcResponse::err(
+                    id,
+                    "method_not_found",
+                    format!("unknown method: {method}"),
+                ),
             };
         }
 
         // Clipboard domain
         if method.starts_with("clipboard.") {
             return match method {
-                "clipboard.get" => self.exec_computer_op(&id, p, RemoteComputerOp::ClipboardGet).await,
+                "clipboard.get" => {
+                    self.exec_computer_op(&id, p, RemoteComputerOp::ClipboardGet)
+                        .await
+                }
                 "clipboard.set" => {
                     let op = RemoteComputerOp::ClipboardSet {
                         text: p.get("text").and_then(|v| v.as_str()).map(str::to_string),
-                        image_b64: p.get("image_b64").and_then(|v| v.as_str()).map(str::to_string),
-                        mime_type: p.get("mime_type").and_then(|v| v.as_str()).map(str::to_string),
+                        image_b64: p
+                            .get("image_b64")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string),
+                        mime_type: p
+                            .get("mime_type")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string),
                     };
                     self.exec_computer_op(&id, p, op).await
                 }
-                _ => LocalIpcResponse::err(id, "method_not_found", format!("unknown method: {method}")),
+                _ => LocalIpcResponse::err(
+                    id,
+                    "method_not_found",
+                    format!("unknown method: {method}"),
+                ),
             };
         }
 
@@ -781,8 +973,15 @@ impl DesktopLocalIpcHandler {
                     format!("offset_id requires HTTP fallback: {method}"),
                 );
             }
-            if !matches!(method, "chat.list" | "msg.list" | "msg.history" | "msg.send") {
-                return LocalIpcResponse::err(id, "method_not_found", format!("unknown method: {method}"));
+            if !matches!(
+                method,
+                "chat.list" | "msg.list" | "msg.history" | "msg.send"
+            ) {
+                return LocalIpcResponse::err(
+                    id,
+                    "method_not_found",
+                    format!("unknown method: {method}"),
+                );
             }
             let token = match self.require_token(&client, &id) {
                 Ok(t) => t,
@@ -796,14 +995,24 @@ impl DesktopLocalIpcHandler {
                 "msg.list" | "msg.history" => {
                     let chat_id = p.get("chat_id").and_then(|v| v.as_u64()).unwrap_or(0);
                     let limit = p.get("limit").and_then(|v| v.as_u64()).map(|n| n as usize);
-                    match client.http_client.get_chat_messages(&token, chat_id, limit).await {
-                        Ok(msgs) => LocalIpcResponse::ok(id, serde_json::json!({ "messages": msgs })),
+                    match client
+                        .http_client
+                        .get_chat_messages(&token, chat_id, limit)
+                        .await
+                    {
+                        Ok(msgs) => {
+                            LocalIpcResponse::ok(id, serde_json::json!({ "messages": msgs }))
+                        }
                         Err(e) => LocalIpcResponse::err(id, "msg_list_failed", e.to_string()),
                     }
                 }
                 "msg.send" => {
                     let chat_id = p.get("chat_id").and_then(|v| v.as_u64()).unwrap_or(0);
-                    let text = p.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let text = p
+                        .get("text")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
                     let reply_to = p
                         .get("reply_to")
                         .or_else(|| p.get("reply_to_id"))
@@ -814,11 +1023,17 @@ impl DesktopLocalIpcHandler {
                         reply_to,
                     };
                     match client.http_client.send_message(&token, &http_req).await {
-                        Ok(sent) => LocalIpcResponse::ok(id, serde_json::to_value(sent).unwrap_or_default()),
+                        Ok(sent) => {
+                            LocalIpcResponse::ok(id, serde_json::to_value(sent).unwrap_or_default())
+                        }
                         Err(e) => LocalIpcResponse::err(id, "msg_send_failed", e.to_string()),
                     }
                 }
-                _ => LocalIpcResponse::err(id, "method_not_found", format!("unknown method: {method}")),
+                _ => LocalIpcResponse::err(
+                    id,
+                    "method_not_found",
+                    format!("unknown method: {method}"),
+                ),
             };
         }
 
@@ -826,13 +1041,18 @@ impl DesktopLocalIpcHandler {
         if method.starts_with("mcp.") {
             return match method {
                 "mcp.grants" => match client.list_mcp_grants_async().await {
-                    Ok(resp) => LocalIpcResponse::ok(id, serde_json::to_value(resp).unwrap_or_default()),
+                    Ok(resp) => {
+                        LocalIpcResponse::ok(id, serde_json::to_value(resp).unwrap_or_default())
+                    }
                     Err(e) => LocalIpcResponse::err(id, "mcp_grants_failed", e.to_string()),
                 },
                 "mcp.revoke" => {
                     let family_id = p.get("family_id").and_then(|v| v.as_str()).unwrap_or("");
                     match client.revoke_mcp_grant_async(family_id).await {
-                        Ok(()) => LocalIpcResponse::ok(id, serde_json::json!({ "revoked": true, "family_id": family_id })),
+                        Ok(()) => LocalIpcResponse::ok(
+                            id,
+                            serde_json::json!({ "revoked": true, "family_id": family_id }),
+                        ),
                         Err(e) => LocalIpcResponse::err(id, "mcp_revoke_failed", e.to_string()),
                     }
                 }
@@ -847,11 +1067,19 @@ impl DesktopLocalIpcHandler {
                         ]
                     }),
                 ),
-                _ => LocalIpcResponse::err(id, "method_not_found", format!("unknown method: {method}")),
+                _ => LocalIpcResponse::err(
+                    id,
+                    "method_not_found",
+                    format!("unknown method: {method}"),
+                ),
             };
         }
 
-        LocalIpcResponse::err(id, "method_not_found", format!("unknown IPC method: {method}"))
+        LocalIpcResponse::err(
+            id,
+            "method_not_found",
+            format!("unknown IPC method: {method}"),
+        )
     }
 }
 

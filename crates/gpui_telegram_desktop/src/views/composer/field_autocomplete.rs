@@ -274,7 +274,11 @@ impl FieldAutocomplete {
 
     /// Resolves the role badge label for `row` (`"所有人"`, `"AI Bot"`, `"成员"`, or custom hint).
     pub fn role_hint_for(&self, row: &MentionRow) -> String {
-        let key = row.username.trim().trim_start_matches('@').to_ascii_lowercase();
+        let key = row
+            .username
+            .trim()
+            .trim_start_matches('@')
+            .to_ascii_lowercase();
         if let Some(custom) = self.mention_role_hints.get(&key) {
             return custom.clone();
         }
@@ -298,9 +302,7 @@ impl FieldAutocomplete {
             let role_lower = self.role_hint_for(row).to_ascii_lowercase();
             if uname_lower.starts_with(&q) || name_lower.starts_with(&q) {
                 prefix_matches.push(row.clone());
-            } else if uname_lower.contains(&q)
-                || name_lower.contains(&q)
-                || role_lower.contains(&q)
+            } else if uname_lower.contains(&q) || name_lower.contains(&q) || role_lower.contains(&q)
             {
                 substr_matches.push(row.clone());
             }
@@ -454,9 +456,7 @@ impl FieldAutocomplete {
                     None
                 }
             }
-            AutocompleteType::Hashtags => {
-                Some(format!("#{}", self.hashtag_rows[idx].tag))
-            }
+            AutocompleteType::Hashtags => Some(format!("#{}", self.hashtag_rows[idx].tag)),
             AutocompleteType::BotCommands => {
                 if !self.bot_command_rows.is_empty() {
                     Some(format!("/{}", self.bot_command_rows[idx].command))

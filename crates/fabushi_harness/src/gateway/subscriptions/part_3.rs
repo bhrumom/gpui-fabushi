@@ -75,9 +75,7 @@ pub(super) fn scan_codex_dir(dir: &Path, now_ms: i64) -> Option<SubscriptionAcco
         && auth_raw
             .as_deref()
             .and_then(|r| serde_json::from_str::<Value>(r).ok())
-            .and_then(|v| {
-                non_empty_str(v.get("tokens").and_then(|t| t.get("refresh_token")))
-            })
+            .and_then(|v| non_empty_str(v.get("tokens").and_then(|t| t.get("refresh_token"))))
             .is_none();
     let has_local_magpie = parsed_cfg
         .magpie_base_url
@@ -124,7 +122,9 @@ pub(super) fn scan_codex_dir(dir: &Path, now_ms: i64) -> Option<SubscriptionAcco
         active,
         base_url,
         protocol: ProtocolKind::CodexResponses,
-        default_model: parsed_cfg.model.or_else(|| Some("codex-mini-latest".to_string())),
+        default_model: parsed_cfg
+            .model
+            .or_else(|| Some("codex-mini-latest".to_string())),
         source_path: if auth_raw.is_some() {
             auth_path.display().to_string()
         } else {
@@ -245,8 +245,12 @@ pub(super) fn run_command_with_timeout(
             }
         }
     };
-    let stdout = stdout_handle.and_then(|h| h.join().ok()).unwrap_or_default();
-    let stderr = stderr_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
     status.map(|status| std::process::Output {
         status,
         stdout,
@@ -292,7 +296,14 @@ pub(super) fn read_claude_macos_keychain_credentials(
     let timeout = std::time::Duration::from_millis(2500);
     if let Some(out) = run_command_with_timeout(
         "/usr/bin/security",
-        &["find-generic-password", "-a", &account, "-w", "-s", &service],
+        &[
+            "find-generic-password",
+            "-a",
+            &account,
+            "-w",
+            "-s",
+            &service,
+        ],
         &[],
         timeout,
     ) {
@@ -337,7 +348,10 @@ pub(super) fn read_claude_oauth_account_meta(
     home: &Path,
 ) -> (Option<String>, Option<String>, Option<String>) {
     let candidates = if is_custom_config_dir {
-        vec![config_dir.join(".config.json"), config_dir.join(".claude.json")]
+        vec![
+            config_dir.join(".config.json"),
+            config_dir.join(".claude.json"),
+        ]
     } else {
         vec![config_dir.join(".config.json"), home.join(".claude.json")]
     };
@@ -352,8 +366,8 @@ pub(super) fn read_claude_oauth_account_meta(
             continue;
         };
         if let Some(oa) = val.get("oauthAccount") {
-            let email = non_empty_str(oa.get("emailAddress"))
-                .or_else(|| non_empty_str(oa.get("email")));
+            let email =
+                non_empty_str(oa.get("emailAddress")).or_else(|| non_empty_str(oa.get("email")));
             let org_id = non_empty_str(oa.get("organizationUuid"));
             let org_name = non_empty_str(oa.get("organizationName"));
             if email.is_some() || org_id.is_some() || org_name.is_some() {
@@ -390,19 +404,23 @@ pub(super) fn scan_claude_config_dir(
                     .or_else(|| Some("claude-sonnet-4-6".to_string()));
                 let mut headers = BTreeMap::new();
                 if has_api_key_helper && token.is_none() {
-                    headers.insert("x-claude-auth-source".to_string(), "api_key_helper".to_string());
+                    headers.insert(
+                        "x-claude-auth-source".to_string(),
+                        "api_key_helper".to_string(),
+                    );
                 } else {
-                    headers.insert("x-claude-auth-source".to_string(), "settings_env".to_string());
+                    headers.insert(
+                        "x-claude-auth-source".to_string(),
+                        "settings_env".to_string(),
+                    );
                 }
-                let id = id_override
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| {
-                        if profile_name == "default" {
-                            "claude_code:settings".to_string()
-                        } else {
-                            format!("claude_code:{profile_name}:settings")
-                        }
-                    });
+                let id = id_override.map(|s| s.to_string()).unwrap_or_else(|| {
+                    if profile_name == "default" {
+                        "claude_code:settings".to_string()
+                    } else {
+                        format!("claude_code:{profile_name}:settings")
+                    }
+                });
                 out.push(SubscriptionAccount {
                     id,
                     kind: SubscriptionKind::ClaudeCode,
@@ -430,22 +448,23 @@ pub(super) fn scan_claude_config_dir(
     // 2. Read stored OAuth credentials from macOS Keychain (first) or `<config_dir>/.credentials.json`
     //    and combine with `<config_dir>/.config.json` / `~/.claude.json` `oauthAccount.emailAddress`.
     let cred_path = config_dir.join(".credentials.json");
-    let (cred_raw, auth_source, source_path_str) =
-        if let Some(kc_raw) = read_claude_macos_keychain_credentials(config_dir, is_custom_config_dir) {
-            (
-                Some(kc_raw),
-                "keychain",
-                format!("keychain:Claude Code-credentials:{}", config_dir.display()),
-            )
-        } else if let Ok(file_raw) = std::fs::read_to_string(&cred_path) {
-            (
-                Some(file_raw),
-                "credentials_file",
-                cred_path.display().to_string(),
-            )
-        } else {
-            (None, "none", cred_path.display().to_string())
-        };
+    let (cred_raw, auth_source, source_path_str) = if let Some(kc_raw) =
+        read_claude_macos_keychain_credentials(config_dir, is_custom_config_dir)
+    {
+        (
+            Some(kc_raw),
+            "keychain",
+            format!("keychain:Claude Code-credentials:{}", config_dir.display()),
+        )
+    } else if let Ok(file_raw) = std::fs::read_to_string(&cred_path) {
+        (
+            Some(file_raw),
+            "credentials_file",
+            cred_path.display().to_string(),
+        )
+    } else {
+        (None, "none", cred_path.display().to_string())
+    };
 
     let Some(raw) = cred_raw else {
         return;
@@ -454,10 +473,10 @@ pub(super) fn scan_claude_config_dir(
         return;
     };
     let oauth = val.get("claudeAiOauth").unwrap_or(&val);
-    let access_token = non_empty_str(oauth.get("accessToken"))
-        .or_else(|| non_empty_str(val.get("accessToken")));
-    let refresh_token = non_empty_str(oauth.get("refreshToken"))
-        .or_else(|| non_empty_str(val.get("refreshToken")));
+    let access_token =
+        non_empty_str(oauth.get("accessToken")).or_else(|| non_empty_str(val.get("accessToken")));
+    let refresh_token =
+        non_empty_str(oauth.get("refreshToken")).or_else(|| non_empty_str(val.get("refreshToken")));
     if access_token.is_none() && refresh_token.is_none() {
         return;
     }
@@ -471,10 +490,9 @@ pub(super) fn scan_claude_config_dir(
         .or_else(|| non_empty_str(val.get("oauthAccount").and_then(|o| o.get("emailAddress"))))
         .or_else(|| non_empty_str(oauth.get("email")));
 
-    let has_valid_refresh = refresh_token.is_some()
-        && refresh_expires_at_ms.is_none_or(|exp| exp > now_ms);
-    let has_valid_access = access_token.is_some()
-        && expires_at_ms.is_none_or(|exp| exp > now_ms);
+    let has_valid_refresh =
+        refresh_token.is_some() && refresh_expires_at_ms.is_none_or(|exp| exp > now_ms);
+    let has_valid_access = access_token.is_some() && expires_at_ms.is_none_or(|exp| exp > now_ms);
     // 1:1 OpenBot: a valid refreshToken keeps the Claude session active even when accessToken expired.
     let active = has_valid_refresh || has_valid_access;
 
@@ -526,7 +544,10 @@ pub fn probe_claude_cli_auth_status(
     let prog = claude_bin.to_string_lossy().to_string();
     let mut env_owned: Vec<(String, String)> = Vec::new();
     if let Some(dir) = config_dir {
-        env_owned.push(("CLAUDE_CONFIG_DIR".to_string(), dir.to_string_lossy().to_string()));
+        env_owned.push((
+            "CLAUDE_CONFIG_DIR".to_string(),
+            dir.to_string_lossy().to_string(),
+        ));
     }
     let env_refs: Vec<(&str, &str)> = env_owned
         .iter()
@@ -543,20 +564,27 @@ pub fn probe_claude_cli_auth_status(
     }
     let raw = String::from_utf8_lossy(&out.stdout);
     let val: Value = serde_json::from_str(raw.trim()).ok()?;
-    if !val.get("loggedIn").and_then(Value::as_bool).unwrap_or(false) {
+    if !val
+        .get("loggedIn")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
         return None;
     }
     let email = non_empty_str(val.get("email"));
     let org_id = non_empty_str(val.get("orgId"));
-    let plan = non_empty_str(val.get("subscriptionType"))
-        .or_else(|| non_empty_str(val.get("authMethod")));
+    let plan =
+        non_empty_str(val.get("subscriptionType")).or_else(|| non_empty_str(val.get("authMethod")));
     let label = match (&email, &plan) {
         (Some(em), _) => format!("Claude Code ({em})"),
         (None, Some(pl)) => format!("Claude Code ({pl})"),
         (None, None) => "Claude Code".to_string(),
     };
     let mut headers = BTreeMap::new();
-    headers.insert("x-claude-auth-source".to_string(), "cli_auth_status".to_string());
+    headers.insert(
+        "x-claude-auth-source".to_string(),
+        "cli_auth_status".to_string(),
+    );
     headers.insert("x-claude-cli-verified".to_string(), "true".to_string());
     Some(SubscriptionAccount {
         id: "claude_code:default".to_string(),
@@ -671,7 +699,8 @@ pub fn scan_gemini_dirs(dir: &Path, now_ms: i64, out: &mut Vec<SubscriptionAccou
                                 .ok()
                                 .map(|dt| dt.timestamp_millis())
                         } else {
-                            e.as_i64().map(|v| if v < 100_000_000_000 { v * 1000 } else { v })
+                            e.as_i64()
+                                .map(|v| if v < 100_000_000_000 { v * 1000 } else { v })
                         }
                     })
                     .or_else(|| {
@@ -681,7 +710,8 @@ pub fn scan_gemini_dirs(dir: &Path, now_ms: i64, out: &mut Vec<SubscriptionAccou
                             .map(|sec| now_ms.saturating_add(sec * 1000))
                     });
 
-                let active = (access_token.is_some() && expires_at_ms.is_none_or(|exp| exp > now_ms))
+                let active = (access_token.is_some()
+                    && expires_at_ms.is_none_or(|exp| exp > now_ms))
                     || refresh_token.is_some();
                 let label = match &email {
                     Some(em) => format!("Gemini Jetski ({em})"),
@@ -694,7 +724,8 @@ pub fn scan_gemini_dirs(dir: &Path, now_ms: i64, out: &mut Vec<SubscriptionAccou
                     label,
                     email,
                     account_id: None,
-                    plan: non_empty_str(val.get("auth_method")).or_else(|| Some("consumer".to_string())),
+                    plan: non_empty_str(val.get("auth_method"))
+                        .or_else(|| Some("consumer".to_string())),
                     active,
                     base_url: Some("https://cloudcode-pa.googleapis.com/v1internal".to_string()),
                     protocol: ProtocolKind::GeminiGenerateContent,
@@ -708,4 +739,3 @@ pub fn scan_gemini_dirs(dir: &Path, now_ms: i64, out: &mut Vec<SubscriptionAccou
         }
     }
 }
-

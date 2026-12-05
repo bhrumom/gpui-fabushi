@@ -192,11 +192,8 @@ fn eval_dual_surface_fusion(
         });
     let tdesktop_mode = params.get("tdesktop_mode").and_then(Value::as_str);
 
-    let snap = DualSurfaceFusionSnapshot::evaluate(
-        shortcut,
-        switch_sequence.as_deref(),
-        tdesktop_mode,
-    );
+    let snap =
+        DualSurfaceFusionSnapshot::evaluate(shortcut, switch_sequence.as_deref(), tdesktop_mode);
 
     let mut avatar_engines: BTreeMap<String, String> = BTreeMap::new();
     if let Some(specs) = params.get("avatar_specs").and_then(Value::as_array) {

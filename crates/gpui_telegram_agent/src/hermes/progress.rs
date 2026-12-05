@@ -61,10 +61,7 @@ pub fn extract_thought_title(text: &str) -> String {
         .map(str::trim)
         .find(|line| !line.is_empty())
         .unwrap_or("");
-    let cleaned = first_line
-        .trim_start_matches('#')
-        .trim()
-        .replace("**", "");
+    let cleaned = first_line.trim_start_matches('#').trim().replace("**", "");
     truncate_chars(cleaned.trim(), 120)
 }
 
@@ -204,7 +201,10 @@ pub fn extract_command_preview(tool_name: &str, arguments: &Value) -> Option<Str
     if first_line.is_empty() {
         return None;
     }
-    Some(truncate_chars(&redact_inline_secrets(first_line), COMMAND_PREVIEW_LIMIT))
+    Some(truncate_chars(
+        &redact_inline_secrets(first_line),
+        COMMAND_PREVIEW_LIMIT,
+    ))
 }
 
 /// Converts a tool invocation into a human-friendly OpenBot-style live activity label and
@@ -246,7 +246,12 @@ pub fn human_step_label(tool_name: &str, arguments: &Value, is_zh: bool) -> (Str
 
     // 3. Web search & fetch
     if lower == "web_search" || lower.contains("search_web") {
-        if let Some(q) = arguments.get("query").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(q) = arguments
+            .get("query")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let quoted = quote_token(q);
             return (
                 if is_zh {
@@ -387,7 +392,12 @@ pub fn human_step_label(tool_name: &str, arguments: &Value, is_zh: bool) -> (Str
 
     // 5. File read / write / search / patch
     if lower == "read_file" || lower == "computer_file" {
-        if let Some(path) = arguments.get("path").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(path) = arguments
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let fname = file_basename(path);
             let is_write = arguments
                 .get("action")
@@ -422,7 +432,12 @@ pub fn human_step_label(tool_name: &str, arguments: &Value, is_zh: bool) -> (Str
         );
     }
     if matches!(lower.as_str(), "write_file" | "patch" | "edit_file") {
-        if let Some(path) = arguments.get("path").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(path) = arguments
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let fname = file_basename(path);
             return (
                 if is_zh {
@@ -732,7 +747,10 @@ fn program_label(
             "editing",
         ),
         "git" => {
-            let sub = args.iter().find(|a| !a.starts_with('-')).map(String::as_str);
+            let sub = args
+                .iter()
+                .find(|a| !a.starts_with('-'))
+                .map(String::as_str);
             if matches!(
                 sub,
                 Some("status" | "log" | "diff" | "show" | "blame" | "branch")
@@ -886,9 +904,7 @@ fn is_shell_env_assignment(token: &str) -> bool {
             .chars()
             .next()
             .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 fn extract_url_host(raw: &str) -> Option<String> {

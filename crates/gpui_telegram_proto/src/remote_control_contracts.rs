@@ -4,9 +4,13 @@
 use crate::tailnet_contracts::TailnetRelayMode;
 use serde::{Deserialize, Serialize};
 
-fn default_jsonrpc_version() -> String { "2.0".to_string() }
+fn default_jsonrpc_version() -> String {
+    "2.0".to_string()
+}
 
-fn now_rfc3339() -> String { chrono::Utc::now().to_rfc3339() }
+fn now_rfc3339() -> String {
+    chrono::Utc::now().to_rfc3339()
+}
 
 /// Classification of the actor controlling a computer node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -365,7 +369,9 @@ pub enum PowerActionKind {
     Sleep,
     Reboot,
     Shutdown,
-    ScheduleShutdown { delay_minutes: u32, },
+    ScheduleShutdown {
+        delay_minutes: u32,
+    },
     WakeOnLan {
         mac_address: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -374,7 +380,9 @@ pub enum PowerActionKind {
 }
 
 impl Default for PowerActionKind {
-    fn default() -> Self { Self::Lock }
+    fn default() -> Self {
+        Self::Lock
+    }
 }
 
 /// Clipboard synchronization payload carrying loop-prevention origin tag and monotonic sequence.
@@ -400,7 +408,10 @@ pub struct LocalIpcError {
 
 impl LocalIpcError {
     pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
-        Self { code: code.into(), message: message.into(), }
+        Self {
+            code: code.into(),
+            message: message.into(),
+        }
     }
 }
 
@@ -417,10 +428,22 @@ pub struct LocalIpcEnvelope<T> {
 }
 
 impl<T> LocalIpcEnvelope<T> {
-    pub fn ok(data: T) -> Self { Self { success: true, data: Some(data), error: None, timestamp: now_rfc3339(), } }
+    pub fn ok(data: T) -> Self {
+        Self {
+            success: true,
+            data: Some(data),
+            error: None,
+            timestamp: now_rfc3339(),
+        }
+    }
 
     pub fn err(code: impl Into<String>, message: impl Into<String>) -> Self {
-        Self { success: false, data: None, error: Some(LocalIpcError::new(code, message)), timestamp: now_rfc3339(), }
+        Self {
+            success: false,
+            data: None,
+            error: Some(LocalIpcError::new(code, message)),
+            timestamp: now_rfc3339(),
+        }
     }
 }
 
@@ -448,8 +471,17 @@ impl Default for LocalIpcRequest {
 }
 
 impl LocalIpcRequest {
-    pub fn new(id: impl Into<String>, method: impl Into<String>, params: serde_json::Value) -> Self {
-        Self { jsonrpc: default_jsonrpc_version(), id: id.into(), method: method.into(), params, }
+    pub fn new(
+        id: impl Into<String>,
+        method: impl Into<String>,
+        params: serde_json::Value,
+    ) -> Self {
+        Self {
+            jsonrpc: default_jsonrpc_version(),
+            id: id.into(),
+            method: method.into(),
+            params,
+        }
     }
 }
 
@@ -503,8 +535,6 @@ impl LocalIpcResponse {
             timestamp: now_rfc3339(),
         }
     }
-
-
 }
 
 /// Summary of an active OAuth 2.1 token-family grant issued to an AI MCP client.
@@ -546,4 +576,3 @@ pub struct AccessibilityNodeDto {
     #[serde(default)]
     pub children: Vec<AccessibilityNodeDto>,
 }
-

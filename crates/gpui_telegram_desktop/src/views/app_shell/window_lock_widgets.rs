@@ -94,10 +94,18 @@ impl Render for WindowLockWidgets {
                     .bg(rgb(0x17212B))
                     .rounded(px(12.0))
                     .shadow_xl()
-                    .child(div().font_weight(FontWeight::BOLD).text_lg().text_color(rgb(0xFFFFFF)).child("Fabushi is Locked"))
-                    .children(self.error_text.as_ref().map(|err| {
-                        div().text_sm().text_color(rgb(0xE53935)).child(err.clone())
-                    }))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::BOLD)
+                            .text_lg()
+                            .text_color(rgb(0xFFFFFF))
+                            .child("Fabushi is Locked"),
+                    )
+                    .children(
+                        self.error_text.as_ref().map(|err| {
+                            div().text_sm().text_color(rgb(0xE53935)).child(err.clone())
+                        }),
+                    ),
             )
     }
 }

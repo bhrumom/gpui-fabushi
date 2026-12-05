@@ -1,15 +1,24 @@
 use crate::routes::{check_active_membership, err_resp, map_telegram_err, parse_json_object};
-use crate::server::{extract_message_content_text, is_welcome_bot_chat, AppState, AuthBearer};
-use axum::{body::Bytes, extract::{Path, Query, State}, http::StatusCode, response::{IntoResponse, Json, Response}};
+use crate::server::{AppState, AuthBearer, extract_message_content_text, is_welcome_bot_chat};
+use axum::{
+    body::Bytes,
+    extract::{Path, Query, State},
+    http::StatusCode,
+    response::{IntoResponse, Json, Response},
+};
 use gpui_telegram_core::types::{ChatId, MsgId, UserId};
 use gpui_telegram_proto::contracts::{SearchHitDto, StarGiftRequest};
 use gpui_telegram_proto::message::MessageContent;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 fn normalize_timestamp_ms(raw: i64) -> i64 {
-    if raw > 0 && raw < 10_000_000_000 { raw.saturating_mul(1000) } else { raw }
+    if raw > 0 && raw < 10_000_000_000 {
+        raw.saturating_mul(1000)
+    } else {
+        raw
+    }
 }
 
 fn contains_hashtag_ci(text: &str, hashtag_lower: &str) -> bool {
@@ -18,24 +27,53 @@ fn contains_hashtag_ci(text: &str, hashtag_lower: &str) -> bool {
     while let Some(rel) = lower[start..].find(hashtag_lower) {
         let pos = start + rel;
         let end = pos + hashtag_lower.len();
-        let prev_ok = pos == 0 || !lower[..pos].chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_');
-        let next_ok = end == lower.len() || !lower[end..].chars().next().is_some_and(|c| c.is_alphanumeric() || c == '_');
-        if prev_ok && next_ok { return true; }
+        let prev_ok = pos == 0
+            || !lower[..pos]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_');
+        let next_ok = end == lower.len()
+            || !lower[end..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_');
+        if prev_ok && next_ok {
+            return true;
+        }
         start = end;
     }
     false
 }
 
 pub async fn search_unified(
-    auth: AuthBearer, State(state): State<Arc<AppState>>, Query(params): Query<HashMap<String, String>>,
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
 ) -> Response {
     crate::routes::enforce_ttl_expiry(&state).await;
-    let q = params.get("q").map(|s| s.trim().to_string()).unwrap_or_default();
-    let category = params.get("category").or_else(|| params.get("filter")).map(|s| s.trim().to_lowercase()).unwrap_or_else(|| "chats".into());
-    let limit = params.get("limit").and_then(|s| s.parse::<usize>().ok()).unwrap_or(50).clamp(1, 100);
-    let scoped_chat = match params.get("chat_id").and_then(|s| s.parse::<i64>().ok()).filter(|&c| c > 0) {
+    let q = params
+        .get("q")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let category = params
+        .get("category")
+        .or_else(|| params.get("filter"))
+        .map(|s| s.trim().to_lowercase())
+        .unwrap_or_else(|| "chats".into());
+    let limit = params
+        .get("limit")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(50)
+        .clamp(1, 100);
+    let scoped_chat = match params
+        .get("chat_id")
+        .and_then(|s| s.parse::<i64>().ok())
+        .filter(|&c| c > 0)
+    {
         Some(cid) => {
-            if let Err(r) = check_active_membership(&state, ChatId(cid), auth.user_id) { return r; }
+            if let Err(r) = check_active_membership(&state, ChatId(cid), auth.user_id) {
+                return r;
+            }
             Some(ChatId(cid))
         }
         None => None,
@@ -43,60 +81,122 @@ pub async fn search_unified(
 
     let member_chats: Vec<ChatId> = match scoped_chat {
         Some(cid) => vec![cid],
-        None => state.db.list_user_member_chat_ids(auth.user_id).unwrap_or_default(),
+        None => state
+            .db
+            .list_user_member_chat_ids(auth.user_id)
+            .unwrap_or_default(),
     };
     let allowed_set: HashSet<i64> = member_chats.iter().map(|c| c.0).collect();
     let allowed_vec: Vec<i64> = member_chats.iter().map(|c| c.0).collect();
-    let mode = params.get("mode").map(|s| s.trim().to_ascii_lowercase()).unwrap_or_default();
-    let entity_hint = params.get("entity").map(|s| s.trim()).filter(|s| !s.is_empty());
+    let mode = params
+        .get("mode")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let entity_hint = params
+        .get("entity")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
     let mut hits: Vec<SearchHitDto> = Vec::new();
     let mut results: Vec<Value> = Vec::new();
     let mut bot_chat_map: HashMap<i64, i64> = HashMap::new();
     let q_lower = q.to_lowercase();
     let q_clean = q_lower.trim_start_matches('@');
 
-    let sender_filter = params.get("sender_id").or_else(|| params.get("from_id"))
-        .and_then(|s| s.trim().parse::<u64>().ok()).filter(|&v| v > 0);
+    let sender_filter = params
+        .get("sender_id")
+        .or_else(|| params.get("from_id"))
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0);
     let sender_filter_str = sender_filter.map(|v| v.to_string());
-    let from_date_ms = params.get("from_date").or_else(|| params.get("from_date_ms"))
-        .and_then(|s| s.trim().parse::<i64>().ok()).map(normalize_timestamp_ms);
-    let to_date_ms = params.get("to_date").or_else(|| params.get("to_date_ms"))
-        .and_then(|s| s.trim().parse::<i64>().ok()).map(normalize_timestamp_ms);
-    let media_type_filter = params.get("media_type").map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
-    let has_message_filters =
-        sender_filter.is_some() || from_date_ms.is_some() || to_date_ms.is_some() || media_type_filter.is_some();
+    let from_date_ms = params
+        .get("from_date")
+        .or_else(|| params.get("from_date_ms"))
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .map(normalize_timestamp_ms);
+    let to_date_ms = params
+        .get("to_date")
+        .or_else(|| params.get("to_date_ms"))
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .map(normalize_timestamp_ms);
+    let media_type_filter = params
+        .get("media_type")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let has_message_filters = sender_filter.is_some()
+        || from_date_ms.is_some()
+        || to_date_ms.is_some()
+        || media_type_filter.is_some();
     let is_hashtag_query = q.starts_with('#') && q.len() > 1;
 
     // 1. Scoped Hybrid Memory + Tantivy full-text + hashtag/filtered DB search over message bodies
     if (!q.is_empty() || has_message_filters)
-        && matches!(category.as_str(), "all" | "chats" | "messages" | "hybrid" | "")
+        && matches!(
+            category.as_str(),
+            "all" | "chats" | "messages" | "hybrid" | ""
+        )
     {
         if !q.is_empty() && (mode == "hybrid" || category == "hybrid") {
-            let hybrid_hits = state.hybrid_memory.search_with_limit(&q, None, &allowed_vec, entity_hint, limit);
+            let hybrid_hits =
+                state
+                    .hybrid_memory
+                    .search_with_limit(&q, None, &allowed_vec, entity_hint, limit);
             for h in hybrid_hits {
-                if !allowed_set.contains(&h.chat_id) { continue; }
+                if !allowed_set.contains(&h.chat_id) {
+                    continue;
+                }
                 let mid = if h.message_id.starts_with("file:") {
                     0
                 } else {
-                    h.message_id.rsplit(':').next().and_then(|s| s.parse::<i64>().ok()).unwrap_or(0)
+                    h.message_id
+                        .rsplit(':')
+                        .next()
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .unwrap_or(0)
                 };
-                if mid > 0 && state.db.is_message_hidden_for_user(auth.user_id, ChatId(h.chat_id), MsgId(mid)).unwrap_or(false) {
+                if mid > 0
+                    && state
+                        .db
+                        .is_message_hidden_for_user(auth.user_id, ChatId(h.chat_id), MsgId(mid))
+                        .unwrap_or(false)
+                {
                     continue;
                 }
                 let (sender_id, date_ms, media_type) = if mid > 0 {
-                    let Some(r) = state.db.get_message(ChatId(h.chat_id), MsgId(mid)).ok().flatten().filter(|r| r.deleted_at_ms.is_none()) else {
+                    let Some(r) = state
+                        .db
+                        .get_message(ChatId(h.chat_id), MsgId(mid))
+                        .ok()
+                        .flatten()
+                        .filter(|r| r.deleted_at_ms.is_none())
+                    else {
                         continue;
                     };
-                    if r.content_json.contains("\"type\":\"Encrypted\"") { continue; }
+                    if r.content_json.contains("\"type\":\"Encrypted\"") {
+                        continue;
+                    }
                     (r.sender_id.0, r.date_ms, r.media_type)
                 } else {
                     (0, 0, Some("file".to_string()))
                 };
-                if let Some(sf) = sender_filter { if sender_id != sf { continue; } }
-                if let Some(fd) = from_date_ms { if date_ms < fd { continue; } }
-                if let Some(td) = to_date_ms { if date_ms > td { continue; } }
+                if let Some(sf) = sender_filter {
+                    if sender_id != sf {
+                        continue;
+                    }
+                }
+                if let Some(fd) = from_date_ms {
+                    if date_ms < fd {
+                        continue;
+                    }
+                }
+                if let Some(td) = to_date_ms {
+                    if date_ms > td {
+                        continue;
+                    }
+                }
                 if let Some(ref mt) = media_type_filter {
-                    if media_type.as_deref().map(|s| s.to_ascii_lowercase()) != Some(mt.clone()) { continue; }
+                    if media_type.as_deref().map(|s| s.to_ascii_lowercase()) != Some(mt.clone()) {
+                        continue;
+                    }
                 }
                 hits.push(SearchHitDto {
                     chat_id: h.chat_id,
@@ -122,13 +222,22 @@ pub async fn search_unified(
                 limit * 2,
             ) {
                 for rec in rows {
-                    if hits.iter().any(|e| e.chat_id == rec.chat_id.0 && e.message_id == rec.message_id.0) {
+                    if hits
+                        .iter()
+                        .any(|e| e.chat_id == rec.chat_id.0 && e.message_id == rec.message_id.0)
+                    {
                         continue;
                     }
-                    if let Ok(item) = crate::messaging::pipeline::MessagePipeline::record_to_item(&rec) {
-                        if matches!(item.content, MessageContent::Encrypted(_)) { continue; }
+                    if let Ok(item) =
+                        crate::messaging::pipeline::MessagePipeline::record_to_item(&rec)
+                    {
+                        if matches!(item.content, MessageContent::Encrypted(_)) {
+                            continue;
+                        }
                         let text = extract_message_content_text(&item.content);
-                        if !contains_hashtag_ci(&text, &tag_lower) { continue; }
+                        if !contains_hashtag_ci(&text, &tag_lower) {
+                            continue;
+                        }
                         hits.push(SearchHitDto {
                             chat_id: rec.chat_id.0,
                             message_id: rec.message_id.0,
@@ -138,7 +247,9 @@ pub async fn search_unified(
                             text,
                             media_type: rec.media_type,
                         });
-                        if hits.len() >= limit { break; }
+                        if hits.len() >= limit {
+                            break;
+                        }
                     }
                 }
             }
@@ -155,25 +266,52 @@ pub async fn search_unified(
             ) {
                 for h in t_hits {
                     if let Ok(cid_num) = h.chat_id.parse::<i64>() {
-                        if !allowed_set.contains(&cid_num) { continue; }
+                        if !allowed_set.contains(&cid_num) {
+                            continue;
+                        }
                         let mid = if h.message_id.starts_with("file:") {
                             0
                         } else {
-                            h.message_id.rsplit(':').next().and_then(|s| s.parse::<i64>().ok()).unwrap_or(0)
+                            h.message_id
+                                .rsplit(':')
+                                .next()
+                                .and_then(|s| s.parse::<i64>().ok())
+                                .unwrap_or(0)
                         };
-                        if hits.iter().any(|existing| existing.chat_id == cid_num && existing.message_id == mid) {
+                        if hits.iter().any(|existing| {
+                            existing.chat_id == cid_num && existing.message_id == mid
+                        }) {
                             continue;
                         }
-                        if mid > 0 && state.db.is_message_hidden_for_user(auth.user_id, ChatId(cid_num), MsgId(mid)).unwrap_or(false) {
+                        if mid > 0
+                            && state
+                                .db
+                                .is_message_hidden_for_user(
+                                    auth.user_id,
+                                    ChatId(cid_num),
+                                    MsgId(mid),
+                                )
+                                .unwrap_or(false)
+                        {
                             continue;
                         }
-                        let Some(rec) = state.db.get_message(ChatId(cid_num), MsgId(mid)).ok().flatten()
+                        let Some(rec) = state
+                            .db
+                            .get_message(ChatId(cid_num), MsgId(mid))
+                            .ok()
+                            .flatten()
                             .filter(|r| r.deleted_at_ms.is_none())
-                        else { continue; };
-                        let Ok(item) = crate::messaging::pipeline::MessagePipeline::record_to_item(&rec) else {
+                        else {
                             continue;
                         };
-                        if matches!(item.content, MessageContent::Encrypted(_)) { continue; }
+                        let Ok(item) =
+                            crate::messaging::pipeline::MessagePipeline::record_to_item(&rec)
+                        else {
+                            continue;
+                        };
+                        if matches!(item.content, MessageContent::Encrypted(_)) {
+                            continue;
+                        }
                         let text = extract_message_content_text(&item.content);
                         hits.push(SearchHitDto {
                             chat_id: cid_num,
@@ -184,7 +322,9 @@ pub async fn search_unified(
                             snippet_html: h.snippet_html,
                             media_type: rec.media_type,
                         });
-                        if hits.len() >= limit { break; }
+                        if hits.len() >= limit {
+                            break;
+                        }
                     }
                 }
             }
@@ -200,8 +340,12 @@ pub async fn search_unified(
                     limit,
                 ) {
                     for rec in rows {
-                        if let Ok(item) = crate::messaging::pipeline::MessagePipeline::record_to_item(&rec) {
-                            if matches!(item.content, MessageContent::Encrypted(_)) { continue; }
+                        if let Ok(item) =
+                            crate::messaging::pipeline::MessagePipeline::record_to_item(&rec)
+                        {
+                            if matches!(item.content, MessageContent::Encrypted(_)) {
+                                continue;
+                            }
                             let text = extract_message_content_text(&item.content);
                             hits.push(SearchHitDto {
                                 chat_id: rec.chat_id.0,
@@ -222,28 +366,70 @@ pub async fn search_unified(
     // 2. Categorized chat & media/link/file filter scan over authorized chats
     if let Ok(chats) = state.db.list_user_chats(auth.user_id) {
         for c in chats {
-            if !allowed_set.contains(&c.chat_id.0) { continue; }
+            if !allowed_set.contains(&c.chat_id.0) {
+                continue;
+            }
             let members = state.db.get_chat_members(c.chat_id).unwrap_or_default();
-            let is_bot = is_welcome_bot_chat(c.chat_id) || c.chat_type == 4
-                || c.username.as_deref().map(|u| u.to_lowercase().ends_with("bot")).unwrap_or(false)
-                || (c.chat_type == 0 && members.iter().any(|&m| m != auth.user_id && state.db.get_user(m).ok().flatten().map(|u| u.is_bot).unwrap_or(false)));
-            let ctype = if is_bot { "bot" } else if c.chat_type == 0 { "private" } else if c.chat_type == 3 { "channel" } else { "group" };
-            let msgs = state.db.list_messages_with_topic_for_user(c.chat_id, None, None, 40, Some(auth.user_id)).unwrap_or_default();
-            let preview = msgs.first().and_then(|r| crate::messaging::pipeline::MessagePipeline::record_to_item(r).ok())
+            let is_bot = is_welcome_bot_chat(c.chat_id)
+                || c.chat_type == 4
+                || c.username
+                    .as_deref()
+                    .map(|u| u.to_lowercase().ends_with("bot"))
+                    .unwrap_or(false)
+                || (c.chat_type == 0
+                    && members.iter().any(|&m| {
+                        m != auth.user_id
+                            && state
+                                .db
+                                .get_user(m)
+                                .ok()
+                                .flatten()
+                                .map(|u| u.is_bot)
+                                .unwrap_or(false)
+                    }));
+            let ctype = if is_bot {
+                "bot"
+            } else if c.chat_type == 0 {
+                "private"
+            } else if c.chat_type == 3 {
+                "channel"
+            } else {
+                "group"
+            };
+            let msgs = state
+                .db
+                .list_messages_with_topic_for_user(c.chat_id, None, None, 40, Some(auth.user_id))
+                .unwrap_or_default();
+            let preview = msgs
+                .first()
+                .and_then(|r| crate::messaging::pipeline::MessagePipeline::record_to_item(r).ok())
                 .map(|i| extract_message_content_text(&i.content))
                 .unwrap_or_else(|| c.about.clone().unwrap_or_default());
 
-            if matches!(category.as_str(), "chats" | "channels" | "apps" | "bots" | "all" | "") {
+            if matches!(
+                category.as_str(),
+                "chats" | "channels" | "apps" | "bots" | "all" | ""
+            ) {
                 if is_bot {
                     for &m in &members {
-                        if m != auth.user_id { bot_chat_map.entry(m.0 as i64).or_insert(c.chat_id.0); }
+                        if m != auth.user_id {
+                            bot_chat_map.entry(m.0 as i64).or_insert(c.chat_id.0);
+                        }
                     }
                 }
-                let cat_ok = if category == "apps" || category == "bots" { is_bot } else if category == "channels" { matches!(ctype, "channel" | "group") } else { true };
+                let cat_ok = if category == "apps" || category == "bots" {
+                    is_bot
+                } else if category == "channels" {
+                    matches!(ctype, "channel" | "group")
+                } else {
+                    true
+                };
                 let q_ok = q_lower.is_empty()
                     || c.title.to_lowercase().contains(&q_lower)
                     || preview.to_lowercase().contains(&q_lower)
-                    || c.username.as_deref().is_some_and(|u| u.to_lowercase().contains(q_clean));
+                    || c.username
+                        .as_deref()
+                        .is_some_and(|u| u.to_lowercase().contains(q_clean));
                 if cat_ok && q_ok && !has_message_filters && !is_hashtag_query {
                     results.push(json!({
                         "chat_id": c.chat_id.0, "title": c.title, "subtitle": preview,
@@ -252,19 +438,48 @@ pub async fn search_unified(
                 }
             } else {
                 for r in &msgs {
-                    if let Ok(item) = crate::messaging::pipeline::MessagePipeline::record_to_item(r) {
-                        if matches!(item.content, MessageContent::Encrypted(_)) { continue; }
+                    if let Ok(item) = crate::messaging::pipeline::MessagePipeline::record_to_item(r)
+                    {
+                        if matches!(item.content, MessageContent::Encrypted(_)) {
+                            continue;
+                        }
                         let txt = extract_message_content_text(&item.content);
                         let matched = match category.as_str() {
-                            "media" | "photos" | "videos" => matches!(item.content, MessageContent::Media(_) | MessageContent::Photo { .. } | MessageContent::Video { .. }),
-                            "files" | "documents" => matches!(item.content, MessageContent::Document { .. } | MessageContent::Media(_)),
-                            "music" | "audio" => matches!(item.content, MessageContent::Audio { .. }),
-                            "voice" => matches!(item.content, MessageContent::Voice(_) | MessageContent::VideoNote(_)),
-                            "links" => matches!(item.content, MessageContent::WebPage(_)) || txt.contains("http://") || txt.contains("https://"),
+                            "media" | "photos" | "videos" => matches!(
+                                item.content,
+                                MessageContent::Media(_)
+                                    | MessageContent::Photo { .. }
+                                    | MessageContent::Video { .. }
+                            ),
+                            "files" | "documents" => matches!(
+                                item.content,
+                                MessageContent::Document { .. } | MessageContent::Media(_)
+                            ),
+                            "music" | "audio" => {
+                                matches!(item.content, MessageContent::Audio { .. })
+                            }
+                            "voice" => matches!(
+                                item.content,
+                                MessageContent::Voice(_) | MessageContent::VideoNote(_)
+                            ),
+                            "links" => {
+                                matches!(item.content, MessageContent::WebPage(_))
+                                    || txt.contains("http://")
+                                    || txt.contains("https://")
+                            }
                             _ => false,
                         };
-                        if matched && (q_lower.is_empty() || txt.to_lowercase().contains(&q_lower)) {
-                            hits.push(SearchHitDto { chat_id: c.chat_id.0, message_id: r.message_id.0, sender_id: r.sender_id.0, date_ms: r.date_ms, text: txt.clone(), snippet_html: txt.clone(), media_type: r.media_type.clone() });
+                        if matched && (q_lower.is_empty() || txt.to_lowercase().contains(&q_lower))
+                        {
+                            hits.push(SearchHitDto {
+                                chat_id: c.chat_id.0,
+                                message_id: r.message_id.0,
+                                sender_id: r.sender_id.0,
+                                date_ms: r.date_ms,
+                                text: txt.clone(),
+                                snippet_html: txt.clone(),
+                                media_type: r.media_type.clone(),
+                            });
                             results.push(json!({ "chat_id": c.chat_id.0, "message_id": r.message_id.0, "title": c.title, "subtitle": txt, "kind": category }));
                         }
                     }
@@ -282,8 +497,10 @@ pub async fn search_unified(
         if !matches!(category.as_str(), "miniapps") {
             if let Ok(bots) = state.db.list_all_bots() {
                 for bot in bots {
-                    let is_botfather = bot.bot_user_id == crate::db::miniapp_store::BOTFATHER_USER_ID as i64;
-                    let is_creator_studio = bot.bot_user_id == gpui_telegram_proto::CREATOR_STUDIO_BOT_USER_ID;
+                    let is_botfather =
+                        bot.bot_user_id == crate::db::miniapp_store::BOTFATHER_USER_ID as i64;
+                    let is_creator_studio =
+                        bot.bot_user_id == gpui_telegram_proto::CREATOR_STUDIO_BOT_USER_ID;
                     let q_ok = q_lower.is_empty()
                         || bot.username.to_lowercase().contains(q_clean)
                         || bot.display_name.to_lowercase().contains(&q_lower)
@@ -332,13 +549,23 @@ pub async fn search_unified(
         }
 
         if !matches!(category.as_str(), "bots") {
-            let installed_map: HashMap<String, (i64, bool)> = state.db
-                .list_user_installed_mini_apps(auth.user_id.0 as i64).unwrap_or_default().into_iter()
-                .map(|(app, install, _)| (app.app_id, (install.companion_chat_id, install.allow_write_access)))
+            let installed_map: HashMap<String, (i64, bool)> = state
+                .db
+                .list_user_installed_mini_apps(auth.user_id.0 as i64)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(app, install, _)| {
+                    (
+                        app.app_id,
+                        (install.companion_chat_id, install.allow_write_access),
+                    )
+                })
                 .collect();
             if let Ok(apps) = state.db.search_published_mini_apps(q_clean, None) {
                 for app in apps {
-                    let companion_cid = installed_map.get(&app.app_id).map(|(cid, _)| *cid)
+                    let companion_cid = installed_map
+                        .get(&app.app_id)
+                        .map(|(cid, _)| *cid)
                         .or_else(|| bot_chat_map.get(&app.bot_user_id).copied());
                     global_apps.push(crate::routes::bots_miniapps::miniapp_record_to_entry(
                         &state,
@@ -391,10 +618,22 @@ pub async fn search_unified(
         }
         if let Ok(pub_users) = state.db.search_public_users(q_clean, 20) {
             for u in pub_users {
-                if state.db.is_user_blocked(u.user_id, auth.user_id).unwrap_or(false)
-                    || state.db.is_user_blocked(auth.user_id, u.user_id).unwrap_or(false)
-                { continue; }
-                let profile = crate::routes::user_record_to_profile_for_viewer(&state, &u, Some(auth.user_id));
+                if state
+                    .db
+                    .is_user_blocked(u.user_id, auth.user_id)
+                    .unwrap_or(false)
+                    || state
+                        .db
+                        .is_user_blocked(auth.user_id, u.user_id)
+                        .unwrap_or(false)
+                {
+                    continue;
+                }
+                let profile = crate::routes::user_record_to_profile_for_viewer(
+                    &state,
+                    &u,
+                    Some(auth.user_id),
+                );
                 public_peers.push(json!({
                     "kind": if u.is_bot { "bot" } else { "user" },
                     "user_id": profile.user_id,
@@ -428,16 +667,26 @@ pub async fn search_unified(
             "peers": public_peers,
             "public_chats": public_chats,
         })),
-    ).into_response()
+    )
+        .into_response()
 }
 
-pub async fn chat_statistics(auth: AuthBearer, State(state): State<Arc<AppState>>, Path(chat_id): Path<i64>) -> Response {
-    let (chat, _m, is_admin) = match check_active_membership(&state, ChatId(chat_id), auth.user_id) {
+pub async fn chat_statistics(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Path(chat_id): Path<i64>,
+) -> Response {
+    let (chat, _m, is_admin) = match check_active_membership(&state, ChatId(chat_id), auth.user_id)
+    {
         Ok(c) => c,
         Err(r) => return r,
     };
     if !is_admin && chat.creator_id != auth.user_id {
-        return err_resp(StatusCode::FORBIDDEN, "forbidden", "Admin rights required to view chat statistics");
+        return err_resp(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Admin rights required to view chat statistics",
+        );
     }
     match state.db.compute_chat_statistics(ChatId(chat_id)) {
         Ok(stats) => (StatusCode::OK, Json(stats)).into_response(),
@@ -461,7 +710,11 @@ fn escape_html_text(input: &str) -> String {
 }
 
 fn render_chat_export_html(payload: &Value) -> String {
-    let title = payload.get("chat").and_then(|c| c.get("title")).and_then(|v| v.as_str()).unwrap_or("Chat Export");
+    let title = payload
+        .get("chat")
+        .and_then(|c| c.get("title"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("Chat Export");
     let escaped_title = escape_html_text(title);
     let mut html = String::with_capacity(2048);
     html.push_str("<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">");
@@ -475,11 +728,21 @@ fn render_chat_export_html(payload: &Value) -> String {
             let sender_id = m.get("sender_id").and_then(|v| v.as_u64()).unwrap_or(0);
             let date_ms = m.get("date_ms").and_then(|v| v.as_i64()).unwrap_or(0);
             let content_val = m.get("content").cloned().unwrap_or(Value::Null);
-            let body_text = serde_json::from_value::<MessageContent>(content_val.clone()).ok()
-                .map(|c| extract_message_content_text(&c)).filter(|s| !s.is_empty()).unwrap_or_else(|| {
-                    content_val.get("data")
-                        .and_then(|d| d.get("text").or_else(|| d.get("caption")).or_else(|| d.get("question")))
-                        .and_then(|v| v.as_str()).unwrap_or("").to_string()
+            let body_text = serde_json::from_value::<MessageContent>(content_val.clone())
+                .ok()
+                .map(|c| extract_message_content_text(&c))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    content_val
+                        .get("data")
+                        .and_then(|d| {
+                            d.get("text")
+                                .or_else(|| d.get("caption"))
+                                .or_else(|| d.get("question"))
+                        })
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string()
                 });
             let escaped_body = escape_html_text(&body_text);
             html.push_str(&format!(
@@ -491,7 +754,12 @@ fn render_chat_export_html(payload: &Value) -> String {
     html
 }
 
-pub async fn chat_export(auth: AuthBearer, State(state): State<Arc<AppState>>, Path(chat_id): Path<i64>, Query(q): Query<HashMap<String, String>>) -> Response {
+pub async fn chat_export(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Path(chat_id): Path<i64>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
     let (chat, _, _) = match check_active_membership(&state, ChatId(chat_id), auth.user_id) {
         Ok(c) => c,
         Err(r) => return r,
@@ -504,8 +772,15 @@ pub async fn chat_export(auth: AuthBearer, State(state): State<Arc<AppState>>, P
         );
     }
     crate::routes::enforce_ttl_expiry(&state).await;
-    let limit = q.get("limit").and_then(|s| s.parse::<u32>().ok()).unwrap_or(500).clamp(1, 5000);
-    let format = q.get("format").map(|s| s.trim().to_ascii_lowercase()).unwrap_or_else(|| "json".to_string());
+    let limit = q
+        .get("limit")
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(500)
+        .clamp(1, 5000);
+    let format = q
+        .get("format")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| "json".to_string());
     if !matches!(format.as_str(), "" | "json" | "html") {
         return err_resp(
             StatusCode::BAD_REQUEST,
@@ -513,11 +788,18 @@ pub async fn chat_export(auth: AuthBearer, State(state): State<Arc<AppState>>, P
             "Unsupported export format; supported formats are 'json' and 'html'",
         );
     }
-    match state.db.export_chat_payload_for_user(ChatId(chat_id), Some(auth.user_id), limit) {
+    match state
+        .db
+        .export_chat_payload_for_user(ChatId(chat_id), Some(auth.user_id), limit)
+    {
         Ok(payload) => {
             if format == "html" {
                 let html = render_chat_export_html(&payload);
-                (StatusCode::OK, [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")], html)
+                (
+                    StatusCode::OK,
+                    [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                    html,
+                )
                     .into_response()
             } else {
                 (StatusCode::OK, Json(payload)).into_response()
@@ -532,9 +814,18 @@ pub async fn wallet_balance(auth: AuthBearer, State(state): State<Arc<AppState>>
         Ok(b) => {
             let now_ms = chrono::Utc::now().timestamp_millis();
             let workspace_id = crate::db::billing_store::personal_workspace_id(auth.user_id);
-            let billing_summary = state.db.billing_get_summary(&workspace_id, auth.user_id, now_ms).ok();
-            let credit_balance_micros = billing_summary.as_ref().map(|s| s.credit_balance_micros).unwrap_or(0);
-            let plan_tier = billing_summary.as_ref().map(|s| s.plan_tier.as_str()).unwrap_or("free");
+            let billing_summary = state
+                .db
+                .billing_get_summary(&workspace_id, auth.user_id, now_ms)
+                .ok();
+            let credit_balance_micros = billing_summary
+                .as_ref()
+                .map(|s| s.credit_balance_micros)
+                .unwrap_or(0);
+            let plan_tier = billing_summary
+                .as_ref()
+                .map(|s| s.plan_tier.as_str())
+                .unwrap_or("free");
             (
                 StatusCode::OK,
                 Json(json!({
@@ -548,7 +839,8 @@ pub async fn wallet_balance(auth: AuthBearer, State(state): State<Arc<AppState>>
                     "ton_nano": b.ton_nano,
                     "updated_at_ms": b.updated_at_ms,
                 })),
-            ).into_response()
+            )
+                .into_response()
         }
         Err(e) => map_telegram_err(e),
     }
@@ -562,7 +854,10 @@ pub async fn wallet_transactions(auth: AuthBearer, State(state): State<Arc<AppSt
 }
 
 enum ReceiptTopupOutcome {
-    Credited(gpui_telegram_proto::contracts::WalletBalanceDto, gpui_telegram_proto::contracts::WalletTransactionDto),
+    Credited(
+        gpui_telegram_proto::contracts::WalletBalanceDto,
+        gpui_telegram_proto::contracts::WalletTransactionDto,
+    ),
     AlreadyClaimed,
     Forbidden(String),
 }
@@ -570,12 +865,22 @@ enum ReceiptTopupOutcome {
 /// Derives the authoritative star top-up entitlement for a PAID order record.
 /// Rejects membership-only plans (`monthly`, `quarterly`, `yearly`, `go`, `go_plus`, `go_team`, etc.)
 /// so a subscription receipt can never be double-dipped to mint wallet stars.
-fn derive_authoritative_order_stars(plan: &str, amount_str: &str) -> std::result::Result<i64, String> {
+fn derive_authoritative_order_stars(
+    plan: &str,
+    amount_str: &str,
+) -> std::result::Result<i64, String> {
     let plan_norm = plan.trim().to_ascii_lowercase();
-    if let Some(rest) = plan_norm.strip_prefix("stars:").or_else(|| plan_norm.strip_prefix("stars_"))
-        .or_else(|| plan_norm.strip_prefix("wallet_stars:")).or_else(|| plan_norm.strip_prefix("wallet_stars_"))
+    if let Some(rest) = plan_norm
+        .strip_prefix("stars:")
+        .or_else(|| plan_norm.strip_prefix("stars_"))
+        .or_else(|| plan_norm.strip_prefix("wallet_stars:"))
+        .or_else(|| plan_norm.strip_prefix("wallet_stars_"))
     {
-        let parsed = rest.trim().parse::<i64>().ok().filter(|&v| v > 0)
+        let parsed = rest
+            .trim()
+            .parse::<i64>()
+            .ok()
+            .filter(|&v| v > 0)
             .ok_or_else(|| format!("Invalid star top-up order plan `{plan}`"))?;
         return Ok(parsed);
     }
@@ -584,26 +889,47 @@ fn derive_authoritative_order_stars(plan: &str, amount_str: &str) -> std::result
         "stars" | "wallet_topup" | "wallet" | "credits_topup"
     ) || plan_norm.starts_with("stars_")
         || plan_norm.starts_with("wallet_topup");
-    if !is_wallet_topup_plan { return Err(format!("Order plan `{plan}` is not eligible for wallet star top-up")); }
+    if !is_wallet_topup_plan {
+        return Err(format!(
+            "Order plan `{plan}` is not eligible for wallet star top-up"
+        ));
+    }
     // Deterministic conversion: 100 stars per 1.00 currency unit (1 star per cent).
     let trimmed = amount_str.trim();
     if trimmed.is_empty() || trimmed.starts_with('-') {
         return Err("Invalid order amount for wallet star top-up".to_string());
     }
-    let (whole_s, frac_s) = match trimmed.split_once('.') { Some((w, f)) => (w, f), None => (trimmed, ""), };
+    let (whole_s, frac_s) = match trimmed.split_once('.') {
+        Some((w, f)) => (w, f),
+        None => (trimmed, ""),
+    };
     if whole_s.is_empty()
         || !whole_s.bytes().all(|b| b.is_ascii_digit())
         || !frac_s.bytes().all(|b| b.is_ascii_digit())
         || frac_s.len() > 2
-    { return Err("Malformed decimal order amount for wallet star top-up".to_string()); }
-    let whole = whole_s.parse::<i64>().map_err(|_| "Order amount overflow".to_string())?;
+    {
+        return Err("Malformed decimal order amount for wallet star top-up".to_string());
+    }
+    let whole = whole_s
+        .parse::<i64>()
+        .map_err(|_| "Order amount overflow".to_string())?;
     let frac = match frac_s.len() {
         0 => 0i64,
-        1 => frac_s.parse::<i64>().map_err(|_| "Order amount overflow".to_string())? * 10,
-        2 => frac_s.parse::<i64>().map_err(|_| "Order amount overflow".to_string())?,
+        1 => {
+            frac_s
+                .parse::<i64>()
+                .map_err(|_| "Order amount overflow".to_string())?
+                * 10
+        }
+        2 => frac_s
+            .parse::<i64>()
+            .map_err(|_| "Order amount overflow".to_string())?,
         _ => return Err("Malformed decimal order amount".to_string()),
     };
-    let cents = whole.checked_mul(100).and_then(|v| v.checked_add(frac)).filter(|&v| v > 0)
+    let cents = whole
+        .checked_mul(100)
+        .and_then(|v| v.checked_add(frac))
+        .filter(|&v| v > 0)
         .ok_or_else(|| "Order amount must be positive".to_string())?;
     Ok(cents)
 }
@@ -617,7 +943,7 @@ fn claim_verified_receipt_wallet_topup(
 ) -> gpui_telegram_core::error::Result<ReceiptTopupOutcome> {
     use gpui_telegram_core::error::TelegramError;
     use gpui_telegram_proto::contracts::{WalletBalanceDto, WalletTransactionDto};
-    use rusqlite::{params, OptionalExtension};
+    use rusqlite::{OptionalExtension, params};
 
     let now_ms = chrono::Utc::now().timestamp_millis();
     db.pool().with_transaction(|tx| {
@@ -703,11 +1029,31 @@ fn claim_verified_receipt_wallet_topup(
     })
 }
 
-pub async fn wallet_topup(auth: AuthBearer, State(state): State<Arc<AppState>>, body: Bytes) -> Response {
-    let payload = match parse_json_object(&body) { Ok(v) => v, Err(r) => return r };
-    let amount = payload.get("amount_stars").or_else(|| payload.get("amount")).and_then(|v| v.as_i64()).unwrap_or(0);
-    if amount <= 0 { return err_resp(StatusCode::BAD_REQUEST, "invalid_amount", "Top-up amount must be positive",); }
-    let desc = payload.get("description").and_then(|v| v.as_str()).unwrap_or("Fabushi Credits Top-up");
+pub async fn wallet_topup(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    body: Bytes,
+) -> Response {
+    let payload = match parse_json_object(&body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let amount = payload
+        .get("amount_stars")
+        .or_else(|| payload.get("amount"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    if amount <= 0 {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid_amount",
+            "Top-up amount must be positive",
+        );
+    }
+    let desc = payload
+        .get("description")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Fabushi Credits Top-up");
 
     if crate::routes::hermes::caller_is_admin(&state, auth.user_id) {
         return match state.db.topup_wallet_stars(auth.user_id, amount, desc) {
@@ -722,13 +1068,20 @@ pub async fn wallet_topup(auth: AuthBearer, State(state): State<Arc<AppState>>, 
                     "balance": balance,
                     "transaction": tx
                 })),
-            ).into_response(),
+            )
+                .into_response(),
             Err(e) => map_telegram_err(e),
         };
     }
 
-    let receipt_ref = payload.get("order_id").or_else(|| payload.get("orderId")).or_else(|| payload.get("receipt_id"))
-        .or_else(|| payload.get("receiptId")).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+    let receipt_ref = payload
+        .get("order_id")
+        .or_else(|| payload.get("orderId"))
+        .or_else(|| payload.get("receipt_id"))
+        .or_else(|| payload.get("receiptId"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
     let Some(receipt_ref) = receipt_ref else {
         return err_resp(
@@ -750,7 +1103,8 @@ pub async fn wallet_topup(auth: AuthBearer, State(state): State<Arc<AppState>>, 
                 "balance": balance,
                 "transaction": tx
             })),
-        ).into_response(),
+        )
+            .into_response(),
         Ok(ReceiptTopupOutcome::AlreadyClaimed) => err_resp(
             StatusCode::CONFLICT,
             "receipt_already_claimed",
@@ -765,7 +1119,11 @@ pub async fn wallet_topup(auth: AuthBearer, State(state): State<Arc<AppState>>, 
     }
 }
 
-pub async fn wallet_send_stars(auth: AuthBearer, State(state): State<Arc<AppState>>, Json(req): Json<StarGiftRequest>) -> Response {
+pub async fn wallet_send_stars(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<StarGiftRequest>,
+) -> Response {
     if !crate::routes::privacy::evaluate_privacy_rule(
         &state.db,
         UserId(req.to_user_id),
@@ -778,8 +1136,16 @@ pub async fn wallet_send_stars(auth: AuthBearer, State(state): State<Arc<AppStat
             "Recipient's privacy settings forbid receiving gifts from this user",
         );
     }
-    let desc = req.message.as_deref().unwrap_or(req.gift_id.as_deref().unwrap_or("Fabushi Credits Gift"));
-    match state.db.transfer_wallet_stars(auth.user_id, UserId(req.to_user_id), req.amount_stars, desc) {
+    let desc = req
+        .message
+        .as_deref()
+        .unwrap_or(req.gift_id.as_deref().unwrap_or("Fabushi Credits Gift"));
+    match state.db.transfer_wallet_stars(
+        auth.user_id,
+        UserId(req.to_user_id),
+        req.amount_stars,
+        desc,
+    ) {
         Ok((balance, tx)) => (
             StatusCode::OK,
             Json(json!({
@@ -791,20 +1157,33 @@ pub async fn wallet_send_stars(auth: AuthBearer, State(state): State<Arc<AppStat
                 "balance": balance,
                 "transaction": tx
             })),
-        ).into_response(),
+        )
+            .into_response(),
         Err(e) => map_telegram_err(e),
     }
 }
 
-pub async fn wallet_withdraw(auth: AuthBearer, State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+pub async fn wallet_withdraw(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    body: Bytes,
+) -> Response {
     let payload = if body.is_empty() {
         json!({})
     } else {
-        match parse_json_object(&body) { Ok(v) => v, Err(r) => return r, }
+        match parse_json_object(&body) {
+            Ok(v) => v,
+            Err(r) => return r,
+        }
     };
-    let amount_stars = payload.get("amount_stars").or_else(|| payload.get("amount")).and_then(|v| v.as_i64());
+    let amount_stars = payload
+        .get("amount_stars")
+        .or_else(|| payload.get("amount"))
+        .and_then(|v| v.as_i64());
     let address = payload.get("address").and_then(|v| v.as_str());
-    match state.db.withdraw_wallet_stars(auth.user_id, amount_stars, address)
+    match state
+        .db
+        .withdraw_wallet_stars(auth.user_id, amount_stars, address)
     {
         Ok((balance, tx)) => (
             StatusCode::OK,
@@ -817,7 +1196,8 @@ pub async fn wallet_withdraw(auth: AuthBearer, State(state): State<Arc<AppState>
                 "balance": balance,
                 "transaction": tx,
             })),
-        ).into_response(),
+        )
+            .into_response(),
         Err(e) => map_telegram_err(e),
     }
 }
@@ -834,7 +1214,9 @@ mod wallet_topup_security_tests {
 
     #[tokio::test]
     async fn test_wallet_topup_requires_verified_receipt_or_admin_and_is_idempotent() {
-        let dir = tempfile::Builder::new().prefix("gpui_wallet_sec_").tempdir()
+        let dir = tempfile::Builder::new()
+            .prefix("gpui_wallet_sec_")
+            .tempdir()
             .expect("tempdir");
         let mut cfg = ServerConfig::default();
         cfg.database_url = format!("sqlite://{}", dir.path().join("wallet.db").display());
@@ -842,16 +1224,24 @@ mod wallet_topup_security_tests {
         std::fs::create_dir_all(&cfg.media_storage_path).unwrap();
 
         let state = Arc::new(AppState::try_new(cfg).expect("AppState::try_new"));
-        let (alice, _sa, tok_alice) = state.session_manager
-            .register("wallet_alice", "StrongPass#2026", "Alice", None, "dev-a").expect("register alice");
-        let (_bob, _sb, tok_bob) = state.session_manager
-            .register("wallet_bob", "StrongPass#2026", "Bob", None, "dev-b").expect("register bob");
-        let (admin, _sadm, tok_admin) = state.session_manager
-            .register("wallet_admin", "StrongPass#2026", "Admin", None, "dev-adm").expect("register admin");
+        let (alice, _sa, tok_alice) = state
+            .session_manager
+            .register("wallet_alice", "StrongPass#2026", "Alice", None, "dev-a")
+            .expect("register alice");
+        let (_bob, _sb, tok_bob) = state
+            .session_manager
+            .register("wallet_bob", "StrongPass#2026", "Bob", None, "dev-b")
+            .expect("register bob");
+        let (admin, _sadm, tok_admin) = state
+            .session_manager
+            .register("wallet_admin", "StrongPass#2026", "Admin", None, "dev-adm")
+            .expect("register admin");
 
         // Persist admin user in SQLite users table with is_support = true (session_manager.register is in-memory)
         let setup_now_ms = chrono::Utc::now().timestamp_millis();
-        state.db.create_user(&crate::db::schema::UserRecord {
+        state
+            .db
+            .create_user(&crate::db::schema::UserRecord {
                 user_id: admin.user_id,
                 username: Some("wallet_admin".into()),
                 phone: None,
@@ -868,32 +1258,56 @@ mod wallet_topup_security_tests {
                 account_generation: 1,
                 created_at_ms: setup_now_ms,
                 updated_at_ms: setup_now_ms,
-            }).expect("create admin user in sqlite");
+            })
+            .expect("create admin user in sqlite");
 
         let app = build_router_with_state(state.clone());
 
         // 1. Non-positive amount MUST return 400
-        let resp = app.clone().oneshot(
-                Request::builder().method("POST").uri("/api/v1/wallet/topup")
-                    .header("authorization", format!("Bearer {tok_alice}")).header("content-type", "application/json")
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/wallet/topup")
+                    .header("authorization", format!("Bearer {tok_alice}"))
+                    .header("content-type", "application/json")
                     .body(Body::from(r#"{"amount_stars": 0}"#))
                     .unwrap(),
-            ).await.unwrap();
+            )
+            .await
+            .unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
         // 2. Unverified non-admin caller without receipt MUST return 403
-        let resp = app.clone().oneshot(
-                Request::builder().method("POST").uri("/api/v1/wallet/topup")
-                    .header("authorization", format!("Bearer {tok_alice}")).header("content-type", "application/json")
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/wallet/topup")
+                    .header("authorization", format!("Bearer {tok_alice}"))
+                    .header("content-type", "application/json")
                     .body(Body::from(r#"{"amount_stars": 500}"#))
                     .unwrap(),
-            ).await.unwrap();
+            )
+            .await
+            .unwrap();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-        assert_eq!(state.db.get_wallet_balance(alice.user_id).unwrap().stars_balance, 0);
+        assert_eq!(
+            state
+                .db
+                .get_wallet_balance(alice.user_id)
+                .unwrap()
+                .stars_balance,
+            0
+        );
 
         // 3. PENDING (unpaid) order MUST return 403
         let now_ms = chrono::Utc::now().timestamp_millis();
-        state.db.create_order(&OrderRecord {
+        state
+            .db
+            .create_order(&OrderRecord {
                 order_id: "WALLET_ORD_PENDING".into(),
                 user_id: alice.user_id,
                 username: "wallet_alice".into(),
@@ -905,17 +1319,29 @@ mod wallet_topup_security_tests {
                 platform: "app".into(),
                 created_at_ms: now_ms,
                 updated_at_ms: now_ms,
-            }).unwrap();
-        let resp = app.clone().oneshot(
-                Request::builder().method("POST").uri("/api/v1/wallet/topup")
-                    .header("authorization", format!("Bearer {tok_alice}")).header("content-type", "application/json")
-                    .body(Body::from(r#"{"amount_stars": 500, "order_id": "WALLET_ORD_PENDING"}"#))
+            })
+            .unwrap();
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/wallet/topup")
+                    .header("authorization", format!("Bearer {tok_alice}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"amount_stars": 500, "order_id": "WALLET_ORD_PENDING"}"#,
+                    ))
                     .unwrap(),
-            ).await.unwrap();
+            )
+            .await
+            .unwrap();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
         // 4a. Membership-only PAID order MUST be rejected (cannot double-dip membership as stars)
-        state.db.create_order(&OrderRecord {
+        state
+            .db
+            .create_order(&OrderRecord {
                 order_id: "WALLET_ORD_MEMBERSHIP".into(),
                 user_id: alice.user_id,
                 username: "wallet_alice".into(),
@@ -927,19 +1353,41 @@ mod wallet_topup_security_tests {
                 platform: "app".into(),
                 created_at_ms: now_ms,
                 updated_at_ms: now_ms,
-            }).unwrap();
-        state.db.fulfill_order_membership("WALLET_ORD_MEMBERSHIP", Some("TRADE_MEM_1")).unwrap();
-        let resp = app.clone().oneshot(
-                Request::builder().method("POST").uri("/api/v1/wallet/topup")
-                    .header("authorization", format!("Bearer {tok_alice}")).header("content-type", "application/json")
-                    .body(Body::from(r#"{"amount_stars": 500, "order_id": "WALLET_ORD_MEMBERSHIP"}"#))
+            })
+            .unwrap();
+        state
+            .db
+            .fulfill_order_membership("WALLET_ORD_MEMBERSHIP", Some("TRADE_MEM_1"))
+            .unwrap();
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/wallet/topup")
+                    .header("authorization", format!("Bearer {tok_alice}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"amount_stars": 500, "order_id": "WALLET_ORD_MEMBERSHIP"}"#,
+                    ))
                     .unwrap(),
-            ).await.unwrap();
+            )
+            .await
+            .unwrap();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-        assert_eq!(state.db.get_wallet_balance(alice.user_id).unwrap().stars_balance, 0);
+        assert_eq!(
+            state
+                .db
+                .get_wallet_balance(alice.user_id)
+                .unwrap()
+                .stars_balance,
+            0
+        );
 
         // 4b. Verified PAID star top-up order with payment_receipts row:
-        state.db.create_order(&OrderRecord {
+        state
+            .db
+            .create_order(&OrderRecord {
                 order_id: "WALLET_ORD_PAID".into(),
                 user_id: alice.user_id,
                 username: "wallet_alice".into(),
@@ -951,56 +1399,133 @@ mod wallet_topup_security_tests {
                 platform: "app".into(),
                 created_at_ms: now_ms,
                 updated_at_ms: now_ms,
-            }).unwrap();
-        state.db.fulfill_order_membership("WALLET_ORD_PAID", Some("TRADE_WALLET_1")).unwrap();
+            })
+            .unwrap();
+        state
+            .db
+            .fulfill_order_membership("WALLET_ORD_PAID", Some("TRADE_WALLET_1"))
+            .unwrap();
 
         // Inflated amount_stars MUST be rejected (prevents unlimited star minting)
-        let resp = app.clone().oneshot(
-                Request::builder().method("POST").uri("/api/v1/wallet/topup")
-                    .header("authorization", format!("Bearer {tok_alice}")).header("content-type", "application/json")
-                    .body(Body::from(r#"{"amount_stars": 999999, "order_id": "WALLET_ORD_PAID"}"#))
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/wallet/topup")
+                    .header("authorization", format!("Bearer {tok_alice}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"amount_stars": 999999, "order_id": "WALLET_ORD_PAID"}"#,
+                    ))
                     .unwrap(),
-            ).await.unwrap();
+            )
+            .await
+            .unwrap();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-        assert_eq!(state.db.get_wallet_balance(alice.user_id).unwrap().stars_balance, 0);
+        assert_eq!(
+            state
+                .db
+                .get_wallet_balance(alice.user_id)
+                .unwrap()
+                .stars_balance,
+            0
+        );
 
         // Bob cannot claim Alice's paid receipt -> 403
-        let resp = app.clone().oneshot(
-                Request::builder().method("POST").uri("/api/v1/wallet/topup")
-                    .header("authorization", format!("Bearer {tok_bob}")).header("content-type", "application/json")
-                    .body(Body::from(r#"{"amount_stars": 500, "order_id": "WALLET_ORD_PAID"}"#))
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/wallet/topup")
+                    .header("authorization", format!("Bearer {tok_bob}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"amount_stars": 500, "order_id": "WALLET_ORD_PAID"}"#,
+                    ))
                     .unwrap(),
-            ).await.unwrap();
+            )
+            .await
+            .unwrap();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
         // Alice claims her verified paid receipt with exact matching amount -> 200 OK
-        let resp = app.clone().oneshot(
-                Request::builder().method("POST").uri("/api/v1/wallet/topup")
-                    .header("authorization", format!("Bearer {tok_alice}")).header("content-type", "application/json")
-                    .body(Body::from(r#"{"amount_stars": 500, "order_id": "WALLET_ORD_PAID"}"#))
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/wallet/topup")
+                    .header("authorization", format!("Bearer {tok_alice}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"amount_stars": 500, "order_id": "WALLET_ORD_PAID"}"#,
+                    ))
                     .unwrap(),
-            ).await.unwrap();
+            )
+            .await
+            .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(state.db.get_wallet_balance(alice.user_id).unwrap().stars_balance, 500);
+        assert_eq!(
+            state
+                .db
+                .get_wallet_balance(alice.user_id)
+                .unwrap()
+                .stars_balance,
+            500
+        );
 
         // Second claim with same order_id OR its provider_trade_no MUST fail with 409 Conflict (no double-spend)
-        let resp = app.clone().oneshot(
-                Request::builder().method("POST").uri("/api/v1/wallet/topup")
-                    .header("authorization", format!("Bearer {tok_alice}")).header("content-type", "application/json")
-                    .body(Body::from(r#"{"amount_stars": 500, "receipt_id": "TRADE_WALLET_1"}"#))
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/wallet/topup")
+                    .header("authorization", format!("Bearer {tok_alice}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"amount_stars": 500, "receipt_id": "TRADE_WALLET_1"}"#,
+                    ))
                     .unwrap(),
-            ).await.unwrap();
+            )
+            .await
+            .unwrap();
         assert_eq!(resp.status(), StatusCode::CONFLICT);
-        assert_eq!(state.db.get_wallet_balance(alice.user_id).unwrap().stars_balance, 500);
+        assert_eq!(
+            state
+                .db
+                .get_wallet_balance(alice.user_id)
+                .unwrap()
+                .stars_balance,
+            500
+        );
 
         // 5. Admin caller is permitted to top up directly -> 200 OK
-        let resp = app.clone().oneshot(
-                Request::builder().method("POST").uri("/api/v1/wallet/topup")
-                    .header("authorization", format!("Bearer {tok_admin}")).header("content-type", "application/json")
-                    .body(Body::from(r#"{"amount_stars": 250, "description": "Admin grant"}"#))
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/wallet/topup")
+                    .header("authorization", format!("Bearer {tok_admin}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"amount_stars": 250, "description": "Admin grant"}"#,
+                    ))
                     .unwrap(),
-            ).await.unwrap();
+            )
+            .await
+            .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(state.db.get_wallet_balance(admin.user_id).unwrap().stars_balance, 250);
+        assert_eq!(
+            state
+                .db
+                .get_wallet_balance(admin.user_id)
+                .unwrap()
+                .stars_balance,
+            250
+        );
     }
 }

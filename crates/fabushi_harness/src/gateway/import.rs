@@ -1,4 +1,4 @@
-use crate::gateway::presets::{find_preset, resolve_preset_endpoints, ProtocolKind};
+use crate::gateway::presets::{ProtocolKind, find_preset, resolve_preset_endpoints};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use thiserror::Error;
@@ -37,7 +37,9 @@ pub struct ImportedProviderSpec {
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ImportError {
-    #[error("Unsupported import link scheme or host (expected magpie://import?... or https://usemagpie.ai/import?...)")]
+    #[error(
+        "Unsupported import link scheme or host (expected magpie://import?... or https://usemagpie.ai/import?...)"
+    )]
     UnsupportedLink,
     #[error("Unknown preset '{0}'")]
     UnknownPreset(String),
@@ -62,7 +64,9 @@ fn decode_percent_query(raw: &str) -> String {
                 i += 1;
             }
             b'%' if i + 2 < raw_bytes.len() => {
-                if let (Some(hi), Some(lo)) = (hex_nibble(raw_bytes[i + 1]), hex_nibble(raw_bytes[i + 2])) {
+                if let (Some(hi), Some(lo)) =
+                    (hex_nibble(raw_bytes[i + 1]), hex_nibble(raw_bytes[i + 2]))
+                {
                     bytes.push((hi << 4) | lo);
                     i += 3;
                 } else {
@@ -156,7 +160,13 @@ pub fn parse_magpie_import_link(link: &str) -> Result<ImportedProviderSpec, Impo
     };
 
     let params = parse_query_params(query);
-    let get = |k: &str| params.get(k).map(String::as_str).map(str::trim).filter(|s| !s.is_empty());
+    let get = |k: &str| {
+        params
+            .get(k)
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
 
     let explicit_models: Vec<String> = get("models")
         .map(|raw| {
@@ -175,10 +185,10 @@ pub fn parse_magpie_import_link(link: &str) -> Result<ImportedProviderSpec, Impo
             .ok_or_else(|| ImportError::UnknownPreset(preset_raw.to_string()))?;
         let region_arg = get("region");
         if let Some(r) = region_arg {
-            let valid_region = preset
-                .regions
-                .iter()
-                .any(|reg| reg.id.eq_ignore_ascii_case(r) || (preset.id == "tencent-cloud" && r.eq_ignore_ascii_case("enterprise")));
+            let valid_region = preset.regions.iter().any(|reg| {
+                reg.id.eq_ignore_ascii_case(r)
+                    || (preset.id == "tencent-cloud" && r.eq_ignore_ascii_case("enterprise"))
+            });
             if !valid_region {
                 return Err(ImportError::UnknownRegion {
                     preset: preset.id.clone(),
@@ -222,7 +232,9 @@ pub fn parse_magpie_import_link(link: &str) -> Result<ImportedProviderSpec, Impo
             gemini_url: preset.gemini_url.clone(),
             default_model,
             models,
-            catalog: get("catalog").map(ToString::to_string).or_else(|| preset.catalog.clone()),
+            catalog: get("catalog")
+                .map(ToString::to_string)
+                .or_else(|| preset.catalog.clone()),
             website: get("website").map(ToString::to_string).or(resolved.website),
             keys_url: get("keys").map(ToString::to_string).or(resolved.keys_url),
         });
@@ -436,8 +448,12 @@ fn parse_dotenv_lines(raw: &str) -> BTreeMap<String, String> {
             continue;
         }
         let val_trimmed = v.trim();
-        let val = if (val_trimmed.starts_with('"') && val_trimmed.ends_with('"') && val_trimmed.len() >= 2)
-            || (val_trimmed.starts_with('\'') && val_trimmed.ends_with('\'') && val_trimmed.len() >= 2)
+        let val = if (val_trimmed.starts_with('"')
+            && val_trimmed.ends_with('"')
+            && val_trimmed.len() >= 2)
+            || (val_trimmed.starts_with('\'')
+                && val_trimmed.ends_with('\'')
+                && val_trimmed.len() >= 2)
         {
             val_trimmed[1..val_trimmed.len() - 1].to_string()
         } else {
@@ -465,12 +481,7 @@ pub fn parse_dotenv_providers(raw: &str) -> Vec<ImportedProviderSpec> {
     let vars = parse_dotenv_lines(raw);
     let mut out = Vec::new();
     for mapping in ENV_VENDOR_MAPPINGS {
-        let Some(api_key) = mapping
-            .key_vars
-            .iter()
-            .find_map(|k| vars.get(*k))
-            .cloned()
-        else {
+        let Some(api_key) = mapping.key_vars.iter().find_map(|k| vars.get(*k)).cloned() else {
             continue;
         };
         let Some(preset) = find_preset(mapping.preset_id) else {

@@ -293,17 +293,12 @@ impl Render for WindowSectionCommon {
                     .font_weight(FontWeight::BOLD)
                     .text_sm()
                     .text_color(rgb(0xFFFFFF))
-                    .child("Section Container")
+                    .child("Section Container"),
             )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(0x82868A))
-                    .child(format!(
-                        "Transition: {}, Last Action: {:?}",
-                        if is_trans { "Active" } else { "Idle" },
-                        self.last_action_result
-                    ))
-            )
+            .child(div().text_xs().text_color(rgb(0x82868A)).child(format!(
+                "Transition: {}, Last Action: {:?}",
+                if is_trans { "Active" } else { "Idle" },
+                self.last_action_result
+            )))
     }
 }

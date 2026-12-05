@@ -4,25 +4,25 @@
 //! plus extended, cloud external, and local runtime integrations.
 
 use crate::gateway::oauth::dpop::{
-    execute_dpop_request_with_retry, extract_dpop_error_code, DpopError, DpopHttpResponse,
-    DpopKeyPair, DpopRetryResult, DPOP_HEADER_NAME, DPOP_NONCE_HEADER_NAME,
+    DPOP_HEADER_NAME, DPOP_NONCE_HEADER_NAME, DpopError, DpopHttpResponse, DpopKeyPair,
+    DpopRetryResult, execute_dpop_request_with_retry, extract_dpop_error_code,
 };
 use crate::gateway::oauth::drivers_extended::{
-    cloud_and_local_builtin_integrations, default_revoke_endpoint_for_integration,
-    extended_builtin_integrations, GITLAB_DEFAULT_INSTANCE_URL, OPENROUTER_AUTH_URL,
-    POE_AUTHORIZE_URL, XAI_DEVICE_CODE_URL, XAI_TOKEN_URL,
+    GITLAB_DEFAULT_INSTANCE_URL, OPENROUTER_AUTH_URL, POE_AUTHORIZE_URL, XAI_DEVICE_CODE_URL,
+    XAI_TOKEN_URL, cloud_and_local_builtin_integrations, default_revoke_endpoint_for_integration,
+    extended_builtin_integrations,
 };
 use crate::gateway::oauth::flows::{
-    start_loopback_listener, ConnectMethod, ConnectMethodKind, FormField, FormFieldType,
-    FormOption, FormPredicate, IntegrationInfo, LoopbackBindOptions, LoopbackServerHandle,
-    OAuthMode, PkceChallenge,
+    ConnectMethod, ConnectMethodKind, FormField, FormFieldType, FormOption, FormPredicate,
+    IntegrationInfo, LoopbackBindOptions, LoopbackServerHandle, OAuthMode, PkceChallenge,
+    start_loopback_listener,
 };
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use parking_lot::RwLock;
-use ring::signature::{RsaPublicKeyComponents, RSA_PKCS1_2048_8192_SHA256};
+use ring::signature::{RSA_PKCS1_2048_8192_SHA256, RsaPublicKeyComponents};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
@@ -78,7 +78,9 @@ pub enum DriverError {
     IdTokenInvalid(String),
     #[error("ChatGPT reconnect client_id mismatch: expected '{expected}', got '{actual}'")]
     ReconnectClientMismatch { expected: String, actual: String },
-    #[error("GitHub Copilot chat is not enabled for this account (can_signup_for_limited={can_signup_for_limited}): {message}")]
+    #[error(
+        "GitHub Copilot chat is not enabled for this account (can_signup_for_limited={can_signup_for_limited}): {message}"
+    )]
     CopilotNotEntitled {
         can_signup_for_limited: bool,
         message: String,
@@ -514,7 +516,9 @@ pub fn driver_for_integration(id: &str) -> Option<ProviderDriverDescriptor> {
             aliases: vec!["fabushi-cloud".to_string()],
             default_authorize_url: None,
             default_token_url: Some("https://connect.ombhrum.com/auth/device/token".to_string()),
-            default_device_code_url: Some("https://connect.ombhrum.com/auth/device/code".to_string()),
+            default_device_code_url: Some(
+                "https://connect.ombhrum.com/auth/device/code".to_string(),
+            ),
             default_revoke_url: None,
             default_client_id: Some(FABUSHI_CLI_CLIENT_ID.to_string()),
             uses_dpop: false,
@@ -526,7 +530,9 @@ pub fn driver_for_integration(id: &str) -> Option<ProviderDriverDescriptor> {
             aliases: vec!["opencode-console".to_string()],
             default_authorize_url: None,
             default_token_url: Some(format!("{OPENCODE_CONSOLE_DEFAULT_URL}/auth/device/token")),
-            default_device_code_url: Some(format!("{OPENCODE_CONSOLE_DEFAULT_URL}/auth/device/code")),
+            default_device_code_url: Some(format!(
+                "{OPENCODE_CONSOLE_DEFAULT_URL}/auth/device/code"
+            )),
             default_revoke_url: None,
             default_client_id: Some(OPENCODE_CLI_CLIENT_ID.to_string()),
             uses_dpop: false,
@@ -552,7 +558,9 @@ pub fn driver_for_integration(id: &str) -> Option<ProviderDriverDescriptor> {
             default_token_url: Some(CHATGPT_TOKEN_URL.to_string()),
             default_device_code_url: Some(CODEX_DEVICE_USERCODE_URL.to_string()),
             default_revoke_url: Some(CHATGPT_REVOKE_URL.to_string()),
-            default_client_id: Some(crate::gateway::subscriptions::DEFAULT_CODEX_CLIENT_ID.to_string()),
+            default_client_id: Some(
+                crate::gateway::subscriptions::DEFAULT_CODEX_CLIENT_ID.to_string(),
+            ),
             uses_dpop: false,
             supports_paste_fallback: true,
             rotating_refresh_retention: true,
@@ -690,7 +698,6 @@ fn default_device_expires_in() -> u64 {
 fn default_device_interval() -> u64 {
     5
 }
-
 
 mod part_2;
 pub use part_2::*;

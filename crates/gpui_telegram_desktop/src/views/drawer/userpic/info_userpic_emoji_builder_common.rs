@@ -2,7 +2,6 @@
 //! Upstream: Telegram/SourceFiles/info/userpic/info_userpic_emoji_builder_common.cpp
 //! Subsystem: info | Feature ID: TCG-N34 | Disposition: gpui_ui_1to1
 
-
 use gpui::*;
 
 pub const K_GRADIENT_ROTATION_DEGREES: i32 = 45;
@@ -107,10 +106,11 @@ impl InfoUserpicEmojiBuilderCommonUserpic {
 
 impl Render for InfoUserpicEmojiBuilderCommonUserpic {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_row()
-            .gap(px(8.0))
-            .child(div().text_xs().text_color(rgb(0x707579)).child(format!("Gradient Angle: {}°", self.default_rotation)))
+        div().flex().flex_row().gap(px(8.0)).child(
+            div()
+                .text_xs()
+                .text_color(rgb(0x707579))
+                .child(format!("Gradient Angle: {}°", self.default_rotation)),
+        )
     }
 }

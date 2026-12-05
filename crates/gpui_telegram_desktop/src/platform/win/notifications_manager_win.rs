@@ -84,7 +84,14 @@ impl NotificationsManagerWinWin {
         xml
     }
 
-    pub fn post_toast(&mut self, notification_id: u64, title: &str, message: &str, peer_id: u64, topic_id: Option<u64>) {
+    pub fn post_toast(
+        &mut self,
+        notification_id: u64,
+        title: &str,
+        message: &str,
+        peer_id: u64,
+        topic_id: Option<u64>,
+    ) {
         self.active_toasts.push(WinToastData {
             notification_id,
             title: title.into(),
@@ -116,19 +123,19 @@ impl Render for NotificationsManagerWinWin {
                 div()
                     .text_size(px(12.0))
                     .font_weight(FontWeight::BOLD)
-                    .child(format!("Action Center Toasts (Active: {}, Activated: {})", self.active_toasts.len(), self.activated_count)),
+                    .child(format!(
+                        "Action Center Toasts (Active: {}, Activated: {})",
+                        self.active_toasts.len(),
+                        self.activated_count
+                    )),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .children(self.active_toasts.iter().take(3).map(|t| {
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(rgb(0x424242))
-                            .child(format!("• {}: {}", t.title, t.message))
-                    })),
-            )
+            .child(div().flex().flex_col().gap(px(2.0)).children(
+                self.active_toasts.iter().take(3).map(|t| {
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(rgb(0x424242))
+                        .child(format!("• {}: {}", t.title, t.message))
+                }),
+            ))
     }
 }

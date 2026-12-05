@@ -12,12 +12,12 @@ use crate::i18n::tr_str;
 use crate::views::app_shell::shell_truth::ClientCallFence;
 use crate::views::boxes::edit_privacy_box::PrivacyRuleOption;
 use crate::views::nav_rail::NavFolderItem;
+use crate::views::settings::sections::SettingsVaultAction;
 use crate::views::settings::sections::settings_active_sessions::SessionRowData;
 use crate::views::settings::sections::settings_blocked_peers::BlockedPeerItem;
 use crate::views::settings::sections::settings_credits::StarsTransaction;
 use crate::views::settings::sections::settings_folders::ChatFolderItem;
 use crate::views::settings::sections::settings_notifications::BadgeCountType;
-use crate::views::settings::sections::SettingsVaultAction;
 use crate::views::shell::AppShell;
 
 pub(crate) fn format_ms_human(ms: i64) -> String {
@@ -25,7 +25,11 @@ pub(crate) fn format_ms_human(ms: i64) -> String {
         return String::new();
     }
     chrono::DateTime::from_timestamp_millis(ms)
-        .map(|dt| dt.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
+        .map(|dt| {
+            dt.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        })
         .unwrap_or_else(|| ms.to_string())
 }
 
@@ -112,11 +116,7 @@ fn stable_session_hash(session_id: &str, idx: usize) -> u64 {
         h ^= *b as u64;
         h = h.wrapping_mul(1099511628211);
     }
-    if h == 0 {
-        (idx as u64) + 1
-    } else {
-        h
-    }
+    if h == 0 { (idx as u64) + 1 } else { h }
 }
 
 pub(crate) fn apply_folders_to_shell(
@@ -309,8 +309,10 @@ impl AppShell {
                 .is_some_and(|e| e.read(cx).profile.is_premium);
         UserPrivacySettingsDto {
             phone_privacy: sp.map_or_else(|| "Contacts".to_string(), |s| s.phone_privacy.clone()),
-            phone_discovery_privacy: sp
-                .map_or_else(|| "Everybody".to_string(), |s| s.phone_discovery_privacy.clone()),
+            phone_discovery_privacy: sp.map_or_else(
+                || "Everybody".to_string(),
+                |s| s.phone_discovery_privacy.clone(),
+            ),
             last_seen_privacy: sp
                 .map_or_else(|| "Everybody".to_string(), |s| s.last_seen_privacy.clone()),
             photo_privacy: sp.map_or_else(|| "Everybody".to_string(), |s| s.photo_privacy.clone()),
@@ -318,14 +320,18 @@ impl AppShell {
             forwards_privacy: sp
                 .map_or_else(|| "Everybody".to_string(), |s| s.forwards_privacy.clone()),
             groups_privacy: sp.map_or_else(|| "Contacts".to_string(), |s| s.groups_privacy.clone()),
-            voice_messages_privacy: sp
-                .map_or_else(|| "Everybody".to_string(), |s| s.voice_messages_privacy.clone()),
+            voice_messages_privacy: sp.map_or_else(
+                || "Everybody".to_string(),
+                |s| s.voice_messages_privacy.clone(),
+            ),
             bio_privacy: sp.map_or_else(|| "Everybody".to_string(), |s| s.bio_privacy.clone()),
             birthday_privacy: sp
                 .map_or_else(|| "Contacts".to_string(), |s| s.birthday_privacy.clone()),
             gifts_privacy: sp.map_or_else(|| "Everybody".to_string(), |s| s.gifts_privacy.clone()),
-            saved_music_privacy: sp
-                .map_or_else(|| "Everybody".to_string(), |s| s.saved_music_privacy.clone()),
+            saved_music_privacy: sp.map_or_else(
+                || "Everybody".to_string(),
+                |s| s.saved_music_privacy.clone(),
+            ),
             messages_privacy: sp
                 .map_or_else(|| "Everybody".to_string(), |s| s.messages_privacy.clone()),
             p2p_calls_privacy: Some(sp.map_or_else(
@@ -346,8 +352,9 @@ impl AppShell {
             notifications_groups: sn.map_or(notif_prefs.groups, |s| s.groups_enabled),
             notifications_channels: sn.map_or(notif_prefs.channels, |s| s.channels_enabled),
             notifications_sound: sn.map_or(notif_prefs.sound_enabled, |s| s.sound_enabled),
-            include_muted_in_badge: sn
-                .map_or(notif_prefs.include_muted_in_badge, |s| s.include_muted_in_badge),
+            include_muted_in_badge: sn.map_or(notif_prefs.include_muted_in_badge, |s| {
+                s.include_muted_in_badge
+            }),
             badge_count_messages: sn.map_or(notif_prefs.badge_count_messages, |s| {
                 s.badge_count_type == BadgeCountType::CountMessages
             }),
@@ -671,14 +678,19 @@ impl AppShell {
                                 async move {
                                     let bytes = f
                                         .client
-                                        .get_media_bytes_with_token(&f.token, f.client_epoch, &fid_req)
+                                        .get_media_bytes_with_token(
+                                            &f.token,
+                                            f.client_epoch,
+                                            &fid_req,
+                                        )
                                         .await?;
                                     Ok::<_, gpui_telegram_client::HttpClientError>((fid_req, bytes))
                                 }
                             },
                             |s, res, cx| {
                                 if let Ok((fid, bytes)) = res {
-                                    let cache_dir = std::env::temp_dir().join("fabushi_media_cache");
+                                    let cache_dir =
+                                        std::env::temp_dir().join("fabushi_media_cache");
                                     let _ = std::fs::create_dir_all(&cache_dir);
                                     let safe: String = fid
                                         .chars()
@@ -777,9 +789,10 @@ impl AppShell {
                     let items: Vec<BlockedPeerItem> = blocked
                         .into_iter()
                         .map(|b| {
-                            let full = format!("{} {}", b.first_name, b.last_name.unwrap_or_default())
-                                .trim()
-                                .to_string();
+                            let full =
+                                format!("{} {}", b.first_name, b.last_name.unwrap_or_default())
+                                    .trim()
+                                    .to_string();
                             let name = if !full.is_empty() {
                                 full
                             } else if let Some(u) = b.username {

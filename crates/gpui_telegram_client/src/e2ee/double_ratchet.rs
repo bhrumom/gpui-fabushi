@@ -1,6 +1,6 @@
 use crate::e2ee::keys::{
-    b64_decode_32, b64_decode_vec, b64_encode, random_32, x25519_dh, x25519_pub_from_secret,
-    E2eeError,
+    E2eeError, b64_decode_32, b64_decode_vec, b64_encode, random_32, x25519_dh,
+    x25519_pub_from_secret,
 };
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
@@ -78,10 +78,22 @@ pub struct DoubleRatchetSession {
 
 impl DoubleRatchetSession {
     pub fn to_json(&self) -> Result<String, E2eeError> {
-        let skipped = self.skipped_order.iter().filter_map(|k| {
-                self.skipped_keys.get(k).map(|mk| SkippedEntrySerde { dh_pub: k.0, msg_num: k.1, mk: *mk, })
-            }).collect();
-        let replay = self.seen_replay.iter().map(|&(dh_pub, msg_num)| ReplayEntrySerde { dh_pub, msg_num }).collect();
+        let skipped = self
+            .skipped_order
+            .iter()
+            .filter_map(|k| {
+                self.skipped_keys.get(k).map(|mk| SkippedEntrySerde {
+                    dh_pub: k.0,
+                    msg_num: k.1,
+                    mk: *mk,
+                })
+            })
+            .collect();
+        let replay = self
+            .seen_replay
+            .iter()
+            .map(|&(dh_pub, msg_num)| ReplayEntrySerde { dh_pub, msg_num })
+            .collect();
         let wire = DoubleRatchetWire {
             dh_self_sec: self.dh_self_sec,
             dh_self_pub: self.dh_self_pub,
@@ -115,12 +127,18 @@ impl DoubleRatchetSession {
             skipped_order.push_back(k);
         }
         let mut seen_replay = HashSet::with_capacity(wire.replay.len());
-        for entry in wire.replay { seen_replay.insert((entry.dh_pub, entry.msg_num)); }
+        for entry in wire.replay {
+            seen_replay.insert((entry.dh_pub, entry.msg_num));
+        }
         let mut seen_x3dh_eks: VecDeque<[u8; 32]> = wire.seen_x3dh_eks.into_iter().collect();
         if let Some(last_ek) = wire.last_x3dh_ek_pub {
-            if !seen_x3dh_eks.contains(&last_ek) { seen_x3dh_eks.push_back(last_ek); }
+            if !seen_x3dh_eks.contains(&last_ek) {
+                seen_x3dh_eks.push_back(last_ek);
+            }
         }
-        while seen_x3dh_eks.len() > MAX_SEEN_X3DH_EKS { seen_x3dh_eks.pop_front(); }
+        while seen_x3dh_eks.len() > MAX_SEEN_X3DH_EKS {
+            seen_x3dh_eks.pop_front();
+        }
         Ok(Self {
             dh_self_sec: wire.dh_self_sec,
             dh_self_pub: wire.dh_self_pub,
@@ -143,7 +161,11 @@ impl DoubleRatchetSession {
         })
     }
 
-    pub fn init_alice(shared_secret: [u8; 32], bob_dh_pub: [u8; 32], ad: Vec<u8>) -> Result<Self, E2eeError> {
+    pub fn init_alice(
+        shared_secret: [u8; 32],
+        bob_dh_pub: [u8; 32],
+        ad: Vec<u8>,
+    ) -> Result<Self, E2eeError> {
         let dh_self_sec = random_32()?;
         let dh_self_pub = x25519_pub_from_secret(&dh_self_sec);
         let dh_out = x25519_dh(&dh_self_sec, &bob_dh_pub)?;
@@ -201,7 +223,9 @@ impl DoubleRatchetSession {
     pub fn record_seen_x3dh_ek(&mut self, ek_pub: [u8; 32]) {
         self.last_x3dh_ek_pub = Some(ek_pub);
         if !self.seen_x3dh_eks.contains(&ek_pub) {
-            if self.seen_x3dh_eks.len() >= MAX_SEEN_X3DH_EKS { self.seen_x3dh_eks.pop_front(); }
+            if self.seen_x3dh_eks.len() >= MAX_SEEN_X3DH_EKS {
+                self.seen_x3dh_eks.pop_front();
+            }
             self.seen_x3dh_eks.push_back(ek_pub);
         }
     }
@@ -209,19 +233,28 @@ impl DoubleRatchetSession {
     pub fn inherit_seen_x3dh_eks(&mut self, prior: &DoubleRatchetSession) {
         for &ek in &prior.seen_x3dh_eks {
             if !self.seen_x3dh_eks.contains(&ek) {
-                if self.seen_x3dh_eks.len() >= MAX_SEEN_X3DH_EKS { self.seen_x3dh_eks.pop_front(); }
+                if self.seen_x3dh_eks.len() >= MAX_SEEN_X3DH_EKS {
+                    self.seen_x3dh_eks.pop_front();
+                }
                 self.seen_x3dh_eks.push_back(ek);
             }
         }
         if let Some(last_ek) = prior.last_x3dh_ek_pub {
             if !self.seen_x3dh_eks.contains(&last_ek) {
-                if self.seen_x3dh_eks.len() >= MAX_SEEN_X3DH_EKS { self.seen_x3dh_eks.pop_front(); }
+                if self.seen_x3dh_eks.len() >= MAX_SEEN_X3DH_EKS {
+                    self.seen_x3dh_eks.pop_front();
+                }
                 self.seen_x3dh_eks.push_back(last_ek);
             }
         }
     }
 
-    pub fn set_pending_x3dh_prekey_info(&mut self, ek_pub: [u8; 32], spk_id: u32, otpk_id: Option<u32>) {
+    pub fn set_pending_x3dh_prekey_info(
+        &mut self,
+        ek_pub: [u8; 32],
+        spk_id: u32,
+        otpk_id: Option<u32>,
+    ) {
         self.pending_x3dh_ek_pub = Some(ek_pub);
         self.pending_x3dh_spk_id = Some(spk_id);
         self.pending_x3dh_otpk_id = otpk_id;
@@ -235,7 +268,9 @@ impl DoubleRatchetSession {
 
     pub fn encrypt(&mut self, plaintext: &[u8]) -> Result<(RatchetHeaderDto, String), E2eeError> {
         let Some(ck_s) = self.send_chain_key else {
-            return Err(E2eeError::SessionNotFound("Send chain key not initialized yet".into(),));
+            return Err(E2eeError::SessionNotFound(
+                "Send chain key not initialized yet".into(),
+            ));
         };
         let (mk, next_ck_s) = kdf_ck(&ck_s)?;
         let header = RatchetHeaderDto {
@@ -243,10 +278,22 @@ impl DoubleRatchetSession {
             prev_chain_len: self.prev_send_n,
             msg_num: self.send_n,
         };
-        let aad = build_header_aad(&self.ad, &self.dh_self_pub, header.prev_chain_len, header.msg_num);
+        let aad = build_header_aad(
+            &self.ad,
+            &self.dh_self_pub,
+            header.prev_chain_len,
+            header.msg_num,
+        );
         let nonce = msg_nonce(header.msg_num);
         let cipher = ChaCha20Poly1305::new(Key::from_slice(&mk));
-        let ciphertext = cipher.encrypt(Nonce::from_slice(&nonce), Payload { msg: plaintext, aad: &aad, })
+        let ciphertext = cipher
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: plaintext,
+                    aad: &aad,
+                },
+            )
             .map_err(|_| E2eeError::DecryptionFailed("AEAD encryption error".into()))?;
 
         self.send_chain_key = Some(next_ck_s);
@@ -254,13 +301,24 @@ impl DoubleRatchetSession {
         Ok((header, b64_encode(&ciphertext)))
     }
 
-    pub fn decrypt(&mut self, header: &RatchetHeaderDto, ciphertext_b64: &str) -> Result<Vec<u8>, E2eeError> {
+    pub fn decrypt(
+        &mut self,
+        header: &RatchetHeaderDto,
+        ciphertext_b64: &str,
+    ) -> Result<Vec<u8>, E2eeError> {
         let remote_dh_pub = b64_decode_32(&header.dh_pub)?;
         let ciphertext = b64_decode_vec(ciphertext_b64)?;
         let replay_key = (remote_dh_pub, header.msg_num);
-        if self.seen_replay.contains(&replay_key) { return Err(E2eeError::ReplayDetected); }
+        if self.seen_replay.contains(&replay_key) {
+            return Err(E2eeError::ReplayDetected);
+        }
 
-        let aad = build_header_aad(&self.ad, &remote_dh_pub, header.prev_chain_len, header.msg_num);
+        let aad = build_header_aad(
+            &self.ad,
+            &remote_dh_pub,
+            header.prev_chain_len,
+            header.msg_num,
+        );
         let nonce = msg_nonce(header.msg_num);
 
         // Operate on a staged copy so failed AEAD verification never mutates ratchet state.
@@ -294,7 +352,9 @@ impl DoubleRatchetSession {
     }
 
     fn skip_message_keys(&mut self, until: u32) -> Result<(), E2eeError> {
-        if self.recv_n.saturating_add(MAX_SKIP) < until { return Err(E2eeError::OutOfOrderLimit); }
+        if self.recv_n.saturating_add(MAX_SKIP) < until {
+            return Err(E2eeError::OutOfOrderLimit);
+        }
         if let Some(mut ck_r) = self.recv_chain_key {
             let remote = self.dh_remote.ok_or_else(|| {
                 E2eeError::DecryptionFailed("Missing dh_remote while skipping keys".into())
@@ -305,7 +365,9 @@ impl DoubleRatchetSession {
                 let key = (remote, self.recv_n);
                 if !self.skipped_keys.contains_key(&key) {
                     if self.skipped_order.len() >= MAX_SKIPPED_STORAGE {
-                        if let Some(oldest) = self.skipped_order.pop_front() { self.skipped_keys.remove(&oldest); }
+                        if let Some(oldest) = self.skipped_order.pop_front() {
+                            self.skipped_keys.remove(&oldest);
+                        }
                     }
                     self.skipped_keys.insert(key, mk);
                     self.skipped_order.push_back(key);
@@ -342,7 +404,8 @@ impl DoubleRatchetSession {
 
 fn kdf_rk(rk: &[u8; 32], dh_out: &[u8; 32]) -> Result<([u8; 32], [u8; 32]), E2eeError> {
     let mut out = [0u8; 64];
-    Hkdf::<Sha256>::new(Some(rk), dh_out).expand(RATCHET_RK_INFO, &mut out)
+    Hkdf::<Sha256>::new(Some(rk), dh_out)
+        .expand(RATCHET_RK_INFO, &mut out)
         .map_err(|_| E2eeError::X3dhFailed("Ratchet HKDF expand failed".into()))?;
     let mut next_rk = [0u8; 32];
     let mut next_ck = [0u8; 32];
@@ -384,11 +447,25 @@ fn build_header_aad(ad: &[u8], dh_pub: &[u8; 32], prev_chain_len: u32, msg_num: 
     out
 }
 
-fn aead_decrypt(mk: &[u8; 32], nonce: &[u8; 12], ciphertext: &[u8], aad: &[u8]) -> Result<Vec<u8>, E2eeError> {
+fn aead_decrypt(
+    mk: &[u8; 32],
+    nonce: &[u8; 12],
+    ciphertext: &[u8],
+    aad: &[u8],
+) -> Result<Vec<u8>, E2eeError> {
     if ciphertext.len() < 16 {
-        return Err(E2eeError::DecryptionFailed("Ciphertext shorter than AEAD authentication tag".into(),));
+        return Err(E2eeError::DecryptionFailed(
+            "Ciphertext shorter than AEAD authentication tag".into(),
+        ));
     }
     let cipher = ChaCha20Poly1305::new(Key::from_slice(mk));
-    cipher.decrypt(Nonce::from_slice(nonce), Payload { msg: ciphertext, aad, })
+    cipher
+        .decrypt(
+            Nonce::from_slice(nonce),
+            Payload {
+                msg: ciphertext,
+                aad,
+            },
+        )
         .map_err(|_| E2eeError::DecryptionFailed("AEAD tag verification failed".into()))
 }

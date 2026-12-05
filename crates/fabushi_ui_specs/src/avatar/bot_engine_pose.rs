@@ -7,10 +7,10 @@ use crate::contracts::{BloubExpression, BloubParametricState, EngineShapeId};
 use serde::{Deserialize, Serialize};
 
 use super::eyefit_data::{
-    ComposedEyeTransform, EyeSpec, GazeAngles, EYE_H_DEFAULT, EYE_SPLIT_DEFAULT, EYE_W_DEFAULT,
+    ComposedEyeTransform, EYE_H_DEFAULT, EYE_SPLIT_DEFAULT, EYE_W_DEFAULT, EyeSpec, GazeAngles,
     REST_GAZE,
 };
-use super::silhouettes::{fmt_svg_num, Silhouette};
+use super::silhouettes::{Silhouette, fmt_svg_num};
 
 /// Shape & expression morph duration in seconds (`0.45`).
 pub const SHAPE_MORPH_SEC: f64 = 0.45;
@@ -771,5 +771,3 @@ pub(crate) fn sample_burst_dots(e: f64) -> Vec<DotSample> {
     }
     out
 }
-
-

@@ -84,7 +84,8 @@ pub fn normalize_wellknown_origin(raw: &str) -> Result<String, WellKnownError> {
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
                 let port_part = after.split(['/', '?', '#']).next().unwrap_or("");
-                let is_port = !port_part.is_empty() && port_part.bytes().all(|b| b.is_ascii_digit());
+                let is_port =
+                    !port_part.is_empty() && port_part.bytes().all(|b| b.is_ascii_digit());
                 scheme_like && !is_port
             }));
     let with_scheme = if has_explicit_scheme {
@@ -200,7 +201,9 @@ fn merge_json_configs(base: Option<Value>, overlay: Option<Value>) -> Option<Val
         (Some(Value::Object(mut b_map)), Some(Value::Object(o_map))) => {
             for (k, v) in o_map {
                 let merged = match b_map.remove(&k) {
-                    Some(existing) => merge_json_configs(Some(existing), Some(v)).unwrap_or(Value::Null),
+                    Some(existing) => {
+                        merge_json_configs(Some(existing), Some(v)).unwrap_or(Value::Null)
+                    }
                     None => v,
                 };
                 b_map.insert(k, merged);
@@ -304,11 +307,6 @@ impl WellKnownRegistry {
         let path = self.cache_file_for_origin(normalized_origin)?;
         let raw = std::fs::read_to_string(&path).ok()?;
         serde_json::from_str::<WellKnownEntry>(&raw).ok()
-    }
-
-    pub fn cache_path_for_origin(&self, origin: &str) -> Option<PathBuf> {
-        let normalized = normalize_wellknown_origin(origin).ok()?;
-        self.cache_file_for_origin(&normalized)
     }
 
     async fn fetch_manifest_live(

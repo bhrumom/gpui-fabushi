@@ -1,6 +1,6 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -266,7 +266,8 @@ impl TerminalBackend for ConfiguredTerminalBackend {
                     .filter(|s| !s.trim().is_empty())
                 {
                     let mut args = vec!["exec".into()];
-                    if let Some(user) = self.config.docker_user.as_deref().filter(|s| !s.is_empty()) {
+                    if let Some(user) = self.config.docker_user.as_deref().filter(|s| !s.is_empty())
+                    {
                         args.push("-u".into());
                         args.push(user.into());
                     }
@@ -294,7 +295,8 @@ impl TerminalBackend for ConfiguredTerminalBackend {
                         "-w".into(),
                         "/workspace".into(),
                     ];
-                    if let Some(user) = self.config.docker_user.as_deref().filter(|s| !s.is_empty()) {
+                    if let Some(user) = self.config.docker_user.as_deref().filter(|s| !s.is_empty())
+                    {
                         args.push("-u".into());
                         args.push(user.into());
                     }
@@ -447,8 +449,7 @@ impl TerminalBackend for ConfiguredTerminalBackend {
         Box::pin(async move {
             let spec = self.build_command_spec(cmd, cwd)?;
             let started = Instant::now();
-            let mut command =
-                build_tokio_command(&spec, env_scrub, self.config.local_desktop_mode);
+            let mut command = build_tokio_command(&spec, env_scrub, self.config.local_desktop_mode);
             command.stdout(Stdio::piped()).stderr(Stdio::piped());
             #[cfg(unix)]
             {
@@ -639,7 +640,9 @@ fn build_tokio_command(
     if let Some(dir) = &spec.cwd {
         if dir.is_dir() {
             command.current_dir(dir);
-        } else if let Some(home) = gpui_telegram_core::shell_env::user_home_dir().filter(|h| h.is_dir()) {
+        } else if let Some(home) =
+            gpui_telegram_core::shell_env::user_home_dir().filter(|h| h.is_dir())
+        {
             command.current_dir(home);
         }
     }
@@ -1251,8 +1254,8 @@ impl ProcessRegistry {
             let mut rx = entry.event_tx.subscribe();
             let still_running = entry.buffer.lock().map(|b| b.running).unwrap_or(false);
             if still_running {
-                let deadline = tokio::time::Instant::now()
-                    + Duration::from_millis(wait_ms.min(5000));
+                let deadline =
+                    tokio::time::Instant::now() + Duration::from_millis(wait_ms.min(5000));
                 loop {
                     let now = tokio::time::Instant::now();
                     if now >= deadline {
@@ -1292,7 +1295,9 @@ impl ProcessRegistry {
         let entry = self.get(process_id)?;
         let mut stdin_guard = entry.stdin.lock().await;
         let Some(stdin) = stdin_guard.as_mut() else {
-            return Err(format!("Stdin for process '{process_id}' is already closed"));
+            return Err(format!(
+                "Stdin for process '{process_id}' is already closed"
+            ));
         };
         stdin
             .write_all(input.as_bytes())
@@ -1369,19 +1374,19 @@ async fn check_danger_gate(
         {
             Ok(true) => Ok(None),
             Ok(false) => {
-                let pending = sec.approvals.enqueue(
-                    &ctx.session_id,
-                    tool_name,
-                    command_text,
-                    &detailed,
-                );
+                let pending =
+                    sec.approvals
+                        .enqueue(&ctx.session_id, tool_name, command_text, &detailed);
                 if let Some(cb) = &ctx.approval_callback {
                     if let Some(action) = cb(&pending) {
                         let decided = sec.approvals.decide(&pending.id, action, "callback")?;
                         if !matches!(decided.status, super::security::ApprovalStatus::Denied) {
                             return Ok(None);
                         }
-                        return Err(format!("Command denied by approval callback: {}", pending.reason));
+                        return Err(format!(
+                            "Command denied by approval callback: {}",
+                            pending.reason
+                        ));
                     }
                 }
                 Ok(Some(pending))
@@ -1434,7 +1439,11 @@ async fn tool_terminal(args: Value, ctx: &HermesToolContext) -> HermesToolResult
         Err(denied_msg) => return HermesToolResult::err("terminal", denied_msg),
     }
 
-    let cwd = if let Some(wd) = args.get("workdir").or_else(|| args.get("cwd")).and_then(|v| v.as_str()) {
+    let cwd = if let Some(wd) = args
+        .get("workdir")
+        .or_else(|| args.get("cwd"))
+        .and_then(|v| v.as_str())
+    {
         let Ok(sec) = ctx.security.read() else {
             return HermesToolResult::err("terminal", "SecurityEngine lock poisoned");
         };
@@ -1454,7 +1463,7 @@ async fn tool_terminal(args: Value, ctx: &HermesToolContext) -> HermesToolResult
                 return HermesToolResult::err(
                     "terminal",
                     format!("Unsupported terminal backend '{b_str}'"),
-                )
+                );
             }
         }
     }
@@ -1488,11 +1497,13 @@ async fn tool_terminal(args: Value, ctx: &HermesToolContext) -> HermesToolResult
             .or_else(|| args.get("timeout_secs"))
             .and_then(|v| v.as_u64())
             .unwrap_or(900);
-        let stall_timeout_secs = args
-            .get("stall_timeout_secs")
-            .and_then(|v| v.as_u64());
+        let stall_timeout_secs = args.get("stall_timeout_secs").and_then(|v| v.as_u64());
 
-        return match ctx.processes.spawn_background(&backend_cfg, cmd, &cwd, true).await {
+        return match ctx
+            .processes
+            .spawn_background(&backend_cfg, cmd, &cwd, true)
+            .await
+        {
             Ok(summary) => {
                 let mut watch_id_opt: Option<String> = None;
                 let mut suspend_opt: Option<TurnSuspendSpec> = None;
@@ -1536,7 +1547,8 @@ async fn tool_terminal(args: Value, ctx: &HermesToolContext) -> HermesToolResult
                 }
 
                 let mut structured = serde_json::to_value(&summary).unwrap_or_default();
-                if let (Some(wid), Some(obj)) = (watch_id_opt.as_ref(), structured.as_object_mut()) {
+                if let (Some(wid), Some(obj)) = (watch_id_opt.as_ref(), structured.as_object_mut())
+                {
                     obj.insert("watch_id".into(), json!(wid));
                     obj.insert("auto_watch".into(), json!(auto_watch));
                 }
@@ -1580,7 +1592,10 @@ async fn tool_terminal(args: Value, ctx: &HermesToolContext) -> HermesToolResult
         .clamp(4_096, 4 * 1_048_576) as usize;
 
     let backend = ConfiguredTerminalBackend::new(backend_cfg);
-    match backend.execute(cmd, &cwd, timeout_ms, max_output_bytes, true).await {
+    match backend
+        .execute(cmd, &cwd, timeout_ms, max_output_bytes, true)
+        .await
+    {
         Ok(out) => {
             let clean_stdout = scan_content_for_injection(&out.stdout).sanitized_text;
             let clean_stderr = scan_content_for_injection(&out.stderr).sanitized_text;
@@ -1679,7 +1694,10 @@ async fn tool_process_kill(args: Value, ctx: &HermesToolContext) -> HermesToolRe
     match ctx.processes.kill(pid).await {
         Ok(summary) => HermesToolResult::ok(
             "process_kill",
-            format!("Killed process '{}' (exit_code={:?})", summary.process_id, summary.exit_code),
+            format!(
+                "Killed process '{}' (exit_code={:?})",
+                summary.process_id, summary.exit_code
+            ),
             Some(serde_json::to_value(&summary).unwrap_or_default()),
         ),
         Err(e) => HermesToolResult::err("process_kill", e),
@@ -1775,10 +1793,8 @@ async fn run_subprocess_sandbox(
         _ => return HermesToolResult::err("execute_code", "Unsupported interpreter"),
     };
 
-    let sandbox_dir = std::env::temp_dir().join(format!(
-        "hermes_sandbox_{}",
-        uuid::Uuid::new_v4().simple()
-    ));
+    let sandbox_dir =
+        std::env::temp_dir().join(format!("hermes_sandbox_{}", uuid::Uuid::new_v4().simple()));
     let _ = std::fs::create_dir_all(&sandbox_dir);
     struct SandboxDirGuard(PathBuf);
     impl Drop for SandboxDirGuard {
@@ -1804,8 +1820,14 @@ async fn run_subprocess_sandbox(
         .env("PATH", effective_path)
         .env("HOME", &sandbox_str)
         .env("USERPROFILE", &sandbox_str)
-        .env("XDG_CONFIG_HOME", sandbox_dir.join(".config").to_string_lossy().as_ref())
-        .env("XDG_CACHE_HOME", sandbox_dir.join(".cache").to_string_lossy().as_ref())
+        .env(
+            "XDG_CONFIG_HOME",
+            sandbox_dir.join(".config").to_string_lossy().as_ref(),
+        )
+        .env(
+            "XDG_CACHE_HOME",
+            sandbox_dir.join(".cache").to_string_lossy().as_ref(),
+        )
         .env("TMPDIR", &sandbox_str)
         .env("LANG", "C.UTF-8")
         .env("HERMES_INPUT_JSON", input_val.to_string())
@@ -1824,7 +1846,7 @@ async fn run_subprocess_sandbox(
             return HermesToolResult::err(
                 "execute_code",
                 format!("Failed to launch sandboxed '{}': {e}", program.display()),
-            )
+            );
         }
     };
     let child_pid = child.id();
@@ -1904,7 +1926,11 @@ async fn run_subprocess_sandbox(
         if stderr_str.is_empty() {
             stdout_collected.trim_end().to_string()
         } else {
-            format!("{}\n[stderr]\n{}", stdout_collected.trim_end(), stderr_str.trim_end())
+            format!(
+                "{}\n[stderr]\n{}",
+                stdout_collected.trim_end(),
+                stderr_str.trim_end()
+            )
         },
         Some(json!({
             "language": language,
@@ -1959,7 +1985,10 @@ pub fn eval_safe_expression(expr: &str, input: &Value) -> Result<Value, String> 
     };
     let val = parser.parse_or()?;
     if parser.pos < parser.tokens.len() {
-        return Err(format!("Unexpected trailing token {:?}", parser.tokens[parser.pos]));
+        return Err(format!(
+            "Unexpected trailing token {:?}",
+            parser.tokens[parser.pos]
+        ));
     }
     Ok(val)
 }
@@ -2103,7 +2132,9 @@ fn tokenize_expr(s: &str) -> Result<Vec<ExprTok>, String> {
             }
             a if a.is_ascii_alphabetic() || a == '_' => {
                 let start = i;
-                while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_' || chars[i] == '.') {
+                while i < chars.len()
+                    && (chars[i].is_ascii_alphanumeric() || chars[i] == '_' || chars[i] == '.')
+                {
                     i += 1;
                 }
                 let word: String = chars[start..i].iter().collect();
@@ -2423,5 +2454,31 @@ mod tests {
         assert_eq!(ring.take_delta(), "gamma-");
         assert_eq!(ring.take_delta(), "");
         assert_eq!(ring.tail_chars(6), "gamma-");
+    }
+
+    #[test]
+    fn perf_proof_chunked_output_ring_10000_chunks_o1_throughput() {
+        let mut ring = ChunkedOutputRing::default();
+        let cap_bytes = 64 * 1024;
+        let chunk = "0123456789abcdef".repeat(16); // 256 bytes/chunk -> 2.56 MiB streamed through 64 KiB ring
+        let started = std::time::Instant::now();
+        let mut drained_bytes = 0usize;
+        for i in 0..10_000u32 {
+            ring.push(&chunk, cap_bytes);
+            if i % 100 == 99 {
+                drained_bytes += ring.take_delta().len();
+            }
+        }
+        drained_bytes += ring.take_delta().len();
+        let elapsed_ms = started.elapsed().as_millis();
+        eprintln!(
+            "[perf_proof] ChunkedOutputRing(10000x256B = 2.56 MiB over 64 KiB cap): elapsed={elapsed_ms}ms drained={drained_bytes}B (threshold <250ms)"
+        );
+        assert!(ring.len() <= cap_bytes);
+        assert!(drained_bytes > 0);
+        assert!(
+            elapsed_ms < 250,
+            "ChunkedOutputRing O(1) throughput regressed: {elapsed_ms}ms"
+        );
     }
 }

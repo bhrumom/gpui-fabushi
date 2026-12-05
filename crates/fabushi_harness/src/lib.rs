@@ -29,6 +29,9 @@ pub mod tools;
 pub mod vault;
 pub mod workspace;
 
+#[cfg(test)]
+mod perf_proof_tests;
+
 /// Re-exported `browser_policy` network, origin, local filesystem, and CDP guardrails.
 pub use browser_policy;
 
@@ -99,7 +102,11 @@ pub mod runtime_core {
         }
 
         /// Applies an activity update only if `ticket` is still current and the session is not stopping.
-        pub fn apply_activity(&mut self, ticket: &Ticket<&'static str>, signals: RunSignals) -> bool {
+        pub fn apply_activity(
+            &mut self,
+            ticket: &Ticket<&'static str>,
+            signals: RunSignals,
+        ) -> bool {
             if !ticket.is_current_for(&self.attempts, &self.session_id) {
                 return false;
             }
@@ -122,6 +129,9 @@ pub mod runtime_core {
     }
 }
 
+pub use atomic_io::{
+    floor_char_boundary, harden_sqlite_permissions, truncate_utf8_bytes, write_file_atomic,
+};
 pub use brand::{
     BRAND_NAME, BRAND_SLUG, BrandConfigPaths, BrandEnvResolver, KeyringServicePolicy,
     LEGACY_CONFIG_DIR_REL_PATHS, LEGACY_ENV_PREFIXES, LEGACY_KEYRING_SERVICES,
@@ -149,22 +159,12 @@ pub use scheduler::{
     FabushiScheduler, FileWatchEvent, JobExecutor, JobRunRecord, JobRunStatus, ScheduleSpec,
     ScheduledJob, SchedulerConfig, SchedulerError,
 };
-pub use skills::{
-    FabushiSkillsManager, SkillIndexBudget, SkillIndexEntry, SkillProgressiveIndex,
-    SkillProposalStatus, SkillScanFinding, SkillScanReport, SkillScanSeverity, SkillWriteProposal,
-    SkillsError, scan_skill_content,
-};
-pub use atomic_io::{
-    floor_char_boundary, harden_sqlite_permissions, truncate_utf8_bytes, write_file_atomic,
-};
 pub use security::approval::{
     ApprovalCheckResult, ApprovalLedger, ApprovalPolicyError, SanitizedArguments,
     UNTRUSTED_ARG_TRUST_FIELDS, canonical_args_sha256, is_safe_readonly_command,
     is_safe_readonly_command_in_workspace, sanitize_tool_arguments,
 };
-pub use security::capability::{
-    CapabilityError, CapabilityToken, SubagentCapabilityRequest,
-};
+pub use security::capability::{CapabilityError, CapabilityToken, SubagentCapabilityRequest};
 pub use security::http_client::{SafeHttpClient, SafePublicDnsResolver, read_body_bounded};
 pub use security::policy::{
     HttpPolicyError, SafeHttpConfig, SafeHttpPolicy, SafeHttpResponse, UntrustedDataFence,
@@ -173,6 +173,11 @@ pub use security::policy::{
 pub use security::sandbox::{
     SandboxBackend, SandboxCapability, SandboxError, SandboxProfile, SupervisedChild,
     SupervisedCommandSpec, SupervisedOutput, TimeoutReason, probe_sandbox_capability,
+};
+pub use skills::{
+    FabushiSkillsManager, SkillIndexBudget, SkillIndexEntry, SkillProgressiveIndex,
+    SkillProposalStatus, SkillScanFinding, SkillScanReport, SkillScanSeverity, SkillWriteProposal,
+    SkillsError, scan_skill_content,
 };
 pub use storage::{
     CURRENT_SCHEMA_VERSION, CrashRecoveryReport, FabushiStateDb, IdempotentOutcome, StorageError,
@@ -202,7 +207,10 @@ mod tests {
             preparing: true,
             ..RunSignals::default()
         });
-        assert_eq!(fence.state(), &SessionRunState::Running(LiveActivity::Preparing));
+        assert_eq!(
+            fence.state(),
+            &SessionRunState::Running(LiveActivity::Preparing)
+        );
         assert!(fence.apply_activity(
             &ticket_1,
             RunSignals {
@@ -210,10 +218,16 @@ mod tests {
                 ..RunSignals::default()
             }
         ));
-        assert_eq!(fence.state(), &SessionRunState::Running(LiveActivity::Thinking));
+        assert_eq!(
+            fence.state(),
+            &SessionRunState::Running(LiveActivity::Thinking)
+        );
 
         assert!(fence.request_stop(1_000));
-        assert_eq!(fence.state(), &SessionRunState::Stopping { since_ms: 1_000 });
+        assert_eq!(
+            fence.state(),
+            &SessionRunState::Stopping { since_ms: 1_000 }
+        );
         // Late event carrying old ticket must never resurrect Running.
         assert!(!fence.apply_activity(
             &ticket_1,
@@ -222,15 +236,25 @@ mod tests {
                 ..RunSignals::default()
             }
         ));
-        assert_eq!(fence.state(), &SessionRunState::Stopping { since_ms: 1_000 });
+        assert_eq!(
+            fence.state(),
+            &SessionRunState::Stopping { since_ms: 1_000 }
+        );
         assert!(fence.finish_turn(true, 1_200));
-        assert_eq!(fence.state(), &SessionRunState::Interrupted { at_ms: 1_200 });
+        assert_eq!(
+            fence.state(),
+            &SessionRunState::Interrupted { at_ms: 1_200 }
+        );
     }
 
     #[test]
     fn reexported_browser_host_facts_and_policy_work_together() {
-        assert!(browser_policy::is_public_http_url("https://example.com/docs"));
-        assert!(!browser_policy::is_public_http_url("http://127.0.0.1/admin"));
+        assert!(browser_policy::is_public_http_url(
+            "https://example.com/docs"
+        ));
+        assert!(!browser_policy::is_public_http_url(
+            "http://127.0.0.1/admin"
+        ));
 
         let collector = HostFactsCollector::new("sub-1", "br-1");
         collector.record_origin_observation(

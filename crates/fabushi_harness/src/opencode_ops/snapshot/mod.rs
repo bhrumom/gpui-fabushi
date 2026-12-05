@@ -245,8 +245,7 @@ impl ShadowSnapshotEngine {
             .args(["rev-parse", "--is-inside-work-tree"]);
         match cmd.output() {
             Ok(out) => {
-                out.status.success()
-                    && String::from_utf8_lossy(&out.stdout).trim() == "true"
+                out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "true"
             }
             Err(_) => false,
         }
@@ -340,24 +339,13 @@ impl ShadowSnapshotEngine {
         Ok(tree_id)
     }
 
-    /// Records an explicit baseline snapshot for `session_id` (e.g., at turn start).
-    pub fn record_session_baseline(
-        &self,
-        session_id: impl Into<String>,
-    ) -> Result<SnapshotCapture, SnapshotError> {
-        let cap = self.capture()?;
-        if let Some(tree) = &cap.tree_id {
-            self.session_baselines
-                .lock()
-                .insert(session_id.into(), tree.clone());
-        }
-        Ok(cap)
-    }
-
     /// Returns the baseline tree recorded for `session_id`, or if none was recorded yet,
     /// reads the repository's `HEAD` tree into the shadow store read-only (never touching
     /// user `.git/index` or `.git/HEAD`) and caches it as the session baseline.
-    pub fn ensure_session_baseline(&self, session_id: &str) -> Result<Option<String>, SnapshotError> {
+    pub fn ensure_session_baseline(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<String>, SnapshotError> {
         if !self.ensure_repo()? {
             return Ok(None);
         }
@@ -537,4 +525,6 @@ impl ShadowSnapshotEngine {
 
 mod ops;
 pub use ops::SnapshotEngineRegistry;
-use ops::{clear_ambient_git_env, compute_shadow_dir, parse_name_status_nul, sanitize_relative_paths};
+use ops::{
+    clear_ambient_git_env, compute_shadow_dir, parse_name_status_nul, sanitize_relative_paths,
+};

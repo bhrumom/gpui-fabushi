@@ -15,14 +15,6 @@ pub enum RiskAssessment {
 }
 
 impl RiskAssessment {
-    pub fn is_safe(&self) -> bool {
-        matches!(self, Self::Safe)
-    }
-
-    pub fn is_caution(&self) -> bool {
-        matches!(self, Self::Caution)
-    }
-
     pub fn is_dangerous(&self) -> bool {
         matches!(self, Self::Dangerous { .. })
     }
@@ -246,7 +238,10 @@ fn has_pipe_to_shell(cmd_lower: &str, tool: &str) -> bool {
                 .find(|w| *w != "sudo" && *w != "env")
                 .unwrap_or("");
             let shell = rhs_cmd.rsplit('/').next().unwrap_or(rhs_cmd);
-            if matches!(shell, "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" | "ash") {
+            if matches!(
+                shell,
+                "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" | "ash"
+            ) {
                 return true;
             }
         }
@@ -262,7 +257,9 @@ fn has_chmod_777_root(cmd_lower: &str, tokens: &[String]) -> bool {
         let base = tok.rsplit('/').next().unwrap_or(tok);
         if base == "chmod" {
             let rest = &tokens[idx + 1..];
-            let has_777 = rest.iter().any(|t| t == "777" || t == "0777" || t == "a+rwx");
+            let has_777 = rest
+                .iter()
+                .any(|t| t == "777" || t == "0777" || t == "a+rwx");
             let targets_root_or_sys = rest.iter().any(|t| {
                 matches!(
                     t.as_str(),
@@ -307,7 +304,10 @@ fn has_env_secret_exfiltration(cmd_lower: &str) -> bool {
         || cmd_lower.contains("anthropic_api_key")
         || cmd_lower.contains("github_token")
         || cmd_lower.contains("printenv")
-        || cmd_lower.split('|').next().is_some_and(|s| s.trim() == "env");
+        || cmd_lower
+            .split('|')
+            .next()
+            .is_some_and(|s| s.trim() == "env");
 
     if has_net_sink && touches_secret_source {
         return true;
@@ -335,13 +335,10 @@ fn match_danger_rule_id(cmd: &str) -> Option<&'static str> {
     if has_recursive_rm_rf(&lower, &tokens) {
         return Some("recursive_rm_rf");
     }
-    if tokens
-        .iter()
-        .any(|t| {
-            let b = t.rsplit('/').next().unwrap_or(t);
-            b == "mkfs" || b.starts_with("mkfs.")
-        })
-    {
+    if tokens.iter().any(|t| {
+        let b = t.rsplit('/').next().unwrap_or(t);
+        b == "mkfs" || b.starts_with("mkfs.")
+    }) {
         return Some("mkfs_format");
     }
     if lower.contains("dd ") && (lower.contains("if=") || lower.contains("of=/dev/")) {
@@ -393,7 +390,9 @@ fn match_danger_rule_id(cmd: &str) -> Option<&'static str> {
         || lower.contains(">/dev/nvme")
         || lower.contains("> /dev/disk")
         || lower.contains(">/dev/disk")
-        || tokens.iter().any(|t| matches!(t.as_str(), "wipefs" | "fdisk" | "parted"))
+        || tokens
+            .iter()
+            .any(|t| matches!(t.as_str(), "wipefs" | "fdisk" | "parted"))
     {
         return Some("raw_device_overwrite");
     }
@@ -614,20 +613,41 @@ impl ApprovalQueue {
         let allowed = match &detailed.assessment {
             RiskAssessment::Safe => true,
             RiskAssessment::Caution => match mode {
-                ApprovalMode::Yolo | ApprovalMode::SmartApprove | ApprovalMode::PermanentAllow => true,
+                ApprovalMode::Yolo | ApprovalMode::SmartApprove | ApprovalMode::PermanentAllow => {
+                    true
+                }
                 ApprovalMode::Deny => {
-                    self.record_audit(session_id, tool_name, command, detailed, "denied_by_policy", mode, "policy");
+                    self.record_audit(
+                        session_id,
+                        tool_name,
+                        command,
+                        detailed,
+                        "denied_by_policy",
+                        mode,
+                        "policy",
+                    );
                     return Err("Command denied by active ApprovalMode::Deny policy".into());
                 }
                 ApprovalMode::Strict => {
-                    self.record_audit(session_id, tool_name, command, detailed, "denied_by_strict_policy", mode, "policy");
-                    return Err("Command denied by active ApprovalMode::Strict subagent policy".into());
+                    self.record_audit(
+                        session_id,
+                        tool_name,
+                        command,
+                        detailed,
+                        "denied_by_strict_policy",
+                        mode,
+                        "policy",
+                    );
+                    return Err(
+                        "Command denied by active ApprovalMode::Strict subagent policy".into(),
+                    );
                 }
                 ApprovalMode::SessionAllow | ApprovalMode::AskOnce | ApprovalMode::Prompt => {
                     if self.is_key_allowed(session_id, &key, &cmd_exact_key) {
                         true
                     } else {
-                        consumed_once = self.consume_single_use_approval(session_id, &cmd_exact_key);
+                        consumed_once =
+                            self.consume_single_use_approval(session_id, &cmd_exact_key);
                         consumed_once
                     }
                 }
@@ -635,14 +655,30 @@ impl ApprovalQueue {
             RiskAssessment::Dangerous { .. } => match mode {
                 ApprovalMode::Yolo => true,
                 ApprovalMode::Deny => {
-                    self.record_audit(session_id, tool_name, command, detailed, "denied_by_policy", mode, "policy");
+                    self.record_audit(
+                        session_id,
+                        tool_name,
+                        command,
+                        detailed,
+                        "denied_by_policy",
+                        mode,
+                        "policy",
+                    );
                     return Err(format!(
                         "Dangerous command blocked by ApprovalMode::Deny: {}",
                         detailed.reason.as_deref().unwrap_or("dangerous operation")
                     ));
                 }
                 ApprovalMode::Strict => {
-                    self.record_audit(session_id, tool_name, command, detailed, "denied_by_strict_policy", mode, "policy");
+                    self.record_audit(
+                        session_id,
+                        tool_name,
+                        command,
+                        detailed,
+                        "denied_by_strict_policy",
+                        mode,
+                        "policy",
+                    );
                     return Err(format!(
                         "Dangerous command blocked by ApprovalMode::Strict: {}",
                         detailed.reason.as_deref().unwrap_or("dangerous operation")
@@ -656,15 +692,20 @@ impl ApprovalQueue {
                     {
                         true
                     } else {
-                        consumed_once = self.consume_single_use_approval(session_id, &cmd_exact_key);
+                        consumed_once =
+                            self.consume_single_use_approval(session_id, &cmd_exact_key);
                         consumed_once
                     }
                 }
-                ApprovalMode::SessionAllow | ApprovalMode::AskOnce | ApprovalMode::Prompt | ApprovalMode::SmartApprove => {
+                ApprovalMode::SessionAllow
+                | ApprovalMode::AskOnce
+                | ApprovalMode::Prompt
+                | ApprovalMode::SmartApprove => {
                     if self.is_key_allowed(session_id, &key, &cmd_exact_key) {
                         true
                     } else {
-                        consumed_once = self.consume_single_use_approval(session_id, &cmd_exact_key);
+                        consumed_once =
+                            self.consume_single_use_approval(session_id, &cmd_exact_key);
                         consumed_once
                     }
                 }
@@ -762,7 +803,9 @@ impl ApprovalQueue {
             .pending
             .iter()
             .position(|p| p.id == approval_id)
-            .ok_or_else(|| format!("Approval request '{approval_id}' not found or already resolved"))?;
+            .ok_or_else(|| {
+                format!("Approval request '{approval_id}' not found or already resolved")
+            })?;
 
         let mut item = self.pending.remove(pos);
         let now = Utc::now();
@@ -831,32 +874,12 @@ impl ApprovalQueue {
         Ok(item)
     }
 
-    pub fn decide_latest_for_session(
-        &mut self,
-        session_id: &str,
-        action: ApprovalDecisionAction,
-        actor: impl Into<String>,
-    ) -> Result<PendingApproval, String> {
-        let latest_id = self
-            .pending
-            .iter()
-            .rev()
-            .find(|p| p.session_id == session_id)
-            .map(|p| p.id.clone())
-            .ok_or_else(|| format!("No pending approvals for session '{session_id}'"))?;
-        self.decide(&latest_id, action, actor)
-    }
-
     pub fn list_pending(&self, session_id: Option<&str>) -> Vec<PendingApproval> {
         self.pending
             .iter()
             .filter(|p| session_id.is_none_or(|sid| p.session_id == sid))
             .cloned()
             .collect()
-    }
-
-    pub fn list_audit(&self) -> &[ApprovalAuditEntry] {
-        &self.audit_trail
     }
 
     fn push_audit_entry(&mut self, entry: ApprovalAuditEntry) {
@@ -1024,7 +1047,9 @@ pub fn scan_content_for_injection(text: &str) -> InjectionScanResult {
         findings.push(InjectionFinding {
             rule_id: "hidden_unicode_steganography".into(),
             severity: InjectionSeverity::Medium,
-            description: format!("Detected {bidi_or_zero_width} hidden zero-width or bidi control characters"),
+            description: format!(
+                "Detected {bidi_or_zero_width} hidden zero-width or bidi control characters"
+            ),
             matched_excerpt: "<unicode-control-sequence>".into(),
         });
     }
@@ -1034,7 +1059,9 @@ pub fn scan_content_for_injection(text: &str) -> InjectionScanResult {
         findings.push(InjectionFinding {
             rule_id: "secret_exposure".into(),
             severity: InjectionSeverity::Medium,
-            description: format!("Redacted {secrets_detected} API key / credential / .env secret pattern(s)"),
+            description: format!(
+                "Redacted {secrets_detected} API key / credential / .env secret pattern(s)"
+            ),
             matched_excerpt: "[REDACTED]".into(),
         });
     }
@@ -1096,9 +1123,7 @@ pub fn redact_secrets(input: &str) -> (String, usize) {
                     || key_upper == "SECRET");
 
             let rhs_trimmed = rhs.trim().trim_matches(|c| c == '"' || c == '\'');
-            if is_sensitive_env_key
-                && rhs_trimmed.len() >= 6
-                && !rhs_trimmed.contains("[REDACTED")
+            if is_sensitive_env_key && rhs_trimmed.len() >= 6 && !rhs_trimmed.contains("[REDACTED")
             {
                 current = format!("{lhs}=[REDACTED]");
                 count += 1;
@@ -1165,8 +1190,8 @@ fn redact_prefix_tokens(line: &str, prefix: &str) -> (String, usize) {
     while idx < line.len() {
         if let Some(rel) = line[idx..].find(prefix) {
             let start = idx + rel;
-            let boundary_ok = start == 0
-                || !bytes[start - 1].is_ascii_alphanumeric() && bytes[start - 1] != b'_';
+            let boundary_ok =
+                start == 0 || !bytes[start - 1].is_ascii_alphanumeric() && bytes[start - 1] != b'_';
             let after_prefix = start + prefix.len();
             let mut end = after_prefix;
             while end < line.len() {
@@ -1407,7 +1432,8 @@ pub fn validate_path_within_workspace(
     }
 
     let in_allowed_root = policy.workspace_roots.iter().any(|root| {
-        let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| normalize_lexical_path(root));
+        let canon_root =
+            std::fs::canonicalize(root).unwrap_or_else(|_| normalize_lexical_path(root));
         resolved == canon_root || resolved.starts_with(&canon_root)
     });
 
@@ -1677,7 +1703,8 @@ impl AutoReviewPolicy {
                     .next()
                     .unwrap_or(raw_bin)
                     .to_ascii_lowercase();
-                let is_forbidden_shell_or_interp = FORBIDDEN_PREFIX_BINARIES.contains(&base.as_str())
+                let is_forbidden_shell_or_interp = FORBIDDEN_PREFIX_BINARIES
+                    .contains(&base.as_str())
                     || base.starts_with("python3.")
                     || base.starts_with("python2.");
                 let has_metachar = [";", "|", "&", ">", "<", "`", "$(", "${", "\n", "\r"]
@@ -1767,7 +1794,10 @@ fn auto_review_rule_matches(rule: &str, searchable_lower: &str) -> bool {
         })
         .collect();
 
-    !tokens.is_empty() && tokens.iter().all(|tok| searchable_lower.contains(tok.as_str()))
+    !tokens.is_empty()
+        && tokens
+            .iter()
+            .all(|tok| searchable_lower.contains(tok.as_str()))
 }
 
 /// Default TTL (1 hour, matching Grok Bot's `36e5` ms) for value-bound single-use approval tokens.
@@ -1865,25 +1895,6 @@ impl ValueBoundApprovalLedger {
         };
         self.tokens.insert(approval_id, token.clone());
         token
-    }
-
-    pub fn issue_approval_now(
-        &mut self,
-        action: impl Into<String>,
-        target: impl Into<String>,
-        working_directory: Option<String>,
-        content_sha256: Option<String>,
-        ttl_ms: Option<i64>,
-    ) -> ValueBoundApprovalToken {
-        let now_ms = Utc::now().timestamp_millis();
-        self.issue_approval(
-            action,
-            target,
-            working_directory,
-            content_sha256,
-            now_ms,
-            ttl_ms.unwrap_or(DEFAULT_VALUE_BOUND_APPROVAL_TTL_MS),
-        )
     }
 
     pub fn get(&self, approval_id: &str) -> Option<&ValueBoundApprovalToken> {
@@ -2011,14 +2022,6 @@ impl SecurityEngine {
         self.tir_policy.allow_external_paths = allow;
     }
 
-    pub fn add_workspace_root(&mut self, root: impl Into<PathBuf>) {
-        self.tir_policy.workspace_roots.push(root.into());
-    }
-
-    pub fn add_denied_path(&mut self, path: impl Into<PathBuf>) {
-        self.tir_policy.denied_paths.push(path.into());
-    }
-
     /// Builds an isolated `SecurityEngine` for a generic delegated subagent:
     /// - Never inherits the parent session's `ApprovalMode::Yolo`, `SessionAllow`, or
     ///   `PermanentAllow` grants (downgrades to `ApprovalMode::Strict`, preserving `Deny` if set).
@@ -2079,63 +2082,6 @@ impl SecurityEngine {
         scan_content_for_injection(text)
     }
 
-    /// Evaluates `(action, resource)` against the composable `override`/`fallback` wildcard
-    /// permission algebra with explicit [`crate::opencode::permissions::EvaluateOptions`].
-    pub fn evaluate_permission(
-        &self,
-        session_id: &str,
-        action: &str,
-        resource: &str,
-        opts: crate::opencode::permissions::EvaluateOptions,
-    ) -> crate::opencode::permissions::PermissionEvaluation {
-        self.permission_policy
-            .evaluate_for_session(session_id, action, resource, opts)
-    }
-
-    /// Evaluates `(action, resource)` honoring the project's `auto_accept` toggle and
-    /// non-bypassable `required: true` floor.
-    pub fn evaluate_permission_for_project(
-        &self,
-        project_id: &str,
-        session_id: &str,
-        action: &str,
-        resource: &str,
-        required: bool,
-    ) -> crate::opencode::permissions::PermissionEvaluation {
-        self.permission_policy
-            .evaluate_for_project(project_id, session_id, action, resource, required)
-    }
-
-    /// Sets per-project client-local `⇧⌘A` Auto-Accept toggle.
-    pub fn set_project_auto_accept(&mut self, project_id: impl Into<String>, enabled: bool) {
-        self.permission_policy.auto_accept.set_project(project_id, enabled);
-    }
-
-    /// Returns whether client-local Auto-Accept is active for `project_id`.
-    pub fn is_project_auto_accept(&self, project_id: &str) -> bool {
-        self.permission_policy.auto_accept.is_enabled(project_id)
-    }
-
-    /// Applies an interactive `once` / `always` / `reject` (with inline guidance) permission reply.
-    pub fn apply_permission_reply(
-        &mut self,
-        session_id: &str,
-        reply: crate::opencode::permissions::PermissionReplyRequest,
-    ) -> crate::opencode::permissions::PermissionReplyOutcome {
-        self.permission_policy.apply_reply(session_id, reply)
-    }
-
-    /// Records a tool call into the per-session 3x Doom-Loop detector.
-    pub fn record_tool_call_doom_loop(
-        &mut self,
-        session_id: &str,
-        tool_name: &str,
-        input: &Value,
-    ) -> crate::opencode::permissions::DoomLoopStatus {
-        self.permission_policy
-            .record_tool_call(session_id, tool_name, input)
-    }
-
     /// Resets the per-session Doom-Loop streak after explicit user confirmation.
     pub fn reset_doom_loop(&mut self, session_id: &str) {
         self.permission_policy.reset_doom_loop(session_id);
@@ -2150,15 +2096,27 @@ mod tests {
     fn test_approval_value_binding_and_shell_prefix_hardening() {
         let mut queue = ApprovalQueue::new(ApprovalMode::Prompt);
         let risk = evaluate_command_risk_detailed("rm -rf ./build");
-        assert!(!queue.check_execution("sess1", "terminal", "rm -rf ./build", &risk).unwrap());
+        assert!(
+            !queue
+                .check_execution("sess1", "terminal", "rm -rf ./build", &risk)
+                .unwrap()
+        );
         let pending = queue.enqueue("sess1", "terminal", "rm -rf ./build", &risk);
         let decided = queue
             .decide(&pending.id, ApprovalDecisionAction::ApproveSession, "user")
             .unwrap();
         assert_eq!(decided.status, ApprovalStatus::ApprovedSession);
-        assert!(queue.check_execution("sess1", "terminal", "rm -rf ./build", &risk).unwrap());
+        assert!(
+            queue
+                .check_execution("sess1", "terminal", "rm -rf ./build", &risk)
+                .unwrap()
+        );
         let risk_root = evaluate_command_risk_detailed("rm -rf /");
-        assert!(!queue.check_execution("sess1", "terminal", "rm -rf /", &risk_root).unwrap());
+        assert!(
+            !queue
+                .check_execution("sess1", "terminal", "rm -rf /", &risk_root)
+                .unwrap()
+        );
         let synth_bash = AutoReviewPolicy::synthesize_allow_rule(
             "terminal",
             &serde_json::json!({"command": "bash -c 'echo hi'"}),

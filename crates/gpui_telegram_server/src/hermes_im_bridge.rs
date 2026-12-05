@@ -2,7 +2,9 @@ use crate::db::miniapp_store::MiniAppRecord;
 use crate::db::{ChatMemberRecord, ChatRecord, CreationOpError, ForumTopicRecord, ServerDatabase};
 use crate::media::cas_store::CasStore;
 use crate::messaging::pipeline::MessagePipeline;
-use crate::miniapp_webmcp::{ MiniAppWebMcpBroker, DEFAULT_TAKEOVER_WAIT_TIMEOUT, DEFAULT_WEBMCP_RPC_TIMEOUT, };
+use crate::miniapp_webmcp::{
+    DEFAULT_TAKEOVER_WAIT_TIMEOUT, DEFAULT_WEBMCP_RPC_TIMEOUT, MiniAppWebMcpBroker,
+};
 use crate::routes::creator_bot::{
     build_default_game_payload, build_default_music_payload, compute_book_word_count,
     default_category_for_engine, default_cover_for_kind, default_engine_for_category,
@@ -10,11 +12,11 @@ use crate::routes::creator_bot::{
     parse_book_chapters_or_default, resolve_owner_display_name, sanitize_recommendation_reason,
     synthesize_and_store_music_tracks,
 };
+use crate::search::PublicCatalogSearchService;
 use crate::search::hybrid_memory::HybridMemoryEngine;
 use crate::search::schema::{SearchDocument, SearchQueryParams};
 use crate::search::tantivy_indexer::TantivyIndexer;
-use crate::search::PublicCatalogSearchService;
-use crate::server::{extract_message_content_text, AppState};
+use crate::server::{AppState, extract_message_content_text};
 use crate::sync::pts_engine::PtsEngine;
 use crate::ws::GatewayHub;
 use chrono::Utc;
@@ -36,7 +38,7 @@ use gpui_telegram_proto::miniapp_contracts::{
 };
 use gpui_telegram_proto::sync::{PtsUpdate, ReactionEvent, UpdateEvent};
 use gpui_telegram_proto::ws::WsServerFrame;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::sync::{Arc, OnceLock, Weak};
 use uuid::Uuid;
 
@@ -44,14 +46,26 @@ fn extract_webmcp_page_error(summary: Option<&Value>) -> Option<String> {
     let obj = summary?.as_object()?;
     if let Some(boot_err) = obj
         .get("boot_error")
-        .and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty())
-    { return Some(boot_err.to_string()); }
-    if let Some(arr) = obj.get("page_errors").and_then(|v| v.as_array()) {
-        let msgs: Vec<&str> = arr.iter().filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
-            .collect();
-        if !msgs.is_empty() { return Some(msgs.join("; ")); }
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(boot_err.to_string());
     }
-    if let Some(toast) = obj.get("visible_toast").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty())
+    if let Some(arr) = obj.get("page_errors").and_then(|v| v.as_array()) {
+        let msgs: Vec<&str> = arr
+            .iter()
+            .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+            .collect();
+        if !msgs.is_empty() {
+            return Some(msgs.join("; "));
+        }
+    }
+    if let Some(toast) = obj
+        .get("visible_toast")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
     {
         let lower = toast.to_ascii_lowercase();
         const INDICATORS: [&str; 10] = [
@@ -66,7 +80,9 @@ fn extract_webmcp_page_error(summary: Option<&Value>) -> Option<String> {
             "崩溃",
             "failed",
         ];
-        if INDICATORS.iter().any(|ind| lower.contains(ind)) { return Some(toast.to_string()); }
+        if INDICATORS.iter().any(|ind| lower.contains(ind)) {
+            return Some(toast.to_string());
+        }
     }
     None
 }
@@ -114,27 +130,45 @@ impl ServerPlatformImBridge {
         }
     }
 
-    pub fn with_cas(mut self, cas: Weak<CasStore>) -> Self { self.cas = Some(cas); self }
+    pub fn with_cas(mut self, cas: Weak<CasStore>) -> Self {
+        self.cas = Some(cas);
+        self
+    }
 
     fn resolve_cas(&self) -> Option<Arc<CasStore>> {
-        self.cas.as_ref().and_then(Weak::upgrade)
-            .or_else(|| { self.state_weak.get().and_then(Weak::upgrade).map(|s| Arc::clone(&s.cas)) })
+        self.cas.as_ref().and_then(Weak::upgrade).or_else(|| {
+            self.state_weak
+                .get()
+                .and_then(Weak::upgrade)
+                .map(|s| Arc::clone(&s.cas))
+        })
     }
 
     /// Strict owner pinning for private cloud creation mutations/reads:
     /// NEVER falls back to `caller.bot_id` and NEVER trusts an `owner_user_id` argument.
     fn require_authenticated_owner(caller: &PlatformImCaller) -> Result<UserId, String> {
-        caller.user_id.filter(|&u| u > 0).map(UserId)
-            .ok_or_else(|| { "Authenticated user_id is required for private cloud creation operations".into() })
+        caller
+            .user_id
+            .filter(|&u| u > 0)
+            .map(UserId)
+            .ok_or_else(|| {
+                "Authenticated user_id is required for private cloud creation operations".into()
+            })
     }
 
     fn emit_creation_changed(&self, dto: &UserCreationDto) {
-        if let Some(hub) = self.gateway_hub.upgrade() { emit_user_creation_changed_to_hub(&hub, dto); }
+        if let Some(hub) = self.gateway_hub.upgrade() {
+            emit_user_creation_changed_to_hub(&hub, dto);
+        }
     }
 
     fn resolve_caller_user(&self, caller: &PlatformImCaller) -> Result<UserId, String> {
-        if let Some(uid) = caller.user_id.filter(|&u| u > 0) { return Ok(UserId(uid)); }
-        if let Some(bid) = caller.bot_id.filter(|&b| b > 0) { return Ok(UserId(bid as u64)); }
+        if let Some(uid) = caller.user_id.filter(|&u| u > 0) {
+            return Ok(UserId(uid));
+        }
+        if let Some(bid) = caller.bot_id.filter(|&b| b > 0) {
+            return Ok(UserId(bid as u64));
+        }
         if let Some(ref agent_id) = caller.bound_agent_id {
             if let Ok(bots) = self.db.list_all_bots() {
                 if let Some(bot) = bots.into_iter().find(|b| b.agent_id == *agent_id) {
@@ -162,21 +196,43 @@ impl ServerPlatformImBridge {
     fn require_chat_id(args: &Value, caller: &PlatformImCaller) -> Result<ChatId, String> {
         if let Some(pinned) = caller.chat_id {
             Self::reject_cross_chat_arg(args, pinned)?;
-            if pinned <= 0 { return Err("Positive 'chat_id' is required".to_string()); }
+            if pinned <= 0 {
+                return Err("Positive 'chat_id' is required".to_string());
+            }
             return Ok(ChatId(pinned));
         }
-        args.get("chat_id").and_then(|v| v.as_i64()).filter(|&c| c > 0).map(ChatId)
+        args.get("chat_id")
+            .and_then(|v| v.as_i64())
+            .filter(|&c| c > 0)
+            .map(ChatId)
             .ok_or_else(|| "Positive 'chat_id' is required".to_string())
     }
 
-    fn check_membership(&self, chat_id: ChatId, user_id: UserId) -> Result<(ChatRecord, bool), String> {
-        let chat = self.db.get_chat(chat_id).map_err(|e| e.to_string())?
+    fn check_membership(
+        &self,
+        chat_id: ChatId,
+        user_id: UserId,
+    ) -> Result<(ChatRecord, bool), String> {
+        let chat = self
+            .db
+            .get_chat(chat_id)
+            .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("Chat {} not found", chat_id.0))?;
-        let member = self.db.get_chat_member(chat_id, user_id).map_err(|e| e.to_string())?;
+        let member = self
+            .db
+            .get_chat_member(chat_id, user_id)
+            .map_err(|e| e.to_string())?;
         let is_creator = chat.creator_id == user_id;
         let is_active = is_creator
-            || member.as_ref().is_some_and(|m| !ServerDatabase::is_inactive_member_role(&m.role));
-        if !is_active { return Err(format!("User {} is not an active member of chat {}", user_id.0, chat_id.0)); }
+            || member
+                .as_ref()
+                .is_some_and(|m| !ServerDatabase::is_inactive_member_role(&m.role));
+        if !is_active {
+            return Err(format!(
+                "User {} is not an active member of chat {}",
+                user_id.0, chat_id.0
+            ));
+        }
         let is_admin = is_creator
             || member.as_ref().is_some_and(|m| {
                 ServerDatabase::is_admin_member_role(&m.role) || m.admin_rights != 0
@@ -184,9 +240,17 @@ impl ServerPlatformImBridge {
         Ok((chat, is_admin))
     }
 
-    fn check_send_permitted(&self, chat_id: ChatId, user_id: UserId) -> Result<(ChatRecord, bool), String> {
+    fn check_send_permitted(
+        &self,
+        chat_id: ChatId,
+        user_id: UserId,
+    ) -> Result<(ChatRecord, bool), String> {
         let (chat, is_admin) = self.check_membership(chat_id, user_id)?;
-        if let Some(m) = self.db.get_chat_member(chat_id, user_id).map_err(|e| e.to_string())? {
+        if let Some(m) = self
+            .db
+            .get_chat_member(chat_id, user_id)
+            .map_err(|e| e.to_string())?
+        {
             if m.role.trim().eq_ignore_ascii_case("restricted") && (m.banned_rights & 1) != 0 {
                 return Err("User is restricted from sending messages".to_string());
             }
@@ -197,7 +261,9 @@ impl ServerPlatformImBridge {
                     if peer_uid != user_id
                         && (self.db.is_user_blocked(peer_uid, user_id).unwrap_or(false)
                             || self.db.is_user_blocked(user_id, peer_uid).unwrap_or(false))
-                    { return Err("Cannot send messages in a blocked direct chat".to_string()); }
+                    {
+                        return Err("Cannot send messages in a blocked direct chat".to_string());
+                    }
                 }
             }
         }
@@ -224,39 +290,65 @@ impl ServerPlatformImBridge {
         caller: &PlatformImCaller,
         caller_uid: UserId,
     ) -> Result<(MiniAppRecord, Option<ChatId>), String> {
-        let explicit_bot = args.get("bot_username").and_then(|v| v.as_str())
-            .map(|s| s.trim().trim_start_matches('@').to_string()).filter(|s| !s.is_empty());
-        let explicit_short = args.get("short_name").and_then(|v| v.as_str()).map(|s| s.trim().to_string())
+        let explicit_bot = args
+            .get("bot_username")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().trim_start_matches('@').to_string())
+            .filter(|s| !s.is_empty());
+        let explicit_short = args
+            .get("short_name")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
         let app = if let (Some(bot_un), Some(short)) = (&explicit_bot, &explicit_short) {
-            self.db.get_mini_app(bot_un, short).map_err(|e| e.to_string())?
+            self.db
+                .get_mini_app(bot_un, short)
+                .map_err(|e| e.to_string())?
                 .ok_or_else(|| format!("MiniApp '{bot_un}/{short}' not found"))?
         } else if let Some(bot_un) = &explicit_bot {
-            let bot = self.db.get_bot_by_username(bot_un).map_err(|e| e.to_string())?
+            let bot = self
+                .db
+                .get_bot_by_username(bot_un)
+                .map_err(|e| e.to_string())?
                 .ok_or_else(|| format!("Bot '@{bot_un}' not found"))?;
-            self.db.list_mini_apps_for_bot(bot.bot_user_id).map_err(|e| e.to_string())?.into_iter().next()
+            self.db
+                .list_mini_apps_for_bot(bot.bot_user_id)
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .next()
                 .ok_or_else(|| format!("Bot '@{bot_un}' has no attached Mini App"))?
         } else if let Some(bot_id) = caller.bot_id.filter(|&id| id > 0) {
-            let apps = self.db.list_mini_apps_for_bot(bot_id).map_err(|e| e.to_string())?;
+            let apps = self
+                .db
+                .list_mini_apps_for_bot(bot_id)
+                .map_err(|e| e.to_string())?;
             if let Some(short) = &explicit_short {
-                apps.into_iter().find(|a| a.short_name.eq_ignore_ascii_case(short))
+                apps.into_iter()
+                    .find(|a| a.short_name.eq_ignore_ascii_case(short))
                     .ok_or_else(|| format!("MiniApp '{short}' not found on caller bot {bot_id}"))?
             } else {
-                apps.into_iter().next().ok_or_else(|| format!("Caller bot {bot_id} has no attached Mini App"))?
+                apps.into_iter()
+                    .next()
+                    .ok_or_else(|| format!("Caller bot {bot_id} has no attached Mini App"))?
             }
         } else {
             return Err("'bot_username' and 'short_name' are required".to_string());
         };
 
-        let explicit_chat = args.get("chat_id").and_then(|v| v.as_i64()).filter(|&c| c > 0);
+        let explicit_chat = args
+            .get("chat_id")
+            .and_then(|v| v.as_i64())
+            .filter(|&c| c > 0);
         let target_chat = if let Some(pinned) = caller.chat_id {
             Self::reject_cross_chat_arg(args, pinned)?;
             Some(ChatId(pinned)).filter(|c| c.0 > 0)
         } else {
             explicit_chat.map(ChatId)
         };
-        if let Some(chat_id) = target_chat { let _ = self.check_membership(chat_id, caller_uid)?; }
+        if let Some(chat_id) = target_chat {
+            let _ = self.check_membership(chat_id, caller_uid)?;
+        }
         Ok((app, target_chat))
     }
 
@@ -318,8 +410,14 @@ impl ServerPlatformImBridge {
         args: &Value,
     ) -> Result<Value, String> {
         let uid = caller_uid.0 as i64;
-        let latest = self.db.get_latest_mini_app_state_for_bot_user(uid, app.bot_user_id).ok().flatten();
-        let current_state: Value = latest.as_ref().and_then(|s| serde_json::from_str(&s.state_json).ok())
+        let latest = self
+            .db
+            .get_latest_mini_app_state_for_bot_user(uid, app.bot_user_id)
+            .ok()
+            .flatten();
+        let current_state: Value = latest
+            .as_ref()
+            .and_then(|s| serde_json::from_str(&s.state_json).ok())
             .unwrap_or_else(|| crate::routes::bots_miniapps::initial_state_for_app(app));
 
         if matches!(tool_name, "get_state" | "page_inspect") {
@@ -330,9 +428,18 @@ impl ServerPlatformImBridge {
             "page_click" => {
                 let selector = args
                     .get("selector")
-                    .and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
-                let text = args.get("text").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
-                let widget_id = args.get("widget_id").and_then(|v| v.as_str()).map(str::trim)
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let text = args
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let widget_id = args
+                    .get("widget_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
                     .filter(|s| !s.is_empty());
                 let schema: Option<MiniAppUiSchema> =
                     serde_json::from_str(&app.ui_schema_json).ok();
@@ -342,8 +449,12 @@ impl ServerPlatformImBridge {
                         "#main-btn" | ".main-btn" | "main_button" | "main-button"
                     )
                 }) || text.is_some_and(|t| {
-                    schema.as_ref().and_then(|sc| sc.main_button.as_ref())
-                        .is_some_and(|mb| { !mb.text.trim().is_empty() && mb.text.trim().eq_ignore_ascii_case(t) })
+                    schema
+                        .as_ref()
+                        .and_then(|sc| sc.main_button.as_ref())
+                        .is_some_and(|mb| {
+                            !mb.text.trim().is_empty() && mb.text.trim().eq_ignore_ascii_case(t)
+                        })
                 });
                 let matches_secondary = selector.is_some_and(|s| {
                     matches!(
@@ -354,18 +465,24 @@ impl ServerPlatformImBridge {
                             | "secondary-button"
                     )
                 }) || text.is_some_and(|t| {
-                    schema.as_ref().and_then(|sc| sc.secondary_button.as_ref())
-                        .is_some_and(|sb| { !sb.text.trim().is_empty() && sb.text.trim().eq_ignore_ascii_case(t) })
+                    schema
+                        .as_ref()
+                        .and_then(|sc| sc.secondary_button.as_ref())
+                        .is_some_and(|sb| {
+                            !sb.text.trim().is_empty() && sb.text.trim().eq_ignore_ascii_case(t)
+                        })
                 });
                 if matches_main {
                     MiniAppActionRequest {
                         action_type: "main_button_click".to_string(),
-                        chat_id: Some(chat_id),..Default::default()
+                        chat_id: Some(chat_id),
+                        ..Default::default()
                     }
                 } else if matches_secondary {
                     MiniAppActionRequest {
                         action_type: "secondary_button_click".to_string(),
-                        chat_id: Some(chat_id),..Default::default()
+                        chat_id: Some(chat_id),
+                        ..Default::default()
                     }
                 } else if let Some(wid) =
                     widget_id.or_else(|| selector.and_then(|s| s.strip_prefix('#')))
@@ -373,13 +490,19 @@ impl ServerPlatformImBridge {
                     MiniAppActionRequest {
                         action_type: "widget_event".to_string(),
                         widget_id: Some(wid.to_string()),
-                        value: args.get("value").cloned().or_else(|| text.map(|t| json!(t))),
-                        chat_id: Some(chat_id),..Default::default()
+                        value: args
+                            .get("value")
+                            .cloned()
+                            .or_else(|| text.map(|t| json!(t))),
+                        chat_id: Some(chat_id),
+                        ..Default::default()
                     }
                 } else if let Some((wid, opt_val)) = text.and_then(|t| {
                     schema.as_ref().and_then(|sc| {
                         sc.widgets.iter().find_map(|w| {
-                            w.options.iter().find(|opt| opt.trim().eq_ignore_ascii_case(t))
+                            w.options
+                                .iter()
+                                .find(|opt| opt.trim().eq_ignore_ascii_case(t))
                                 .map(|opt| (w.id.clone(), opt.clone()))
                         })
                     })
@@ -388,7 +511,8 @@ impl ServerPlatformImBridge {
                         action_type: "widget_event".to_string(),
                         widget_id: Some(wid),
                         value: Some(json!(opt_val)),
-                        chat_id: Some(chat_id),..Default::default()
+                        chat_id: Some(chat_id),
+                        ..Default::default()
                     }
                 } else if selector.is_none() && text.is_none() {
                     return Err("page_click 需要提供 'selector' 或 'text' 参数".to_string());
@@ -397,39 +521,54 @@ impl ServerPlatformImBridge {
                         action_type: "page_click".to_string(),
                         widget_id: selector.or(text).map(str::to_string),
                         value: text.or(selector).map(|s| json!(s)),
-                        chat_id: Some(chat_id),..Default::default()
+                        chat_id: Some(chat_id),
+                        ..Default::default()
                     }
                 }
             }
             "page_fill" => MiniAppActionRequest {
                 action_type: "widget_event".to_string(),
-                widget_id: args.get("widget_id")
+                widget_id: args
+                    .get("widget_id")
                     .or_else(|| args.get("selector"))
-                    .and_then(|v| v.as_str()).map(|s| s.to_string()),
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
                 value: args.get("value").cloned(),
-                chat_id: Some(chat_id),..Default::default()
+                chat_id: Some(chat_id),
+                ..Default::default()
             },
             "page_press_main_button" | "main_button_click" => MiniAppActionRequest {
                 action_type: "main_button_click".to_string(),
-                chat_id: Some(chat_id),..Default::default()
+                chat_id: Some(chat_id),
+                ..Default::default()
             },
             "page_press_secondary_button" | "secondary_button_click" => MiniAppActionRequest {
                 action_type: "secondary_button_click".to_string(),
-                chat_id: Some(chat_id),..Default::default()
+                chat_id: Some(chat_id),
+                ..Default::default()
             },
             other => MiniAppActionRequest {
                 action_type: other.to_string(),
-                widget_id: args.get("widget_id").and_then(|v| v.as_str()).map(str::to_string),
+                widget_id: args
+                    .get("widget_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
                 value: args.get("value").cloned(),
-                data: args.get("data").and_then(|v| v.as_str()).map(str::to_string),
-                chat_id: Some(chat_id),..Default::default()
+                data: args
+                    .get("data")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                chat_id: Some(chat_id),
+                ..Default::default()
             },
         };
         let (next_state, toast, _, _) =
             crate::routes::bots_miniapps::reduce_mini_app_action(app, current_state, &mapped_req);
         let state_str = serde_json::to_string(&next_state).unwrap_or_else(|_| "{}".to_string());
         if let Some(ref existing) = latest {
-            let _ = self.db.update_mini_app_session_state(&existing.query_id, &state_str);
+            let _ = self
+                .db
+                .update_mini_app_session_state(&existing.query_id, &state_str);
         } else {
             let qid = format!("ma_{}", Uuid::new_v4().simple());
             let _ = self.db.create_mini_app_session(
@@ -459,27 +598,50 @@ impl ServerPlatformImBridge {
     fn optional_query_alias<'a>(args: &'a Value) -> Result<Option<&'a str>, String> {
         let primary = Self::optional_string_arg(args, "query")?;
         let fallback = Self::optional_string_arg(args, "q")?;
-        Ok(primary.filter(|s| !s.trim().is_empty()).or_else(|| fallback.filter(|s| !s.trim().is_empty())).or(primary)
+        Ok(primary
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| fallback.filter(|s| !s.trim().is_empty()))
+            .or(primary)
             .or(fallback))
     }
 
     fn parse_string_vec(args: &Value, key: &str) -> Result<Option<Vec<String>>, String> {
-        let Some(v) = args.get(key).filter(|v| !v.is_null()) else { return Ok(None); };
-        let arr = v.as_array().ok_or_else(|| format!("'{key}' must be an array of strings"))?;
+        let Some(v) = args.get(key).filter(|v| !v.is_null()) else {
+            return Ok(None);
+        };
+        let arr = v
+            .as_array()
+            .ok_or_else(|| format!("'{key}' must be an array of strings"))?;
         let mut out = Vec::with_capacity(arr.len());
         for item in arr {
-            let s = item.as_str().ok_or_else(|| format!("All items in '{key}' must be strings"))?.trim();
-            if !s.is_empty() { out.push(s.to_string()); }
+            let s = item
+                .as_str()
+                .ok_or_else(|| format!("All items in '{key}' must be strings"))?
+                .trim();
+            if !s.is_empty() {
+                out.push(s.to_string());
+            }
         }
         Ok(Some(out))
     }
 
     fn parse_optional_creation_kind(args: &Value) -> Result<Option<CreationKind>, String> {
-        let Some(val) = args.get("kind").filter(|v| !v.is_null()) else { return Ok(None); };
-        let raw = val.as_str().ok_or_else(|| "'kind' must be a string".to_string())?.trim();
-        if raw.is_empty() || raw.eq_ignore_ascii_case("all") { return Ok(None); }
-        if raw.eq_ignore_ascii_case("apps") { return Ok(Some(CreationKind::App)); }
-        CreationKind::parse(raw).map(Some).ok_or_else(|| format!("Invalid kind '{raw}'"))
+        let Some(val) = args.get("kind").filter(|v| !v.is_null()) else {
+            return Ok(None);
+        };
+        let raw = val
+            .as_str()
+            .ok_or_else(|| "'kind' must be a string".to_string())?
+            .trim();
+        if raw.is_empty() || raw.eq_ignore_ascii_case("all") {
+            return Ok(None);
+        }
+        if raw.eq_ignore_ascii_case("apps") {
+            return Ok(Some(CreationKind::App));
+        }
+        CreationKind::parse(raw)
+            .map(Some)
+            .ok_or_else(|| format!("Invalid kind '{raw}'"))
     }
 
     fn map_creation_op_err(err: CreationOpError) -> String {
@@ -490,7 +652,9 @@ impl ServerPlatformImBridge {
                 format!("revision_conflict: expected revision {expected}, current is {current}")
             }
             CreationOpError::InvalidState { code, message } => format!("{code}: {message}"),
-            CreationOpError::ValidationFailed(errors) => { format!("validation_failed: {}", errors.join("; ")) }
+            CreationOpError::ValidationFailed(errors) => {
+                format!("validation_failed: {}", errors.join("; "))
+            }
             CreationOpError::BadRequest { code, message } => format!("{code}: {message}"),
             CreationOpError::Db(e) => format!("database_error: {e}"),
         }
@@ -500,43 +664,74 @@ impl ServerPlatformImBridge {
         AppleDeepLink::for_creation(AppleDeepLinkSection::Creations, creation_id).to_uri()
     }
 
-    fn exec_create_book(&self, args: &Value, caller: &PlatformImCaller, now_ms: i64) -> Result<Value, String> {
+    fn exec_create_book(
+        &self,
+        args: &Value,
+        caller: &PlatformImCaller,
+        now_ms: i64,
+    ) -> Result<Value, String> {
         let owner_uid = Self::require_authenticated_owner(caller)?;
-        let title = Self::optional_string_arg(args, "title")?.map(str::trim).filter(|s| !s.is_empty())
+        let title = Self::optional_string_arg(args, "title")?
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .ok_or_else(|| "'title' is required".to_string())?;
-        let subtitle = Self::optional_string_arg(args, "subtitle")?.map(str::trim).unwrap_or("").to_string();
+        let subtitle = Self::optional_string_arg(args, "subtitle")?
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
         let summary = match Self::optional_string_arg(args, "summary")? {
             Some(s) => s.trim().to_string(),
             None => ensure_bot_summary(title, None, CreationKind::Book),
         };
         let author = Self::optional_string_arg(args, "author")?
-            .map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
             .unwrap_or_else(|| resolve_owner_display_name(&self.db, owner_uid));
-        let language = Self::optional_string_arg(args, "language")?.map(str::trim).filter(|s| !s.is_empty())
-            .map(ToString::to_string).unwrap_or_else(|| detect_language(&format!("{title} {summary}")));
+        let language = Self::optional_string_arg(args, "language")?
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| detect_language(&format!("{title} {summary}")));
         let genres = Self::parse_string_vec(args, "genres")?
             .unwrap_or_else(|| vec!["Fiction".into(), "Originals".into()]);
-        let tags = Self::parse_string_vec(args, "tags")?.unwrap_or_else(|| vec!["bot-created".into(), "book".into()]);
+        let tags = Self::parse_string_vec(args, "tags")?
+            .unwrap_or_else(|| vec!["bot-created".into(), "book".into()]);
         let cover = match args.get("cover").filter(|v| !v.is_null()) {
             Some(v) => serde_json::from_value::<CoverArtwork>(v.clone())
                 .map_err(|e| format!("Invalid 'cover': {e}"))?,
             None => default_cover_for_kind(CreationKind::Book),
         };
-        let chapters = parse_book_chapters_or_default(args.get("chapters"), title, &summary, &author, &language)?;
+        let chapters = parse_book_chapters_or_default(
+            args.get("chapters"),
+            title,
+            &summary,
+            &author,
+            &language,
+        )?;
         let (word_count, estimated_read_mins) = compute_book_word_count(&chapters);
-        let series_name = Self::optional_string_arg(args, "series_name")?.map(str::trim).filter(|s| !s.is_empty())
+        let series_name = Self::optional_string_arg(args, "series_name")?
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(ToString::to_string);
         let series_index = match args.get("series_index").filter(|v| !v.is_null()) {
             Some(v) => {
-                let n = v.as_i64().filter(|&n| n >= 1).and_then(|n| u32::try_from(n).ok()).ok_or_else(|| {
+                let n = v
+                    .as_i64()
+                    .filter(|&n| n >= 1)
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or_else(|| {
                         "'series_index' must be a positive 32-bit integer".to_string()
                     })?;
                 Some(n)
             }
             None => None,
         };
-        let blurb = Self::optional_string_arg(args, "blurb")?.map(str::trim).filter(|s| !s.is_empty())
-            .map(ToString::to_string).unwrap_or_else(|| summary.clone());
+        let blurb = Self::optional_string_arg(args, "blurb")?
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| summary.clone());
 
         let book_payload = BookPayload {
             author: author.clone(),
@@ -563,7 +758,10 @@ impl ServerPlatformImBridge {
             creator_chat_id: caller.chat_id,
             payload: CreationPayload::Book(book_payload),
         };
-        let dto = self.db.create_user_creation(owner_uid, &req, now_ms).map_err(Self::map_creation_op_err)?;
+        let dto = self
+            .db
+            .create_user_creation(owner_uid, &req, now_ms)
+            .map_err(Self::map_creation_op_err)?;
         self.emit_creation_changed(&dto);
         let deep_link = Self::creation_deep_link(&dto.creation_id);
         Ok(json!({
@@ -580,76 +778,122 @@ impl ServerPlatformImBridge {
         }))
     }
 
-    async fn exec_create_music(&self, args: &Value, caller: &PlatformImCaller, now_ms: i64) -> Result<Value, String> {
+    async fn exec_create_music(
+        &self,
+        args: &Value,
+        caller: &PlatformImCaller,
+        now_ms: i64,
+    ) -> Result<Value, String> {
         let owner_uid = Self::require_authenticated_owner(caller)?;
-        let title = Self::optional_string_arg(args, "title")?.map(str::trim).filter(|s| !s.is_empty())
+        let title = Self::optional_string_arg(args, "title")?
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .ok_or_else(|| "'title' is required".to_string())?;
-        let subtitle = Self::optional_string_arg(args, "subtitle")?.map(str::trim).unwrap_or("").to_string();
+        let subtitle = Self::optional_string_arg(args, "subtitle")?
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
         let summary = match Self::optional_string_arg(args, "summary")? {
             Some(s) => s.trim().to_string(),
             None => ensure_bot_summary(title, None, CreationKind::Music),
         };
-        let artist = Self::optional_string_arg(args, "artist")?.map(str::trim).filter(|s| !s.is_empty())
-            .map(ToString::to_string).unwrap_or_else(|| resolve_owner_display_name(&self.db, owner_uid));
-        let language = Self::optional_string_arg(args, "language")?.map(str::trim).filter(|s| !s.is_empty())
-            .map(ToString::to_string).unwrap_or_else(|| detect_language(&format!("{title} {summary}")));
+        let artist = Self::optional_string_arg(args, "artist")?
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| resolve_owner_display_name(&self.db, owner_uid));
+        let language = Self::optional_string_arg(args, "language")?
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| detect_language(&format!("{title} {summary}")));
         let bpm = match args.get("bpm").filter(|v| !v.is_null()) {
             Some(v) => {
-                let n = v.as_i64().ok_or_else(|| "'bpm' must be an integer between 30 and 300".to_string())?;
-                if !(30..=300).contains(&n) { return Err("'bpm' must be between 30 and 300".to_string()); }
+                let n = v
+                    .as_i64()
+                    .ok_or_else(|| "'bpm' must be an integer between 30 and 300".to_string())?;
+                if !(30..=300).contains(&n) {
+                    return Err("'bpm' must be between 30 and 300".to_string());
+                }
                 n as u16
             }
             None => 108,
         };
-        let musical_key = Self::optional_string_arg(args, "musical_key")?.map(str::trim).filter(|s| !s.is_empty());
-        let primary_genre = Self::optional_string_arg(args, "primary_genre")?.map(str::trim)
+        let musical_key = Self::optional_string_arg(args, "musical_key")?
+            .map(str::trim)
             .filter(|s| !s.is_empty());
-        let album_title_opt = Self::optional_string_arg(args, "album_title")?.map(str::trim)
+        let primary_genre = Self::optional_string_arg(args, "primary_genre")?
+            .map(str::trim)
             .filter(|s| !s.is_empty());
-        let time_signature_opt = Self::optional_string_arg(args, "time_signature")?.map(str::trim)
+        let album_title_opt = Self::optional_string_arg(args, "album_title")?
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let time_signature_opt = Self::optional_string_arg(args, "time_signature")?
+            .map(str::trim)
             .filter(|s| !s.is_empty());
 
-        let mut music_payload = if let Some(tracks_val) = args.get("tracks").filter(|v| !v.is_null())
-        {
-            let tracks: Vec<MusicTrack> = serde_json::from_value(tracks_val.clone())
-                .map_err(|e| format!("Invalid 'tracks': {e}"))?;
-            let total_duration_secs: u32 = tracks.iter().fold(0u32, |acc, t| acc.saturating_add(t.duration_secs));
-            MusicPayload {
-                artist: artist.clone(),
-                album_title: album_title_opt.unwrap_or(title).to_string(),
-                release_year: Utc::now().format("%Y").to_string().parse::<u16>().unwrap_or(2026),
-                primary_genre: primary_genre.unwrap_or("Electronic").to_string(),
-                mood_tags: Self::parse_string_vec(args, "mood_tags")?.unwrap_or_else(|| vec!["Original".into()]),
-                bpm,
-                musical_key: musical_key.unwrap_or("C major").to_string(),
-                time_signature: time_signature_opt.unwrap_or("4/4").to_string(),
-                total_duration_secs,
-                tracks,
-            }
-        } else {
-            let mut built = build_default_music_payload(
-                title,
-                &summary,
-                &artist,
-                bpm,
-                musical_key,
-                primary_genre,
-                &language,
-                (owner_uid.0 ^ (now_ms as u64)).wrapping_add(31),
-            );
-            if let Some(album) = album_title_opt { built.album_title = album.to_string(); }
-            if let Some(ts) = time_signature_opt { built.time_signature = ts.to_string(); }
-            if let Some(moods) = Self::parse_string_vec(args, "mood_tags")? { built.mood_tags = moods; }
-            built
-        };
+        let mut music_payload =
+            if let Some(tracks_val) = args.get("tracks").filter(|v| !v.is_null()) {
+                let tracks: Vec<MusicTrack> = serde_json::from_value(tracks_val.clone())
+                    .map_err(|e| format!("Invalid 'tracks': {e}"))?;
+                let total_duration_secs: u32 = tracks
+                    .iter()
+                    .fold(0u32, |acc, t| acc.saturating_add(t.duration_secs));
+                MusicPayload {
+                    artist: artist.clone(),
+                    album_title: album_title_opt.unwrap_or(title).to_string(),
+                    release_year: Utc::now()
+                        .format("%Y")
+                        .to_string()
+                        .parse::<u16>()
+                        .unwrap_or(2026),
+                    primary_genre: primary_genre.unwrap_or("Electronic").to_string(),
+                    mood_tags: Self::parse_string_vec(args, "mood_tags")?
+                        .unwrap_or_else(|| vec!["Original".into()]),
+                    bpm,
+                    musical_key: musical_key.unwrap_or("C major").to_string(),
+                    time_signature: time_signature_opt.unwrap_or("4/4").to_string(),
+                    total_duration_secs,
+                    tracks,
+                }
+            } else {
+                let mut built = build_default_music_payload(
+                    title,
+                    &summary,
+                    &artist,
+                    bpm,
+                    musical_key,
+                    primary_genre,
+                    &language,
+                    (owner_uid.0 ^ (now_ms as u64)).wrapping_add(31),
+                );
+                if let Some(album) = album_title_opt {
+                    built.album_title = album.to_string();
+                }
+                if let Some(ts) = time_signature_opt {
+                    built.time_signature = ts.to_string();
+                }
+                if let Some(moods) = Self::parse_string_vec(args, "mood_tags")? {
+                    built.mood_tags = moods;
+                }
+                built
+            };
 
         let synthesize_audio = match args.get("synthesize_audio").filter(|v| !v.is_null()) {
-            Some(v) => v.as_bool().ok_or_else(|| "'synthesize_audio' must be a boolean".to_string())?,
+            Some(v) => v
+                .as_bool()
+                .ok_or_else(|| "'synthesize_audio' must be a boolean".to_string())?,
             None => true,
         };
         let cas_opt = self.resolve_cas();
         let audio_media_file_ids = if synthesize_audio {
-            synthesize_and_store_music_tracks(&self.db, cas_opt.as_deref(), owner_uid, &mut music_payload, now_ms)
+            synthesize_and_store_music_tracks(
+                &self.db,
+                cas_opt.as_deref(),
+                owner_uid,
+                &mut music_payload,
+                now_ms,
+            )
             .await
         } else {
             Vec::new()
@@ -681,7 +925,10 @@ impl ServerPlatformImBridge {
             creator_chat_id: caller.chat_id,
             payload: CreationPayload::Music(music_payload),
         };
-        let dto = self.db.create_user_creation(owner_uid, &req, now_ms).map_err(Self::map_creation_op_err)?;
+        let dto = self
+            .db
+            .create_user_creation(owner_uid, &req, now_ms)
+            .map_err(Self::map_creation_op_err)?;
         self.emit_creation_changed(&dto);
         let deep_link = Self::creation_deep_link(&dto.creation_id);
         Ok(json!({
@@ -699,39 +946,66 @@ impl ServerPlatformImBridge {
         }))
     }
 
-    fn exec_create_game(&self, args: &Value, caller: &PlatformImCaller, now_ms: i64) -> Result<Value, String> {
+    fn exec_create_game(
+        &self,
+        args: &Value,
+        caller: &PlatformImCaller,
+        now_ms: i64,
+    ) -> Result<Value, String> {
         let owner_uid = Self::require_authenticated_owner(caller)?;
-        let title = Self::optional_string_arg(args, "title")?.map(str::trim).filter(|s| !s.is_empty())
+        let title = Self::optional_string_arg(args, "title")?
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .ok_or_else(|| "'title' is required".to_string())?;
-        let subtitle = Self::optional_string_arg(args, "subtitle")?.map(str::trim).unwrap_or("").to_string();
+        let subtitle = Self::optional_string_arg(args, "subtitle")?
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
         let summary = match Self::optional_string_arg(args, "summary")? {
             Some(s) => s.trim().to_string(),
             None => ensure_bot_summary(title, None, CreationKind::Game),
         };
         let developer = Self::optional_string_arg(args, "developer")?
-            .map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
             .unwrap_or_else(|| resolve_owner_display_name(&self.db, owner_uid));
-        let language = Self::optional_string_arg(args, "language")?.map(str::trim).filter(|s| !s.is_empty())
-            .map(ToString::to_string).unwrap_or_else(|| detect_language(&format!("{title} {summary}")));
+        let language = Self::optional_string_arg(args, "language")?
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| detect_language(&format!("{title} {summary}")));
 
         let explicit_category = match args.get("category").filter(|v| !v.is_null()) {
             Some(v) => {
-                let raw = v.as_str().ok_or_else(|| "'category' must be a string".to_string())?.trim();
+                let raw = v
+                    .as_str()
+                    .ok_or_else(|| "'category' must be a string".to_string())?
+                    .trim();
                 if raw.is_empty() {
                     None
                 } else {
-                    Some(GameCategory::parse(raw).ok_or_else(|| format!("Invalid game category '{raw}'"))?,)
+                    Some(
+                        GameCategory::parse(raw)
+                            .ok_or_else(|| format!("Invalid game category '{raw}'"))?,
+                    )
                 }
             }
             None => None,
         };
         let explicit_engine = match args.get("engine_kind").filter(|v| !v.is_null()) {
             Some(v) => {
-                let raw = v.as_str().ok_or_else(|| "'engine_kind' must be a string".to_string())?.trim();
+                let raw = v
+                    .as_str()
+                    .ok_or_else(|| "'engine_kind' must be a string".to_string())?
+                    .trim();
                 if raw.is_empty() {
                     None
                 } else {
-                    Some(GameEngineKind::parse(raw).ok_or_else(|| format!("Invalid game engine_kind '{raw}'"))?,)
+                    Some(
+                        GameEngineKind::parse(raw)
+                            .ok_or_else(|| format!("Invalid game engine_kind '{raw}'"))?,
+                    )
                 }
             }
             None => None,
@@ -751,7 +1025,8 @@ impl ServerPlatformImBridge {
                         ));
                     }
                 }
-                let category = explicit_category.unwrap_or_else(|| default_category_for_engine(spec_engine));
+                let category =
+                    explicit_category.unwrap_or_else(|| default_category_for_engine(spec_engine));
                 let mut base = build_default_game_payload(
                     title,
                     &summary,
@@ -764,10 +1039,19 @@ impl ServerPlatformImBridge {
                 base.spec = spec;
                 base
             } else {
-                let engine_kind = explicit_engine.or_else(|| explicit_category.map(default_engine_for_category))
+                let engine_kind = explicit_engine
+                    .or_else(|| explicit_category.map(default_engine_for_category))
                     .unwrap_or(GameEngineKind::GridPuzzle);
-                let category = explicit_category.unwrap_or_else(|| default_category_for_engine(engine_kind));
-                build_default_game_payload(title, &summary, &developer, category, engine_kind, &language)
+                let category =
+                    explicit_category.unwrap_or_else(|| default_category_for_engine(engine_kind));
+                build_default_game_payload(
+                    title,
+                    &summary,
+                    &developer,
+                    category,
+                    engine_kind,
+                    &language,
+                )
             };
 
         if let Some(hint) = Self::optional_string_arg(args, "controls_hint")? {
@@ -777,11 +1061,16 @@ impl ServerPlatformImBridge {
             game_payload.rules_markdown = rules.trim().to_string();
         }
         if let Some(v) = args.get("supports_leaderboard").filter(|v| !v.is_null()) {
-            game_payload.supports_leaderboard = v.as_bool()
+            game_payload.supports_leaderboard = v
+                .as_bool()
                 .ok_or_else(|| "'supports_leaderboard' must be a boolean".to_string())?;
         }
         if let Some(v) = args.get("estimated_session_mins").filter(|v| !v.is_null()) {
-            let mins = v.as_i64().filter(|&n| n >= 1).and_then(|n| u32::try_from(n).ok()).ok_or_else(|| {
+            let mins = v
+                .as_i64()
+                .filter(|&n| n >= 1)
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| {
                     "'estimated_session_mins' must be a positive 32-bit integer".to_string()
                 })?;
             game_payload.estimated_session_mins = mins;
@@ -794,7 +1083,8 @@ impl ServerPlatformImBridge {
 
         let genres = Self::parse_string_vec(args, "genres")?
             .unwrap_or_else(|| vec![game_payload.category.as_str().to_string(), "Arcade".into()]);
-        let tags = Self::parse_string_vec(args, "tags")?.unwrap_or_else(|| vec!["bot-created".into(), "game".into()]);
+        let tags = Self::parse_string_vec(args, "tags")?
+            .unwrap_or_else(|| vec!["bot-created".into(), "game".into()]);
         let cover = match args.get("cover").filter(|v| !v.is_null()) {
             Some(v) => serde_json::from_value::<CoverArtwork>(v.clone())
                 .map_err(|e| format!("Invalid 'cover': {e}"))?,
@@ -817,7 +1107,10 @@ impl ServerPlatformImBridge {
             creator_chat_id: caller.chat_id,
             payload: CreationPayload::Game(game_payload),
         };
-        let dto = self.db.create_user_creation(owner_uid, &req, now_ms).map_err(Self::map_creation_op_err)?;
+        let dto = self
+            .db
+            .create_user_creation(owner_uid, &req, now_ms)
+            .map_err(Self::map_creation_op_err)?;
         self.emit_creation_changed(&dto);
         let deep_link = Self::creation_deep_link(&dto.creation_id);
         Ok(json!({
@@ -834,39 +1127,52 @@ impl ServerPlatformImBridge {
         }))
     }
 
-    fn exec_update_my_creation(&self, args: &Value, caller: &PlatformImCaller, now_ms: i64) -> Result<Value, String> {
+    fn exec_update_my_creation(
+        &self,
+        args: &Value,
+        caller: &PlatformImCaller,
+        now_ms: i64,
+    ) -> Result<Value, String> {
         let owner_uid = Self::require_authenticated_owner(caller)?;
-        let creation_id = Self::optional_string_arg(args, "creation_id")?.map(str::trim).filter(|s| !s.is_empty())
+        let creation_id = Self::optional_string_arg(args, "creation_id")?
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .ok_or_else(|| "'creation_id' is required".to_string())?;
         let cover = match args.get("cover").filter(|v| !v.is_null()) {
             Some(v) => Some(
-                serde_json::from_value::<CoverArtwork>(v.clone()).map_err(|e| format!("Invalid 'cover': {e}"))?,
+                serde_json::from_value::<CoverArtwork>(v.clone())
+                    .map_err(|e| format!("Invalid 'cover': {e}"))?,
             ),
             None => None,
         };
         let visibility = match args.get("visibility").filter(|v| !v.is_null()) {
             Some(v) => {
-                let raw = v.as_str().ok_or_else(|| "'visibility' must be a string".to_string())?.trim();
+                let raw = v
+                    .as_str()
+                    .ok_or_else(|| "'visibility' must be a string".to_string())?
+                    .trim();
                 if raw.is_empty() {
                     None
                 } else {
-                    Some(CreationVisibility::parse(raw).ok_or_else(|| format!("Invalid visibility '{raw}'"))?,)
+                    Some(
+                        CreationVisibility::parse(raw)
+                            .ok_or_else(|| format!("Invalid visibility '{raw}'"))?,
+                    )
                 }
             }
             None => None,
         };
         let payload = match args.get("payload").filter(|v| !v.is_null()) {
             Some(v) => Some(
-                serde_json::from_value::<CreationPayload>(v.clone()).map_err(|e| format!("Invalid 'payload': {e}"))?,
+                serde_json::from_value::<CreationPayload>(v.clone())
+                    .map_err(|e| format!("Invalid 'payload': {e}"))?,
             ),
             None => None,
         };
         let expected_revision = match args.get("expected_revision").filter(|v| !v.is_null()) {
-            Some(v) => Some(
-                v.as_i64().filter(|&n| n >= 0).ok_or_else(|| {
-                        "'expected_revision' must be a non-negative 64-bit integer".to_string()
-                    })?,
-            ),
+            Some(v) => Some(v.as_i64().filter(|&n| n >= 0).ok_or_else(|| {
+                "'expected_revision' must be a non-negative 64-bit integer".to_string()
+            })?),
             None => None,
         };
         let req = UpdateCreationRequest {
@@ -880,11 +1186,14 @@ impl ServerPlatformImBridge {
             genres: Self::parse_string_vec(args, "genres")?,
             tags: Self::parse_string_vec(args, "tags")?,
             cover,
-            age_rating: Self::optional_string_arg(args, "age_rating")?.map(|s| s.trim().to_string()),
+            age_rating: Self::optional_string_arg(args, "age_rating")?
+                .map(|s| s.trim().to_string()),
             visibility,
             payload,
         };
-        let dto = self.db.update_user_creation(creation_id, owner_uid, &req, now_ms)
+        let dto = self
+            .db
+            .update_user_creation(creation_id, owner_uid, &req, now_ms)
             .map_err(Self::map_creation_op_err)?;
         self.emit_creation_changed(&dto);
         let deep_link = Self::creation_deep_link(&dto.creation_id);
@@ -899,29 +1208,51 @@ impl ServerPlatformImBridge {
         }))
     }
 
-    fn exec_list_my_creations(&self, args: &Value, caller: &PlatformImCaller) -> Result<Value, String> {
+    fn exec_list_my_creations(
+        &self,
+        args: &Value,
+        caller: &PlatformImCaller,
+    ) -> Result<Value, String> {
         let owner_uid = Self::require_authenticated_owner(caller)?;
         let kind_opt = Self::parse_optional_creation_kind(args)?;
         let status_opt = match args.get("status").filter(|v| !v.is_null()) {
             Some(v) => {
-                let raw = v.as_str().ok_or_else(|| "'status' must be a string".to_string())?.trim();
+                let raw = v
+                    .as_str()
+                    .ok_or_else(|| "'status' must be a string".to_string())?
+                    .trim();
                 if raw.is_empty() || raw.eq_ignore_ascii_case("all") {
                     None
                 } else {
-                    Some(CreationReviewStatus::parse(raw).ok_or_else(|| format!("Invalid status '{raw}'"))?,)
+                    Some(
+                        CreationReviewStatus::parse(raw)
+                            .ok_or_else(|| format!("Invalid status '{raw}'"))?,
+                    )
                 }
             }
             None => None,
         };
-        let query_opt = Self::optional_query_alias(args)?.map(str::trim).filter(|s| !s.is_empty());
-        let resp = self.db.list_my_creations(owner_uid, kind_opt, status_opt, query_opt).map_err(|e| e.to_string())?;
-        let items_with_links: Vec<Value> = resp.items.iter().map(|dto| {
+        let query_opt = Self::optional_query_alias(args)?
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let resp = self
+            .db
+            .list_my_creations(owner_uid, kind_opt, status_opt, query_opt)
+            .map_err(|e| e.to_string())?;
+        let items_with_links: Vec<Value> = resp
+            .items
+            .iter()
+            .map(|dto| {
                 let mut val = serde_json::to_value(dto).unwrap_or_else(|_| json!({}));
                 if let Some(obj) = val.as_object_mut() {
-                    obj.insert("deep_link".to_string(), json!(Self::creation_deep_link(&dto.creation_id)),);
+                    obj.insert(
+                        "deep_link".to_string(),
+                        json!(Self::creation_deep_link(&dto.creation_id)),
+                    );
                 }
                 val
-            }).collect();
+            })
+            .collect();
         Ok(json!({
             "success": true,
             "count": items_with_links.len(),
@@ -937,24 +1268,36 @@ impl ServerPlatformImBridge {
         now_ms: i64,
     ) -> Result<Value, String> {
         let owner_uid = Self::require_authenticated_owner(caller)?;
-        let creation_id = Self::optional_string_arg(args, "creation_id")?.map(str::trim).filter(|s| !s.is_empty())
+        let creation_id = Self::optional_string_arg(args, "creation_id")?
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .ok_or_else(|| "'creation_id' is required".to_string())?;
         let visibility = match args.get("visibility").filter(|v| !v.is_null()) {
             Some(v) => {
-                let raw = v.as_str().ok_or_else(|| "'visibility' must be a string".to_string())?.trim();
+                let raw = v
+                    .as_str()
+                    .ok_or_else(|| "'visibility' must be a string".to_string())?
+                    .trim();
                 if raw.is_empty() {
                     Some(CreationVisibility::Public)
                 } else {
-                    Some(CreationVisibility::parse(raw).ok_or_else(|| format!("Invalid visibility '{raw}'"))?,)
+                    Some(
+                        CreationVisibility::parse(raw)
+                            .ok_or_else(|| format!("Invalid visibility '{raw}'"))?,
+                    )
                 }
             }
             None => Some(CreationVisibility::Public),
         };
-        let notes = Self::optional_string_arg(args, "notes")?.map(str::trim).filter(|s| !s.is_empty())
+        let notes = Self::optional_string_arg(args, "notes")?
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(ToString::to_string);
         let req = SubmitReviewRequest { visibility, notes };
 
-        match self.db.submit_creation_for_review(creation_id, owner_uid, &req, now_ms)
+        match self
+            .db
+            .submit_creation_for_review(creation_id, owner_uid, &req, now_ms)
         {
             Ok(dto) => {
                 self.emit_creation_changed(&dto);
@@ -985,10 +1328,15 @@ impl ServerPlatformImBridge {
     fn exec_search_public_catalog(&self, args: &Value) -> Result<Value, String> {
         let kind_opt = Self::parse_optional_creation_kind(args)?;
         let query_opt = Self::optional_query_alias(args)?;
-        let genre_opt = Self::optional_string_arg(args, "genre")?.map(str::trim).filter(|s| !s.is_empty());
+        let genre_opt = Self::optional_string_arg(args, "genre")?
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let sort = match args.get("sort").filter(|v| !v.is_null()) {
             Some(v) => {
-                let raw = v.as_str().ok_or_else(|| "'sort' must be a string".to_string())?.trim();
+                let raw = v
+                    .as_str()
+                    .ok_or_else(|| "'sort' must be a string".to_string())?
+                    .trim();
                 if raw.is_empty() {
                     CatalogSortMode::Featured
                 } else {
@@ -999,32 +1347,44 @@ impl ServerPlatformImBridge {
         };
         let limit = match args.get("limit").filter(|v| !v.is_null()) {
             Some(v) => {
-                let n = v.as_i64().filter(|&n| (1..=100).contains(&n))
+                let n = v
+                    .as_i64()
+                    .filter(|&n| (1..=100).contains(&n))
                     .ok_or_else(|| "'limit' must be an integer between 1 and 100".to_string())?;
                 n as usize
             }
             None => 20,
         };
         let offset = match args.get("offset").filter(|v| !v.is_null()) {
-            Some(v) => v.as_i64().filter(|&n| n >= 0).and_then(|n| usize::try_from(n).ok())
+            Some(v) => v
+                .as_i64()
+                .filter(|&n| n >= 0)
+                .and_then(|n| usize::try_from(n).ok())
                 .ok_or_else(|| "'offset' must be a non-negative 64-bit integer".to_string())?,
             None => 0,
         };
 
         // Layer 4 Zero-Leak Guarantee: EXCLUSIVELY query PublicCatalogSearchService.
         let catalog = PublicCatalogSearchService::new(Arc::clone(&self.db));
-        let resp = catalog.search_catalog(kind_opt, query_opt, genre_opt, sort, limit, offset)
+        let resp = catalog
+            .search_catalog(kind_opt, query_opt, genre_opt, sort, limit, offset)
             .map_err(|e| e.to_string())?;
-        Ok(json!({ "success": true, "total": resp.total, "count": resp.items.len(), "items": resp.items, }))
+        Ok(
+            json!({ "success": true, "total": resp.total, "count": resp.items.len(), "items": resp.items, }),
+        )
     }
 
     fn exec_recommend_public_creations(&self, args: &Value) -> Result<Value, String> {
         let kind_opt = Self::parse_optional_creation_kind(args)?;
         let query_opt = Self::optional_query_alias(args)?;
-        let genre_opt = Self::optional_string_arg(args, "genre")?.map(str::trim).filter(|s| !s.is_empty());
+        let genre_opt = Self::optional_string_arg(args, "genre")?
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let limit = match args.get("limit").filter(|v| !v.is_null()) {
             Some(v) => {
-                let n = v.as_i64().filter(|&n| (1..=50).contains(&n))
+                let n = v
+                    .as_i64()
+                    .filter(|&n| (1..=50).contains(&n))
                     .ok_or_else(|| "'limit' must be an integer between 1 and 50".to_string())?;
                 n as usize
             }
@@ -1033,8 +1393,12 @@ impl ServerPlatformImBridge {
 
         // Layer 4 Zero-Leak Guarantee: EXCLUSIVELY query PublicCatalogSearchService.
         let catalog = PublicCatalogSearchService::new(Arc::clone(&self.db));
-        let mut resp = catalog.recommend(query_opt, kind_opt, genre_opt, limit).map_err(|e| e.to_string())?;
-        for item in &mut resp.items { item.reason = sanitize_recommendation_reason(&item.reason); }
+        let mut resp = catalog
+            .recommend(query_opt, kind_opt, genre_opt, limit)
+            .map_err(|e| e.to_string())?;
+        for item in &mut resp.items {
+            item.reason = sanitize_recommendation_reason(&item.reason);
+        }
         Ok(json!({ "success": true, "count": resp.items.len(), "items": resp.items, }))
     }
 }
@@ -1058,7 +1422,8 @@ impl PlatformImBridge for ServerPlatformImBridge {
                 };
                 return crate::routes::community::hermes_bridge::execute_community_im_tool(
                     &ctx, tool_name, args, &caller, now_ms,
-                ).await;
+                )
+                .await;
             }
 
             let caller_uid = self.resolve_caller_user(&caller)?;
@@ -1073,8 +1438,14 @@ impl PlatformImBridge for ServerPlatformImBridge {
                             .map_err(|e| format!("Invalid generative_card: {e}"))?;
                         MessageContent::GenerativeCard(card)
                     } else {
-                        let text = args.get("text").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty())
-                            .ok_or_else(|| "Non-empty 'text' or 'generative_card' is required".to_string())?;
+                        let text = args
+                            .get("text")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                "Non-empty 'text' or 'generative_card' is required".to_string()
+                            })?;
                         MessageContent::plain_text(text)
                     };
 
@@ -1089,11 +1460,19 @@ impl PlatformImBridge for ServerPlatformImBridge {
                         msg.reply_to = Some(ReplyHeader::new(MsgId(rid)));
                     }
                     msg.topic_id = args.get("topic_id").and_then(|v| v.as_i64()).map(TopicId);
-                    msg.flags.is_silent = args.get("silent").and_then(|v| v.as_bool()).unwrap_or(false);
-                    msg.client_nonce = args.get("client_nonce")
-                        .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())));
+                    msg.flags.is_silent = args
+                        .get("silent")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    msg.client_nonce = args.get("client_nonce").and_then(|v| {
+                        v.as_u64()
+                            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                    });
 
-                    let pts_update = self.pipeline.process_incoming_message_strict(msg).map_err(|e| e.to_string())?;
+                    let pts_update = self
+                        .pipeline
+                        .process_incoming_message_strict(msg)
+                        .map_err(|e| e.to_string())?;
 
                     let (msg_id, date_ms, indexed_text) = match &pts_update.event {
                         UpdateEvent::NewMessage(saved) => (
@@ -1117,7 +1496,13 @@ impl PlatformImBridge for ServerPlatformImBridge {
                     }
                     if let Some(hm) = self.hybrid_memory.upgrade() {
                         let doc_id = format!("{}:{}", chat_id.0, msg_id);
-                        hm.index_message_or_file(&doc_id, chat_id.0, "message", &indexed_text, vec![]);
+                        hm.index_message_or_file(
+                            &doc_id,
+                            chat_id.0,
+                            "message",
+                            &indexed_text,
+                            vec![],
+                        );
                     }
                     let pts = pts_update.pts;
                     self.broadcast_pts(chat_id, pts_update);
@@ -1132,16 +1517,27 @@ impl PlatformImBridge for ServerPlatformImBridge {
                 "edit_message" => {
                     let chat_id = Self::require_chat_id(args, &caller)?;
                     let (_chat, is_admin) = self.check_membership(chat_id, caller_uid)?;
-                    let msg_id = args.get("message_id").and_then(|v| v.as_i64()).filter(|&id| id > 0)
+                    let msg_id = args
+                        .get("message_id")
+                        .and_then(|v| v.as_i64())
+                        .filter(|&id| id > 0)
                         .ok_or_else(|| "Positive 'message_id' is required".to_string())?;
-                    let text = args.get("text").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty())
+                    let text = args
+                        .get("text")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
                         .ok_or_else(|| "Non-empty 'text' is required".to_string())?;
-                    let existing = self.db.get_message(chat_id, MsgId(msg_id)).map_err(|e| e.to_string())?
+                    let existing = self
+                        .db
+                        .get_message(chat_id, MsgId(msg_id))
+                        .map_err(|e| e.to_string())?
                         .ok_or_else(|| format!("Message {msg_id} not found"))?;
                     if existing.sender_id != caller_uid && !is_admin {
                         return Err("Permission denied: cannot edit another user's message".into());
                     }
-                    let pts_update = self.pipeline
+                    let pts_update = self
+                        .pipeline
                         .edit_message(chat_id, MsgId(msg_id), MessageContent::plain_text(text))
                         .map_err(|e| e.to_string())?;
                     if let Some(idx) = self.search_indexer.upgrade() {
@@ -1172,16 +1568,26 @@ impl PlatformImBridge for ServerPlatformImBridge {
                 "delete_message" => {
                     let chat_id = Self::require_chat_id(args, &caller)?;
                     let (_chat, is_admin) = self.check_membership(chat_id, caller_uid)?;
-                    let mut ids: Vec<i64> = args.get("message_ids").and_then(|v| v.as_array())
-                        .map(|arr| arr.iter().filter_map(|x| x.as_i64()).collect()).unwrap_or_default();
+                    let mut ids: Vec<i64> = args
+                        .get("message_ids")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| arr.iter().filter_map(|x| x.as_i64()).collect())
+                        .unwrap_or_default();
                     if ids.is_empty() {
-                        if let Some(id) = args.get("message_id").and_then(|v| v.as_i64()) { ids.push(id); }
+                        if let Some(id) = args.get("message_id").and_then(|v| v.as_i64()) {
+                            ids.push(id);
+                        }
                     }
-                    if ids.is_empty() { return Err("'message_id' or 'message_ids' is required".into()); }
+                    if ids.is_empty() {
+                        return Err("'message_id' or 'message_ids' is required".into());
+                    }
                     for &id in &ids {
                         if let Ok(Some(m)) = self.db.get_message(chat_id, MsgId(id)) {
                             if m.sender_id != caller_uid && !is_admin {
-                                return Err("Permission denied: cannot delete another user's message".into());
+                                return Err(
+                                    "Permission denied: cannot delete another user's message"
+                                        .into(),
+                                );
                             }
                         }
                     }
@@ -1189,16 +1595,24 @@ impl PlatformImBridge for ServerPlatformImBridge {
                     let prev_pins = self.db.list_pinned_messages(chat_id).unwrap_or_default();
                     let removed_pinned = prev_pins.iter().any(|pid| ids.contains(pid));
                     let msg_ids: Vec<MsgId> = ids.iter().copied().map(MsgId).collect();
-                    let pts_update = self.pipeline.delete_messages(chat_id, msg_ids, revoke)
+                    let pts_update = self
+                        .pipeline
+                        .delete_messages(chat_id, msg_ids, revoke)
                         .map_err(|e| e.to_string())?;
                     if let Some(idx) = self.search_indexer.upgrade() {
                         for &id in &ids {
-                            idx.delete_chat_message_nonblocking(chat_id.0.to_string(), id.to_string());
+                            idx.delete_chat_message_nonblocking(
+                                chat_id.0.to_string(),
+                                id.to_string(),
+                            );
                         }
                         idx.commit_nonblocking();
                     }
                     if let Some(hm) = self.hybrid_memory.upgrade() {
-                        for &id in &ids { let doc_id = format!("{}:{}", chat_id.0, id); hm.remove_document(&doc_id); }
+                        for &id in &ids {
+                            let doc_id = format!("{}:{}", chat_id.0, id);
+                            hm.remove_document(&doc_id);
+                        }
                     }
                     let pts = pts_update.pts;
                     self.broadcast_pts(chat_id, pts_update);
@@ -1212,13 +1626,20 @@ impl PlatformImBridge for ServerPlatformImBridge {
                             },
                         );
                     }
-                    Ok(json!({ "success": true, "chat_id": chat_id.0, "deleted_ids": ids, "pts": pts, }))
+                    Ok(
+                        json!({ "success": true, "chat_id": chat_id.0, "deleted_ids": ids, "pts": pts, }),
+                    )
                 }
                 "pin_message" => {
                     let chat_id = Self::require_chat_id(args, &caller)?;
                     let (_chat, is_admin) = self.check_membership(chat_id, caller_uid)?;
-                    if !is_admin { return Err("Admin rights required to pin/unpin messages".into()); }
-                    let msg_id = args.get("message_id").and_then(|v| v.as_i64()).filter(|&id| id > 0)
+                    if !is_admin {
+                        return Err("Admin rights required to pin/unpin messages".into());
+                    }
+                    let msg_id = args
+                        .get("message_id")
+                        .and_then(|v| v.as_i64())
+                        .filter(|&id| id > 0)
                         .ok_or_else(|| "Positive 'message_id' is required".to_string())?;
                     let unpin = args.get("unpin").and_then(|v| v.as_bool()).unwrap_or(false);
                     if !unpin {
@@ -1229,9 +1650,13 @@ impl PlatformImBridge for ServerPlatformImBridge {
                         }
                     }
                     let pinned_ids = if unpin {
-                        self.db.unpin_message(chat_id, Some(MsgId(msg_id))).map_err(|e| e.to_string())?
+                        self.db
+                            .unpin_message(chat_id, Some(MsgId(msg_id)))
+                            .map_err(|e| e.to_string())?
                     } else {
-                        self.db.pin_message(chat_id, MsgId(msg_id), caller_uid).map_err(|e| e.to_string())?
+                        self.db
+                            .pin_message(chat_id, MsgId(msg_id), caller_uid)
+                            .map_err(|e| e.to_string())?
                     };
                     self.broadcast_event(
                         chat_id,
@@ -1240,17 +1665,31 @@ impl PlatformImBridge for ServerPlatformImBridge {
                             pinned_ids: pinned_ids.iter().copied().map(MsgId).collect(),
                         },
                     );
-                    Ok(json!({ "success": true, "chat_id": chat_id.0, "pinned_message_ids": pinned_ids, }))
+                    Ok(
+                        json!({ "success": true, "chat_id": chat_id.0, "pinned_message_ids": pinned_ids, }),
+                    )
                 }
                 "add_reaction" => {
                     let chat_id = Self::require_chat_id(args, &caller)?;
                     let _ = self.check_membership(chat_id, caller_uid)?;
-                    let msg_id = args.get("message_id").and_then(|v| v.as_i64()).filter(|&id| id > 0)
+                    let msg_id = args
+                        .get("message_id")
+                        .and_then(|v| v.as_i64())
+                        .filter(|&id| id > 0)
                         .ok_or_else(|| "Positive 'message_id' is required".to_string())?;
-                    let emoji = args.get("emoji").or_else(|| args.get("reaction")).and_then(|v| v.as_str())
-                        .map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| "'emoji' is required".to_string())?;
-                    let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("toggle");
-                    let (pts, details, counts) = self.db
+                    let emoji = args
+                        .get("emoji")
+                        .or_else(|| args.get("reaction"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| "'emoji' is required".to_string())?;
+                    let action = args
+                        .get("action")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("toggle");
+                    let (pts, details, counts) = self
+                        .db
                         .toggle_reaction_atomic(chat_id, MsgId(msg_id), caller_uid, emoji, action)
                         .map_err(|e| e.to_string())?;
                     let ev = UpdateEvent::ReactionUpdated(ReactionEvent::new(
@@ -1270,27 +1709,45 @@ impl PlatformImBridge for ServerPlatformImBridge {
                     }))
                 }
                 "search_messages" => {
-                    let query = args.get("query").or_else(|| args.get("q")).and_then(|v| v.as_str()).map(str::trim)
-                        .filter(|s| !s.is_empty()).ok_or_else(|| "Non-empty 'query' is required".to_string())?;
-                    let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20).clamp(1, 100) as usize;
+                    let query = args
+                        .get("query")
+                        .or_else(|| args.get("q"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| "Non-empty 'query' is required".to_string())?;
+                    let limit = args
+                        .get("limit")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(20)
+                        .clamp(1, 100) as usize;
                     let scoped_chat = if let Some(pinned) = caller.chat_id {
                         Self::reject_cross_chat_arg(args, pinned)?;
-                        if pinned <= 0 { return Err("Positive 'chat_id' is required".to_string()); }
+                        if pinned <= 0 {
+                            return Err("Positive 'chat_id' is required".to_string());
+                        }
                         Some(pinned)
                     } else {
-                        args.get("chat_id").and_then(|v| v.as_i64()).filter(|&c| c > 0)
+                        args.get("chat_id")
+                            .and_then(|v| v.as_i64())
+                            .filter(|&c| c > 0)
                     };
                     let allowed_chats: Vec<i64> = if let Some(cid) = scoped_chat {
                         let _ = self.check_membership(ChatId(cid), caller_uid)?;
                         vec![cid]
                     } else {
-                        self.db.list_user_member_chat_ids(caller_uid).unwrap_or_default().into_iter().map(|c| c.0)
+                        self.db
+                            .list_user_member_chat_ids(caller_uid)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|c| c.0)
                             .collect()
                     };
 
                     let mut hits_json = Vec::new();
                     if let Some(hm) = self.hybrid_memory.upgrade() {
-                        let hybrid_hits = hm.search_with_limit(query, None, &allowed_chats, None, limit);
+                        let hybrid_hits =
+                            hm.search_with_limit(query, None, &allowed_chats, None, limit);
                         for h in hybrid_hits {
                             hits_json.push(json!({
                                 "message_id": h.message_id,
@@ -1305,7 +1762,9 @@ impl PlatformImBridge for ServerPlatformImBridge {
                     }
                     if hits_json.is_empty() {
                         if let Some(idx) = self.search_indexer.upgrade() {
-                            if let Ok(t_hits) = idx.search_hits_for_chats(query, &allowed_chats, limit) {
+                            if let Ok(t_hits) =
+                                idx.search_hits_for_chats(query, &allowed_chats, limit)
+                            {
                                 for h in t_hits {
                                     hits_json.push(json!({
                                         "message_id": h.message_id,
@@ -1315,7 +1774,9 @@ impl PlatformImBridge for ServerPlatformImBridge {
                                         "date_ms": h.date,
                                     }));
                                 }
-                            } else if let Ok(t_hits) = idx.search_hits(&SearchQueryParams::new(query).with_limit(limit)) {
+                            } else if let Ok(t_hits) =
+                                idx.search_hits(&SearchQueryParams::new(query).with_limit(limit))
+                            {
                                 for h in t_hits {
                                     if let Ok(cid) = h.chat_id.parse::<i64>() {
                                         if allowed_chats.contains(&cid) {
@@ -1334,16 +1795,41 @@ impl PlatformImBridge for ServerPlatformImBridge {
                     Ok(json!({ "query": query, "count": hits_json.len(), "hits": hits_json, }))
                 }
                 "create_channel" => {
-                    let title = args.get("title").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty())
-                        .ok_or_else(|| "Non-empty 'title' is required".to_string())?.to_string();
-                    let is_forum = args.get("is_forum").and_then(|v| v.as_bool()).unwrap_or(false);
-                    let mut chat_type: u8 = match args.get("chat_type").and_then(|v| v.as_str()).unwrap_or("channel")
-                        .to_ascii_lowercase().as_str()
-                    { "group" => 1, "supergroup" => 2, "channel" => 3, _ => 3, };
-                    if is_forum && chat_type == 1 { chat_type = 2; }
-                    let about = args.get("about").and_then(|v| v.as_str()).map(ToString::to_string);
-                    let username = args.get("username").and_then(|v| v.as_str())
-                        .map(|s| s.trim().trim_start_matches('@').to_string()).filter(|s| !s.is_empty());
+                    let title = args
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| "Non-empty 'title' is required".to_string())?
+                        .to_string();
+                    let is_forum = args
+                        .get("is_forum")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let mut chat_type: u8 = match args
+                        .get("chat_type")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("channel")
+                        .to_ascii_lowercase()
+                        .as_str()
+                    {
+                        "group" => 1,
+                        "supergroup" => 2,
+                        "channel" => 3,
+                        _ => 3,
+                    };
+                    if is_forum && chat_type == 1 {
+                        chat_type = 2;
+                    }
+                    let about = args
+                        .get("about")
+                        .and_then(|v| v.as_str())
+                        .map(ToString::to_string);
+                    let username = args
+                        .get("username")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().trim_start_matches('@').to_string())
+                        .filter(|s| !s.is_empty());
                     let chat_id = self.db.next_chat_id().map_err(|e| e.to_string())?;
                     let peer_type = if matches!(chat_type, 2 | 3) { 3 } else { 2 };
                     let rec = ChatRecord {
@@ -1400,9 +1886,13 @@ impl PlatformImBridge for ServerPlatformImBridge {
                             }
                         }
                     }
-                    self.db.create_chat_with_members(&rec, &members).map_err(|e| e.to_string())?;
+                    self.db
+                        .create_chat_with_members(&rec, &members)
+                        .map_err(|e| e.to_string())?;
                     if let Some(hub) = self.gateway_hub.upgrade() {
-                        for m in &members { hub.subscribe_chat(chat_id.0, m.user_id); }
+                        for m in &members {
+                            hub.subscribe_chat(chat_id.0, m.user_id);
+                        }
                     }
                     Ok(json!({
                         "success": true,
@@ -1415,18 +1905,33 @@ impl PlatformImBridge for ServerPlatformImBridge {
                 "manage_topic" => {
                     let chat_id = Self::require_chat_id(args, &caller)?;
                     let (_chat, is_admin) = self.check_membership(chat_id, caller_uid)?;
-                    let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("list").to_ascii_lowercase();
+                    let action = args
+                        .get("action")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("list")
+                        .to_ascii_lowercase();
                     match action.as_str() {
                         "list" => {
-                            let topics = self.db.list_forum_topics(chat_id).map_err(|e| e.to_string())?;
+                            let topics = self
+                                .db
+                                .list_forum_topics(chat_id)
+                                .map_err(|e| e.to_string())?;
                             Ok(json!({ "chat_id": chat_id.0, "topics": topics }))
                         }
                         "create" => {
-                            let title = args.get("title").and_then(|v| v.as_str()).map(str::trim)
-                                .filter(|s| !s.is_empty()).ok_or_else(|| "Non-empty 'title' is required".to_string())?
+                            let title = args
+                                .get("title")
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .ok_or_else(|| "Non-empty 'title' is required".to_string())?
                                 .to_string();
-                            let existing = self.db.list_forum_topics(chat_id).map_err(|e| e.to_string())?;
-                            let next_id = existing.iter().map(|t| t.topic_id.0).max().unwrap_or(0) + 1;
+                            let existing = self
+                                .db
+                                .list_forum_topics(chat_id)
+                                .map_err(|e| e.to_string())?;
+                            let next_id =
+                                existing.iter().map(|t| t.topic_id.0).max().unwrap_or(0) + 1;
                             let topic = ForumTopicRecord {
                                 chat_id,
                                 topic_id: TopicId(next_id),
@@ -1434,14 +1939,19 @@ impl PlatformImBridge for ServerPlatformImBridge {
                                 icon_color: 0x6FB9F0,
                                 icon_emoji_id: None,
                                 creator_id: caller_uid,
-                                is_pinned: args.get("is_pinned").and_then(|v| v.as_bool()).unwrap_or(false),
+                                is_pinned: args
+                                    .get("is_pinned")
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(false),
                                 is_closed: false,
                                 is_hidden: false,
                                 last_message_id: None,
                                 unread_count: 0,
                                 created_at_ms: now_ms,
                             };
-                            self.db.create_forum_topic(&topic).map_err(|e| e.to_string())?;
+                            self.db
+                                .create_forum_topic(&topic)
+                                .map_err(|e| e.to_string())?;
                             let dto = ForumTopicDto {
                                 chat_id: topic.chat_id.0,
                                 topic_id: topic.topic_id.0,
@@ -1458,15 +1968,25 @@ impl PlatformImBridge for ServerPlatformImBridge {
                             };
                             self.broadcast_event(
                                 chat_id,
-                                UpdateEvent::ForumTopicChanged { chat_id, topic: dto.clone() },
+                                UpdateEvent::ForumTopicChanged {
+                                    chat_id,
+                                    topic: dto.clone(),
+                                },
                             );
                             Ok(json!({ "success": true, "chat_id": chat_id.0, "topic": dto }))
                         }
                         "update" => {
-                            if !is_admin { return Err("Admin rights required to update forum topics".into()); }
-                            let topic_id = args.get("topic_id").and_then(|v| v.as_i64()).filter(|&t| t > 0)
+                            if !is_admin {
+                                return Err("Admin rights required to update forum topics".into());
+                            }
+                            let topic_id = args
+                                .get("topic_id")
+                                .and_then(|v| v.as_i64())
+                                .filter(|&t| t > 0)
                                 .ok_or_else(|| "Positive 'topic_id' is required".to_string())?;
-                            let updated = self.db.update_forum_topic(
+                            let updated = self
+                                .db
+                                .update_forum_topic(
                                     chat_id,
                                     TopicId(topic_id),
                                     args.get("title").and_then(|v| v.as_str()),
@@ -1475,7 +1995,8 @@ impl PlatformImBridge for ServerPlatformImBridge {
                                     args.get("is_pinned").and_then(|v| v.as_bool()),
                                     args.get("is_closed").and_then(|v| v.as_bool()),
                                     args.get("is_hidden").and_then(|v| v.as_bool()),
-                                ).map_err(|e| e.to_string())?;
+                                )
+                                .map_err(|e| e.to_string())?;
                             let dto = ForumTopicDto {
                                 chat_id: updated.chat_id.0,
                                 topic_id: updated.topic_id.0,
@@ -1492,17 +2013,29 @@ impl PlatformImBridge for ServerPlatformImBridge {
                             };
                             self.broadcast_event(
                                 chat_id,
-                                UpdateEvent::ForumTopicChanged { chat_id, topic: dto.clone() },
+                                UpdateEvent::ForumTopicChanged {
+                                    chat_id,
+                                    topic: dto.clone(),
+                                },
                             );
                             Ok(json!({ "success": true, "chat_id": chat_id.0, "topic": dto }))
                         }
                         "delete" => {
-                            if !is_admin { return Err("Admin rights required to delete forum topics".into()); }
-                            let topic_id = args.get("topic_id").and_then(|v| v.as_i64()).filter(|&t| t > 0)
+                            if !is_admin {
+                                return Err("Admin rights required to delete forum topics".into());
+                            }
+                            let topic_id = args
+                                .get("topic_id")
+                                .and_then(|v| v.as_i64())
+                                .filter(|&t| t > 0)
                                 .ok_or_else(|| "Positive 'topic_id' is required".to_string())?;
-                            let deleted = self.db.delete_forum_topic(chat_id, TopicId(topic_id))
+                            let deleted = self
+                                .db
+                                .delete_forum_topic(chat_id, TopicId(topic_id))
                                 .map_err(|e| e.to_string())?;
-                            Ok(json!({ "success": deleted, "chat_id": chat_id.0, "topic_id": topic_id }))
+                            Ok(
+                                json!({ "success": deleted, "chat_id": chat_id.0, "topic_id": topic_id }),
+                            )
                         }
                         other => Err(format!("Unsupported manage_topic action '{other}'")),
                     }
@@ -1510,40 +2043,80 @@ impl PlatformImBridge for ServerPlatformImBridge {
                 "list_members" => {
                     let chat_id = Self::require_chat_id(args, &caller)?;
                     let _ = self.check_membership(chat_id, caller_uid)?;
-                    let members = self.db.get_chat_member_details(chat_id).map_err(|e| e.to_string())?;
+                    let members = self
+                        .db
+                        .get_chat_member_details(chat_id)
+                        .map_err(|e| e.to_string())?;
                     Ok(json!({ "chat_id": chat_id.0, "count": members.len(), "members": members }))
                 }
                 "kick_member" => {
                     let chat_id = Self::require_chat_id(args, &caller)?;
                     let (_chat, is_admin) = self.check_membership(chat_id, caller_uid)?;
-                    if !is_admin { return Err("Admin rights required to kick members".into()); }
-                    let target_uid = args.get("user_id").and_then(|v| v.as_u64()).filter(|&u| u > 0)
+                    if !is_admin {
+                        return Err("Admin rights required to kick members".into());
+                    }
+                    let target_uid = args
+                        .get("user_id")
+                        .and_then(|v| v.as_u64())
+                        .filter(|&u| u > 0)
                         .ok_or_else(|| "Positive 'user_id' is required".to_string())?;
-                    let removed = self.db.remove_chat_member(chat_id, UserId(target_uid)).map_err(|e| e.to_string())?;
+                    let removed = self
+                        .db
+                        .remove_chat_member(chat_id, UserId(target_uid))
+                        .map_err(|e| e.to_string())?;
                     if removed {
                         if let Some(hub) = self.gateway_hub.upgrade() {
                             hub.unsubscribe_chat(chat_id.0, UserId(target_uid));
                         }
                     }
-                    Ok(json!({ "success": removed, "chat_id": chat_id.0, "kicked_user_id": target_uid, }))
+                    Ok(
+                        json!({ "success": removed, "chat_id": chat_id.0, "kicked_user_id": target_uid, }),
+                    )
                 }
                 "create_poll" => {
                     let chat_id = Self::require_chat_id(args, &caller)?;
                     let _ = self.check_send_permitted(chat_id, caller_uid)?;
-                    let question = args.get("question").and_then(|v| v.as_str()).map(str::trim)
-                        .filter(|s| !s.is_empty()).ok_or_else(|| "Non-empty 'question' is required".to_string())?;
-                    let options: Vec<String> = args.get("options").and_then(|v| v.as_array()).map(|arr| {
+                    let question = args
+                        .get("question")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| "Non-empty 'question' is required".to_string())?;
+                    let options: Vec<String> = args
+                        .get("options")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
                             arr.iter()
-                                .filter_map(|x| x.as_str().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string))
+                                .filter_map(|x| {
+                                    x.as_str()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(ToString::to_string)
+                                })
                                 .collect()
-                        }).unwrap_or_default();
-                    let is_anonymous = args.get("is_anonymous").and_then(|v| v.as_bool()).unwrap_or(true);
-                    let multiple_choice = args.get("multiple_choice").and_then(|v| v.as_bool()).unwrap_or(false);
-                    let is_quiz = args.get("is_quiz").and_then(|v| v.as_bool()).unwrap_or(false);
-                    let correct_option_id = args.get("correct_option_id").and_then(|v| v.as_u64()).map(|n| n as u8);
+                        })
+                        .unwrap_or_default();
+                    let is_anonymous = args
+                        .get("is_anonymous")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+                    let multiple_choice = args
+                        .get("multiple_choice")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let is_quiz = args
+                        .get("is_quiz")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let correct_option_id = args
+                        .get("correct_option_id")
+                        .and_then(|v| v.as_u64())
+                        .map(|n| n as u8);
                     let topic_id = args.get("topic_id").and_then(|v| v.as_i64());
 
-                    let (msg_id, pts, poll, item) = self.db.create_poll_atomic(
+                    let (msg_id, pts, poll, item) = self
+                        .db
+                        .create_poll_atomic(
                             chat_id,
                             caller_uid,
                             question,
@@ -1554,7 +2127,8 @@ impl PlatformImBridge for ServerPlatformImBridge {
                             correct_option_id,
                             None,
                             topic_id,
-                        ).map_err(|e| e.to_string())?;
+                        )
+                        .map_err(|e| e.to_string())?;
                     self.broadcast_pts(
                         chat_id,
                         PtsUpdate::new(chat_id, pts, 1, UpdateEvent::NewMessage(item), now_ms),
@@ -1570,10 +2144,17 @@ impl PlatformImBridge for ServerPlatformImBridge {
                     }))
                 }
                 "vote_poll" => {
-                    let poll_id = args.get("poll_id")
-                        .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                    let poll_id = args
+                        .get("poll_id")
+                        .and_then(|v| {
+                            v.as_i64()
+                                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                        })
                         .ok_or_else(|| "Numeric 'poll_id' is required".to_string())?;
-                    let (poll_chat_id, _) = self.db.get_poll_for_user(poll_id, caller_uid).map_err(|e| e.to_string())?
+                    let (poll_chat_id, _) = self
+                        .db
+                        .get_poll_for_user(poll_id, caller_uid)
+                        .map_err(|e| e.to_string())?
                         .ok_or_else(|| format!("Poll {poll_id} not found"))?;
                     if let Some(pinned) = caller.chat_id {
                         Self::reject_cross_chat_arg(args, pinned)?;
@@ -1592,7 +2173,10 @@ impl PlatformImBridge for ServerPlatformImBridge {
                             ));
                         }
                     }
-                    let is_member = self.db.is_user_in_chat(poll_chat_id, caller_uid).map_err(|e| e.to_string())?;
+                    let is_member = self
+                        .db
+                        .is_user_in_chat(poll_chat_id, caller_uid)
+                        .map_err(|e| e.to_string())?;
                     if !is_member {
                         return Err(format!(
                             "User {} is not an active member of chat {}",
@@ -1600,15 +2184,23 @@ impl PlatformImBridge for ServerPlatformImBridge {
                         ));
                     }
                     let _ = self.check_membership(poll_chat_id, caller_uid)?;
-                    let mut option_ids: Vec<u8> = args.get("option_ids").and_then(|v| v.as_array())
-                        .map(|arr| arr.iter().filter_map(|x| x.as_u64().map(|n| n as u8)).collect())
+                    let mut option_ids: Vec<u8> = args
+                        .get("option_ids")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|x| x.as_u64().map(|n| n as u8))
+                                .collect()
+                        })
                         .unwrap_or_default();
                     if option_ids.is_empty() {
                         if let Some(idx) = args.get("option_index").and_then(|v| v.as_u64()) {
                             option_ids.push(idx as u8);
                         }
                     }
-                    let (cid, mid, pts, poll) = self.db.vote_poll_atomic(poll_id, caller_uid, &option_ids)
+                    let (cid, mid, pts, poll) = self
+                        .db
+                        .vote_poll_atomic(poll_id, caller_uid, &option_ids)
                         .map_err(|e| e.to_string())?;
                     self.broadcast_pts(
                         cid,
@@ -1616,29 +2208,51 @@ impl PlatformImBridge for ServerPlatformImBridge {
                             cid,
                             pts,
                             1,
-                            UpdateEvent::PollUpdated { chat_id: cid, message_id: mid, poll: poll.clone(), },
+                            UpdateEvent::PollUpdated {
+                                chat_id: cid,
+                                message_id: mid,
+                                poll: poll.clone(),
+                            },
                             now_ms,
                         ),
                     );
-                    Ok(json!({ "success": true, "chat_id": cid.0, "message_id": mid.0, "pts": pts, "poll": poll, }))
+                    Ok(
+                        json!({ "success": true, "chat_id": cid.0, "message_id": mid.0, "pts": pts, "poll": poll, }),
+                    )
                 }
                 "launch_miniapp" => {
-                    let bot_username = args.get("bot_username").and_then(|v| v.as_str())
+                    let bot_username = args
+                        .get("bot_username")
+                        .and_then(|v| v.as_str())
                         .ok_or_else(|| "'bot_username' is required".to_string())?;
-                    let short_name = args.get("short_name").and_then(|v| v.as_str())
+                    let short_name = args
+                        .get("short_name")
+                        .and_then(|v| v.as_str())
                         .ok_or_else(|| "'short_name' is required".to_string())?;
-                    let app = self.db.get_mini_app(bot_username, short_name).map_err(|e| e.to_string())?
-                        .ok_or_else(|| format!("MiniApp '{bot_username}/{short_name}' not found"))?;
+                    let app = self
+                        .db
+                        .get_mini_app(bot_username, short_name)
+                        .map_err(|e| e.to_string())?
+                        .ok_or_else(|| {
+                            format!("MiniApp '{bot_username}/{short_name}' not found")
+                        })?;
                     let chat_id = if let Some(pinned) = caller.chat_id {
                         Self::reject_cross_chat_arg(args, pinned)?;
                         pinned
                     } else {
                         args.get("chat_id").and_then(|v| v.as_i64()).unwrap_or(0)
                     };
-                    if chat_id > 0 { let _ = self.check_membership(ChatId(chat_id), caller_uid)?; }
-                    let start_param = args.get("start_param").and_then(|v| v.as_str()).unwrap_or("");
+                    if chat_id > 0 {
+                        let _ = self.check_membership(ChatId(chat_id), caller_uid)?;
+                    }
+                    let start_param = args
+                        .get("start_param")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
                     let query_id = format!("ma_{}", Uuid::new_v4().simple());
-                    let session = self.db.create_mini_app_session(
+                    let session = self
+                        .db
+                        .create_mini_app_session(
                             &query_id,
                             caller_uid.0 as i64,
                             &app.app_id,
@@ -1649,7 +2263,8 @@ impl PlatformImBridge for ServerPlatformImBridge {
                             "",
                             Utc::now().timestamp(),
                             "{}",
-                        ).map_err(|e| e.to_string())?;
+                        )
+                        .map_err(|e| e.to_string())?;
                     let ui_schema: MiniAppUiSchema =
                         serde_json::from_str(&app.ui_schema_json).unwrap_or_default();
                     let peer_types: Vec<String> =
@@ -1679,15 +2294,29 @@ impl PlatformImBridge for ServerPlatformImBridge {
                     }))
                 }
                 "invoke_miniapp_action" => {
-                    let bot_username = args.get("bot_username").and_then(|v| v.as_str())
+                    let bot_username = args
+                        .get("bot_username")
+                        .and_then(|v| v.as_str())
                         .ok_or_else(|| "'bot_username' is required".to_string())?;
-                    let short_name = args.get("short_name").and_then(|v| v.as_str())
+                    let short_name = args
+                        .get("short_name")
+                        .and_then(|v| v.as_str())
                         .ok_or_else(|| "'short_name' is required".to_string())?;
-                    let action_type = args.get("action_type").and_then(|v| v.as_str())
+                    let action_type = args
+                        .get("action_type")
+                        .and_then(|v| v.as_str())
                         .ok_or_else(|| "'action_type' is required".to_string())?;
-                    let app = self.db.get_mini_app(bot_username, short_name).map_err(|e| e.to_string())?
-                        .ok_or_else(|| format!("MiniApp '{bot_username}/{short_name}' not found"))?;
-                    let explicit_chat = args.get("chat_id").and_then(|v| v.as_i64()).filter(|&c| c > 0);
+                    let app = self
+                        .db
+                        .get_mini_app(bot_username, short_name)
+                        .map_err(|e| e.to_string())?
+                        .ok_or_else(|| {
+                            format!("MiniApp '{bot_username}/{short_name}' not found")
+                        })?;
+                    let explicit_chat = args
+                        .get("chat_id")
+                        .and_then(|v| v.as_i64())
+                        .filter(|&c| c > 0);
                     let target_chat = if let Some(pinned) = caller.chat_id {
                         Self::reject_cross_chat_arg(args, pinned)?;
                         Some(pinned).filter(|&c| c > 0)
@@ -1698,10 +2327,15 @@ impl PlatformImBridge for ServerPlatformImBridge {
                         let _ = self.check_membership(ChatId(chat_id), caller_uid)?;
                     }
                     if let Some(qid) = args.get("query_id").and_then(|v| v.as_str()) {
-                        let session = self.db.get_mini_app_session(qid).map_err(|e| e.to_string())?
+                        let session = self
+                            .db
+                            .get_mini_app_session(qid)
+                            .map_err(|e| e.to_string())?
                             .ok_or_else(|| format!("MiniApp session '{qid}' not found"))?;
                         if session.user_id != caller_uid.0 as i64 {
-                            return Err("Permission denied: MiniApp session belongs to another user".into());
+                            return Err(
+                                "Permission denied: MiniApp session belongs to another user".into(),
+                            );
                         }
                         if session.app_id != app.app_id {
                             return Err("MiniApp session does not match target MiniApp".into());
@@ -1756,9 +2390,14 @@ impl PlatformImBridge for ServerPlatformImBridge {
                         action_params.insert("widget_id".to_string(), w.clone());
                     }
                     if let Some(obj) = args.get("params").and_then(|v| v.as_object()) {
-                        for (k, v) in obj { action_params.insert(k.clone(), v.clone()); }
+                        for (k, v) in obj {
+                            action_params.insert(k.clone(), v.clone());
+                        }
                     }
-                    let approved = args.get("approved").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let approved = args
+                        .get("approved")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
                     let execution = agent_manifest.execute_action(
                         action_type,
                         &Value::Object(action_params.clone()),
@@ -1772,17 +2411,26 @@ impl PlatformImBridge for ServerPlatformImBridge {
                     } else if action_type == "secondary_button" {
                         ("secondary_button_click".to_string(), None)
                     } else {
-                        (action_type.to_string(), args.get("widget_id").and_then(|v| v.as_str()).map(str::to_string),)
+                        (
+                            action_type.to_string(),
+                            args.get("widget_id")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string),
+                        )
                     };
                     let mut headless_args = serde_json::Map::new();
-                    if let Some(wid) = &mapped_action.1 { headless_args.insert("widget_id".to_string(), json!(wid)); }
+                    if let Some(wid) = &mapped_action.1 {
+                        headless_args.insert("widget_id".to_string(), json!(wid));
+                    }
                     if let Some(v) = args.get("value").filter(|v| !v.is_null()) {
                         headless_args.insert("value".to_string(), v.clone());
                     }
                     if let Some(d) = args.get("data").filter(|v| !v.is_null()) {
                         headless_args.insert("data".to_string(), d.clone());
                     }
-                    for (k, v) in action_params { headless_args.entry(k).or_insert(v); }
+                    for (k, v) in action_params {
+                        headless_args.entry(k).or_insert(v);
+                    }
                     let reduced = self.execute_headless_webmcp_tool(
                         &app,
                         caller_uid,
@@ -1800,7 +2448,9 @@ impl PlatformImBridge for ServerPlatformImBridge {
                     if let Some(qid) = args.get("query_id").and_then(|v| v.as_str()) {
                         let state_str =
                             serde_json::to_string(&next_state).unwrap_or_else(|_| "{}".into());
-                        self.db.update_mini_app_session_state(qid, &state_str).map_err(|e| e.to_string())?;
+                        self.db
+                            .update_mini_app_session_state(qid, &state_str)
+                            .map_err(|e| e.to_string())?;
                     }
                     Ok(json!({
                         "success": true,
@@ -1815,7 +2465,9 @@ impl PlatformImBridge for ServerPlatformImBridge {
                     let uid = caller_uid.0 as i64;
                     let mut seen = std::collections::HashSet::new();
                     let mut items = Vec::new();
-                    let has_live_client = self.webmcp_broker.upgrade()
+                    let has_live_client = self
+                        .webmcp_broker
+                        .upgrade()
                         .is_some_and(|b| b.has_connected_client(caller_uid));
                     if let Some(bid) = caller.bot_id.filter(|&id| id > 0) {
                         if let Ok(companion_apps) = self.db.list_mini_apps_for_bot(bid) {
@@ -1834,7 +2486,10 @@ impl PlatformImBridge for ServerPlatformImBridge {
                             }
                         }
                     }
-                    for (app, _, _) in self.db.list_user_installed_mini_apps(uid).unwrap_or_default()
+                    for (app, _, _) in self
+                        .db
+                        .list_user_installed_mini_apps(uid)
+                        .unwrap_or_default()
                     {
                         let k = format!("{}/{}", app.bot_username, app.short_name);
                         if seen.insert(k) {
@@ -1848,7 +2503,11 @@ impl PlatformImBridge for ServerPlatformImBridge {
                             }));
                         }
                     }
-                    for app in self.db.search_published_mini_apps("", None).unwrap_or_default() {
+                    for app in self
+                        .db
+                        .search_published_mini_apps("", None)
+                        .unwrap_or_default()
+                    {
                         let k = format!("{}/{}", app.bot_username, app.short_name);
                         if seen.insert(k) {
                             items.push(json!({
@@ -1861,10 +2520,13 @@ impl PlatformImBridge for ServerPlatformImBridge {
                             }));
                         }
                     }
-                    Ok(json!({ "miniapps": items, "count": items.len(), "has_live_client": has_live_client, }))
+                    Ok(
+                        json!({ "miniapps": items, "count": items.len(), "has_live_client": has_live_client, }),
+                    )
                 }
                 "webmcp_discover" => {
-                    let (app, target_chat) = self.resolve_target_miniapp(args, &caller, caller_uid)?;
+                    let (app, target_chat) =
+                        self.resolve_target_miniapp(args, &caller, caller_uid)?;
                     let chat_id = target_chat.map(|c| c.0).unwrap_or(0);
                     if let Some(broker) = self.webmcp_broker.upgrade() {
                         let cmd = MiniAppWebMcpCommand {
@@ -1877,7 +2539,10 @@ impl PlatformImBridge for ServerPlatformImBridge {
                             operation: "discover".to_string(),
                             tool_name: None,
                             arguments: json!({}),
-                            status_message: Some(format!("正在发现 {} 的 WebMCP 工具...", app.title)),
+                            status_message: Some(format!(
+                                "正在发现 {} 的 WebMCP 工具...",
+                                app.title
+                            )),
                         };
                         if let Some(resp) = broker.dispatch_to_client(caller_uid, cmd, DEFAULT_WEBMCP_RPC_TIMEOUT)
                             .await.map_err(|rpc_err| {
@@ -1934,11 +2599,19 @@ impl PlatformImBridge for ServerPlatformImBridge {
                     }))
                 }
                 "webmcp_call_tool" => {
-                    let tool = args.get("tool_name").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty())
+                    let tool = args
+                        .get("tool_name")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
                         .ok_or_else(|| "'tool_name' is required".to_string())?;
                     let tool_args = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
-                    let status_msg = args.get("status_message").and_then(|v| v.as_str()).map(str::to_string);
-                    let (app, target_chat) = self.resolve_target_miniapp(args, &caller, caller_uid)?;
+                    let status_msg = args
+                        .get("status_message")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    let (app, target_chat) =
+                        self.resolve_target_miniapp(args, &caller, caller_uid)?;
                     let chat_id = target_chat.map(|c| c.0).unwrap_or(0);
 
                     if let Some(broker) = self.webmcp_broker.upgrade() {
@@ -2020,11 +2693,7 @@ impl PlatformImBridge for ServerPlatformImBridge {
                     }
 
                     let fallback_res = self.execute_headless_webmcp_tool(
-                        &app,
-                        caller_uid,
-                        chat_id,
-                        tool,
-                        &tool_args,
+                        &app, caller_uid, chat_id, tool, &tool_args,
                     )?;
                     Ok(json!({
                         "success": true,
@@ -2036,13 +2705,21 @@ impl PlatformImBridge for ServerPlatformImBridge {
                     }))
                 }
                 "miniapp_request_takeover" => {
-                    let reason = args.get("reason").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty())
+                    let reason = args
+                        .get("reason")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
                         .ok_or_else(|| "'reason' is required".to_string())?;
-                    let (app, target_chat) = self.resolve_target_miniapp(args, &caller, caller_uid)?;
+                    let (app, target_chat) =
+                        self.resolve_target_miniapp(args, &caller, caller_uid)?;
                     let chat_id = target_chat.unwrap_or(ChatId(0));
-                    let broker = self.webmcp_broker.upgrade()
+                    let broker = self
+                        .webmcp_broker
+                        .upgrade()
                         .ok_or_else(|| "WebMCP broker is unavailable".to_string())?;
-                    let evt = broker.request_takeover_and_wait(
+                    let evt = broker
+                        .request_takeover_and_wait(
                             caller_uid,
                             &app.bot_username,
                             &app.short_name,
@@ -2051,7 +2728,8 @@ impl PlatformImBridge for ServerPlatformImBridge {
                             &app.title,
                             reason,
                             DEFAULT_TAKEOVER_WAIT_TIMEOUT,
-                        ).await?;
+                        )
+                        .await?;
                     Ok(json!({
                         "success": true,
                         "resumed": true,
@@ -2067,7 +2745,9 @@ impl PlatformImBridge for ServerPlatformImBridge {
                 "create_game" => self.exec_create_game(args, &caller, now_ms),
                 "update_my_creation" => self.exec_update_my_creation(args, &caller, now_ms),
                 "list_my_creations" => self.exec_list_my_creations(args, &caller),
-                "submit_creation_for_review" => { self.exec_submit_creation_for_review(args, &caller, now_ms) }
+                "submit_creation_for_review" => {
+                    self.exec_submit_creation_for_review(args, &caller, now_ms)
+                }
                 "search_public_catalog" => self.exec_search_public_catalog(args),
                 "recommend_public_creations" => self.exec_recommend_public_creations(args),
                 other => Err(format!("Unsupported PlatformIm tool '{other}'")),
@@ -2075,4 +2755,3 @@ impl PlatformImBridge for ServerPlatformImBridge {
         })
     }
 }
-

@@ -7,13 +7,15 @@ use axum::{
     response::{IntoResponse, Json, Response},
     routing::{delete, get, patch, post, put},
 };
-use fabushi_subscription::api_keys::{ API_KEY_PREFIX, check_api_key_access, is_valid_api_key_format, };
+use fabushi_subscription::SubscriptionError;
+use fabushi_subscription::api_keys::{
+    API_KEY_PREFIX, check_api_key_access, is_valid_api_key_format,
+};
 use fabushi_subscription::catalog::{
     MICROS_PER_USD, ModelCostOverride, calculate_topup_fee_micros, model_catalog, plan_catalog,
     plan_entry, subscription_price_usd_micros,
 };
 use fabushi_subscription::csv_export::format_usage_csv;
-use fabushi_subscription::SubscriptionError;
 use gpui_telegram_core::types::UserId;
 use gpui_telegram_proto::{
     ApiKeyAccountKind, ApiKeyPermissionLevel, ApiKeyResourceScope, AutoRechargeRule,
@@ -49,7 +51,10 @@ pub struct BillingCaller {
 }
 
 pub(crate) fn env_non_empty(var: &str) -> Option<String> {
-    std::env::var(var).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    std::env::var(var)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
@@ -58,27 +63,44 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
 
     let digest = Sha256::digest(bytes);
     let mut out = String::with_capacity(64);
-    for b in digest { let _ = write!(out, "{b:02x}"); }
+    for b in digest {
+        let _ = write!(out, "{b:02x}");
+    }
     out
 }
 
 fn extract_raw_auth_token(headers: &HeaderMap) -> Option<String> {
-    if let Some(auth_hdr) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok())
+    if let Some(auth_hdr) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
     {
-        let stripped = auth_hdr.strip_prefix("Bearer ").or_else(|| auth_hdr.strip_prefix("bearer ")).map(str::trim)
+        let stripped = auth_hdr
+            .strip_prefix("Bearer ")
+            .or_else(|| auth_hdr.strip_prefix("bearer "))
+            .map(str::trim)
             .filter(|s| !s.is_empty());
-        if let Some(tok) = stripped { return Some(tok.to_string()); }
+        if let Some(tok) = stripped {
+            return Some(tok.to_string());
+        }
     }
     if let Some(key_hdr) = headers.get("x-api-key").and_then(|v| v.to_str().ok()) {
         let trimmed = key_hdr.trim();
-        if !trimmed.is_empty() { return Some(trimmed.to_string()); }
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
     }
     None
 }
 
 fn extract_requested_workspace(headers: &HeaderMap) -> Option<String> {
-    headers.get("x-opencode-org-id").or_else(|| headers.get("x-org-id")).or_else(|| headers.get("x-workspace-id"))
-        .and_then(|v| v.to_str().ok()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+    headers
+        .get("x-opencode-org-id")
+        .or_else(|| headers.get("x-org-id"))
+        .or_else(|| headers.get("x-workspace-id"))
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 /// Resolves an authenticated caller from `Authorization: Bearer ...` or `x-api-key: ...`.
@@ -102,10 +124,22 @@ pub(crate) fn resolve_billing_caller(
 
     if token.starts_with(API_KEY_PREFIX) {
         if !is_valid_api_key_format(&token) {
-            return Err(err_resp(StatusCode::UNAUTHORIZED, "invalid_api_key", "Malformed fb_sk_ API key"));
+            return Err(err_resp(
+                StatusCode::UNAUTHORIZED,
+                "invalid_api_key",
+                "Malformed fb_sk_ API key",
+            ));
         }
-        let key = state.db.billing_lookup_api_key_by_raw(&token).map_err(map_telegram_err)?.ok_or_else(|| {
-                err_resp(StatusCode::UNAUTHORIZED, "invalid_api_key", "API key is invalid or unknown")
+        let key = state
+            .db
+            .billing_lookup_api_key_by_raw(&token)
+            .map_err(map_telegram_err)?
+            .ok_or_else(|| {
+                err_resp(
+                    StatusCode::UNAUTHORIZED,
+                    "invalid_api_key",
+                    "API key is invalid or unknown",
+                )
             })?;
 
         if let Err(err) = check_api_key_access(&key, required_scope, now_ms) {
@@ -139,7 +173,9 @@ pub(crate) fn resolve_billing_caller(
             ));
         }
 
-        let _ = state.db.billing_touch_api_key_last_used(&key.key_id, now_ms);
+        let _ = state
+            .db
+            .billing_touch_api_key_last_used(&key.key_id, now_ms);
         return Ok(BillingCaller {
             user_id: UserId(key.owner_user_id),
             workspace_id: key.workspace_id.clone(),
@@ -152,9 +188,16 @@ pub(crate) fn resolve_billing_caller(
 
     let user_id = match state.session_store.verify_token_with_status(&token) {
         Ok(TokenVerifyOutcome::Valid(rec)) => UserId(rec.user_id),
-        Ok(TokenVerifyOutcome::NotFound) => state.session_manager.verify_token(&token).map(|s| s.user_id)
+        Ok(TokenVerifyOutcome::NotFound) => state
+            .session_manager
+            .verify_token(&token)
+            .map(|s| s.user_id)
             .ok_or_else(|| {
-                err_resp(StatusCode::UNAUTHORIZED, "invalid_token", "Session token is invalid, expired, or revoked")
+                err_resp(
+                    StatusCode::UNAUTHORIZED,
+                    "invalid_token",
+                    "Session token is invalid, expired, or revoked",
+                )
             })?,
         Ok(TokenVerifyOutcome::Rejected) | Err(_) => {
             return Err(err_resp(
@@ -165,15 +208,28 @@ pub(crate) fn resolve_billing_caller(
         }
     };
 
-    if let Ok(None) = state.db.get_user(user_id) { let _ = sync_mem_user_to_db(state, user_id); }
-    let display_name = state.db.get_user(user_id).ok().flatten().and_then(|u| u.username.or(Some(u.first_name)))
+    if let Ok(None) = state.db.get_user(user_id) {
+        let _ = sync_mem_user_to_db(state, user_id);
+    }
+    let display_name = state
+        .db
+        .get_user(user_id)
+        .ok()
+        .flatten()
+        .and_then(|u| u.username.or(Some(u.first_name)))
         .unwrap_or_else(|| format!("user_{}", user_id.0));
-    let personal_ws = state.db.billing_ensure_personal_workspace(user_id, &display_name).map_err(map_telegram_err)?;
+    let personal_ws = state
+        .db
+        .billing_ensure_personal_workspace(user_id, &display_name)
+        .map_err(map_telegram_err)?;
 
     let is_admin = caller_is_admin(state, user_id);
     let workspace_id = match requested_ws {
         Some(req_ws) if req_ws != personal_ws.workspace_id => {
-            let is_member = state.db.billing_is_workspace_member(&req_ws, user_id).map_err(map_telegram_err)?;
+            let is_member = state
+                .db
+                .billing_is_workspace_member(&req_ws, user_id)
+                .map_err(map_telegram_err)?;
             if !is_member && !is_admin {
                 return Err(err_resp(
                     StatusCode::FORBIDDEN,
@@ -199,16 +255,33 @@ pub(crate) fn resolve_billing_caller(
 /// Builds the complete Fabushi AI Billing, Multi-Rail Payment, Budgets, Scoped API Keys,
 /// BYOK Providers, Usage Limits/Export, and Actor JWKS router.
 pub fn router() -> Router<Arc<AppState>> {
-    Router::new().route("/api/v1/billing/plans", get(get_plans)).route("/api/v1/billing/summary", get(get_summary))
-        .route("/api/v1/billing/checkout/subscription", post(checkout_subscription),)
+    Router::new()
+        .route("/api/v1/billing/plans", get(get_plans))
+        .route("/api/v1/billing/summary", get(get_summary))
+        .route(
+            "/api/v1/billing/checkout/subscription",
+            post(checkout_subscription),
+        )
         .route("/api/v1/billing/checkout/credits", post(checkout_credits))
         .route("/api/v1/billing/portal", post(billing_portal))
         .route("/api/v1/billing/webhooks/stripe", post(stripe_webhook))
-        .route("/api/v1/billing/webhooks/alipay", post(alipay_billing_webhook),)
-        .route("/api/v1/billing/webhooks/wechat", post(wechat_billing_webhook),)
+        .route(
+            "/api/v1/billing/webhooks/alipay",
+            post(alipay_billing_webhook),
+        )
+        .route(
+            "/api/v1/billing/webhooks/wechat",
+            post(wechat_billing_webhook),
+        )
         .route("/api/v1/billing/iap/verify", post(iap_verify))
-        .route("/api/v1/billing/subscription/pay-with-credit", post(pay_subscription_with_credit),)
-        .route("/api/v1/billing/subscription/cancel", post(cancel_subscription),)
+        .route(
+            "/api/v1/billing/subscription/pay-with-credit",
+            post(pay_subscription_with_credit),
+        )
+        .route(
+            "/api/v1/billing/subscription/cancel",
+            post(cancel_subscription),
+        )
         .route("/api/v1/billing/extra-usage", post(set_extra_usage))
         .route("/api/v1/billing/auto-recharge", put(set_auto_recharge))
         .route("/api/v1/billing/redeem", post(redeem_code))
@@ -216,18 +289,38 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/experimental/usage/limits", get(get_usage_limits))
         .route("/api/v1/inference/go/v1/usage", get(get_go_usage))
         .route("/api/v1/billing/usage/export", get(export_usage))
-        .route("/api/v1/billing/budgets", get(list_budgets).post(create_budget),)
-        .route("/api/v1/billing/budgets/{id}", patch(patch_budget).delete(delete_budget),)
-        .route("/api/v1/billing/api-keys", get(list_api_keys).post(create_api_key),)
+        .route(
+            "/api/v1/billing/budgets",
+            get(list_budgets).post(create_budget),
+        )
+        .route(
+            "/api/v1/billing/budgets/{id}",
+            patch(patch_budget).delete(delete_budget),
+        )
+        .route(
+            "/api/v1/billing/api-keys",
+            get(list_api_keys).post(create_api_key),
+        )
         .route("/api/v1/billing/api-keys/{id}", delete(revoke_api_key))
-        .route("/api/v1/billing/byok-providers", get(list_byok_providers).post(upsert_byok_provider),)
-        .route("/api/v1/billing/byok-providers/{slug}", delete(delete_byok_provider),)
-        .route("/api/v1/inference/.well-known/jwks.json", get(get_inference_jwks),)
+        .route(
+            "/api/v1/billing/byok-providers",
+            get(list_byok_providers).post(upsert_byok_provider),
+        )
+        .route(
+            "/api/v1/billing/byok-providers/{slug}",
+            delete(delete_byok_provider),
+        )
+        .route(
+            "/api/v1/inference/.well-known/jwks.json",
+            get(get_inference_jwks),
+        )
 }
 
 async fn get_plans() -> Response {
     let plans = plan_catalog();
-    let models: Vec<_> = model_catalog().into_iter().map(|m| {
+    let models: Vec<_> = model_catalog()
+        .into_iter()
+        .map(|m| {
             json!({
                 "model_id": m.model_id,
                 "vendor": m.vendor,
@@ -244,18 +337,28 @@ async fn get_plans() -> Response {
                 "cache_write_5m_per_million_micros": m.cache_write_5m_per_million_micros,
                 "cache_write_1h_per_million_micros": m.cache_write_1h_per_million_micros,
             })
-        }).collect();
-    (StatusCode::OK, Json(json!({ "plans": plans, "models": models }))).into_response()
+        })
+        .collect();
+    (
+        StatusCode::OK,
+        Json(json!({ "plans": plans, "models": models })),
+    )
+        .into_response()
 }
 
-async fn get_summary(headers: HeaderMap, State(state): State<Arc<AppState>>,) -> Response {
+async fn get_summary(headers: HeaderMap, State(state): State<Arc<AppState>>) -> Response {
     let caller = match resolve_billing_caller(&headers, &state, ApiKeyResourceScope::Billing) {
         Ok(c) => c,
         Err(resp) => return resp,
     };
     let now_ms = chrono::Utc::now().timestamp_millis();
-    match state.db.billing_get_summary(&caller.workspace_id, caller.user_id, now_ms)
-    { Ok(summary) => (StatusCode::OK, Json(summary)).into_response(), Err(e) => map_telegram_err(e), }
+    match state
+        .db
+        .billing_get_summary(&caller.workspace_id, caller.user_id, now_ms)
+    {
+        Ok(summary) => (StatusCode::OK, Json(summary)).into_response(),
+        Err(e) => map_telegram_err(e),
+    }
 }
 
 async fn checkout_subscription(
@@ -310,7 +413,8 @@ async fn checkout_subscription(
                     order_string: None,
                     expires_at_ms: None,
                 }),
-            ).into_response(),
+            )
+                .into_response(),
             Err(e) => map_pay_with_credit_err(e),
         };
     }
@@ -319,27 +423,56 @@ async fn checkout_subscription(
     match req.rail {
         BillingPaymentRail::Stripe => {
             let currency = req.currency.clone().unwrap_or_else(|| "USD".to_string());
-            create_stripe_checkout(&state, &caller, &req, entry_kind, currency, usd_micros, 0, usd_micros, true).await
+            create_stripe_checkout(
+                &state, &caller, &req, entry_kind, currency, usd_micros, 0, usd_micros, true,
+            )
+            .await
         }
         BillingPaymentRail::Alipay => {
             let currency = req.currency.clone().unwrap_or_else(|| "CNY".to_string());
             let total_micros = if currency.eq_ignore_ascii_case("CNY") {
                 let effective_seats = if entry.per_seat { i64::from(seats) } else { 1 };
-                entry.monthly_cny_fen.saturating_mul(effective_seats).saturating_mul(10_000)
+                entry
+                    .monthly_cny_fen
+                    .saturating_mul(effective_seats)
+                    .saturating_mul(10_000)
             } else {
                 usd_micros
             };
-            create_alipay_checkout(&state, &caller, &req, entry_kind, currency, total_micros, 0, total_micros).await
+            create_alipay_checkout(
+                &state,
+                &caller,
+                &req,
+                entry_kind,
+                currency,
+                total_micros,
+                0,
+                total_micros,
+            )
+            .await
         }
         BillingPaymentRail::Wechat => {
             let currency = req.currency.clone().unwrap_or_else(|| "CNY".to_string());
             let total_micros = if currency.eq_ignore_ascii_case("CNY") {
                 let effective_seats = if entry.per_seat { i64::from(seats) } else { 1 };
-                entry.monthly_cny_fen.saturating_mul(effective_seats).saturating_mul(10_000)
+                entry
+                    .monthly_cny_fen
+                    .saturating_mul(effective_seats)
+                    .saturating_mul(10_000)
             } else {
                 usd_micros
             };
-            create_wechat_checkout(&state, &caller, &req, entry_kind, currency, total_micros, 0, total_micros).await
+            create_wechat_checkout(
+                &state,
+                &caller,
+                &req,
+                entry_kind,
+                currency,
+                total_micros,
+                0,
+                total_micros,
+            )
+            .await
         }
         other => err_resp(
             StatusCode::BAD_REQUEST,
@@ -373,22 +506,52 @@ async fn checkout_credits(
         BillingPaymentRail::Stripe => {
             let fee_micros = match calculate_topup_fee_micros(amount_micros) {
                 Ok(f) => f,
-                Err(e) => return err_resp(StatusCode::BAD_REQUEST, "invalid_amount", &e.to_string()),
+                Err(e) => {
+                    return err_resp(StatusCode::BAD_REQUEST, "invalid_amount", &e.to_string());
+                }
             };
             let total_micros = amount_micros.saturating_add(fee_micros);
             let currency = req.currency.clone().unwrap_or_else(|| "USD".to_string());
             create_stripe_checkout(
-                &state, &caller, &req, entry_kind, currency, amount_micros, fee_micros,
-                total_micros, false,
-            ).await
+                &state,
+                &caller,
+                &req,
+                entry_kind,
+                currency,
+                amount_micros,
+                fee_micros,
+                total_micros,
+                false,
+            )
+            .await
         }
         BillingPaymentRail::Alipay => {
             let currency = req.currency.clone().unwrap_or_else(|| "USD".to_string());
-            create_alipay_checkout(&state, &caller, &req, entry_kind, currency, amount_micros, 0, amount_micros).await
+            create_alipay_checkout(
+                &state,
+                &caller,
+                &req,
+                entry_kind,
+                currency,
+                amount_micros,
+                0,
+                amount_micros,
+            )
+            .await
         }
         BillingPaymentRail::Wechat => {
             let currency = req.currency.clone().unwrap_or_else(|| "USD".to_string());
-            create_wechat_checkout(&state, &caller, &req, entry_kind, currency, amount_micros, 0, amount_micros).await
+            create_wechat_checkout(
+                &state,
+                &caller,
+                &req,
+                entry_kind,
+                currency,
+                amount_micros,
+                0,
+                amount_micros,
+            )
+            .await
         }
         other => err_resp(
             StatusCode::BAD_REQUEST,
@@ -401,7 +564,11 @@ async fn checkout_credits(
 fn map_pay_with_credit_err(err: gpui_telegram_core::error::TelegramError) -> Response {
     let msg = err.to_string();
     if msg.contains("insufficient_funds") {
-        return err_resp(StatusCode::PAYMENT_REQUIRED, "insufficient_funds", "Insufficient account funds");
+        return err_resp(
+            StatusCode::PAYMENT_REQUIRED,
+            "insufficient_funds",
+            "Insufficient account funds",
+        );
     }
     map_telegram_err(err)
 }
@@ -440,7 +607,8 @@ async fn pay_subscription_with_credit(
                 "subscription": subscription,
                 "credit_balance_micros": credit_balance_micros,
             })),
-        ).into_response(),
+        )
+            .into_response(),
         Err(e) => map_pay_with_credit_err(e),
     }
 }
@@ -462,9 +630,15 @@ async fn cancel_subscription(
     };
     let immediate = body.map(|Json(b)| b.immediate).unwrap_or(false);
     let now_ms = chrono::Utc::now().timestamp_millis();
-    match state.db.billing_cancel_subscription(&caller.workspace_id, immediate, now_ms)
+    match state
+        .db
+        .billing_cancel_subscription(&caller.workspace_id, immediate, now_ms)
     {
-        Ok(Some(sub)) => (StatusCode::OK, Json(json!({ "ok": true, "subscription": sub }))).into_response(),
+        Ok(Some(sub)) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "subscription": sub })),
+        )
+            .into_response(),
         Ok(None) => err_resp(
             StatusCode::NOT_FOUND,
             "subscription_not_found",
@@ -508,7 +682,11 @@ async fn set_auto_recharge(
         Err(resp) => return resp,
     };
     if rule.trigger_usd_micros < 0 {
-        return err_resp(StatusCode::BAD_REQUEST, "invalid_auto_recharge", "trigger_usd_micros must be non-negative");
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid_auto_recharge",
+            "trigger_usd_micros must be non-negative",
+        );
     }
     if rule.enabled && rule.topup_usd_micros < MICROS_PER_USD {
         return err_resp(
@@ -517,13 +695,20 @@ async fn set_auto_recharge(
             "topup_usd_micros must be at least 1000000 ($1.00) when auto-recharge is enabled",
         );
     }
-    if rule.enabled { rule.disabled_reason = None; }
-    match state.db.billing_set_auto_recharge(&caller.workspace_id, &rule)
+    if rule.enabled {
+        rule.disabled_reason = None;
+    }
+    match state
+        .db
+        .billing_set_auto_recharge(&caller.workspace_id, &rule)
     {
         Ok(_) => (
             StatusCode::OK,
-            Json(json!({ "ok": true, "workspace_id": caller.workspace_id, "auto_recharge": rule, })),
-        ).into_response(),
+            Json(
+                json!({ "ok": true, "workspace_id": caller.workspace_id, "auto_recharge": rule, }),
+            ),
+        )
+            .into_response(),
         Err(e) => map_telegram_err(e),
     }
 }
@@ -537,14 +722,24 @@ async fn redeem_code(
         Ok(c) => c,
         Err(resp) => return resp,
     };
-    let username = state.db.get_user(caller.user_id).ok().flatten().and_then(|u| u.username)
+    let username = state
+        .db
+        .get_user(caller.user_id)
+        .ok()
+        .flatten()
+        .and_then(|u| u.username)
         .unwrap_or_else(|| format!("user_{}", caller.user_id.0));
 
-    match state.db.billing_redeem_code_atomic(caller.user_id, &username, &req.code)
-    { Ok(resp) => (StatusCode::OK, Json(resp)).into_response(), Err(e) => map_telegram_err(e), }
+    match state
+        .db
+        .billing_redeem_code_atomic(caller.user_id, &username, &req.code)
+    {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(e) => map_telegram_err(e),
+    }
 }
 
-async fn get_usage_limits(headers: HeaderMap, State(state): State<Arc<AppState>>,) -> Response {
+async fn get_usage_limits(headers: HeaderMap, State(state): State<Arc<AppState>>) -> Response {
     let caller = match resolve_billing_caller(&headers, &state, ApiKeyResourceScope::UsageRead) {
         Ok(c) => c,
         Err(resp) => return resp,
@@ -557,10 +752,13 @@ async fn get_usage_limits(headers: HeaderMap, State(state): State<Arc<AppState>>
         caller.is_service_account,
         &base_url,
         now_ms,
-    ) { Ok(limits) => (StatusCode::OK, Json(limits)).into_response(), Err(e) => map_telegram_err(e), }
+    ) {
+        Ok(limits) => (StatusCode::OK, Json(limits)).into_response(),
+        Err(e) => map_telegram_err(e),
+    }
 }
 
-async fn get_go_usage(headers: HeaderMap, State(state): State<Arc<AppState>>,) -> Response {
+async fn get_go_usage(headers: HeaderMap, State(state): State<Arc<AppState>>) -> Response {
     let caller = match resolve_billing_caller(&headers, &state, ApiKeyResourceScope::UsageRead) {
         Ok(c) => c,
         Err(resp) => return resp,
@@ -604,19 +802,35 @@ async fn export_usage(
         Err(resp) => return resp,
     };
     let days = query.days.unwrap_or(30).clamp(1, 365);
-    let format = query.format.as_deref().unwrap_or("csv").trim().to_ascii_lowercase();
+    let format = query
+        .format
+        .as_deref()
+        .unwrap_or("csv")
+        .trim()
+        .to_ascii_lowercase();
     let now_ms = chrono::Utc::now().timestamp_millis();
 
-    let rows = match state.db.billing_export_usage_events(&caller.workspace_id, days, now_ms)
-    { Ok(r) => r, Err(e) => return map_telegram_err(e), };
+    let rows = match state
+        .db
+        .billing_export_usage_events(&caller.workspace_id, days, now_ms)
+    {
+        Ok(r) => r,
+        Err(e) => return map_telegram_err(e),
+    };
 
     match format.as_str() {
-        "json" => (StatusCode::OK, Json(json!({ "workspace_id": caller.workspace_id, "days": days, "rows": rows, })))
+        "json" => (
+            StatusCode::OK,
+            Json(json!({ "workspace_id": caller.workspace_id, "days": days, "rows": rows, })),
+        )
             .into_response(),
         "csv" => {
             let csv = format_usage_csv(&rows);
             let mut resp = (StatusCode::OK, csv).into_response();
-            resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/csv; charset=utf-8"),);
+            resp.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/csv; charset=utf-8"),
+            );
             resp.headers_mut().insert(
                 header::CONTENT_DISPOSITION,
                 HeaderValue::from_static("attachment; filename=\"fabushi-usage.csv\""),
@@ -634,7 +848,10 @@ async fn export_usage(
 async fn get_inference_jwks(State(state): State<Arc<AppState>>) -> Response {
     let jwks = state.billing_actor_signer.jwks();
     let mut resp = (StatusCode::OK, Json(jwks)).into_response();
-    resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=300"));
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=300"),
+    );
     resp
 }
 
@@ -662,13 +879,21 @@ struct CreateBudgetBody {
     enabled: bool,
 }
 
-fn default_budget_scope() -> BudgetScope { BudgetScope::Combined }
+fn default_budget_scope() -> BudgetScope {
+    BudgetScope::Combined
+}
 
-fn default_budget_per() -> BudgetPer { BudgetPer::Set }
+fn default_budget_per() -> BudgetPer {
+    BudgetPer::Set
+}
 
-fn default_budget_coverage() -> BudgetCoverage { BudgetCoverage::All }
+fn default_budget_coverage() -> BudgetCoverage {
+    BudgetCoverage::All
+}
 
-fn default_true() -> bool { true }
+fn default_true() -> bool {
+    true
+}
 
 #[derive(Debug, Default, Deserialize)]
 struct PatchBudgetBody {
@@ -702,7 +927,10 @@ async fn list_budgets(headers: HeaderMap, State(state): State<Arc<AppState>>) ->
         Err(resp) => return resp,
     };
     match state.db.billing_list_budget_policies(&caller.workspace_id) {
-        Ok(budgets) => (StatusCode::OK, Json(json!({ "workspace_id": caller.workspace_id, "budgets": budgets })))
+        Ok(budgets) => (
+            StatusCode::OK,
+            Json(json!({ "workspace_id": caller.workspace_id, "budgets": budgets })),
+        )
             .into_response(),
         Err(e) => map_telegram_err(e),
     }
@@ -730,8 +958,13 @@ async fn create_budget(
         monthly_limit_micros: body.monthly_limit_micros,
         enabled: body.enabled,
     };
-    match state.db.billing_create_budget_policy(&caller.workspace_id, &input)
-    { Ok(policy) => (StatusCode::CREATED, Json(policy)).into_response(), Err(e) => map_telegram_err(e), }
+    match state
+        .db
+        .billing_create_budget_policy(&caller.workspace_id, &input)
+    {
+        Ok(policy) => (StatusCode::CREATED, Json(policy)).into_response(),
+        Err(e) => map_telegram_err(e),
+    }
 }
 
 async fn patch_budget(
@@ -757,10 +990,16 @@ async fn patch_budget(
         monthly_limit_micros: body.monthly_limit_micros,
         enabled: body.enabled,
     };
-    match state.db.billing_update_budget_policy(&caller.workspace_id, &policy_id, &patch)
+    match state
+        .db
+        .billing_update_budget_policy(&caller.workspace_id, &policy_id, &patch)
     {
         Ok(Some(policy)) => (StatusCode::OK, Json(policy)).into_response(),
-        Ok(None) => err_resp(StatusCode::NOT_FOUND, "not_found", "Budget policy not found"),
+        Ok(None) => err_resp(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "Budget policy not found",
+        ),
         Err(e) => map_telegram_err(e),
     }
 }
@@ -774,10 +1013,20 @@ async fn delete_budget(
         Ok(c) => c,
         Err(resp) => return resp,
     };
-    match state.db.billing_delete_budget_policy(&caller.workspace_id, &policy_id)
+    match state
+        .db
+        .billing_delete_budget_policy(&caller.workspace_id, &policy_id)
     {
-        Ok(true) => (StatusCode::OK, Json(json!({ "ok": true, "policy_id": policy_id }))).into_response(),
-        Ok(false) => err_resp(StatusCode::NOT_FOUND, "not_found", "Budget policy not found"),
+        Ok(true) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "policy_id": policy_id })),
+        )
+            .into_response(),
+        Ok(false) => err_resp(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "Budget policy not found",
+        ),
         Err(e) => map_telegram_err(e),
     }
 }
@@ -797,9 +1046,13 @@ struct CreateApiKeyBody {
     expires_at_ms: Option<i64>,
 }
 
-fn default_account_kind() -> ApiKeyAccountKind { ApiKeyAccountKind::Personal }
+fn default_account_kind() -> ApiKeyAccountKind {
+    ApiKeyAccountKind::Personal
+}
 
-fn default_permission_level() -> ApiKeyPermissionLevel { ApiKeyPermissionLevel::All }
+fn default_permission_level() -> ApiKeyPermissionLevel {
+    ApiKeyPermissionLevel::All
+}
 
 async fn list_api_keys(headers: HeaderMap, State(state): State<Arc<AppState>>) -> Response {
     let caller = match resolve_billing_caller(&headers, &state, ApiKeyResourceScope::SelfKeys) {
@@ -807,7 +1060,10 @@ async fn list_api_keys(headers: HeaderMap, State(state): State<Arc<AppState>>) -
         Err(resp) => return resp,
     };
     match state.db.billing_list_api_keys(&caller.workspace_id) {
-        Ok(api_keys) => (StatusCode::OK, Json(json!({ "workspace_id": caller.workspace_id, "api_keys": api_keys })))
+        Ok(api_keys) => (
+            StatusCode::OK,
+            Json(json!({ "workspace_id": caller.workspace_id, "api_keys": api_keys })),
+        )
             .into_response(),
         Err(e) => map_telegram_err(e),
     }
@@ -826,7 +1082,11 @@ async fn create_api_key(
     let expires_at_ms = match (body.expires_at_ms, body.expires_in_days) {
         (Some(ts), _) => {
             if ts <= now_ms {
-                return err_resp(StatusCode::BAD_REQUEST, "invalid_expiration", "expires_at_ms must be in the future");
+                return err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_expiration",
+                    "expires_at_ms must be in the future",
+                );
             }
             Some(ts)
         }
@@ -867,9 +1127,15 @@ async fn revoke_api_key(
         Ok(c) => c,
         Err(resp) => return resp,
     };
-    let is_workspace_owner = state.db.billing_get_workspace(&caller.workspace_id).ok().flatten()
+    let is_workspace_owner = state
+        .db
+        .billing_get_workspace(&caller.workspace_id)
+        .ok()
+        .flatten()
         .is_some_and(|ws| ws.owner_user_id == caller.user_id);
-    let key_is_all_privileged = caller.scoped_key.as_ref()
+    let key_is_all_privileged = caller
+        .scoped_key
+        .as_ref()
         .is_some_and(|k| k.permission_level == ApiKeyPermissionLevel::All);
     let can_revoke_any_workspace_key = caller.is_admin
         || (is_workspace_owner && (caller.scoped_key.is_none() || key_is_all_privileged));
@@ -883,7 +1149,10 @@ async fn revoke_api_key(
         require_owner,
         now_ms,
     ) {
-        Ok(true) => (StatusCode::OK, Json(json!({ "ok": true, "key_id": key_id, "revoked_at_ms": now_ms })))
+        Ok(true) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "key_id": key_id, "revoked_at_ms": now_ms })),
+        )
             .into_response(),
         Ok(false) => err_resp(StatusCode::NOT_FOUND, "not_found", "API key not found"),
         Err(e) => map_telegram_err(e),
@@ -932,7 +1201,8 @@ async fn list_byok_providers(headers: HeaderMap, State(state): State<Arc<AppStat
         Ok(providers) => (
             StatusCode::OK,
             Json(json!({ "workspace_id": caller.workspace_id, "providers": providers })),
-        ).into_response(),
+        )
+            .into_response(),
         Err(e) => map_telegram_err(e),
     }
 }
@@ -949,8 +1219,11 @@ async fn upsert_byok_provider(
     if let Err(reason) = crate::security::ssrf::validate_outbound_url(
         &body.base_url,
         state.config.ssrf_allow_private_nets,
-    ).await
-    { return err_resp(StatusCode::BAD_REQUEST, "ssrf_blocked", &reason); }
+    )
+    .await
+    {
+        return err_resp(StatusCode::BAD_REQUEST, "ssrf_blocked", &reason);
+    }
     let custom_cost = body.custom_cost.map(|c| ModelCostOverride {
         input_per_million_micros: c.input_per_million_micros,
         output_per_million_micros: c.output_per_million_micros,
@@ -987,10 +1260,16 @@ async fn delete_byok_provider(
         Ok(c) => c,
         Err(resp) => return resp,
     };
-    match state.db.billing_delete_byok_provider(&caller.workspace_id, &slug)
+    match state
+        .db
+        .billing_delete_byok_provider(&caller.workspace_id, &slug)
     {
         Ok(true) => (StatusCode::OK, Json(json!({ "ok": true, "slug": slug }))).into_response(),
-        Ok(false) => err_resp(StatusCode::NOT_FOUND, "not_found", "BYOK provider not found"),
+        Ok(false) => err_resp(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "BYOK provider not found",
+        ),
         Err(e) => map_telegram_err(e),
     }
 }

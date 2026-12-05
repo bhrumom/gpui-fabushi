@@ -273,7 +273,9 @@ pub struct ConnectMarketplaceAppRequest {
     pub local_discovered_tools: Vec<MarketplaceToolSchemaDto>,
 }
 
-fn default_true() -> bool { true }
+fn default_true() -> bool {
+    true
+}
 
 /// Response body for `POST /api/v1/marketplace/connections/connect` and `POST .../probe`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -392,4 +394,3 @@ pub struct GitHubRepoSummaryDto {
     pub full_name: String,
     pub private: bool,
 }
-

@@ -4,15 +4,16 @@
 use std::future::Future;
 use std::time::Duration;
 
+use fabushi_harness::gateway::SubscriptionKind;
 use gpui::{AsyncApp, ClipboardItem, Context, WeakEntity};
 use gpui_telegram_agent::hermes::providers::classify_provider_auth_error_code;
 use gpui_telegram_client::net::hermes_client::{
     MagpieGroupsRequest, MagpieProbeRequest, MagpieSaveProviderRequest, MagpieStateDto,
 };
-use fabushi_harness::gateway::SubscriptionKind;
 
 use crate::i18n::tr_str;
 use crate::views::app_shell::local_subscription_bridge::{
+    ActiveProviderReauth, LocalSubscriptionHealth,
     activate_subscription_with_local_fallback_pinned, allocate_isolated_account_slot,
     apply_local_subscription_health_to_fabushi_for_user,
     apply_preferred_provider_to_fabushi_for_user, discover_all_local_subscriptions_in_home,
@@ -22,16 +23,16 @@ use crate::views::app_shell::local_subscription_bridge::{
     refresh_and_activate_provider_or_subscription_pinned,
     refresh_legacy_provider_token_once_pinned, remove_isolated_account_slot,
     resolve_local_home_dir, sync_local_subscriptions_to_server_pinned,
-    verify_discovered_subscriptions, ActiveProviderReauth, LocalSubscriptionHealth,
+    verify_discovered_subscriptions,
 };
 use crate::views::app_shell::provider_reauth::{
-    cli_relogin_command_for_kind, infer_subscription_kind, open_external_url_in_system_browser,
-    run_interactive_subscription_reauth_in_dir, ReauthError,
+    ReauthError, cli_relogin_command_for_kind, infer_subscription_kind,
+    open_external_url_in_system_browser, run_interactive_subscription_reauth_in_dir,
 };
 use crate::views::app_shell::shell_truth::ClientCallFence;
 use crate::views::drawer::InspectorAiModelCatalog;
-use crate::views::settings::sections::settings_ai_providers::SubscriptionAccountDto;
 use crate::views::settings::sections::SettingsAiProvidersEvent;
+use crate::views::settings::sections::settings_ai_providers::SubscriptionAccountDto;
 use crate::views::settings::settings_type::SettingsSectionType;
 use crate::views::shell::AppShell;
 
@@ -104,10 +105,7 @@ pub(crate) fn sanitize_remote_magpie_state(
     let active_stripped = !active_pid.is_empty()
         && active_pid != "local_hermes"
         && (is_cloud_synced_subscription_provider_id(&active_pid)
-            || !state
-                .providers
-                .iter()
-                .any(|p| p.provider_id == active_pid));
+            || !state.providers.iter().any(|p| p.provider_id == active_pid));
     if active_stripped {
         state.active_provider.clear();
         state.active_model.clear();
@@ -159,12 +157,15 @@ pub(crate) fn reconcile_magpie_state_with_local_providers(
         .collect();
 
     let active_pid = state.active_provider.trim().to_string();
-    let active_is_usable_custom = !active_pid.is_empty()
-        && usable_customs.iter().any(|p| p.provider_id == active_pid);
+    let active_is_usable_custom =
+        !active_pid.is_empty() && usable_customs.iter().any(|p| p.provider_id == active_pid);
 
     // 1. Honor explicit verified local subscription activation (e.g. user activated ChatGPT locally
     //    while connected to a remote server that doesn't store local OAuth credentials).
-    if let Some(pref_pid) = preferred_local_provider.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(pref_pid) = preferred_local_provider
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         if let Some(sub) = usable_locals.iter().copied().find(|s| s.id == pref_pid) {
             state.active_provider = sub.id.clone();
             let chosen_model = preferred_local_model
@@ -184,7 +185,11 @@ pub(crate) fn reconcile_magpie_state_with_local_providers(
     // 2. If a usable custom API-key provider is explicitly active on the server, keep it and ensure
     //    its active_model is valid for that provider.
     if active_is_usable_custom && !state.needs_provider_selection {
-        if let Some(prov) = usable_customs.iter().copied().find(|p| p.provider_id == active_pid) {
+        if let Some(prov) = usable_customs
+            .iter()
+            .copied()
+            .find(|p| p.provider_id == active_pid)
+        {
             let trimmed = state.active_model.trim();
             let valid = !trimmed.is_empty()
                 && !InspectorAiModelCatalog::is_placeholder_model(trimmed)
@@ -257,8 +262,9 @@ pub(crate) fn reconcile_magpie_state_with_local_providers(
     }
 
     // 5. No usable local subscription or custom provider exists.
-    let allow_local_hermes =
-        active_pid == "local_hermes" && state.allow_local_fallback && !state.needs_provider_selection;
+    let allow_local_hermes = active_pid == "local_hermes"
+        && state.allow_local_fallback
+        && !state.needs_provider_selection;
     if !allow_local_hermes {
         state.active_provider.clear();
         state.active_model.clear();
@@ -382,7 +388,11 @@ impl AppShell {
                 .magpie_local
                 .active_local_provider_id
                 .as_deref()
-                .or(self.magpie_local.provider_prefs.active_subscription_id.as_deref())
+                .or(self
+                    .magpie_local
+                    .provider_prefs
+                    .active_subscription_id
+                    .as_deref())
                 .or_else(|| {
                     self.magpie_local
                         .latest_state
@@ -390,11 +400,11 @@ impl AppShell {
                         .map(|s| s.active_provider.as_str())
                         .filter(|p| !p.trim().is_empty() && *p != "local_hermes")
                 });
-            let pref_model = self
+            let pref_model = self.magpie_local.active_local_model.as_deref().or(self
                 .magpie_local
-                .active_local_model
-                .as_deref()
-                .or(self.magpie_local.provider_prefs.active_model.as_deref());
+                .provider_prefs
+                .active_model
+                .as_deref());
             let default_fam = self.magpie_local.provider_prefs.default_provider.as_str();
             let _ = apply_preferred_provider_to_fabushi_for_user(
                 host,
@@ -482,8 +492,8 @@ impl AppShell {
                     can_override_bot_model,
                     can_edit_thinking_effort,
                 );
-                let visible = (st.is_bot_chat || st.active_fabushi_bot.is_some())
-                    && !st.is_group_chat;
+                let visible =
+                    (st.is_bot_chat || st.active_fabushi_bot.is_some()) && !st.is_group_chat;
                 let connected = !st.model_needs_provider_selection
                     && (!st.available_models.is_empty()
                         || !st.active_model_label.trim().is_empty());
@@ -498,13 +508,7 @@ impl AppShell {
                 res
             });
         self.composer.update(cx, |c, ccx| {
-            c.sync_model_selector(
-                cmp_visible,
-                cmp_model,
-                cmp_effort,
-                cmp_connected,
-                cmp_open,
-            );
+            c.sync_model_selector(cmp_visible, cmp_model, cmp_effort, cmp_connected, cmp_open);
             ccx.notify();
         });
     }
@@ -568,48 +572,53 @@ impl AppShell {
             return;
         }
 
-        let matching_sub_id: Option<String> = if target_pid.is_empty() || trimmed.starts_with("group/") {
-            None
-        } else {
-            self.magpie_local
-                .discovered_items
-                .iter()
-                .find(|i| {
-                    i.account.id == target_pid
-                        || (i.account.kind == fabushi_harness::gateway::SubscriptionKind::GoogleVertex
-                            && target_pid == "magpie_provider:google-vertex")
-                })
-                .map(|i| i.account.id.clone())
-                .or_else(|| {
-                    self.magpie_local
-                        .server_subscriptions
-                        .iter()
-                        .find(|s| {
-                            s.id == target_pid
-                                || (s.kind == "google_vertex"
-                                    && target_pid == "magpie_provider:google-vertex")
-                        })
-                        .map(|s| s.id.clone())
-                })
-                .or_else(|| {
-                    state
-                        .subscriptions
-                        .iter()
-                        .find(|s| {
-                            s.id == target_pid
-                                || (s.kind == "google_vertex"
-                                    && target_pid == "magpie_provider:google-vertex")
-                        })
-                        .map(|s| s.id.clone())
-                })
-        };
+        let matching_sub_id: Option<String> =
+            if target_pid.is_empty() || trimmed.starts_with("group/") {
+                None
+            } else {
+                self.magpie_local
+                    .discovered_items
+                    .iter()
+                    .find(|i| {
+                        i.account.id == target_pid
+                            || (i.account.kind
+                                == fabushi_harness::gateway::SubscriptionKind::GoogleVertex
+                                && target_pid == "magpie_provider:google-vertex")
+                    })
+                    .map(|i| i.account.id.clone())
+                    .or_else(|| {
+                        self.magpie_local
+                            .server_subscriptions
+                            .iter()
+                            .find(|s| {
+                                s.id == target_pid
+                                    || (s.kind == "google_vertex"
+                                        && target_pid == "magpie_provider:google-vertex")
+                            })
+                            .map(|s| s.id.clone())
+                    })
+                    .or_else(|| {
+                        state
+                            .subscriptions
+                            .iter()
+                            .find(|s| {
+                                s.id == target_pid
+                                    || (s.kind == "google_vertex"
+                                        && target_pid == "magpie_provider:google-vertex")
+                            })
+                            .map(|s| s.id.clone())
+                    })
+            };
 
         if let Some(sub_id) = matching_sub_id {
             self.activate_subscription(sub_id, Some(trimmed.clone()), cx);
             if let Some(cid) = chat_id {
                 self.show_chat_toast(
                     cid,
-                    format!("{}: {trimmed}", tr_str(&lang, "正在切换模型", "Switching model")),
+                    format!(
+                        "{}: {trimmed}",
+                        tr_str(&lang, "正在切换模型", "Switching model")
+                    ),
                     1800,
                     cx,
                 );
@@ -636,7 +645,11 @@ impl AppShell {
         if let Some(pid) = target_provider_id {
             self.magpie_local.active_local_provider_id = None;
             self.magpie_local.active_local_model = None;
-            if self.magpie_local.provider_prefs.active_subscription_id.is_some()
+            if self
+                .magpie_local
+                .provider_prefs
+                .active_subscription_id
+                .is_some()
                 || self.magpie_local.provider_prefs.active_model.is_some()
             {
                 self.magpie_local.provider_prefs.active_subscription_id = None;
@@ -695,9 +708,10 @@ impl AppShell {
                     .unavailable_code
                     .clone()
                     .unwrap_or_else(|| classify_provider_auth_error_code(&reason).to_string());
-                self.magpie_local
-                    .discovered_health
-                    .insert(s.id.clone(), LocalSubscriptionHealth::unavailable(code, reason));
+                self.magpie_local.discovered_health.insert(
+                    s.id.clone(),
+                    LocalSubscriptionHealth::unavailable(code, reason),
+                );
             } else if self
                 .magpie_local
                 .discovered_health
@@ -717,9 +731,10 @@ impl AppShell {
                         .unavailable_code
                         .clone()
                         .unwrap_or_else(|| classify_provider_auth_error_code(&reason).to_string());
-                    self.magpie_local
-                        .discovered_health
-                        .insert(s.id.clone(), LocalSubscriptionHealth::unavailable(code, reason));
+                    self.magpie_local.discovered_health.insert(
+                        s.id.clone(),
+                        LocalSubscriptionHealth::unavailable(code, reason),
+                    );
                 } else if self
                     .magpie_local
                     .discovered_health
@@ -740,7 +755,12 @@ impl AppShell {
             .magpie_local
             .active_local_provider_id
             .clone()
-            .or_else(|| self.magpie_local.provider_prefs.active_subscription_id.clone());
+            .or_else(|| {
+                self.magpie_local
+                    .provider_prefs
+                    .active_subscription_id
+                    .clone()
+            });
         let pref_local_model = self
             .magpie_local
             .active_local_model
@@ -911,9 +931,13 @@ impl AppShell {
                     let res = client_task
                         .hermes_magpie_state_with_token(&tok_task, expected_epoch)
                         .await;
-                    let subs_res =
-                        http_fetch_subscriptions(&client_task, expected_epoch, &base_tok, &tok_task)
-                            .await;
+                    let subs_res = http_fetch_subscriptions(
+                        &client_task,
+                        expected_epoch,
+                        &base_tok,
+                        &tok_task,
+                    )
+                    .await;
                     let scan_base = base_tok.clone();
                     let local_items = tokio::task::spawn_blocking(move || {
                         discover_local_subscriptions_for_server(&scan_base)
@@ -934,10 +958,7 @@ impl AppShell {
                 let usable_local: Vec<_> = local_items
                     .into_iter()
                     .filter(|i| {
-                        i.account.active
-                            && local_health
-                                .get(&i.account.id)
-                                .is_none_or(|h| h.usable)
+                        i.account.active && local_health.get(&i.account.id).is_none_or(|h| h.usable)
                     })
                     .collect();
                 shell.magpie_local.discovered_items = usable_local;
@@ -1131,10 +1152,7 @@ impl AppShell {
                     .update(app, |shell, _| {
                         fence.is_valid(shell)
                             && shell.magpie_local.legacy_keepalive_generation == keepalive_gen
-                            && shell
-                                .magpie_local
-                                .active_legacy_subscription_id
-                                .as_deref()
+                            && shell.magpie_local.active_legacy_subscription_id.as_deref()
                                 == Some(sub_id.as_str())
                     })
                     .unwrap_or(false);
@@ -1171,7 +1189,7 @@ impl AppShell {
         en_ok: &'static str,
         close_editor_on_ok: bool,
         fut_fn: impl FnOnce(std::sync::Arc<gpui_telegram_client::TelegramClient>, String, u64) -> F
-            + 'static,
+        + 'static,
         cx: &mut Context<Self>,
     ) where
         F: Future<Output = Result<MagpieStateDto, String>> + 'static,
@@ -1201,7 +1219,8 @@ impl AppShell {
                                 ap.update(scx, |view, vcx| {
                                     if close_editor_on_ok {
                                         view.editor_open = false;
-                                        view.active_field = crate::views::settings::sections::AiProviderField::None;
+                                        view.active_field =
+                                            crate::views::settings::sections::AiProviderField::None;
                                     }
                                     view.set_status(Some(status_msg.clone()), None);
                                     vcx.notify();
@@ -1473,9 +1492,13 @@ impl AppShell {
                         &cached_local,
                     )
                     .await;
-                    let subs_res =
-                        http_fetch_subscriptions(&client_task, expected_epoch, &base_tok, &tok_task)
-                            .await;
+                    let subs_res = http_fetch_subscriptions(
+                        &client_task,
+                        expected_epoch,
+                        &base_tok,
+                        &tok_task,
+                    )
+                    .await;
                     Some((act_res, subs_res))
                 })
                 .await
@@ -1509,13 +1532,21 @@ impl AppShell {
                             .discovered_items
                             .iter()
                             .find(|i| i.account.id == activated_pid)
-                            .map(|i| crate::views::app_shell::strip_legacy_gateway_brand(&i.account.label))
+                            .map(|i| {
+                                crate::views::app_shell::strip_legacy_gateway_brand(
+                                    &i.account.label,
+                                )
+                            })
                             .or_else(|| {
                                 resp.state.as_ref().and_then(|st| {
                                     st.providers
                                         .iter()
                                         .find(|p| p.provider_id == activated_pid)
-                                        .map(|p| crate::views::app_shell::strip_legacy_gateway_brand(&p.name))
+                                        .map(|p| {
+                                            crate::views::app_shell::strip_legacy_gateway_brand(
+                                                &p.name,
+                                            )
+                                        })
                                 })
                             })
                             .unwrap_or_else(|| activated_pid.clone());
@@ -1531,11 +1562,7 @@ impl AppShell {
                             )
                         };
                         let state_to_apply = resp.state.unwrap_or_else(|| {
-                            shell
-                                .magpie_local
-                                .latest_state
-                                .clone()
-                                .unwrap_or_default()
+                            shell.magpie_local.latest_state.clone().unwrap_or_default()
                         });
                         let subs = subs_res.ok();
                         shell.apply_magpie_state_and_subscriptions_to_views(
@@ -1628,10 +1655,7 @@ impl AppShell {
                 match res {
                     Ok(probe) => {
                         let toast = if probe.ok {
-                            format!(
-                                "Probe OK ({} · {}ms)",
-                                probe.provider_id, probe.latency_ms
-                            )
+                            format!("Probe OK ({} · {}ms)", probe.provider_id, probe.latency_ms)
                         } else {
                             format!(
                                 "{}: {}",
@@ -1755,14 +1779,9 @@ impl AppShell {
                                     .as_ref()
                                     .map(|s| s.active_provider.clone())
                             });
-                        let local_dtos = shell
-                            .magpie_local
-                            .cached_dtos(active_pid.as_deref());
+                        let local_dtos = shell.magpie_local.cached_dtos(active_pid.as_deref());
                         let toast = if lang.starts_with("zh") {
-                            format!(
-                                "已从 {} 获取 {count} 个最新模型",
-                                outcome.source_label_zh
-                            )
+                            format!("已从 {} 获取 {count} 个最新模型", outcome.source_label_zh)
                         } else {
                             format!(
                                 "Fetched {count} live models from {}",
@@ -1963,11 +1982,10 @@ impl AppShell {
                     })
                     .await
                     .unwrap_or_else(|e| Err(format!("Remove account task failed: {e}")))?;
-                    let all_local_items = tokio::task::spawn_blocking(
-                        discover_all_local_subscriptions_in_home,
-                    )
-                    .await
-                    .unwrap_or_default();
+                    let all_local_items =
+                        tokio::task::spawn_blocking(discover_all_local_subscriptions_in_home)
+                            .await
+                            .unwrap_or_default();
                     let all_local_health = verify_discovered_subscriptions(&all_local_items).await;
                     Ok::<_, String>((removed, all_local_items, all_local_health))
                 })
@@ -2011,7 +2029,11 @@ impl AppShell {
                             shell.magpie_local.active_local_provider_id = None;
                             shell.magpie_local.active_local_model = None;
                         }
-                        if shell.magpie_local.provider_prefs.active_subscription_id.as_deref()
+                        if shell
+                            .magpie_local
+                            .provider_prefs
+                            .active_subscription_id
+                            .as_deref()
                             == Some(acct_id.as_str())
                         {
                             shell.magpie_local.provider_prefs.active_subscription_id = None;
@@ -2019,14 +2041,19 @@ impl AppShell {
                             let data_dir = shell.openbot_data_dir();
                             let _ = shell.magpie_local.provider_prefs.save(&data_dir);
                         }
-                        let next_state = shell.magpie_local.latest_state.clone().unwrap_or_default();
+                        let next_state =
+                            shell.magpie_local.latest_state.clone().unwrap_or_default();
                         shell.apply_magpie_state_and_subscriptions_to_views(next_state, None, cx);
                         shell.refresh_live_provider_usage_rings(cx);
                         let msg = if removed {
                             tr_str(&lang, "已移除该账号", "Removed account").to_string()
                         } else {
-                            tr_str(&lang, "该账号不可移除（请在本机 CLI 中登出）", "This account cannot be removed here")
-                                .to_string()
+                            tr_str(
+                                &lang,
+                                "该账号不可移除（请在本机 CLI 中登出）",
+                                "This account cannot be removed here",
+                            )
+                            .to_string()
                         };
                         shell.settings_router.update(cx, |sr, scx| {
                             if let Some(ref ap) = sr.settings_ai_providers {
@@ -2585,7 +2612,9 @@ impl AppShell {
             return;
         };
         let kind_hint = infer_subscription_kind(&pid, None);
-        self.magpie_local.refreshing_provider_ids.insert(pid.clone());
+        self.magpie_local
+            .refreshing_provider_ids
+            .insert(pid.clone());
         self.sync_provider_recovery_progress_to_views(cx);
 
         let token = fence.token.clone();
@@ -2853,7 +2882,10 @@ impl AppShell {
             SettingsAiProvidersEvent::CopyText(txt) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(txt.clone()));
                 self.show_non_chat_toast(
-                    format!("{}: {txt}", tr_str(self.active_lang_id(), "已复制", "Copied")),
+                    format!(
+                        "{}: {txt}",
+                        tr_str(self.active_lang_id(), "已复制", "Copied")
+                    ),
                     2200,
                     cx,
                 );
@@ -2897,7 +2929,12 @@ impl AppShell {
                     .read(cx)
                     .settings_ai_providers
                     .as_ref()
-                    .and_then(|ap| ap.read(cx).state.as_ref().map(|s| s.active_provider.clone()))
+                    .and_then(|ap| {
+                        ap.read(cx)
+                            .state
+                            .as_ref()
+                            .map(|s| s.active_provider.clone())
+                    })
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| "local_hermes".to_string());
                 let req = MagpieSaveProviderRequest {
@@ -3058,7 +3095,9 @@ impl AppShell {
                     .magpie_local
                     .runtime_probes
                     .values()
-                    .filter(|p| p.has_update && self.magpie_local.provider_prefs.is_enabled(&p.provider_id))
+                    .filter(|p| {
+                        p.has_update && self.magpie_local.provider_prefs.is_enabled(&p.provider_id)
+                    })
                     .map(|p| p.provider_id.clone())
                     .collect();
                 if targets.is_empty() {
@@ -3128,7 +3167,10 @@ impl AppShell {
             SettingsAiProvidersEvent::RemoveBuiltInProviderApiKey { provider_id } => {
                 let data_dir = self.openbot_data_dir();
                 let pid = provider_id.trim().to_ascii_lowercase();
-                self.magpie_local.provider_prefs.provider_api_keys.remove(&pid);
+                self.magpie_local
+                    .provider_prefs
+                    .provider_api_keys
+                    .remove(&pid);
                 let _ = self.magpie_local.provider_prefs.save(&data_dir);
                 self.sync_openbot_provider_stores_to_views(cx);
                 let lang = self.active_lang_id().to_string();
@@ -3144,9 +3186,11 @@ impl AppShell {
                 visible,
             } => {
                 let data_dir = self.openbot_data_dir();
-                self.magpie_local
-                    .model_visibility
-                    .set_model_visible(provider_id, model_id, *visible);
+                self.magpie_local.model_visibility.set_model_visible(
+                    provider_id,
+                    model_id,
+                    *visible,
+                );
                 let _ = self.magpie_local.model_visibility.save(&data_dir);
                 self.sync_openbot_provider_stores_to_views(cx);
             }
@@ -3275,9 +3319,15 @@ impl AppShell {
             let Ok((probes, vis, prefs)) = client
                 .runtime()
                 .spawn_blocking(move || {
-                    let probes = fabushi_harness::runtime_downloads::probe_all_provider_runtimes(&data_dir);
-                    let vis = fabushi_harness::runtime_downloads::ProviderModelVisibilityStore::load(&data_dir);
-                    let prefs = fabushi_harness::runtime_downloads::LocalProviderPrefsStore::load(&data_dir);
+                    let probes =
+                        fabushi_harness::runtime_downloads::probe_all_provider_runtimes(&data_dir);
+                    let vis =
+                        fabushi_harness::runtime_downloads::ProviderModelVisibilityStore::load(
+                            &data_dir,
+                        );
+                    let prefs = fabushi_harness::runtime_downloads::LocalProviderPrefsStore::load(
+                        &data_dir,
+                    );
                     (probes, vis, prefs)
                 })
                 .await
@@ -3300,12 +3350,11 @@ impl AppShell {
                             state.installed_version.as_deref(),
                             prev.available_version.as_deref(),
                         ) {
-                            if fabushi_harness::runtime_downloads::is_older_version(inst, prev_avail)
-                                && state
-                                    .available_version
-                                    .as_deref()
-                                    .is_none_or(|a| fabushi_harness::runtime_downloads::is_older_version(a, prev_avail))
-                            {
+                            if fabushi_harness::runtime_downloads::is_older_version(
+                                inst, prev_avail,
+                            ) && state.available_version.as_deref().is_none_or(|a| {
+                                fabushi_harness::runtime_downloads::is_older_version(a, prev_avail)
+                            }) {
                                 state.available_version = Some(prev_avail.to_string());
                                 state.has_update = true;
                             }
@@ -3334,7 +3383,8 @@ impl AppShell {
             let live_updates = client_live
                 .runtime()
                 .spawn(async move {
-                    fabushi_harness::runtime_downloads::fetch_live_runtime_updates(&probes_for_live).await
+                    fabushi_harness::runtime_downloads::fetch_live_runtime_updates(&probes_for_live)
+                        .await
                 })
                 .await
                 .unwrap_or_default();
@@ -3352,10 +3402,9 @@ impl AppShell {
                         continue;
                     }
                     if let Some(entry) = shell.magpie_local.runtime_probes.get_mut(&pid) {
-                        let is_newer = entry
-                            .installed_version
-                            .as_deref()
-                            .is_some_and(|inst| fabushi_harness::runtime_downloads::is_older_version(inst, &latest_ver));
+                        let is_newer = entry.installed_version.as_deref().is_some_and(|inst| {
+                            fabushi_harness::runtime_downloads::is_older_version(inst, &latest_ver)
+                        });
                         if is_newer
                             && (entry.available_version.as_deref() != Some(latest_ver.as_str())
                                 || !entry.has_update)
@@ -3388,7 +3437,10 @@ impl AppShell {
         let server_subs = self.magpie_local.server_subscriptions.clone();
         let local_dtos = latest_state
             .as_ref()
-            .map(|st| self.magpie_local.cached_dtos(Some(st.active_provider.as_str())))
+            .map(|st| {
+                self.magpie_local
+                    .cached_dtos(Some(st.active_provider.as_str()))
+            })
             .unwrap_or_else(|| self.magpie_local.cached_dtos(None));
         let detected_coding = self.coding_host.detected_providers.clone();
 
@@ -3442,7 +3494,12 @@ impl AppShell {
             .runtime_probes
             .get(&pid)
             .cloned()
-            .unwrap_or_else(|| fabushi_harness::runtime_downloads::probe_provider_runtime(&self.openbot_data_dir(), &pid));
+            .unwrap_or_else(|| {
+                fabushi_harness::runtime_downloads::probe_provider_runtime(
+                    &self.openbot_data_dir(),
+                    &pid,
+                )
+            });
         initial.phase = fabushi_harness::runtime_downloads::RuntimeInstallPhase::Downloading;
         initial.progress_percent = 0;
         initial.error = None;
@@ -3461,8 +3518,9 @@ impl AppShell {
         let data_dir = self.openbot_data_dir();
         let client = self.client.clone();
         let pid_task = pid.clone();
-        let (prog_tx, mut prog_rx) =
-            tokio::sync::mpsc::unbounded_channel::<fabushi_harness::runtime_downloads::RuntimeDownloadProgress>();
+        let (prog_tx, mut prog_rx) = tokio::sync::mpsc::unbounded_channel::<
+            fabushi_harness::runtime_downloads::RuntimeDownloadProgress,
+        >();
 
         let dl_handle = client.runtime().spawn(async move {
             fabushi_harness::runtime_downloads::download_and_install_provider_runtime(
@@ -3579,8 +3637,12 @@ impl AppShell {
                 .runtime()
                 .spawn_blocking(move || {
                     let removed =
-                        fabushi_harness::runtime_downloads::remove_downloaded_provider_runtime(&data_dir, &pid_task)?;
-                    let probed = fabushi_harness::runtime_downloads::probe_provider_runtime(&data_dir, &pid_task);
+                        fabushi_harness::runtime_downloads::remove_downloaded_provider_runtime(
+                            &data_dir, &pid_task,
+                        )?;
+                    let probed = fabushi_harness::runtime_downloads::probe_provider_runtime(
+                        &data_dir, &pid_task,
+                    );
                     Ok::<_, String>((removed, probed))
                 })
                 .await
@@ -3863,7 +3925,13 @@ mod sanitize_remote_magpie_state_tests {
         }];
 
         // Reconciling against verified local ChatGPT selects ChatGPT + gpt-6.2-sol (never gemini-2.5-flash).
-        reconcile_magpie_state_with_local_providers(&mut clean, &local_chatgpt, None, None, "codex");
+        reconcile_magpie_state_with_local_providers(
+            &mut clean,
+            &local_chatgpt,
+            None,
+            None,
+            "codex",
+        );
         assert_eq!(clean.active_provider, "codex:user@example.com");
         assert_eq!(clean.active_model, "gpt-6.2-sol");
         assert!(!clean.needs_provider_selection);
@@ -3948,4 +4016,3 @@ mod sanitize_remote_magpie_state_tests {
         assert!(!clean.needs_provider_selection);
     }
 }
-

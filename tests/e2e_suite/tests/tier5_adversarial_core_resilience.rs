@@ -1,6 +1,6 @@
 //! Fabushi Live E2E — Forged Payment Webhook & Invalid Auth Fail-Closed Resilience.
 
-use e2e_suite::common::{boot_test_server, E2eSystemDriver};
+use e2e_suite::common::{E2eSystemDriver, boot_test_server};
 use reqwest::Method;
 use serde_json::json;
 
@@ -10,7 +10,12 @@ async fn fabushi_rejects_forged_webhooks_and_bad_tokens() -> anyhow::Result<()> 
     let driver = E2eSystemDriver::new(server.base_url());
 
     let (st_bad_tok, _) = driver
-        .json_req(Method::GET, "/api/v1/chats", Some("forged.invalid.token"), None)
+        .json_req(
+            Method::GET,
+            "/api/v1/chats",
+            Some("forged.invalid.token"),
+            None,
+        )
         .await?;
     assert_eq!(st_bad_tok, 401);
 

@@ -10,8 +10,8 @@ use gpui::{App, AppContext, AsyncApp, ClipboardItem, Context, Entity, WeakEntity
 use gpui_telegram_client::TelegramClient;
 use gpui_telegram_client::net::shared_remote_engine;
 use gpui_telegram_proto::computer_contracts::{
-    ComputerListResponse, ComputerNodeKind, PendingComputerCommandDto, RemoteComputerCommandRequest,
-    RemoteComputerOp, UpdateBotComputerRequest,
+    ComputerListResponse, ComputerNodeKind, PendingComputerCommandDto,
+    RemoteComputerCommandRequest, RemoteComputerOp, UpdateBotComputerRequest,
 };
 use gpui_telegram_proto::remote_control_contracts::{
     DisplayInfoDto, RemoteControllerKind, RemoteSessionDto,
@@ -103,9 +103,7 @@ impl AppShell {
         let mut by_id: BTreeMap<u64, String> = BTreeMap::new();
         for rc in self.session_sync.rich_chats_by_id.values() {
             if rc.is_bot {
-                let id = rc
-                    .peer_user_id
-                    .unwrap_or_else(|| rc.chat_id.max(0) as u64);
+                let id = rc.peer_user_id.unwrap_or_else(|| rc.chat_id.max(0) as u64);
                 if id > 0 {
                     let name = rc
                         .peer_display_name
@@ -177,8 +175,8 @@ impl AppShell {
         let tailnet_status = self.computers.tailnet_status.clone();
         let bots = self.known_bots_for_computers(cx);
         let active_bot_id = self.effective_inspector_bot_id(cx);
-        let active_bot_profile = active_bot_id
-            .and_then(|id| self.computers.bot_profiles.get(&id).cloned());
+        let active_bot_profile =
+            active_bot_id.and_then(|id| self.computers.bot_profiles.get(&id).cloned());
         let assist_cfg = self.computers.assist_config.clone();
         let active_sessions = self.combined_remote_sessions();
         self.computers.active_sessions = active_sessions.clone();
@@ -236,7 +234,12 @@ impl AppShell {
         if let Some(ref wb_ent) = self.overlays.computer_overlay.clone() {
             let target_id = wb_ent.read(cx).node_id.clone();
             if let Some(tid) = target_id {
-                let node_opt = self.computers.computers.iter().find(|n| n.node_id == tid).cloned();
+                let node_opt = self
+                    .computers
+                    .computers
+                    .iter()
+                    .find(|n| n.node_id == tid)
+                    .cloned();
                 let peer_opt = tailnet_status.as_ref().and_then(|ts| {
                     ts.peers.iter().find(|p| {
                         p.node_id == tid
@@ -691,7 +694,8 @@ impl AppShell {
             return;
         }
         self.computers.relay_loop_started = true;
-        self.client.bind_persistent_identity_dir(&self.preferences_dir);
+        self.client
+            .bind_persistent_identity_dir(&self.preferences_dir);
         self.client.start_tailnet_mesh();
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
             if !fence.preflight_ui(&weak, app).await {
@@ -742,9 +746,7 @@ impl AppShell {
                         grants,
                     )
                 })
-                .unwrap_or_else(|e| {
-                    (Err(e.clone()), Err(e), None, Vec::new(), None, None, None)
-                });
+                .unwrap_or_else(|e| (Err(e.clone()), Err(e), None, Vec::new(), None, None, None));
 
             let keep = weak
                 .update(app, |shell, cx| {
@@ -1119,7 +1121,7 @@ impl AppShell {
                     .unwrap_or((false, None));
                 let focus = (w.active_tab == WorkbenchTab::RemoteTerminal
                     && (w.terminal_focused || pty_focused || renaming_tab.is_some()))
-                    .then_some((w.active_tab, w.terminal_focused, pty_focused, renaming_tab));
+                .then_some((w.active_tab, w.terminal_focused, pty_focused, renaming_tab));
                 (w.should_close, w.take_commands(), focus)
             });
             if close {
@@ -1172,8 +1174,12 @@ impl AppShell {
             cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
             overlay.update(cx, |wb, wcx| {
                 wb.status_banner = Some(
-                    tr_str(&wb.language_id, "已复制终端选区到剪贴板", "Copied terminal selection")
-                        .to_string(),
+                    tr_str(
+                        &wb.language_id,
+                        "已复制终端选区到剪贴板",
+                        "Copied terminal selection",
+                    )
+                    .to_string(),
                 );
                 wcx.notify();
             });
@@ -1200,7 +1206,11 @@ impl AppShell {
             overlay.update(cx, |wb, wcx| {
                 wb.status_banner = Some(format!(
                     "{} ({}fps · {:?})",
-                    tr_str(&wb.language_id, "已应用画质与控制流设置", "Stream settings applied"),
+                    tr_str(
+                        &wb.language_id,
+                        "已应用画质与控制流设置",
+                        "Stream settings applied"
+                    ),
                     settings.target_fps,
                     settings.quality
                 ));
@@ -1259,7 +1269,9 @@ impl AppShell {
                 cwd: cwd.clone(),
                 timeout_ms: Some(15_000),
             },
-            WorkbenchCommand::ListFiles { path } => RemoteComputerOp::ListDir { path: path.clone() },
+            WorkbenchCommand::ListFiles { path } => {
+                RemoteComputerOp::ListDir { path: path.clone() }
+            }
             WorkbenchCommand::ReadRemoteFile { path } => RemoteComputerOp::ReadFile {
                 path: path.clone(),
                 max_bytes: Some(64 * 1024),
@@ -1337,17 +1349,19 @@ impl AppShell {
                     timeout_ms: None,
                     new_name: None,
                 },
-                RemoteTerminalAction::SendInput { session_id, data } => RemoteComputerOp::TerminalOp {
-                    op: "write".to_string(),
-                    session_name: Some(session_id.clone()),
-                    shell: None,
-                    input: Some(data.clone()),
-                    command: None,
-                    cols: None,
-                    rows: None,
-                    timeout_ms: None,
-                    new_name: None,
-                },
+                RemoteTerminalAction::SendInput { session_id, data } => {
+                    RemoteComputerOp::TerminalOp {
+                        op: "write".to_string(),
+                        session_name: Some(session_id.clone()),
+                        shell: None,
+                        input: Some(data.clone()),
+                        command: None,
+                        cols: None,
+                        rows: None,
+                        timeout_ms: None,
+                        new_name: None,
+                    }
+                }
                 RemoteTerminalAction::Resize {
                     session_id,
                     cols,
@@ -2123,7 +2137,11 @@ impl AppShell {
                             Err(e) => {
                                 let err_msg = format!(
                                     "{}: {e}",
-                                    tr_str(shell.active_lang_id(), "保存云服务器失败", "Failed to save cloud server")
+                                    tr_str(
+                                        shell.active_lang_id(),
+                                        "保存云服务器失败",
+                                        "Failed to save cloud server"
+                                    )
                                 );
                                 if let Some(sc_ent) =
                                     shell.settings_router.read(cx).settings_computers.clone()
@@ -2187,7 +2205,11 @@ impl AppShell {
                                 cx.notify();
                             }
                             Err(e) => {
-                                let pfx = tr_str(shell.active_lang_id(), "策略更新失败", "Policy update failed");
+                                let pfx = tr_str(
+                                    shell.active_lang_id(),
+                                    "策略更新失败",
+                                    "Policy update failed",
+                                );
                                 shell.show_non_chat_toast(format!("{pfx}: {e}"), 2400, cx);
                                 cx.notify();
                             }
@@ -2334,7 +2356,11 @@ impl AppShell {
                             Ok(r) => format!(
                                 "{}: {}",
                                 tr_str(shell.active_lang_id(), "连接测试失败", "Connection failed"),
-                                if r.stderr.is_empty() { "error" } else { r.stderr.trim() }
+                                if r.stderr.is_empty() {
+                                    "error"
+                                } else {
+                                    r.stderr.trim()
+                                }
                             ),
                             Err(e) => format!(
                                 "{}: {e}",
@@ -2359,7 +2385,9 @@ impl AppShell {
                 self.refresh_remote_assist_and_grants(cx);
             }
             SettingsComputersEvent::ResetAssistTempCode => {
-                let Some(fence) = self.computer_fence() else { return; };
+                let Some(fence) = self.computer_fence() else {
+                    return;
+                };
                 cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
                     if !fence.preflight_ui(&weak, app).await {
                         return;
@@ -2375,14 +2403,25 @@ impl AppShell {
                     .await
                     .and_then(|x| x);
                     let _ = weak.update(app, |shell, cx| {
-                        if !shell.computer_fence_matches(&fence) { return; }
+                        if !shell.computer_fence_matches(&fence) {
+                            return;
+                        }
                         match res {
                             Ok(cfg) => {
                                 shell.computers.assist_config = Some(cfg);
-                                shell.enqueue_computer_toast("已生成新临时验证码", "Temporary assist code rotated", 2000, cx);
+                                shell.enqueue_computer_toast(
+                                    "已生成新临时验证码",
+                                    "Temporary assist code rotated",
+                                    2000,
+                                    cx,
+                                );
                             }
                             Err(e) => {
-                                shell.show_non_chat_toast(format!("Assist reset failed: {e}"), 2400, cx);
+                                shell.show_non_chat_toast(
+                                    format!("Assist reset failed: {e}"),
+                                    2400,
+                                    cx,
+                                );
                             }
                         }
                         shell.sync_computers_to_views(cx);
@@ -2391,7 +2430,9 @@ impl AppShell {
                 .detach();
             }
             SettingsComputersEvent::SetAssistCustomCode(code) => {
-                let Some(fence) = self.computer_fence() else { return; };
+                let Some(fence) = self.computer_fence() else {
+                    return;
+                };
                 let code = code.clone();
                 cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
                     if !fence.preflight_ui(&weak, app).await {
@@ -2408,11 +2449,18 @@ impl AppShell {
                     .await
                     .and_then(|x| x);
                     let _ = weak.update(app, |shell, cx| {
-                        if !shell.computer_fence_matches(&fence) { return; }
+                        if !shell.computer_fence_matches(&fence) {
+                            return;
+                        }
                         match res {
                             Ok(cfg) => {
                                 shell.computers.assist_config = Some(cfg);
-                                shell.enqueue_computer_toast("已保存自定义协助验证码", "Custom assist code saved", 2000, cx);
+                                shell.enqueue_computer_toast(
+                                    "已保存自定义协助验证码",
+                                    "Custom assist code saved",
+                                    2000,
+                                    cx,
+                                );
                             }
                             Err(e) => {
                                 shell.show_non_chat_toast(format!("Failed: {e}"), 2400, cx);
@@ -2424,7 +2472,9 @@ impl AppShell {
                 .detach();
             }
             SettingsComputersEvent::SetAssistAllow(allow) => {
-                let Some(fence) = self.computer_fence() else { return; };
+                let Some(fence) = self.computer_fence() else {
+                    return;
+                };
                 let allow = *allow;
                 cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
                     if !fence.preflight_ui(&weak, app).await {
@@ -2441,7 +2491,9 @@ impl AppShell {
                     .await
                     .and_then(|x| x);
                     let _ = weak.update(app, |shell, cx| {
-                        if !shell.computer_fence_matches(&fence) { return; }
+                        if !shell.computer_fence_matches(&fence) {
+                            return;
+                        }
                         match res {
                             Ok(cfg) => {
                                 shell.computers.assist_config = Some(cfg);
@@ -2464,10 +2516,17 @@ impl AppShell {
             }
             SettingsComputersEvent::CopyAssistInvite { invite_text } => {
                 cx.write_to_clipboard(ClipboardItem::new_string(invite_text.clone()));
-                self.enqueue_computer_toast("已复制远程协助邀请", "Copied remote assist invite", 2000, cx);
+                self.enqueue_computer_toast(
+                    "已复制远程协助邀请",
+                    "Copied remote assist invite",
+                    2000,
+                    cx,
+                );
             }
             SettingsComputersEvent::StartAssistConnect(req) => {
-                let Some(fence) = self.computer_fence() else { return; };
+                let Some(fence) = self.computer_fence() else {
+                    return;
+                };
                 let mut req = req.clone();
                 if req.requester_device_id.is_none() {
                     req.requester_device_id = Some(self.client.device_id());
@@ -2490,15 +2549,20 @@ impl AppShell {
                     .await
                     .and_then(|x| x);
                     let _ = weak.update(app, |shell, cx| {
-                        if !shell.computer_fence_matches(&fence) { return; }
+                        if !shell.computer_fence_matches(&fence) {
+                            return;
+                        }
                         match res {
                             Ok(started) => {
                                 shell.open_remote_workbench_for_node(started.target_node_id, cx);
                             }
                             Err(e) => {
-                                if let Some(sc_ent) = shell.settings_router.read(cx).settings_computers.clone() {
+                                if let Some(sc_ent) =
+                                    shell.settings_router.read(cx).settings_computers.clone()
+                                {
                                     sc_ent.update(cx, |sc, sc_cx| {
-                                        sc.status_message = Some(format!("Assist connect failed: {e}"));
+                                        sc.status_message =
+                                            Some(format!("Assist connect failed: {e}"));
                                         sc_cx.notify();
                                     });
                                 }
@@ -2516,7 +2580,9 @@ impl AppShell {
                 self.refresh_remote_assist_and_grants(cx);
             }
             SettingsComputersEvent::RevokeMcpGrant(family_id) => {
-                let Some(fence) = self.computer_fence() else { return; };
+                let Some(fence) = self.computer_fence() else {
+                    return;
+                };
                 let fid = family_id.clone();
                 cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
                     if !fence.preflight_ui(&weak, app).await {
@@ -2534,11 +2600,18 @@ impl AppShell {
                     .await
                     .and_then(|x| x);
                     let _ = weak.update(app, |shell, cx| {
-                        if !shell.computer_fence_matches(&fence) { return; }
+                        if !shell.computer_fence_matches(&fence) {
+                            return;
+                        }
                         match res {
                             Ok(()) => {
                                 shell.computers.mcp_grants.retain(|g| g.family_id != fid);
-                                shell.enqueue_computer_toast("已吊销该 AI MCP 授权", "MCP OAuth grant revoked", 2000, cx);
+                                shell.enqueue_computer_toast(
+                                    "已吊销该 AI MCP 授权",
+                                    "MCP OAuth grant revoked",
+                                    2000,
+                                    cx,
+                                );
                                 shell.sync_computers_to_views(cx);
                             }
                             Err(e) => {
@@ -2557,7 +2630,11 @@ impl AppShell {
                 self.show_non_chat_toast(
                     format!(
                         "{} {client_name}",
-                        tr_str(self.active_lang_id(), "已复制 MCP 配置:", "Copied MCP config for")
+                        tr_str(
+                            self.active_lang_id(),
+                            "已复制 MCP 配置:",
+                            "Copied MCP config for"
+                        )
                     ),
                     2200,
                     cx,
@@ -2771,4 +2848,3 @@ mod official_mcp_url_tests {
         );
     }
 }
-

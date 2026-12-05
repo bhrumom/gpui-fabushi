@@ -2,15 +2,15 @@
 //! using P-256 ECDSA (ES256), RFC 7638 JWK thumbprints, HTTP Date clock-skew
 //! recovery, and bounded `use_dpop_nonce` / `invalid_dpop_proof` retry loops.
 
-use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD};
 use chrono::{DateTime, NaiveDateTime, Utc};
+use p256::EncodedPoint;
 use p256::ecdsa::signature::{Signer, Verifier};
 use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
 use p256::pkcs8::{DecodePrivateKey, EncodePrivateKey};
-use p256::EncodedPoint;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::future::Future;
 use url::Url;
@@ -184,7 +184,9 @@ impl DpopKeyPair {
     ) -> Result<String, DpopError> {
         let method = htm.trim().to_ascii_uppercase();
         if method.is_empty() {
-            return Err(DpopError::InvalidProof("htm method cannot be empty".to_string()));
+            return Err(DpopError::InvalidProof(
+                "htm method cannot be empty".to_string(),
+            ));
         }
         let normalized_htu = normalize_htu(htu)?;
         let jwk = self.public_jwk()?;
@@ -228,8 +230,8 @@ impl DpopKeyPair {
 
 /// RFC 9449 §4.2: strips query and fragment components from the HTTP URI.
 pub fn normalize_htu(raw_url: &str) -> Result<String, DpopError> {
-    let mut parsed = Url::parse(raw_url.trim())
-        .map_err(|e| DpopError::InvalidHtu(format!("{e}: {raw_url}")))?;
+    let mut parsed =
+        Url::parse(raw_url.trim()).map_err(|e| DpopError::InvalidHtu(format!("{e}: {raw_url}")))?;
     match parsed.scheme() {
         "http" | "https" => {}
         other => {
@@ -375,13 +377,14 @@ pub fn verify_proof(
         });
     }
 
-    let iat = payload
-        .get("iat")
-        .and_then(Value::as_i64)
-        .ok_or_else(|| DpopError::ClaimMismatch {
-            claim: "iat",
-            detail: "missing integer iat".to_string(),
-        })?;
+    let iat =
+        payload
+            .get("iat")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| DpopError::ClaimMismatch {
+                claim: "iat",
+                detail: "missing integer iat".to_string(),
+            })?;
     let skew = (now_secs - iat).abs();
     if skew > max_skew_secs.max(0) {
         return Err(DpopError::ClaimMismatch {
@@ -515,13 +518,8 @@ where
 
     loop {
         attempts += 1;
-        let proof = key_pair.create_proof(
-            htm,
-            htu,
-            access_token,
-            nonce.as_deref(),
-            iat_override,
-        )?;
+        let proof =
+            key_pair.create_proof(htm, htu, access_token, nonce.as_deref(), iat_override)?;
         let resp = send_fn(proof).await?;
 
         if let Some(new_nonce) = resp
@@ -543,10 +541,8 @@ where
                 should_retry = true;
             }
             if is_proof_err {
-                if let Some(server_secs) = resp
-                    .date_header
-                    .as_deref()
-                    .and_then(parse_http_date_secs)
+                if let Some(server_secs) =
+                    resp.date_header.as_deref().and_then(parse_http_date_secs)
                 {
                     iat_override = Some(server_secs);
                     should_retry = true;

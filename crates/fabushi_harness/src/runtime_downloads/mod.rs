@@ -13,8 +13,8 @@ use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use base64::Engine as _;
 use crate::brand::{BrandConfigPaths, BrandEnvResolver};
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha512};
 
@@ -345,8 +345,16 @@ fn external_openbot_runtime_roots() -> Vec<PathBuf> {
         #[cfg(target_os = "windows")]
         {
             if let Some(appdata) = std::env::var_os("APPDATA").filter(|s| !s.is_empty()) {
-                out.push(PathBuf::from(&appdata).join("Fabushi").join("provider-runtimes"));
-                out.push(PathBuf::from(appdata).join("OpenBot").join("provider-runtimes"));
+                out.push(
+                    PathBuf::from(&appdata)
+                        .join("Fabushi")
+                        .join("provider-runtimes"),
+                );
+                out.push(
+                    PathBuf::from(appdata)
+                        .join("OpenBot")
+                        .join("provider-runtimes"),
+                );
             }
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -394,19 +402,14 @@ pub fn is_older_version(installed: &str, candidate: &str) -> bool {
 pub fn parse_cli_version_output(raw: &str) -> Option<String> {
     for line in raw.lines() {
         for token in line.split_whitespace() {
-            let clean = token.trim_matches(|c: char| {
-                !c.is_ascii_alphanumeric() && c != '.' && c != '-'
-            });
+            let clean =
+                token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-');
             let stripped = clean.trim_start_matches(['v', 'V']);
             let parts: Vec<&str> = stripped.split('.').collect();
             if parts.len() >= 2
                 && parts[0].chars().all(|c| c.is_ascii_digit())
                 && !parts[0].is_empty()
-                && parts[1]
-                    .chars()
-                    .take_while(|c| c.is_ascii_digit())
-                    .count()
-                    > 0
+                && parts[1].chars().take_while(|c| c.is_ascii_digit()).count() > 0
             {
                 return Some(stripped.to_string());
             }
@@ -581,14 +584,13 @@ fn configured_cli_path_override(provider_id: &str) -> Option<PathBuf> {
         .filter(|p| p.is_file())
 }
 
-
 mod part_2;
-pub use part_2::*;
-use part_2::stage_downloaded_artifact;
-use part_2::sha256_file_hex;
-use part_2::is_semver_triplet;
+use part_2::fetch_github_release_spec;
 use part_2::fetch_json_with_ua;
 use part_2::fetch_npm_artifact_spec;
-use part_2::fetch_github_release_spec;
+use part_2::is_semver_triplet;
+use part_2::sha256_file_hex;
+use part_2::stage_downloaded_artifact;
+pub use part_2::*;
 mod part_3;
 pub use part_3::*;

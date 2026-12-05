@@ -1,6 +1,6 @@
 //! Fabushi Live E2E — Auth & Tenant Isolation Boundaries.
 
-use e2e_suite::common::{boot_and_seed_two_users, boot_test_server, E2eSystemDriver};
+use e2e_suite::common::{E2eSystemDriver, boot_and_seed_two_users, boot_test_server};
 use reqwest::Method;
 use serde_json::json;
 

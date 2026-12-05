@@ -382,7 +382,13 @@ impl FabushiScheduler {
                                 tokio::spawn(async move {
                                     let outcome = exec_c.execute(&job, &run_id).await;
                                     let finished_ms = Utc::now().timestamp_millis();
-                                    let _ = finalize_job_run(&db_c, &job, &run_id, finished_ms, outcome);
+                                    let _ = finalize_job_run(
+                                        &db_c,
+                                        &job,
+                                        &run_id,
+                                        finished_ms,
+                                        outcome,
+                                    );
                                     // Release permit BEFORE waking the wheel so the next claim sees it.
                                     drop(permit);
                                     wake_c.notify_one();
@@ -654,10 +660,22 @@ mod tests {
         let now_ms = Utc::now().timestamp_millis();
         // Schedule slow-job slightly earlier than fast-job, both due now.
         sched
-            .schedule_job("slow-job", "Slow", ScheduleSpec::OnceAt { run_at_ms: now_ms }, &json!({}))
+            .schedule_job(
+                "slow-job",
+                "Slow",
+                ScheduleSpec::OnceAt { run_at_ms: now_ms },
+                &json!({}),
+            )
             .expect("sched slow");
         sched
-            .schedule_job("fast-job", "Fast", ScheduleSpec::OnceAt { run_at_ms: now_ms + 5 }, &json!({}))
+            .schedule_job(
+                "fast-job",
+                "Fast",
+                ScheduleSpec::OnceAt {
+                    run_at_ms: now_ms + 5,
+                },
+                &json!({}),
+            )
             .expect("sched fast");
 
         for _ in 0..40 {
@@ -685,7 +703,12 @@ mod tests {
             let sched = FabushiScheduler::new(Arc::clone(&db), SchedulerConfig::default());
             let now_ms = Utc::now().timestamp_millis();
             sched
-                .schedule_job("job-1", "Job 1", ScheduleSpec::OnceAt { run_at_ms: now_ms }, &json!({}))
+                .schedule_job(
+                    "job-1",
+                    "Job 1",
+                    ScheduleSpec::OnceAt { run_at_ms: now_ms },
+                    &json!({}),
+                )
                 .expect("schedule");
             // Claim without finalizing to simulate a mid-execution crash.
             let claimed = claim_due_jobs(&db, &SchedulerConfig::default(), now_ms).expect("claim");

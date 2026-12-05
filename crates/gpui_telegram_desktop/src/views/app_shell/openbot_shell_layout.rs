@@ -4,20 +4,19 @@
 
 use crate::app::preferences::AppPreferences;
 use crate::components::bloub_avatar::{
-    resolve_channel_cluster, AgentAvatarController, AgentAvatarProps, ChannelAvatarLayout,
+    AgentAvatarController, AgentAvatarProps, ChannelAvatarLayout, resolve_channel_cluster,
 };
-use fabushi_ui_specs::contracts::avatar::AvatarStyle;
 use crate::theme::{TdesktopThemeMode, TdesktopThemePalette};
 use crate::views::app_shell::modal_container::{
-    compute_action_menu_layout, compute_toaster_layout, OpenBotToastTone, OpenBotToasterState,
+    OpenBotToastTone, OpenBotToasterState, compute_action_menu_layout, compute_toaster_layout,
 };
 use crate::views::app_shell::shell_bot_fusion::{
     OpenBotRightSidePanelState, SIDE_PANEL_ADAPTIVE_MIN_WIDTH_PX, THREE_COL_STAGE_MIN_WIDTH_PX,
 };
 use crate::views::apple_sidebar::{
-    compute_tooltip_layout, AppleAppSidebar, OPENBOT_PAGE_RAIL_WIDTH,
+    AppleAppSidebar, OPENBOT_PAGE_RAIL_WIDTH, compute_tooltip_layout,
 };
-use crate::views::boxes::modal_theme::{compute_confirm_dialog_layout, ConfirmDialogState};
+use crate::views::boxes::modal_theme::{ConfirmDialogState, compute_confirm_dialog_layout};
 use crate::views::chat_sidebar::{
     ChatSidebar, DialogDeliveryStatus, DialogItemModel, OPENBOT_SIDEBAR_COMPACT_WIDTH,
     OPENBOT_SIDEBAR_MIN_WIDTH,
@@ -30,28 +29,29 @@ use crate::views::drawer::bot_computer_inspector::compute_openbot_bot_settings_l
 use crate::views::drawer::inspector_panels::{
     compute_openbot_channel_settings_layout, compute_openbot_contact_profile_layout,
 };
-use crate::views::main_menu_drawer::{compute_main_menu_drawer_layout, MainMenuDrawer};
+use crate::views::main_menu_drawer::{MainMenuDrawer, compute_main_menu_drawer_layout};
 use crate::views::openbot::side_panel::{
-    SidePanelPaneKind, SidePanelSettingsTarget, CONVERSATION_PANEL_MIN, SETTINGS_PANEL_DEFAULT,
-    SETTINGS_PANEL_MAX,
+    CONVERSATION_PANEL_MIN, SETTINGS_PANEL_DEFAULT, SETTINGS_PANEL_MAX, SidePanelPaneKind,
+    SidePanelSettingsTarget,
 };
-use crate::views::settings::settings_theme_ui::compute_settings_page_layout;
 use crate::views::settings::SettingsRouter;
+use crate::views::settings::settings_theme_ui::compute_settings_page_layout;
 use crate::views::shell::ActiveWorkspacePanel;
 use crate::views::sidebar::dialogs_overlays::compute_openbot_sidebar_tabs_layout;
 use crate::views::sidebar::dialogs_renderer::compute_openbot_pinned_grid_layout;
 use crate::views::sidebar::dialogs_row_view::{
-    compute_openbot_dialog_row_layout, SidebarDialogMeta,
+    SidebarDialogMeta, compute_openbot_dialog_row_layout,
 };
 use crate::views::stage::cards::models::{
     DeliveryStatus, MessageContent, MessageDirection, MessageItemModel,
 };
 use crate::views::stage::stage_bars::{
-    compute_openbot_header_layout, OpenBotHeaderProps, OPENBOT_HEADER_HEIGHT,
+    OPENBOT_HEADER_HEIGHT, OpenBotHeaderProps, compute_openbot_header_layout,
 };
 use crate::views::stage::stage_bubble::{
     compute_group_message_layout, extract_structured_error_payload,
 };
+use fabushi_ui_specs::contracts::avatar::AvatarStyle;
 use fabushi_ui_specs::contracts::channels::ChannelMember;
 
 pub const OPENBOT_SHELL_NARROW_BREAKPOINT_PX: f32 = 720.0;
@@ -289,8 +289,10 @@ pub fn resolve_right_drawer_slot(
     legacy_inspector_open: bool,
     target: SidePanelSettingsTarget,
 ) -> RightDrawerSlotDecision {
-    let use_unified_side_panel =
-        wiring.use_unified_openbot_side_panel && show_chat_sidebar && !is_apple_compose_mode && is_apple_palette;
+    let use_unified_side_panel = wiring.use_unified_openbot_side_panel
+        && show_chat_sidebar
+        && !is_apple_compose_mode
+        && is_apple_palette;
     if use_unified_side_panel {
         let mount_unified = unified_panel_open;
         let max_mode = mount_unified && unified_panel_maximized;
@@ -392,7 +394,11 @@ pub struct OpenBotShellFrameInput {
 }
 
 impl OpenBotShellFrameInput {
-    pub fn desktop_default(viewport_w: f32, viewport_h: f32, palette: TdesktopThemePalette) -> Self {
+    pub fn desktop_default(
+        viewport_w: f32,
+        viewport_h: f32,
+        palette: TdesktopThemePalette,
+    ) -> Self {
         Self {
             viewport_w,
             viewport_h,
@@ -730,7 +736,11 @@ pub fn compute_openbot_shell_frame_layout(
     };
     let header_rect = LayoutRect {
         x: stage_column_rect.x + header_x_shift,
-        y: if top_chrome_visible { 0.0 } else { stage_column_rect.y },
+        y: if top_chrome_visible {
+            0.0
+        } else {
+            stage_column_rect.y
+        },
         width: (stage_column_rect.width - header_x_shift).max(0.0),
         height: header_h,
     };
@@ -758,12 +768,11 @@ pub fn compute_openbot_shell_frame_layout(
         width: stage_column_rect.width,
         height: composer_h,
     };
-    let content_hub_mounted_inside_inset_card =
-        matches!(
-            input.active_panel,
-            ActiveWorkspacePanel::ContentHub(_) | ActiveWorkspacePanel::Community
-        ) && !narrow_viewport
-            && canvas_card_rect.is_positive();
+    let content_hub_mounted_inside_inset_card = matches!(
+        input.active_panel,
+        ActiveWorkspacePanel::ContentHub(_) | ActiveWorkspacePanel::Community
+    ) && !narrow_viewport
+        && canvas_card_rect.is_positive();
 
     OpenBotShellFrameSnapshot {
         viewport_w: vw,
@@ -856,8 +865,10 @@ pub struct HeadlessShellLayoutAudit {
 pub fn evaluate_headless_shell_layout_suite() -> HeadlessShellLayoutAudit {
     let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let wiring = default_openbot_shell_wiring();
-        let td_dark = TdesktopThemePalette::build_openbot(TdesktopThemeMode::Night, 0x007CF7, 14, 16);
-        let td_light = TdesktopThemePalette::build_openbot(TdesktopThemeMode::Day, 0x007CF7, 14, 16);
+        let td_dark =
+            TdesktopThemePalette::build_openbot(TdesktopThemeMode::Night, 0x007CF7, 14, 16);
+        let td_light =
+            TdesktopThemePalette::build_openbot(TdesktopThemeMode::Day, 0x007CF7, 14, 16);
 
         // 1. Desktop (1280x800) & Narrow (700x800) shell geometry across Dark/Light
         let desktop_in = OpenBotShellFrameInput::desktop_default(1280.0, 800.0, td_dark);
@@ -924,11 +935,11 @@ pub fn evaluate_headless_shell_layout_suite() -> HeadlessShellLayoutAudit {
         let mut content_hubs_ok = true;
         for page in hub_pages {
             let mut hub_in = OpenBotShellFrameInput::desktop_default(1280.0, 800.0, td_dark);
-            hub_in.active_panel = ActiveWorkspacePanel::ContentHub(
-                crate::views::ContentHubSection::Books,
-            );
+            hub_in.active_panel =
+                ActiveWorkspacePanel::ContentHub(crate::views::ContentHubSection::Books);
             let hub_frame = compute_openbot_shell_frame_layout(&hub_in);
-            let hl = compute_content_hub_shell_layout(&td_dark, hub_frame.canvas_card_rect.width, page);
+            let hl =
+                compute_content_hub_shell_layout(&td_dark, hub_frame.canvas_card_rect.width, page);
             content_hubs_ok &= hub_frame.content_hub_mounted_inside_inset_card
                 && hl.legacy_blue_pill_count == 0
                 && hl.page_header_height_px == 38.0
@@ -948,7 +959,8 @@ pub fn evaluate_headless_shell_layout_suite() -> HeadlessShellLayoutAudit {
         // 5. Settings, ConfirmDialog, ActionMenu, Tooltip, Toaster, MainMenuDrawer
         let router = SettingsRouter::new(td_dark, false, AppPreferences::default());
         let settings_l = compute_settings_page_layout(&router);
-        let confirm_l = compute_confirm_dialog_layout(&ConfirmDialogState::open_dialog(true), &td_dark);
+        let confirm_l =
+            compute_confirm_dialog_layout(&ConfirmDialogState::open_dialog(true), &td_dark);
         let menu_l = compute_action_menu_layout(true, 224.0, 1280.0, 800.0, &td_dark);
         let tip_l = compute_tooltip_layout(true, "Settings");
         let mut toaster = OpenBotToasterState::new(false);
@@ -970,7 +982,8 @@ pub fn evaluate_headless_shell_layout_suite() -> HeadlessShellLayoutAudit {
         // 6. Live D1..D12 defect checks (ZERO hardcoded false!)
         let pg0 = compute_openbot_pinned_grid_layout(0, false, &td_dark);
         let pg3 = compute_openbot_pinned_grid_layout(3, false, &td_dark);
-        let tabs_l = compute_openbot_sidebar_tabs_layout(false, false, false, "all", false, &td_dark);
+        let tabs_l =
+            compute_openbot_sidebar_tabs_layout(false, false, false, "all", false, &td_dark);
         let cjk_item = DialogItemModel {
             id: 1,
             peer_name: "智能助手".to_string(),
@@ -986,19 +999,35 @@ pub fn evaluate_headless_shell_layout_suite() -> HeadlessShellLayoutAudit {
             delivery_status: DialogDeliveryStatus::Read,
             folder: "All".to_string(),
         };
-        let row_l = compute_openbot_dialog_row_layout(&cjk_item, &SidebarDialogMeta::default(), 280.0, "zh-CN");
+        let row_l = compute_openbot_dialog_row_layout(
+            &cjk_item,
+            &SidebarDialogMeta::default(),
+            280.0,
+            "zh-CN",
+        );
         let av_ctrl = AgentAvatarController::new("defect-chk");
         let av_resolved = av_ctrl.resolve(&AgentAvatarProps::new("defect-chk"));
         let raw_err = r#"{"error":{"type":"rate_limit_error","message":"Too many requests"}}"#;
-        let cmp_l = compute_openbot_composer_strip_layout("", 24.0, 0, false, false, false, false, &td_dark);
+        let cmp_l = compute_openbot_composer_strip_layout(
+            "", 24.0, 0, false, false, false, false, &td_dark,
+        );
 
         let grp_members = vec![
-            ChannelMember { agent_id: "a1".to_string() },
-            ChannelMember { agent_id: "a2".to_string() },
-            ChannelMember { agent_id: "a3".to_string() },
-            ChannelMember { agent_id: "a4".to_string() },
+            ChannelMember {
+                agent_id: "a1".to_string(),
+            },
+            ChannelMember {
+                agent_id: "a2".to_string(),
+            },
+            ChannelMember {
+                agent_id: "a3".to_string(),
+            },
+            ChannelMember {
+                agent_id: "a4".to_string(),
+            },
         ];
-        let grp_cluster = resolve_channel_cluster(&grp_members, ChannelAvatarLayout::Row, None, None, false);
+        let grp_cluster =
+            resolve_channel_cluster(&grp_members, ChannelAvatarLayout::Row, None, None, false);
         let grp_hdr = compute_openbot_header_layout(
             &OpenBotHeaderProps {
                 chat_id: Some(77),
@@ -1049,7 +1078,10 @@ pub fn evaluate_headless_shell_layout_suite() -> HeadlessShellLayoutAudit {
             delivery_status: DeliveryStatus::Read,
             reply_to: None,
             reactions: Vec::new(),
-            content: MessageContent::Text { text: "Hello".to_string(), is_edited: false },
+            content: MessageContent::Text {
+                text: "Hello".to_string(),
+                is_edited: false,
+            },
             bot_keyboard: None,
             is_pinned: false,
         };
@@ -1099,11 +1131,21 @@ pub fn evaluate_headless_shell_layout_suite() -> HeadlessShellLayoutAudit {
             && frame_desktop.timeline_rect.is_positive()
             && frame_desktop.composer_rect.is_positive()
             && frame_light.canvas_card_rect.is_positive()
-            && !frame_desktop.rail_rect.overlaps_strict(&frame_desktop.canvas_card_rect)
-            && !frame_desktop.sidebar_rect.overlaps_strict(&frame_desktop.stage_column_rect)
-            && !frame_desktop.header_rect.overlaps_strict(&frame_desktop.timeline_rect)
-            && !frame_desktop.timeline_rect.overlaps_strict(&frame_desktop.composer_rect)
-            && !frame_sp_open.stage_column_rect.overlaps_strict(&frame_sp_open.side_panel_rect)
+            && !frame_desktop
+                .rail_rect
+                .overlaps_strict(&frame_desktop.canvas_card_rect)
+            && !frame_desktop
+                .sidebar_rect
+                .overlaps_strict(&frame_desktop.stage_column_rect)
+            && !frame_desktop
+                .header_rect
+                .overlaps_strict(&frame_desktop.timeline_rect)
+            && !frame_desktop
+                .timeline_rect
+                .overlaps_strict(&frame_desktop.composer_rect)
+            && !frame_sp_open
+                .stage_column_rect
+                .overlaps_strict(&frame_sp_open.side_panel_rect)
             && frame_sp_open.stage_column_rect.width >= CONVERSATION_PANEL_MIN;
 
         let narrow_full_bleed_ok = frame_narrow.narrow_viewport

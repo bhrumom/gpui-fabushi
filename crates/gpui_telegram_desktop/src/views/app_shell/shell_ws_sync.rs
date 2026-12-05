@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use gpui::{AsyncApp, Context, WeakEntity};
-use gpui_telegram_client::net::RichSendMessageRequest;
 use gpui_telegram_client::SyncOutcome;
+use gpui_telegram_client::net::RichSendMessageRequest;
 use gpui_telegram_core::types::ChatId;
 use gpui_telegram_proto::sync::{
     PtsUpdate, SyncGetDifferenceRequest, SyncGetDifferenceResponse, UpdateEvent,
@@ -216,7 +216,9 @@ impl AppShell {
             self.session_sync
                 .last_draft_text_by_chat
                 .insert(active_chat_id, String::new());
-            self.session_sync.last_saved_draft_by_chat.remove(&active_chat_id);
+            self.session_sync
+                .last_saved_draft_by_chat
+                .remove(&active_chat_id);
             self.session_sync.draft_debounce_gen =
                 self.session_sync.draft_debounce_gen.wrapping_add(1);
             self.sidebar
@@ -242,12 +244,24 @@ impl AppShell {
             .active_comments_thread
             .as_ref()
             .filter(|t| t.channel_chat_id == active_chat_id && t.discussion_chat_id > 0)
-            .map(|t| (t.discussion_chat_id, t.discussion_message_id, t.post_message_id));
-        let wire_chat_id = comment_target.map(|(dc, _, _)| dc).unwrap_or(active_chat_id);
+            .map(|t| {
+                (
+                    t.discussion_chat_id,
+                    t.discussion_message_id,
+                    t.post_message_id,
+                )
+            });
+        let wire_chat_id = comment_target
+            .map(|(dc, _, _)| dc)
+            .unwrap_or(active_chat_id);
         let wire_reply_to = comment_target
             .and_then(|(_, dm, _)| (dm > 0).then_some(dm as i64))
             .or(reply_to_id);
-        let wire_topic_id = if comment_target.is_some() { None } else { active_topic_id };
+        let wire_topic_id = if comment_target.is_some() {
+            None
+        } else {
+            active_topic_id
+        };
         {
             let http_req = RichSendMessageRequest {
                 chat_id: wire_chat_id as i64,
@@ -701,7 +715,9 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         if pts > 0 {
-            self.client.sync_coordinator.set_pts(ChatId(chat_id as i64), pts);
+            self.client
+                .sync_coordinator
+                .set_pts(ChatId(chat_id as i64), pts);
         }
         self.stage.update(cx, |st, st_cx| {
             let mut changed = false;
@@ -834,7 +850,10 @@ impl AppShell {
                     pts_update.event,
                     cx,
                 );
-                let drained = self.client.sync_coordinator.drain_contiguous_buffer(chat_id);
+                let drained = self
+                    .client
+                    .sync_coordinator
+                    .drain_contiguous_buffer(chat_id);
                 for buffered in drained {
                     self.apply_update_event_with_pts(
                         chat_id,
@@ -859,7 +878,12 @@ impl AppShell {
         let diff_pts_opt = (diff_pts > 0).then_some(diff_pts);
 
         for msg in diff.new_messages {
-            self.apply_update_event_with_pts(chat_id, diff_pts_opt, UpdateEvent::NewMessage(msg), cx);
+            self.apply_update_event_with_pts(
+                chat_id,
+                diff_pts_opt,
+                UpdateEvent::NewMessage(msg),
+                cx,
+            );
         }
 
         for update in diff.other_updates {
@@ -867,7 +891,11 @@ impl AppShell {
         }
 
         for pts_up in diff.updates {
-            let cid = if pts_up.chat_id.0 > 0 { pts_up.chat_id } else { chat_id };
+            let cid = if pts_up.chat_id.0 > 0 {
+                pts_up.chat_id
+            } else {
+                chat_id
+            };
             self.apply_update_event_with_pts(cid, Some(pts_up.pts), pts_up.event, cx);
         }
 
@@ -877,14 +905,12 @@ impl AppShell {
             let req = SyncGetDifferenceRequest::new(chat_id, diff_pts, 100);
             self.client.ws_channel.send(WsClientFrame::Sync(req));
         } else {
-            let drained = self.client.sync_coordinator.drain_contiguous_buffer(chat_id);
+            let drained = self
+                .client
+                .sync_coordinator
+                .drain_contiguous_buffer(chat_id);
             for buffered in drained {
-                self.apply_update_event_with_pts(
-                    chat_id,
-                    Some(buffered.pts),
-                    buffered.event,
-                    cx,
-                );
+                self.apply_update_event_with_pts(chat_id, Some(buffered.pts), buffered.event, cx);
             }
         }
         cx.notify();

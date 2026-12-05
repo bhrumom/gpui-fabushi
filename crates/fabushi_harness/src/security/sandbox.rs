@@ -207,7 +207,8 @@ pub fn build_seatbelt_profile(
     if profile == SandboxProfile::UnsandboxedApproved {
         return None;
     }
-    let canon_home = std::fs::canonicalize(isolated_home).unwrap_or_else(|_| isolated_home.to_path_buf());
+    let canon_home =
+        std::fs::canonicalize(isolated_home).unwrap_or_else(|_| isolated_home.to_path_buf());
     let home_escaped = escape_sbpl_path(&canon_home);
 
     match profile {
@@ -219,8 +220,8 @@ pub fn build_seatbelt_profile(
              (allow file-write* (subpath \"{home_escaped}\"))\n"
         )),
         SandboxProfile::WorkspaceWrite => {
-            let canon_ws =
-                std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+            let canon_ws = std::fs::canonicalize(workspace_root)
+                .unwrap_or_else(|_| workspace_root.to_path_buf());
             let ws_escaped = escape_sbpl_path(&canon_ws);
             Some(format!(
                 "(version 1)\n\
@@ -628,8 +629,7 @@ mod tests {
             ws.path(),
             SandboxProfile::UnsandboxedApproved,
         );
-        spec.extra_env
-            .push(("HOME".to_string(), real_home.clone()));
+        spec.extra_env.push(("HOME".to_string(), real_home.clone()));
         let out = SupervisedChild::spawn(&spec)
             .expect("spawn")
             .wait_with_bounded_output()
@@ -643,7 +643,10 @@ mod tests {
         // 2. Verify bounded stdout stops allocating beyond max_stdout_bytes.
         let mut flood_spec = SupervisedCommandSpec::new(
             "/bin/sh",
-            ["-c", "dd if=/dev/zero bs=1024 count=64 2>/dev/null | tr '\\0' 'A'"],
+            [
+                "-c",
+                "dd if=/dev/zero bs=1024 count=64 2>/dev/null | tr '\\0' 'A'",
+            ],
             ws.path(),
             SandboxProfile::UnsandboxedApproved,
         );
@@ -684,7 +687,10 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(80)).await;
         // SAFETY: kill(pid, 0) only probes process existence without sending a signal.
         let alive = unsafe { libc::kill(grandchild_pid, 0) } == 0;
-        assert!(!alive, "grandchild process {grandchild_pid} leaked after killpg");
+        assert!(
+            !alive,
+            "grandchild process {grandchild_pid} leaked after killpg"
+        );
     }
 
     #[cfg(unix)]

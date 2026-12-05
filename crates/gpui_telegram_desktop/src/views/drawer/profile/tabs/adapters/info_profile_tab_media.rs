@@ -88,7 +88,12 @@ impl InfoProfileTabMediaProfileTabsAdapters {
         true
     }
 
-    pub fn check_preload(&self, scroll_top: f32, viewport_height: f32, content_height: f32) -> bool {
+    pub fn check_preload(
+        &self,
+        scroll_top: f32,
+        viewport_height: f32,
+        content_height: f32,
+    ) -> bool {
         if !self.has_more || self.is_loading {
             return false;
         }
@@ -122,58 +127,57 @@ impl Render for InfoProfileTabMediaProfileTabsAdapters {
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(0x707579))
-                            .child(format!("{} items", self.total_media_count))
+                            .child(format!("{} items", self.total_media_count)),
                     )
-                    .child(
+                    .child(div().text_xs().text_color(rgb(0x2AABEE)).child(
+                        if self.is_split_mode {
+                            "Split Tabs"
+                        } else {
+                            "Combined Grid"
+                        },
+                    )),
+            )
+            .child(if is_empty {
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .h(px(180.0))
+                    .text_sm()
+                    .text_color(rgb(0x707579))
+                    .child("No shared media yet")
+            } else {
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(4.0))
+                    .py(px(8.0))
+                    .children(self.tiles.iter().map(|tile| {
                         div()
-                            .text_xs()
-                            .text_color(rgb(0x2AABEE))
-                            .child(if self.is_split_mode { "Split Tabs" } else { "Combined Grid" })
-                    )
-            )
-            .child(
-                if is_empty {
-                    div()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .justify_center()
-                        .h(px(180.0))
-                        .text_sm()
-                        .text_color(rgb(0x707579))
-                        .child("No shared media yet")
-                } else {
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap(px(4.0))
-                        .py(px(8.0))
-                        .children(self.tiles.iter().map(|tile| {
-                            div()
-                                .size(px(80.0))
-                                .rounded_sm()
-                                .bg(rgb(0xDFE3E8))
-                                .flex()
-                                .flex_col()
-                                .justify_between()
-                                .p(px(4.0))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(rgb(0x555555))
-                                        .child(tile.media_type.clone())
-                                )
-                                .children(tile.duration_text.as_ref().map(|dur| {
-                                    div()
-                                        .text_xs()
-                                        .text_color(rgb(0xFFFFFF))
-                                        .bg(rgb(0x333333))
-                                        .px(px(2.0))
-                                        .rounded_xs()
-                                        .child(dur.clone())
-                                }))
-                        }))
-                }
-            )
+                            .size(px(80.0))
+                            .rounded_sm()
+                            .bg(rgb(0xDFE3E8))
+                            .flex()
+                            .flex_col()
+                            .justify_between()
+                            .p(px(4.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0x555555))
+                                    .child(tile.media_type.clone()),
+                            )
+                            .children(tile.duration_text.as_ref().map(|dur| {
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0xFFFFFF))
+                                    .bg(rgb(0x333333))
+                                    .px(px(2.0))
+                                    .rounded_xs()
+                                    .child(dur.clone())
+                            }))
+                    }))
+            })
     }
 }

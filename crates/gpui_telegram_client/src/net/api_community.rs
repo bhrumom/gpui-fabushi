@@ -10,15 +10,14 @@ use crate::net::http_helpers::percent_encode_rfc3986;
 use gpui_telegram_core::error::TelegramError;
 use gpui_telegram_proto::community_contracts::{
     ActorProfileResponse, AlgoPreferencesDto, AwardResponse, BookmarkRequest, BookmarkResponse,
-    CommentSort, CommentsListResponse, CommentsQueryParams, CommunityActorDto,
-    CommunityCommentDto, CommunityDetailResponse, CommunityIdentitiesResponse, CommunityListDto,
-    CommunityListsResponse, CommunityMuteBlockDto, CommunityNotificationKind,
-    CommunityPollVoteRequest, CommunityPostDto, CommunitySearchRequestDto,
-    CommunitySearchResultDto, CommunitySearchSort, CommunitySearchTab, CommunityWikiRevisionDto,
-    CreateCommentRequest, CreateCommentResponse, CreateCommunityListRequest,
-    CreateCommunityRequest, CreatePostRequest, CreatePostResponse, DeleteEntityResponse,
-    FeedRequestDto, FeedResponseDto, FeedTab, FollowActionResponse, GiveAwardRequest,
-    JoinCommunityResponse, ListCommunitiesResponse, MarkNotificationsReadRequest,
+    CommentSort, CommentsListResponse, CommentsQueryParams, CommunityActorDto, CommunityCommentDto,
+    CommunityDetailResponse, CommunityIdentitiesResponse, CommunityListDto, CommunityListsResponse,
+    CommunityMuteBlockDto, CommunityNotificationKind, CommunityPollVoteRequest, CommunityPostDto,
+    CommunitySearchRequestDto, CommunitySearchResultDto, CommunitySearchSort, CommunitySearchTab,
+    CommunityWikiRevisionDto, CreateCommentRequest, CreateCommentResponse,
+    CreateCommunityListRequest, CreateCommunityRequest, CreatePostRequest, CreatePostResponse,
+    DeleteEntityResponse, FeedRequestDto, FeedResponseDto, FeedTab, FollowActionResponse,
+    GiveAwardRequest, JoinCommunityResponse, ListCommunitiesResponse, MarkNotificationsReadRequest,
     MarkNotificationsReadResponse, ModActionRequest, ModLogEntryDto, ModLogsResponse,
     ModQueueResponse, ModQueueStatus, MuteBlockListResponse, MuteBlockRequest,
     NotificationsListResponse, PollDto, PostDetailResponse, RecordSignalRequest,
@@ -28,8 +27,8 @@ use gpui_telegram_proto::community_contracts::{
     UpdateCommunityListRequest, UpdateCommunityRequest, UpdateCommunityWikiRequest,
     UpdatePostRequest, VoteRequest, VoteResponse,
 };
-use reqwest::header::{HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use reqwest::Method;
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderName, HeaderValue};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -64,7 +63,11 @@ pub struct RegisterBotActorResult {
 pub enum CommunityApiError {
     /// TCP connect refused, closed port, DNS failure, timeout, reset, TLS, or body read failure.
     #[error("Community transport error: {message}")]
-    Transport { message: String, is_timeout: bool, is_connect: bool, },
+    Transport {
+        message: String,
+        is_timeout: bool,
+        is_connect: bool,
+    },
     /// HTTP 404 from a legacy server lacking `/api/v1/community/*` routes.
     #[error("Community endpoint not found on server (HTTP {status}): {message}")]
     LegacyRouteNotFound { status: u16, message: String },
@@ -76,7 +79,11 @@ pub enum CommunityApiError {
     Proxy(String),
     /// Genuine non-404 HTTP error from a reachable server (400, 401, 403, 409, 410, 422, 429, 5xx).
     #[error("Community API error (HTTP {status} {code}): {message}")]
-    Http { status: u16, code: String, message: String, },
+    Http {
+        status: u16,
+        code: String,
+        message: String,
+    },
     /// Client-side input or header validation failure (e.g., CRLF injection, empty path ID).
     #[error("Community request validation error: {0}")]
     InvalidInput(String),
@@ -90,7 +97,10 @@ impl CommunityApiError {
     /// Live domain 404s, 400/401/403/409/410/422/429/5xx, proxy, validation, and serialization
     /// errors ALWAYS return `false` and MUST propagate cleanly.
     pub fn should_fallback_to_local(&self) -> bool {
-        matches!(self, Self::Transport { .. } | Self::LegacyRouteNotFound { .. })
+        matches!(
+            self,
+            Self::Transport { .. } | Self::LegacyRouteNotFound { .. }
+        )
     }
 
     pub fn http_status(&self) -> Option<u16> {
@@ -102,7 +112,15 @@ impl CommunityApiError {
         }
     }
 
-    pub fn is_timeout(&self) -> bool { matches!(self, Self::Transport { is_timeout: true, .. }) }
+    pub fn is_timeout(&self) -> bool {
+        matches!(
+            self,
+            Self::Transport {
+                is_timeout: true,
+                ..
+            }
+        )
+    }
 }
 
 impl From<CommunityApiError> for TelegramError {
@@ -114,23 +132,28 @@ impl From<CommunityApiError> for TelegramError {
             | CommunityApiError::DomainNotFound { message, .. } => TelegramError::NotFound(message),
             CommunityApiError::Http {
                 status: 401,
-                message,..
+                message,
+                ..
             } => TelegramError::Auth(format!("HTTP 401: {message}")),
             CommunityApiError::Http {
                 status: 403,
-                message,..
+                message,
+                ..
             } => TelegramError::PermissionDenied(format!("HTTP 403: {message}")),
             CommunityApiError::Http {
                 status: status @ (400 | 409 | 422),
-                message,..
+                message,
+                ..
             } => TelegramError::Validation(format!("HTTP {status}: {message}")),
             CommunityApiError::Http {
                 status: 410,
-                message,..
+                message,
+                ..
             } => TelegramError::NotFound(format!("HTTP 410: {message}")),
             CommunityApiError::Http {
                 status: 429,
-                message,..
+                message,
+                ..
             } => TelegramError::Validation(format!("HTTP 429: {message}")),
             CommunityApiError::Http {
                 status, message, ..
@@ -152,23 +175,41 @@ struct RawCommunityHttpResponse {
 pub(crate) fn classify_404(content_type: Option<&str>, body: &str) -> CommunityApiError {
     let trimmed = body.trim();
     if trimmed.is_empty() {
-        return CommunityApiError::LegacyRouteNotFound { status: 404, message: "Not Found".to_string(), };
+        return CommunityApiError::LegacyRouteNotFound {
+            status: 404,
+            message: "Not Found".to_string(),
+        };
     }
 
     if let Some(ct) = content_type {
         let ct_lower = ct.to_ascii_lowercase();
         if ct_lower.starts_with("text/html") {
-            return CommunityApiError::LegacyRouteNotFound { status: 404, message: "Not Found".to_string(), };
+            return CommunityApiError::LegacyRouteNotFound {
+                status: 404,
+                message: "Not Found".to_string(),
+            };
         }
     }
 
     let Ok(serde_json::Value::Object(obj)) = serde_json::from_str::<serde_json::Value>(trimmed)
-    else { return CommunityApiError::LegacyRouteNotFound { status: 404, message: trimmed.to_string(), }; };
+    else {
+        return CommunityApiError::LegacyRouteNotFound {
+            status: 404,
+            message: trimmed.to_string(),
+        };
+    };
 
     let Some(error_code) = obj
         .get("error")
-        .and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty())
-    else { return CommunityApiError::LegacyRouteNotFound { status: 404, message: trimmed.to_string(), }; };
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return CommunityApiError::LegacyRouteNotFound {
+            status: 404,
+            message: trimmed.to_string(),
+        };
+    };
     let message = obj.get("message").and_then(|v| v.as_str()).map(str::trim);
 
     let code_l = error_code.to_ascii_lowercase();
@@ -185,7 +226,10 @@ pub(crate) fn classify_404(content_type: Option<&str>, body: &str) -> CommunityA
     if LEGACY_CODES.contains(&code_l.as_str()) {
         return CommunityApiError::LegacyRouteNotFound {
             status: 404,
-            message: message.filter(|m| !m.is_empty()).unwrap_or("Not Found").to_string(),
+            message: message
+                .filter(|m| !m.is_empty())
+                .unwrap_or("Not Found")
+                .to_string(),
         };
     }
 
@@ -207,17 +251,27 @@ pub(crate) fn classify_404(content_type: Option<&str>, body: &str) -> CommunityA
     if DOMAIN_NOT_FOUND_CODES.contains(&code_l.as_str()) {
         return CommunityApiError::DomainNotFound {
             code: error_code.to_string(),
-            message: message.filter(|m| !m.is_empty()).unwrap_or(error_code).to_string(),
+            message: message
+                .filter(|m| !m.is_empty())
+                .unwrap_or(error_code)
+                .to_string(),
         };
     }
 
     let Some(message_str) = message else {
-        return CommunityApiError::LegacyRouteNotFound { status: 404, message: error_code.to_string(), };
+        return CommunityApiError::LegacyRouteNotFound {
+            status: 404,
+            message: error_code.to_string(),
+        };
     };
     if msg_l.is_empty() || msg_l == "not found" || msg_l == "404 not found" {
         return CommunityApiError::LegacyRouteNotFound {
             status: 404,
-            message: if message_str.is_empty() { "Not Found".to_string() } else { message_str.to_string() },
+            message: if message_str.is_empty() {
+                "Not Found".to_string()
+            } else {
+                message_str.to_string()
+            },
         };
     }
 
@@ -237,7 +291,10 @@ pub(crate) fn classify_404(content_type: Option<&str>, body: &str) -> CommunityA
         "not implemented",
     ];
     if LEGACY_MSG_MARKERS.iter().any(|m| msg_l.contains(m)) {
-        return CommunityApiError::LegacyRouteNotFound { status: 404, message: message_str.to_string(), };
+        return CommunityApiError::LegacyRouteNotFound {
+            status: 404,
+            message: message_str.to_string(),
+        };
     }
 
     const DOMAIN_NOUNS: &[&str] = &[
@@ -274,29 +331,45 @@ pub(crate) fn classify_404(content_type: Option<&str>, body: &str) -> CommunityA
         "revision",
     ];
     if code_l == "not_found" && DOMAIN_NOUNS.iter().any(|noun| msg_l.contains(noun)) {
-        return CommunityApiError::DomainNotFound { code: error_code.to_string(), message: message_str.to_string(), };
+        return CommunityApiError::DomainNotFound {
+            code: error_code.to_string(),
+            message: message_str.to_string(),
+        };
     }
 
-    CommunityApiError::LegacyRouteNotFound { status: 404, message: message_str.to_string(), }
+    CommunityApiError::LegacyRouteNotFound {
+        status: 404,
+        message: message_str.to_string(),
+    }
 }
 
 fn classify_non_success(resp: &RawCommunityHttpResponse) -> CommunityApiError {
-    if resp.status == 404 { return classify_404(resp.content_type.as_deref(), &resp.body); }
+    if resp.status == 404 {
+        return classify_404(resp.content_type.as_deref(), &resp.body);
+    }
     let trimmed = resp.body.trim();
-    let (code, message) = serde_json::from_str::<serde_json::Value>(trimmed).ok().and_then(|v| {
+    let (code, message) = serde_json::from_str::<serde_json::Value>(trimmed)
+        .ok()
+        .and_then(|v| {
             let obj = v.as_object()?;
             let code = obj
                 .get("error")
                 .and_then(|x| x.as_str())
                 .unwrap_or("http_error")
                 .to_string();
-            let msg = obj.get("message")
+            let msg = obj
+                .get("message")
                 .or_else(|| obj.get("error"))
-                .and_then(|x| x.as_str()).unwrap_or(trimmed).to_string();
+                .and_then(|x| x.as_str())
+                .unwrap_or(trimmed)
+                .to_string();
             Some((code, msg))
-        }).unwrap_or_else(|| {
+        })
+        .unwrap_or_else(|| {
             let fallback = if trimmed.is_empty() {
-                reqwest::StatusCode::from_u16(resp.status).ok().and_then(|s| s.canonical_reason())
+                reqwest::StatusCode::from_u16(resp.status)
+                    .ok()
+                    .and_then(|s| s.canonical_reason())
                     .unwrap_or("HTTP error")
                     .to_string()
             } else {
@@ -304,7 +377,11 @@ fn classify_non_success(resp: &RawCommunityHttpResponse) -> CommunityApiError {
             };
             ("http_error".to_string(), fallback)
         });
-    CommunityApiError::Http { status: resp.status, code, message, }
+    CommunityApiError::Http {
+        status: resp.status,
+        code,
+        message,
+    }
 }
 
 /// Validates and normalizes an explicit actor ID (`X-Community-Actor-Id` / `act_as`).
@@ -312,13 +389,19 @@ fn classify_non_success(resp: &RawCommunityHttpResponse) -> CommunityApiError {
 /// Unicode whitespace NBSP/U+3000/NEL/U+2028, zero-width/BOM U+200B..U+FEFF, and obs-text smuggling),
 /// empty/ASCII-space-only values, and embedded ASCII spaces. Valid actor IDs (`u:123`, `b:456`,
 /// `"  b:42  "`) normalize cleanly to printable non-space ASCII (`0x21..=0x7e`).
-pub(crate) fn validate_and_normalize_actor_id(raw: &str) -> std::result::Result<&str, &'static str> {
+pub(crate) fn validate_and_normalize_actor_id(
+    raw: &str,
+) -> std::result::Result<&str, &'static str> {
     if raw.bytes().any(|b| b < 0x20 || b >= 0x7f) {
         return Err("actor_id contains invalid control or non-ASCII characters");
     }
     let trimmed = raw.trim_matches(' ');
-    if trimmed.is_empty() { return Err("actor_id must not be empty"); }
-    if trimmed.bytes().any(|b| b == b' ') { return Err("actor_id must not contain embedded whitespace"); }
+    if trimmed.is_empty() {
+        return Err("actor_id must not be empty");
+    }
+    if trimmed.bytes().any(|b| b == b' ') {
+        return Err("actor_id must not contain embedded whitespace");
+    }
     Ok(trimmed)
 }
 
@@ -329,7 +412,11 @@ fn validate_header_value(field: &str, raw: &str) -> Result<String, CommunityApiE
         )));
     }
     let trimmed = raw.trim_matches(' ');
-    if trimmed.is_empty() { return Err(CommunityApiError::InvalidInput(format!("{field} must not be empty"))); }
+    if trimmed.is_empty() {
+        return Err(CommunityApiError::InvalidInput(format!(
+            "{field} must not be empty"
+        )));
+    }
     if HeaderValue::from_str(trimmed).is_err() {
         return Err(CommunityApiError::InvalidInput(format!(
             "Invalid characters in {field} header"
@@ -341,10 +428,14 @@ fn validate_header_value(field: &str, raw: &str) -> Result<String, CommunityApiE
 fn encode_non_empty_segment(field: &str, raw: &str) -> Result<String, CommunityApiError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(CommunityApiError::InvalidInput(format!("{field} path parameter must not be empty")));
+        return Err(CommunityApiError::InvalidInput(format!(
+            "{field} path parameter must not be empty"
+        )));
     }
     if trimmed == "." || trimmed == ".." {
-        return Err(CommunityApiError::InvalidInput(format!("{field} must not be '.' or '..'")));
+        return Err(CommunityApiError::InvalidInput(format!(
+            "{field} must not be '.' or '..'"
+        )));
     }
     Ok(percent_encode_rfc3986(trimmed))
 }
@@ -357,7 +448,10 @@ fn encode_handle_or_id(raw: &str) -> Result<String, CommunityApiError> {
 fn encode_community_slug(raw: &str) -> Result<String, CommunityApiError> {
     let trimmed = raw.trim();
     let lowered = trimmed.to_ascii_lowercase();
-    let clean = lowered.strip_prefix("c/").or_else(|| lowered.strip_prefix("r/")).unwrap_or(&lowered);
+    let clean = lowered
+        .strip_prefix("c/")
+        .or_else(|| lowered.strip_prefix("r/"))
+        .unwrap_or(&lowered);
     encode_non_empty_segment("slug", clean)
 }
 
@@ -389,31 +483,66 @@ pub(crate) fn encode_feed_query(req: &FeedRequestDto) -> String {
         FeedTab::Popular => parts.push("tab=popular".to_string()),
         FeedTab::All => parts.push("tab=all".to_string()),
         FeedTab::Saved => parts.push("tab=saved".to_string()),
-        FeedTab::Community(slug) => { parts.push(format!("community={}", percent_encode_rfc3986(slug.trim()))); }
-        FeedTab::List(id) => { parts.push(format!("list_id={}", percent_encode_rfc3986(id.trim()))); }
-        FeedTab::ActorPosts(actor) => { parts.push(format!("actor={}", percent_encode_rfc3986(actor.trim()))); }
+        FeedTab::Community(slug) => {
+            parts.push(format!("community={}", percent_encode_rfc3986(slug.trim())));
+        }
+        FeedTab::List(id) => {
+            parts.push(format!("list_id={}", percent_encode_rfc3986(id.trim())));
+        }
+        FeedTab::ActorPosts(actor) => {
+            parts.push(format!("actor={}", percent_encode_rfc3986(actor.trim())));
+        }
     }
     parts.push(format!("sort={}", req.sort.as_str()));
     parts.push(format!("time={}", req.time_window.as_str()));
     parts.push(format!("actor_filter={}", req.actor_filter.as_str()));
-    if let Some(flair) = req.flair.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(flair) = req
+        .flair
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         parts.push(format!("flair={}", percent_encode_rfc3986(flair)));
     }
-    if let Some(cursor) = req.cursor.as_deref().map(str::trim).filter(|s| !s.is_empty())
-    { parts.push(format!("cursor={}", percent_encode_rfc3986(cursor))); }
+    if let Some(cursor) = req
+        .cursor
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(format!("cursor={}", percent_encode_rfc3986(cursor)));
+    }
     parts.push(format!("limit={}", req.limit.clamp(1, 100)));
     parts.join("&")
 }
 
 pub(crate) fn encode_comments_query(params: &CommentsQueryParams) -> String {
     let mut parts: Vec<String> = Vec::new();
-    if let Some(sort) = params.sort { parts.push(format!("sort={}", sort.as_str())); }
-    if let Some(pid) = params.parent_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
-    { parts.push(format!("parent_id={}", percent_encode_rfc3986(pid))); }
-    if let Some(depth) = params.max_depth { parts.push(format!("max_depth={depth}")); }
-    if let Some(limit) = params.limit { parts.push(format!("limit={}", limit.clamp(1, 200))); }
-    if let Some(cursor) = params.cursor.as_deref().map(str::trim).filter(|s| !s.is_empty())
-    { parts.push(format!("cursor={}", percent_encode_rfc3986(cursor))); }
+    if let Some(sort) = params.sort {
+        parts.push(format!("sort={}", sort.as_str()));
+    }
+    if let Some(pid) = params
+        .parent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(format!("parent_id={}", percent_encode_rfc3986(pid)));
+    }
+    if let Some(depth) = params.max_depth {
+        parts.push(format!("max_depth={depth}"));
+    }
+    if let Some(limit) = params.limit {
+        parts.push(format!("limit={}", limit.clamp(1, 200)));
+    }
+    if let Some(cursor) = params
+        .cursor
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(format!("cursor={}", percent_encode_rfc3986(cursor)));
+    }
     parts.join("&")
 }
 
@@ -422,16 +551,39 @@ pub(crate) fn encode_search_query(req: &CommunitySearchRequestDto) -> String {
     parts.push(format!("query={}", percent_encode_rfc3986(&req.query)));
     parts.push(format!("tab={}", search_tab_as_str(req.tab)));
     parts.push(format!("sort={}", search_sort_as_str(req.sort)));
-    if let Some(slug) = req.community_slug.as_deref().map(str::trim).filter(|s| !s.is_empty())
-    { parts.push(format!("community_slug={}", percent_encode_rfc3986(slug))); }
-    if let Some(author) = req.author_handle.as_deref().map(str::trim).filter(|s| !s.is_empty())
-    { parts.push(format!("author_handle={}", percent_encode_rfc3986(author))); }
-    if let Some(flair) = req.flair.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(slug) = req
+        .community_slug
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(format!("community_slug={}", percent_encode_rfc3986(slug)));
+    }
+    if let Some(author) = req
+        .author_handle
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(format!("author_handle={}", percent_encode_rfc3986(author)));
+    }
+    if let Some(flair) = req
+        .flair
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         parts.push(format!("flair={}", percent_encode_rfc3986(flair)));
     }
-    if let Some(kind) = req.actor_kind { parts.push(format!("actor_kind={}", kind.as_str())); }
-    if let Some(has_media) = req.has_media { parts.push(format!("has_media={has_media}")); }
-    if let Some(has_poll) = req.has_poll { parts.push(format!("has_poll={has_poll}")); }
+    if let Some(kind) = req.actor_kind {
+        parts.push(format!("actor_kind={}", kind.as_str()));
+    }
+    if let Some(has_media) = req.has_media {
+        parts.push(format!("has_media={has_media}"));
+    }
+    if let Some(has_poll) = req.has_poll {
+        parts.push(format!("has_poll={has_poll}"));
+    }
     parts.push(format!("limit={}", req.limit.clamp(1, 100)));
     parts.push(format!("offset={}", req.offset));
     parts.join("&")
@@ -480,13 +632,9 @@ impl HttpClient {
                     None
                 } else {
                     let clean = validate_header_value("Authorization", raw)?;
-                    Some(
-                        HeaderValue::from_str(&format!("Bot {clean}")).map_err(|_| {
-                            CommunityApiError::InvalidInput(
-                                "Invalid Authorization Bot header".into(),
-                            )
-                        })?,
-                    )
+                    Some(HeaderValue::from_str(&format!("Bot {clean}")).map_err(|_| {
+                        CommunityApiError::InvalidInput("Invalid Authorization Bot header".into())
+                    })?)
                 }
             }
             None => None,
@@ -504,7 +652,9 @@ impl HttpClient {
                     None
                 } else {
                     let clean = validate_and_normalize_actor_id(trimmed).map_err(|msg| {
-                        CommunityApiError::InvalidInput(format!("Invalid {HEADER_COMMUNITY_ACTOR_ID} header: {msg}"))
+                        CommunityApiError::InvalidInput(format!(
+                            "Invalid {HEADER_COMMUNITY_ACTOR_ID} header: {msg}"
+                        ))
                     })?;
                     Some(HeaderValue::from_str(clean).map_err(|_| {
                         CommunityApiError::InvalidInput(format!(
@@ -518,20 +668,32 @@ impl HttpClient {
 
         let client = self.client.clone();
         let url = self.endpoint_url(path);
-        let outcome = self.run_on_tokio(async move {
+        let outcome = self
+            .run_on_tokio(async move {
                 let mut req = client.request(method, &url);
-                if let Some(auth_val) = auth_header { req = req.header(AUTHORIZATION, auth_val); }
+                if let Some(auth_val) = auth_header {
+                    req = req.header(AUTHORIZATION, auth_val);
+                }
                 if let Some(actor_val) = actor_header {
                     req = req.header(HeaderName::from_static("x-community-actor-id"), actor_val);
                 }
-                if let Some(ref val) = json_body { req = req.json(val); }
+                if let Some(ref val) = json_body {
+                    req = req.json(val);
+                }
                 match req.send().await {
                     Ok(resp) => {
                         let status = resp.status().as_u16();
-                        let content_type = resp.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok())
+                        let content_type = resp
+                            .headers()
+                            .get(CONTENT_TYPE)
+                            .and_then(|v| v.to_str().ok())
                             .map(|s| s.to_string());
                         match resp.text().await {
-                            Ok(body) => Ok(Ok(RawCommunityHttpResponse { status, content_type, body, })),
+                            Ok(body) => Ok(Ok(RawCommunityHttpResponse {
+                                status,
+                                content_type,
+                                body,
+                            })),
                             Err(e) => Ok(Err(CommunityApiError::Transport {
                                 message: e.to_string(),
                                 is_timeout: e.is_timeout(),
@@ -545,7 +707,8 @@ impl HttpClient {
                         is_connect: e.is_connect(),
                     })),
                 }
-            }).await;
+            })
+            .await;
 
         match outcome {
             Ok(inner) => inner,
@@ -573,12 +736,20 @@ impl HttpClient {
         R: DeserializeOwned,
     {
         let json_body = match body {
-            Some(b) => Some(serde_json::to_value(b).map_err(|e| CommunityApiError::Serialization(e.to_string()))?,),
+            Some(b) => Some(
+                serde_json::to_value(b)
+                    .map_err(|e| CommunityApiError::Serialization(e.to_string()))?,
+            ),
             None => None,
         };
-        let raw = self.community_send_raw(method, path, auth, act_as_actor_id, json_body).await?;
-        if !(200..300).contains(&raw.status) { return Err(classify_non_success(&raw)); }
-        serde_json::from_str::<R>(&raw.body).map_err(|e| CommunityApiError::Serialization(e.to_string()))
+        let raw = self
+            .community_send_raw(method, path, auth, act_as_actor_id, json_body)
+            .await?;
+        if !(200..300).contains(&raw.status) {
+            return Err(classify_non_success(&raw));
+        }
+        serde_json::from_str::<R>(&raw.body)
+            .map_err(|e| CommunityApiError::Serialization(e.to_string()))
     }
 }
 
@@ -599,7 +770,8 @@ impl HttpClient {
             bearer_auth(token),
             act_as_actor_id,
             None,
-        ).await
+        )
+        .await
     }
 
     /// 2. `POST /api/v1/community/identities/human`
@@ -615,7 +787,8 @@ impl HttpClient {
             bearer_auth(token),
             act_as_actor_id,
             Some(req),
-        ).await
+        )
+        .await
     }
 
     /// 3. `POST /api/v1/community/identities/bot`
@@ -626,21 +799,34 @@ impl HttpClient {
         act_as_actor_id: Option<&str>,
         req: &RegisterBotActorRequest,
     ) -> Result<RegisterBotActorResult, CommunityApiError> {
-        let value: serde_json::Value = self.community_request_json(
+        let value: serde_json::Value = self
+            .community_request_json(
                 Method::POST,
                 "/api/v1/community/identities/bot",
                 bearer_auth(token),
                 act_as_actor_id,
                 Some(req),
-            ).await?;
+            )
+            .await?;
         if let Some(actor_val) = value.get("actor") {
             let actor: CommunityActorDto = serde_json::from_value(actor_val.clone())
                 .map_err(|e| CommunityApiError::Serialization(e.to_string()))?;
-            let bot_token = value.get("bot_token").or_else(|| value.get("token")).and_then(|v| v.as_str())
+            let bot_token = value
+                .get("bot_token")
+                .or_else(|| value.get("token"))
+                .and_then(|v| v.as_str())
                 .map(str::to_string);
             let bot_user_id = value.get("bot_user_id").and_then(|v| v.as_i64());
-            let username = value.get("username").and_then(|v| v.as_str()).map(str::to_string);
-            return Ok(RegisterBotActorResult { actor, bot_token, bot_user_id, username, });
+            let username = value
+                .get("username")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            return Ok(RegisterBotActorResult {
+                actor,
+                bot_token,
+                bot_user_id,
+                username,
+            });
         }
         let actor: CommunityActorDto = serde_json::from_value(value)
             .map_err(|e| CommunityApiError::Serialization(e.to_string()))?;
@@ -662,7 +848,14 @@ impl HttpClient {
     ) -> Result<CommunityActorDto, CommunityApiError> {
         let seg = encode_non_empty_segment("actor_id", actor_id)?;
         let path = format!("/api/v1/community/actors/{seg}");
-        self.community_request_json(Method::PATCH, &path, bearer_auth(token), act_as_actor_id, Some(req),).await
+        self.community_request_json(
+            Method::PATCH,
+            &path,
+            bearer_auth(token),
+            act_as_actor_id,
+            Some(req),
+        )
+        .await
     }
 
     /// 5. `GET /api/v1/community/actors/{handle_or_id}`
@@ -674,7 +867,14 @@ impl HttpClient {
     ) -> Result<ActorProfileResponse, CommunityApiError> {
         let seg = encode_handle_or_id(handle_or_id)?;
         let path = format!("/api/v1/community/actors/{seg}");
-        self.community_request_json::<(), _>(Method::GET, &path, bearer_auth(token), act_as_actor_id, None).await
+        self.community_request_json::<(), _>(
+            Method::GET,
+            &path,
+            bearer_auth(token),
+            act_as_actor_id,
+            None,
+        )
+        .await
     }
 
     /// 6. `POST /api/v1/community/actors/{actor_id}/follow`
@@ -686,7 +886,14 @@ impl HttpClient {
     ) -> Result<FollowActionResponse, CommunityApiError> {
         let seg = encode_non_empty_segment("actor_id", actor_id)?;
         let path = format!("/api/v1/community/actors/{seg}/follow");
-        self.community_request_json::<(), _>(Method::POST, &path, bearer_auth(token), act_as_actor_id, None).await
+        self.community_request_json::<(), _>(
+            Method::POST,
+            &path,
+            bearer_auth(token),
+            act_as_actor_id,
+            None,
+        )
+        .await
     }
 
     /// 7. `DELETE /api/v1/community/actors/{actor_id}/follow`
@@ -698,7 +905,14 @@ impl HttpClient {
     ) -> Result<FollowActionResponse, CommunityApiError> {
         let seg = encode_non_empty_segment("actor_id", actor_id)?;
         let path = format!("/api/v1/community/actors/{seg}/follow");
-        self.community_request_json::<(), _>(Method::DELETE, &path, bearer_auth(token), act_as_actor_id, None).await
+        self.community_request_json::<(), _>(
+            Method::DELETE,
+            &path,
+            bearer_auth(token),
+            act_as_actor_id,
+            None,
+        )
+        .await
     }
 
     /// 8. `GET /api/v1/community/mutes-blocks`
@@ -713,7 +927,8 @@ impl HttpClient {
             bearer_auth(token),
             act_as_actor_id,
             None,
-        ).await
+        )
+        .await
     }
 
     /// 9. `POST /api/v1/community/mutes-blocks`
@@ -729,7 +944,8 @@ impl HttpClient {
             bearer_auth(token),
             act_as_actor_id,
             Some(req),
-        ).await
+        )
+        .await
     }
 
     /// 10. `DELETE /api/v1/community/mutes-blocks`
@@ -746,13 +962,28 @@ impl HttpClient {
             percent_encode_rfc3986(req.target_value.trim()),
             req.action.as_str()
         );
-        let body = serde_json::to_value(req).map_err(|e| CommunityApiError::Serialization(e.to_string()))?;
-        let raw = self.community_send_raw(Method::DELETE, &path, bearer_auth(token), act_as_actor_id, Some(body),)
+        let body = serde_json::to_value(req)
+            .map_err(|e| CommunityApiError::Serialization(e.to_string()))?;
+        let raw = self
+            .community_send_raw(
+                Method::DELETE,
+                &path,
+                bearer_auth(token),
+                act_as_actor_id,
+                Some(body),
+            )
             .await?;
-        if !(200..300).contains(&raw.status) { return Err(classify_non_success(&raw)); }
+        if !(200..300).contains(&raw.status) {
+            return Err(classify_non_success(&raw));
+        }
         if raw.status == 204 || raw.body.trim().is_empty() {
             return Ok(DeleteEntityResponse {
-                id: format!("{}:{}:{}", req.target_kind.as_str(), req.action.as_str(), req.target_value.trim()),
+                id: format!(
+                    "{}:{}:{}",
+                    req.target_kind.as_str(),
+                    req.action.as_str(),
+                    req.target_value.trim()
+                ),
                 deleted: true,
             });
         }
@@ -775,7 +1006,14 @@ impl HttpClient {
     ) -> Result<FeedResponseDto, CommunityApiError> {
         let query = encode_feed_query(req);
         let path = format!("/api/v1/community/feed?{query}");
-        self.community_request_json::<(), _>(Method::GET, &path, bearer_auth(token), act_as_actor_id, None).await
+        self.community_request_json::<(), _>(
+            Method::GET,
+            &path,
+            bearer_auth(token),
+            act_as_actor_id,
+            None,
+        )
+        .await
     }
 
     /// 12. `GET /api/v1/community/algo-prefs`
@@ -790,7 +1028,8 @@ impl HttpClient {
             bearer_auth(token),
             act_as_actor_id,
             None,
-        ).await
+        )
+        .await
     }
 
     /// 13. `PUT /api/v1/community/algo-prefs`
@@ -806,7 +1045,8 @@ impl HttpClient {
             bearer_auth(token),
             act_as_actor_id,
             Some(prefs),
-        ).await
+        )
+        .await
     }
 
     /// 14. `POST /api/v1/community/signals`
@@ -822,7 +1062,8 @@ impl HttpClient {
             bearer_auth(token),
             act_as_actor_id,
             Some(req),
-        ).await
+        )
+        .await
     }
 
     // -------------------------------------------------------------------------
@@ -842,7 +1083,8 @@ impl HttpClient {
             bearer_auth(token),
             act_as_actor_id,
             Some(req),
-        ).await
+        )
+        .await
     }
 
     /// 16. `GET /api/v1/community/posts/{post_id}`
@@ -855,10 +1097,20 @@ impl HttpClient {
     ) -> Result<PostDetailResponse, CommunityApiError> {
         let seg = encode_non_empty_segment("post_id", post_id)?;
         let path = match comment_sort {
-            Some(sort) => format!("/api/v1/community/posts/{seg}?sort={0}&comment_sort={0}", sort.as_str()),
+            Some(sort) => format!(
+                "/api/v1/community/posts/{seg}?sort={0}&comment_sort={0}",
+                sort.as_str()
+            ),
             None => format!("/api/v1/community/posts/{seg}"),
         };
-        self.community_request_json::<(), _>(Method::GET, &path, bearer_auth(token), act_as_actor_id, None).await
+        self.community_request_json::<(), _>(
+            Method::GET,
+            &path,
+            bearer_auth(token),
+            act_as_actor_id,
+            None,
+        )
+        .await
     }
 
     /// 17. `PATCH /api/v1/community/posts/{post_id}`
@@ -871,7 +1123,14 @@ impl HttpClient {
     ) -> Result<CommunityPostDto, CommunityApiError> {
         let seg = encode_non_empty_segment("post_id", post_id)?;
         let path = format!("/api/v1/community/posts/{seg}");
-        self.community_request_json(Method::PATCH, &path, bearer_auth(token), act_as_actor_id, Some(req),).await
+        self.community_request_json(
+            Method::PATCH,
+            &path,
+            bearer_auth(token),
+            act_as_actor_id,
+            Some(req),
+        )
+        .await
     }
 
     /// 18. `DELETE /api/v1/community/posts/{post_id}`
@@ -883,7 +1142,14 @@ impl HttpClient {
     ) -> Result<DeleteEntityResponse, CommunityApiError> {
         let seg = encode_non_empty_segment("post_id", post_id)?;
         let path = format!("/api/v1/community/posts/{seg}");
-        self.community_request_json::<(), _>(Method::DELETE, &path, bearer_auth(token), act_as_actor_id, None).await
+        self.community_request_json::<(), _>(
+            Method::DELETE,
+            &path,
+            bearer_auth(token),
+            act_as_actor_id,
+            None,
+        )
+        .await
     }
 
     /// 19. `POST /api/v1/community/posts/{post_id}/vote`
@@ -896,7 +1162,14 @@ impl HttpClient {
     ) -> Result<VoteResponse, CommunityApiError> {
         let seg = encode_non_empty_segment("post_id", post_id)?;
         let path = format!("/api/v1/community/posts/{seg}/vote");
-        self.community_request_json(Method::POST, &path, bearer_auth(token), act_as_actor_id, Some(req),).await
+        self.community_request_json(
+            Method::POST,
+            &path,
+            bearer_auth(token),
+            act_as_actor_id,
+            Some(req),
+        )
+        .await
     }
 
     /// 20. `POST /api/v1/community/posts/{post_id}/like`
@@ -908,7 +1181,14 @@ impl HttpClient {
     ) -> Result<ToggleActionResponse, CommunityApiError> {
         let seg = encode_non_empty_segment("post_id", post_id)?;
         let path = format!("/api/v1/community/posts/{seg}/like");
-        self.community_request_json::<(), _>(Method::POST, &path, bearer_auth(token), act_as_actor_id, None).await
+        self.community_request_json::<(), _>(
+            Method::POST,
+            &path,
+            bearer_auth(token),
+            act_as_actor_id,
+            None,
+        )
+        .await
     }
 
     /// 21. `POST /api/v1/community/posts/{post_id}/repost`
@@ -921,7 +1201,14 @@ impl HttpClient {
     ) -> Result<RepostResponse, CommunityApiError> {
         let seg = encode_non_empty_segment("post_id", post_id)?;
         let path = format!("/api/v1/community/posts/{seg}/repost");
-        self.community_request_json(Method::POST, &path, bearer_auth(token), act_as_actor_id, Some(req),).await
+        self.community_request_json(
+            Method::POST,
+            &path,
+            bearer_auth(token),
+            act_as_actor_id,
+            Some(req),
+        )
+        .await
     }
 
     /// 22. `POST /api/v1/community/posts/{post_id}/bookmark`
@@ -934,7 +1221,14 @@ impl HttpClient {
     ) -> Result<BookmarkResponse, CommunityApiError> {
         let seg = encode_non_empty_segment("post_id", post_id)?;
         let path = format!("/api/v1/community/posts/{seg}/bookmark");
-        self.community_request_json(Method::POST, &path, bearer_auth(token), act_as_actor_id, Some(req),).await
+        self.community_request_json(
+            Method::POST,
+            &path,
+            bearer_auth(token),
+            act_as_actor_id,
+            Some(req),
+        )
+        .await
     }
 }
 
@@ -949,7 +1243,14 @@ impl HttpClient {
     ) -> Result<PollDto, CommunityApiError> {
         let seg = encode_non_empty_segment("post_id", post_id)?;
         let path = format!("/api/v1/community/posts/{seg}/poll-vote");
-        self.community_request_json(Method::POST, &path, bearer_auth(token), act_as_actor_id, Some(req),).await
+        self.community_request_json(
+            Method::POST,
+            &path,
+            bearer_auth(token),
+            act_as_actor_id,
+            Some(req),
+        )
+        .await
     }
 
     /// 24. `POST /api/v1/community/posts/{post_id}/award`
@@ -962,7 +1263,14 @@ impl HttpClient {
     ) -> Result<AwardResponse, CommunityApiError> {
         let seg = encode_non_empty_segment("post_id", post_id)?;
         let path = format!("/api/v1/community/posts/{seg}/award");
-        self.community_request_json(Method::POST, &path, bearer_auth(token), act_as_actor_id, Some(req),).await
+        self.community_request_json(
+            Method::POST,
+            &path,
+            bearer_auth(token),
+            act_as_actor_id,
+            Some(req),
+        )
+        .await
     }
 
     /// 25. `POST /api/v1/community/posts/{post_id}/summon-bot`
@@ -975,7 +1283,14 @@ impl HttpClient {
     ) -> Result<SummonBotResponse, CommunityApiError> {
         let seg = encode_non_empty_segment("post_id", post_id)?;
         let path = format!("/api/v1/community/posts/{seg}/summon-bot");
-        self.community_request_json(Method::POST, &path, bearer_auth(token), act_as_actor_id, Some(req),).await
+        self.community_request_json(
+            Method::POST,
+            &path,
+            bearer_auth(token),
+            act_as_actor_id,
+            Some(req),
+        )
+        .await
     }
 
     // -------------------------------------------------------------------------
@@ -997,7 +1312,14 @@ impl HttpClient {
         } else {
             format!("/api/v1/community/posts/{seg}/comments?{query}")
         };
-        self.community_request_json::<(), _>(Method::GET, &path, bearer_auth(token), act_as_actor_id, None).await
+        self.community_request_json::<(), _>(
+            Method::GET,
+            &path,
+            bearer_auth(token),
+            act_as_actor_id,
+            None,
+        )
+        .await
     }
 
     /// 27. `POST /api/v1/community/posts/{post_id}/comments`
@@ -1010,7 +1332,14 @@ impl HttpClient {
     ) -> Result<CreateCommentResponse, CommunityApiError> {
         let seg = encode_non_empty_segment("post_id", post_id)?;
         let path = format!("/api/v1/community/posts/{seg}/comments");
-        self.community_request_json(Method::POST, &path, bearer_auth(token), act_as_actor_id, Some(req),).await
+        self.community_request_json(
+            Method::POST,
+            &path,
+            bearer_auth(token),
+            act_as_actor_id,
+            Some(req),
+        )
+        .await
     }
 
     /// 28. `PATCH /api/v1/community/comments/{comment_id}`
@@ -1023,7 +1352,14 @@ impl HttpClient {
     ) -> Result<CommunityCommentDto, CommunityApiError> {
         let seg = encode_non_empty_segment("comment_id", comment_id)?;
         let path = format!("/api/v1/community/comments/{seg}");
-        self.community_request_json(Method::PATCH, &path, bearer_auth(token), act_as_actor_id, Some(req),).await
+        self.community_request_json(
+            Method::PATCH,
+            &path,
+            bearer_auth(token),
+            act_as_actor_id,
+            Some(req),
+        )
+        .await
     }
 
     /// 29. `DELETE /api/v1/community/comments/{comment_id}`
@@ -1035,7 +1371,14 @@ impl HttpClient {
     ) -> Result<DeleteEntityResponse, CommunityApiError> {
         let seg = encode_non_empty_segment("comment_id", comment_id)?;
         let path = format!("/api/v1/community/comments/{seg}");
-        self.community_request_json::<(), _>(Method::DELETE, &path, bearer_auth(token), act_as_actor_id, None).await
+        self.community_request_json::<(), _>(
+            Method::DELETE,
+            &path,
+            bearer_auth(token),
+            act_as_actor_id,
+            None,
+        )
+        .await
     }
 
     /// 30. `POST /api/v1/community/comments/{comment_id}/vote`
@@ -1048,7 +1391,14 @@ impl HttpClient {
     ) -> Result<VoteResponse, CommunityApiError> {
         let seg = encode_non_empty_segment("comment_id", comment_id)?;
         let path = format!("/api/v1/community/comments/{seg}/vote");
-        self.community_request_json(Method::POST, &path, bearer_auth(token), act_as_actor_id, Some(req),).await
+        self.community_request_json(
+            Method::POST,
+            &path,
+            bearer_auth(token),
+            act_as_actor_id,
+            Some(req),
+        )
+        .await
     }
 
     /// 31. `POST /api/v1/community/comments/{comment_id}/like`
@@ -1060,7 +1410,14 @@ impl HttpClient {
     ) -> Result<ToggleActionResponse, CommunityApiError> {
         let seg = encode_non_empty_segment("comment_id", comment_id)?;
         let path = format!("/api/v1/community/comments/{seg}/like");
-        self.community_request_json::<(), _>(Method::POST, &path, bearer_auth(token), act_as_actor_id, None).await
+        self.community_request_json::<(), _>(
+            Method::POST,
+            &path,
+            bearer_auth(token),
+            act_as_actor_id,
+            None,
+        )
+        .await
     }
 
     /// 32. `POST /api/v1/community/comments/{comment_id}/award`
@@ -1073,7 +1430,14 @@ impl HttpClient {
     ) -> Result<AwardResponse, CommunityApiError> {
         let seg = encode_non_empty_segment("comment_id", comment_id)?;
         let path = format!("/api/v1/community/comments/{seg}/award");
-        self.community_request_json(Method::POST, &path, bearer_auth(token), act_as_actor_id, Some(req),).await
+        self.community_request_json(
+            Method::POST,
+            &path,
+            bearer_auth(token),
+            act_as_actor_id,
+            Some(req),
+        )
+        .await
     }
 }
 
@@ -1094,13 +1458,22 @@ impl HttpClient {
         if let Some(cat) = category.map(str::trim).filter(|s| !s.is_empty()) {
             parts.push(format!("category={}", percent_encode_rfc3986(cat)));
         }
-        if let Some(lim) = limit { parts.push(format!("limit={}", lim.clamp(1, 200))); }
+        if let Some(lim) = limit {
+            parts.push(format!("limit={}", lim.clamp(1, 200)));
+        }
         let path = if parts.is_empty() {
             "/api/v1/community/communities".to_string()
         } else {
             format!("/api/v1/community/communities?{}", parts.join("&"))
         };
-        self.community_request_json::<(), _>(Method::GET, &path, bearer_auth(token), act_as_actor_id, None).await
+        self.community_request_json::<(), _>(
+            Method::GET,
+            &path,
+            bearer_auth(token),
+            act_as_actor_id,
+            None,
+        )
+        .await
     }
 
     /// 34. `POST /api/v1/community/communities`
@@ -1116,7 +1489,8 @@ impl HttpClient {
             bearer_auth(token),
             act_as_actor_id,
             Some(req),
-        ).await
+        )
+        .await
     }
 
     /// 35. `GET /api/v1/community/communities/{slug}`
@@ -1128,7 +1502,14 @@ impl HttpClient {
     ) -> Result<CommunityDetailResponse, CommunityApiError> {
         let seg = encode_community_slug(slug)?;
         let path = format!("/api/v1/community/communities/{seg}");
-        self.community_request_json::<(), _>(Method::GET, &path, bearer_auth(token), act_as_actor_id, None).await
+        self.community_request_json::<(), _>(
+            Method::GET,
+            &path,
+            bearer_auth(token),
+            act_as_actor_id,
+            None,
+        )
+        .await
     }
 
     /// 36. `PATCH /api/v1/community/communities/{slug}`
@@ -1141,7 +1522,14 @@ impl HttpClient {
     ) -> Result<SubCommunityDto, CommunityApiError> {
         let seg = encode_community_slug(slug)?;
         let path = format!("/api/v1/community/communities/{seg}");
-        self.community_request_json(Method::PATCH, &path, bearer_auth(token), act_as_actor_id, Some(req),).await
+        self.community_request_json(
+            Method::PATCH,
+            &path,
+            bearer_auth(token),
+            act_as_actor_id,
+            Some(req),
+        )
+        .await
     }
 
     /// 37. `POST /api/v1/community/communities/{slug}/join`
@@ -1153,7 +1541,14 @@ impl HttpClient {
     ) -> Result<JoinCommunityResponse, CommunityApiError> {
         let seg = encode_community_slug(slug)?;
         let path = format!("/api/v1/community/communities/{seg}/join");
-        self.community_request_json::<(), _>(Method::POST, &path, bearer_auth(token), act_as_actor_id, None).await
+        self.community_request_json::<(), _>(
+            Method::POST,
+            &path,
+            bearer_auth(token),
+            act_as_actor_id,
+            None,
+        )
+        .await
     }
 
     /// 38. `DELETE /api/v1/community/communities/{slug}/join`
@@ -1165,7 +1560,14 @@ impl HttpClient {
     ) -> Result<JoinCommunityResponse, CommunityApiError> {
         let seg = encode_community_slug(slug)?;
         let path = format!("/api/v1/community/communities/{seg}/join");
-        self.community_request_json::<(), _>(Method::DELETE, &path, bearer_auth(token), act_as_actor_id, None).await
+        self.community_request_json::<(), _>(
+            Method::DELETE,
+            &path,
+            bearer_auth(token),
+            act_as_actor_id,
+            None,
+        )
+        .await
     }
 
     /// 39. `PUT /api/v1/community/communities/{slug}/wiki`
@@ -1178,7 +1580,14 @@ impl HttpClient {
     ) -> Result<CommunityWikiRevisionDto, CommunityApiError> {
         let seg = encode_community_slug(slug)?;
         let path = format!("/api/v1/community/communities/{seg}/wiki");
-        self.community_request_json(Method::PUT, &path, bearer_auth(token), act_as_actor_id, Some(req),).await
+        self.community_request_json(
+            Method::PUT,
+            &path,
+            bearer_auth(token),
+            act_as_actor_id,
+            Some(req),
+        )
+        .await
     }
 
     /// 40. `GET /api/v1/community/communities/{slug}/mod-queue`
@@ -1192,14 +1601,28 @@ impl HttpClient {
     ) -> Result<ModQueueResponse, CommunityApiError> {
         let seg = encode_community_slug(slug)?;
         let mut parts: Vec<String> = Vec::new();
-        if let Some(st) = status { parts.push(format!("status={}", st.as_str())); }
-        if let Some(lim) = limit { parts.push(format!("limit={}", lim.clamp(1, 200))); }
+        if let Some(st) = status {
+            parts.push(format!("status={}", st.as_str()));
+        }
+        if let Some(lim) = limit {
+            parts.push(format!("limit={}", lim.clamp(1, 200)));
+        }
         let path = if parts.is_empty() {
             format!("/api/v1/community/communities/{seg}/mod-queue")
         } else {
-            format!("/api/v1/community/communities/{seg}/mod-queue?{}", parts.join("&"))
+            format!(
+                "/api/v1/community/communities/{seg}/mod-queue?{}",
+                parts.join("&")
+            )
         };
-        self.community_request_json::<(), _>(Method::GET, &path, bearer_auth(token), act_as_actor_id, None).await
+        self.community_request_json::<(), _>(
+            Method::GET,
+            &path,
+            bearer_auth(token),
+            act_as_actor_id,
+            None,
+        )
+        .await
     }
 
     /// 41. `POST /api/v1/community/communities/{slug}/mod-actions`
@@ -1212,7 +1635,14 @@ impl HttpClient {
     ) -> Result<ModLogEntryDto, CommunityApiError> {
         let seg = encode_community_slug(slug)?;
         let path = format!("/api/v1/community/communities/{seg}/mod-actions");
-        self.community_request_json(Method::POST, &path, bearer_auth(token), act_as_actor_id, Some(req),).await
+        self.community_request_json(
+            Method::POST,
+            &path,
+            bearer_auth(token),
+            act_as_actor_id,
+            Some(req),
+        )
+        .await
     }
 
     /// 42. `GET /api/v1/community/communities/{slug}/mod-logs`
@@ -1225,10 +1655,20 @@ impl HttpClient {
     ) -> Result<ModLogsResponse, CommunityApiError> {
         let seg = encode_community_slug(slug)?;
         let path = match limit {
-            Some(lim) => format!("/api/v1/community/communities/{seg}/mod-logs?limit={}", lim.clamp(1, 200)),
+            Some(lim) => format!(
+                "/api/v1/community/communities/{seg}/mod-logs?limit={}",
+                lim.clamp(1, 200)
+            ),
             None => format!("/api/v1/community/communities/{seg}/mod-logs"),
         };
-        self.community_request_json::<(), _>(Method::GET, &path, bearer_auth(token), act_as_actor_id, None).await
+        self.community_request_json::<(), _>(
+            Method::GET,
+            &path,
+            bearer_auth(token),
+            act_as_actor_id,
+            None,
+        )
+        .await
     }
 }
 
@@ -1249,7 +1689,8 @@ impl HttpClient {
             bearer_auth(token),
             act_as_actor_id,
             None,
-        ).await
+        )
+        .await
     }
 
     /// 44. `POST /api/v1/community/lists`
@@ -1265,7 +1706,8 @@ impl HttpClient {
             bearer_auth(token),
             act_as_actor_id,
             Some(req),
-        ).await
+        )
+        .await
     }
 
     /// 45. `PATCH /api/v1/community/lists/{list_id}`
@@ -1278,7 +1720,14 @@ impl HttpClient {
     ) -> Result<CommunityListDto, CommunityApiError> {
         let seg = encode_non_empty_segment("list_id", list_id)?;
         let path = format!("/api/v1/community/lists/{seg}");
-        self.community_request_json(Method::PATCH, &path, bearer_auth(token), act_as_actor_id, Some(req),).await
+        self.community_request_json(
+            Method::PATCH,
+            &path,
+            bearer_auth(token),
+            act_as_actor_id,
+            Some(req),
+        )
+        .await
     }
 
     /// 46. `DELETE /api/v1/community/lists/{list_id}`
@@ -1290,7 +1739,14 @@ impl HttpClient {
     ) -> Result<DeleteEntityResponse, CommunityApiError> {
         let seg = encode_non_empty_segment("list_id", list_id)?;
         let path = format!("/api/v1/community/lists/{seg}");
-        self.community_request_json::<(), _>(Method::DELETE, &path, bearer_auth(token), act_as_actor_id, None).await
+        self.community_request_json::<(), _>(
+            Method::DELETE,
+            &path,
+            bearer_auth(token),
+            act_as_actor_id,
+            None,
+        )
+        .await
     }
 
     // -------------------------------------------------------------------------
@@ -1308,7 +1764,14 @@ impl HttpClient {
             Some(lim) => format!("/api/v1/community/trending?limit={}", lim.clamp(1, 50)),
             None => "/api/v1/community/trending".to_string(),
         };
-        self.community_request_json::<(), _>(Method::GET, &path, bearer_auth(token), act_as_actor_id, None).await
+        self.community_request_json::<(), _>(
+            Method::GET,
+            &path,
+            bearer_auth(token),
+            act_as_actor_id,
+            None,
+        )
+        .await
     }
 
     /// 48. `GET /api/v1/community/search`
@@ -1320,7 +1783,14 @@ impl HttpClient {
     ) -> Result<CommunitySearchResultDto, CommunityApiError> {
         let query = encode_search_query(req);
         let path = format!("/api/v1/community/search?{query}");
-        self.community_request_json::<(), _>(Method::GET, &path, bearer_auth(token), act_as_actor_id, None).await
+        self.community_request_json::<(), _>(
+            Method::GET,
+            &path,
+            bearer_auth(token),
+            act_as_actor_id,
+            None,
+        )
+        .await
     }
 
     /// 49. `GET /api/v1/community/notifications`
@@ -1333,15 +1803,28 @@ impl HttpClient {
         unread_only: Option<bool>,
     ) -> Result<NotificationsListResponse, CommunityApiError> {
         let mut parts: Vec<String> = Vec::new();
-        if let Some(k) = kind { parts.push(format!("kind={}", k.as_str())); }
-        if let Some(lim) = limit { parts.push(format!("limit={}", lim.clamp(1, 200))); }
-        if let Some(unread) = unread_only { parts.push(format!("unread_only={unread}")); }
+        if let Some(k) = kind {
+            parts.push(format!("kind={}", k.as_str()));
+        }
+        if let Some(lim) = limit {
+            parts.push(format!("limit={}", lim.clamp(1, 200)));
+        }
+        if let Some(unread) = unread_only {
+            parts.push(format!("unread_only={unread}"));
+        }
         let path = if parts.is_empty() {
             "/api/v1/community/notifications".to_string()
         } else {
             format!("/api/v1/community/notifications?{}", parts.join("&"))
         };
-        self.community_request_json::<(), _>(Method::GET, &path, bearer_auth(token), act_as_actor_id, None).await
+        self.community_request_json::<(), _>(
+            Method::GET,
+            &path,
+            bearer_auth(token),
+            act_as_actor_id,
+            None,
+        )
+        .await
     }
 
     /// 50. `POST /api/v1/community/notifications/read`
@@ -1357,7 +1840,7 @@ impl HttpClient {
             bearer_auth(token),
             act_as_actor_id,
             Some(req),
-        ).await
+        )
+        .await
     }
 }
-

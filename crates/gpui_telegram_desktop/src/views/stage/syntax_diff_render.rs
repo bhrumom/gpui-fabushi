@@ -212,10 +212,7 @@ impl ChunkedSyntaxDoc {
             }
             self.cache.insert(chunk_idx, tokenized);
         }
-        self.cache
-            .get(&chunk_idx)
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
+        self.cache.get(&chunk_idx).map(Vec::as_slice).unwrap_or(&[])
     }
 
     /// Materializes only the 128-line chunks intersecting `start_line..end_line` (0-based).
@@ -312,10 +309,7 @@ pub fn tokenize_line(language: SyntaxLanguage, line_number: usize, line: &str) -
             });
             break;
         }
-        if matches!(language, SyntaxLanguage::Html)
-            && i + 3 < len
-            && &bytes[i..i + 4] == b"<!--"
-        {
+        if matches!(language, SyntaxLanguage::Html) && i + 3 < len && &bytes[i..i + 4] == b"<!--" {
             spans.push(SyntaxSpan {
                 start: i,
                 end: len,
@@ -328,8 +322,7 @@ pub fn tokenize_line(language: SyntaxLanguage, line_number: usize, line: &str) -
         let is_string_delim = b == b'"'
             || b == b'`'
             || (b == b'\''
-                && (!matches!(language, SyntaxLanguage::Rust)
-                    || is_rust_char_literal(bytes, i)));
+                && (!matches!(language, SyntaxLanguage::Rust) || is_rust_char_literal(bytes, i)));
         if is_string_delim {
             let delim = b;
             let start = i;
@@ -373,7 +366,9 @@ pub fn tokenize_line(language: SyntaxLanguage, line_number: usize, line: &str) -
         }
 
         // Identifiers, keywords, and types.
-        if b.is_ascii_alphabetic() || b == b'_' || (matches!(language, SyntaxLanguage::Css) && b == b'@')
+        if b.is_ascii_alphabetic()
+            || b == b'_'
+            || (matches!(language, SyntaxLanguage::Css) && b == b'@')
         {
             let start = i;
             i += 1;
@@ -397,11 +392,7 @@ pub fn tokenize_line(language: SyntaxLanguage, line_number: usize, line: &str) -
 
         // Non-ASCII UTF-8 character (identifiers/prose in comments or unicode text).
         if !b.is_ascii() {
-            let ch_len = line[i..]
-                .chars()
-                .next()
-                .map(char::len_utf8)
-                .unwrap_or(1);
+            let ch_len = line[i..].chars().next().map(char::len_utf8).unwrap_or(1);
             i = (i + ch_len).min(len);
             continue;
         }
@@ -546,7 +537,8 @@ fn is_keyword(language: SyntaxLanguage, word: &str) -> bool {
         ),
         SyntaxLanguage::Python => matches!(
             word,
-            "and" | "as"
+            "and"
+                | "as"
                 | "assert"
                 | "async"
                 | "await"
@@ -584,7 +576,8 @@ fn is_keyword(language: SyntaxLanguage, word: &str) -> bool {
         ),
         SyntaxLanguage::Go => matches!(
             word,
-            "break" | "case"
+            "break"
+                | "case"
                 | "chan"
                 | "const"
                 | "continue"
@@ -612,7 +605,10 @@ fn is_keyword(language: SyntaxLanguage, word: &str) -> bool {
                 | "var"
         ),
         SyntaxLanguage::Json | SyntaxLanguage::Toml | SyntaxLanguage::Yaml => {
-            matches!(word, "true" | "false" | "null" | "yes" | "no" | "on" | "off")
+            matches!(
+                word,
+                "true" | "false" | "null" | "yes" | "no" | "on" | "off"
+            )
         }
         SyntaxLanguage::Sql => {
             let up = word.to_ascii_uppercase();
@@ -677,15 +673,44 @@ fn is_keyword(language: SyntaxLanguage, word: &str) -> bool {
         ),
         SyntaxLanguage::Html => matches!(
             word,
-            "div" | "span" | "section" | "main" | "header" | "footer" | "button" | "input"
-                | "form" | "script" | "style" | "head" | "body" | "html" | "a" | "p" | "ul" | "li"
+            "div"
+                | "span"
+                | "section"
+                | "main"
+                | "header"
+                | "footer"
+                | "button"
+                | "input"
+                | "form"
+                | "script"
+                | "style"
+                | "head"
+                | "body"
+                | "html"
+                | "a"
+                | "p"
+                | "ul"
+                | "li"
         ),
-        SyntaxLanguage::Css => word.starts_with('@')
-            || matches!(
-                word,
-                "display" | "flex" | "grid" | "color" | "background" | "border" | "padding"
-                    | "margin" | "position" | "width" | "height" | "font-size" | "important"
-            ),
+        SyntaxLanguage::Css => {
+            word.starts_with('@')
+                || matches!(
+                    word,
+                    "display"
+                        | "flex"
+                        | "grid"
+                        | "color"
+                        | "background"
+                        | "border"
+                        | "padding"
+                        | "margin"
+                        | "position"
+                        | "width"
+                        | "height"
+                        | "font-size"
+                        | "important"
+                )
+        }
         SyntaxLanguage::Diff | SyntaxLanguage::Ui | SyntaxLanguage::PlainText => false,
     }
 }
@@ -694,7 +719,8 @@ fn is_builtin_type(language: SyntaxLanguage, word: &str) -> bool {
     match language {
         SyntaxLanguage::Rust => matches!(
             word,
-            "bool" | "char"
+            "bool"
+                | "char"
                 | "str"
                 | "u8"
                 | "u16"
@@ -723,20 +749,46 @@ fn is_builtin_type(language: SyntaxLanguage, word: &str) -> bool {
         ),
         SyntaxLanguage::TypeScript | SyntaxLanguage::JavaScript => matches!(
             word,
-            "string" | "number" | "boolean" | "unknown" | "never" | "any" | "Promise" | "Record"
-                | "Array" | "Map" | "Set"
+            "string"
+                | "number"
+                | "boolean"
+                | "unknown"
+                | "never"
+                | "any"
+                | "Promise"
+                | "Record"
+                | "Array"
+                | "Map"
+                | "Set"
         ),
         SyntaxLanguage::Python => {
-            matches!(word, "int" | "float" | "str" | "bool" | "list" | "dict" | "tuple" | "set" | "bytes")
+            matches!(
+                word,
+                "int" | "float" | "str" | "bool" | "list" | "dict" | "tuple" | "set" | "bytes"
+            )
         }
         SyntaxLanguage::Go => matches!(
             word,
-            "bool" | "byte" | "error" | "float32" | "float64" | "int" | "int32" | "int64" | "rune"
-                | "string" | "uint" | "uint32" | "uint64"
+            "bool"
+                | "byte"
+                | "error"
+                | "float32"
+                | "float64"
+                | "int"
+                | "int32"
+                | "int64"
+                | "rune"
+                | "string"
+                | "uint"
+                | "uint32"
+                | "uint64"
         ),
         SyntaxLanguage::Sql => {
             let up = word.to_ascii_uppercase();
-            matches!(up.as_str(), "INTEGER" | "TEXT" | "REAL" | "BLOB" | "BIGINT" | "BOOLEAN" | "VARCHAR")
+            matches!(
+                up.as_str(),
+                "INTEGER" | "TEXT" | "REAL" | "BLOB" | "BIGINT" | "BOOLEAN" | "VARCHAR"
+            )
         }
         _ => false,
     }
@@ -805,7 +857,11 @@ pub fn is_binary_text(text: &str) -> bool {
 /// Renders a safe, panic-free placeholder card for binary or non-UTF-8 files.
 pub fn render_binary_placeholder(file_path: Option<&str>, palette: &TdesktopThemePalette) -> Div {
     let is_dark = palette.mode.is_dark();
-    let bg = if is_dark { rgb(0x1C1C1E) } else { rgb(0xF3F4F6) };
+    let bg = if is_dark {
+        rgb(0x1C1C1E)
+    } else {
+        rgb(0xF3F4F6)
+    };
     let border = TdesktopThemePalette::rgba_with_alpha(palette.border_fg, 0.55);
     let title = match file_path {
         Some(path) if !path.trim().is_empty() => format!("Binary file: {path}"),
@@ -841,7 +897,9 @@ pub fn render_binary_placeholder(file_path: Option<&str>, palette: &TdesktopThem
 // ---------------------------------------------------------------------------
 
 /// Presentation mode for diff cards (both chat transcript and Review / Changes panel).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum DiffViewMode {
     #[default]
@@ -1157,7 +1215,10 @@ pub fn parse_unified_diff(raw: &str) -> ParsedDiffDoc {
             });
             continue;
         }
-        if raw_line.starts_with("--- ") || raw_line.starts_with("+++ ") || raw_line.starts_with("index ") {
+        if raw_line.starts_with("--- ")
+            || raw_line.starts_with("+++ ")
+            || raw_line.starts_with("index ")
+        {
             if let Some(path) = raw_line.strip_prefix("+++ b/") {
                 file_header = Some(path.to_string());
             } else if let Some(path) = raw_line.strip_prefix("+++ ") {
@@ -1285,8 +1346,14 @@ pub fn build_split_diff_rows(lines: &[DiffLine]) -> Vec<SplitDiffRow> {
                 let add_end = i;
                 let max_len = (rem_end - rem_start).max(add_end - add_start);
                 for k in 0..max_len {
-                    let left = lines.get(rem_start + k).filter(|_| rem_start + k < rem_end).cloned();
-                    let right = lines.get(add_start + k).filter(|_| add_start + k < add_end).cloned();
+                    let left = lines
+                        .get(rem_start + k)
+                        .filter(|_| rem_start + k < rem_end)
+                        .cloned();
+                    let right = lines
+                        .get(add_start + k)
+                        .filter(|_| add_start + k < add_end)
+                        .cloned();
                     rows.push(SplitDiffRow { left, right });
                 }
             }
@@ -1335,14 +1402,22 @@ pub fn render_diff_card(
         return render_binary_placeholder(doc.file_header.as_deref(), palette);
     }
 
-    let bg = if is_dark { rgb(0x141416) } else { rgb(0xFAFAFC) };
+    let bg = if is_dark {
+        rgb(0x141416)
+    } else {
+        rgb(0xFAFAFC)
+    };
     let border = TdesktopThemePalette::rgba_with_alpha(palette.border_fg, 0.50);
     let hunk_bg = if is_dark {
         TdesktopThemePalette::rgba_with_alpha(0x3B82F6, 0.14)
     } else {
         TdesktopThemePalette::rgba_with_alpha(0x2563EB, 0.10)
     };
-    let hunk_fg = if is_dark { rgb(0x93C5FD) } else { rgb(0x1D4ED8) };
+    let hunk_fg = if is_dark {
+        rgb(0x93C5FD)
+    } else {
+        rgb(0x1D4ED8)
+    };
     let gutter_fg = rgb(palette.text_secondary);
 
     let slice = doc.visible_diff_lines(visible_range.start, visible_range.end);
@@ -1412,7 +1487,9 @@ pub fn render_diff_card(
     match mode {
         DiffViewMode::Unified => {
             for line in &slice {
-                container = container.child(render_unified_diff_line(line, is_dark, hunk_bg, hunk_fg, palette));
+                container = container.child(render_unified_diff_line(
+                    line, is_dark, hunk_bg, hunk_fg, palette,
+                ));
             }
         }
         DiffViewMode::Split => {
@@ -1442,14 +1519,19 @@ pub fn render_diff_card(
                         .w_full()
                         .flex()
                         .flex_row()
-                        .child(render_split_diff_cell(row.left.as_ref(), true, is_dark, palette))
-                        .child(
-                            div()
-                                .w(px(1.0))
-                                .flex_shrink_0()
-                                .bg(border),
-                        )
-                        .child(render_split_diff_cell(row.right.as_ref(), false, is_dark, palette)),
+                        .child(render_split_diff_cell(
+                            row.left.as_ref(),
+                            true,
+                            is_dark,
+                            palette,
+                        ))
+                        .child(div().w(px(1.0)).flex_shrink_0().bg(border))
+                        .child(render_split_diff_cell(
+                            row.right.as_ref(),
+                            false,
+                            is_dark,
+                            palette,
+                        )),
                 );
             }
         }
@@ -1501,10 +1583,7 @@ pub fn render_diff_card_from_str_window(
         }
 
         fn get_or_parse_mut(&mut self, key: DiffCacheKey, raw: &str) -> &mut ParsedDiffDoc {
-            let matches_cached = self
-                .entries
-                .get(&key)
-                .is_some_and(|entry| entry.raw == raw);
+            let matches_cached = self.entries.get(&key).is_some_and(|entry| entry.raw == raw);
             if !matches_cached {
                 let doc = parse_unified_diff(raw);
                 if !self.entries.contains_key(&key) {
@@ -1563,15 +1642,27 @@ pub fn render_diff_card_from_str(
 fn diff_line_colors(kind: DiffLineKind, is_dark: bool) -> (Option<Rgba>, Rgba, Rgba) {
     match kind {
         DiffLineKind::Added => {
-            let line_bg = TdesktopThemePalette::rgba_with_alpha(0x22C55E, if is_dark { 0.16 } else { 0.14 });
-            let word_bg = TdesktopThemePalette::rgba_with_alpha(0x22C55E, if is_dark { 0.36 } else { 0.32 });
-            let marker = if is_dark { rgb(0x4ADE80) } else { rgb(0x15803D) };
+            let line_bg =
+                TdesktopThemePalette::rgba_with_alpha(0x22C55E, if is_dark { 0.16 } else { 0.14 });
+            let word_bg =
+                TdesktopThemePalette::rgba_with_alpha(0x22C55E, if is_dark { 0.36 } else { 0.32 });
+            let marker = if is_dark {
+                rgb(0x4ADE80)
+            } else {
+                rgb(0x15803D)
+            };
             (Some(line_bg), word_bg, marker)
         }
         DiffLineKind::Removed => {
-            let line_bg = TdesktopThemePalette::rgba_with_alpha(0xEF4444, if is_dark { 0.16 } else { 0.14 });
-            let word_bg = TdesktopThemePalette::rgba_with_alpha(0xEF4444, if is_dark { 0.36 } else { 0.32 });
-            let marker = if is_dark { rgb(0xF87171) } else { rgb(0xB91C1C) };
+            let line_bg =
+                TdesktopThemePalette::rgba_with_alpha(0xEF4444, if is_dark { 0.16 } else { 0.14 });
+            let word_bg =
+                TdesktopThemePalette::rgba_with_alpha(0xEF4444, if is_dark { 0.36 } else { 0.32 });
+            let marker = if is_dark {
+                rgb(0xF87171)
+            } else {
+                rgb(0xB91C1C)
+            };
             (Some(line_bg), word_bg, marker)
         }
         _ => (
@@ -1679,12 +1770,9 @@ fn render_split_diff_cell(
     palette: &TdesktopThemePalette,
 ) -> Div {
     let Some(line) = line else {
-        return div()
-            .flex_1()
-            .min_w(px(0.0))
-            .px(px(6.0))
-            .py(px(1.5))
-            .bg(TdesktopThemePalette::rgba_with_alpha(palette.border_fg, 0.08));
+        return div().flex_1().min_w(px(0.0)).px(px(6.0)).py(px(1.5)).bg(
+            TdesktopThemePalette::rgba_with_alpha(palette.border_fg, 0.08),
+        );
     };
     let (row_bg, word_bg, marker_fg) = diff_line_colors(line.kind, is_dark);
     let lineno = if is_left {
@@ -1714,7 +1802,12 @@ fn render_split_diff_cell(
         .gap(px(5.0))
         .text_size(px(11.5))
         .line_height(px(17.0))
-        .child(div().flex_shrink_0().text_color(gutter_fg).child(lineno_txt))
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_color(gutter_fg)
+                .child(lineno_txt),
+        )
         .child(
             div()
                 .w(px(9.0))
@@ -2048,7 +2141,11 @@ fn parse_ui_node_line(line_no: usize, trimmed: &str) -> Result<UiNode, UiParseEr
 /// if line count exceeds 120, nesting exceeds 4, or syntax is malformed.
 pub fn render_ui_card(source: &str, palette: &TdesktopThemePalette) -> Div {
     let is_dark = palette.mode.is_dark();
-    let card_bg = if is_dark { rgb(0x16171B) } else { rgb(0xF8FAFC) };
+    let card_bg = if is_dark {
+        rgb(0x16171B)
+    } else {
+        rgb(0xF8FAFC)
+    };
     let border = TdesktopThemePalette::rgba_with_alpha(palette.border_fg, 0.55);
 
     match parse_ui_outline(source) {
@@ -2103,13 +2200,23 @@ pub fn render_ui_card(source: &str, palette: &TdesktopThemePalette) -> Div {
 
 fn render_ui_node(node: &UiNode, depth: usize, palette: &TdesktopThemePalette) -> Div {
     let is_dark = palette.mode.is_dark();
-    let surface_bg = if is_dark { rgb(0x1F2026) } else { rgb(0xFFFFFF) };
+    let surface_bg = if is_dark {
+        rgb(0x1F2026)
+    } else {
+        rgb(0xFFFFFF)
+    };
     let border = TdesktopThemePalette::rgba_with_alpha(palette.border_fg, 0.50);
     let tone_color = node.tone.color(palette);
     let muted = rgb(palette.text_secondary);
 
     let mut el = match node.kind {
-        UiPrimitiveKind::Row => div().w_full().flex().flex_row().flex_wrap().items_center().gap(px(8.0)),
+        UiPrimitiveKind::Row => div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.0)),
         UiPrimitiveKind::Col => div().flex_1().min_w(px(0.0)).flex().flex_col().gap(px(5.0)),
         UiPrimitiveKind::Box => div()
             .w_full()
@@ -2235,7 +2342,10 @@ fn render_ui_node(node: &UiNode, depth: usize, palette: &TdesktopThemePalette) -
             .px(px(8.0))
             .py(px(4.0))
             .rounded(px(6.0))
-            .bg(TdesktopThemePalette::rgba_with_alpha(palette.border_fg, 0.24))
+            .bg(TdesktopThemePalette::rgba_with_alpha(
+                palette.border_fg,
+                0.24,
+            ))
             .text_size(px(11.0))
             .text_color(tone_color)
             .child(format!("⚙ {}", node.label)),
@@ -2287,7 +2397,12 @@ fn render_ui_node(node: &UiNode, depth: usize, palette: &TdesktopThemePalette) -
             .flex()
             .flex_col()
             .gap(px(3.0))
-            .child(div().text_size(px(10.5)).text_color(muted).child(node.label.clone()))
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(muted)
+                    .child(node.label.clone()),
+            )
             .child(
                 div()
                     .w_full()
@@ -2303,7 +2418,12 @@ fn render_ui_node(node: &UiNode, depth: usize, palette: &TdesktopThemePalette) -
             ),
         UiPrimitiveKind::Chips => {
             let mut row = div().flex().flex_row().flex_wrap().gap(px(4.0));
-            for chip in node.label.split([',', '|']).map(str::trim).filter(|s| !s.is_empty()) {
+            for chip in node
+                .label
+                .split([',', '|'])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 row = row.child(
                     div()
                         .px(px(7.0))
@@ -2317,11 +2437,7 @@ fn render_ui_node(node: &UiNode, depth: usize, palette: &TdesktopThemePalette) -
             }
             row
         }
-        UiPrimitiveKind::Rule => div()
-            .w_full()
-            .h(px(1.0))
-            .my(px(3.0))
-            .bg(border),
+        UiPrimitiveKind::Rule => div().w_full().h(px(1.0)).my(px(3.0)).bg(border),
     };
 
     if depth < UI_OUTLINE_MAX_DEPTH {
@@ -2361,7 +2477,11 @@ pub fn render_code_block<V: 'static>(
     let ob = palette.openbot_palette();
 
     let block_bg: Rgba = if is_apple {
-        if is_dark { rgb(0x141414) } else { rgb(0xF8F8FA) }
+        if is_dark {
+            rgb(0x141414)
+        } else {
+            rgb(0xF8F8FA)
+        }
     } else {
         rgb(palette.code_bg)
     };
@@ -2371,7 +2491,11 @@ pub fn render_code_block<V: 'static>(
         TdesktopThemePalette::rgba_with_alpha(palette.border_fg, 0.55)
     };
     let hdr_bg: Rgba = if is_apple {
-        if is_dark { rgb(0x212121) } else { rgb(0xECECEE) }
+        if is_dark {
+            rgb(0x212121)
+        } else {
+            rgb(0xECECEE)
+        }
     } else {
         TdesktopThemePalette::rgba_with_alpha(palette.border_fg, 0.35)
     };
@@ -2381,7 +2505,11 @@ pub fn render_code_block<V: 'static>(
         rgb(palette.text_secondary)
     };
     let copy_fg: Rgba = if is_apple {
-        if is_copied { ob.success() } else { ob.text_muted() }
+        if is_copied {
+            ob.success()
+        } else {
+            ob.text_muted()
+        }
     } else {
         rgb(palette.accent)
     };
@@ -2392,11 +2520,12 @@ pub fn render_code_block<V: 'static>(
     };
 
     let syntax_lang = SyntaxLanguage::from_fence(language);
-    let lang_badge = if matches!(syntax_lang, SyntaxLanguage::PlainText) && !language.trim().is_empty() {
-        language.trim().to_string()
-    } else {
-        syntax_lang.display_label().to_string()
-    };
+    let lang_badge =
+        if matches!(syntax_lang, SyntaxLanguage::PlainText) && !language.trim().is_empty() {
+            language.trim().to_string()
+        } else {
+            syntax_lang.display_label().to_string()
+        };
 
     let code_copy = normalized.clone();
     let header = div()
@@ -2419,7 +2548,9 @@ pub fn render_code_block<V: 'static>(
             let on_copy = on_copy.clone();
             el.child(
                 div()
-                    .id(SharedString::from(format!("copy-code-{msg_id}-{block_idx}")))
+                    .id(SharedString::from(format!(
+                        "copy-code-{msg_id}-{block_idx}"
+                    )))
                     .h(px(24.0))
                     .flex()
                     .items_center()
@@ -2483,11 +2614,11 @@ pub fn render_code_block<V: 'static>(
             .border_color(block_border)
             .overflow_hidden()
             .child(header)
-            .child(
-                div()
-                    .p(px(6.0))
-                    .child(render_diff_card_from_str(&normalized, DiffViewMode::Unified, palette)),
-            )
+            .child(div().p(px(6.0)).child(render_diff_card_from_str(
+                &normalized,
+                DiffViewMode::Unified,
+                palette,
+            )))
             .into_any_element();
     }
 
@@ -2505,7 +2636,11 @@ pub fn render_code_block<V: 'static>(
             .border_color(block_border)
             .overflow_hidden()
             .child(header)
-            .child(div().p(px(8.0)).child(render_binary_placeholder(None, palette)))
+            .child(
+                div()
+                    .p(px(8.0))
+                    .child(render_binary_placeholder(None, palette)),
+            )
             .into_any_element();
     }
 
@@ -2540,7 +2675,8 @@ pub fn render_code_block<V: 'static>(
         .gap(px(1.0));
 
     for tok_line in &visible {
-        let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::with_capacity(tok_line.spans.len());
+        let mut highlights: Vec<(Range<usize>, HighlightStyle)> =
+            Vec::with_capacity(tok_line.spans.len());
         for span in &tok_line.spans {
             if span.start < span.end && span.end <= tok_line.text.len() {
                 let mut hs = HighlightStyle::default();
@@ -2611,7 +2747,9 @@ pub fn render_code_block<V: 'static>(
             };
             el.child(
                 div()
-                    .id(SharedString::from(format!("code-expand-{msg_id}-{block_idx}")))
+                    .id(SharedString::from(format!(
+                        "code-expand-{msg_id}-{block_idx}"
+                    )))
                     .w_full()
                     .px(px(12.0))
                     .py(px(6.0))

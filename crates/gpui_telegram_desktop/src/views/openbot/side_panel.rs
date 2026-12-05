@@ -9,10 +9,10 @@
 //! - Strict split bounds validation (`validate_split_config`), split/reorder/maximize/resize actions,
 //!   and GPUI `0.2.2` `render_side_panel(state, palette, now_sec) -> Div`.
 
-use gpui::prelude::FluentBuilder;
-use gpui::*;
 use fabushi_ui_specs::contracts::avatar::AvatarMood;
 use fabushi_ui_specs::contracts::limits::INPUT_LIMITS;
+use gpui::prelude::FluentBuilder;
+use gpui::*;
 use serde::{Deserialize, Serialize};
 
 use crate::components::bloub_avatar::{AgentAvatarProps, render_agent_avatar};
@@ -172,7 +172,11 @@ impl SidePanelPaneKind {
         }
     }
 
-    pub const fn launcher_label(self, target: SidePanelSettingsTarget, is_zh: bool) -> &'static str {
+    pub const fn launcher_label(
+        self,
+        target: SidePanelSettingsTarget,
+        is_zh: bool,
+    ) -> &'static str {
         match (self, is_zh) {
             (Self::Browser, true) => "打开 浏览器",
             (Self::Browser, false) => "Open Browser",
@@ -337,11 +341,7 @@ impl SideBrowserPaneState {
         }
         if self.active_tab_id.as_deref() == Some(tab_id) {
             self.active_tab_id = self.tabs.last().map(|t| t.id.clone());
-            self.address_input = self
-                .tabs
-                .last()
-                .map(|t| t.url.clone())
-                .unwrap_or_default();
+            self.address_input = self.tabs.last().map(|t| t.url.clone()).unwrap_or_default();
         }
         true
     }
@@ -558,10 +558,7 @@ impl SidePanelState {
     }
 
     pub fn available_pane_ids() -> Vec<&'static str> {
-        SidePanelPaneKind::ALL
-            .iter()
-            .map(|p| p.as_str())
-            .collect()
+        SidePanelPaneKind::ALL.iter().map(|p| p.as_str()).collect()
     }
 
     pub fn active_split_ids(&self) -> Vec<&'static str> {
@@ -772,16 +769,13 @@ fn render_browser_pane(browser: &SideBrowserPaneState, palette: &OpenBotPalette)
                                 "域名授权确认"
                             }),
                     )
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(text_muted)
-                            .child(if apr.armed_unlocked {
-                                "已解锁"
-                            } else {
-                                "500ms 防误点"
-                            }),
-                    ),
+                    .child(div().text_size(px(11.0)).text_color(text_muted).child(
+                        if apr.armed_unlocked {
+                            "已解锁"
+                        } else {
+                            "500ms 防误点"
+                        },
+                    )),
             )
             .child(
                 div()
@@ -943,17 +937,13 @@ fn render_browser_pane(browser: &SideBrowserPaneState, palette: &OpenBotPalette)
                 .gap(px(8.0))
                 .child(thumb)
                 .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .justify_center()
-                        .child(
-                            div()
-                                .text_size(px(13.0))
-                                .text_color(text_secondary)
-                                .truncate()
-                                .child(entry.preview_title(false)),
-                        ),
+                    div().w_full().flex().justify_center().child(
+                        div()
+                            .text_size(px(13.0))
+                            .text_color(text_secondary)
+                            .truncate()
+                            .child(entry.preview_title(false)),
+                    ),
                 ),
         );
     }
@@ -1052,12 +1042,7 @@ fn render_files_pane(files: &SideFilesPaneState, palette: &OpenBotPalette) -> Di
                             .text_color(text_muted)
                             .child(format!("{}", line_idx + 1)),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(text_primary)
-                            .child(line.clone()),
-                    ),
+                    .child(div().text_xs().text_color(text_primary).child(line.clone())),
             );
         }
     } else {
@@ -1167,7 +1152,12 @@ fn render_settings_pane(settings: &SideSettingsPaneState, palette: &OpenBotPalet
     let accent = palette_color(palette, "--openbot-accent", 0x007cf7);
 
     let sections: [&str; 4] = if settings.is_channel {
-        ["Members & Lead", "Browser Policy", "Channel Memories", "Routines & Archive"]
+        [
+            "Members & Lead",
+            "Browser Policy",
+            "Channel Memories",
+            "Routines & Archive",
+        ]
     } else {
         ["Permissions", "Folders", "Backup Models (<=8)", "Advanced"]
     };
@@ -1261,7 +1251,9 @@ fn render_question_pane(question: &SideQuestionPaneState, palette: &OpenBotPalet
                 .bg(canvas_bg)
                 .text_xs()
                 .text_color(text_muted)
-                .child("Ask an ephemeral side question without mutating main conversation history."),
+                .child(
+                    "Ask an ephemeral side question without mutating main conversation history.",
+                ),
         );
     } else {
         for turn in &question.turns {
@@ -1319,7 +1311,11 @@ fn render_question_pane(question: &SideQuestionPaneState, palette: &OpenBotPalet
                         .bg(accent_soft)
                         .text_xs()
                         .text_color(accent)
-                        .child(format!("{}/{} turns", question.turns.len(), SIDE_QUESTION_MAX_TURNS)),
+                        .child(format!(
+                            "{}/{} turns",
+                            question.turns.len(),
+                            SIDE_QUESTION_MAX_TURNS
+                        )),
                 ),
         )
         .child(transcript)
@@ -1411,7 +1407,12 @@ fn render_subagent_pane(
                             .items_center()
                             .gap(px(6.0))
                             .child(div().w(px(6.0)).h(px(6.0)).rounded(px(999.0)).bg(dot_color))
-                            .child(div().text_xs().text_color(text_primary).child(step.label.clone())),
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(text_primary)
+                                    .child(step.label.clone()),
+                            ),
                     )
                     .child(
                         div()
@@ -1549,11 +1550,7 @@ pub fn render_side_panel_launcher_preview(
 /// centered 4-button `SidePanelLauncher` when open with zero active tabs, vertical split handle
 /// (`MAX_SIDE_SPLITS = 2`, `160px` / `120px` minimums), maximize/restore and close controls,
 /// and concrete visual renderers for all 6 dockable pane kinds.
-pub fn render_side_panel(
-    state: &SidePanelState,
-    palette: &OpenBotPalette,
-    now_sec: f64,
-) -> Div {
+pub fn render_side_panel(state: &SidePanelState, palette: &OpenBotPalette, now_sec: f64) -> Div {
     if !state.open {
         return div().w(px(0.0)).h_full();
     }
@@ -1699,11 +1696,7 @@ pub fn render_side_panel(
                 ),
         );
 
-    let mut stack = div()
-        .flex()
-        .flex_col()
-        .flex_1()
-        .min_h(px(0.0));
+    let mut stack = div().flex().flex_col().flex_1().min_h(px(0.0));
 
     let primary = state.active_splits[0];
     stack = stack.child(

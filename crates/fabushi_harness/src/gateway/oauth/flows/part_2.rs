@@ -114,21 +114,35 @@ pub(super) async fn handle_loopback_callback(
         return (StatusCode::OK, Html(html));
     }
 
-    let Some(got_state) = params.get("state").map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+    let Some(got_state) = params
+        .get("state")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    else {
         return (
             StatusCode::BAD_REQUEST,
-            Html("<!doctype html><html><body><h3>Missing state parameter.</h3></body></html>".to_string()),
+            Html(
+                "<!doctype html><html><body><h3>Missing state parameter.</h3></body></html>"
+                    .to_string(),
+            ),
         );
     };
 
     if !constant_time_eq(got_state.as_bytes(), state.expected_state.as_bytes()) {
         return (
             StatusCode::BAD_REQUEST,
-            Html("<!doctype html><html><body><h3>OAuth state mismatch.</h3></body></html>".to_string()),
+            Html(
+                "<!doctype html><html><body><h3>OAuth state mismatch.</h3></body></html>"
+                    .to_string(),
+            ),
         );
     }
 
-    let outcome = if let Some(err) = params.get("error").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+    let outcome = if let Some(err) = params
+        .get("error")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
         PastedRedirectOutcome::ProviderError {
             error: err.to_string(),
             description: params
@@ -136,7 +150,11 @@ pub(super) async fn handle_loopback_callback(
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()),
         }
-    } else if let Some(code) = params.get("code").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+    } else if let Some(code) = params
+        .get("code")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
         PastedRedirectOutcome::Code(code.to_string())
     } else if let Some(tok) = params
         .get("access_token")
@@ -433,8 +451,10 @@ impl OAuthAttemptManager {
     }
 
     pub fn oauth_attempt_context(&self, attempt_id: &str) -> Option<OAuthAttemptContextSnapshot> {
-        self.oauth_attempts.read().get(attempt_id).map(|entry| {
-            OAuthAttemptContextSnapshot {
+        self.oauth_attempts
+            .read()
+            .get(attempt_id)
+            .map(|entry| OAuthAttemptContextSnapshot {
                 attempt_id: entry.public.attempt_id.clone(),
                 user_id: entry.user_id,
                 integration_id: entry.public.integration_id.clone(),
@@ -446,8 +466,7 @@ impl OAuthAttemptManager {
                 callback_client_id: entry.callback_client_id.clone(),
                 metadata: entry.metadata.clone(),
                 status: entry.to_status(),
-            }
-        })
+            })
     }
 
     /// Completes a pending OAuth attempt using a pasted redirect URL (`mode: Auto, paste: true`)
@@ -606,4 +625,3 @@ impl OAuthAttemptManager {
         Ok(entry.to_status())
     }
 }
-

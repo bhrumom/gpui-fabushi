@@ -1,4 +1,6 @@
-use crate::e2ee::keys::{ b64_decode_32, b64_decode_64, b64_decode_vec, b64_encode, random_32, E2eeError, };
+use crate::e2ee::keys::{
+    E2eeError, b64_decode_32, b64_decode_64, b64_decode_vec, b64_encode, random_32,
+};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
@@ -44,11 +46,14 @@ impl SenderKeyState {
         sender_device_id: String,
     ) -> Result<(Self, SenderKeyDistributionMessage), E2eeError> {
         let mut chain_id_bytes = [0u8; 4];
-        getrandom::getrandom(&mut chain_id_bytes).map_err(|e| E2eeError::InvalidKey(format!("CSPRNG failed: {e}")))?;
+        getrandom::getrandom(&mut chain_id_bytes)
+            .map_err(|e| E2eeError::InvalidKey(format!("CSPRNG failed: {e}")))?;
         let chain_id = u32::from_le_bytes(chain_id_bytes).max(1);
         let chain_key = random_32()?;
         let signing_sec = random_32()?;
-        let signing_pub = SigningKey::from_bytes(&signing_sec).verifying_key().to_bytes();
+        let signing_pub = SigningKey::from_bytes(&signing_sec)
+            .verifying_key()
+            .to_bytes();
 
         let state = Self {
             chat_id,
@@ -99,7 +104,10 @@ impl SenderKeyState {
         })
     }
 
-    pub fn encrypt_group_message(&mut self, plaintext: &[u8]) -> Result<GroupCiphertext, E2eeError> {
+    pub fn encrypt_group_message(
+        &mut self,
+        plaintext: &[u8],
+    ) -> Result<GroupCiphertext, E2eeError> {
         let signing_sec = self.signing_key_sec.ok_or_else(|| {
             E2eeError::InvalidKey("Cannot encrypt with peer's receive-only SenderKeyState".into())
         })?;
@@ -107,13 +115,28 @@ impl SenderKeyState {
         let (mk, next_ck) = derive_sender_message_key(&self.chain_key, iter)?;
 
         let nonce = group_nonce(iter);
-        let aad = build_group_aad(self.chat_id, self.chain_id, iter, self.sender_user_id, &self.sender_device_id);
+        let aad = build_group_aad(
+            self.chat_id,
+            self.chain_id,
+            iter,
+            self.sender_user_id,
+            &self.sender_device_id,
+        );
         let cipher = ChaCha20Poly1305::new(Key::from_slice(&mk));
-        let ciphertext = cipher.encrypt(Nonce::from_slice(&nonce), Payload { msg: plaintext, aad: &aad, })
+        let ciphertext = cipher
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: plaintext,
+                    aad: &aad,
+                },
+            )
             .map_err(|_| E2eeError::DecryptionFailed("Group AEAD encryption failed".into()))?;
 
         let sig_input = build_group_sig_input(self.chat_id, self.chain_id, iter, &ciphertext);
-        let signature = SigningKey::from_bytes(&signing_sec).sign(&sig_input).to_bytes();
+        let signature = SigningKey::from_bytes(&signing_sec)
+            .sign(&sig_input)
+            .to_bytes();
 
         self.chain_key = next_ck;
         self.iteration = iter.saturating_add(1);
@@ -137,16 +160,22 @@ impl SenderKeyState {
 
         let ciphertext = b64_decode_vec(&msg.ciphertext)?;
         if ciphertext.len() < 16 {
-            return Err(E2eeError::DecryptionFailed("Group ciphertext shorter than AEAD tag".into(),));
+            return Err(E2eeError::DecryptionFailed(
+                "Group ciphertext shorter than AEAD tag".into(),
+            ));
         }
         let sig_bytes = b64_decode_64(&msg.signature)?;
         let verifying = VerifyingKey::from_bytes(&self.signing_key_pub)
             .map_err(|e| E2eeError::InvalidKey(e.to_string()))?;
-        let sig_input = build_group_sig_input(msg.chat_id, msg.chain_id, msg.iteration, &ciphertext);
-        verifying.verify(&sig_input, &Signature::from_bytes(&sig_bytes))
+        let sig_input =
+            build_group_sig_input(msg.chat_id, msg.chain_id, msg.iteration, &ciphertext);
+        verifying
+            .verify(&sig_input, &Signature::from_bytes(&sig_bytes))
             .map_err(|e| E2eeError::SignatureVerificationFailed(e.to_string()))?;
 
-        if self.seen_iterations.contains(&msg.iteration) { return Err(E2eeError::ReplayDetected); }
+        if self.seen_iterations.contains(&msg.iteration) {
+            return Err(E2eeError::ReplayDetected);
+        }
 
         let mut staged = self.clone();
         let aad = build_group_aad(
@@ -161,7 +190,9 @@ impl SenderKeyState {
         let mk = if let Some(skipped_mk) = staged.skipped_keys.remove(&msg.iteration) {
             skipped_mk
         } else {
-            if msg.iteration < staged.iteration { return Err(E2eeError::ReplayDetected); }
+            if msg.iteration < staged.iteration {
+                return Err(E2eeError::ReplayDetected);
+            }
             if msg.iteration.saturating_sub(staged.iteration) > MAX_GROUP_SKIP {
                 return Err(E2eeError::OutOfOrderLimit);
             }
@@ -169,7 +200,9 @@ impl SenderKeyState {
                 let (skip_mk, next_ck) =
                     derive_sender_message_key(&staged.chain_key, staged.iteration)?;
                 if staged.skipped_order.len() >= MAX_GROUP_SKIPPED_STORAGE {
-                    if let Some(oldest) = staged.skipped_order.pop_front() { staged.skipped_keys.remove(&oldest); }
+                    if let Some(oldest) = staged.skipped_order.pop_front() {
+                        staged.skipped_keys.remove(&oldest);
+                    }
                 }
                 staged.skipped_keys.insert(staged.iteration, skip_mk);
                 staged.skipped_order.push_back(staged.iteration);
@@ -184,8 +217,17 @@ impl SenderKeyState {
         };
 
         let cipher = ChaCha20Poly1305::new(Key::from_slice(&mk));
-        let plaintext = cipher.decrypt(Nonce::from_slice(&nonce), Payload { msg: &ciphertext, aad: &aad, })
-            .map_err(|_| E2eeError::DecryptionFailed("Group AEAD tag verification failed".into()))?;
+        let plaintext = cipher
+            .decrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: &ciphertext,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| {
+                E2eeError::DecryptionFailed("Group AEAD tag verification failed".into())
+            })?;
 
         staged.seen_iterations.insert(msg.iteration);
         *self = staged;
@@ -193,7 +235,10 @@ impl SenderKeyState {
     }
 }
 
-fn derive_sender_message_key(ck: &[u8; 32], iteration: u32) -> Result<([u8; 32], [u8; 32]), E2eeError> {
+fn derive_sender_message_key(
+    ck: &[u8; 32],
+    iteration: u32,
+) -> Result<([u8; 32], [u8; 32]), E2eeError> {
     let mut mac_mk = <HmacSha256 as Mac>::new_from_slice(ck)
         .map_err(|_| E2eeError::InvalidKey("HMAC error".into()))?;
     mac_mk.update(b"msg");
@@ -234,7 +279,12 @@ fn build_group_aad(
     aad
 }
 
-fn build_group_sig_input(chat_id: i64, chain_id: u32, iteration: u32, ciphertext: &[u8]) -> Vec<u8> {
+fn build_group_sig_input(
+    chat_id: i64,
+    chain_id: u32,
+    iteration: u32,
+    ciphertext: &[u8],
+) -> Vec<u8> {
     let mut buf = Vec::with_capacity(SENDER_KEY_SIGN_DOMAIN.len() + 16 + ciphertext.len());
     buf.extend_from_slice(SENDER_KEY_SIGN_DOMAIN);
     buf.extend_from_slice(&chat_id.to_be_bytes());

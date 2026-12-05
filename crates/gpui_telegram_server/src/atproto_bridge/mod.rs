@@ -13,8 +13,8 @@ pub mod router;
 pub mod well_known;
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use atproto_core::lexicon::app_bsky::feed::PostRecord;
 use atproto_core::lexicon::com_atproto::repo::StrongRef;
@@ -81,13 +81,16 @@ impl AtprotoStack {
     ) -> Result<Self, String> {
         let cfgs = AtprotoBridgeConfigs::build(server_cfg, &db)?;
 
-        let pds = PdsService::new(cfgs.pds).map_err(|e| format!("Failed to initialize PdsService: {e}"))?;
-        let relay = RelayService::new(cfgs.relay).map_err(|e| format!("Failed to initialize RelayService: {e}"))?;
+        let pds = PdsService::new(cfgs.pds)
+            .map_err(|e| format!("Failed to initialize PdsService: {e}"))?;
+        let relay = RelayService::new(cfgs.relay)
+            .map_err(|e| format!("Failed to initialize RelayService: {e}"))?;
         let appview = AppViewService::new(cfgs.appview)
             .map_err(|e| format!("Failed to initialize AppViewService: {e}"))?;
         let feedgen = FeedGenService::new(cfgs.feedgen)
             .map_err(|e| format!("Failed to initialize FeedGenService: {e}"))?;
-        let ozone = OzoneService::new(cfgs.ozone).map_err(|e| format!("Failed to initialize OzoneService: {e}"))?;
+        let ozone = OzoneService::new(cfgs.ozone)
+            .map_err(|e| format!("Failed to initialize OzoneService: {e}"))?;
 
         // Zero-hop in-process wiring across AppView, Ozone, FeedGen, and PDS blobs
         appview.attach_ozone(ozone.clone());
@@ -103,14 +106,23 @@ impl AtprotoStack {
 
         // Live PDS session liveness & account revocation validator across AppView, Ozone, and FeedGen (P0-3)
         let pds_for_sessions = pds.clone();
-        let session_validator: bsky_appview::SessionValidator = Arc::new(
-            move |did: &Did, jti: Option<&str>, _scope: Option<&str>| {
+        let session_validator: bsky_appview::SessionValidator =
+            Arc::new(move |did: &Did, jti: Option<&str>, _scope: Option<&str>| {
                 let jti = jti.ok_or_else(|| "missing session jti claim".to_owned())?;
-                let sess = pds_for_sessions.store().get_session(jti)
-                    .map_err(|e| format!("session lookup failed: {e}"))?.ok_or_else(|| "unknown session".to_owned())?;
-                if sess.revoked { return Err("session has been revoked".to_owned()); }
-                if sess.did != *did { return Err("session subject mismatch".to_owned()); }
-                let acct = pds_for_sessions.store().get_account_by_did(did)
+                let sess = pds_for_sessions
+                    .store()
+                    .get_session(jti)
+                    .map_err(|e| format!("session lookup failed: {e}"))?
+                    .ok_or_else(|| "unknown session".to_owned())?;
+                if sess.revoked {
+                    return Err("session has been revoked".to_owned());
+                }
+                if sess.did != *did {
+                    return Err("session subject mismatch".to_owned());
+                }
+                let acct = pds_for_sessions
+                    .store()
+                    .get_account_by_did(did)
                     .map_err(|e| format!("account lookup failed: {e}"))?
                     .ok_or_else(|| "account no longer exists".to_owned())?;
                 if matches!(
@@ -120,10 +132,11 @@ impl AtprotoStack {
                             | atproto_core::lexicon::com_atproto::server::AccountStatus::Deleted
                             | atproto_core::lexicon::com_atproto::server::AccountStatus::Suspended
                     )
-                ) { return Err("account is takendown or suspended".to_owned()); }
+                ) {
+                    return Err("account is takendown or suspended".to_owned());
+                }
                 Ok(())
-            },
-        );
+            });
         appview.set_session_validator(Arc::clone(&session_validator));
         ozone.set_session_validator(Arc::clone(&session_validator));
         feedgen.set_session_validator(session_validator);
@@ -133,15 +146,22 @@ impl AtprotoStack {
         let labeler_did = cfgs.service_did.clone();
         let label_vk = ozone.config().label_signing_key.verifying_key();
         feedgen.set_creation_approval_verifier(Arc::new(move |creation_uri: &str| {
-            let Ok(active) = ozone_for_creations
-                .query_active_labels(&[creation_uri.to_owned()], std::slice::from_ref(&labeler_did))
-            else { return false; };
+            let Ok(active) = ozone_for_creations.query_active_labels(
+                &[creation_uri.to_owned()],
+                std::slice::from_ref(&labeler_did),
+            ) else {
+                return false;
+            };
             active.into_iter().any(|lbl| {
                 if lbl.val != "creation-approved"
                     || lbl.src != labeler_did
                     || lbl.neg.unwrap_or(false)
-                { return false; }
-                let Some(sig) = lbl.sig else { return false; };
+                {
+                    return false;
+                }
+                let Some(sig) = lbl.sig else {
+                    return false;
+                };
                 let signed = atproto_core::label::SignedLabel {
                     label: atproto_core::label::UnsignedLabel {
                         ver: lbl.ver.unwrap_or(atproto_core::label::LABEL_VERSION_V1),
@@ -162,7 +182,11 @@ impl AtprotoStack {
         // Shared account #atproto verifying-key resolver backed by local PDS (revokes takendown/suspended/deleted accounts)
         let pds_for_keys = pds.clone();
         let key_resolver: bsky_appview::VerifyingKeyResolver = Arc::new(move |did: &Did| {
-            let acct = pds_for_keys.store().get_account_by_did(did).ok().flatten()?;
+            let acct = pds_for_keys
+                .store()
+                .get_account_by_did(did)
+                .ok()
+                .flatten()?;
             if matches!(
                 acct.status,
                 Some(
@@ -170,7 +194,9 @@ impl AtprotoStack {
                         | atproto_core::lexicon::com_atproto::server::AccountStatus::Deleted
                         | atproto_core::lexicon::com_atproto::server::AccountStatus::Suspended
                 )
-            ) { return None; }
+            ) {
+                return None;
+            }
             atproto_core::crypto::VerifyingKey::from_multikey(&acct.signing_key_multikey).ok()
         });
         appview.set_auth_resolver(Arc::clone(&key_resolver));
@@ -183,7 +209,10 @@ impl AtprotoStack {
         let sm_for_hook = Arc::clone(&session_manager);
         let bearer_hook: bsky_appview::BearerAuthHook = Arc::new(move |raw_token: &str| {
             let uid = verify_legacy_human_session(&ss_for_hook, &sm_for_hook, raw_token)?;
-            let row = db_for_hook.get_atproto_actor_link_by_user_id(uid.0 as i64).ok().flatten()?;
+            let row = db_for_hook
+                .get_atproto_actor_link_by_user_id(uid.0 as i64)
+                .ok()
+                .flatten()?;
             Did::parse(&row.did).ok()
         });
         appview.set_bearer_hook(Arc::clone(&bearer_hook));
@@ -191,7 +220,11 @@ impl AtprotoStack {
 
         let initial_js_id = relay.store().latest_jetstream_id().unwrap_or(0);
         let initial_pds_seq = if initial_js_id > 0 {
-            pds.store().sequencer_bounds().ok().and_then(|(_, max)| max).unwrap_or(0)
+            pds.store()
+                .sequencer_bounds()
+                .ok()
+                .and_then(|(_, max)| max)
+                .unwrap_or(0)
         } else {
             0
         };
@@ -221,15 +254,27 @@ impl AtprotoStack {
         let fused_doc = stack.did_document(&cfgs.public_url);
         let service_vk = stack.appview.config().signing_key.verifying_key();
         stack.relay.register_did_document(fused_doc.clone());
-        stack.relay.register_in_process_pds_host(&stack.pds_hostname);
-        stack.relay.register_in_process_pds_host(&stack.relay_origin_host);
-        stack.relay.register_in_process_pds_host(&format!("{}:{}", stack.pds_hostname, server_cfg.port));
+        stack
+            .relay
+            .register_in_process_pds_host(&stack.pds_hostname);
+        stack
+            .relay
+            .register_in_process_pds_host(&stack.relay_origin_host);
+        stack
+            .relay
+            .register_in_process_pds_host(&format!("{}:{}", stack.pds_hostname, server_cfg.port));
         stack.appview.register_did_document(fused_doc.clone());
         stack.feedgen.register_did_document(fused_doc.clone());
         stack.ozone.register_did_document(fused_doc);
-        stack.appview.register_verifying_key(stack.service_did.clone(), service_vk.clone());
-        stack.feedgen.register_verifying_key(stack.service_did.clone(), service_vk.clone());
-        stack.ozone.register_verifying_key(stack.service_did.clone(), service_vk);
+        stack
+            .appview
+            .register_verifying_key(stack.service_did.clone(), service_vk.clone());
+        stack
+            .feedgen
+            .register_verifying_key(stack.service_did.clone(), service_vk.clone());
+        stack
+            .ozone
+            .register_verifying_key(stack.service_did.clone(), service_vk);
 
         Ok(stack)
     }
@@ -239,8 +284,18 @@ impl AtprotoStack {
     /// `#atproto_labeler`) anchored at `public_base`.
     pub fn did_document(&self, public_base: &str) -> DidDocument {
         let endpoint = public_base.trim_end_matches('/').to_owned();
-        let atproto_mk = self.appview.config().signing_key.verifying_key().to_multikey();
-        let label_mk = self.ozone.config().label_signing_key.verifying_key().to_multikey();
+        let atproto_mk = self
+            .appview
+            .config()
+            .signing_key
+            .verifying_key()
+            .to_multikey();
+        let label_mk = self
+            .ozone
+            .config()
+            .label_signing_key
+            .verifying_key()
+            .to_multikey();
         DidDocument {
             context: vec![
                 "https://www.w3.org/ns/did/v1".to_owned(),
@@ -303,24 +358,34 @@ impl AtprotoStack {
     /// Registers an account DID document with Relay for Sync 1.1 commit verification.
     /// AppView, FeedGen, and Ozone resolve local account keys live via `key_resolver` so
     /// account takedown/suspension revokes ES256K service-auth JWTs immediately.
-    pub fn register_account_did_doc(&self, doc: DidDocument) { self.relay.register_did_document(doc); }
+    pub fn register_account_did_doc(&self, doc: DidDocument) {
+        self.relay.register_did_document(doc);
+    }
 
     /// Marks an AT-URI as originated by legacy write-through so the Jetstream bot runner
     /// does not duplicate reactive wakes already handled by `bot_dispatch`.
     pub fn mark_legacy_origin_uri(&self, uri: &str) {
         let mut guard = self.legacy_origin_uris.write();
-        if guard.len() >= 4096 { guard.clear(); }
+        if guard.len() >= 4096 {
+            guard.clear();
+        }
         guard.insert(uri.to_owned());
     }
 
     /// Returns `true` if `uri` was written via legacy REST/BotAPI/Hermes write-through.
-    pub fn is_legacy_origin_uri(&self, uri: &str) -> bool { self.legacy_origin_uris.read().contains(uri) }
+    pub fn is_legacy_origin_uri(&self, uri: &str) -> bool {
+        self.legacy_origin_uris.read().contains(uri)
+    }
 
     /// Atomically claims one-time initialization for the Jetstream AI Bot runner.
-    pub fn try_start_bot_runner(&self) -> bool { !self.bot_runner_started.swap(true, Ordering::AcqRel) }
+    pub fn try_start_bot_runner(&self) -> bool {
+        !self.bot_runner_started.swap(true, Ordering::AcqRel)
+    }
 
     /// Atomically claims one-time registration for the ATProto -> Legacy projector.
-    pub fn try_register_legacy_projector(&self) -> bool { !self.projector_registered.swap(true, Ordering::AcqRel) }
+    pub fn try_register_legacy_projector(&self) -> bool {
+        !self.projector_registered.swap(true, Ordering::AcqRel)
+    }
 
     /// Deterministically drains all newly sequenced local PDS events through Relay (Sync 1.1
     /// verification + global firehose + Jetstream persistence), then fans every resulting
@@ -336,7 +401,10 @@ impl AtprotoStack {
             let rows = match self.pds.store().load_sequencer_events_after(*last_seq, 500) {
                 Ok(rows) if !rows.is_empty() => rows,
                 Ok(_) => break,
-                Err(err) => { tracing::warn!(error = %err, "ATProto PDS sequencer load failed"); break; }
+                Err(err) => {
+                    tracing::warn!(error = %err, "ATProto PDS sequencer load failed");
+                    break;
+                }
             };
             let batch_len = rows.len();
 
@@ -344,9 +412,13 @@ impl AtprotoStack {
                 match decode_firehose_frame(&row.payload_cbor) {
                     Ok(FirehoseFrame::Message(msg)) => {
                         let did_doc = self.pds.get_did_document(&row.did).ok().flatten();
-                        if let Some(ref doc) = did_doc { self.relay.register_did_document(doc.clone()); }
-                        if let Err(err) = self.relay
-                            .ingest_local_event(&self.relay_origin_host, &msg, did_doc.as_ref()).await
+                        if let Some(ref doc) = did_doc {
+                            self.relay.register_did_document(doc.clone());
+                        }
+                        if let Err(err) = self
+                            .relay
+                            .ingest_local_event(&self.relay_origin_host, &msg, did_doc.as_ref())
+                            .await
                         {
                             tracing::warn!(
                                 seq = row.seq,
@@ -371,17 +443,25 @@ impl AtprotoStack {
                 *last_seq = row.seq;
             }
 
-            if batch_len < 500 { break; }
+            if batch_len < 500 {
+                break;
+            }
         }
 
         let mut processed = 0usize;
         loop {
             let after_id = *self.last_ingested_jetstream_id.lock();
-            let js_rows = match self.relay.store().load_jetstream_events_from(0, after_id, 500)
+            let js_rows = match self
+                .relay
+                .store()
+                .load_jetstream_events_from(0, after_id, 500)
             {
                 Ok(rows) if !rows.is_empty() => rows,
                 Ok(_) => break,
-                Err(err) => { tracing::warn!(error = %err, "ATProto Relay Jetstream load failed"); break; }
+                Err(err) => {
+                    tracing::warn!(error = %err, "ATProto Relay Jetstream load failed");
+                    break;
+                }
             };
             let batch_len = js_rows.len();
             let mut max_id = after_id;
@@ -389,7 +469,9 @@ impl AtprotoStack {
                 self.projector_callbacks.read().clone();
 
             for js_row in js_rows {
-                if js_row.id > max_id { max_id = js_row.id; }
+                if js_row.id > max_id {
+                    max_id = js_row.id;
+                }
                 let js_ev: JetstreamEvent = match serde_json::from_str(&js_row.payload_json) {
                     Ok(ev) => ev,
                     Err(err) => {
@@ -414,31 +496,47 @@ impl AtprotoStack {
 
                 self.run_automod_hook(&js_ev);
 
-                for cb in &callbacks { cb(&js_ev); }
+                for cb in &callbacks {
+                    cb(&js_ev);
+                }
                 processed += 1;
             }
 
             *self.last_ingested_jetstream_id.lock() = max_id;
 
-            if batch_len < 500 { break; }
+            if batch_len < 500 {
+                break;
+            }
         }
 
         processed
     }
 
     fn run_automod_hook(&self, js_ev: &JetstreamEvent) {
-        if js_ev.kind != JetstreamEventKind::Commit { return; }
-        let Some(ref commit) = js_ev.commit else { return; };
-        if !matches!(commit.operation.as_str(), "create" | "update") { return; }
+        if js_ev.kind != JetstreamEventKind::Commit {
+            return;
+        }
+        let Some(ref commit) = js_ev.commit else {
+            return;
+        };
+        if !matches!(commit.operation.as_str(), "create" | "update") {
+            return;
+        }
         let col = commit.collection.as_str();
-        if col != PostRecord::COLLECTION && col != CREATION_ITEM_COLLECTION { return; }
-        let Some(ref record_json) = commit.record else { return; };
+        if col != PostRecord::COLLECTION && col != CREATION_ITEM_COLLECTION {
+            return;
+        }
+        let Some(ref record_json) = commit.record else {
+            return;
+        };
 
         let text = extract_automod_text(col, record_json);
         let uri_str = format!("at://{}/{}/{}", js_ev.did, col, commit.rkey);
         let subject = match (AtUri::parse(&uri_str), commit.cid) {
             (Ok(uri), Some(cid)) => OzoneSubject::StrongRef(StrongRef { uri, cid }),
-            _ => OzoneSubject::RepoRef { did: js_ev.did.clone(), },
+            _ => OzoneSubject::RepoRef {
+                did: js_ev.did.clone(),
+            },
         };
 
         let input = AutoModInput {
@@ -457,13 +555,19 @@ impl AtprotoStack {
 
 fn extract_automod_text(collection: &str, record: &serde_json::Value) -> String {
     if collection == PostRecord::COLLECTION {
-        return record.get("text").and_then(|v| v.as_str()).unwrap_or_default().to_owned();
+        return record
+            .get("text")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_owned();
     }
     let mut parts = Vec::new();
     for key in ["title", "summary", "contentMarkdown", "description", "text"] {
         if let Some(s) = record.get(key).and_then(|v| v.as_str())
             && !s.trim().is_empty()
-        { parts.push(s.trim()); }
+        {
+            parts.push(s.trim());
+        }
     }
     parts.join("\n")
 }

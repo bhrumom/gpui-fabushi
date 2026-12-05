@@ -747,12 +747,447 @@ impl CefEngineSurface {
         status: EngineStatus,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-    let _ = cx;
-    let pal = self.palette;
-    div().id("browser-engine-status").flex_1().size_full().p(px(24.0)).flex().items_center().justify_center()
-        .child(div().text_size(px(13.5)).text_color(rgb(pal.text_secondary)).child(format!("Browser engine: {status:?}")))
-        .into_any_element()
-}
+        let ob = self.palette.openbot_palette();
+        let is_zh = self.language_id.starts_with("zh");
+        let external_url = self.external_url_for_tab();
+
+        let make_external_btn = |url_opt: Option<String>| -> Option<Stateful<Div>> {
+            let url = url_opt?;
+            Some(
+                div()
+                    .id("browser-open-external-btn")
+                    .h(px(30.0))
+                    .px(px(14.0))
+                    .rounded(px(6.0))
+                    .bg(ob.bg_control())
+                    .border_1()
+                    .border_color(ob.border_strong_hairline())
+                    .hover(|s| s.bg(ob.bg_control_hover()))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.0))
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        let _ = open_external_url_in_system_browser(&url);
+                        cx.stop_propagation();
+                    })
+                    .child(openbot_browser_icon(
+                        OpenBotBrowserIcon::ExternalLink,
+                        13.0,
+                        ob.text_secondary(),
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ob.text_primary())
+                            .child(if is_zh {
+                                "在系统浏览器中打开"
+                            } else {
+                                "Open in system browser"
+                            }),
+                    ),
+            )
+        };
+
+        let render_progress =
+            |label: String, bytes: Option<(u64, Option<u64>)>, frac: f32, ext: Option<Stateful<Div>>| {
+                let bar_w = 240.0_f32;
+                let fill_w = (bar_w * frac.clamp(0.03, 1.0)).max(6.0);
+                let mb_text = bytes.map(|(downloaded, total)| {
+                    let done_mb = (downloaded as f64 / 1_000_000.0).floor() as u64;
+                    match total.filter(|&t| t > 0) {
+                        Some(tot) => {
+                            let tot_mb = ((tot as f64 / 1_000_000.0).round() as u64).max(1);
+                            format!("{done_mb} / {tot_mb} MB")
+                        }
+                        None => format!("{done_mb} MB"),
+                    }
+                });
+                div()
+                    .id("browser-installing")
+                    .flex_1()
+                    .size_full()
+                    .bg(ob.bg_canvas())
+                    .p(px(28.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .w(px(bar_w))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .text_size(px(12.0))
+                                    .text_color(ob.text_secondary())
+                                    .child(label),
+                            )
+                            .when_some(mb_text, |row, txt| {
+                                row.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(ob.text_primary())
+                                        .child(txt),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("browser-dl-track")
+                            .w(px(bar_w))
+                            .h(px(5.0))
+                            .rounded(px(2.5))
+                            .overflow_hidden()
+                            .bg(ob.bg_control_hover())
+                            .child(
+                                div()
+                                    .id("browser-dl-fill")
+                                    .w(px(fill_w))
+                                    .h(px(5.0))
+                                    .rounded(px(2.5))
+                                    .bg(ob.accent()),
+                            ),
+                    )
+                    .when_some(ext, |col, btn| col.child(div().mt(px(6.0)).child(btn)))
+                    .into_any_element()
+            };
+
+        let make_settings_btn = |id: &'static str, cx: &mut Context<Self>| -> Stateful<Div> {
+            div()
+                .id(id)
+                .h(px(30.0))
+                .px(px(14.0))
+                .rounded(px(6.0))
+                .bg(ob.bg_control())
+                .border_1()
+                .border_color(ob.border_strong_hairline())
+                .hover(|s| s.bg(ob.bg_control_hover()))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|_, _, _, cx| {
+                        cx.emit(CefEngineSurfaceEvent::OpenBrowserSettings);
+                        cx.stop_propagation();
+                    }),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ob.text_primary())
+                        .child(if is_zh {
+                            "浏览器设置"
+                        } else {
+                            "Browser settings"
+                        }),
+                )
+        };
+
+        match status {
+            EngineStatus::NotInstalled => {
+                let ext = make_external_btn(external_url);
+                let settings_btn = make_settings_btn("browser-not-installed-settings-btn", cx);
+                let host = Arc::clone(&self.host);
+                let tokio_handle = self.tokio_handle.clone();
+                let dl_btn = div()
+                    .id("browser-download-btn")
+                    .h(px(30.0))
+                    .px(px(14.0))
+                    .rounded(px(6.0))
+                    .bg(ob.accent())
+                    .hover(|s| s.bg(ob.accent_hover()))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.0))
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        let handle = resolve_browser_tokio_handle(tokio_handle.as_ref());
+                        host.start_install(&handle);
+                        cx.stop_propagation();
+                    })
+                    .child(openbot_browser_icon(
+                        OpenBotBrowserIcon::Download,
+                        13.5,
+                        rgb(0xffffff),
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(0xffffff))
+                            .child(if is_zh { "下载浏览器引擎" } else { "Download" }),
+                    );
+
+                div()
+                    .id("browser-download-prompt")
+                    .flex_1()
+                    .size_full()
+                    .bg(ob.bg_canvas())
+                    .p(px(28.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(14.0))
+                    .child(openbot_browser_icon(
+                        OpenBotBrowserIcon::Globe2,
+                        24.0,
+                        ob.text_muted(),
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ob.text_primary())
+                            .child(if is_zh {
+                                format!("需要下载内置 Chromium 引擎（约 {ENGINE_DOWNLOAD_MB} MB）")
+                            } else {
+                                format!(
+                                    "Requires the built-in browser engine (~{ENGINE_DOWNLOAD_MB} MB)"
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(360.0))
+                            .text_size(px(12.0))
+                            .text_color(ob.text_secondary())
+                            .text_center()
+                            .child(if is_zh {
+                                "基于独立 CEF 156 进程渲染，支持完整网页、设备模拟、页内查找和 AI 协作。"
+                            } else {
+                                "Out-of-process CEF 156 engine with full web rendering, device emulation, find in page, and agent collaboration."
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(8.0))
+                            .child(dl_btn)
+                            .when_some(ext, |row, btn| row.child(btn))
+                            .child(settings_btn),
+                    )
+                    .into_any_element()
+            }
+            EngineStatus::Downloading {
+                downloaded_bytes,
+                total_bytes,
+            } => {
+                let frac = total_bytes
+                    .filter(|&t| t > 0)
+                    .map_or(0.25, |t| (downloaded_bytes as f32 / t as f32).clamp(0.03, 1.0));
+                render_progress(
+                    if is_zh {
+                        "正在下载浏览器引擎…".to_string()
+                    } else {
+                        "Downloading browser engine…".to_string()
+                    },
+                    Some((downloaded_bytes, total_bytes)),
+                    frac,
+                    make_external_btn(external_url),
+                )
+            }
+            EngineStatus::Verifying => render_progress(
+                if is_zh {
+                    "正在校验并解压浏览器引擎…".to_string()
+                } else {
+                    "Verifying browser engine…".to_string()
+                },
+                None,
+                1.0,
+                make_external_btn(external_url),
+            ),
+            EngineStatus::Connecting => render_progress(
+                if is_zh {
+                    "正在启动内置浏览器引擎…".to_string()
+                } else {
+                    "Starting built-in browser engine…".to_string()
+                },
+                None,
+                0.65,
+                make_external_btn(external_url),
+            ),
+            EngineStatus::Paused(reason) => render_progress(
+                reason.describe(is_zh).to_string(),
+                None,
+                0.25,
+                make_external_btn(external_url),
+            ),
+            EngineStatus::Failed(failure) => {
+                let ext = make_external_btn(external_url);
+                let settings_btn = make_settings_btn("browser-failed-settings-btn", cx);
+                let retry_btn = failure.fault.retryable().then(|| {
+                    let host = Arc::clone(&self.host);
+                    let tokio_handle = self.tokio_handle.clone();
+                    div()
+                        .id("browser-retry-btn")
+                        .h(px(30.0))
+                        .px(px(14.0))
+                        .rounded(px(6.0))
+                        .bg(ob.accent())
+                        .hover(|s| s.bg(ob.accent_hover()))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            let handle = resolve_browser_tokio_handle(tokio_handle.as_ref());
+                            host.start_install(&handle);
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(0xffffff))
+                                .child(if is_zh { "重试" } else { "Retry" }),
+                        )
+                });
+                let repair_btn = {
+                    let host = Arc::clone(&self.host);
+                    let tokio_handle = self.tokio_handle.clone();
+                    div()
+                        .id("browser-repair-btn")
+                        .h(px(30.0))
+                        .px(px(14.0))
+                        .rounded(px(6.0))
+                        .bg(ob.bg_control())
+                        .border_1()
+                        .border_color(ob.border_strong_hairline())
+                        .hover(|s| s.bg(ob.bg_control_hover()))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            let handle = resolve_browser_tokio_handle(tokio_handle.as_ref());
+                            host.reinstall_engine(&handle);
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ob.text_primary())
+                                .child(if is_zh {
+                                    "修复并重装"
+                                } else {
+                                    "Repair engine"
+                                }),
+                        )
+                };
+                let desc = failure.fault.describe(is_zh);
+                let detail = failure.detail.clone();
+                div()
+                    .id("browser-download-failed")
+                    .flex_1()
+                    .size_full()
+                    .bg(ob.bg_canvas())
+                    .p(px(28.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(12.0))
+                    .child(openbot_browser_icon(
+                        OpenBotBrowserIcon::TriangleAlert,
+                        22.0,
+                        ob.warning(),
+                    ))
+                    .child(
+                        div()
+                            .max_w(px(420.0))
+                            .text_size(px(12.5))
+                            .text_color(ob.text_secondary())
+                            .text_center()
+                            .child(desc),
+                    )
+                    .when_some(detail, |col, err_tail| {
+                        col.child(
+                            div()
+                                .max_w(px(480.0))
+                                .px(px(10.0))
+                                .py(px(7.0))
+                                .rounded(px(6.0))
+                                .bg(ob.bg_surface())
+                                .border_1()
+                                .border_color(ob.border_hairline())
+                                .text_size(px(11.0))
+                                .text_color(ob.text_muted())
+                                .child(err_tail),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(8.0))
+                            .when_some(retry_btn, |row, btn| row.child(btn))
+                            .child(repair_btn)
+                            .when_some(ext, |row, btn| row.child(btn))
+                            .child(settings_btn),
+                    )
+                    .into_any_element()
+            }
+            EngineStatus::Unsupported => {
+                let ext = make_external_btn(external_url);
+                div()
+                    .id("browser-unsupported")
+                    .flex_1()
+                    .size_full()
+                    .bg(ob.bg_canvas())
+                    .p(px(28.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(10.0))
+                    .child(openbot_browser_icon(
+                        OpenBotBrowserIcon::Globe2,
+                        22.0,
+                        ob.text_muted(),
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ob.text_primary())
+                            .child(if is_zh {
+                                "当前平台暂不支持内置浏览器引擎"
+                            } else {
+                                "Built-in browser unavailable on this platform"
+                            }),
+                    )
+                    .when_some(ext, |col, btn| col.child(div().mt(px(4.0)).child(btn)))
+                    .into_any_element()
+            }
+            _ => {
+                let _ = cx;
+                div().flex_1().size_full().bg(ob.bg_canvas()).into_any_element()
+            }
+        }
+    }
 
     fn render_unsupported_video_bar(
         &self,
@@ -761,12 +1196,245 @@ impl CefEngineSurface {
         is_zh: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-    let _ = (info, tab_url, cx);
-    let pal = self.palette;
-    div().id("browser-unsupported-video-bar").w_full().px(px(12.0)).py(px(6.0)).bg(rgb(pal.card_bg))
-        .child(div().text_size(px(12.0)).text_color(rgb(pal.text_secondary)).child(if is_zh { "视频格式暂不支持内嵌播放" } else { "Unsupported video codec" }))
-        .into_any_element()
-}
+        let ob = self.palette.openbot_palette();
+        let tab_id = self.tab_id;
+        let has_src = !info.src.trim().is_empty();
+        let src_play = info.src.clone();
+        let src_dl = info.src.clone();
+        let fname_play = if info.filename.trim().is_empty() {
+            "video.mp4".to_string()
+        } else {
+            info.filename.clone()
+        };
+        let fname_dl = fname_play.clone();
+        let open_url = if !info.page_url.trim().is_empty() {
+            info.page_url.clone()
+        } else {
+            tab_url.to_string()
+        };
+        let open_url_ext = open_url.clone();
+        let has_open_url = open_url.starts_with("http://") || open_url.starts_with("https://");
+        let host_dismiss = Arc::clone(&self.host);
+
+        let mut actions = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+            .flex_shrink_0();
+
+        if has_src {
+            actions = actions
+                .child(
+                    div()
+                        .id("browser-cef-video-play-btn")
+                        .h(px(26.0))
+                        .px(px(10.0))
+                        .rounded(px(6.0))
+                        .bg(ob.accent())
+                        .hover(|s| s.bg(ob.accent_hover()))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(0xffffff))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.dismissed_download_banner = None;
+                                this.host.start_video_download(
+                                    tab_id,
+                                    src_play.clone(),
+                                    Some(fname_play.clone()),
+                                    true,
+                                );
+                                cx.notify();
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(if is_zh { "▶ 下载并播放" } else { "▶ Play video" }),
+                )
+                .child(
+                    div()
+                        .id("browser-cef-video-download-btn")
+                        .h(px(26.0))
+                        .px(px(9.0))
+                        .rounded(px(6.0))
+                        .bg(ob.bg_control())
+                        .border_1()
+                        .border_color(ob.border_hairline())
+                        .hover(|s| s.bg(ob.bg_control_hover()))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .text_size(px(11.5))
+                        .text_color(ob.text_primary())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.dismissed_download_banner = None;
+                                this.host.start_video_download(
+                                    tab_id,
+                                    src_dl.clone(),
+                                    Some(fname_dl.clone()),
+                                    false,
+                                );
+                                cx.notify();
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(openbot_browser_icon(
+                            OpenBotBrowserIcon::Download,
+                            12.0,
+                            ob.text_secondary(),
+                        ))
+                        .child(if is_zh { "下载" } else { "Download" }),
+                );
+        }
+
+        #[cfg(target_os = "macos")]
+        if has_open_url {
+            let wk_url = open_url.clone();
+            actions = actions.child(
+                div()
+                    .id("browser-cef-video-wkwebview-btn")
+                    .h(px(26.0))
+                    .px(px(9.0))
+                    .rounded(px(6.0))
+                    .bg(ob.bg_control())
+                    .border_1()
+                    .border_color(ob.border_hairline())
+                    .hover(|s| s.bg(ob.bg_control_hover()))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .text_size(px(11.5))
+                    .text_color(ob.text_primary())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |_, _, _, cx| {
+                            cx.emit(CefEngineSurfaceEvent::SwitchToNativeWkWebView {
+                                url: wk_url.clone(),
+                            });
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(if is_zh { "原生引擎播放" } else { "Native WebKit" }),
+            );
+        }
+
+        if has_open_url {
+            actions = actions.child(
+                div()
+                    .id("browser-cef-video-external-btn")
+                    .h(px(26.0))
+                    .px(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(ob.bg_control())
+                    .border_1()
+                    .border_color(ob.border_hairline())
+                    .hover(|s| s.bg(ob.bg_control_hover()))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .text_size(px(11.5))
+                    .text_color(ob.text_secondary())
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        let _ = open_external_url_in_system_browser(&open_url_ext);
+                        cx.stop_propagation();
+                    })
+                    .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(openbot_browser_icon(
+                        OpenBotBrowserIcon::ExternalLink,
+                        11.5,
+                        ob.text_secondary(),
+                    ))
+                    .child(if is_zh { "系统浏览器" } else { "External" }),
+            );
+        }
+
+        actions = actions.child(
+            div()
+                .id("browser-cef-video-dismiss-btn")
+                .w(px(24.0))
+                .h(px(24.0))
+                .rounded(px(5.0))
+                .hover(|s| s.bg(ob.bg_control_hover()))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    host_dismiss.dismiss_unsupported_video(tab_id);
+                    cx.stop_propagation();
+                })
+                .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(openbot_browser_icon(
+                    OpenBotBrowserIcon::CloseX,
+                    11.5,
+                    ob.text_muted(),
+                )),
+        );
+
+        div()
+            .id("browser-cef-unsupported-video-bar")
+            .w_full()
+            .px(px(11.0))
+            .py(px(8.0))
+            .rounded(px(8.0))
+            .bg(ob.bg_surface())
+            .border_1()
+            .border_color(ob.accent())
+            .shadow_md()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(150.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ob.text_primary())
+                            .truncate()
+                            .child(if is_zh {
+                                "检测到无法在内置引擎直接播放的 MP4/H.264 视频"
+                            } else {
+                                "MP4/H.264 video requires external or native playback"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(ob.text_secondary())
+                            .truncate()
+                            .child(if is_zh {
+                                format!("点击“下载并播放”会自动保存 {} 并用系统播放器打开", info.filename)
+                            } else {
+                                format!("Saves {} to Downloads and opens in your native video player", info.filename)
+                            }),
+                    ),
+            )
+            .child(actions)
+            .into_any_element()
+    }
 
     fn render_passkey_refused_bar(
         &self,
@@ -1181,12 +1849,271 @@ impl CefEngineSurface {
         is_zh: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-    let _ = (dl, cx);
-    let pal = self.palette;
-    div().id("browser-download-status-bar").w_full().px(px(12.0)).py(px(6.0)).bg(rgb(pal.card_bg))
-        .child(div().text_size(px(12.0)).text_color(rgb(pal.text_secondary)).child(if is_zh { "文件下载状态" } else { "Download status" }))
-        .into_any_element()
-}
+        let ob = self.palette.openbot_palette();
+        let fallback_dir = self.host.downloads_dir();
+        let dir_display = format_download_dir_display(&dl.path, &fallback_dir);
+        let dismiss_key = (dl.id.clone(), dl.state);
+
+        let border_color = match dl.state {
+            DownloadState::Pending => ob.accent(),
+            DownloadState::Completed => ob.success(),
+            DownloadState::Failed => ob.warning(),
+        };
+
+        let leading_icon = match dl.state {
+            DownloadState::Pending => {
+                openbot_browser_icon(OpenBotBrowserIcon::Download, 14.5, ob.accent())
+            }
+            DownloadState::Completed => {
+                openbot_browser_icon(OpenBotBrowserIcon::Check, 14.5, ob.success())
+            }
+            DownloadState::Failed => {
+                openbot_browser_icon(OpenBotBrowserIcon::TriangleAlert, 14.5, ob.warning())
+            }
+        };
+
+        let headline = match dl.state {
+            DownloadState::Pending => {
+                let progress_str = match dl.total_bytes.filter(|&t| t > 0) {
+                    Some(tot) => format!(
+                        "{} / {}",
+                        format_download_bytes(dl.bytes),
+                        format_download_bytes(tot)
+                    ),
+                    None if dl.bytes > 0 => format_download_bytes(dl.bytes),
+                    None => String::new(),
+                };
+                if is_zh {
+                    if progress_str.is_empty() {
+                        format!("正在下载 {}", dl.name)
+                    } else {
+                        format!("正在下载 {} ({progress_str})", dl.name)
+                    }
+                } else if progress_str.is_empty() {
+                    format!("Downloading {}", dl.name)
+                } else {
+                    format!("Downloading {} ({progress_str})", dl.name)
+                }
+            }
+            DownloadState::Completed => {
+                let sz = format_download_bytes(dl.bytes);
+                if is_zh {
+                    format!("已下载 {} ({sz})", dl.name)
+                } else {
+                    format!("Downloaded {} ({sz})", dl.name)
+                }
+            }
+            DownloadState::Failed => {
+                let reason = format_download_error_text(dl.error.as_deref(), is_zh);
+                if is_zh {
+                    format!("{} · {reason}", dl.name)
+                } else {
+                    format!("{} — {reason}", dl.name)
+                }
+            }
+        };
+
+        let subline = match dl.state {
+            DownloadState::Pending => if is_zh {
+                format!("保存位置：{dir_display}")
+            } else {
+                format!("Saving to {dir_display}")
+            },
+            DownloadState::Completed => if is_zh {
+                format!("位置：{dir_display}/{}", dl.name)
+            } else {
+                format!("Saved in {dir_display}/{}", dl.name)
+            },
+            DownloadState::Failed => if is_zh {
+                format!("目标目录：{dir_display}")
+            } else {
+                format!("Target folder: {dir_display}")
+            },
+        };
+
+        let mut actions = div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .flex_shrink_0();
+
+        if dl.state == DownloadState::Completed && !dl.path.trim().is_empty() {
+            let open_path = std::path::PathBuf::from(&dl.path);
+            let reveal_path = open_path.clone();
+            let reveal_label = if cfg!(target_os = "macos") {
+                if is_zh { "在访达中显示" } else { "Show in Finder" }
+            } else if cfg!(target_os = "windows") {
+                if is_zh { "打开所在位置" } else { "Show in Explorer" }
+            } else if is_zh {
+                "打开文件夹"
+            } else {
+                "Show in folder"
+            };
+            actions = actions
+                .child(
+                    div()
+                        .id("browser-cef-dl-open-btn")
+                        .h(px(26.0))
+                        .px(px(10.0))
+                        .rounded(px(6.0))
+                        .bg(ob.accent())
+                        .hover(|s| s.bg(ob.accent_hover()))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(0xffffff))
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            open_path_with_os(&open_path, false);
+                            cx.stop_propagation();
+                        })
+                        .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(if is_zh { "打开" } else { "Open" }),
+                )
+                .child(
+                    div()
+                        .id("browser-cef-dl-reveal-btn")
+                        .h(px(26.0))
+                        .px(px(9.0))
+                        .rounded(px(6.0))
+                        .bg(ob.bg_control())
+                        .border_1()
+                        .border_color(ob.border_hairline())
+                        .hover(|s| s.bg(ob.bg_control_hover()))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .text_size(px(11.5))
+                        .text_color(ob.text_primary())
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            open_path_with_os(&reveal_path, true);
+                            cx.stop_propagation();
+                        })
+                        .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(openbot_browser_icon(
+                            OpenBotBrowserIcon::Folder,
+                            12.0,
+                            ob.text_secondary(),
+                        ))
+                        .child(reveal_label),
+                );
+        }
+
+        actions = actions.child(
+            div()
+                .id("browser-cef-dl-dismiss-btn")
+                .w(px(24.0))
+                .h(px(24.0))
+                .rounded(px(5.0))
+                .hover(|s| s.bg(ob.bg_control_hover()))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.dismissed_download_banner = Some(dismiss_key.clone());
+                        cx.notify();
+                        cx.stop_propagation();
+                    }),
+                )
+                .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(openbot_browser_icon(
+                    OpenBotBrowserIcon::CloseX,
+                    11.5,
+                    ob.text_muted(),
+                )),
+        );
+
+        let progress_frac = if dl.state == DownloadState::Pending {
+            let frac = match dl.total_bytes.filter(|&t| t > 0) {
+                Some(tot) => ((dl.bytes as f32) / (tot as f32)).clamp(0.05, 1.0),
+                None => 0.35,
+            };
+            Some(frac)
+        } else {
+            None
+        };
+
+        div()
+            .id("browser-cef-download-bar")
+            .w_full()
+            .px(px(11.0))
+            .py(px(8.0))
+            .rounded(px(8.0))
+            .bg(ob.bg_surface())
+            .border_1()
+            .border_color(border_color)
+            .shadow_md()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(140.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(leading_icon)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(ob.text_primary())
+                                            .truncate()
+                                            .child(headline),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(ob.text_secondary())
+                                            .truncate()
+                                            .child(subline),
+                                    ),
+                            ),
+                    )
+                    .child(actions),
+            )
+            .when_some(progress_frac, |card, frac| {
+                card.child(
+                    div()
+                        .w_full()
+                        .h(px(3.0))
+                        .rounded(px(1.5))
+                        .overflow_hidden()
+                        .bg(ob.bg_control_hover())
+                        .child(
+                            div()
+                                .w(relative(frac))
+                                .h(px(3.0))
+                                .rounded(px(1.5))
+                                .bg(ob.accent()),
+                        ),
+                )
+            })
+            .into_any_element()
+    }
 }
 
 impl Focusable for CefEngineSurface {

@@ -4,7 +4,9 @@
 use reqwest::Method;
 use serde_json::{Value, json};
 
-use crate::cli_parser::{ GlobalConsumeResult, GlobalOptions, OutputFormat, split_flag_eq, try_consume_global, };
+use crate::cli_parser::{
+    GlobalConsumeResult, GlobalOptions, OutputFormat, split_flag_eq, try_consume_global,
+};
 use crate::envelope::{CliOutcome, format_json, ok_envelope};
 use crate::error::CliError;
 use crate::ipc_client::FabushiBackendClient;
@@ -21,7 +23,9 @@ pub struct FabushiHarnessCliCommand {
 pub fn peek_subcommand<'a>(args: &'a [String], mut idx: usize) -> Option<&'a str> {
     while idx < args.len() {
         let raw = &args[idx];
-        if !raw.starts_with('-') { return Some(raw.as_str()); }
+        if !raw.starts_with('-') {
+            return Some(raw.as_str());
+        }
         let (flag, eq_val) = split_flag_eq(raw);
         if eq_val.is_none()
             && matches!(
@@ -36,7 +40,11 @@ pub fn peek_subcommand<'a>(args: &'a [String], mut idx: usize) -> Option<&'a str
                     | "--format"
                     | "--output"
             )
-        { idx += 2; } else { idx += 1; }
+        {
+            idx += 2;
+        } else {
+            idx += 1;
+        }
     }
     None
 }
@@ -66,14 +74,27 @@ pub fn parse_harness_command(
 
     while idx < args.len() {
         match try_consume_global(args, &mut idx, opts)? {
-            GlobalConsumeResult::Consumed => { idx += 1; }
-            GlobalConsumeResult::HelpFlag => { help_requested = true; idx += 1; }
-            GlobalConsumeResult::VersionFlag => { version_requested = true; idx += 1; }
-            GlobalConsumeResult::NotGlobal => { rest.push(args[idx].clone()); idx += 1; }
+            GlobalConsumeResult::Consumed => {
+                idx += 1;
+            }
+            GlobalConsumeResult::HelpFlag => {
+                help_requested = true;
+                idx += 1;
+            }
+            GlobalConsumeResult::VersionFlag => {
+                version_requested = true;
+                idx += 1;
+            }
+            GlobalConsumeResult::NotGlobal => {
+                rest.push(args[idx].clone());
+                idx += 1;
+            }
         }
     }
 
-    if version_requested { return Ok(UnifiedParseOutcome::Version); }
+    if version_requested {
+        return Ok(UnifiedParseOutcome::Version);
+    }
 
     // Unwrap legacy `orca <ns> ...` / `hermes <ns> ...` or `workspace ide <subcmd>`
     if matches!(namespace.as_str(), "orca" | "hermes") {
@@ -86,19 +107,34 @@ pub fn parse_harness_command(
     }
     if namespace == "workspace" {
         match rest.first().map(String::as_str) {
-            Some("ide") => { rest.remove(0); namespace = "ide".to_string(); }
-            Some(_) => { namespace = "worktree".to_string(); }
-            None => { return Ok(UnifiedParseOutcome::Help("workspace".into())); }
+            Some("ide") => {
+                rest.remove(0);
+                namespace = "ide".to_string();
+            }
+            Some(_) => {
+                namespace = "worktree".to_string();
+            }
+            None => {
+                return Ok(UnifiedParseOutcome::Help("workspace".into()));
+            }
         }
     }
 
-    if help_requested || rest.is_empty() { return Ok(UnifiedParseOutcome::Help(namespace)); }
+    if help_requested || rest.is_empty() {
+        return Ok(UnifiedParseOutcome::Help(namespace));
+    }
 
     let subcommand = rest.remove(0);
-    if matches!(subcommand.as_str(), "help" | "-h" | "--help") { return Ok(UnifiedParseOutcome::Help(namespace)); }
+    if matches!(subcommand.as_str(), "help" | "-h" | "--help") {
+        return Ok(UnifiedParseOutcome::Help(namespace));
+    }
 
     Ok(UnifiedParseOutcome::Command(UnifiedCommand::Harness(
-        FabushiHarnessCliCommand { namespace, subcommand, args: rest, },
+        FabushiHarnessCliCommand {
+            namespace,
+            subcommand,
+            args: rest,
+        },
     )))
 }
 
@@ -107,7 +143,9 @@ fn flag_value(args: &[String], names: &[&str]) -> Option<String> {
     while i < args.len() {
         let (flag, eq_val) = split_flag_eq(&args[i]);
         if names.contains(&flag) {
-            if let Some(v) = eq_val { return Some(v.to_string()); }
+            if let Some(v) = eq_val {
+                return Some(v.to_string());
+            }
             return args.get(i + 1).cloned();
         }
         i += 1;
@@ -121,7 +159,11 @@ fn first_positional(args: &[String]) -> Option<String> {
         let raw = &args[i];
         if raw.starts_with('-') {
             let (_, eq_val) = split_flag_eq(raw);
-            i += if eq_val.is_none() && args.get(i + 1).is_some_and(|n| !n.starts_with('-')) { 2 } else { 1 };
+            i += if eq_val.is_none() && args.get(i + 1).is_some_and(|n| !n.starts_with('-')) {
+                2
+            } else {
+                1
+            };
         } else {
             return Some(raw.clone());
         }
@@ -139,9 +181,14 @@ fn parse_json_flag(args: &[String], flag_names: &[&str]) -> Result<Value, CliErr
 
 fn render(opts: &GlobalOptions, data: Value) -> Result<CliOutcome, CliError> {
     if opts.output_format == Some(OutputFormat::Text) {
-        Ok(CliOutcome::ok(serde_json::to_string_pretty(&data).unwrap_or_else(|_| data.to_string()),))
+        Ok(CliOutcome::ok(
+            serde_json::to_string_pretty(&data).unwrap_or_else(|_| data.to_string()),
+        ))
     } else {
-        Ok(CliOutcome::ok(format_json(&ok_envelope(data), opts.pretty)?))
+        Ok(CliOutcome::ok(format_json(
+            &ok_envelope(data),
+            opts.pretty,
+        )?))
     }
 }
 
@@ -156,50 +203,100 @@ pub async fn execute_harness_command(
     let val: Value = match (cmd.namespace.as_str(), cmd.subcommand.as_str()) {
         // --- Canonical Fabushi Harness Diagnostics & Tool Catalog ---
         ("harness", "status") => {
-            http.request_json(Method::GET, "/api/v1/fabushi/harness/status", Some(token), None, &[]).await?
+            http.request_json(
+                Method::GET,
+                "/api/v1/fabushi/harness/status",
+                Some(token),
+                None,
+                &[],
+            )
+            .await?
         }
         ("harness", "overview") => {
-            http.request_json(Method::GET, "/api/v1/fabushi/harness/overview", Some(token), None, &[]).await?
+            http.request_json(
+                Method::GET,
+                "/api/v1/fabushi/harness/overview",
+                Some(token),
+                None,
+                &[],
+            )
+            .await?
         }
         ("harness", "tools") => {
             let mut q = Vec::new();
-            if let Some(query) = flag_value(&cmd.args, &["--query", "-q"]) { q.push(("q", query)); }
-            if let Some(limit) = flag_value(&cmd.args, &["--limit"]) { q.push(("limit", limit)); }
-            http.request_json(Method::GET, "/api/v1/fabushi/harness/tools", Some(token), None, &q).await?
+            if let Some(query) = flag_value(&cmd.args, &["--query", "-q"]) {
+                q.push(("q", query));
+            }
+            if let Some(limit) = flag_value(&cmd.args, &["--limit"]) {
+                q.push(("limit", limit));
+            }
+            http.request_json(
+                Method::GET,
+                "/api/v1/fabushi/harness/tools",
+                Some(token),
+                None,
+                &q,
+            )
+            .await?
         }
         // --- Unified RPC v3 ---
         ("rpc", method) => {
             let params = parse_json_flag(&cmd.args, &["--params", "--json-body"])?;
             let body = json!({ "method": method, "params": params, "protocol_version": 3, "caller_scope": "cli", });
-            http.request_json(Method::POST, "/api/v1/fabushi/rpc", Some(token), Some(&body), &[]).await?
+            http.request_json(
+                Method::POST,
+                "/api/v1/fabushi/rpc",
+                Some(token),
+                Some(&body),
+                &[],
+            )
+            .await?
         }
         // --- Agents / Bots Fleet ---
         ("bot" | "agent", "list") => {
-            http.request_json(Method::GET, "/api/v1/fabushi/bots", Some(token), None, &[]).await?
+            http.request_json(Method::GET, "/api/v1/fabushi/bots", Some(token), None, &[])
+                .await?
         }
         ("bot" | "agent", "create") => {
             let mut body = parse_json_flag(&cmd.args, &["--body", "--params"])?;
-            if let Some(name) = flag_value(&cmd.args, &["--name"]) { body["name"] = Value::String(name); }
-            if let Some(agent) = flag_value(&cmd.args, &["--agent"]) { body["agent"] = Value::String(agent); }
-            http.request_json(Method::POST, "/api/v1/fabushi/bots", Some(token), Some(&body), &[]).await?
+            if let Some(name) = flag_value(&cmd.args, &["--name"]) {
+                body["name"] = Value::String(name);
+            }
+            if let Some(agent) = flag_value(&cmd.args, &["--agent"]) {
+                body["agent"] = Value::String(agent);
+            }
+            http.request_json(
+                Method::POST,
+                "/api/v1/fabushi/bots",
+                Some(token),
+                Some(&body),
+                &[],
+            )
+            .await?
         }
         ("bot" | "agent", "get") => {
-            let id = flag_value(&cmd.args, &["--bot", "--id"]).or_else(|| first_positional(&cmd.args))
+            let id = flag_value(&cmd.args, &["--bot", "--id"])
+                .or_else(|| first_positional(&cmd.args))
                 .ok_or_else(|| CliError::Validation("Missing bot id".into()))?;
             let path = format!("/api/v1/fabushi/bots/{id}");
-            http.request_json(Method::GET, &path, Some(token), None, &[]).await?
+            http.request_json(Method::GET, &path, Some(token), None, &[])
+                .await?
         }
         ("bot" | "agent", "delete") => {
-            let id = flag_value(&cmd.args, &["--bot", "--id"]).or_else(|| first_positional(&cmd.args))
+            let id = flag_value(&cmd.args, &["--bot", "--id"])
+                .or_else(|| first_positional(&cmd.args))
                 .ok_or_else(|| CliError::Validation("Missing bot id".into()))?;
             let path = format!("/api/v1/fabushi/bots/{id}");
-            http.request_json(Method::DELETE, &path, Some(token), None, &[]).await?
+            http.request_json(Method::DELETE, &path, Some(token), None, &[])
+                .await?
         }
         ("bot" | "agent", "memory") => {
-            let id = flag_value(&cmd.args, &["--bot", "--id"]).or_else(|| first_positional(&cmd.args))
+            let id = flag_value(&cmd.args, &["--bot", "--id"])
+                .or_else(|| first_positional(&cmd.args))
                 .ok_or_else(|| CliError::Validation("Missing bot id".into()))?;
             let path = format!("/api/v1/fabushi/bots/{id}/memory");
-            http.request_json(Method::GET, &path, Some(token), None, &[]).await?
+            http.request_json(Method::GET, &path, Some(token), None, &[])
+                .await?
         }
         ("bot" | "agent", "item-add" | "items") => {
             let id = flag_value(&cmd.args, &["--bot", "--id"])
@@ -207,52 +304,128 @@ pub async fn execute_harness_command(
             let path = format!("/api/v1/fabushi/bots/{id}/items");
             if cmd.subcommand == "item-add" {
                 let mut body = parse_json_flag(&cmd.args, &["--body", "--params"])?;
-                if let Some(title) = flag_value(&cmd.args, &["--title"]) { body["title"] = Value::String(title); }
-                http.request_json(Method::POST, &path, Some(token), Some(&body), &[]).await?
+                if let Some(title) = flag_value(&cmd.args, &["--title"]) {
+                    body["title"] = Value::String(title);
+                }
+                http.request_json(Method::POST, &path, Some(token), Some(&body), &[])
+                    .await?
             } else {
-                http.request_json(Method::GET, &path, Some(token), None, &[]).await?
+                http.request_json(Method::GET, &path, Some(token), None, &[])
+                    .await?
             }
         }
         // --- Worktrees ---
         ("worktree", "list") => {
-            http.request_json(Method::GET, "/api/v1/fabushi/worktrees", Some(token), None, &[]).await?
+            http.request_json(
+                Method::GET,
+                "/api/v1/fabushi/worktrees",
+                Some(token),
+                None,
+                &[],
+            )
+            .await?
         }
         ("worktree", "create") => {
             let body = parse_json_flag(&cmd.args, &["--body", "--params"])?;
-            http.request_json(Method::POST, "/api/v1/fabushi/worktrees", Some(token), Some(&body), &[]).await?
+            http.request_json(
+                Method::POST,
+                "/api/v1/fabushi/worktrees",
+                Some(token),
+                Some(&body),
+                &[],
+            )
+            .await?
         }
         ("worktree", "delete" | "remove") => {
-            let id = flag_value(&cmd.args, &["--id"]).or_else(|| first_positional(&cmd.args))
+            let id = flag_value(&cmd.args, &["--id"])
+                .or_else(|| first_positional(&cmd.args))
                 .ok_or_else(|| CliError::Validation("Missing worktree id".into()))?;
             let path = format!("/api/v1/fabushi/worktrees/{id}");
-            http.request_json(Method::DELETE, &path, Some(token), None, &[]).await?
+            http.request_json(Method::DELETE, &path, Some(token), None, &[])
+                .await?
         }
         // --- Orchestration ---
         ("orchestration", "runs" | "list") => {
-            http.request_json(Method::GET, "/api/v1/fabushi/orchestration/runs", Some(token), None, &[]).await?
+            http.request_json(
+                Method::GET,
+                "/api/v1/fabushi/orchestration/runs",
+                Some(token),
+                None,
+                &[],
+            )
+            .await?
         }
         ("orchestration", "mailbox") => {
-            http.request_json(Method::GET, "/api/v1/fabushi/orchestration/mailbox", Some(token), None, &[]).await?
+            http.request_json(
+                Method::GET,
+                "/api/v1/fabushi/orchestration/mailbox",
+                Some(token),
+                None,
+                &[],
+            )
+            .await?
         }
         // --- Webhooks & Automations ---
         ("webhooks", "list") => {
-            http.request_json(Method::GET, "/api/v1/fabushi/webhooks", Some(token), None, &[]).await?
+            http.request_json(
+                Method::GET,
+                "/api/v1/fabushi/webhooks",
+                Some(token),
+                None,
+                &[],
+            )
+            .await?
         }
         ("automations", "list") => {
-            http.request_json(Method::GET, "/api/v1/fabushi/automations", Some(token), None, &[]).await?
+            http.request_json(
+                Method::GET,
+                "/api/v1/fabushi/automations",
+                Some(token),
+                None,
+                &[],
+            )
+            .await?
         }
         // --- Artifacts, Plugins & IDE ---
         ("artifacts", "list") => {
-            http.request_json(Method::GET, "/api/v1/fabushi/artifacts", Some(token), None, &[]).await?
+            http.request_json(
+                Method::GET,
+                "/api/v1/fabushi/artifacts",
+                Some(token),
+                None,
+                &[],
+            )
+            .await?
         }
         ("plugins", "list") => {
-            http.request_json(Method::GET, "/api/v1/fabushi/plugins", Some(token), None, &[]).await?
+            http.request_json(
+                Method::GET,
+                "/api/v1/fabushi/plugins",
+                Some(token),
+                None,
+                &[],
+            )
+            .await?
         }
         ("ide", "usage") => {
-            http.request_json(Method::GET, "/api/v1/fabushi/ide/usage", Some(token), None, &[]).await?
+            http.request_json(
+                Method::GET,
+                "/api/v1/fabushi/ide/usage",
+                Some(token),
+                None,
+                &[],
+            )
+            .await?
         }
         ("ide", "profile-state") => {
-            http.request_json(Method::GET, "/api/v1/fabushi/ide/profile-state", Some(token), None, &[]).await?
+            http.request_json(
+                Method::GET,
+                "/api/v1/fabushi/ide/profile-state",
+                Some(token),
+                None,
+                &[],
+            )
+            .await?
         }
         (ns, sub) => {
             return Err(CliError::UnknownCommand(format!(

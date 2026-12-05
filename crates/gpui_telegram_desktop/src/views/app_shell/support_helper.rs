@@ -41,9 +41,10 @@ impl Default for SupportHelper {
 
 impl Render for SupportHelper {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .text_xs()
-            .text_color(rgb(0x82868A))
-            .child(format!("SupportHelper: user={:?}, notes={}", self.current_user_id, self.internal_notes.len()))
+        div().text_xs().text_color(rgb(0x82868A)).child(format!(
+            "SupportHelper: user={:?}, notes={}",
+            self.current_user_id,
+            self.internal_notes.len()
+        ))
     }
 }

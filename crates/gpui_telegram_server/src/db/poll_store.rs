@@ -5,7 +5,7 @@ use gpui_telegram_core::types::{ChatId, MessageFlags, MessageId, MsgId, PeerId, 
 use gpui_telegram_proto::cards::{PollAnswer, PollCard, PollOption};
 use gpui_telegram_proto::message::{MessageContent, MessageItem};
 use gpui_telegram_proto::sync::UpdateEvent;
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{OptionalExtension, params};
 
 #[derive(Debug, Clone, Default)]
 pub struct PollExtendedOptions {
@@ -65,18 +65,32 @@ impl ServerDatabase {
         ext: &PollExtendedOptions,
     ) -> Result<(MsgId, u64, PollCard, MessageItem)> {
         if option_texts.len() < 2 || option_texts.len() > 32 {
-            return Err(TelegramError::Validation("Polls require between 2 and 32 options".into()));
+            return Err(TelegramError::Validation(
+                "Polls require between 2 and 32 options".into(),
+            ));
         }
         if is_quiz {
             match correct_option_id {
                 Some(idx) if (idx as usize) < option_texts.len() => {}
-                _ => return Err(TelegramError::Validation("Quiz requires valid correct_option_id".into())),
+                _ => {
+                    return Err(TelegramError::Validation(
+                        "Quiz requires valid correct_option_id".into(),
+                    ));
+                }
             }
         }
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let effective_close_date_ms = ext.close_date_ms
-            .or_else(|| ext.close_date.map(|s| if s > 10_000_000_000 { s } else { s * 1000 }))
-            .or_else(|| ext.close_period.filter(|&p| p > 0).map(|p| now_ms + (p as i64) * 1000));
+        let effective_close_date_ms = ext
+            .close_date_ms
+            .or_else(|| {
+                ext.close_date
+                    .map(|s| if s > 10_000_000_000 { s } else { s * 1000 })
+            })
+            .or_else(|| {
+                ext.close_period
+                    .filter(|&p| p > 0)
+                    .map(|p| now_ms + (p as i64) * 1000)
+            });
         let effective_close_date_secs = effective_close_date_ms.map(|ms| ms / 1000);
         let solution_entities_json =
             serde_json::to_string(&ext.solution_entities).unwrap_or_else(|_| "[]".into());
@@ -150,7 +164,11 @@ impl ServerDatabase {
         })
     }
 
-    pub fn close_poll_atomic(&self, poll_id: i64, requester: UserId) -> Result<(ChatId, MsgId, u64, PollCard)> {
+    pub fn close_poll_atomic(
+        &self,
+        poll_id: i64,
+        requester: UserId,
+    ) -> Result<(ChatId, MsgId, u64, PollCard)> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_transaction(|tx| {
             let row: Option<(i64, i64, i64, String, i64, i64, i64, Option<i64>, Option<String>, Option<i64>, Option<i64>)> = tx.query_row(
@@ -174,7 +192,11 @@ impl ServerDatabase {
         })
     }
 
-    pub fn get_poll_for_user(&self, poll_id: i64, viewer: UserId) -> Result<Option<(ChatId, PollCard)>> {
+    pub fn get_poll_for_user(
+        &self,
+        poll_id: i64,
+        viewer: UserId,
+    ) -> Result<Option<(ChatId, PollCard)>> {
         self.pool.with_reader(|conn| {
             let row: Option<(i64, String, i64, i64, i64, Option<i64>, Option<String>, i64, Option<i64>, Option<i64>)> = conn.query_row(
                 "SELECT chat_id, question, is_anonymous, multiple_choice, is_quiz, correct_option_id, solution, is_closed, close_period, close_date FROM polls WHERE poll_id = ?1",
@@ -191,7 +213,13 @@ impl ServerDatabase {
         })
     }
 
-    pub fn save_message_extras(&self, chat_id: ChatId, message_id: MsgId, inline_keyboard_json: Option<&str>, scheduled_at_ms: Option<i64>) -> Result<()> {
+    pub fn save_message_extras(
+        &self,
+        chat_id: ChatId,
+        message_id: MsgId,
+        inline_keyboard_json: Option<&str>,
+        scheduled_at_ms: Option<i64>,
+    ) -> Result<()> {
         self.pool.with_conn(|conn| {
             conn.execute(
                 "UPDATE messages SET inline_keyboard_json = COALESCE(?1, inline_keyboard_json), scheduled_at_ms = COALESCE(?2, scheduled_at_ms) WHERE chat_id = ?3 AND message_id = ?4",
@@ -201,7 +229,11 @@ impl ServerDatabase {
         })
     }
 
-    pub fn get_message_extras(&self, chat_id: ChatId, message_id: MsgId) -> Result<(Option<String>, Option<i64>, u32)> {
+    pub fn get_message_extras(
+        &self,
+        chat_id: ChatId,
+        message_id: MsgId,
+    ) -> Result<(Option<String>, Option<i64>, u32)> {
         self.pool.with_reader(|conn| {
             conn.query_row(
                 "SELECT inline_keyboard_json, scheduled_at_ms, view_count FROM messages WHERE chat_id = ?1 AND message_id = ?2",
@@ -227,14 +259,19 @@ impl ServerDatabase {
         })
     }
 
-
-    pub fn get_poll_id_by_message(&self, chat_id: ChatId, message_id: MsgId) -> Result<Option<i64>> {
+    pub fn get_poll_id_by_message(
+        &self,
+        chat_id: ChatId,
+        message_id: MsgId,
+    ) -> Result<Option<i64>> {
         self.pool.with_reader(|conn| {
             conn.query_row(
                 "SELECT poll_id FROM polls WHERE chat_id = ?1 AND message_id = ?2",
                 params![chat_id.0, message_id.0],
                 |r| r.get(0),
-            ).optional().map_db()
+            )
+            .optional()
+            .map_db()
         })
     }
 
@@ -244,7 +281,9 @@ impl ServerDatabase {
                 "SELECT creator_id FROM polls WHERE poll_id = ?1",
                 params![poll_id],
                 |r| Ok(UserId(r.get::<_, i64>(0)? as u64)),
-            ).optional().map_db()
+            )
+            .optional()
+            .map_db()
         })
     }
 

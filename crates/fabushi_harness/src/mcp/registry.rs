@@ -60,10 +60,7 @@ pub fn derive_server_health(
         "invalid_grant",
         "reauth",
     ];
-    if st == "auth_required"
-        || st == "expired"
-        || auth_markers.iter().any(|m| err.contains(m))
-    {
+    if st == "auth_required" || st == "expired" || auth_markers.iter().any(|m| err.contains(m)) {
         return (
             McpServerHealth::AuthRequired,
             true,
@@ -300,11 +297,13 @@ impl McpRegistry {
 
         match ledger.check_and_consume(session_id, &tool.name, &sanitized.value, None) {
             ApprovalCheckResult::ApprovedOnceConsumed { .. }
-            | ApprovalCheckResult::ApprovedSessionExact { .. } => McpAuthorizationOutcome::Allowed {
-                sanitized_args: sanitized.value,
-                stripped_trust_fields: sanitized.stripped_fields,
-                args_sha256,
-            },
+            | ApprovalCheckResult::ApprovedSessionExact { .. } => {
+                McpAuthorizationOutcome::Allowed {
+                    sanitized_args: sanitized.value,
+                    stripped_trust_fields: sanitized.stripped_fields,
+                    args_sha256,
+                }
+            }
             ApprovalCheckResult::ApprovedSafeReadOnly { .. }
             | ApprovalCheckResult::ApprovedSessionPrefix { .. }
             | ApprovalCheckResult::RequiresApproval { .. } => {
@@ -331,7 +330,12 @@ mod tests {
     #[test]
     fn health_diagnostics_detect_auth_and_degraded_states() {
         let registry = McpRegistry::new();
-        registry.upsert_server(McpServerDescriptor::new("slack", "Slack", "http", "connected"));
+        registry.upsert_server(McpServerDescriptor::new(
+            "slack",
+            "Slack",
+            "http",
+            "connected",
+        ));
         assert!(registry.diagnose_unhealthy_servers().is_empty());
 
         registry.update_server_health(

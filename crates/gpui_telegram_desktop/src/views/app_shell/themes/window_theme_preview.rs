@@ -54,7 +54,7 @@ impl Render for WindowThemePreviewThemes {
                     .text_color(rgb(self.text_in_color))
                     .rounded(px(6.0))
                     .text_xs()
-                    .child("Hello! How does this theme look?")
+                    .child("Hello! How does this theme look?"),
             )
             .child(
                 div()
@@ -63,7 +63,7 @@ impl Render for WindowThemePreviewThemes {
                     .text_color(rgb(self.text_out_color))
                     .rounded(px(6.0))
                     .text_xs()
-                    .child("It looks authentic and beautifully tuned!")
+                    .child("It looks authentic and beautifully tuned!"),
             )
     }
 }

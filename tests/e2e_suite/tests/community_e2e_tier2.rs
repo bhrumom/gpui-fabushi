@@ -1,6 +1,6 @@
 //! Fabushi Community E2E — Live Server Community Identity & Feed Routes.
 
-use e2e_suite::common::{boot_test_server, E2eSystemDriver};
+use e2e_suite::common::{E2eSystemDriver, boot_test_server};
 use reqwest::Method;
 
 #[tokio::test]

@@ -12,7 +12,7 @@ pub mod presets;
 pub mod registry;
 
 pub use presets::{
-    ThemeParseError, ThemePreset, ThemePresetMeta, ThemeTokenOverrides, ThemeVariant,
-    default_dark, default_light, load_theme_or_default, parse_theme_json,
+    ThemeParseError, ThemePreset, ThemePresetMeta, ThemeTokenOverrides, ThemeVariant, default_dark,
+    default_light, load_theme_or_default, parse_theme_json,
 };
 pub use registry::{ThemeRegistry, global_theme_registry};

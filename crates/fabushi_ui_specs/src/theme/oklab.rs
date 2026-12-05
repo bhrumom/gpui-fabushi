@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::tokens::{parse_hex_rgb_or_rgba, OpenBotColorScheme, ThemePaletteError};
+use super::tokens::{OpenBotColorScheme, ThemePaletteError, parse_hex_rgb_or_rgba};
 
 /// Canonical chat color preset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

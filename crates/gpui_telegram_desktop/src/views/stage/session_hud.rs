@@ -270,16 +270,25 @@ pub fn render_session_hud<V: 'static>(
     let is_dark = palette.mode.is_dark();
     let is_zh = lang_id.starts_with("zh");
     let ob = palette.openbot_palette();
-    let bar_bg = if is_dark { rgb(0x161618) } else { rgb(0xF5F6F8) };
+    let bar_bg = if is_dark {
+        rgb(0x161618)
+    } else {
+        rgb(0xF5F6F8)
+    };
     let border = ob.border_hairline();
-    let pill_bg = TdesktopThemePalette::rgba_with_alpha(palette.border_fg, if is_dark { 0.24 } else { 0.20 });
+    let pill_bg =
+        TdesktopThemePalette::rgba_with_alpha(palette.border_fg, if is_dark { 0.24 } else { 0.20 });
     let text_primary = rgb(palette.text_primary);
     let text_muted = rgb(palette.text_secondary);
 
     let (mode_bg, mode_fg) = mode_badge_colors(state.agent_mode, is_dark);
     let mode_label = state.agent_mode_label();
     let model_text = if state.model_label.trim().is_empty() {
-        if is_zh { "默认模型".to_string() } else { "Default Model".to_string() }
+        if is_zh {
+            "默认模型".to_string()
+        } else {
+            "Default Model".to_string()
+        }
     } else {
         state.model_label.clone()
     };
@@ -377,7 +386,12 @@ pub fn render_session_hud<V: 'static>(
                         .gap(px(4.0))
                         .px(px(5.0))
                         .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(run_dot_color))
-                        .child(div().text_size(px(10.5)).text_color(text_muted).child(run_label)),
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(text_muted)
+                                .child(run_label),
+                        ),
                 ),
         )
         .child(

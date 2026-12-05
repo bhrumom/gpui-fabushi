@@ -427,8 +427,9 @@ pub fn compose_override_layers(layers: &[&[PermissionRule]]) -> Vec<PermissionRu
 /// accesses across case-insensitive and case-sensitive filesystems.
 pub fn default_safety_rules() -> Vec<PermissionRule> {
     vec![
-        PermissionRule::ask("external_directory", "*")
-            .with_reason("Access outside the active workspace directory requires explicit approval"),
+        PermissionRule::ask("external_directory", "*").with_reason(
+            "Access outside the active workspace directory requires explicit approval",
+        ),
         PermissionRule::ask("read", "*.env*")
             .with_reason("Reading .env secret files requires explicit approval"),
         PermissionRule::ask("edit", "*.env*")
@@ -468,8 +469,8 @@ pub fn is_env_secret_path(path: &str) -> bool {
 /// Returns `true` if `target` resolves outside `workspace_root` (checking both lexical `..`
 /// traversal and canonicalized symlink ancestors so non-existent escape paths are caught too).
 pub fn is_external_directory(target: &Path, workspace_root: &Path) -> bool {
-    let canon_root = std::fs::canonicalize(workspace_root)
-        .unwrap_or_else(|_| lexical_normalize(workspace_root));
+    let canon_root =
+        std::fs::canonicalize(workspace_root).unwrap_or_else(|_| lexical_normalize(workspace_root));
     let joined = if target.is_absolute() {
         target.to_path_buf()
     } else {
@@ -545,11 +546,7 @@ pub fn site_scoped_url_pattern(raw_url: &str) -> Result<String, PermissionError>
             reason: format!("Unsupported URL scheme '{scheme}'; only http/https allowed"),
         });
     }
-    let authority = rest
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or("")
-        .trim();
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("").trim();
     if authority.is_empty() {
         return Err(PermissionError::InvalidSiteUrl {
             reason: "URL is missing host authority".into(),
@@ -561,7 +558,10 @@ pub fn site_scoped_url_pattern(raw_url: &str) -> Result<String, PermissionError>
         });
     }
     let host_port = authority.to_ascii_lowercase();
-    if host_port.contains('*') || host_port.contains('?') || host_port.chars().any(char::is_whitespace) {
+    if host_port.contains('*')
+        || host_port.contains('?')
+        || host_port.chars().any(char::is_whitespace)
+    {
         return Err(PermissionError::InvalidSiteUrl {
             reason: "Host contains invalid wildcard or whitespace characters".into(),
         });

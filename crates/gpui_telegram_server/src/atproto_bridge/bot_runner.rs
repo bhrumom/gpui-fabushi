@@ -16,9 +16,13 @@ use atproto_core::lexicon::app_bsky::richtext::FacetFeature;
 use atproto_core::lexicon::com_atproto::repo::StrongRef;
 use atproto_core::lexicon::com_atproto::sync::{JetstreamEvent, JetstreamEventKind};
 use atproto_core::syntax::{AtUri, Datetime, Did, Nsid};
-use bsky_appview::safety::{ can_reply_under_threadgate, is_embedding_disabled_by_postgate, resolve_block_status, };
+use bsky_appview::safety::{
+    can_reply_under_threadgate, is_embedding_disabled_by_postgate, resolve_block_status,
+};
 use chrono::Utc;
-use gpui_telegram_community::atproto_compat::{ canonical_bot_thread_key, extract_atproto_mention_handles, };
+use gpui_telegram_community::atproto_compat::{
+    canonical_bot_thread_key, extract_atproto_mention_handles,
+};
 use gpui_telegram_community::bot_runtime::{
     BotLoopGuard, DEFAULT_BOT_COOLDOWN_MS, DEFAULT_BOT_DUPLICATE_THRESHOLD,
     DEFAULT_BOT_MAX_LOOP_HOPS,
@@ -35,7 +39,9 @@ use tokio::sync::broadcast;
 use super::identity::clamp_text_limits;
 use super::projector::build_post_facets;
 use crate::db::AtprotoBotRuntimeStateRow;
-use crate::routes::community::bot_dispatch::{check_bot_comment_loop_guard, generate_bot_reply_text};
+use crate::routes::community::bot_dispatch::{
+    check_bot_comment_loop_guard, generate_bot_reply_text,
+};
 use crate::server::AppState;
 
 const THREADGATE_SETTLE_MS: u64 = 250;
@@ -45,8 +51,12 @@ const THREADGATE_SETTLE_MS: u64 = 250;
 /// Captures ONLY `Weak<AppState>` and `shutdown_rx` so `AppState::shutdown()` drains with
 /// `weak_state.strong_count() == 0`.
 pub fn spawn_jetstream_bot_runner(state: &Arc<AppState>) {
-    if !state.atproto.try_start_bot_runner() { return; }
-    let Ok(rt) = tokio::runtime::Handle::try_current() else { return; };
+    if !state.atproto.try_start_bot_runner() {
+        return;
+    }
+    let Ok(rt) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
     let weak_state: Weak<AppState> = Arc::downgrade(state);
     let mut shutdown_rx = state.gateway_hub.subscribe_shutdown();
     let mut js_rx = state.atproto.relay.subscribe_jetstream();
@@ -115,42 +125,75 @@ fn collect_candidate_bots(
     _post_uri: &str,
     rec: &PostRecord,
 ) -> Vec<BotCandidate> {
-    let Ok(bot_links) = state.db.list_atproto_bot_links() else { return Vec::new(); };
-    if bot_links.is_empty() { return Vec::new(); }
+    let Ok(bot_links) = state.db.list_atproto_bot_links() else {
+        return Vec::new();
+    };
+    if bot_links.is_empty() {
+        return Vec::new();
+    }
 
     let mut mentioned_dids: HashSet<String> = HashSet::new();
     if let Some(ref facets) = rec.facets {
         for f in facets {
             for feat in &f.features {
-                if let FacetFeature::Mention { did } = feat { mentioned_dids.insert(did.as_str().to_owned()); }
+                if let FacetFeature::Mention { did } = feat {
+                    mentioned_dids.insert(did.as_str().to_owned());
+                }
             }
         }
     }
 
-    let mentioned_handles: HashSet<String> = extract_atproto_mention_handles(&rec.text).into_iter()
-        .map(|h| h.to_ascii_lowercase()).collect();
+    let mentioned_handles: HashSet<String> = extract_atproto_mention_handles(&rec.text)
+        .into_iter()
+        .map(|h| h.to_ascii_lowercase())
+        .collect();
 
-    let reply_parent_did = rec.reply.as_ref().map(|r| r.parent.uri.authority().as_str().to_owned());
+    let reply_parent_did = rec
+        .reply
+        .as_ref()
+        .map(|r| r.parent.uri.authority().as_str().to_owned());
 
     let mut out = Vec::new();
     for link in bot_links {
         // Self-trigger block: NEVER wake a bot on its own post
-        if link.did == ev.did.as_str() { continue; }
-        let Ok(bot_did) = Did::parse(&link.did) else { continue; };
-        let Ok(Some(actor)) = state.db.pool().with_reader(|conn| ops::get_actor_conn(conn, &link.actor_id, None))
-        else { continue; };
-        let is_suspended: i64 = state.db.pool().with_reader(|conn| {
+        if link.did == ev.did.as_str() {
+            continue;
+        }
+        let Ok(bot_did) = Did::parse(&link.did) else {
+            continue;
+        };
+        let Ok(Some(actor)) = state
+            .db
+            .pool()
+            .with_reader(|conn| ops::get_actor_conn(conn, &link.actor_id, None))
+        else {
+            continue;
+        };
+        let is_suspended: i64 = state
+            .db
+            .pool()
+            .with_reader(|conn| {
                 conn.query_row(
                     "SELECT is_suspended FROM community_actors WHERE actor_id = ?1",
                     params![&actor.actor_id],
                     |r| r.get(0),
-                ).optional().map_err(|e| gpui_telegram_core::error::TelegramError::Database(e.to_string()))
-            }).ok().flatten().unwrap_or(0);
-        if is_suspended != 0 { continue; }
+                )
+                .optional()
+                .map_err(|e| gpui_telegram_core::error::TelegramError::Database(e.to_string()))
+            })
+            .ok()
+            .flatten()
+            .unwrap_or(0);
+        if is_suspended != 0 {
+            continue;
+        }
 
         let legacy_handle_lc = actor.handle.to_ascii_lowercase();
         let atproto_handle_lc = link.atproto_handle.to_ascii_lowercase();
-        let atproto_prefix = atproto_handle_lc.split('.').next().unwrap_or(&atproto_handle_lc);
+        let atproto_prefix = atproto_handle_lc
+            .split('.')
+            .next()
+            .unwrap_or(&atproto_handle_lc);
 
         let is_mentioned = mentioned_dids.contains(&link.did)
             || mentioned_handles.contains(&legacy_handle_lc)
@@ -158,10 +201,16 @@ fn collect_candidate_bots(
             || mentioned_handles.contains(atproto_prefix);
         let is_replied = reply_parent_did.as_deref() == Some(link.did.as_str());
 
-        if !is_mentioned && !is_replied { continue; }
+        if !is_mentioned && !is_replied {
+            continue;
+        }
 
         let auto_reply_eligible = actor.bot_autonomy_mode != BotAutonomyMode::Manual;
-        let update_kind = if is_mentioned { "community_mention" } else { "community_comment" };
+        let update_kind = if is_mentioned {
+            "community_mention"
+        } else {
+            "community_comment"
+        };
         out.push(BotCandidate {
             bot_actor: actor,
             bot_did,
@@ -180,11 +229,20 @@ fn enqueue_jetstream_bot_updates(
     rec: &PostRecord,
     candidates: &[BotCandidate],
 ) {
-    if state.atproto.is_legacy_origin_uri(post_uri) { return; }
+    if state.atproto.is_legacy_origin_uri(post_uri) {
+        return;
+    }
     let now_ms = Utc::now().timestamp_millis();
-    let legacy_post_id = state.db.get_atproto_record_link_by_uri(post_uri).ok().flatten().map(|l| l.entity_id);
+    let legacy_post_id = state
+        .db
+        .get_atproto_record_link_by_uri(post_uri)
+        .ok()
+        .flatten()
+        .map(|l| l.entity_id);
     for cand in candidates {
-        let Some(bid) = cand.bot_user_id.filter(|&id| id > 0) else { continue; };
+        let Some(bid) = cand.bot_user_id.filter(|&id| id > 0) else {
+            continue;
+        };
         let payload = json!({
             "post_id": legacy_post_id,
             "at_uri": post_uri,
@@ -192,7 +250,12 @@ fn enqueue_jetstream_bot_updates(
             "text": rec.text,
             "timestamp_ms": now_ms,
         });
-        crate::routes::telegram_bot_api::enqueue_community_bot_update(state, bid, cand.update_kind, payload);
+        crate::routes::telegram_bot_api::enqueue_community_bot_update(
+            state,
+            bid,
+            cand.update_kind,
+            payload,
+        );
     }
 }
 
@@ -208,27 +271,48 @@ pub fn check_atproto_reply_safety_gates(
     root_uri: &str,
 ) -> bool {
     let appview_store = state.atproto.appview.store();
-    let Ok(Some(_target_post)) = appview_store.get_post(post_uri) else { return false; };
+    let Ok(Some(_target_post)) = appview_store.get_post(post_uri) else {
+        return false;
+    };
 
-    let labels = state.atproto.ozone.query_active_labels(
-            &[post_uri.to_owned(), root_uri.to_owned(), author_did.to_owned()],
+    let labels = state
+        .atproto
+        .ozone
+        .query_active_labels(
+            &[
+                post_uri.to_owned(),
+                root_uri.to_owned(),
+                author_did.to_owned(),
+            ],
             &[state.atproto.service_did.clone()],
-        ).unwrap_or_default();
-    if labels.iter().any(|l| matches!(l.val.as_str(), "!takedown" | "!suspend"))
-    { return false; }
+        )
+        .unwrap_or_default();
+    if labels
+        .iter()
+        .any(|l| matches!(l.val.as_str(), "!takedown" | "!suspend"))
+    {
+        return false;
+    }
 
     if let Ok(status) = resolve_block_status(appview_store, bot_did, author_did)
         && status.is_blocked()
-    { return false; }
+    {
+        return false;
+    }
 
     if let Ok(Some(root_post)) = appview_store.get_post(root_uri) {
         if root_post.author_did != author_did
             && let Ok(status) = resolve_block_status(appview_store, bot_did, &root_post.author_did)
             && status.is_blocked()
-        { return false; }
+        {
+            return false;
+        }
         if let Ok(Some(tg)) = appview_store.get_threadgate(root_uri)
-            && !can_reply_under_threadgate(appview_store, &tg, &root_post, bot_did.as_str()).unwrap_or(false)
-        { return false; }
+            && !can_reply_under_threadgate(appview_store, &tg, &root_post, bot_did.as_str())
+                .unwrap_or(false)
+        {
+            return false;
+        }
     }
 
     true
@@ -237,7 +321,9 @@ pub fn check_atproto_reply_safety_gates(
 /// Checks whether a Postgate permits `bot_did` to quote/embed `target_uri`.
 pub fn is_quoting_allowed_by_postgate(state: &AppState, target_uri: &str, bot_did: &Did) -> bool {
     let appview_store = state.atproto.appview.store();
-    let Ok(Some(target_post)) = appview_store.get_post(target_uri) else { return true; };
+    let Ok(Some(target_post)) = appview_store.get_post(target_uri) else {
+        return true;
+    };
     if let Ok(Some(pg)) = appview_store.get_postgate(target_uri) {
         return !is_embedding_disabled_by_postgate(&pg, &target_post.author_did, Some(bot_did));
     }
@@ -256,19 +342,32 @@ pub fn total_atproto_thread_hops(state: &AppState, root_at_uri: &str) -> i64 {
 }
 
 fn load_recent_thread_reply_texts(state: &AppState, root_at_uri: &str) -> Vec<String> {
-    state.db.pool().with_reader(|conn| {
-            let mut stmt = conn.prepare(
+    state
+        .db
+        .pool()
+        .with_reader(|conn| {
+            let mut stmt = conn
+                .prepare(
                     "SELECT last_reply_text FROM atproto_bot_thread_hops
                      WHERE root_at_uri = ?1 AND last_reply_text != ''",
-                ).map_err(|e| gpui_telegram_core::error::TelegramError::Database(e.to_string()))?;
-            let rows = stmt.query_map(params![root_at_uri], |r| r.get::<_, String>(0))
+                )
+                .map_err(|e| gpui_telegram_core::error::TelegramError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![root_at_uri], |r| r.get::<_, String>(0))
                 .map_err(|e| gpui_telegram_core::error::TelegramError::Database(e.to_string()))?
-                .filter_map(Result::ok).collect();
+                .filter_map(Result::ok)
+                .collect();
             Ok(rows)
-        }).unwrap_or_default()
+        })
+        .unwrap_or_default()
 }
 
-fn build_synthetic_post_dto(post_id: String, author_did: &str, text: &str, now_ms: i64) -> CommunityPostDto {
+fn build_synthetic_post_dto(
+    post_id: String,
+    author_did: &str,
+    text: &str,
+    now_ms: i64,
+) -> CommunityPostDto {
     CommunityPostDto {
         post_id,
         community_id: None,
@@ -359,43 +458,102 @@ async fn process_post_for_bot_replies(job: ReplyJob) {
         _ = tokio::time::sleep(Duration::from_millis(THREADGATE_SETTLE_MS)) => {}
     }
 
-    let Some(state) = weak_state.upgrade() else { return; };
-    if state.gateway_hub.is_shutdown() { return; }
+    let Some(state) = weak_state.upgrade() else {
+        return;
+    };
+    if state.gateway_hub.is_shutdown() {
+        return;
+    }
 
-    let Ok(post_at_uri) = AtUri::parse(&post_uri) else { return; };
+    let Ok(post_at_uri) = AtUri::parse(&post_uri) else {
+        return;
+    };
     let (root_sr, parent_sr) = match &post_rec.reply {
-        Some(r) => (r.root.clone(), StrongRef { uri: post_at_uri.clone(), cid: post_cid, }),
-        None => { let sr = StrongRef { uri: post_at_uri.clone(), cid: post_cid, }; (sr.clone(), sr) }
+        Some(r) => (
+            r.root.clone(),
+            StrongRef {
+                uri: post_at_uri.clone(),
+                cid: post_cid,
+            },
+        ),
+        None => {
+            let sr = StrongRef {
+                uri: post_at_uri.clone(),
+                cid: post_cid,
+            };
+            (sr.clone(), sr)
+        }
     };
     let root_uri = root_sr.uri.as_str().to_owned();
 
-    let legacy_root_post_id = state.db.get_atproto_record_link_by_uri(&root_uri).ok().flatten()
-        .filter(|l| l.entity_kind == "post").map(|l| l.entity_id);
+    let legacy_root_post_id = state
+        .db
+        .get_atproto_record_link_by_uri(&root_uri)
+        .ok()
+        .flatten()
+        .filter(|l| l.entity_kind == "post")
+        .map(|l| l.entity_id);
     let thread_key = canonical_bot_thread_key(Some(&root_uri), legacy_root_post_id.as_deref());
 
     let now_ms = Utc::now().timestamp_millis();
     let (post_dto, thread_comments) = if let Some(ref lpid) = legacy_root_post_id {
-        state.db.pool().with_reader(|conn| {
+        state
+            .db
+            .pool()
+            .with_reader(|conn| {
                 let p = ops::get_post_conn(conn, lpid, None)?;
-                let cmts = ops::list_comment_tree_conn(conn, lpid, None, CommentSort::New, None, 100)?;
+                let cmts =
+                    ops::list_comment_tree_conn(conn, lpid, None, CommentSort::New, None, 100)?;
                 Ok((p, cmts))
-            }).ok().and_then(|(p, c)| p.map(|post| (post, c))).unwrap_or_else(|| {
-                (build_synthetic_post_dto(lpid.clone(), author_did.as_str(), &post_rec.text, now_ms), Vec::new(),)
+            })
+            .ok()
+            .and_then(|(p, c)| p.map(|post| (post, c)))
+            .unwrap_or_else(|| {
+                (
+                    build_synthetic_post_dto(
+                        lpid.clone(),
+                        author_did.as_str(),
+                        &post_rec.text,
+                        now_ms,
+                    ),
+                    Vec::new(),
+                )
             })
     } else {
-        (build_synthetic_post_dto(thread_key.clone(), author_did.as_str(), &post_rec.text, now_ms), Vec::new(),)
+        (
+            build_synthetic_post_dto(
+                thread_key.clone(),
+                author_did.as_str(),
+                &post_rec.text,
+                now_ms,
+            ),
+            Vec::new(),
+        )
     };
 
-    let trigger_kind = state.db.get_atproto_actor_link_by_did(author_did.as_str()).ok().flatten()
+    let trigger_kind = state
+        .db
+        .get_atproto_actor_link_by_did(author_did.as_str())
+        .ok()
+        .flatten()
         .map(|l| match l.actor_kind.as_str() {
             "bot" => ActorKind::Bot,
             "hybrid_agent" => ActorKind::HybridAgent,
             _ => ActorKind::Human,
-        }).unwrap_or(ActorKind::Human);
+        })
+        .unwrap_or(ActorKind::Human);
 
     for cand in candidates.into_iter().take(1) {
-        if state.gateway_hub.is_shutdown() { break; }
-        if !check_atproto_reply_safety_gates(&state, &cand.bot_did, author_did.as_str(), &post_uri, &root_uri) {
+        if state.gateway_hub.is_shutdown() {
+            break;
+        }
+        if !check_atproto_reply_safety_gates(
+            &state,
+            &cand.bot_did,
+            author_did.as_str(),
+            &post_uri,
+            &root_uri,
+        ) {
             continue;
         }
 
@@ -403,16 +561,24 @@ async fn process_post_for_bot_replies(job: ReplyJob) {
         if total_atproto_thread_hops(&state, &root_uri) >= DEFAULT_BOT_MAX_LOOP_HOPS as i64
             || state.community_bot_guard.current_hops(&thread_key)
                 >= state.community_bot_guard.max_hops()
-        { continue; }
+        {
+            continue;
+        }
         if let Some(ref lpid) = legacy_root_post_id
             && check_bot_comment_loop_guard(&state, &cand.bot_actor, lpid, None, false).is_err()
-        { continue; }
+        {
+            continue;
+        }
 
         // 30s per-(bot, thread) cooldown
         let now_check = Utc::now().timestamp_millis();
-        if let Ok(Some(prev_hop)) = state.db.get_atproto_bot_thread_hops(&root_uri, cand.bot_did.as_str())
+        if let Ok(Some(prev_hop)) = state
+            .db
+            .get_atproto_bot_thread_hops(&root_uri, cand.bot_did.as_str())
             && now_check.saturating_sub(prev_hop.last_reply_at_ms) < DEFAULT_BOT_COOLDOWN_MS
-        { continue; }
+        {
+            continue;
+        }
 
         let Some(reply_body) = generate_bot_reply_text(
             &state,
@@ -420,59 +586,93 @@ async fn process_post_for_bot_replies(job: ReplyJob) {
             &post_dto,
             &thread_comments,
             &post_rec.text,
-        ).await
-        else { continue; };
+        )
+        .await
+        else {
+            continue;
+        };
 
         let recent_atp_replies = load_recent_thread_reply_texts(&state, &root_uri);
         let recent_refs: Vec<&str> = recent_atp_replies.iter().map(String::as_str).collect();
-        if BotLoopGuard::check_not_duplicate_echo(&reply_body, &recent_refs, DEFAULT_BOT_DUPLICATE_THRESHOLD).is_err()
-        { continue; }
+        if BotLoopGuard::check_not_duplicate_echo(
+            &reply_body,
+            &recent_refs,
+            DEFAULT_BOT_DUPLICATE_THRESHOLD,
+        )
+        .is_err()
+        {
+            continue;
+        }
 
         // Final TOCTOU safety gate re-check immediately before committing signed PDS reply
-        if !check_atproto_reply_safety_gates(&state, &cand.bot_did, author_did.as_str(), &post_uri, &root_uri) {
+        if !check_atproto_reply_safety_gates(
+            &state,
+            &cand.bot_did,
+            author_did.as_str(),
+            &post_uri,
+            &root_uri,
+        ) {
             continue;
         }
 
         let commit_now = Utc::now().timestamp_millis();
-        if state.community_bot_guard.try_acquire_turn(
+        if state
+            .community_bot_guard
+            .try_acquire_turn(
                 &thread_key,
                 &cand.bot_actor.actor_id,
                 author_did.as_str(),
                 trigger_kind,
                 false,
                 commit_now,
-            ).is_err()
-        { continue; }
+            )
+            .is_err()
+        {
+            continue;
+        }
 
         let text = clamp_text_limits(&reply_body, 3_000, 300);
         let facets = build_post_facets(&state, &text);
         let reply_rec = PostRecord {
             text: text.clone(),
             facets: (!facets.is_empty()).then_some(facets),
-            reply: Some(ReplyRef { root: root_sr.clone(), parent: parent_sr.clone(), }),
+            reply: Some(ReplyRef {
+                root: root_sr.clone(),
+                parent: parent_sr.clone(),
+            }),
             embed: None,
             langs: None,
             labels: None,
             tags: None,
             created_at: Datetime::now(),
         };
-        let (Ok(rec_json), Ok(col)) = (reply_rec.to_record_json(), Nsid::parse(PostRecord::COLLECTION),) else {
+        let (Ok(rec_json), Ok(col)) = (
+            reply_rec.to_record_json(),
+            Nsid::parse(PostRecord::COLLECTION),
+        ) else {
             continue;
         };
 
-        match state.atproto.pds.create_record_internal(&cand.bot_did, &col, None, rec_json, Some(true))
-        {
+        match state.atproto.pds.create_record_internal(
+            &cand.bot_did,
+            &col,
+            None,
+            rec_json,
+            Some(true),
+        ) {
             Ok(_) => {
-                let _ = state.db.upsert_atproto_bot_runtime_state(&AtprotoBotRuntimeStateRow {
-                    bot_actor_id: cand.bot_actor.actor_id.clone(),
-                    bot_did: cand.bot_did.as_str().to_owned(),
-                    last_jetstream_time_us: time_us,
-                    last_reply_at_ms: commit_now,
-                    hourly_window_start_ms: commit_now,
-                    hourly_reply_count: 1,
-                    last_error: None,
-                    updated_at_ms: commit_now,
-                });
+                let _ = state
+                    .db
+                    .upsert_atproto_bot_runtime_state(&AtprotoBotRuntimeStateRow {
+                        bot_actor_id: cand.bot_actor.actor_id.clone(),
+                        bot_did: cand.bot_did.as_str().to_owned(),
+                        last_jetstream_time_us: time_us,
+                        last_reply_at_ms: commit_now,
+                        hourly_window_start_ms: commit_now,
+                        hourly_reply_count: 1,
+                        last_error: None,
+                        updated_at_ms: commit_now,
+                    });
                 let _ = state.atproto.flush_pds_events().await;
             }
             Err(err) => {

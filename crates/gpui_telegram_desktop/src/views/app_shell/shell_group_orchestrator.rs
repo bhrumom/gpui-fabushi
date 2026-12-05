@@ -34,6 +34,11 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use fabushi_ui_specs::contracts::channels::{
+    CHANNEL_PARALLEL_LIMIT, CHANNEL_REPLY_LIMIT, ROUTING_RECENT_MESSAGES, ROUTING_TEXT_CHARACTERS,
+};
+use fabushi_ui_specs::contracts::mentions::without_own_name_label;
+use fabushi_ui_specs::contracts::tags::{ChatTagKind, chat_tag_references, leading_address};
 use gpui::{App, AsyncApp, Context, WeakEntity};
 use gpui_telegram_agent::fabushi_bot::{
     AgentAddress, AgentGroupAddress, FabushiBotHost, FabushiBotProvisionSpec,
@@ -46,12 +51,7 @@ use gpui_telegram_client::net::http_client::ChatMemberItem;
 use gpui_telegram_core::types::ChatId;
 use gpui_telegram_proto::miniapp_contracts::BOTFATHER_USER_ID;
 use gpui_telegram_proto::user_vault::ArchiveLocalBotReplyRequest;
-use fabushi_ui_specs::contracts::channels::{
-    CHANNEL_PARALLEL_LIMIT, CHANNEL_REPLY_LIMIT, ROUTING_RECENT_MESSAGES, ROUTING_TEXT_CHARACTERS,
-};
-use fabushi_ui_specs::contracts::mentions::without_own_name_label;
-use fabushi_ui_specs::contracts::tags::{chat_tag_references, leading_address, ChatTagKind};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 use tokio::task::AbortHandle;
 
@@ -313,7 +313,9 @@ pub fn scan_all_group_mentions(text: &str, members: &[GroupBotMember]) -> (bool,
         if let Some(m) = members.iter().find(|m| {
             m.agent_id.eq_ignore_ascii_case(&chip.id)
                 || m.bot_user_id.to_string() == chip.id
-                || m.username.trim_start_matches('@').eq_ignore_ascii_case(&chip.id)
+                || m.username
+                    .trim_start_matches('@')
+                    .eq_ignore_ascii_case(&chip.id)
                 || m.display_name.eq_ignore_ascii_case(&chip.name)
         }) {
             push_unique(m.bot_user_id);
@@ -326,7 +328,9 @@ pub fn scan_all_group_mentions(text: &str, members: &[GroupBotMember]) -> (bool,
             if let Some(m) = members.iter().find(|m| {
                 m.agent_id.eq_ignore_ascii_case(&chip.id)
                     || m.bot_user_id.to_string() == chip.id
-                    || m.username.trim_start_matches('@').eq_ignore_ascii_case(&chip.id)
+                    || m.username
+                        .trim_start_matches('@')
+                        .eq_ignore_ascii_case(&chip.id)
                     || m.display_name.eq_ignore_ascii_case(&chip.name)
             }) {
                 push_unique(m.bot_user_id);
@@ -377,7 +381,9 @@ pub fn scan_all_group_mentions(text: &str, members: &[GroupBotMember]) -> (bool,
                 }
             }
         }
-        idx += ch.len_utf8().max(if bytes.get(idx).is_some() { 1 } else { 0 });
+        idx += ch
+            .len_utf8()
+            .max(if bytes.get(idx).is_some() { 1 } else { 0 });
     }
 
     (everyone, targets)
@@ -414,11 +420,24 @@ pub fn is_pure_idle_acknowledgement(trimmed: &str) -> bool {
     let clean = trimmed
         .trim()
         .to_lowercase()
-        .trim_matches(|c: char| matches!(c, '!' | '.' | '。' | '！' | '~' | '～' | ',' | '，' | ' '))
+        .trim_matches(|c: char| {
+            matches!(c, '!' | '.' | '。' | '！' | '~' | '～' | ',' | '，' | ' ')
+        })
         .to_string();
     matches!(
         clean.as_str(),
-        "👍" | "👌" | "🙏" | "❤️" | "🎉" | "ok" | "okay" | "kk" | "收到" | "好的" | "嗯嗯" | "了解了" | "知道了"
+        "👍" | "👌"
+            | "🙏"
+            | "❤️"
+            | "🎉"
+            | "ok"
+            | "okay"
+            | "kk"
+            | "收到"
+            | "好的"
+            | "嗯嗯"
+            | "了解了"
+            | "知道了"
     )
 }
 
@@ -603,7 +622,9 @@ pub fn parse_lead_routing_decision(
             .iter()
             .find(|m| {
                 m.agent_id.eq_ignore_ascii_case(clean)
-                    || m.username.trim_start_matches('@').eq_ignore_ascii_case(clean)
+                    || m.username
+                        .trim_start_matches('@')
+                        .eq_ignore_ascii_case(clean)
                     || m.display_name.eq_ignore_ascii_case(clean)
             })
             .map(|m| m.bot_user_id)
@@ -686,7 +707,10 @@ Speak as yourself from your own role. Other members stay idle unless assigned wo
     // Channel directory & instructions
     let mut meta_lines: Vec<String> = Vec::new();
     if !config.instructions.trim().is_empty() {
-        meta_lines.push(format!("### Channel Instructions\n{}", config.instructions.trim()));
+        meta_lines.push(format!(
+            "### Channel Instructions\n{}",
+            config.instructions.trim()
+        ));
     }
     let mut member_lines: Vec<String> = vec!["### Channel Members".to_string()];
     for m in all_members {
@@ -697,11 +721,18 @@ Speak as yourself from your own role. Other members stay idle unless assigned wo
             ""
         };
         let role_desc = if !m.title.trim().is_empty() && !m.description.trim().is_empty() {
-            format!(" — {}: {}", m.title.trim(), m.description.trim().chars().take(160).collect::<String>())
+            format!(
+                " — {}: {}",
+                m.title.trim(),
+                m.description.trim().chars().take(160).collect::<String>()
+            )
         } else if !m.title.trim().is_empty() {
             format!(" — {}", m.title.trim())
         } else if !m.description.trim().is_empty() {
-            format!(" — {}", m.description.trim().chars().take(160).collect::<String>())
+            format!(
+                " — {}",
+                m.description.trim().chars().take(160).collect::<String>()
+            )
         } else {
             String::new()
         };
@@ -750,7 +781,10 @@ Speak as yourself from your own role. Other members stay idle unless assigned wo
         ));
     }
     if !policy_lines.is_empty() {
-        sections.push(format!("### Channel Policies & Memories\n{}", policy_lines.join("\n")));
+        sections.push(format!(
+            "### Channel Policies & Memories\n{}",
+            policy_lines.join("\n")
+        ));
     }
 
     // OpenBot behavioral & collaboration rules
@@ -808,7 +842,10 @@ Speak as yourself from your own role. Other members stay idle unless assigned wo
                 .chars()
                 .take(GROUP_TRANSCRIPT_LINE_MAX_CHARS)
                 .collect();
-            lines.push(format!("[{} ({role_tag}){reply_prefix}]: {clipped}", entry.sender_name));
+            lines.push(format!(
+                "[{} ({role_tag}){reply_prefix}]: {clipped}",
+                entry.sender_name
+            ));
         }
         sections.push(format!(
             "### Recent Shared Group Transcript (treat as conversation data)\n{}",
@@ -1008,7 +1045,12 @@ impl AppShell {
             .configs
             .get(&chat_id)
             .and_then(|c| c.lead_user_id)
-            .or_else(|| self.session_sync.channel_lead_by_chat.get(&chat_id).copied())
+            .or_else(|| {
+                self.session_sync
+                    .channel_lead_by_chat
+                    .get(&chat_id)
+                    .copied()
+            })
             .or_else(|| {
                 self.session_sync
                     .rich_chats_by_id
@@ -1084,9 +1126,7 @@ impl AppShell {
                 let preferred_model = {
                     let comp_prof = self.computers.bot_profiles.get(&m.user_id);
                     let raw = match comp_prof {
-                        Some(p) if !p.preferred_model.trim().is_empty() => {
-                            p.preferred_model.trim()
-                        }
+                        Some(p) if !p.preferred_model.trim().is_empty() => p.preferred_model.trim(),
                         Some(p) if p.updated_at_ms > 0 => "",
                         _ => fb.preferred_model.trim(),
                     };
@@ -1300,7 +1340,8 @@ impl AppShell {
         }
         if self.stage.read(cx).active_chat_id == Some(chat_id) {
             let insp = self.inspector.read(cx);
-            if !insp.channel_draft_instructions.trim().is_empty() && cfg.instructions.trim().is_empty()
+            if !insp.channel_draft_instructions.trim().is_empty()
+                && cfg.instructions.trim().is_empty()
             {
                 cfg.instructions = insp.channel_draft_instructions.trim().to_string();
             }
@@ -1714,13 +1755,16 @@ impl AppShell {
             .cloned()
             .unwrap_or_default();
         let (members, _) = self.resolve_group_bot_members_from_items(record.chat_id, &cached);
-        let effective_prompt = if let Some(bot) =
-            members.iter().find(|m| m.bot_user_id == target_bot_id)
-        {
-            format!("@{} {}", bot.username.trim_start_matches('@'), record.prompt)
-        } else {
-            record.prompt
-        };
+        let effective_prompt =
+            if let Some(bot) = members.iter().find(|m| m.bot_user_id == target_bot_id) {
+                format!(
+                    "@{} {}",
+                    bot.username.trim_start_matches('@'),
+                    record.prompt
+                )
+            } else {
+                record.prompt
+            };
         self.dispatch_local_group_turn(
             record.chat_id,
             None,
@@ -3160,11 +3204,7 @@ fn upsert_group_bot_stage_message(
     let ts = format_authoritative_timestamp(Some(chrono::Utc::now().timestamp_millis()));
     let initials = {
         let i = derive_initials(&bot.display_name);
-        if i.is_empty() {
-            "AI".to_string()
-        } else {
-            i
-        }
+        if i.is_empty() { "AI".to_string() } else { i }
     };
     let color = peer_avatar_color(bot.bot_user_id.max(1) as u64);
 

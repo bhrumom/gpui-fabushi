@@ -1236,7 +1236,11 @@ impl TriviaQuizState {
             prompt: q.map(|item| item.prompt.clone()).unwrap_or_default(),
             choices: q.map(|item| item.choices.clone()).unwrap_or_default(),
             selected_choice: self.selected_choice,
-            correct_index: if self.awaiting_next { correct_idx } else { None },
+            correct_index: if self.awaiting_next {
+                correct_idx
+            } else {
+                None
+            },
             last_answer_correct: self.last_answer_correct,
             explanation: if self.awaiting_next {
                 q.and_then(|item| item.explanation.clone())
@@ -1311,12 +1315,7 @@ impl InteractiveFictionState {
         )
     }
 
-    fn apply_input(
-        &mut self,
-        input: GameInput,
-        score_delta: &mut i64,
-        status: &mut GameStatus,
-    ) {
+    fn apply_input(&mut self, input: GameInput, score_delta: &mut i64, status: &mut GameStatus) {
         let GameInput::SelectOption(idx) = input else {
             return;
         };
@@ -1494,7 +1493,9 @@ impl ArcadeDodgeState {
         let max_w = self.arena_width as f32;
         let max_h = self.arena_height as f32;
 
-        while self.accum_ms >= tick_u64 && ticks < MAX_TICKS_PER_STEP && *status == GameStatus::Playing
+        while self.accum_ms >= tick_u64
+            && ticks < MAX_TICKS_PER_STEP
+            && *status == GameStatus::Playing
         {
             self.accum_ms -= tick_u64;
             ticks += 1;
@@ -1527,8 +1528,9 @@ impl ArcadeDodgeState {
                     match ent.kind {
                         ArcadeEntityKind::Collectible => {
                             *combo = combo.saturating_add(1);
-                            let bonus = 50i64
-                                .saturating_add((combo.saturating_sub(1) as i64).saturating_mul(10));
+                            let bonus = 50i64.saturating_add(
+                                (combo.saturating_sub(1) as i64).saturating_mul(10),
+                            );
                             *score_delta = score_delta.saturating_add(bonus);
                             continue;
                         }
@@ -1673,7 +1675,9 @@ impl SnakeGridState {
         let w = self.grid_width as i32;
         let h = self.grid_height as i32;
 
-        while self.accum_ms >= tick_u64 && ticks < MAX_TICKS_PER_STEP && *status == GameStatus::Playing
+        while self.accum_ms >= tick_u64
+            && ticks < MAX_TICKS_PER_STEP
+            && *status == GameStatus::Playing
         {
             self.accum_ms -= tick_u64;
             ticks += 1;

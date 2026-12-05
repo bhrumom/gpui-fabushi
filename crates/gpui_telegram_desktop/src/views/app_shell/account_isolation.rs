@@ -194,7 +194,9 @@ impl AccountStorageLayout {
             "bot_browser",
             "local_fabushi",
         ];
-        PROBES.iter().any(|name| self.app_root_dir.join(name).exists())
+        PROBES
+            .iter()
+            .any(|name| self.app_root_dir.join(name).exists())
     }
 
     /// Prepares the isolated directory `<app_root_dir>/accounts/<scope.slug>/`.

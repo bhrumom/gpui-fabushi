@@ -15,17 +15,17 @@ use gpui_telegram_media::{AudioPlaybackEngine, VoiceRecorder};
 use gpui_telegram_proto::computer_contracts::{
     BotComputerProfileDto, ComputerNodeDto, PendingComputerCommandDto,
 };
-use gpui_telegram_proto::remote_control_contracts::{
-    McpOAuthGrantSummaryDto, RemoteAssistConfigDto, RemoteSessionDto,
-};
 use gpui_telegram_proto::contracts::auth::ContactDto;
 use gpui_telegram_proto::miniapp_contracts::{
     BotPublicProfileDto, BotRegistryEntry, FabushiBotSummaryDto, MiniAppEntry, MiniAppLaunchMode,
 };
-use gpui_telegram_webrtc::calls::group::{CallsGroupController, CallsGroupSpeakRequestsQueue};
-use gpui_telegram_webrtc::calls::WebRtcPeerTransport;
-use gpui_telegram_webrtc::media::DefaultAiMediaTap;
+use gpui_telegram_proto::remote_control_contracts::{
+    McpOAuthGrantSummaryDto, RemoteAssistConfigDto, RemoteSessionDto,
+};
 use gpui_telegram_webrtc::WebRtcCallEngine;
+use gpui_telegram_webrtc::calls::WebRtcPeerTransport;
+use gpui_telegram_webrtc::calls::group::{CallsGroupController, CallsGroupSpeakRequestsQueue};
+use gpui_telegram_webrtc::media::DefaultAiMediaTap;
 
 use crate::app::session::send_as_peers::SendAsPeersSession;
 use crate::app::updater::DesktopUpdateState;
@@ -52,7 +52,8 @@ pub struct ShellSessionSyncState {
     pub contacts_list: Vec<ContactDto>,
     pub rich_chats_by_id: HashMap<u64, HermesRichChatDto>,
     pub chat_peer_user_ids: HashMap<u64, u64>,
-    pub chat_members_by_chat: HashMap<u64, Vec<gpui_telegram_client::net::http_client::ChatMemberItem>>,
+    pub chat_members_by_chat:
+        HashMap<u64, Vec<gpui_telegram_client::net::http_client::ChatMemberItem>>,
     pub channel_lead_by_chat: HashMap<u64, u64>,
     pub pending_outgoing_nonces: HashMap<u64, u64>,
     pub resolved_outgoing_nonces: HashMap<u64, u64>,
@@ -72,7 +73,8 @@ pub struct ShellSessionSyncState {
     pub prefetched_history_chats: HashSet<u64>,
     pub has_connected_ws_once: bool,
     pub active_topic_by_chat: HashMap<u64, i64>,
-    pub forum_topics_by_chat: HashMap<u64, Vec<gpui_telegram_client::net::http_client::ForumTopicItem>>,
+    pub forum_topics_by_chat:
+        HashMap<u64, Vec<gpui_telegram_client::net::http_client::ForumTopicItem>>,
     pub chat_details_by_id: HashMap<u64, gpui_telegram_client::net::http_client::ChatDetails>,
     pub topic_histories: HashMap<(u64, i64), Vec<MessageItemModel>>,
     pub last_draft_by_chat_topic: HashMap<(u64, i64), String>,
@@ -242,7 +244,10 @@ impl ShellSessionSyncState {
     }
 
     pub fn draft_op_gen(&self, chat_id: u64) -> u64 {
-        self.draft_op_gen_by_chat.get(&chat_id).copied().unwrap_or(0)
+        self.draft_op_gen_by_chat
+            .get(&chat_id)
+            .copied()
+            .unwrap_or(0)
     }
 
     fn alloc_draft_op_gen(&mut self) -> u64 {
@@ -362,9 +367,8 @@ pub struct ShellMiniAppState {
     pub miniapp_launch_generation: u64,
     pub is_miniapp_minimized: bool,
     pub floating_pip_status: Option<FloatingPipStatus>,
-    pub pending_webmcp_commands: std::collections::VecDeque<
-        gpui_telegram_proto::miniapp_contracts::MiniAppWebMcpCommand,
-    >,
+    pub pending_webmcp_commands:
+        std::collections::VecDeque<gpui_telegram_proto::miniapp_contracts::MiniAppWebMcpCommand>,
     pub create_bot_box: Option<Entity<CreateManagedBotBoxPeers>>,
     pub bot_profile_box: Option<Entity<BotProfileBox>>,
     pub catalog_miniapps: Vec<MiniAppEntry>,

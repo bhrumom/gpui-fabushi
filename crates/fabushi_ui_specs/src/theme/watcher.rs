@@ -16,8 +16,8 @@ use serde::{Deserialize, Serialize};
 use super::oklab::is_valid_app_font_family;
 use super::tokens::{AppThemePalette, OpenBotColorScheme, OpenBotPalette, ThemePaletteError};
 use super::watcher_validate::{
-    is_valid_palette_id, read_theme_palettes_dir, validate_chat_background_hex,
     APPEARANCE_PREFERENCE_FILE_NAME, THEME_PALETTE_DIRECTORY, THEME_WATCHER_DEBOUNCE_MS,
+    is_valid_palette_id, read_theme_palettes_dir, validate_chat_background_hex,
 };
 
 /// User-facing appearance preference mode (`"system" | "light" | "dark"`).

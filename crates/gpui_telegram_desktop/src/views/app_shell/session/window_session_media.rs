@@ -72,12 +72,9 @@ impl Default for WindowSessionMediaSession {
 
 impl Render for WindowSessionMediaSession {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .text_xs()
-            .text_color(rgb(0x82868A))
-            .child(format!(
-                "SessionMedia: state={:?}, media={:?}, float={}",
-                self.playback_state, self.current_media_id, self.float_player_active
-            ))
+        div().text_xs().text_color(rgb(0x82868A)).child(format!(
+            "SessionMedia: state={:?}, media={:?}, float={}",
+            self.playback_state, self.current_media_id, self.float_player_active
+        ))
     }
 }

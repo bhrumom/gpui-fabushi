@@ -1,9 +1,9 @@
 //! Pure-Rust procedural coast backdrop helpers: sky, sun, skyline, yacht, helicopter, speedboat.
 
 use super::backdrop_core::{
-    cell, clamp01, count_for, disc, hash, js_round, lerp, line, rgb_mix, sprite, twinkling_stars,
-    wrap, ChatBackdropCells, ChatBackdropFrame, BURN_SECONDS, CHASE_SECONDS, FLAMES, HELI_BODY,
-    HELI_ROTOR, PARTY_COLORS, ROAD_HEIGHT, SPEEDBOAT, YACHT,
+    BURN_SECONDS, CHASE_SECONDS, ChatBackdropCells, ChatBackdropFrame, FLAMES, HELI_BODY,
+    HELI_ROTOR, PARTY_COLORS, ROAD_HEIGHT, SPEEDBOAT, YACHT, cell, clamp01, count_for, disc, hash,
+    js_round, lerp, line, rgb_mix, sprite, twinkling_stars, wrap,
 };
 
 pub(crate) struct CoastLayout {
@@ -59,7 +59,12 @@ pub(crate) fn party_color(index: f64) -> &'static str {
         .unwrap_or(PARTY_COLORS[0])
 }
 
-pub(crate) fn headlights<C: ChatBackdropCells + ?Sized>(cells: &mut C, front: f64, y: f64, direction: f64) {
+pub(crate) fn headlights<C: ChatBackdropCells + ?Sized>(
+    cells: &mut C,
+    front: f64,
+    y: f64,
+    direction: f64,
+) {
     for step in 0..7 {
         let step_f = step as f64;
         let beam_x = front + step_f * direction;
@@ -560,4 +565,3 @@ pub(crate) fn coast_speedboat<C: ChatBackdropCells + ?Sized>(
     ];
     sprite(cells, &SPEEDBOAT, x, y, &boat_palette, false, 1.0);
 }
-

@@ -39,13 +39,20 @@ impl WindowThemeThemes {
         } else {
             EmbeddedThemeType::DayBlue
         };
-        self.accent_color = if self.is_night_mode { 0x5288C1 } else { 0x2AABEE };
+        self.accent_color = if self.is_night_mode {
+            0x5288C1
+        } else {
+            0x2AABEE
+        };
         self.is_night_mode
     }
 
     pub fn set_theme(&mut self, theme: EmbeddedThemeType) {
         self.active_theme = theme;
-        self.is_night_mode = matches!(theme, EmbeddedThemeType::Night | EmbeddedThemeType::NightGreen);
+        self.is_night_mode = matches!(
+            theme,
+            EmbeddedThemeType::Night | EmbeddedThemeType::NightGreen
+        );
         self.accent_color = match theme {
             EmbeddedThemeType::DayBlue => 0x2AABEE,
             EmbeddedThemeType::DefaultClassic => 0x3390EC,
@@ -72,12 +79,9 @@ impl Default for WindowThemeThemes {
 
 impl Render for WindowThemeThemes {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .text_xs()
-            .text_color(rgb(0x82868A))
-            .child(format!(
-                "ThemeManager: theme={:?}, night={}, accent=#{:06X}",
-                self.active_theme, self.is_night_mode, self.accent_color
-            ))
+        div().text_xs().text_color(rgb(0x82868A)).child(format!(
+            "ThemeManager: theme={:?}, night={}, accent=#{:06X}",
+            self.active_theme, self.is_night_mode, self.accent_color
+        ))
     }
 }

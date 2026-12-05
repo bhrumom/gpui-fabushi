@@ -15,8 +15,8 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use fabushi_harness::gateway::{
-    build_proxy_aware_http_client, extract_jwt_exp_ms, ClientSubscriptionSyncItem,
-    CodexTokenManager, SubscriptionKind, DEFAULT_TOKEN_REFRESH_LEAD_TIME_MS,
+    ClientSubscriptionSyncItem, CodexTokenManager, DEFAULT_TOKEN_REFRESH_LEAD_TIME_MS,
+    SubscriptionKind, build_proxy_aware_http_client, extract_jwt_exp_ms,
 };
 use fabushi_ui_specs::contracts::providers::AgentProviderId;
 use serde_json::Value;
@@ -34,7 +34,10 @@ pub const USAGE_POLL_CACHE_TTL_MS: i64 = 4 * 60 * 1000;
 pub const USAGE_POLL_INTERVAL_SECS: u64 = 5 * 60;
 
 /// Maps window duration in minutes to OpenBot's Chinese & English labels (`5 小时` / `每周`).
-pub fn window_labels_for_duration(duration_mins: Option<u32>, fallback_index: usize) -> (String, String) {
+pub fn window_labels_for_duration(
+    duration_mins: Option<u32>,
+    fallback_index: usize,
+) -> (String, String) {
     match duration_mins {
         Some(m) if m >= 9_000 => ("每周".to_string(), "Weekly".to_string()),
         Some(m) if m >= 1_440 => {
@@ -124,7 +127,10 @@ pub fn parse_codex_wham_usage_json(body: &Value) -> Vec<UsageRingWindow> {
     let rl = body.get("rate_limit").unwrap_or(body);
     let mut windows = parse_codex_rate_limit_object(rl);
     if windows.is_empty() {
-        if let Some(additional) = body.get("additional_rate_limits").and_then(|v| v.as_array()) {
+        if let Some(additional) = body
+            .get("additional_rate_limits")
+            .and_then(|v| v.as_array())
+        {
             for item in additional {
                 let candidate_rl = item.get("rate_limit").unwrap_or(item);
                 let parsed = parse_codex_rate_limit_object(candidate_rl);
@@ -143,10 +149,7 @@ pub fn parse_codex_wham_usage_json(body: &Value) -> Vec<UsageRingWindow> {
 /// Parses Claude `GET /api/oauth/usage` JSON payload into OpenBot windows.
 pub fn parse_claude_oauth_usage_json(body: &Value) -> Vec<UsageRingWindow> {
     let mut windows = Vec::new();
-    let specs: &[(&str, u32, usize)] = &[
-        ("five_hour", 300, 0),
-        ("seven_day", 10_080, 1),
-    ];
+    let specs: &[(&str, u32, usize)] = &[("five_hour", 300, 0), ("seven_day", 10_080, 1)];
     for &(field, default_mins, idx) in specs {
         let Some(win) = body.get(field).and_then(|v| v.as_object()) else {
             continue;
@@ -197,21 +200,19 @@ pub fn parse_kimi_usage_json(body: &Value) -> Vec<UsageRingWindow> {
             let Some(pct) = used_pct else {
                 continue;
             };
-            let dur_mins = item
-                .get("window")
-                .and_then(|w| {
-                    let dur = w.get("duration").and_then(|v| v.as_u64())?;
-                    let unit = w.get("timeUnit").and_then(|v| v.as_str()).unwrap_or("");
-                    if unit.contains("HOUR") {
-                        Some((dur * 60) as u32)
-                    } else if unit.contains("DAY") {
-                        Some((dur * 1440) as u32)
-                    } else if unit.contains("MINUTE") {
-                        Some(dur as u32)
-                    } else {
-                        None
-                    }
-                });
+            let dur_mins = item.get("window").and_then(|w| {
+                let dur = w.get("duration").and_then(|v| v.as_u64())?;
+                let unit = w.get("timeUnit").and_then(|v| v.as_str()).unwrap_or("");
+                if unit.contains("HOUR") {
+                    Some((dur * 60) as u32)
+                } else if unit.contains("DAY") {
+                    Some((dur * 1440) as u32)
+                } else if unit.contains("MINUTE") {
+                    Some(dur as u32)
+                } else {
+                    None
+                }
+            });
             let resets_at = detail
                 .get("resetTime")
                 .and_then(parse_iso_or_unix_timestamp);
@@ -244,10 +245,7 @@ pub fn parse_kimi_usage_json(body: &Value) -> Vec<UsageRingWindow> {
 /// Parses OpenCode Go `GET /zen/go/v1/usage` JSON payload into OpenBot windows.
 pub fn parse_opencode_go_usage_json(body: &Value) -> Vec<UsageRingWindow> {
     let mut windows = Vec::new();
-    let specs: &[(&str, u32, usize)] = &[
-        ("rollingUsage", 300, 0),
-        ("weeklyUsage", 10_080, 1),
-    ];
+    let specs: &[(&str, u32, usize)] = &[("rollingUsage", 300, 0), ("weeklyUsage", 10_080, 1)];
     for &(field, default_mins, idx) in specs {
         let Some(win) = body.get(field).and_then(|v| v.as_object()) else {
             continue;
@@ -279,7 +277,11 @@ pub fn parse_opencode_go_usage_json(body: &Value) -> Vec<UsageRingWindow> {
     windows
 }
 
-fn read_fresher_codex_token_from_disk(source_path: &str, cached_exp_ms: Option<i64>, now_ms: i64) -> Option<String> {
+fn read_fresher_codex_token_from_disk(
+    source_path: &str,
+    cached_exp_ms: Option<i64>,
+    now_ms: i64,
+) -> Option<String> {
     if !source_path.ends_with("auth.json") {
         return None;
     }
@@ -293,8 +295,8 @@ fn read_fresher_codex_token_from_disk(source_path: &str, cached_exp_ms: Option<i
         .map(str::trim)
         .filter(|s| !s.is_empty())?;
     let disk_exp = extract_jwt_exp_ms(disk_tok);
-    let disk_fresh = disk_exp
-        .is_none_or(|exp| exp > now_ms.saturating_add(DEFAULT_TOKEN_REFRESH_LEAD_TIME_MS));
+    let disk_fresh =
+        disk_exp.is_none_or(|exp| exp > now_ms.saturating_add(DEFAULT_TOKEN_REFRESH_LEAD_TIME_MS));
     if !disk_fresh {
         return None;
     }
@@ -490,7 +492,10 @@ async fn fetch_kimi_live_usage_from_home(
     home: &Path,
     endpoint_url: &str,
 ) -> Option<UsageRingMetric> {
-    let cred_path = home.join(".kimi").join("credentials").join("kimi-code.json");
+    let cred_path = home
+        .join(".kimi")
+        .join("credentials")
+        .join("kimi-code.json");
     let raw = std::fs::read_to_string(&cred_path).ok()?;
     let val: Value = serde_json::from_str(&raw).ok()?;
     let token = val
@@ -572,7 +577,8 @@ pub async fn poll_live_provider_usage_rings(
         return Vec::new();
     }
 
-    let http = build_proxy_aware_http_client(Some(Duration::from_secs(6)), Some(Duration::from_secs(10)));
+    let http =
+        build_proxy_aware_http_client(Some(Duration::from_secs(6)), Some(Duration::from_secs(10)));
     let mut rings: Vec<UsageRingMetric> = Vec::new();
 
     // 1. ChatGPT / Codex (poll ALL connected active accounts, grouped into 1 provider ring)
@@ -594,7 +600,9 @@ pub async fn poll_live_provider_usage_rings(
         .iter()
         .filter(|i| i.account.kind == SubscriptionKind::ClaudeCode && i.account.active)
     {
-        if let Some(metric) = fetch_claude_live_usage(&http, claude_item, CLAUDE_OAUTH_USAGE_URL).await {
+        if let Some(metric) =
+            fetch_claude_live_usage(&http, claude_item, CLAUDE_OAUTH_USAGE_URL).await
+        {
             claude_entries.push((claude_item.account.id.clone(), metric));
         }
     }
@@ -604,7 +612,9 @@ pub async fn poll_live_provider_usage_rings(
 
     // 3. Kimi (when `~/.kimi/credentials/kimi-code.json` exists)
     if let Some(home) = home_dir {
-        if let Some(metric) = fetch_kimi_live_usage_from_home(&http, home, KIMI_CODING_USAGE_URL).await {
+        if let Some(metric) =
+            fetch_kimi_live_usage_from_home(&http, home, KIMI_CODING_USAGE_URL).await
+        {
             rings.push(metric);
         }
     }

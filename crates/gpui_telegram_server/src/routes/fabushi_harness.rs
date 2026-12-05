@@ -10,22 +10,21 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::{
+    Router,
     body::Body,
     extract::{Path, Query, State},
     http::{HeaderName, HeaderValue, Request, StatusCode, Uri},
     middleware::Next,
     response::{IntoResponse, Json, Response},
     routing::{delete, get, patch, post},
-    Router,
 };
 use fabushi_harness::mcp::{BotRelayGrant, RelayToolAuth, RelayToolRegistration};
 use fabushi_harness::memory::MemoryAddOutcome;
 use fabushi_harness::server_ops::{CreateBotInput, PatchBotInput, ServerOpsError};
 use gpui_telegram_core::types::{ChatId, UserId};
 use gpui_telegram_proto::fabushi_harness_contracts::{
-    FABUSHI_CANONICAL_API_PREFIX, FABUSHI_CANONICAL_PREFIX_HEADER,
-    FABUSHI_DEPRECATED_API_PREFIXES, FabushiErrorDetail, FabushiProviderUnavailableDto,
-    FabushiRpcRequest, FabushiRpcResponse,
+    FABUSHI_CANONICAL_API_PREFIX, FABUSHI_CANONICAL_PREFIX_HEADER, FABUSHI_DEPRECATED_API_PREFIXES,
+    FabushiErrorDetail, FabushiProviderUnavailableDto, FabushiRpcRequest, FabushiRpcResponse,
 };
 use gpui_telegram_proto::miniapp_contracts::{ChatCallbackRequest, PeerBotActionResult};
 use serde::Deserialize;
@@ -56,7 +55,9 @@ pub struct OptionalQueryFilter {
 pub fn is_deprecated_legacy_prefix(path: &str) -> bool {
     FABUSHI_DEPRECATED_API_PREFIXES.iter().any(|prefix| {
         path == *prefix
-            || path.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('/'))
+            || path
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('/'))
     })
 }
 
@@ -71,13 +72,25 @@ pub fn rewrite_legacy_api_path(path: &str) -> Option<String> {
         return Some(format!("/api/v1/fabushi/magpie/{rest}"));
     }
     if let Some(rest) = path.strip_prefix("/api/v1/hermes/") {
-        if rest == "worktrees" || rest.starts_with("worktrees/") { return None; }
+        if rest == "worktrees" || rest.starts_with("worktrees/") {
+            return None;
+        }
         return Some(format!("/api/v1/fabushi/{rest}"));
     }
-    if let Some(rest) = path.strip_prefix("/api/v1/openbot/") { return Some(format!("/api/v1/fabushi/{rest}")); }
+    if let Some(rest) = path.strip_prefix("/api/v1/openbot/") {
+        return Some(format!("/api/v1/fabushi/{rest}"));
+    }
     if let Some(rest) = path.strip_prefix("/api/v1/orca/") {
-        if rest == "ide/orca-yaml/parse" { return Some("/api/v1/fabushi/ide/config/parse".to_string()); }
-        for ide_top in ["ide/worktrees", "ide/artifacts", "ide/diff-annotations", "ide/vault", "ide/plugins"] {
+        if rest == "ide/orca-yaml/parse" {
+            return Some("/api/v1/fabushi/ide/config/parse".to_string());
+        }
+        for ide_top in [
+            "ide/worktrees",
+            "ide/artifacts",
+            "ide/diff-annotations",
+            "ide/vault",
+            "ide/plugins",
+        ] {
             if rest == ide_top || rest.starts_with(&format!("{ide_top}/")) {
                 let stripped = rest.strip_prefix("ide/").unwrap_or(rest);
                 return Some(format!("/api/v1/fabushi/{stripped}"));
@@ -107,14 +120,22 @@ pub fn attach_legacy_prefix_rewrite_fallback(router: Router) -> Router {
             let Some(new_path) = rewrite_legacy_api_path(&orig_path) else {
                 return StatusCode::NOT_FOUND.into_response();
             };
-            let path_and_query = match req.uri().query() { Some(q) => format!("{new_path}?{q}"), None => new_path, };
-            if let Ok(new_uri) = path_and_query.parse::<Uri>() { *req.uri_mut() = new_uri; }
+            let path_and_query = match req.uri().query() {
+                Some(q) => format!("{new_path}?{q}"),
+                None => new_path,
+            };
+            if let Ok(new_uri) = path_and_query.parse::<Uri>() {
+                *req.uri_mut() = new_uri;
+            }
             let mut resp = match target.oneshot(req).await {
                 Ok(r) => r,
                 Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
             };
             let headers = resp.headers_mut();
-            headers.insert(HeaderName::from_static("deprecation"), HeaderValue::from_static("true"));
+            headers.insert(
+                HeaderName::from_static("deprecation"),
+                HeaderValue::from_static("true"),
+            );
             headers.insert(
                 HeaderName::from_static(FABUSHI_CANONICAL_PREFIX_HEADER),
                 HeaderValue::from_static(FABUSHI_CANONICAL_API_PREFIX),
@@ -130,7 +151,10 @@ pub async fn legacy_prefix_deprecation_middleware(req: Request<Body>, next: Next
     let mut resp = next.run(req).await;
     if deprecated {
         let headers = resp.headers_mut();
-        headers.insert(HeaderName::from_static("deprecation"), HeaderValue::from_static("true"));
+        headers.insert(
+            HeaderName::from_static("deprecation"),
+            HeaderValue::from_static("true"),
+        );
         headers.insert(
             HeaderName::from_static(FABUSHI_CANONICAL_PREFIX_HEADER),
             HeaderValue::from_static(FABUSHI_CANONICAL_API_PREFIX),
@@ -140,19 +164,28 @@ pub async fn legacy_prefix_deprecation_middleware(req: Request<Body>, next: Next
 }
 
 fn ops_err(err: ServerOpsError) -> Response {
-    let status = StatusCode::from_u16(err.http_status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let status =
+        StatusCode::from_u16(err.http_status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     (
         status,
         Json(json!({ "error": { "code": err.code(), "message": err.to_string() } })),
-    ).into_response()
+    )
+        .into_response()
 }
 
-fn ok_json<T: serde::Serialize>(val: T) -> Response { (StatusCode::OK, Json(val)).into_response() }
+fn ok_json<T: serde::Serialize>(val: T) -> Response {
+    (StatusCode::OK, Json(val)).into_response()
+}
 
-fn created_json<T: serde::Serialize>(val: T) -> Response { (StatusCode::CREATED, Json(val)).into_response() }
+fn created_json<T: serde::Serialize>(val: T) -> Response {
+    (StatusCode::CREATED, Json(val)).into_response()
+}
 
 fn str_field<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a str> {
-    keys.iter().find_map(|k| v.get(*k).and_then(Value::as_str)).map(str::trim).filter(|s| !s.is_empty())
+    keys.iter()
+        .find_map(|k| v.get(*k).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
 }
 
 // ---------------------------------------------------------------------------
@@ -161,7 +194,11 @@ fn str_field<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a str> {
 
 pub async fn harness_status(_auth: AuthBearer, State(state): State<Arc<AppState>>) -> Response {
     let dto = state.harness.health_dto();
-    let status = if dto.healthy { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE };
+    let status = if dto.healthy {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
     (status, Json(dto)).into_response()
 }
 
@@ -170,10 +207,20 @@ pub async fn harness_overview(auth: AuthBearer, State(state): State<Arc<AppState
         Ok(eng) => eng,
         Err(resp) => return resp,
     };
-    let pending_db = user_engine.store().list_approvals(None, true).map(|v| v.len()).unwrap_or(0);
-    let pending_mem = user_engine.security().read().map(|s| s.approvals.pending.len()).unwrap_or(0);
+    let pending_db = user_engine
+        .store()
+        .list_approvals(None, true)
+        .map(|v| v.len())
+        .unwrap_or(0);
+    let pending_mem = user_engine
+        .security()
+        .read()
+        .map(|s| s.approvals.pending.len())
+        .unwrap_or(0);
     let gate_pending = state.approval_gates.read().await.len();
-    let dto = state.harness.overview_dto(pending_db.max(pending_mem).saturating_add(gate_pending));
+    let dto = state
+        .harness
+        .overview_dto(pending_db.max(pending_mem).saturating_add(gate_pending));
     ok_json(dto)
 }
 
@@ -181,19 +228,33 @@ pub async fn harness_tools_list(
     _auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Query(query): Query<HarnessToolsQuery>,
-) -> Response { ok_json(state.harness.tool_catalog_response(query.q.as_deref(), query.limit.unwrap_or(10))) }
+) -> Response {
+    ok_json(
+        state
+            .harness
+            .tool_catalog_response(query.q.as_deref(), query.limit.unwrap_or(10)),
+    )
+}
 
 pub async fn handle_rpc(
     auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Json(req): Json<FabushiRpcRequest>,
 ) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(resp) => return resp, };
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(resp) => return resp,
+    };
     match ws.ops.dispatch_rpc(&req.method, req.params).await {
         Ok(result) => ok_json(FabushiRpcResponse::ok(result)),
         Err(err) => {
-            let status = StatusCode::from_u16(err.http_status_code()).unwrap_or(StatusCode::BAD_REQUEST);
-            (status, Json(FabushiRpcResponse::err(err.code(), err.to_string()))).into_response()
+            let status =
+                StatusCode::from_u16(err.http_status_code()).unwrap_or(StatusCode::BAD_REQUEST);
+            (
+                status,
+                Json(FabushiRpcResponse::err(err.code(), err.to_string())),
+            )
+                .into_response()
         }
     }
 }
@@ -203,12 +264,25 @@ pub async fn handle_rpc(
 // ---------------------------------------------------------------------------
 
 async fn bots_list(auth: AuthBearer, State(state): State<Arc<AppState>>) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(r) => return r, };
-    match ws.ops.bots().list_bots() { Ok(list) => ok_json(list), Err(e) => ops_err(e), }
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
+    match ws.ops.bots().list_bots() {
+        Ok(list) => ok_json(list),
+        Err(e) => ops_err(e),
+    }
 }
 
-async fn bots_create(auth: AuthBearer, State(state): State<Arc<AppState>>, Json(body): Json<Value>,) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(r) => return r, };
+async fn bots_create(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
     let input = CreateBotInput {
         id: str_field(&body, &["id", "bot_id"]).map(str::to_string),
         name: str_field(&body, &["name"]).unwrap_or("").to_string(),
@@ -219,7 +293,10 @@ async fn bots_create(auth: AuthBearer, State(state): State<Arc<AppState>>, Json(
         skill_projects: Vec::new(),
         metadata: BTreeMap::new(),
     };
-    match ws.ops.bots().create_bot(input) { Ok(bot) => created_json(bot), Err(e) => ops_err(e), }
+    match ws.ops.bots().create_bot(input) {
+        Ok(bot) => created_json(bot),
+        Err(e) => ops_err(e),
+    }
 }
 
 async fn bots_templates() -> Response {
@@ -230,9 +307,19 @@ async fn bots_templates() -> Response {
     ]))
 }
 
-async fn bots_get(auth: AuthBearer, State(state): State<Arc<AppState>>, Path(bot_id): Path<String>,) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(r) => return r, };
-    match ws.ops.bots().get_bot(&bot_id) { Ok(bot) => ok_json(bot), Err(e) => ops_err(e), }
+async fn bots_get(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Path(bot_id): Path<String>,
+) -> Response {
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
+    match ws.ops.bots().get_bot(&bot_id) {
+        Ok(bot) => ok_json(bot),
+        Err(e) => ops_err(e),
+    }
 }
 
 async fn bots_patch(
@@ -241,7 +328,10 @@ async fn bots_patch(
     Path(bot_id): Path<String>,
     Json(body): Json<Value>,
 ) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(r) => return r, };
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
     let patch = PatchBotInput {
         name: str_field(&body, &["name"]).map(str::to_string),
         agent: str_field(&body, &["agent"]).map(str::to_string),
@@ -250,11 +340,21 @@ async fn bots_patch(
         avatar_color: str_field(&body, &["avatar_color", "avatarColor"]).map(str::to_string),
         ..Default::default()
     };
-    match ws.ops.bots().patch_bot(&bot_id, patch) { Ok(bot) => ok_json(bot), Err(e) => ops_err(e), }
+    match ws.ops.bots().patch_bot(&bot_id, patch) {
+        Ok(bot) => ok_json(bot),
+        Err(e) => ops_err(e),
+    }
 }
 
-async fn bots_delete(auth: AuthBearer, State(state): State<Arc<AppState>>, Path(bot_id): Path<String>,) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(r) => return r, };
+async fn bots_delete(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Path(bot_id): Path<String>,
+) -> Response {
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
     match ws.ops.bots().delete_bot(&bot_id) {
         Ok(deleted) => ok_json(json!({ "deleted": deleted, "bot_id": bot_id })),
         Err(e) => ops_err(e),
@@ -267,10 +367,19 @@ async fn bots_memory_get(
     Path(bot_id): Path<String>,
     Query(q): Query<OptionalQueryFilter>,
 ) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(r) => return r, };
-    if let Err(e) = ws.ops.bots().get_bot(&bot_id) { return ops_err(e); }
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
+    if let Err(e) = ws.ops.bots().get_bot(&bot_id) {
+        return ops_err(e);
+    }
     let query = q.q.or(q.query).unwrap_or_default();
-    match ws.ops.bots().search_memory(&query, Some(&bot_id), q.limit.unwrap_or(25)) {
+    match ws
+        .ops
+        .bots()
+        .search_memory(&query, Some(&bot_id), q.limit.unwrap_or(25))
+    {
         Ok(hits) => ok_json(json!({ "bot_id": bot_id, "hits": hits })),
         Err(e) => ops_err(e),
     }
@@ -282,13 +391,30 @@ async fn bots_memory_write(
     Path(bot_id): Path<String>,
     Json(body): Json<Value>,
 ) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(r) => return r, };
-    if let Err(e) = ws.ops.bots().get_bot(&bot_id) { return ops_err(e); }
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
+    if let Err(e) = ws.ops.bots().get_bot(&bot_id) {
+        return ops_err(e);
+    }
     let content = str_field(&body, &["content", "text", "fact"]).unwrap_or("");
-    if content.is_empty() { return ops_err(ServerOpsError::InvalidArgument("missing `content`".into())); }
-    match ws.ops.bots().add_memory_fact(&bot_id, content, Vec::new(), true) {
-        Ok(MemoryAddOutcome::Added { fact_id }) => ok_json(json!({ "outcome": "added", "fact_id": fact_id })),
-        Ok(MemoryAddOutcome::BlockedByReaddGuard { fact_preview, forgotten_at_ms, expires_at_ms }) => ok_json(json!({
+    if content.is_empty() {
+        return ops_err(ServerOpsError::InvalidArgument("missing `content`".into()));
+    }
+    match ws
+        .ops
+        .bots()
+        .add_memory_fact(&bot_id, content, Vec::new(), true)
+    {
+        Ok(MemoryAddOutcome::Added { fact_id }) => {
+            ok_json(json!({ "outcome": "added", "fact_id": fact_id }))
+        }
+        Ok(MemoryAddOutcome::BlockedByReaddGuard {
+            fact_preview,
+            forgotten_at_ms,
+            expires_at_ms,
+        }) => ok_json(json!({
             "outcome": "blocked_by_readd_guard",
             "fact_preview": fact_preview,
             "forgotten_at_ms": forgotten_at_ms,
@@ -304,8 +430,13 @@ async fn bots_memory_forget(
     Path(bot_id): Path<String>,
     Json(body): Json<Value>,
 ) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(r) => return r, };
-    if let Err(e) = ws.ops.bots().get_bot(&bot_id) { return ops_err(e); }
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
+    if let Err(e) = ws.ops.bots().get_bot(&bot_id) {
+        return ops_err(e);
+    }
     let text = str_field(&body, &["fact", "query", "content", "text"]).unwrap_or("");
     match ws.ops.bots().forget_memory_fact(text) {
         Ok(removed) => ok_json(json!({ "removed": removed })),
@@ -319,19 +450,29 @@ async fn bots_tidy_up(
     Path(bot_id): Path<String>,
     Json(body): Json<Value>,
 ) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(r) => return r, };
-    if let Err(e) = ws.ops.bots().get_bot(&bot_id) { return ops_err(e); }
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
+    if let Err(e) = ws.ops.bots().get_bot(&bot_id) {
+        return ops_err(e);
+    }
     if let Some(draft) = body.get("draft") {
         let mut applied = 0usize;
         if let Some(learned) = draft.get("learned").and_then(Value::as_array) {
             for item in learned {
                 if let Some(line) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                    let _ = ws.ops.bots().add_memory_fact(&bot_id, line, vec!["tidy_up".into()], false);
+                    let _ =
+                        ws.ops
+                            .bots()
+                            .add_memory_fact(&bot_id, line, vec!["tidy_up".into()], false);
                     applied += 1;
                 }
             }
         }
-        return ok_json(json!({ "outcome": "applied", "bot_id": bot_id, "facts_applied": applied }));
+        return ok_json(
+            json!({ "outcome": "applied", "bot_id": bot_id, "facts_applied": applied }),
+        );
     }
     // Honest fail-closed unavailable when no real LLM provider or explicit draft is supplied.
     let dto = FabushiProviderUnavailableDto {
@@ -351,8 +492,14 @@ async fn bots_items_list(
     State(state): State<Arc<AppState>>,
     Path(bot_id): Path<String>,
 ) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(r) => return r, };
-    match ws.ops.bots().list_items(&bot_id) { Ok(items) => ok_json(items), Err(e) => ops_err(e), }
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
+    match ws.ops.bots().list_items(&bot_id) {
+        Ok(items) => ok_json(items),
+        Err(e) => ops_err(e),
+    }
 }
 
 async fn bots_items_create(
@@ -361,9 +508,16 @@ async fn bots_items_create(
     Path(bot_id): Path<String>,
     Json(body): Json<Value>,
 ) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(r) => return r, };
-    let title = str_field(&body, &["title"]).unwrap_or("Untitled").to_string();
-    let desc = str_field(&body, &["body", "description"]).unwrap_or("").to_string();
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
+    let title = str_field(&body, &["title"])
+        .unwrap_or("Untitled")
+        .to_string();
+    let desc = str_field(&body, &["body", "description"])
+        .unwrap_or("")
+        .to_string();
     let prio = str_field(&body, &["priority"]).map(str::to_string);
     match ws.ops.bots().create_item(&bot_id, title, desc, prio) {
         Ok(item) => created_json(item),
@@ -376,8 +530,14 @@ async fn bots_up_next_get(
     State(state): State<Arc<AppState>>,
     Path(bot_id): Path<String>,
 ) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(r) => return r, };
-    match ws.ops.bots().list_up_next(&bot_id) { Ok(items) => ok_json(items), Err(e) => ops_err(e), }
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
+    match ws.ops.bots().list_up_next(&bot_id) {
+        Ok(items) => ok_json(items),
+        Err(e) => ops_err(e),
+    }
 }
 
 async fn bots_up_next_post(
@@ -386,9 +546,17 @@ async fn bots_up_next_post(
     Path(bot_id): Path<String>,
     Json(body): Json<Value>,
 ) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(r) => return r, };
-    let prompt = str_field(&body, &["prompt", "text"]).unwrap_or("").to_string();
-    match ws.ops.bots().enqueue_up_next(&bot_id, prompt) { Ok(item) => created_json(item), Err(e) => ops_err(e), }
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
+    let prompt = str_field(&body, &["prompt", "text"])
+        .unwrap_or("")
+        .to_string();
+    match ws.ops.bots().enqueue_up_next(&bot_id, prompt) {
+        Ok(item) => created_json(item),
+        Err(e) => ops_err(e),
+    }
 }
 
 async fn bots_package_export(
@@ -396,8 +564,14 @@ async fn bots_package_export(
     State(state): State<Arc<AppState>>,
     Path(bot_id): Path<String>,
 ) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(r) => return r, };
-    match ws.ops.bots().export_bot_package(&bot_id) { Ok(pkg) => ok_json(pkg), Err(e) => ops_err(e), }
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
+    match ws.ops.bots().export_bot_package(&bot_id) {
+        Ok(pkg) => ok_json(pkg),
+        Err(e) => ops_err(e),
+    }
 }
 
 async fn bots_package_import(
@@ -405,22 +579,53 @@ async fn bots_package_import(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(r) => return r, };
-    match ws.ops.bots().import_bot_package(body) { Ok(bot) => created_json(bot), Err(e) => ops_err(e), }
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
+    match ws.ops.bots().import_bot_package(body) {
+        Ok(bot) => created_json(bot),
+        Err(e) => ops_err(e),
+    }
 }
 
 async fn groups_list(auth: AuthBearer, State(state): State<Arc<AppState>>) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(r) => return r, };
-    match ws.ops.bots().list_groups() { Ok(g) => ok_json(g), Err(e) => ops_err(e), }
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
+    match ws.ops.bots().list_groups() {
+        Ok(g) => ok_json(g),
+        Err(e) => ops_err(e),
+    }
 }
 
-async fn groups_create(auth: AuthBearer, State(state): State<Arc<AppState>>, Json(body): Json<Value>,) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(r) => return r, };
+async fn groups_create(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
     let name = str_field(&body, &["name"]).unwrap_or("Group").to_string();
     let desc = str_field(&body, &["description"]).unwrap_or("").to_string();
-    let members = body.get("member_bot_ids").or_else(|| body.get("members")).and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
-    match ws.ops.bots().create_group(name, members, desc) { Ok(g) => created_json(g), Err(e) => ops_err(e), }
+    let members = body
+        .get("member_bot_ids")
+        .or_else(|| body.get("members"))
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    match ws.ops.bots().create_group(name, members, desc) {
+        Ok(g) => created_json(g),
+        Err(e) => ops_err(e),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -428,18 +633,37 @@ async fn groups_create(auth: AuthBearer, State(state): State<Arc<AppState>>, Jso
 // ---------------------------------------------------------------------------
 
 async fn webhooks_list(auth: AuthBearer, State(state): State<Arc<AppState>>) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(r) => return r, };
-    match ws.ops.bots().list_webhooks() { Ok(hooks) => ok_json(hooks), Err(e) => ops_err(e), }
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
+    match ws.ops.bots().list_webhooks() {
+        Ok(hooks) => ok_json(hooks),
+        Err(e) => ops_err(e),
+    }
 }
 
-async fn webhooks_create(auth: AuthBearer, State(state): State<Arc<AppState>>, Json(body): Json<Value>,) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(r) => return r, };
-    let bot_id = str_field(&body, &["bot_id", "botId"]).unwrap_or("").to_string();
+async fn webhooks_create(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
+    let bot_id = str_field(&body, &["bot_id", "botId"])
+        .unwrap_or("")
+        .to_string();
     let name = str_field(&body, &["name"]).unwrap_or("Webhook").to_string();
-    let raw_secret = str_field(&body, &["secret"]).map(str::to_string)
+    let raw_secret = str_field(&body, &["secret"])
+        .map(str::to_string)
         .unwrap_or_else(|| format!("whsec_{}", uuid::Uuid::new_v4().simple()));
     match ws.ops.bots().create_webhook(bot_id, name, &raw_secret) {
-        Ok(rec) => { state.register_harness_webhook_owner(rec.id.clone(), auth.user_id); created_json(rec) }
+        Ok(rec) => {
+            state.register_harness_webhook_owner(rec.id.clone(), auth.user_id);
+            created_json(rec)
+        }
         Err(e) => ops_err(e),
     }
 }
@@ -449,7 +673,10 @@ async fn webhooks_delete(
     State(state): State<Arc<AppState>>,
     Path(hook_id): Path<String>,
 ) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(r) => return r, };
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
     match ws.ops.bots().delete_webhook(&hook_id) {
         Ok(deleted) => ok_json(json!({ "deleted": deleted })),
         Err(e) => ops_err(e),
@@ -464,8 +691,13 @@ async fn webhooks_ingest(
     let Some(ws) = state.resolve_harness_workspace_for_webhook(&hook_id, None) else {
         return ops_err(ServerOpsError::NotFound(format!("webhook `{hook_id}`")));
     };
-    let event = str_field(&body, &["event", "type"]).unwrap_or("webhook").to_string();
-    match ws.ops.bots().ingest_webhook(&hook_id, event, body) { Ok(call) => ok_json(call), Err(e) => ops_err(e), }
+    let event = str_field(&body, &["event", "type"])
+        .unwrap_or("webhook")
+        .to_string();
+    match ws.ops.bots().ingest_webhook(&hook_id, event, body) {
+        Ok(call) => ok_json(call),
+        Err(e) => ops_err(e),
+    }
 }
 
 async fn webhooks_calls(
@@ -473,16 +705,35 @@ async fn webhooks_calls(
     State(state): State<Arc<AppState>>,
     Path(hook_id): Path<String>,
 ) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(r) => return r, };
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
     // Enforce strict tenant isolation: webhook must exist in caller's own workspace.
-    let owns = ws.ops.bots().list_webhooks().map(|list| list.iter().any(|h| h.id == hook_id)).unwrap_or(false);
-    if !owns { return ops_err(ServerOpsError::NotFound(format!("webhook `{hook_id}`"))); }
-    match ws.ops.bots().list_webhook_calls(&hook_id) { Ok(calls) => ok_json(calls), Err(e) => ops_err(e), }
+    let owns = ws
+        .ops
+        .bots()
+        .list_webhooks()
+        .map(|list| list.iter().any(|h| h.id == hook_id))
+        .unwrap_or(false);
+    if !owns {
+        return ops_err(ServerOpsError::NotFound(format!("webhook `{hook_id}`")));
+    }
+    match ws.ops.bots().list_webhook_calls(&hook_id) {
+        Ok(calls) => ok_json(calls),
+        Err(e) => ops_err(e),
+    }
 }
 
 async fn automations_list(auth: AuthBearer, State(state): State<Arc<AppState>>) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(r) => return r, };
-    match ws.ops.bots().list_automations() { Ok(list) => ok_json(list), Err(e) => ops_err(e), }
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
+    match ws.ops.bots().list_automations() {
+        Ok(list) => ok_json(list),
+        Err(e) => ops_err(e),
+    }
 }
 
 async fn automations_create(
@@ -490,10 +741,19 @@ async fn automations_create(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(r) => return r, };
-    let bot_id = str_field(&body, &["bot_id", "botId"]).unwrap_or("").to_string();
-    let kind = str_field(&body, &["kind"]).unwrap_or("watch_pr").to_string();
-    let target = str_field(&body, &["target", "pr_url", "repo"]).unwrap_or("").to_string();
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
+    let bot_id = str_field(&body, &["bot_id", "botId"])
+        .unwrap_or("")
+        .to_string();
+    let kind = str_field(&body, &["kind"])
+        .unwrap_or("watch_pr")
+        .to_string();
+    let target = str_field(&body, &["target", "pr_url", "repo"])
+        .unwrap_or("")
+        .to_string();
     match ws.ops.bots().create_automation(bot_id, kind, target, body) {
         Ok(rec) => created_json(rec),
         Err(e) => ops_err(e),
@@ -505,8 +765,14 @@ async fn automations_get(
     State(state): State<Arc<AppState>>,
     Path(watch_id): Path<String>,
 ) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(r) => return r, };
-    match ws.ops.bots().get_automation(&watch_id) { Ok(rec) => ok_json(rec), Err(e) => ops_err(e), }
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
+    match ws.ops.bots().get_automation(&watch_id) {
+        Ok(rec) => ok_json(rec),
+        Err(e) => ops_err(e),
+    }
 }
 
 async fn automations_wake(
@@ -514,8 +780,14 @@ async fn automations_wake(
     State(state): State<Arc<AppState>>,
     Path(watch_id): Path<String>,
 ) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(r) => return r, };
-    match ws.ops.bots().wake_automation(&watch_id) { Ok(rec) => ok_json(rec), Err(e) => ops_err(e), }
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
+    match ws.ops.bots().wake_automation(&watch_id) {
+        Ok(rec) => ok_json(rec),
+        Err(e) => ops_err(e),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -523,8 +795,14 @@ async fn automations_wake(
 // ---------------------------------------------------------------------------
 
 async fn orch_runs_list(auth: AuthBearer, State(state): State<Arc<AppState>>) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(r) => return r, };
-    match ws.ops.workspace().list_runs() { Ok(runs) => ok_json(runs), Err(e) => ops_err(e), }
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
+    match ws.ops.workspace().list_runs() {
+        Ok(runs) => ok_json(runs),
+        Err(e) => ops_err(e),
+    }
 }
 
 async fn orch_runs_create(
@@ -532,15 +810,33 @@ async fn orch_runs_create(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(r) => return r, };
-    let title = str_field(&body, &["title", "name"]).unwrap_or("Orchestration Run").to_string();
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
+    let title = str_field(&body, &["title", "name"])
+        .unwrap_or("Orchestration Run")
+        .to_string();
     let host_id = str_field(&body, &["host_id"]).map(str::to_string);
-    match ws.ops.workspace().create_run(title, host_id, body) { Ok(run) => created_json(run), Err(e) => ops_err(e), }
+    match ws.ops.workspace().create_run(title, host_id, body) {
+        Ok(run) => created_json(run),
+        Err(e) => ops_err(e),
+    }
 }
 
-async fn orch_run_get(auth: AuthBearer, State(state): State<Arc<AppState>>, Path(run_id): Path<String>,) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(r) => return r, };
-    match ws.ops.workspace().get_run(&run_id) { Ok(run) => ok_json(run), Err(e) => ops_err(e), }
+async fn orch_run_get(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Path(run_id): Path<String>,
+) -> Response {
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
+    match ws.ops.workspace().get_run(&run_id) {
+        Ok(run) => ok_json(run),
+        Err(e) => ops_err(e),
+    }
 }
 
 async fn orch_tasks_create(
@@ -548,13 +844,28 @@ async fn orch_tasks_create(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(r) => return r, };
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
     let run_id = str_field(&body, &["run_id"]).unwrap_or("default");
     let title = str_field(&body, &["title"]).unwrap_or("Task").to_string();
     let assignee = str_field(&body, &["assignee"]).map(str::to_string);
-    let deps = body.get("dependencies").and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
-    match ws.ops.workspace().create_task(run_id, title, assignee, deps) {
+    let deps = body
+        .get("dependencies")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    match ws
+        .ops
+        .workspace()
+        .create_task(run_id, title, assignee, deps)
+    {
         Ok(t) => created_json(t),
         Err(e) => ops_err(e),
     }
@@ -566,11 +877,18 @@ async fn orch_task_transition(
     Path(task_id): Path<String>,
     Json(body): Json<Value>,
 ) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(r) => return r, };
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
     let run_id = str_field(&body, &["run_id"]).unwrap_or("default");
     let status = str_field(&body, &["status"]).unwrap_or("completed");
     let output = body.get("output").cloned();
-    match ws.ops.workspace().transition_task(run_id, &task_id, status, output) {
+    match ws
+        .ops
+        .workspace()
+        .transition_task(run_id, &task_id, status, output)
+    {
         Ok(t) => ok_json(t),
         Err(e) => ops_err(e),
     }
@@ -581,9 +899,16 @@ async fn orch_mailbox_get(
     State(state): State<Arc<AppState>>,
     Query(q): Query<OptionalQueryFilter>,
 ) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(r) => return r, };
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
     let run_id = q.run_id.as_deref().unwrap_or("default");
-    match ws.ops.workspace().check_mailbox(run_id, q.recipient.as_deref()) {
+    match ws
+        .ops
+        .workspace()
+        .check_mailbox(run_id, q.recipient.as_deref())
+    {
         Ok(msgs) => ok_json(msgs),
         Err(e) => ops_err(e),
     }
@@ -594,13 +919,20 @@ async fn orch_messages_post(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(r) => return r, };
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
     let run_id = str_field(&body, &["run_id"]).unwrap_or("default");
     let from = str_field(&body, &["from"]).unwrap_or("agent").to_string();
     let to = str_field(&body, &["to"]).unwrap_or("all").to_string();
     let kind = str_field(&body, &["kind"]).unwrap_or("note").to_string();
     let payload = body.get("payload").cloned().unwrap_or_else(|| json!({}));
-    match ws.ops.workspace().send_mailbox_message(run_id, from, to, kind, payload) {
+    match ws
+        .ops
+        .workspace()
+        .send_mailbox_message(run_id, from, to, kind, payload)
+    {
         Ok(msg) => created_json(msg),
         Err(e) => ops_err(e),
     }
@@ -611,10 +943,18 @@ async fn orch_gates_create(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(r) => return r, };
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
     let run_id = str_field(&body, &["run_id"]).unwrap_or("default");
-    let title = str_field(&body, &["title"]).unwrap_or("Approval Gate").to_string();
-    match ws.ops.workspace().create_gate(run_id, title) { Ok(g) => created_json(g), Err(e) => ops_err(e), }
+    let title = str_field(&body, &["title"])
+        .unwrap_or("Approval Gate")
+        .to_string();
+    match ws.ops.workspace().create_gate(run_id, title) {
+        Ok(g) => created_json(g),
+        Err(e) => ops_err(e),
+    }
 }
 
 async fn orch_gate_resolve(
@@ -623,19 +963,32 @@ async fn orch_gate_resolve(
     Path(gate_id): Path<String>,
     Json(body): Json<Value>,
 ) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(r) => return r, };
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
     let run_id = str_field(&body, &["run_id"]).unwrap_or("default");
     let status = str_field(&body, &["status", "decision"]).unwrap_or("approved");
     let resolution = body.get("resolution").cloned();
-    match ws.ops.workspace().resolve_gate(run_id, &gate_id, status, resolution) {
+    match ws
+        .ops
+        .workspace()
+        .resolve_gate(run_id, &gate_id, status, resolution)
+    {
         Ok(g) => ok_json(g),
         Err(e) => ops_err(e),
     }
 }
 
 async fn orch_hosts_list(auth: AuthBearer, State(state): State<Arc<AppState>>) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(r) => return r, };
-    match ws.ops.workspace().list_hosts() { Ok(h) => ok_json(h), Err(e) => ops_err(e), }
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
+    match ws.ops.workspace().list_hosts() {
+        Ok(h) => ok_json(h),
+        Err(e) => ops_err(e),
+    }
 }
 
 async fn orch_hosts_register(
@@ -643,9 +996,16 @@ async fn orch_hosts_register(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(r) => return r, };
-    let host_id = str_field(&body, &["host_id", "id"]).unwrap_or("remote").to_string();
-    let display = str_field(&body, &["display_name", "name"]).unwrap_or(&host_id).to_string();
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
+    let host_id = str_field(&body, &["host_id", "id"])
+        .unwrap_or("remote")
+        .to_string();
+    let display = str_field(&body, &["display_name", "name"])
+        .unwrap_or(&host_id)
+        .to_string();
     let endpoint = str_field(&body, &["endpoint"]).map(str::to_string);
     match ws.ops.workspace().register_host(host_id, display, endpoint) {
         Ok(h) => created_json(h),
@@ -658,14 +1018,26 @@ async fn orch_hosts_select(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(r) => return r, };
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
     let host_id = str_field(&body, &["host_id", "id"]).unwrap_or("local");
-    match ws.ops.workspace().select_host(host_id) { Ok(h) => ok_json(h), Err(e) => ops_err(e), }
+    match ws.ops.workspace().select_host(host_id) {
+        Ok(h) => ok_json(h),
+        Err(e) => ops_err(e),
+    }
 }
 
 async fn worktrees_list(auth: AuthBearer, State(state): State<Arc<AppState>>) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(r) => return r, };
-    match ws.ops.workspace().list_worktrees() { Ok(list) => ok_json(list), Err(e) => ops_err(e), }
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
+    match ws.ops.workspace().list_worktrees() {
+        Ok(list) => ok_json(list),
+        Err(e) => ops_err(e),
+    }
 }
 
 async fn worktrees_create(
@@ -673,12 +1045,20 @@ async fn worktrees_create(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(r) => return r, };
-    let repo_root = str_field(&body, &["repo_root", "repoRoot", "path"]).map(PathBuf::from)
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
+    let repo_root = str_field(&body, &["repo_root", "repoRoot", "path"])
+        .map(PathBuf::from)
         .unwrap_or_else(|| ws.data_dir.clone());
     let branch = str_field(&body, &["branch"]);
     let label = str_field(&body, &["label"]).map(str::to_string);
-    match ws.ops.workspace().create_worktree(&repo_root, branch, label) {
+    match ws
+        .ops
+        .workspace()
+        .create_worktree(&repo_root, branch, label)
+    {
         Ok(wt) => created_json(wt),
         Err(e) => ops_err(e),
     }
@@ -690,19 +1070,39 @@ async fn worktrees_patch(
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(r) => return r, };
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
     let label = str_field(&body, &["label"]).map(str::to_string);
-    let port = body.get("proxy_port").and_then(Value::as_u64).and_then(|p| u16::try_from(p).ok());
-    match ws.ops.workspace().patch_worktree(&id, label, port) { Ok(wt) => ok_json(wt), Err(e) => ops_err(e), }
+    let port = body
+        .get("proxy_port")
+        .and_then(Value::as_u64)
+        .and_then(|p| u16::try_from(p).ok());
+    match ws.ops.workspace().patch_worktree(&id, label, port) {
+        Ok(wt) => ok_json(wt),
+        Err(e) => ops_err(e),
+    }
 }
 
-async fn worktrees_delete(auth: AuthBearer, State(state): State<Arc<AppState>>, Path(id): Path<String>,) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(r) => return r, };
+async fn worktrees_delete(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Response {
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
     match ws.ops.workspace().delete_worktree(&id) {
         Ok(true) => ok_json(json!({ "deleted": true, "id": id })),
         Ok(false) => {
             let owner_id = format!("user_{}", auth.user_id.0);
-            let removed = state.opencode_runtime.worktrees.delete_worktree(&owner_id, &id, false).is_ok();
+            let removed = state
+                .opencode_runtime
+                .worktrees
+                .delete_worktree(&owner_id, &id, false)
+                .is_ok();
             if removed {
                 ok_json(json!({ "deleted": true, "id": id }))
             } else {
@@ -714,13 +1114,25 @@ async fn worktrees_delete(auth: AuthBearer, State(state): State<Arc<AppState>>, 
 }
 
 async fn worktrees_ports(auth: AuthBearer, State(state): State<Arc<AppState>>) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(r) => return r, };
-    match ws.ops.workspace().registered_worktree_ports() { Ok(ports) => ok_json(ports), Err(e) => ops_err(e), }
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
+    match ws.ops.workspace().registered_worktree_ports() {
+        Ok(ports) => ok_json(ports),
+        Err(e) => ops_err(e),
+    }
 }
 
 async fn artifacts_list(auth: AuthBearer, State(state): State<Arc<AppState>>) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(r) => return r, };
-    match ws.ops.workspace().list_artifacts() { Ok(list) => ok_json(list), Err(e) => ops_err(e), }
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
+    match ws.ops.workspace().list_artifacts() {
+        Ok(list) => ok_json(list),
+        Err(e) => ops_err(e),
+    }
 }
 
 async fn artifacts_create(
@@ -728,24 +1140,56 @@ async fn artifacts_create(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(r) => return r, };
-    let kind = str_field(&body, &["kind"]).unwrap_or("markdown").to_string();
-    let title = str_field(&body, &["title"]).unwrap_or("Artifact").to_string();
-    let content_type = str_field(&body, &["content_type"]).unwrap_or("text/markdown").to_string();
-    let text = str_field(&body, &["body", "content"]).unwrap_or("").to_string();
-    match ws.ops.workspace().create_artifact(kind, title, content_type, text, BTreeMap::new()) {
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
+    let kind = str_field(&body, &["kind"])
+        .unwrap_or("markdown")
+        .to_string();
+    let title = str_field(&body, &["title"])
+        .unwrap_or("Artifact")
+        .to_string();
+    let content_type = str_field(&body, &["content_type"])
+        .unwrap_or("text/markdown")
+        .to_string();
+    let text = str_field(&body, &["body", "content"])
+        .unwrap_or("")
+        .to_string();
+    match ws
+        .ops
+        .workspace()
+        .create_artifact(kind, title, content_type, text, BTreeMap::new())
+    {
         Ok(art) => created_json(art),
         Err(e) => ops_err(e),
     }
 }
 
-async fn artifacts_get(auth: AuthBearer, State(state): State<Arc<AppState>>, Path(id): Path<String>,) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(r) => return r, };
-    match ws.ops.workspace().get_artifact(&id) { Ok(art) => ok_json(art), Err(e) => ops_err(e), }
+async fn artifacts_get(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Response {
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
+    match ws.ops.workspace().get_artifact(&id) {
+        Ok(art) => ok_json(art),
+        Err(e) => ops_err(e),
+    }
 }
 
-async fn artifacts_delete(auth: AuthBearer, State(state): State<Arc<AppState>>, Path(id): Path<String>,) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(r) => return r, };
+async fn artifacts_delete(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Response {
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
     match ws.ops.workspace().delete_artifact(&id) {
         Ok(deleted) => ok_json(json!({ "deleted": deleted })),
         Err(e) => ops_err(e),
@@ -757,8 +1201,15 @@ async fn diff_annotations_list(
     State(state): State<Arc<AppState>>,
     Query(q): Query<OptionalQueryFilter>,
 ) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(r) => return r, };
-    match ws.ops.workspace().list_diff_annotations(q.worktree_id.as_deref()) {
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
+    match ws
+        .ops
+        .workspace()
+        .list_diff_annotations(q.worktree_id.as_deref())
+    {
         Ok(list) => ok_json(list),
         Err(e) => ops_err(e),
     }
@@ -769,13 +1220,24 @@ async fn diff_annotations_create(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(r) => return r, };
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
     let wt_id = str_field(&body, &["worktree_id"]).map(str::to_string);
-    let file_path = str_field(&body, &["file_path", "path"]).unwrap_or("").to_string();
+    let file_path = str_field(&body, &["file_path", "path"])
+        .unwrap_or("")
+        .to_string();
     let line = body.get("line").and_then(Value::as_u64).unwrap_or(1) as u32;
-    let comment = str_field(&body, &["comment", "body"]).unwrap_or("").to_string();
+    let comment = str_field(&body, &["comment", "body"])
+        .unwrap_or("")
+        .to_string();
     let author = str_field(&body, &["author"]).unwrap_or("user").to_string();
-    match ws.ops.workspace().create_diff_annotation(wt_id, file_path, line, comment, author) {
+    match ws
+        .ops
+        .workspace()
+        .create_diff_annotation(wt_id, file_path, line, comment, author)
+    {
         Ok(rec) => created_json(rec),
         Err(e) => ops_err(e),
     }
@@ -786,36 +1248,72 @@ async fn vault_search(
     State(state): State<Arc<AppState>>,
     Query(q): Query<OptionalQueryFilter>,
 ) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(r) => return r, };
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
     let query = q.q.or(q.query).unwrap_or_default();
-    match ws.ops.workspace().search_vault(&query, q.limit.unwrap_or(20)) {
+    match ws
+        .ops
+        .workspace()
+        .search_vault(&query, q.limit.unwrap_or(20))
+    {
         Ok(hits) => ok_json(hits),
         Err(e) => ops_err(e),
     }
 }
 
-async fn vault_index(auth: AuthBearer, State(state): State<Arc<AppState>>, Json(body): Json<Value>,) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(r) => return r, };
+async fn vault_index(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
     let doc_id = str_field(&body, &["doc_id", "id"]).map(str::to_string);
-    let title = str_field(&body, &["title"]).unwrap_or("Document").to_string();
+    let title = str_field(&body, &["title"])
+        .unwrap_or("Document")
+        .to_string();
     let path = str_field(&body, &["path"]).unwrap_or("").to_string();
-    let text = str_field(&body, &["body", "content"]).unwrap_or("").to_string();
-    match ws.ops.workspace().index_vault_doc(doc_id, title, path, text) {
+    let text = str_field(&body, &["body", "content"])
+        .unwrap_or("")
+        .to_string();
+    match ws
+        .ops
+        .workspace()
+        .index_vault_doc(doc_id, title, path, text)
+    {
         Ok(doc) => created_json(doc),
         Err(e) => ops_err(e),
     }
 }
 
-async fn plugins_list() -> Response { ok_json(json!({ "plugins": [], "status": "disabled_in_unified_harness" })) }
+async fn plugins_list() -> Response {
+    ok_json(json!({ "plugins": [], "status": "disabled_in_unified_harness" }))
+}
 
 async fn ide_usage(auth: AuthBearer, State(state): State<Arc<AppState>>) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(r) => return r, };
-    match ws.ops.summary() { Ok(sum) => ok_json(sum), Err(e) => ops_err(e), }
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
+    match ws.ops.summary() {
+        Ok(sum) => ok_json(sum),
+        Err(e) => ops_err(e),
+    }
 }
 
 async fn ide_profile_state_get(auth: AuthBearer, State(state): State<Arc<AppState>>) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(r) => return r, };
-    match ws.ops.workspace().get_profile_state() { Ok(v) => ok_json(v), Err(e) => ops_err(e), }
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
+    match ws.ops.workspace().get_profile_state() {
+        Ok(v) => ok_json(v),
+        Err(e) => ops_err(e),
+    }
 }
 
 async fn ide_profile_state_put(
@@ -823,21 +1321,39 @@ async fn ide_profile_state_put(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(r) => return r, };
-    match ws.ops.workspace().set_profile_state(body) { Ok(v) => ok_json(v), Err(e) => ops_err(e), }
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
+    match ws.ops.workspace().set_profile_state(body) {
+        Ok(v) => ok_json(v),
+        Err(e) => ops_err(e),
+    }
 }
 
 async fn relay_start(auth: AuthBearer, State(state): State<Arc<AppState>>) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(r) => return r, };
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
     match ws.ops.bots().ensure_tool_relay().await {
-        Ok(relay) => ok_json(json!({ "running": true, "endpoint": format!("http://{}", relay.addr()) })),
+        Ok(relay) => {
+            ok_json(json!({ "running": true, "endpoint": format!("http://{}", relay.addr()) }))
+        }
         Err(e) => ops_err(e),
     }
 }
 
 async fn relay_status(auth: AuthBearer, State(state): State<Arc<AppState>>) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(r) => return r, };
-    let ep = ws.ops.bots().tool_relay().map(|r| format!("http://{}", r.addr()));
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
+    let ep = ws
+        .ops
+        .bots()
+        .tool_relay()
+        .map(|r| format!("http://{}", r.addr()));
     ok_json(json!({ "running": ep.is_some(), "endpoint": ep }))
 }
 
@@ -846,22 +1362,51 @@ async fn relay_register_tool(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(r) => return r, };
-    let tool_handle = str_field(&body, &["tool_handle", "handle", "name"]).unwrap_or("").to_string();
-    let upstream_url = str_field(&body, &["upstream_url", "url"]).unwrap_or("").to_string();
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
+    let tool_handle = str_field(&body, &["tool_handle", "handle", "name"])
+        .unwrap_or("")
+        .to_string();
+    let upstream_url = str_field(&body, &["upstream_url", "url"])
+        .unwrap_or("")
+        .to_string();
     let allowed_folders: HashSet<String> = body
         .get("allowed_folders")
         .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
         .unwrap_or_default();
-    let allow_all_folders = body.get("allow_all_folders").and_then(Value::as_bool).unwrap_or(false);
+    let allow_all_folders = body
+        .get("allow_all_folders")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let headers: BTreeMap<String, String> = body
         .get("headers")
         .and_then(Value::as_object)
-        .map(|obj| obj.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string()))).collect())
+        .map(|obj| {
+            obj.iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                .collect()
+        })
         .unwrap_or_default();
-    let auth_cfg = if headers.is_empty() { RelayToolAuth::None } else { RelayToolAuth::StaticHeaders(headers) };
-    let reg = RelayToolRegistration { tool_handle, upstream_url, allowed_folders, allow_all_folders, auth: auth_cfg };
+    let auth_cfg = if headers.is_empty() {
+        RelayToolAuth::None
+    } else {
+        RelayToolAuth::StaticHeaders(headers)
+    };
+    let reg = RelayToolRegistration {
+        tool_handle,
+        upstream_url,
+        allowed_folders,
+        allow_all_folders,
+        auth: auth_cfg,
+    };
     match ws.ops.bots().register_relay_tool(reg).await {
         Ok(()) => ok_json(json!({ "registered": true })),
         Err(e) => ops_err(e),
@@ -873,16 +1418,31 @@ async fn relay_register_grant(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(r) => return r, };
-    let bot_id = str_field(&body, &["bot_id", "botId"]).unwrap_or("").to_string();
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
+    let bot_id = str_field(&body, &["bot_id", "botId"])
+        .unwrap_or("")
+        .to_string();
     let token = str_field(&body, &["token"]).unwrap_or("").to_string();
-    let folder = str_field(&body, &["folder"]).unwrap_or("default").to_string();
+    let folder = str_field(&body, &["folder"])
+        .unwrap_or("default")
+        .to_string();
     let allowed_tools: HashSet<String> = body
         .get("allowed_tools")
         .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
         .unwrap_or_default();
-    let allow_all_tools = body.get("allow_all_tools").and_then(Value::as_bool).unwrap_or(false);
+    let allow_all_tools = body
+        .get("allow_all_tools")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let grant = BotRelayGrant {
         bot_id,
         owner_id: format!("user_{}", auth.user_id.0),
@@ -897,14 +1457,28 @@ async fn relay_register_grant(
     }
 }
 
-async fn relay_revoke(auth: AuthBearer, State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(r) => return r, };
+async fn relay_revoke(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
     let bot_id = str_field(&body, &["bot_id", "botId"]).unwrap_or("");
     ok_json(json!({ "revoked": ws.ops.bots().revoke_relay_bot(bot_id) }))
 }
 
-async fn im_link_get(auth: AuthBearer, State(state): State<Arc<AppState>>, Path(bot_id): Path<String>) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(r) => return r, };
+async fn im_link_get(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Path(bot_id): Path<String>,
+) -> Response {
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
     let chat_id = ws.im_links.read().get(&bot_id).copied();
     ok_json(json!({ "bot_id": bot_id, "chat_id": chat_id }))
 }
@@ -915,7 +1489,10 @@ async fn im_link_post(
     Path(bot_id): Path<String>,
     Json(body): Json<Value>,
 ) -> Response {
-    let ws = match state.try_harness_workspace_for_user(auth.user_id) { Ok(ws) => ws, Err(r) => return r, };
+    let ws = match state.try_harness_workspace_for_user(auth.user_id) {
+        Ok(ws) => ws,
+        Err(r) => return r,
+    };
     let Some(chat_id) = body.get("chat_id").and_then(Value::as_i64) else {
         return ops_err(ServerOpsError::InvalidArgument("missing `chat_id`".into()));
     };
@@ -941,57 +1518,172 @@ pub async fn handle_harness_chat_callback(
 
 /// Canonical `/api/v1/fabushi/*` router backed exclusively by `fabushi_harness::server_ops`.
 pub fn canonical_router() -> Router<Arc<AppState>> {
-    Router::new().route("/api/v1/fabushi/harness/status", get(harness_status))
+    Router::new()
+        .route("/api/v1/fabushi/harness/status", get(harness_status))
         .route("/api/v1/fabushi/harness/overview", get(harness_overview))
         .route("/api/v1/fabushi/harness/tools", get(harness_tools_list))
         .route("/api/v1/fabushi/rpc", post(handle_rpc))
-        .route("/api/v1/fabushi/gateway/v1/models", get(magpie_api::magpie_gateway_models))
-        .route("/api/v1/fabushi/gateway/v1/chat/completions", post(magpie_api::magpie_gateway_chat_completions))
-        .route("/api/v1/fabushi/gateway/v1/responses", post(magpie_api::magpie_gateway_responses))
-        .route("/api/v1/fabushi/gateway/v1/messages", post(magpie_api::magpie_gateway_messages))
+        .route(
+            "/api/v1/fabushi/gateway/v1/models",
+            get(magpie_api::magpie_gateway_models),
+        )
+        .route(
+            "/api/v1/fabushi/gateway/v1/chat/completions",
+            post(magpie_api::magpie_gateway_chat_completions),
+        )
+        .route(
+            "/api/v1/fabushi/gateway/v1/responses",
+            post(magpie_api::magpie_gateway_responses),
+        )
+        .route(
+            "/api/v1/fabushi/gateway/v1/messages",
+            post(magpie_api::magpie_gateway_messages),
+        )
         // Orchestration
-        .route("/api/v1/fabushi/orchestration/runs", get(orch_runs_list).post(orch_runs_create))
-        .route("/api/v1/fabushi/orchestration/runs/{run_id}", get(orch_run_get))
-        .route("/api/v1/fabushi/orchestration/tasks", post(orch_tasks_create))
-        .route("/api/v1/fabushi/orchestration/tasks/{task_id}", patch(orch_task_transition))
-        .route("/api/v1/fabushi/orchestration/messages", post(orch_messages_post))
-        .route("/api/v1/fabushi/orchestration/mailbox", get(orch_mailbox_get))
-        .route("/api/v1/fabushi/orchestration/gates", post(orch_gates_create))
-        .route("/api/v1/fabushi/orchestration/gates/{id}/resolve", post(orch_gate_resolve))
-        .route("/api/v1/fabushi/orchestration/hosts", get(orch_hosts_list).post(orch_hosts_register))
-        .route("/api/v1/fabushi/orchestration/hosts/select", post(orch_hosts_select))
+        .route(
+            "/api/v1/fabushi/orchestration/runs",
+            get(orch_runs_list).post(orch_runs_create),
+        )
+        .route(
+            "/api/v1/fabushi/orchestration/runs/{run_id}",
+            get(orch_run_get),
+        )
+        .route(
+            "/api/v1/fabushi/orchestration/tasks",
+            post(orch_tasks_create),
+        )
+        .route(
+            "/api/v1/fabushi/orchestration/tasks/{task_id}",
+            patch(orch_task_transition),
+        )
+        .route(
+            "/api/v1/fabushi/orchestration/messages",
+            post(orch_messages_post),
+        )
+        .route(
+            "/api/v1/fabushi/orchestration/mailbox",
+            get(orch_mailbox_get),
+        )
+        .route(
+            "/api/v1/fabushi/orchestration/gates",
+            post(orch_gates_create),
+        )
+        .route(
+            "/api/v1/fabushi/orchestration/gates/{id}/resolve",
+            post(orch_gate_resolve),
+        )
+        .route(
+            "/api/v1/fabushi/orchestration/hosts",
+            get(orch_hosts_list).post(orch_hosts_register),
+        )
+        .route(
+            "/api/v1/fabushi/orchestration/hosts/select",
+            post(orch_hosts_select),
+        )
         // Worktrees, Artifacts, Diff Review, Vault, Plugins & IDE
-        .route("/api/v1/fabushi/worktrees", get(worktrees_list).post(worktrees_create))
-        .route("/api/v1/fabushi/worktrees/{id}", patch(worktrees_patch).delete(worktrees_delete))
+        .route(
+            "/api/v1/fabushi/worktrees",
+            get(worktrees_list).post(worktrees_create),
+        )
+        .route(
+            "/api/v1/fabushi/worktrees/{id}",
+            patch(worktrees_patch).delete(worktrees_delete),
+        )
         .route("/api/v1/fabushi/worktrees/ports", get(worktrees_ports))
-        .route("/api/v1/fabushi/artifacts", get(artifacts_list).post(artifacts_create))
-        .route("/api/v1/fabushi/artifacts/{artifact_id}", get(artifacts_get).delete(artifacts_delete))
-        .route("/api/v1/fabushi/diff-annotations", get(diff_annotations_list).post(diff_annotations_create))
+        .route(
+            "/api/v1/fabushi/artifacts",
+            get(artifacts_list).post(artifacts_create),
+        )
+        .route(
+            "/api/v1/fabushi/artifacts/{artifact_id}",
+            get(artifacts_get).delete(artifacts_delete),
+        )
+        .route(
+            "/api/v1/fabushi/diff-annotations",
+            get(diff_annotations_list).post(diff_annotations_create),
+        )
         .route("/api/v1/fabushi/vault/search", get(vault_search))
-        .route("/api/v1/fabushi/vault/index", post(vault_index)).route("/api/v1/fabushi/plugins", get(plugins_list))
+        .route("/api/v1/fabushi/vault/index", post(vault_index))
+        .route("/api/v1/fabushi/plugins", get(plugins_list))
         .route("/api/v1/fabushi/ide/usage", get(ide_usage))
-        .route("/api/v1/fabushi/ide/profile-state", get(ide_profile_state_get).put(ide_profile_state_put).post(ide_profile_state_put))
+        .route(
+            "/api/v1/fabushi/ide/profile-state",
+            get(ide_profile_state_get)
+                .put(ide_profile_state_put)
+                .post(ide_profile_state_put),
+        )
         // Agent Fleet, Memory, Tidy-Up, Items, Groups, Webhooks, Automations, Relay & IM Link
         .route("/api/v1/fabushi/bots", get(bots_list).post(bots_create))
         .route("/api/v1/fabushi/bots/templates", get(bots_templates))
-        .route("/api/v1/fabushi/bots/{bot_id}", get(bots_get).patch(bots_patch).delete(bots_delete))
-        .route("/api/v1/fabushi/bots/{bot_id}/memory", get(bots_memory_get).post(bots_memory_write))
-        .route("/api/v1/fabushi/bots/{bot_id}/memory/forget", post(bots_memory_forget))
+        .route(
+            "/api/v1/fabushi/bots/{bot_id}",
+            get(bots_get).patch(bots_patch).delete(bots_delete),
+        )
+        .route(
+            "/api/v1/fabushi/bots/{bot_id}/memory",
+            get(bots_memory_get).post(bots_memory_write),
+        )
+        .route(
+            "/api/v1/fabushi/bots/{bot_id}/memory/forget",
+            post(bots_memory_forget),
+        )
         .route("/api/v1/fabushi/bots/{bot_id}/tidy-up", post(bots_tidy_up))
-        .route("/api/v1/fabushi/bots/{bot_id}/items", get(bots_items_list).post(bots_items_create))
-        .route("/api/v1/fabushi/bots/{bot_id}/up-next", get(bots_up_next_get).post(bots_up_next_post))
-        .route("/api/v1/fabushi/bots/{bot_id}/package/export", post(bots_package_export))
-        .route("/api/v1/fabushi/bots/package/import", post(bots_package_import))
-        .route("/api/v1/fabushi/bots/{bot_id}/im/link", get(im_link_get).post(im_link_post))
-        .route("/api/v1/fabushi/groups", get(groups_list).post(groups_create))
-        .route("/api/v1/fabushi/webhooks", get(webhooks_list).post(webhooks_create))
-        .route("/api/v1/fabushi/webhooks/{hook_id}", delete(webhooks_delete))
-        .route("/api/v1/fabushi/webhooks/{hook_id}/ingest", post(webhooks_ingest))
-        .route("/api/v1/fabushi/webhooks/{hook_id}/calls", get(webhooks_calls))
-        .route("/api/v1/fabushi/automations", get(automations_list).post(automations_create))
-        .route("/api/v1/fabushi/automations/watch-pr", post(automations_create))
-        .route("/api/v1/fabushi/automations/watch-pr/{watch_id}", get(automations_get))
-        .route("/api/v1/fabushi/automations/watch-pr/{watch_id}/wake", post(automations_wake))
+        .route(
+            "/api/v1/fabushi/bots/{bot_id}/items",
+            get(bots_items_list).post(bots_items_create),
+        )
+        .route(
+            "/api/v1/fabushi/bots/{bot_id}/up-next",
+            get(bots_up_next_get).post(bots_up_next_post),
+        )
+        .route(
+            "/api/v1/fabushi/bots/{bot_id}/package/export",
+            post(bots_package_export),
+        )
+        .route(
+            "/api/v1/fabushi/bots/package/import",
+            post(bots_package_import),
+        )
+        .route(
+            "/api/v1/fabushi/bots/{bot_id}/im/link",
+            get(im_link_get).post(im_link_post),
+        )
+        .route(
+            "/api/v1/fabushi/groups",
+            get(groups_list).post(groups_create),
+        )
+        .route(
+            "/api/v1/fabushi/webhooks",
+            get(webhooks_list).post(webhooks_create),
+        )
+        .route(
+            "/api/v1/fabushi/webhooks/{hook_id}",
+            delete(webhooks_delete),
+        )
+        .route(
+            "/api/v1/fabushi/webhooks/{hook_id}/ingest",
+            post(webhooks_ingest),
+        )
+        .route(
+            "/api/v1/fabushi/webhooks/{hook_id}/calls",
+            get(webhooks_calls),
+        )
+        .route(
+            "/api/v1/fabushi/automations",
+            get(automations_list).post(automations_create),
+        )
+        .route(
+            "/api/v1/fabushi/automations/watch-pr",
+            post(automations_create),
+        )
+        .route(
+            "/api/v1/fabushi/automations/watch-pr/{watch_id}",
+            get(automations_get),
+        )
+        .route(
+            "/api/v1/fabushi/automations/watch-pr/{watch_id}/wake",
+            post(automations_wake),
+        )
         .route("/api/v1/fabushi/relay/start", post(relay_start))
         .route("/api/v1/fabushi/relay/status", get(relay_status))
         .route("/api/v1/fabushi/relay/tools", post(relay_register_tool))
@@ -1022,18 +1714,25 @@ mod tests {
         json_body: Option<&str>,
     ) -> Response {
         let mut builder = Request::builder().method(method).uri(uri);
-        if let Some(auth) = auth_hdr { builder = builder.header("authorization", auth); }
+        if let Some(auth) = auth_hdr {
+            builder = builder.header("authorization", auth);
+        }
         let body = if let Some(raw) = json_body {
             builder = builder.header("content-type", "application/json");
             Body::from(raw.to_string())
         } else {
             Body::empty()
         };
-        app.clone().oneshot(builder.body(body).unwrap()).await.unwrap()
+        app.clone()
+            .oneshot(builder.body(body).unwrap())
+            .await
+            .unwrap()
     }
 
     async fn read_json(resp: Response) -> Value {
-        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
         serde_json::from_slice(&bytes).unwrap()
     }
 
@@ -1044,10 +1743,21 @@ mod tests {
             "first_name": "Fabushi",
             "device_name": "harness-unit-test",
             "auto_welcome": false
-        }).to_string();
-        let resp = send_req(app, Method::POST, "/api/v1/auth/register", None, Some(&payload)).await;
+        })
+        .to_string();
+        let resp = send_req(
+            app,
+            Method::POST,
+            "/api/v1/auth/register",
+            None,
+            Some(&payload),
+        )
+        .await;
         assert_eq!(resp.status(), StatusCode::CREATED);
-        read_json(resp).await["token"].as_str().expect("bearer token").to_string()
+        read_json(resp).await["token"]
+            .as_str()
+            .expect("bearer token")
+            .to_string()
     }
 
     #[test]
@@ -1060,15 +1770,29 @@ mod tests {
         assert!(is_deprecated_legacy_prefix("/api/v1/openbot/status"));
 
         assert!(!is_deprecated_legacy_prefix("/api/v1/fabushi/status"));
-        assert!(!is_deprecated_legacy_prefix("/api/v1/fabushi/harness/status"));
+        assert!(!is_deprecated_legacy_prefix(
+            "/api/v1/fabushi/harness/status"
+        ));
         assert!(!is_deprecated_legacy_prefix("/api/v1/fabushi/rpc"));
         assert!(!is_deprecated_legacy_prefix("/api/v1/orcas/other"));
         assert!(!is_deprecated_legacy_prefix("/health"));
 
-        assert_eq!(rewrite_legacy_api_path("/api/v1/orca/rpc").as_deref(), Some("/api/v1/fabushi/rpc"));
-        assert_eq!(rewrite_legacy_api_path("/api/v1/orca/ide/worktrees").as_deref(), Some("/api/v1/fabushi/worktrees"));
-        assert_eq!(rewrite_legacy_api_path("/api/v1/magpie/v1/models").as_deref(), Some("/api/v1/fabushi/gateway/v1/models"));
-        assert_eq!(rewrite_legacy_api_path("/api/v1/openbot/status").as_deref(), Some("/api/v1/fabushi/status"));
+        assert_eq!(
+            rewrite_legacy_api_path("/api/v1/orca/rpc").as_deref(),
+            Some("/api/v1/fabushi/rpc")
+        );
+        assert_eq!(
+            rewrite_legacy_api_path("/api/v1/orca/ide/worktrees").as_deref(),
+            Some("/api/v1/fabushi/worktrees")
+        );
+        assert_eq!(
+            rewrite_legacy_api_path("/api/v1/magpie/v1/models").as_deref(),
+            Some("/api/v1/fabushi/gateway/v1/models")
+        );
+        assert_eq!(
+            rewrite_legacy_api_path("/api/v1/openbot/status").as_deref(),
+            Some("/api/v1/fabushi/status")
+        );
         assert_eq!(rewrite_legacy_api_path("/api/v1/hermes/worktrees"), None);
     }
 
@@ -1076,25 +1800,52 @@ mod tests {
     async fn canonical_fabushi_harness_routes_and_legacy_deprecation_headers() {
         let state = Arc::new(AppState::new(ServerConfig::default()));
         let app = build_router_with_state(Arc::clone(&state));
-        let auth_hdr = format!("Bearer {}", issue_test_bearer(&app, "harness_unify_user").await);
+        let auth_hdr = format!(
+            "Bearer {}",
+            issue_test_bearer(&app, "harness_unify_user").await
+        );
 
-        let status_resp = send_req(&app, Method::GET, "/api/v1/fabushi/harness/status", Some(&auth_hdr), None).await;
+        let status_resp = send_req(
+            &app,
+            Method::GET,
+            "/api/v1/fabushi/harness/status",
+            Some(&auth_hdr),
+            None,
+        )
+        .await;
         assert_eq!(status_resp.status(), StatusCode::OK);
         assert!(status_resp.headers().get("deprecation").is_none());
-        let health: FabushiHarnessHealthDto = serde_json::from_value(read_json(status_resp).await).unwrap();
+        let health: FabushiHarnessHealthDto =
+            serde_json::from_value(read_json(status_resp).await).unwrap();
         assert!(health.healthy && health.state_db_ok && health.memory_service_ok);
         assert_eq!(health.brand, "Fabushi");
         assert_eq!(health.canonical_api_prefix, "/api/v1/fabushi");
 
-        let ov_resp = send_req(&app, Method::GET, "/api/v1/fabushi/harness/overview", Some(&auth_hdr), None).await;
+        let ov_resp = send_req(
+            &app,
+            Method::GET,
+            "/api/v1/fabushi/harness/overview",
+            Some(&auth_hdr),
+            None,
+        )
+        .await;
         assert_eq!(ov_resp.status(), StatusCode::OK);
-        let overview: FabushiHarnessOverviewDto = serde_json::from_value(read_json(ov_resp).await).unwrap();
+        let overview: FabushiHarnessOverviewDto =
+            serde_json::from_value(read_json(ov_resp).await).unwrap();
         assert!(overview.approvals.single_use_policy_enforced);
         assert!(overview.tools.deferred_directory_count > 0);
 
-        let tools_resp = send_req(&app, Method::GET, "/api/v1/fabushi/harness/tools?q=terminal&limit=5", Some(&auth_hdr), None).await;
+        let tools_resp = send_req(
+            &app,
+            Method::GET,
+            "/api/v1/fabushi/harness/tools?q=terminal&limit=5",
+            Some(&auth_hdr),
+            None,
+        )
+        .await;
         assert_eq!(tools_resp.status(), StatusCode::OK);
-        let tools_dto: FabushiHarnessToolCatalogResponse = serde_json::from_value(read_json(tools_resp).await).unwrap();
+        let tools_dto: FabushiHarnessToolCatalogResponse =
+            serde_json::from_value(read_json(tools_resp).await).unwrap();
         assert!(!tools_dto.search_hits.is_empty());
 
         for canonical_uri in [
@@ -1105,7 +1856,11 @@ mod tests {
             "/api/v1/fabushi/artifacts",
         ] {
             let resp = send_req(&app, Method::GET, canonical_uri, Some(&auth_hdr), None).await;
-            assert_eq!(resp.status(), StatusCode::OK, "canonical route {canonical_uri} failed");
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "canonical route {canonical_uri} failed"
+            );
             assert!(resp.headers().get("deprecation").is_none());
         }
 
@@ -1115,14 +1870,35 @@ mod tests {
             protocol_version: RUNTIME_PROTOCOL_VERSION,
             caller_scope: FabushiCallerScope::Desktop,
             operation_id: None,
-        }).unwrap();
-        let canon_rpc = send_req(&app, Method::POST, "/api/v1/fabushi/rpc", Some(&auth_hdr), Some(&rpc_payload)).await;
+        })
+        .unwrap();
+        let canon_rpc = send_req(
+            &app,
+            Method::POST,
+            "/api/v1/fabushi/rpc",
+            Some(&auth_hdr),
+            Some(&rpc_payload),
+        )
+        .await;
         assert_eq!(canon_rpc.status(), StatusCode::OK);
         assert!(canon_rpc.headers().get("deprecation").is_none());
 
-        let legacy_rpc = send_req(&app, Method::POST, "/api/v1/orca/rpc", Some(&auth_hdr), Some(&rpc_payload)).await;
+        let legacy_rpc = send_req(
+            &app,
+            Method::POST,
+            "/api/v1/orca/rpc",
+            Some(&auth_hdr),
+            Some(&rpc_payload),
+        )
+        .await;
         assert_eq!(legacy_rpc.status(), StatusCode::OK);
-        assert_eq!(legacy_rpc.headers().get("deprecation").and_then(|v| v.to_str().ok()), Some("true"));
+        assert_eq!(
+            legacy_rpc
+                .headers()
+                .get("deprecation")
+                .and_then(|v| v.to_str().ok()),
+            Some("true")
+        );
 
         for legacy_uri in [
             "/api/v1/hermes/status",
@@ -1132,29 +1908,67 @@ mod tests {
             "/api/v1/openbot/status",
         ] {
             let resp = send_req(&app, Method::GET, legacy_uri, Some(&auth_hdr), None).await;
-            assert_eq!(resp.status(), StatusCode::OK, "legacy route {legacy_uri} failed");
-            assert_eq!(resp.headers().get("deprecation").and_then(|v| v.to_str().ok()), Some("true"));
             assert_eq!(
-                resp.headers().get(FABUSHI_CANONICAL_PREFIX_HEADER).and_then(|v| v.to_str().ok()),
+                resp.status(),
+                StatusCode::OK,
+                "legacy route {legacy_uri} failed"
+            );
+            assert_eq!(
+                resp.headers()
+                    .get("deprecation")
+                    .and_then(|v| v.to_str().ok()),
+                Some("true")
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(FABUSHI_CANONICAL_PREFIX_HEADER)
+                    .and_then(|v| v.to_str().ok()),
                 Some(FABUSHI_CANONICAL_API_PREFIX)
             );
         }
 
         // Honest 503 tidy-up without real LLM provider, and clean explicit draft application.
         let create_body = json!({"name": "HonestTidyBot", "agent": "claude"}).to_string();
-        let created = send_req(&app, Method::POST, "/api/v1/fabushi/bots", Some(&auth_hdr), Some(&create_body)).await;
+        let created = send_req(
+            &app,
+            Method::POST,
+            "/api/v1/fabushi/bots",
+            Some(&auth_hdr),
+            Some(&create_body),
+        )
+        .await;
         assert_eq!(created.status(), StatusCode::CREATED);
-        let bot_id = read_json(created).await["id"].as_str().expect("bot id").to_string();
+        let bot_id = read_json(created).await["id"]
+            .as_str()
+            .expect("bot id")
+            .to_string();
 
         let tidy_uri = format!("/api/v1/fabushi/bots/{bot_id}/tidy-up");
-        let forced = send_req(&app, Method::POST, &tidy_uri, Some(&auth_hdr), Some(r#"{"force":true}"#)).await;
+        let forced = send_req(
+            &app,
+            Method::POST,
+            &tidy_uri,
+            Some(&auth_hdr),
+            Some(r#"{"force":true}"#),
+        )
+        .await;
         assert_eq!(forced.status(), StatusCode::SERVICE_UNAVAILABLE);
-        let unavailable: FabushiProviderUnavailableDto = serde_json::from_value(read_json(forced).await).unwrap();
+        let unavailable: FabushiProviderUnavailableDto =
+            serde_json::from_value(read_json(forced).await).unwrap();
         assert_eq!(unavailable.error.code, "tidy_up_provider_unavailable");
         assert_eq!(unavailable.outcome, "unavailable");
 
-        let draft_body = json!({"draft": {"learned": ["- 2026-12-04 Fact: Fabushi harness unified."]}}).to_string();
-        let applied = send_req(&app, Method::POST, &tidy_uri, Some(&auth_hdr), Some(&draft_body)).await;
+        let draft_body =
+            json!({"draft": {"learned": ["- 2026-12-04 Fact: Fabushi harness unified."]}})
+                .to_string();
+        let applied = send_req(
+            &app,
+            Method::POST,
+            &tidy_uri,
+            Some(&auth_hdr),
+            Some(&draft_body),
+        )
+        .await;
         assert_eq!(applied.status(), StatusCode::OK);
         assert_eq!(read_json(applied).await["outcome"], "applied");
     }

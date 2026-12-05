@@ -327,22 +327,6 @@ pub fn is_parallel_safe_tool(tool_name: &str, active_specs: &[HermesToolSpec]) -
         || lower.ends_with("_search")
 }
 
-/// Codex-style line-boundary-aligned head+tail middle truncation for oversized tool outputs.
-/// Keeps both opening context (~62%) and tail errors/exit summaries (~30%),
-/// annotating exact omitted character and line counts in the middle.
-pub fn truncate_tool_output_middle(text: &str, max_chars: usize) -> String {
-    super::tool_output::truncate_line_aligned(
-        text,
-        max_chars,
-        super::tool_output::OutputDirection::HeadWeighted,
-        |omitted_chars, omitted_lines, total_chars, total_lines| {
-            format!(
-                "[... middle truncated: {omitted_chars} chars (~{omitted_lines} lines) omitted out of {total_chars} chars ({total_lines} lines). Use targeted read/search/offset if you need the omitted middle section. ...]"
-            )
-        },
-    )
-}
-
 fn strip_markdown_inline(s: &str) -> String {
     s.chars()
         .filter(|c| !matches!(c, '*' | '_' | '`' | '>' | '#'))

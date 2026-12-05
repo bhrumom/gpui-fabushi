@@ -64,24 +64,31 @@ impl Render for SectionWidget {
                     .bg(rgb(0x17212B))
                     .border_b_1()
                     .border_color(rgb(0x242F3D))
-                    .children(self.has_back_button.then(|| {
-                        div().mr(px(12.0)).text_color(rgb(0x5288C1)).child("←")
-                    }))
+                    .children(
+                        self.has_back_button
+                            .then(|| div().mr(px(12.0)).text_color(rgb(0x5288C1)).child("←")),
+                    )
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .child(div().font_weight(FontWeight::BOLD).text_sm().text_color(rgb(0xFFFFFF)).child(self.title.clone()))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_sm()
+                                    .text_color(rgb(0xFFFFFF))
+                                    .child(self.title.clone()),
+                            )
                             .children(self.subtitle.as_ref().map(|s| {
                                 div().text_xs().text_color(rgb(0x82868A)).child(s.clone())
-                            }))
-                    )
+                            })),
+                    ),
             )
             .child(
                 div()
                     .flex_1()
                     .p(px(16.0))
-                    .child(format!("Section [{}] Content", self.section_id))
+                    .child(format!("Section [{}] Content", self.section_id)),
             )
     }
 }

@@ -32,11 +32,11 @@ use crate::views::drawer::inspector_tabs::{
 use crate::views::global_tasks_workspace::StudioInputTarget;
 use crate::views::nav_rail::NavDestination;
 use crate::views::settings::{
-    sections::{settings_billing::format_usd_micros, BillingCenterTab},
-    settings_type::SettingsSectionType,
     SettingsRouterEvent,
+    sections::{BillingCenterTab, settings_billing::format_usd_micros},
+    settings_type::SettingsSectionType,
 };
-use crate::views::shell::{toggled_language_code, ActiveWorkspacePanel, AppShell};
+use crate::views::shell::{ActiveWorkspacePanel, AppShell, toggled_language_code};
 use crate::views::stage::session_hud::SessionHudAction;
 use crate::views::usage_dialog::{UsageDialogEvent, UsageDialogView};
 
@@ -101,8 +101,10 @@ impl AppShell {
 
     /// Wires all child view subscriptions, entity observers, and the WS status monitor.
     pub(crate) fn wire_workspace_observers(&self, cx: &mut Context<Self>) {
-        cx.subscribe(&self.auth_wizard, |shell, _, ev, cx| shell.handle_auth_wizard_event(ev, cx))
-            .detach();
+        cx.subscribe(&self.auth_wizard, |shell, _, ev, cx| {
+            shell.handle_auth_wizard_event(ev, cx)
+        })
+        .detach();
         let mut prev_auth_target = {
             let w = self.auth_wizard.read(cx);
             (
@@ -299,103 +301,106 @@ impl AppShell {
     }
 
     fn spawn_idle_auto_lock_observer(&self, cx: &mut Context<Self>) {
-        cx.spawn(async move |weak_shell: WeakEntity<Self>, app: &mut AsyncApp| {
-            let mut next_delay = std::time::Duration::from_secs(15);
-            loop {
-                app.background_executor().timer(next_delay).await;
-                let delay_opt = weak_shell
-                    .update(app, |shell, cx| {
-                        if !shell.is_authenticated
-                            || shell.overlays.is_passcode_locked
-                            || !shell.has_local_passcode_configured()
-                            || shell.preferences.auto_lock_seconds == 0
-                        {
-                            return std::time::Duration::from_secs(60);
-                        }
-                        let elapsed = shell.overlays.last_user_activity.elapsed().as_secs();
-                        let locked = shell.check_idle_auto_lock(elapsed, cx);
-                        if locked {
-                            std::time::Duration::from_secs(60)
-                        } else {
-                            let remaining = shell
-                                .preferences
-                                .auto_lock_seconds
-                                .saturating_sub(elapsed);
-                            std::time::Duration::from_secs(remaining.clamp(5, 60))
-                        }
-                    })
-                    .ok();
-                let Some(delay) = delay_opt else {
-                    break;
-                };
-                next_delay = delay;
-            }
-        })
+        cx.spawn(
+            async move |weak_shell: WeakEntity<Self>, app: &mut AsyncApp| {
+                let mut next_delay = std::time::Duration::from_secs(15);
+                loop {
+                    app.background_executor().timer(next_delay).await;
+                    let delay_opt = weak_shell
+                        .update(app, |shell, cx| {
+                            if !shell.is_authenticated
+                                || shell.overlays.is_passcode_locked
+                                || !shell.has_local_passcode_configured()
+                                || shell.preferences.auto_lock_seconds == 0
+                            {
+                                return std::time::Duration::from_secs(60);
+                            }
+                            let elapsed = shell.overlays.last_user_activity.elapsed().as_secs();
+                            let locked = shell.check_idle_auto_lock(elapsed, cx);
+                            if locked {
+                                std::time::Duration::from_secs(60)
+                            } else {
+                                let remaining =
+                                    shell.preferences.auto_lock_seconds.saturating_sub(elapsed);
+                                std::time::Duration::from_secs(remaining.clamp(5, 60))
+                            }
+                        })
+                        .ok();
+                    let Some(delay) = delay_opt else {
+                        break;
+                    };
+                    next_delay = delay;
+                }
+            },
+        )
         .detach();
     }
 
     fn spawn_ttl_purge_observer(&self, cx: &mut Context<Self>) {
-        cx.spawn(async move |weak_shell: WeakEntity<Self>, app: &mut AsyncApp| {
-            let mut next_delay = std::time::Duration::from_secs(10);
-            loop {
-                app.background_executor().timer(next_delay).await;
-                let delay_opt = weak_shell
-                    .update(app, |shell, cx| {
-                        if !shell.is_authenticated {
-                            return std::time::Duration::from_secs(30);
-                        }
-                        let now_ms = chrono::Utc::now().timestamp_millis();
-                        let earliest_store = shell.client.local_store.earliest_ttl_expiry_ms();
-                        let earliest_stage = shell
-                            .stage
-                            .read(cx)
-                            .message_expirations
-                            .values()
-                            .copied()
-                            .min();
-                        let earliest = match (earliest_store, earliest_stage) {
-                            (Some(a), Some(b)) => Some(a.min(b)),
-                            (Some(a), None) | (None, Some(a)) => Some(a),
-                            (None, None) => None,
-                        };
-                        let Some(earliest_ms) = earliest else {
-                            return std::time::Duration::from_secs(30);
-                        };
-                        if earliest_ms > now_ms {
-                            let wait_ms = ((earliest_ms - now_ms) as u64).clamp(1_000, 30_000);
-                            return std::time::Duration::from_millis(wait_ms);
-                        }
-
-                        let _ = shell.purge_expired_messages_now(now_ms, cx);
-
-                        let next_store = shell.client.local_store.earliest_ttl_expiry_ms();
-                        let next_stage = shell
-                            .stage
-                            .read(cx)
-                            .message_expirations
-                            .values()
-                            .copied()
-                            .min();
-                        let next_earliest = match (next_store, next_stage) {
-                            (Some(a), Some(b)) => Some(a.min(b)),
-                            (Some(a), None) | (None, Some(a)) => Some(a),
-                            (None, None) => None,
-                        };
-                        match next_earliest {
-                            None => std::time::Duration::from_secs(30),
-                            Some(exp_ms) => {
-                                let wait_ms = exp_ms.saturating_sub(now_ms).clamp(1_000, 30_000) as u64;
-                                std::time::Duration::from_millis(wait_ms)
+        cx.spawn(
+            async move |weak_shell: WeakEntity<Self>, app: &mut AsyncApp| {
+                let mut next_delay = std::time::Duration::from_secs(10);
+                loop {
+                    app.background_executor().timer(next_delay).await;
+                    let delay_opt = weak_shell
+                        .update(app, |shell, cx| {
+                            if !shell.is_authenticated {
+                                return std::time::Duration::from_secs(30);
                             }
-                        }
-                    })
-                    .ok();
-                let Some(delay) = delay_opt else {
-                    break;
-                };
-                next_delay = delay;
-            }
-        })
+                            let now_ms = chrono::Utc::now().timestamp_millis();
+                            let earliest_store = shell.client.local_store.earliest_ttl_expiry_ms();
+                            let earliest_stage = shell
+                                .stage
+                                .read(cx)
+                                .message_expirations
+                                .values()
+                                .copied()
+                                .min();
+                            let earliest = match (earliest_store, earliest_stage) {
+                                (Some(a), Some(b)) => Some(a.min(b)),
+                                (Some(a), None) | (None, Some(a)) => Some(a),
+                                (None, None) => None,
+                            };
+                            let Some(earliest_ms) = earliest else {
+                                return std::time::Duration::from_secs(30);
+                            };
+                            if earliest_ms > now_ms {
+                                let wait_ms = ((earliest_ms - now_ms) as u64).clamp(1_000, 30_000);
+                                return std::time::Duration::from_millis(wait_ms);
+                            }
+
+                            let _ = shell.purge_expired_messages_now(now_ms, cx);
+
+                            let next_store = shell.client.local_store.earliest_ttl_expiry_ms();
+                            let next_stage = shell
+                                .stage
+                                .read(cx)
+                                .message_expirations
+                                .values()
+                                .copied()
+                                .min();
+                            let next_earliest = match (next_store, next_stage) {
+                                (Some(a), Some(b)) => Some(a.min(b)),
+                                (Some(a), None) | (None, Some(a)) => Some(a),
+                                (None, None) => None,
+                            };
+                            match next_earliest {
+                                None => std::time::Duration::from_secs(30),
+                                Some(exp_ms) => {
+                                    let wait_ms =
+                                        exp_ms.saturating_sub(now_ms).clamp(1_000, 30_000) as u64;
+                                    std::time::Duration::from_millis(wait_ms)
+                                }
+                            }
+                        })
+                        .ok();
+                    let Some(delay) = delay_opt else {
+                        break;
+                    };
+                    next_delay = delay;
+                }
+            },
+        )
         .detach();
     }
 
@@ -407,7 +412,10 @@ impl AppShell {
         let mut expired_stage_ids: Vec<u64> = Vec::new();
         for (cid, mids) in &purged_store {
             let cid_u64 = u64::try_from(cid.0).unwrap_or(0);
-            let del_ids: Vec<u64> = mids.iter().filter_map(|m| u64::try_from(m.0).ok()).collect();
+            let del_ids: Vec<u64> = mids
+                .iter()
+                .filter_map(|m| u64::try_from(m.0).ok())
+                .collect();
             self.e2ee_state.remove_decrypted_plaintexts(
                 (cid_u64 > 0).then_some(cid_u64),
                 &del_ids,
@@ -645,7 +653,12 @@ impl AppShell {
             if let Some(outcome) = modal.update(cx, |m, _| m.take_outcome()) {
                 shell.handle_modal_outcome(outcome, cx);
             }
-            let (cur_modal_active, cur_creation_dialog_open, cur_modal_active_field, cur_modal_kind) = {
+            let (
+                cur_modal_active,
+                cur_creation_dialog_open,
+                cur_modal_active_field,
+                cur_modal_kind,
+            ) = {
                 let mc = modal.read(cx);
                 let active = mc.is_modal_active();
                 let creation = active
@@ -658,11 +671,17 @@ impl AppShell {
                                 | ModalDialogKind::Contacts
                         )
                     );
-                (active, creation, mc.dialog.active_field, mc.dialog.kind.clone())
+                (
+                    active,
+                    creation,
+                    mc.dialog.active_field,
+                    mc.dialog.kind.clone(),
+                )
             };
-            let cur_modal_owns_ime = shell.last_ime_modal_snapshot.as_ref().is_some_and(|(f, k)| {
-                *f == cur_modal_active_field && *k == cur_modal_kind
-            });
+            let cur_modal_owns_ime = shell
+                .last_ime_modal_snapshot
+                .as_ref()
+                .is_some_and(|(f, k)| *f == cur_modal_active_field && *k == cur_modal_kind);
             if !prev_modal_active && cur_modal_active {
                 if shell.is_modal_container_unoccluded(cx) && !cur_modal_owns_ime {
                     shell.clear_ime_and_blur_content_hub_for_transition(true, cx);
@@ -703,11 +722,15 @@ impl AppShell {
                 shell.blur_composer_and_cancel_ime(cx);
                 shell.blur_community_if_focused(cx);
                 shell.reconcile_chat_scoped_toasts(cx);
-            } else if prev_modal_active && !cur_modal_active && shell.is_modal_container_unoccluded(cx) {
+            } else if prev_modal_active
+                && !cur_modal_active
+                && shell.is_modal_container_unoccluded(cx)
+            {
                 shell.clear_all_ime_preedits(cx);
             } else if prev_modal_active
                 && cur_modal_active
-                && (cur_modal_active_field != prev_modal_active_field || cur_modal_kind != prev_modal_kind)
+                && (cur_modal_active_field != prev_modal_active_field
+                    || cur_modal_kind != prev_modal_kind)
                 && shell.is_modal_container_unoccluded(cx)
                 && !cur_modal_owns_ime
             {
@@ -755,7 +778,10 @@ impl AppShell {
             let (mut dest, logout_req, trigger, menu_req, archive_req, theme_req, folder_req) =
                 rail.update(cx, |r, _| {
                     let f = r.selected_folder_requested.take().and_then(|fid| {
-                        r.custom_folders.iter().find(|i| i.folder_id == fid).map(|i| i.title.clone())
+                        r.custom_folders
+                            .iter()
+                            .find(|i| i.folder_id == fid)
+                            .map(|i| i.title.clone())
                     });
                     (
                         r.active_destination,
@@ -769,7 +795,9 @@ impl AppShell {
                 });
             if menu_req {
                 shell.toggle_account_popover(cx);
-                if shell.sidebar.read(cx).is_account_popover_open && shell.is_account_popover_unoccluded(cx) {
+                if shell.sidebar.read(cx).is_account_popover_open
+                    && shell.is_account_popover_unoccluded(cx)
+                {
                     shell.clear_ime_and_blur_content_hub_for_transition(true, cx);
                     shell.blur_composer_and_cancel_ime(cx);
                     shell.blur_community_if_focused(cx);
@@ -785,7 +813,9 @@ impl AppShell {
                 shell.sync_nav_rail_destination_silent(NavDestination::Chats, cx);
                 dest = NavDestination::Chats;
                 shell.sync_apple_sidebar_to_active_panel(cx);
-                shell.sidebar.update(cx, |sb, _| sb.is_archived_expanded = !sb.is_archived_expanded);
+                shell.sidebar.update(cx, |sb, _| {
+                    sb.is_archived_expanded = !sb.is_archived_expanded
+                });
                 cx.notify();
             }
             if theme_req {
@@ -816,7 +846,9 @@ impl AppShell {
                 shell.logout(cx);
                 return;
             }
-            if shell.last_handled_nav_trigger == trigger && shell.last_handled_nav_dest == Some(dest) {
+            if shell.last_handled_nav_trigger == trigger
+                && shell.last_handled_nav_dest == Some(dest)
+            {
                 return;
             }
             shell.last_handled_nav_trigger = trigger;
@@ -841,26 +873,58 @@ impl AppShell {
         let mut prev_compose_query = String::new();
         cx.observe(&self.sidebar, move |shell, sb, cx| {
             let (
-                selected_dialog, selection_rev, story_peer, story_uid, open_create_story,
-                search_focused, has_creation_modal,
-                pending_contact, pending_group, search_query, search_cat, search_seq,
-                open_menu, open_new_channel, context_action, is_collapsed, collapse_rev,
-                open_botfather, install_open_app, open_app_only, open_bot_profile,
-                launch_dialog_miniapp, open_search_hit, pending_forum_action,
-            ) = sb.update(cx, |s, _| (
-                s.selected_dialog().cloned(), s.selection_revision,
-                s.story_clicked_peer.take(), s.story_clicked_user_id.take(),
-                std::mem::take(&mut s.pending_open_create_story),
-                s.search_focused, s.active_creation_modal.is_some(),
-                s.pending_add_contact_request.take(), s.pending_create_group_request.take(),
-                s.search_query.clone(), s.active_search_category.clone(), s.search_request_seq,
-                s.take_open_main_menu_requested(), s.take_pending_open_new_channel(),
-                s.take_pending_context_action(), s.is_collapsed, s.collapse_state_revision,
-                std::mem::take(&mut s.pending_open_botfather),
-                s.pending_install_open_miniapp.take(), s.pending_open_miniapp_only.take(),
-                s.pending_open_bot_profile.take(), s.pending_launch_dialog_miniapp.take(),
-                s.pending_open_search_hit.take(), s.take_pending_forum_action(),
-            ));
+                selected_dialog,
+                selection_rev,
+                story_peer,
+                story_uid,
+                open_create_story,
+                search_focused,
+                has_creation_modal,
+                pending_contact,
+                pending_group,
+                search_query,
+                search_cat,
+                search_seq,
+                open_menu,
+                open_new_channel,
+                context_action,
+                is_collapsed,
+                collapse_rev,
+                open_botfather,
+                install_open_app,
+                open_app_only,
+                open_bot_profile,
+                launch_dialog_miniapp,
+                open_search_hit,
+                pending_forum_action,
+            ) = sb.update(cx, |s, _| {
+                (
+                    s.selected_dialog().cloned(),
+                    s.selection_revision,
+                    s.story_clicked_peer.take(),
+                    s.story_clicked_user_id.take(),
+                    std::mem::take(&mut s.pending_open_create_story),
+                    s.search_focused,
+                    s.active_creation_modal.is_some(),
+                    s.pending_add_contact_request.take(),
+                    s.pending_create_group_request.take(),
+                    s.search_query.clone(),
+                    s.active_search_category.clone(),
+                    s.search_request_seq,
+                    s.take_open_main_menu_requested(),
+                    s.take_pending_open_new_channel(),
+                    s.take_pending_context_action(),
+                    s.is_collapsed,
+                    s.collapse_state_revision,
+                    std::mem::take(&mut s.pending_open_botfather),
+                    s.pending_install_open_miniapp.take(),
+                    s.pending_open_miniapp_only.take(),
+                    s.pending_open_bot_profile.take(),
+                    s.pending_launch_dialog_miniapp.take(),
+                    s.pending_open_search_hit.take(),
+                    s.take_pending_forum_action(),
+                )
+            });
             let mut shell_dirty = false;
             if let Some(forum_act) = pending_forum_action {
                 shell.handle_sidebar_forum_action(forum_act, cx);
@@ -877,8 +941,12 @@ impl AppShell {
             if let Some(app_item) = open_app_only {
                 if app_item.is_installed {
                     shell.launch_miniapp(
-                        &app_item.bot_username, &app_item.short_name,
-                        app_item.companion_chat_id, MiniAppLaunchMode::DirectLink, None, cx,
+                        &app_item.bot_username,
+                        &app_item.short_name,
+                        app_item.companion_chat_id,
+                        MiniAppLaunchMode::DirectLink,
+                        None,
+                        cx,
                     );
                 } else {
                     shell.install_and_launch_miniapp(app_item, cx);
@@ -984,7 +1052,10 @@ impl AppShell {
                 cur_compose_open = false;
                 shell_dirty = true;
             }
-            if !prev_search_focused && search_focused && shell.active_panel == ActiveWorkspacePanel::Browser {
+            if !prev_search_focused
+                && search_focused
+                && shell.active_panel == ActiveWorkspacePanel::Browser
+            {
                 shell.ime.clear_preedit();
                 shell.bot_browser.ime_preedit_input_gen = None;
                 if let Some(ref bw) = shell.browser_workspace {
@@ -1000,7 +1071,10 @@ impl AppShell {
                 }
                 shell_dirty = true;
             }
-            if !prev_search_focused && search_focused && shell.active_panel == ActiveWorkspacePanel::Community {
+            if !prev_search_focused
+                && search_focused
+                && shell.active_panel == ActiveWorkspacePanel::Community
+            {
                 if shell.community_ime_preedit_input_gen.is_some() {
                     shell.ime.clear_preedit();
                     shell.community_ime_preedit_input_gen = None;
@@ -1064,19 +1138,19 @@ impl AppShell {
                 && cur_creation_key.is_some()
                 && sidebar_modal_unoccluded
                 && cur_creation_key != prev_creation_key;
-            let inline_or_popover_closing = (account_popover_unoccluded
-                && prev_account_popover_open
-                && !account_popover_open)
-                || (chats_unoccluded
-                    && ((prev_compose_open && !cur_compose_open)
-                        || (prev_search_focused && !search_focused)));
+            let inline_or_popover_closing =
+                (account_popover_unoccluded && prev_account_popover_open && !account_popover_open)
+                    || (chats_unoccluded
+                        && ((prev_compose_open && !cur_compose_open)
+                            || (prev_search_focused && !search_focused)));
 
             let global_modal_opening =
                 sidebar_modal_unoccluded && (contacts_opening || creation_opening);
             let global_popover_opening = account_popover_unoccluded && account_popover_opening;
             let global_overlay_active =
                 sidebar_modal_unoccluded && (has_creation_modal || contacts_modal_open);
-            let inline_chats_opening = chats_unoccluded && (search_opening || apple_compose_opening);
+            let inline_chats_opening =
+                chats_unoccluded && (search_opening || apple_compose_opening);
             let sidebar_takes_focus =
                 global_overlay_active || global_popover_opening || inline_chats_opening;
             let mut cleared_search_for_overlay = false;
@@ -1148,12 +1222,16 @@ impl AppShell {
                 shell.dispatch_create_group(req, cx);
                 shell_dirty = true;
             }
-            if search_focused && search_seq > 0 && shell.session_sync.last_dispatched_search_seq != search_seq {
+            if search_focused
+                && search_seq > 0
+                && shell.session_sync.last_dispatched_search_seq != search_seq
+            {
                 shell.dispatch_categorized_search(search_query, search_cat, search_seq, cx);
                 shell_dirty = true;
             }
             if open_create_story {
-                let title = tr_str(shell.active_lang_id(), "发布新动态", "Create Story").to_string();
+                let title =
+                    tr_str(shell.active_lang_id(), "发布新动态", "Create Story").to_string();
                 shell.open_modal_dialog(title, ModalDialogKind::CreateStory, 480.0, 560.0, cx);
                 shell_dirty = true;
             }
@@ -1164,7 +1242,9 @@ impl AppShell {
             let cur_compose_or_modal = shell.is_compose_or_creation_modal_active(cx);
             let mut selection_changed = false;
             if should_switch_to_chats_on_sidebar_selection(
-                selection_rev, &mut shell.overlays.last_sidebar_selection_revision, selected_dialog.is_some(),
+                selection_rev,
+                &mut shell.overlays.last_sidebar_selection_revision,
+                selected_dialog.is_some(),
             ) {
                 selection_changed = true;
                 if let Some(d) = selected_dialog {
@@ -1213,7 +1293,11 @@ impl AppShell {
                     .last_observed_toast_chat_id
                     .or_else(|| shell.stage.read(cx).active_chat_id)
                 {
-                    if shell.window_runtime.controller.clear_toasts_for_chat(old_cid) {
+                    if shell
+                        .window_runtime
+                        .controller
+                        .clear_toasts_for_chat(old_cid)
+                    {
                         shell.schedule_current_toast_dismiss(cx);
                     }
                 }
@@ -1257,25 +1341,47 @@ impl AppShell {
     fn handle_sidebar_search_hit(&mut self, hit: CategorizedSearchResult, cx: &mut Context<Self>) {
         if hit.category.eq_ignore_ascii_case("Apps") {
             let chat_opt = (hit.chat_id > 0).then_some(hit.chat_id);
-            if !self.launch_miniapp_from_uri(&hit.subtitle, chat_opt, MiniAppLaunchMode::DirectLink, cx) {
-                let found = self.miniapps.catalog_miniapps.iter().find(|a| {
-                    a.title.eq_ignore_ascii_case(&hit.title)
-                        || hit.subtitle.to_lowercase().contains(&a.bot_username.to_lowercase())
-                }).cloned();
+            if !self.launch_miniapp_from_uri(
+                &hit.subtitle,
+                chat_opt,
+                MiniAppLaunchMode::DirectLink,
+                cx,
+            ) {
+                let found = self
+                    .miniapps
+                    .catalog_miniapps
+                    .iter()
+                    .find(|a| {
+                        a.title.eq_ignore_ascii_case(&hit.title)
+                            || hit
+                                .subtitle
+                                .to_lowercase()
+                                .contains(&a.bot_username.to_lowercase())
+                    })
+                    .cloned();
                 if let Some(app) = found {
                     self.launch_miniapp(
-                        &app.bot_username, &app.short_name,
+                        &app.bot_username,
+                        &app.short_name,
                         app.direct_chat_id.filter(|&id| id > 0).map(|id| id as u64),
-                        MiniAppLaunchMode::DirectLink, None, cx,
+                        MiniAppLaunchMode::DirectLink,
+                        None,
+                        cx,
                     );
                 }
             }
         } else if hit.chat_id > 0 && hit.message_id > 0 {
             self.jump_to_chat_message(hit.chat_id, hit.message_id, Some(hit.title), hit.is_bot, cx);
         } else if hit.is_bot {
-            let candidate_un = hit.subtitle.split_whitespace().find(|w| w.starts_with('@')).map(|w| {
-                w.trim_start_matches('@').trim_end_matches(|c: char| !c.is_alphanumeric() && c != '_')
-            }).filter(|s| !s.is_empty());
+            let candidate_un = hit
+                .subtitle
+                .split_whitespace()
+                .find(|w| w.starts_with('@'))
+                .map(|w| {
+                    w.trim_start_matches('@')
+                        .trim_end_matches(|c: char| !c.is_alphanumeric() && c != '_')
+                })
+                .filter(|s| !s.is_empty());
             if let Some(un) = candidate_un {
                 self.open_bot_chat_by_username(un, cx);
             } else if hit.chat_id > 0 {
@@ -1289,7 +1395,10 @@ impl AppShell {
             .subtitle
             .split_whitespace()
             .find(|w| w.starts_with('@'))
-            .map(|w| w.trim_start_matches('@').trim_end_matches(|c: char| !c.is_alphanumeric() && c != '_'))
+            .map(|w| {
+                w.trim_start_matches('@')
+                    .trim_end_matches(|c: char| !c.is_alphanumeric() && c != '_')
+            })
             .filter(|s| !s.is_empty())
         {
             self.handle_deep_link(&format!("tg://resolve?domain={un}"), cx);
@@ -1368,10 +1477,7 @@ impl AppShell {
             } else if chats_unoccluded && card_field_switched {
                 crate::components::ui::notify_caret_activity();
                 shell.clear_all_ime_preedits(cx);
-            } else if chats_unoccluded
-                && stage_input_closing
-                && !other_input_owns_ime(shell, cx)
-            {
+            } else if chats_unoccluded && stage_input_closing && !other_input_owns_ime(shell, cx) {
                 shell.clear_all_ime_preedits(cx);
             }
             if chats_unoccluded && stage_any_input_focused_now {
@@ -1448,7 +1554,9 @@ impl AppShell {
                 || card_field_switched;
             if let Some(old_cid) = shell.last_observed_toast_chat_id {
                 if cur_chat_id != Some(old_cid) {
-                    shell.composer.update(cx, |c, _| c.clear_bot_reply_keyboard());
+                    shell
+                        .composer
+                        .update(cx, |c, _| c.clear_bot_reply_keyboard());
                     shell_dirty = true;
                 }
             }
@@ -1928,22 +2036,23 @@ impl AppShell {
             u64,
         )> = None;
         cx.observe(&self.inspector, move |shell, insp, cx| {
-            let (is_open, cur_bot_focus, media_open, action, leave_chat) = insp.update(cx, |i, _| {
-                let focus = i.is_bot_input_active().then_some((
-                    i.active_tab,
-                    i.subpage,
-                    i.bot_config_focus,
-                    i.is_add_member_search_active(),
-                    i.profile.bot_id,
-                ));
-                (
-                    i.is_open && !i.floating_card_mode,
-                    focus,
-                    i.pending_media_open.take(),
-                    i.take_action(),
-                    i.take_pending_leave_chat(),
-                )
-            });
+            let (is_open, cur_bot_focus, media_open, action, leave_chat) =
+                insp.update(cx, |i, _| {
+                    let focus = i.is_bot_input_active().then_some((
+                        i.active_tab,
+                        i.subpage,
+                        i.bot_config_focus,
+                        i.is_add_member_search_active(),
+                        i.profile.bot_id,
+                    ));
+                    (
+                        i.is_open && !i.floating_card_mode,
+                        focus,
+                        i.pending_media_open.take(),
+                        i.take_action(),
+                        i.take_pending_leave_chat(),
+                    )
+                });
             let chats_unoccluded = shell.is_chats_inline_unoccluded(cx);
             let prev_bot_active = prev_bot_focus.is_some();
             let cur_bot_active = cur_bot_focus.is_some();
@@ -2012,7 +2121,9 @@ impl AppShell {
             if leave_chat {
                 shell.open_leave_or_delete_chat_modal(cx);
             }
-            shell.stage.update(cx, |st, _| st.is_inspector_open = is_open);
+            shell
+                .stage
+                .update(cx, |st, _| st.is_inspector_open = is_open);
             cx.notify();
         })
         .detach();
@@ -2062,7 +2173,10 @@ impl AppShell {
                 self.sync_settings_advanced_to_active_proxy(cx);
                 cx.notify();
             }
-            AuthWizardEvent::Toast { message, duration_ms } => {
+            AuthWizardEvent::Toast {
+                message,
+                duration_ms,
+            } => {
                 self.show_non_chat_toast(message.clone(), *duration_ms, cx);
             }
             AuthWizardEvent::ToggleTheme => {
@@ -2083,7 +2197,11 @@ impl AppShell {
     }
 
     /// Dispatches high-level actions and preference mutations emitted by `SettingsRouter`.
-    pub fn handle_settings_router_event(&mut self, ev: &SettingsRouterEvent, cx: &mut Context<Self>) {
+    pub fn handle_settings_router_event(
+        &mut self,
+        ev: &SettingsRouterEvent,
+        cx: &mut Context<Self>,
+    ) {
         match ev {
             SettingsRouterEvent::CloseRequested => {
                 self.stop_settings_mic_test_capture(cx);
@@ -2099,13 +2217,23 @@ impl AppShell {
             }
             SettingsRouterEvent::CopyClipboard(txt) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(txt.clone()));
-                self.enqueue_localized_non_chat_toast("已复制到剪贴板", "Copied to clipboard", 1800, cx);
+                self.enqueue_localized_non_chat_toast(
+                    "已复制到剪贴板",
+                    "Copied to clipboard",
+                    1800,
+                    cx,
+                );
             }
             SettingsRouterEvent::UpdateInterfaceScale(pct) => {
                 let pct = *pct;
                 self.update_preferences(cx, |p| p.interface_scale_pct = pct);
             }
-            SettingsRouterEvent::OpenModal { title, kind, width, height } => {
+            SettingsRouterEvent::OpenModal {
+                title,
+                kind,
+                width,
+                height,
+            } => {
                 if let ModalDialogKind::EditPrivacy { category } = kind {
                     let exc_key =
                         crate::views::app_shell::shell_settings_sync::privacy_category_to_exc_key(
@@ -2165,8 +2293,11 @@ impl AppShell {
                     self.open_modal_dialog(title.clone(), kind.clone(), *width, *height, cx);
                 }
             }
-            SettingsRouterEvent::ApplyTheme { mode, accent, wallpaper } =>
-                self.apply_theme_selection(*mode, Some(*accent), Some(wallpaper.clone()), cx),
+            SettingsRouterEvent::ApplyTheme {
+                mode,
+                accent,
+                wallpaper,
+            } => self.apply_theme_selection(*mode, Some(*accent), Some(wallpaper.clone()), cx),
             SettingsRouterEvent::UpdateChatPrefs {
                 font_size,
                 bubble_radius,
@@ -2196,10 +2327,19 @@ impl AppShell {
                     p.appearance.blur_wallpaper = *blur_wallpaper;
                 });
             }
-            SettingsRouterEvent::SaveProfile { first_name, last_name, username, phone, bio } => {
+            SettingsRouterEvent::SaveProfile {
+                first_name,
+                last_name,
+                username,
+                phone,
+                bio,
+            } => {
                 let req = ProtoUpdateProfileRequest {
-                    first_name: Some(first_name.clone()), last_name: Some(last_name.clone()),
-                    username: username.clone(), phone: Some(phone.clone()), bio: Some(bio.clone()),
+                    first_name: Some(first_name.clone()),
+                    last_name: Some(last_name.clone()),
+                    username: username.clone(),
+                    phone: Some(phone.clone()),
+                    bio: Some(bio.clone()),
                     avatar_media_id: self.session_sync.my_avatar_media_id.clone(),
                     emoji_status: None,
                 };
@@ -2212,35 +2352,51 @@ impl AppShell {
                             .await
                     },
                     |s, res, cx| match res {
-                    Ok(_) => {
-                        let msg = tr_str(s.active_lang_id(), "个人资料已保存", "Profile saved").to_string();
-                        let info = s.settings_router.update(cx, |r, rcx| r.ensure_information(rcx));
-                        info.update(cx, |is, icx| { is.status_message = Some(msg.clone()); icx.notify(); });
-                        s.show_non_chat_toast(msg, 2200, cx);
-                        s.refresh_settings_truth(cx);
-                    }
-                    Err(e) => { s.show_non_chat_toast(format!("Save failed: {e}"), 2600, cx); cx.notify(); }
-                });
+                        Ok(_) => {
+                            let msg = tr_str(s.active_lang_id(), "个人资料已保存", "Profile saved")
+                                .to_string();
+                            let info = s
+                                .settings_router
+                                .update(cx, |r, rcx| r.ensure_information(rcx));
+                            info.update(cx, |is, icx| {
+                                is.status_message = Some(msg.clone());
+                                icx.notify();
+                            });
+                            s.show_non_chat_toast(msg, 2200, cx);
+                            s.refresh_settings_truth(cx);
+                        }
+                        Err(e) => {
+                            s.show_non_chat_toast(format!("Save failed: {e}"), 2600, cx);
+                            cx.notify();
+                        }
+                    },
+                );
             }
             SettingsRouterEvent::UploadProfileAvatar => {
-                let prompt_title =
-                    tr_str(self.active_lang_id(), "选择个人头像照片", "Choose Profile Photo");
+                let prompt_title = tr_str(
+                    self.active_lang_id(),
+                    "选择个人头像照片",
+                    "Choose Profile Photo",
+                );
                 let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
                     files: true,
                     directories: false,
                     multiple: false,
                     prompt: Some(gpui::SharedString::from(prompt_title)),
                 });
-                let info_ent = self.settings_router.update(cx, |r, rcx| r.ensure_information(rcx));
-                let (first_name, last_name, username, phone, bio) = info_ent.read_with(cx, |si, _| {
-                    (
-                        si.first_name.clone(),
-                        si.last_name.clone(),
-                        (!si.username.trim().is_empty()).then(|| si.username.clone()),
-                        si.phone.clone(),
-                        si.bio.clone(),
-                    )
-                });
+                let info_ent = self
+                    .settings_router
+                    .update(cx, |r, rcx| r.ensure_information(rcx));
+                let (first_name, last_name, username, phone, bio) =
+                    info_ent.read_with(cx, |si, _| {
+                        (
+                            si.first_name.clone(),
+                            si.last_name.clone(),
+                            (!si.username.trim().is_empty()).then(|| si.username.clone()),
+                            si.phone.clone(),
+                            si.bio.clone(),
+                        )
+                    });
                 let Some(fence) = self.capture_client_fence() else {
                     return;
                 };
@@ -2290,7 +2446,13 @@ impl AppShell {
                     let res = async {
                         let up = fence
                             .client
-                            .upload_media_with_token(&fence.token, fence.client_epoch, &fname, &mime, bytes)
+                            .upload_media_with_token(
+                                &fence.token,
+                                fence.client_epoch,
+                                &fname,
+                                &mime,
+                                bytes,
+                            )
                             .await?;
                         let file_id = up.file_id;
                         let req = ProtoUpdateProfileRequest {
@@ -2320,25 +2482,39 @@ impl AppShell {
                                     local_path_buf,
                                 );
                                 s.session_sync.my_avatar_media_id = Some(file_id.clone());
-                                let info = s.settings_router.update(cx, |r, rcx| r.ensure_information(rcx));
+                                let info = s
+                                    .settings_router
+                                    .update(cx, |r, rcx| r.ensure_information(rcx));
                                 info.update(cx, |si, sicx| {
                                     si.sync_avatar(Some(file_id), Some(local_path_str));
                                     si.status_message = Some(
-                                        tr_str(s.active_lang_id(), "头像已更新", "Profile photo updated")
-                                            .to_string(),
+                                        tr_str(
+                                            s.active_lang_id(),
+                                            "头像已更新",
+                                            "Profile photo updated",
+                                        )
+                                        .to_string(),
                                     );
                                     sicx.notify();
                                 });
                                 s.show_non_chat_toast(
-                                    tr_str(s.active_lang_id(), "个人头像已上传", "Profile photo updated")
-                                        .to_string(),
+                                    tr_str(
+                                        s.active_lang_id(),
+                                        "个人头像已上传",
+                                        "Profile photo updated",
+                                    )
+                                    .to_string(),
                                     2200,
                                     cx,
                                 );
                                 s.refresh_settings_truth(cx);
                             }
                             Err(e) => {
-                                s.show_non_chat_toast(format!("Avatar upload failed: {e}"), 2800, cx);
+                                s.show_non_chat_toast(
+                                    format!("Avatar upload failed: {e}"),
+                                    2800,
+                                    cx,
+                                );
                             }
                         }
                     });
@@ -2346,9 +2522,13 @@ impl AppShell {
                 .detach();
             }
             SettingsRouterEvent::OpenProfileQrCard => {
-                let info_ent = self.settings_router.update(cx, |r, rcx| r.ensure_information(rcx));
+                let info_ent = self
+                    .settings_router
+                    .update(cx, |r, rcx| r.ensure_information(rcx));
                 let (display_name, username) = info_ent.read_with(cx, |si, _| {
-                    let full = format!("{} {}", si.first_name, si.last_name).trim().to_string();
+                    let full = format!("{} {}", si.first_name, si.last_name)
+                        .trim()
+                        .to_string();
                     (
                         if full.is_empty() {
                             si.username.clone()
@@ -2415,19 +2595,28 @@ impl AppShell {
                         }
                     },
                     move |s, ok, cx| {
-                    if !ok {
-                        s.enqueue_localized_non_chat_toast("两步验证操作失败", "Failed to update 2FA", 2400, cx);
-                        return;
-                    }
-                    let pe = s.settings_router.update(cx, |r, rcx| r.ensure_privacy(rcx));
-                    pe.update(cx, |ps, pcx| { ps.set_two_factor_enabled(enabled); pcx.notify(); });
-                    let (zh, en) = if enabled {
-                        ("两步验证密码已启用", "Two-Step Verification enabled")
-                    } else {
-                        ("两步验证已关闭", "Two-Step Verification disabled")
-                    };
-                    s.enqueue_localized_non_chat_toast(zh, en, 2200, cx);
-                });
+                        if !ok {
+                            s.enqueue_localized_non_chat_toast(
+                                "两步验证操作失败",
+                                "Failed to update 2FA",
+                                2400,
+                                cx,
+                            );
+                            return;
+                        }
+                        let pe = s.settings_router.update(cx, |r, rcx| r.ensure_privacy(rcx));
+                        pe.update(cx, |ps, pcx| {
+                            ps.set_two_factor_enabled(enabled);
+                            pcx.notify();
+                        });
+                        let (zh, en) = if enabled {
+                            ("两步验证密码已启用", "Two-Step Verification enabled")
+                        } else {
+                            ("两步验证已关闭", "Two-Step Verification disabled")
+                        };
+                        s.enqueue_localized_non_chat_toast(zh, en, 2200, cx);
+                    },
+                );
             }
             SettingsRouterEvent::PushUserSettings => self.push_user_settings_to_backend(cx),
             SettingsRouterEvent::RevokeSession(sid) => {
@@ -2441,9 +2630,15 @@ impl AppShell {
                             .await;
                     },
                     |s, _, cx| {
-                    s.enqueue_localized_non_chat_toast("已注销该设备会话", "Session terminated", 2000, cx);
-                    s.refresh_settings_truth(cx);
-                });
+                        s.enqueue_localized_non_chat_toast(
+                            "已注销该设备会话",
+                            "Session terminated",
+                            2000,
+                            cx,
+                        );
+                        s.refresh_settings_truth(cx);
+                    },
+                );
             }
             SettingsRouterEvent::RevokeOtherSessions => {
                 self.spawn_authed_shell_fut(
@@ -2455,9 +2650,15 @@ impl AppShell {
                             .await;
                     },
                     |s, _, cx| {
-                    s.enqueue_localized_non_chat_toast("已注销所有其他设备", "Terminated all other sessions", 2200, cx);
-                    s.refresh_settings_truth(cx);
-                });
+                        s.enqueue_localized_non_chat_toast(
+                            "已注销所有其他设备",
+                            "Terminated all other sessions",
+                            2200,
+                            cx,
+                        );
+                        s.refresh_settings_truth(cx);
+                    },
+                );
             }
             SettingsRouterEvent::ApproveQrPairing(token) => {
                 let tok = token.clone();
@@ -2470,7 +2671,9 @@ impl AppShell {
                             .await
                     },
                     |s, res, cx| {
-                        let sas = s.settings_router.update(cx, |r, rcx| r.ensure_active_sessions(rcx));
+                        let sas = s
+                            .settings_router
+                            .update(cx, |r, rcx| r.ensure_active_sessions(rcx));
                         match res {
                             Ok(()) => {
                                 sas.update(cx, |sec, scx| {
@@ -2496,10 +2699,15 @@ impl AppShell {
                             }
                             Err(err) => {
                                 sas.update(cx, |sec, scx| {
-                                    sec.qr_pair_status_message = Some(format!("Pairing failed: {err}"));
+                                    sec.qr_pair_status_message =
+                                        Some(format!("Pairing failed: {err}"));
                                     scx.notify();
                                 });
-                                s.show_non_chat_toast(format!("QR approval failed: {err}"), 2600, cx);
+                                s.show_non_chat_toast(
+                                    format!("QR approval failed: {err}"),
+                                    2600,
+                                    cx,
+                                );
                             }
                         }
                     },
@@ -2516,18 +2724,33 @@ impl AppShell {
                             .await;
                     },
                     |s, _, cx| {
-                    s.enqueue_localized_non_chat_toast("已取消屏蔽该用户", "User unblocked", 2000, cx);
-                    s.refresh_chats(cx);
-                });
+                        s.enqueue_localized_non_chat_toast(
+                            "已取消屏蔽该用户",
+                            "User unblocked",
+                            2000,
+                            cx,
+                        );
+                        s.refresh_chats(cx);
+                    },
+                );
             }
-            SettingsRouterEvent::UpdateLocalPasscode { disable, hash, auto_lock_seconds } => {
+            SettingsRouterEvent::UpdateLocalPasscode {
+                disable,
+                hash,
+                auto_lock_seconds,
+            } => {
                 if *disable {
                     self.overlays.is_passcode_locked = false;
                     self.overlays.passcode_unlock_input.clear();
                     self.overlays.passcode_unlock_error = None;
                     self.update_preferences(cx, |p| p.local_passcode_hash = None);
                     self.push_user_settings_to_backend(cx);
-                    self.enqueue_localized_non_chat_toast("本地密码锁已关闭", "Local passcode disabled", 2000, cx);
+                    self.enqueue_localized_non_chat_toast(
+                        "本地密码锁已关闭",
+                        "Local passcode disabled",
+                        2000,
+                        cx,
+                    );
                 } else {
                     self.update_preferences(cx, |p| {
                         p.local_passcode_hash = hash.clone();
@@ -2535,7 +2758,10 @@ impl AppShell {
                     });
                 }
             }
-            SettingsRouterEvent::UpdateGlobalTtl(_) => { self.push_user_settings_to_backend(cx); cx.notify(); }
+            SettingsRouterEvent::UpdateGlobalTtl(_) => {
+                self.push_user_settings_to_backend(cx);
+                cx.notify();
+            }
             SettingsRouterEvent::ApplyGlobalTtlToExistingChats(ttl) => {
                 let ttl_secs = *ttl;
                 let direct_chat_ids: Vec<u64> = {
@@ -2547,16 +2773,14 @@ impl AppShell {
                             Some(d.id) != saved_id
                                 && d.folder != "Groups"
                                 && d.folder != "Channels"
-                                && !self
-                                    .session_sync
-                                    .rich_chats_by_id
-                                    .get(&d.id)
-                                    .is_some_and(|rc| {
+                                && !self.session_sync.rich_chats_by_id.get(&d.id).is_some_and(
+                                    |rc| {
                                         rc.is_group
                                             || rc.is_channel
                                             || matches!(rc.chat_type, 1 | 2 | 3 | 5)
                                             || rc.kind.as_deref() == Some("saved")
-                                    })
+                                    },
+                                )
                         })
                         .map(|d| d.id)
                         .collect()
@@ -2594,7 +2818,10 @@ impl AppShell {
                     .detach();
                 }
                 let msg = if self.active_lang_id().starts_with("zh") {
-                    format!("已将自动删除规则应用到 {} 个私聊会话", direct_chat_ids.len())
+                    format!(
+                        "已将自动删除规则应用到 {} 个私聊会话",
+                        direct_chat_ids.len()
+                    )
                 } else {
                     format!(
                         "Applied auto-delete timer to {} private chats",
@@ -2605,8 +2832,13 @@ impl AppShell {
                 cx.notify();
             }
             SettingsRouterEvent::UpdateNotificationPrefs {
-                private_chats, groups, channels, sound_enabled, flash_taskbar,
-                include_muted_in_badge, badge_count_messages,
+                private_chats,
+                groups,
+                channels,
+                sound_enabled,
+                flash_taskbar,
+                include_muted_in_badge,
+                badge_count_messages,
             } => {
                 self.sidebar.update(cx, |sb, sb_cx| {
                     sb.set_notification_badge_rules(*badge_count_messages, *include_muted_in_badge);
@@ -2659,9 +2891,13 @@ impl AppShell {
             }
             SettingsRouterEvent::CreateFolder { id, title } => {
                 let dto = ChatFolderDto {
-                    id: *id as i64, title: title.clone(),
-                    include_contacts: true, include_non_contacts: true,
-                    include_groups: true, include_channels: true, include_bots: true,
+                    id: *id as i64,
+                    title: title.clone(),
+                    include_contacts: true,
+                    include_non_contacts: true,
+                    include_groups: true,
+                    include_channels: true,
+                    include_bots: true,
                     ..Default::default()
                 };
                 self.spawn_authed_shell_fut(
@@ -2683,7 +2919,12 @@ impl AppShell {
                     move |fence| async move {
                         fence
                             .client
-                            .update_folder_with_token(&fence.token, fence.client_epoch, fid, &dto_owned)
+                            .update_folder_with_token(
+                                &fence.token,
+                                fence.client_epoch,
+                                fid,
+                                &dto_owned,
+                            )
                             .await
                     },
                     |s, res, cx| match res {
@@ -2696,7 +2937,9 @@ impl AppShell {
                             );
                             s.refresh_folders(cx);
                         }
-                        Err(e) => s.show_non_chat_toast(format!("Update folder failed: {e}"), 2400, cx),
+                        Err(e) => {
+                            s.show_non_chat_toast(format!("Update folder failed: {e}"), 2400, cx)
+                        }
                     },
                 );
             }
@@ -2795,7 +3038,11 @@ impl AppShell {
                                 cx,
                             );
                         }
-                        Err(e) => s.show_non_chat_toast(format!("Create folder link failed: {e}"), 2400, cx),
+                        Err(e) => s.show_non_chat_toast(
+                            format!("Create folder link failed: {e}"),
+                            2400,
+                            cx,
+                        ),
                     },
                 );
             }
@@ -2807,7 +3054,12 @@ impl AppShell {
                     move |fence| async move {
                         fence
                             .client
-                            .delete_folder_link_with_token(&fence.token, fence.client_epoch, fid, &slug)
+                            .delete_folder_link_with_token(
+                                &fence.token,
+                                fence.client_epoch,
+                                fid,
+                                &slug,
+                            )
                             .await?;
                         fence
                             .client
@@ -2854,12 +3106,18 @@ impl AppShell {
                             s.refresh_folders(cx);
                             s.refresh_chats(cx);
                         }
-                        Err(e) => s.show_non_chat_toast(format!("Import folder failed: {e}"), 2600, cx),
+                        Err(e) => {
+                            s.show_non_chat_toast(format!("Import folder failed: {e}"), 2600, cx)
+                        }
                     },
                 );
             }
             SettingsRouterEvent::UpdateAdvancedPrefs {
-                ask_download_path, opengl_enabled, native_window_frame, tray_icon_enabled, auto_update_enabled,
+                ask_download_path,
+                opengl_enabled,
+                native_window_frame,
+                tray_icon_enabled,
+                auto_update_enabled,
             } => {
                 self.update_preferences(cx, |p| {
                     p.ask_download_path = *ask_download_path;
@@ -2871,7 +3129,11 @@ impl AppShell {
                 self.push_user_settings_to_backend(cx);
             }
             SettingsRouterEvent::PickDownloadPath => {
-                let prompt_title = tr_str(self.active_lang_id(), "选择默认下载目录", "Choose Default Download Folder");
+                let prompt_title = tr_str(
+                    self.active_lang_id(),
+                    "选择默认下载目录",
+                    "Choose Default Download Folder",
+                );
                 let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
                     files: false,
                     directories: true,
@@ -2934,7 +3196,10 @@ impl AppShell {
                     );
                 }
             }
-            SettingsRouterEvent::UpdateLocalStoragePrefs { max_cache_gb, retention_weeks } => {
+            SettingsRouterEvent::UpdateLocalStoragePrefs {
+                max_cache_gb,
+                retention_weeks,
+            } => {
                 self.update_preferences(cx, |p| {
                     p.max_cache_gb = u64::from(*max_cache_gb);
                     p.retention_weeks = *retention_weeks;
@@ -2956,12 +3221,15 @@ impl AppShell {
                 self.push_user_settings_to_backend(cx);
             }
             SettingsRouterEvent::ClearLocalCache => self.clear_local_cache_files(cx),
-            SettingsRouterEvent::UpdateCallPrefs { input_device, output_device, camera_device } =>
-                self.update_preferences(cx, |p| {
-                    p.audio_input_device = input_device.clone();
-                    p.audio_output_device = output_device.clone();
-                    p.camera_device = camera_device.clone();
-                }),
+            SettingsRouterEvent::UpdateCallPrefs {
+                input_device,
+                output_device,
+                camera_device,
+            } => self.update_preferences(cx, |p| {
+                p.audio_input_device = input_device.clone();
+                p.audio_output_device = output_device.clone();
+                p.camera_device = camera_device.clone();
+            }),
             SettingsRouterEvent::ToggleMicTest(active) => {
                 self.overlays.mic_test_loop_gen = self.overlays.mic_test_loop_gen.wrapping_add(1);
                 let expected_gen = self.overlays.mic_test_loop_gen;
@@ -2981,38 +3249,40 @@ impl AppShell {
                             cx,
                         );
                     }
-                    cx.spawn(async move |weak_shell: WeakEntity<Self>, app: &mut AsyncApp| {
-                        loop {
-                            app.background_executor()
-                                .timer(std::time::Duration::from_millis(80))
-                                .await;
-                            let keep = weak_shell
-                                .update(app, |shell, cx| {
-                                    if shell.overlays.mic_test_loop_gen != expected_gen {
-                                        return false;
-                                    }
-                                    let raw = shell.rtc_talk.voice_recorder.current_level();
-                                    let norm = (f32::from(raw) / 8192.0).clamp(0.0, 1.0);
-                                    let mut still_testing = false;
-                                    shell.settings_router.update(cx, |sr, scx| {
-                                        if let Some(ref sc) = sr.settings_calls {
-                                            sc.update(scx, |sc, sc_cx| {
-                                                still_testing = sc.mic_test_active;
-                                                if still_testing {
-                                                    sc.set_mic_level_normalized(norm);
-                                                    sc_cx.notify();
-                                                }
-                                            });
+                    cx.spawn(
+                        async move |weak_shell: WeakEntity<Self>, app: &mut AsyncApp| {
+                            loop {
+                                app.background_executor()
+                                    .timer(std::time::Duration::from_millis(80))
+                                    .await;
+                                let keep = weak_shell
+                                    .update(app, |shell, cx| {
+                                        if shell.overlays.mic_test_loop_gen != expected_gen {
+                                            return false;
                                         }
-                                    });
-                                    still_testing
-                                })
-                                .unwrap_or(false);
-                            if !keep {
-                                break;
+                                        let raw = shell.rtc_talk.voice_recorder.current_level();
+                                        let norm = (f32::from(raw) / 8192.0).clamp(0.0, 1.0);
+                                        let mut still_testing = false;
+                                        shell.settings_router.update(cx, |sr, scx| {
+                                            if let Some(ref sc) = sr.settings_calls {
+                                                sc.update(scx, |sc, sc_cx| {
+                                                    still_testing = sc.mic_test_active;
+                                                    if still_testing {
+                                                        sc.set_mic_level_normalized(norm);
+                                                        sc_cx.notify();
+                                                    }
+                                                });
+                                            }
+                                        });
+                                        still_testing
+                                    })
+                                    .unwrap_or(false);
+                                if !keep {
+                                    break;
+                                }
                             }
-                        }
-                    })
+                        },
+                    )
                     .detach();
                 } else {
                     self.stop_settings_mic_test_capture(cx);
@@ -3020,8 +3290,13 @@ impl AppShell {
                 cx.notify();
             }
             SettingsRouterEvent::UpdatePowerSavingPrefs {
-                enabled, threshold_pct, animate_stickers_chat, animate_stickers_panel,
-                animate_emoji_panel, autoplay_gifs, autoplay_videos,
+                enabled,
+                threshold_pct,
+                animate_stickers_chat,
+                animate_stickers_panel,
+                animate_emoji_panel,
+                autoplay_gifs,
+                autoplay_videos,
             } => {
                 self.update_preferences(cx, |p| {
                     p.power_saving_enabled = *enabled;
@@ -3048,17 +3323,24 @@ impl AppShell {
                             .await
                     },
                     |s, res, cx| {
-                    match res {
-                        Ok(_) => s.enqueue_localized_non_chat_toast("额度充值已到账", "Credits top-up completed", 2200, cx),
-                        Err(e) => {
-                            let pfx = tr_str(s.active_lang_id(), "额度充值失败", "Top-up failed");
-                            s.show_non_chat_toast(format!("{pfx}: {e}"), 2600, cx);
-                            cx.notify();
+                        match res {
+                            Ok(_) => s.enqueue_localized_non_chat_toast(
+                                "额度充值已到账",
+                                "Credits top-up completed",
+                                2200,
+                                cx,
+                            ),
+                            Err(e) => {
+                                let pfx =
+                                    tr_str(s.active_lang_id(), "额度充值失败", "Top-up failed");
+                                s.show_non_chat_toast(format!("{pfx}: {e}"), 2600, cx);
+                                cx.notify();
+                            }
                         }
-                    }
-                    s.refresh_live_billing_center(cx);
-                    s.refresh_wallet(cx);
-                });
+                        s.refresh_live_billing_center(cx);
+                        s.refresh_wallet(cx);
+                    },
+                );
             }
             SettingsRouterEvent::WithdrawStars => {
                 if !self.is_authenticated || self.session_sync.session_token.is_none() {
@@ -3069,7 +3351,12 @@ impl AppShell {
                     |fence| async move {
                         fence
                             .client
-                            .wallet_withdraw_with_token(&fence.token, fence.client_epoch, None, None)
+                            .wallet_withdraw_with_token(
+                                &fence.token,
+                                fence.client_epoch,
+                                None,
+                                None,
+                            )
                             .await
                     },
                     |s, res, cx| {
@@ -3081,7 +3368,8 @@ impl AppShell {
                                 cx,
                             ),
                             Err(e) => {
-                                let pfx = tr_str(s.active_lang_id(), "提现失败", "Withdrawal failed");
+                                let pfx =
+                                    tr_str(s.active_lang_id(), "提现失败", "Withdrawal failed");
                                 s.show_non_chat_toast(format!("{pfx}: {e}"), 2800, cx);
                             }
                         }
@@ -3101,25 +3389,26 @@ impl AppShell {
                     );
                     return;
                 }
-                let (plan_id, rail, seat_count, currency) = self.settings_router.update(cx, |sr, scx| {
-                    let sb = sr.ensure_billing(scx);
-                    let b = sb.read(scx);
-                    let chosen_plan = match b.selected_plan {
-                        BillingPlanId::Free => match months {
-                            12 => BillingPlanId::GoTeam,
-                            6 => BillingPlanId::GoPlus,
-                            _ => BillingPlanId::Go,
-                        },
-                        other => other,
-                    };
-                    (
-                        chosen_plan,
-                        b.selected_rail,
-                        (chosen_plan == BillingPlanId::GoTeam)
-                            .then_some(b.team_seat_count.max(2)),
-                        b.currency.clone(),
-                    )
-                });
+                let (plan_id, rail, seat_count, currency) =
+                    self.settings_router.update(cx, |sr, scx| {
+                        let sb = sr.ensure_billing(scx);
+                        let b = sb.read(scx);
+                        let chosen_plan = match b.selected_plan {
+                            BillingPlanId::Free => match months {
+                                12 => BillingPlanId::GoTeam,
+                                6 => BillingPlanId::GoPlus,
+                                _ => BillingPlanId::Go,
+                            },
+                            other => other,
+                        };
+                        (
+                            chosen_plan,
+                            b.selected_rail,
+                            (chosen_plan == BillingPlanId::GoTeam)
+                                .then_some(b.team_seat_count.max(2)),
+                            b.currency.clone(),
+                        )
+                    });
                 let checkout_req = CheckoutRequest {
                     plan_id: Some(plan_id),
                     amount_usd_micros: None,
@@ -3334,8 +3623,7 @@ impl AppShell {
                             .delete_passkey_with_token(&fence.token, fence.client_epoch, &cid)
                             .await?;
                         let _ = crate::views::auth::local_passkey_store::remove_local_credential(
-                            &app_root,
-                            &cid,
+                            &app_root, &cid,
                         );
                         fence
                             .client
@@ -3343,14 +3631,20 @@ impl AppShell {
                             .await
                     },
                     |s, res, cx| {
-                        let spk = s.settings_router.update(cx, |r, rcx| r.ensure_passkeys(rcx));
+                        let spk = s
+                            .settings_router
+                            .update(cx, |r, rcx| r.ensure_passkeys(rcx));
                         match res {
                             Ok(rows) => {
                                 spk.update(cx, |sec, scx| {
                                     sec.sync_from_server_passkeys(&rows);
                                     sec.status_message = Some(
-                                        tr_str(&sec.language_id, "通行密钥已移除", "Passkey removed")
-                                            .to_string(),
+                                        tr_str(
+                                            &sec.language_id,
+                                            "通行密钥已移除",
+                                            "Passkey removed",
+                                        )
+                                        .to_string(),
                                     );
                                     scx.notify();
                                 });
@@ -3362,7 +3656,11 @@ impl AppShell {
                                 );
                             }
                             Err(err) => {
-                                s.show_non_chat_toast(format!("Delete passkey failed: {err}"), 2600, cx);
+                                s.show_non_chat_toast(
+                                    format!("Delete passkey failed: {err}"),
+                                    2600,
+                                    cx,
+                                );
                             }
                         }
                     },
@@ -3370,12 +3668,22 @@ impl AppShell {
             }
             SettingsRouterEvent::UpdatePasskeysPrefs(names) => {
                 self.update_preferences(cx, |p| p.passkey_names = names.clone());
-                self.enqueue_localized_non_chat_toast("通行密钥设置已保存", "Passkeys updated", 1800, cx);
+                self.enqueue_localized_non_chat_toast(
+                    "通行密钥设置已保存",
+                    "Passkeys updated",
+                    1800,
+                    cx,
+                );
             }
             SettingsRouterEvent::UpdateWebsitesPrefs(domains) => {
                 self.update_preferences(cx, |p| p.connected_website_domains = domains.clone());
                 self.push_user_settings_to_backend(cx);
-                self.enqueue_localized_non_chat_toast("已更新授权网站列表", "Connected websites updated", 1800, cx);
+                self.enqueue_localized_non_chat_toast(
+                    "已更新授权网站列表",
+                    "Connected websites updated",
+                    1800,
+                    cx,
+                );
             }
             SettingsRouterEvent::UpdateShortcutsPrefs { enabled, filter } => {
                 self.update_preferences(cx, |p| {
@@ -3388,8 +3696,9 @@ impl AppShell {
                 self.update_preferences(cx, |p| p.business_configured_tools = tools.clone());
                 self.push_user_settings_to_backend(cx);
             }
-            SettingsRouterEvent::SelectLanguage(code) =>
-                self.update_preferences(cx, |p| p.localization.language_code = code.to_string()),
+            SettingsRouterEvent::SelectLanguage(code) => {
+                self.update_preferences(cx, |p| p.localization.language_code = code.to_string())
+            }
             SettingsRouterEvent::ToggleLanguage => self.toggle_language_pref(cx),
             SettingsRouterEvent::Computers(ev) => self.handle_computer_settings_event(ev, cx),
             SettingsRouterEvent::AiProviders(ev) => self.handle_ai_providers_settings_event(ev, cx),
@@ -3404,7 +3713,8 @@ impl AppShell {
                 if self.is_settings_unoccluded(cx) {
                     self.clear_all_ime_preedits(cx);
                 } else {
-                    self.settings_router.update(cx, |sr, scx| sr.clear_all_preedits(scx));
+                    self.settings_router
+                        .update(cx, |sr, scx| sr.clear_all_preedits(scx));
                 }
                 if *sec != SettingsSectionType::Calls {
                     self.stop_settings_mic_test_capture(cx);

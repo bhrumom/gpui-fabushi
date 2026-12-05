@@ -96,8 +96,19 @@ impl Render for NotificationsManager {
                     .border_1()
                     .border_color(rgb(0x2B5278))
                     .shadow_lg()
-                    .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(rgb(0xFFFFFF)).child(item.title.clone()))
-                    .child(div().text_xs().text_color(rgb(0x8E9BA8)).child(item.body.clone()))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xFFFFFF))
+                            .child(item.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x8E9BA8))
+                            .child(item.body.clone()),
+                    )
             }))
             .into_any_element()
     }

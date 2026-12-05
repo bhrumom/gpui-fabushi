@@ -1,9 +1,11 @@
 use crate::db::{ServerDatabase, SqliteResultExt};
 use gpui_telegram_core::error::{Result, TelegramError};
 use gpui_telegram_core::types::{ChatId, UserId};
-use gpui_telegram_proto::contracts::{ChannelStatisticsDto, DailyStatPoint, WalletBalanceDto, WalletTransactionDto};
-use rusqlite::{params, OptionalExtension};
-use serde_json::{json, Value};
+use gpui_telegram_proto::contracts::{
+    ChannelStatisticsDto, DailyStatPoint, WalletBalanceDto, WalletTransactionDto,
+};
+use rusqlite::{OptionalExtension, params};
+use serde_json::{Value, json};
 
 impl ServerDatabase {
     pub fn get_wallet_balance(&self, user_id: UserId) -> Result<WalletBalanceDto> {
@@ -36,8 +38,17 @@ impl ServerDatabase {
         })
     }
 
-    pub fn topup_wallet_stars(&self, user_id: UserId, amount: i64, description: &str) -> Result<(WalletBalanceDto, WalletTransactionDto)> {
-        if amount <= 0 { return Err(TelegramError::Validation("Topup amount must be positive".into())); }
+    pub fn topup_wallet_stars(
+        &self,
+        user_id: UserId,
+        amount: i64,
+        description: &str,
+    ) -> Result<(WalletBalanceDto, WalletTransactionDto)> {
+        if amount <= 0 {
+            return Err(TelegramError::Validation(
+                "Topup amount must be positive".into(),
+            ));
+        }
         let now_ms = chrono::Utc::now().timestamp_millis();
         let tx_id = uuid::Uuid::new_v4().to_string();
         self.pool.with_transaction(|tx| {
@@ -55,9 +66,23 @@ impl ServerDatabase {
         })
     }
 
-    pub fn transfer_wallet_stars(&self, from_user: UserId, to_user: UserId, amount: i64, description: &str) -> Result<(WalletBalanceDto, WalletTransactionDto)> {
-        if amount <= 0 { return Err(TelegramError::Validation("Transfer amount must be positive".into())); }
-        if from_user == to_user { return Err(TelegramError::Validation("Cannot transfer stars to self".into())); }
+    pub fn transfer_wallet_stars(
+        &self,
+        from_user: UserId,
+        to_user: UserId,
+        amount: i64,
+        description: &str,
+    ) -> Result<(WalletBalanceDto, WalletTransactionDto)> {
+        if amount <= 0 {
+            return Err(TelegramError::Validation(
+                "Transfer amount must be positive".into(),
+            ));
+        }
+        if from_user == to_user {
+            return Err(TelegramError::Validation(
+                "Cannot transfer stars to self".into(),
+            ));
+        }
         let now_ms = chrono::Utc::now().timestamp_millis();
         let tx_out_id = uuid::Uuid::new_v4().to_string();
         let tx_in_id = uuid::Uuid::new_v4().to_string();
@@ -189,19 +214,30 @@ impl ServerDatabase {
         })
     }
 
-
-    pub fn export_chat_payload_for_user(&self, chat_id: ChatId, viewer_id: Option<UserId>, limit: u32) -> Result<Value> {
-        let chat = self.get_chat(chat_id)?.ok_or_else(|| TelegramError::NotFound("Chat not found".into()))?;
+    pub fn export_chat_payload_for_user(
+        &self,
+        chat_id: ChatId,
+        viewer_id: Option<UserId>,
+        limit: u32,
+    ) -> Result<Value> {
+        let chat = self
+            .get_chat(chat_id)?
+            .ok_or_else(|| TelegramError::NotFound("Chat not found".into()))?;
         let members = self.get_chat_member_details(chat_id)?;
-        let messages = self.list_messages_for_user(chat_id, None, limit.clamp(1, 5000), viewer_id)?;
-        let msg_values: Vec<Value> = messages.into_iter().filter(|m| m.deleted_at_ms.is_none()).map(|m| {
-            let content: Value = serde_json::from_str(&m.content_json).unwrap_or(json!({}));
-            json!({
-                "message_id": m.message_id.0, "sender_id": m.sender_id.0, "date_ms": m.date_ms,
-                "edit_date_ms": m.edit_date_ms, "reply_to_id": m.reply_to_id.map(|r| r.0),
-                "topic_id": m.topic_id.map(|t| t.0), "content": content,
+        let messages =
+            self.list_messages_for_user(chat_id, None, limit.clamp(1, 5000), viewer_id)?;
+        let msg_values: Vec<Value> = messages
+            .into_iter()
+            .filter(|m| m.deleted_at_ms.is_none())
+            .map(|m| {
+                let content: Value = serde_json::from_str(&m.content_json).unwrap_or(json!({}));
+                json!({
+                    "message_id": m.message_id.0, "sender_id": m.sender_id.0, "date_ms": m.date_ms,
+                    "edit_date_ms": m.edit_date_ms, "reply_to_id": m.reply_to_id.map(|r| r.0),
+                    "topic_id": m.topic_id.map(|t| t.0), "content": content,
+                })
             })
-        }).collect();
+            .collect();
         Ok(json!({
             "chat": { "chat_id": chat.chat_id.0, "title": chat.title, "username": chat.username, "about": chat.about, "created_at_ms": chat.created_at_ms },
             "members_count": members.len(),

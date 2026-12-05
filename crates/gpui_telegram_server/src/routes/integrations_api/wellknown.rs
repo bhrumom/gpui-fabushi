@@ -3,8 +3,14 @@
 
 use std::sync::Arc;
 
-use axum::{ extract::State, http::StatusCode, response::{IntoResponse, Json, Response}, };
-use fabushi_harness::gateway::oauth::{normalize_wellknown_origin, WellKnownError, WellKnownRegistry};
+use axum::{
+    extract::State,
+    http::StatusCode,
+    response::{IntoResponse, Json, Response},
+};
+use fabushi_harness::gateway::oauth::{
+    WellKnownError, WellKnownRegistry, normalize_wellknown_origin,
+};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -29,20 +35,38 @@ pub async fn register_wellknown(
     State(state): State<Arc<AppState>>,
     Json(req): Json<RegisterWellKnownRequest>,
 ) -> Response {
-    let raw_origin = req.origin.as_deref().map(str::trim).filter(|s| !s.is_empty())
-        .or_else(|| req.url.as_deref().map(str::trim).filter(|s| !s.is_empty())).unwrap_or("");
+    let raw_origin = req
+        .origin
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| req.url.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+        .unwrap_or("");
     let normalized = match normalize_wellknown_origin(raw_origin) {
         Ok(o) => o,
-        Err(e) => { return err_resp(StatusCode::BAD_REQUEST, "invalid_wellknown_origin", &e.to_string(),); }
+        Err(e) => {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_wellknown_origin",
+                &e.to_string(),
+            );
+        }
     };
-    if let Err(msg) = validate_safe_upstream_url(&normalized, state.config.ssrf_allow_private_nets) {
+    if let Err(msg) = validate_safe_upstream_url(&normalized, state.config.ssrf_allow_private_nets)
+    {
         return err_resp(StatusCode::BAD_REQUEST, "unsafe_wellknown_origin", &msg);
     }
     let validated = match crate::security::ssrf::validate_outbound_url(
         &normalized,
         state.config.ssrf_allow_private_nets,
-    ).await
-    { Ok(v) => v, Err(msg) => { return err_resp(StatusCode::BAD_REQUEST, "unsafe_wellknown_origin", &msg); } };
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(msg) => {
+            return err_resp(StatusCode::BAD_REQUEST, "unsafe_wellknown_origin", &msg);
+        }
+    };
     let client = match crate::security::ssrf::ssrf_http_client_for(
         &validated,
         false,
@@ -61,9 +85,15 @@ pub async fn register_wellknown(
     let env_lookup = |var: &str| std::env::var(var).ok();
 
     let entry_res = if req.offline_fallback == Some(true) {
-        state.wellknown_registry.load_origin_with_offline_fallback(&client, &normalized, &env_lookup).await
+        state
+            .wellknown_registry
+            .load_origin_with_offline_fallback(&client, &normalized, &env_lookup)
+            .await
     } else {
-        state.wellknown_registry.register_origin(&client, &normalized, &env_lookup).await
+        state
+            .wellknown_registry
+            .register_origin(&client, &normalized, &env_lookup)
+            .await
     };
 
     let entry = match entry_res {
@@ -72,7 +102,11 @@ pub async fn register_wellknown(
             return err_resp(StatusCode::BAD_REQUEST, "invalid_wellknown_origin", &detail);
         }
         Err(WellKnownError::InvalidManifest(detail)) => {
-            return err_resp(StatusCode::BAD_REQUEST, "invalid_wellknown_manifest", &detail);
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_wellknown_manifest",
+                &detail,
+            );
         }
         Err(WellKnownError::FetchFailed { detail, .. })
         | Err(WellKnownError::RemoteConfigFailed { detail, .. }) => {
@@ -80,7 +114,10 @@ pub async fn register_wellknown(
         }
     };
 
-    let key = match derive_credential_key(&state) { Ok(k) => k, Err(e) => return map_telegram_err(e), };
+    let key = match derive_credential_key(&state) {
+        Ok(k) => k,
+        Err(e) => return map_telegram_err(e),
+    };
     let creds = match list_credentials(&state.db, &key, auth.user_id, Some(&entry.origin)) {
         Ok(c) => c,
         Err(e) => return map_telegram_err(e),

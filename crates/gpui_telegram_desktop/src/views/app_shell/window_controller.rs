@@ -120,7 +120,10 @@ impl WindowController {
 
     pub fn hide_settings_and_layer(&mut self) {
         self.active_layers.retain(|l| {
-            !matches!(l, LayerKind::Settings | LayerKind::ThemeEditor | LayerKind::BoxModal(_))
+            !matches!(
+                l,
+                LayerKind::Settings | LayerKind::ThemeEditor | LayerKind::BoxModal(_)
+            )
         });
     }
 
@@ -158,7 +161,12 @@ impl WindowController {
         }
     }
 
-    pub fn show_chat_toast(&mut self, chat_id: u64, text: impl Into<String>, duration_ms: u64) -> u64 {
+    pub fn show_chat_toast(
+        &mut self,
+        chat_id: u64,
+        text: impl Into<String>,
+        duration_ms: u64,
+    ) -> u64 {
         self.enqueue_toast_with_chat(Some(chat_id), text, duration_ms)
     }
 
@@ -192,7 +200,11 @@ impl WindowController {
     }
 
     pub fn dismiss_toast_if_id(&mut self, toast_id: u64) -> bool {
-        if self.current_toast.as_ref().is_some_and(|t| t.id == toast_id) {
+        if self
+            .current_toast
+            .as_ref()
+            .is_some_and(|t| t.id == toast_id)
+        {
             self.current_toast = self.toast_queue.pop_front();
             true
         } else {

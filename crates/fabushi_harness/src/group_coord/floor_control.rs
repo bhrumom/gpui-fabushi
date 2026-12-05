@@ -295,8 +295,7 @@ impl FloorInner {
             .wait_queue
             .iter()
             .filter(|r| {
-                self.promotion_count
-                    .saturating_sub(r.enqueued_at_promotion)
+                self.promotion_count.saturating_sub(r.enqueued_at_promotion)
                     >= STARVATION_PROMOTION_THRESHOLD
             })
             .min_by_key(|r| r.seq)

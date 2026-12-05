@@ -4,13 +4,13 @@
 //! command-auth subprocess streaming), and OpenCode `auth export/import` + legacy
 //! `auth.json` parsing.
 
+use axum::Router;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::Html;
 use axum::routing::get;
-use axum::Router;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::Utc;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -391,7 +391,9 @@ impl OAuthRedirect {
         if let Some(frag) = parsed.fragment() {
             let frag_trimmed = frag.trim_start_matches(['?', '#']);
             for (k, v) in url::form_urlencoded::parse(frag_trimmed.as_bytes()) {
-                params.entry(k.into_owned()).or_insert_with(|| v.into_owned());
+                params
+                    .entry(k.into_owned())
+                    .or_insert_with(|| v.into_owned());
             }
         }
 
@@ -627,9 +629,8 @@ async fn bind_loopback_with_takeover(
     }))
 }
 
-
 mod part_2;
-pub use part_2::*;
 use part_2::StoredCommandAttempt;
+pub use part_2::*;
 mod part_3;
 pub use part_3::*;

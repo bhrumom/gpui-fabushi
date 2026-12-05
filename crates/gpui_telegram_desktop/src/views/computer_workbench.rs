@@ -1118,11 +1118,291 @@ impl ComputerWorkbench {
         dev: &HostDeviceSpec,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-    let _ = (dev, cx);
-    div().id("computer-workbench-hud").px(px(12.0)).py(px(8.0)).rounded(px(10.0)).bg(rgb(pal.card_bg)).border_1().border_color(rgb(pal.border_fg))
-        .child(div().text_size(px(12.5)).text_color(rgb(pal.text_primary)).child(tr_str(lang, "远程桌面控制栏", "Remote Desktop HUD")))
-        .into_any_element()
-}
+        let is_zh = lang.starts_with("zh");
+        let is_p2p = self
+            .tailnet_peer
+            .as_ref()
+            .is_some_and(|p| p.relay_mode == TailnetRelayMode::DirectUdp);
+        let relay_badge = match self.tailnet_peer.as_ref().map(|p| p.relay_mode) {
+            Some(TailnetRelayMode::DirectUdp) => {
+                if is_zh { "P2P直连" } else { "P2P" }
+            }
+            Some(TailnetRelayMode::DerpRelay) => {
+                if is_zh { "DERP中继" } else { "DERP" }
+            }
+            Some(TailnetRelayMode::HttpFallback) => "HTTP",
+            Some(TailnetRelayMode::Offline) | None => {
+                if self.is_connected { "Live" } else { "Offline" }
+            }
+        };
+        let stats_text = format!(
+            "{} · {}ms · {}FPS",
+            relay_badge, dev.latency_ms, self.stream_settings.target_fps
+        );
+        let pill_color = if is_p2p { 0x22C55E } else { pal.accent };
+
+        if !self.hud_expanded {
+            return div()
+                .id("wb-hud-collapsed-pill")
+                .px(px(10.0))
+                .py(px(5.0))
+                .rounded(px(999.0))
+                .bg(rgba(0x0F172AE0))
+                .border_1()
+                .border_color(rgba(0xFFFFFF26))
+                .shadow_lg()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .w(px(7.0))
+                        .h(px(7.0))
+                        .rounded(px(999.0))
+                        .bg(rgb(pill_color)),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xF8FAFC))
+                        .child(stats_text),
+                )
+                .child(Self::hud_chip(
+                    "wb-hud-expand-btn",
+                    tr_str(lang, "展开工具栏", "HUD"),
+                    true,
+                    pal.accent,
+                    pal,
+                    cx.listener(|this, _, _, cx| {
+                        this.toggle_hud_expanded();
+                        cx.notify();
+                    }),
+                ))
+                .into_any_element();
+        }
+
+        let mouse_label = match self.mouse_mode {
+            MouseControlMode::Absolute => tr_str(lang, "绝对鼠标", "Abs"),
+            MouseControlMode::GameRelative => tr_str(lang, "游戏相对", "Rel"),
+            MouseControlMode::CursorLock => tr_str(lang, "锁定光标", "Lock"),
+        };
+        let next_mouse_mode = match self.mouse_mode {
+            MouseControlMode::Absolute => MouseControlMode::GameRelative,
+            MouseControlMode::GameRelative => MouseControlMode::CursorLock,
+            MouseControlMode::CursorLock => MouseControlMode::Absolute,
+        };
+        let quality_label = format!(
+            "{} {}fps{}",
+            match self.stream_settings.quality {
+                StreamQuality::Ultra4K | StreamQuality::Original => "4K",
+                StreamQuality::Hd => "HD",
+                StreamQuality::Smooth => "Smooth",
+                StreamQuality::Auto => "Auto",
+            },
+            self.stream_settings.target_fps,
+            if self.stream_settings.color_mode == ColorSubsampling::TrueColor444 {
+                " 4:4:4"
+            } else {
+                ""
+            }
+        );
+
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(6.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .id("wb-hud-expanded-bar")
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(12.0))
+                    .bg(rgba(0x0F172AE6))
+                    .border_1()
+                    .border_color(rgba(0xFFFFFF28))
+                    .shadow_xl()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(3.5))
+                            .rounded(px(999.0))
+                            .bg(TdesktopThemePalette::rgba_with_alpha(pill_color, 0.20))
+                            .border_1()
+                            .border_color(rgb(pill_color))
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(0xFFFFFF))
+                            .child(stats_text),
+                    )
+                    .child(Self::hud_chip(
+                        "wb-hud-quality-btn",
+                        quality_label,
+                        self.hud_active_popover == Some(WorkbenchHudPopover::Quality),
+                        pal.accent,
+                        pal,
+                        cx.listener(|this, _, _, cx| {
+                            this.hud_active_popover =
+                                if this.hud_active_popover == Some(WorkbenchHudPopover::Quality) {
+                                    None
+                                } else {
+                                    Some(WorkbenchHudPopover::Quality)
+                                };
+                            cx.notify();
+                        }),
+                    ))
+                    .child(Self::hud_chip(
+                        "wb-hud-display-btn",
+                        format!("{} #{}", tr_str(lang, "屏幕", "Disp"), self.stream_settings.display_index),
+                        self.hud_active_popover == Some(WorkbenchHudPopover::Displays),
+                        pal.accent,
+                        pal,
+                        cx.listener(|this, _, _, cx| {
+                            this.enqueue_command(WorkbenchCommand::ListDisplays);
+                            this.hud_active_popover =
+                                if this.hud_active_popover == Some(WorkbenchHudPopover::Displays) {
+                                    None
+                                } else {
+                                    Some(WorkbenchHudPopover::Displays)
+                                };
+                            cx.notify();
+                        }),
+                    ))
+                    .child(Self::hud_chip(
+                        "wb-hud-virtual-disp-btn",
+                        tr_str(lang, "虚拟屏", "VirtDisp"),
+                        self.virtual_display_enabled,
+                        0x8B5CF6,
+                        pal,
+                        cx.listener(|this, _, _, cx| {
+                            this.toggle_virtual_display();
+                            cx.notify();
+                        }),
+                    ))
+                    .child(Self::hud_chip(
+                        "wb-hud-privacy-btn",
+                        tr_str(lang, "隐私屏", "Privacy"),
+                        self.stream_settings.privacy_screen,
+                        0x14B8A6,
+                        pal,
+                        cx.listener(|this, _, _, cx| {
+                            this.toggle_privacy_screen();
+                            cx.notify();
+                        }),
+                    ))
+                    .child(Self::hud_chip(
+                        "wb-hud-mouse-mode-btn",
+                        mouse_label,
+                        self.mouse_mode != MouseControlMode::Absolute,
+                        0xF59E0B,
+                        pal,
+                        cx.listener(move |this, _, _, cx| {
+                            this.set_mouse_mode(next_mouse_mode);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(Self::hud_chip(
+                        "wb-hud-hotkeys-btn",
+                        tr_str(lang, "快捷键", "Hotkeys"),
+                        self.hud_active_popover == Some(WorkbenchHudPopover::Hotkeys),
+                        pal.accent,
+                        pal,
+                        cx.listener(|this, _, _, cx| {
+                            this.hud_active_popover =
+                                if this.hud_active_popover == Some(WorkbenchHudPopover::Hotkeys) {
+                                    None
+                                } else {
+                                    Some(WorkbenchHudPopover::Hotkeys)
+                                };
+                            cx.notify();
+                        }),
+                    ))
+                    .child(Self::hud_chip(
+                        "wb-hud-audio-btn",
+                        if self.stream_settings.audio_enabled {
+                            tr_str(lang, "音频开", "Audio On")
+                        } else {
+                            tr_str(lang, "音频关", "Audio Off")
+                        },
+                        self.hud_active_popover == Some(WorkbenchHudPopover::Audio)
+                            || self.stream_settings.audio_enabled,
+                        0x22C55E,
+                        pal,
+                        cx.listener(|this, _, _, cx| {
+                            this.hud_active_popover =
+                                if this.hud_active_popover == Some(WorkbenchHudPopover::Audio) {
+                                    None
+                                } else {
+                                    Some(WorkbenchHudPopover::Audio)
+                                };
+                            cx.notify();
+                        }),
+                    ))
+                    .child(Self::hud_chip(
+                        "wb-hud-files-btn",
+                        format!("{} ({})", tr_str(lang, "传输", "Files"), self.file_transfers.len()),
+                        self.file_drawer_open,
+                        0x38BDF8,
+                        pal,
+                        cx.listener(|this, _, _, cx| {
+                            this.file_drawer_open = !this.file_drawer_open;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(Self::hud_chip(
+                        "wb-hud-power-btn",
+                        tr_str(lang, "电源", "Power"),
+                        self.hud_active_popover == Some(WorkbenchHudPopover::Power),
+                        pal.danger,
+                        pal,
+                        cx.listener(|this, _, _, cx| {
+                            this.hud_active_popover =
+                                if this.hud_active_popover == Some(WorkbenchHudPopover::Power) {
+                                    None
+                                } else {
+                                    Some(WorkbenchHudPopover::Power)
+                                };
+                            cx.notify();
+                        }),
+                    ))
+                    .child(Self::hud_chip(
+                        "wb-hud-screenshot-btn",
+                        tr_str(lang, "截屏", "Snap"),
+                        false,
+                        pal.accent,
+                        pal,
+                        cx.listener(|this, _, _, cx| {
+                            this.trigger_screenshot();
+                            cx.notify();
+                        }),
+                    ))
+                    .child(Self::hud_chip(
+                        "wb-hud-collapse-btn",
+                        tr_str(lang, "收起", "Hide"),
+                        false,
+                        pal.accent,
+                        pal,
+                        cx.listener(|this, _, _, cx| {
+                            this.toggle_hud_expanded();
+                            cx.notify();
+                        }),
+                    )),
+            );
+
+        if let Some(popover) = self.hud_active_popover {
+            col = col.child(self.render_hud_popover(popover, pal, lang, cx));
+        }
+        col.into_any_element()
+    }
 
     fn render_hud_popover(
         &self,
@@ -1131,9 +1411,368 @@ impl ComputerWorkbench {
         lang: &str,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-    let _ = (popover, lang, cx);
-    div().id("computer-workbench-popover").p(px(12.0)).rounded(px(10.0)).bg(rgb(pal.modal_bg)).border_1().border_color(rgb(pal.border_fg)).into_any_element()
-}
+        let mut box_el = div()
+            .px(px(12.0))
+            .py(px(10.0))
+            .rounded(px(10.0))
+            .bg(rgba(0x0F172AF2))
+            .border_1()
+            .border_color(rgba(0xFFFFFF2A))
+            .shadow_xl()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+
+        match popover {
+            WorkbenchHudPopover::Quality => {
+                box_el = box_el
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0x94A3B8))
+                                    .child(tr_str(lang, "帧率:", "FPS:")),
+                            )
+                            .children([30u32, 60, 120, 144].into_iter().map(|fps| {
+                                let id: &'static str = match fps {
+                                    30 => "wb-fps-30",
+                                    60 => "wb-fps-60",
+                                    120 => "wb-fps-120",
+                                    _ => "wb-fps-144",
+                                };
+                                Self::hud_chip(
+                                    id,
+                                    format!("{fps}fps"),
+                                    self.stream_settings.target_fps == fps,
+                                    pal.accent,
+                                    pal,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.set_stream_fps(fps);
+                                        cx.notify();
+                                    }),
+                                )
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0x94A3B8))
+                                    .child(tr_str(lang, "画质:", "Quality:")),
+                            )
+                            .child(Self::hud_chip(
+                                "wb-qual-auto",
+                                "Auto",
+                                self.stream_settings.quality == StreamQuality::Auto,
+                                pal.accent,
+                                pal,
+                                cx.listener(|this, _, _, cx| {
+                                    this.set_stream_quality(StreamQuality::Auto);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(Self::hud_chip(
+                                "wb-qual-hd",
+                                "HD 1080P",
+                                self.stream_settings.quality == StreamQuality::Hd,
+                                pal.accent,
+                                pal,
+                                cx.listener(|this, _, _, cx| {
+                                    this.set_stream_quality(StreamQuality::Hd);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(Self::hud_chip(
+                                "wb-qual-4k",
+                                "4K Ultra",
+                                self.stream_settings.quality == StreamQuality::Ultra4K,
+                                pal.accent,
+                                pal,
+                                cx.listener(|this, _, _, cx| {
+                                    this.set_stream_quality(StreamQuality::Ultra4K);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(Self::hud_chip(
+                                "wb-qual-444",
+                                "TrueColor 4:4:4",
+                                self.stream_settings.color_mode == ColorSubsampling::TrueColor444,
+                                0x8B5CF6,
+                                pal,
+                                cx.listener(|this, _, _, cx| {
+                                    this.toggle_truecolor_444();
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(Self::hud_chip(
+                                "wb-qual-hdr",
+                                "HDR",
+                                self.stream_settings.hdr,
+                                0xF59E0B,
+                                pal,
+                                cx.listener(|this, _, _, cx| {
+                                    this.toggle_hdr();
+                                    cx.notify();
+                                }),
+                            )),
+                    );
+            }
+            WorkbenchHudPopover::Displays => {
+                box_el = box_el.child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xE2E8F0))
+                        .child(tr_str(lang, "切换远程显示器", "Switch Remote Display")),
+                );
+                for (i, d) in self.displays.iter().enumerate() {
+                    let did = d.display_id;
+                    let label = format!(
+                        "#{} {} ({}x{} @ {}Hz{})",
+                        did,
+                        d.name,
+                        d.width,
+                        d.height,
+                        d.refresh_hz,
+                        if d.is_virtual { " · Virtual" } else { "" }
+                    );
+                    let id: &'static str = match i {
+                        0 => "wb-disp-0",
+                        1 => "wb-disp-1",
+                        2 => "wb-disp-2",
+                        _ => "wb-disp-n",
+                    };
+                    box_el = box_el.child(Self::hud_chip(
+                        id,
+                        label,
+                        self.stream_settings.display_index == did,
+                        pal.accent,
+                        pal,
+                        cx.listener(move |this, _, _, cx| {
+                            this.switch_display(did);
+                            cx.notify();
+                        }),
+                    ));
+                }
+            }
+            WorkbenchHudPopover::Hotkeys => {
+                box_el = box_el
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0xE2E8F0))
+                                    .child(tr_str(lang, "组合键与按键映射", "Hotkeys & Key Remap")),
+                            )
+                            .child(Self::hud_chip(
+                                "wb-hotkey-remap-toggle",
+                                tr_str(lang, "macOS ⇄ Win 映射", "macOS ⇄ Win Remap"),
+                                self.stream_settings.macos_hotkey_mapping,
+                                0x14B8A6,
+                                pal,
+                                cx.listener(|this, _, _, cx| {
+                                    this.toggle_macos_key_remap();
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(px(5.0))
+                            .child(Self::hud_chip(
+                                "wb-hk-cad",
+                                "Ctrl+Alt+Del",
+                                false,
+                                pal.accent,
+                                pal,
+                                cx.listener(|this, _, _, cx| {
+                                    this.trigger_hotkey(WorkbenchHotkeyPreset::CtrlAltDel);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(Self::hud_chip(
+                                "wb-hk-switch",
+                                "Cmd/Alt+Tab",
+                                false,
+                                pal.accent,
+                                pal,
+                                cx.listener(|this, _, _, cx| {
+                                    this.trigger_hotkey(WorkbenchHotkeyPreset::AppSwitcher);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(Self::hud_chip(
+                                "wb-hk-spot",
+                                "Cmd+Space / Win",
+                                false,
+                                pal.accent,
+                                pal,
+                                cx.listener(|this, _, _, cx| {
+                                    this.trigger_hotkey(WorkbenchHotkeyPreset::SpotlightOrStart);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(Self::hud_chip(
+                                "wb-hk-copy",
+                                tr_str(lang, "复制", "Copy"),
+                                false,
+                                pal.accent,
+                                pal,
+                                cx.listener(|this, _, _, cx| {
+                                    this.trigger_hotkey(WorkbenchHotkeyPreset::Copy);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(Self::hud_chip(
+                                "wb-hk-paste",
+                                tr_str(lang, "粘贴", "Paste"),
+                                false,
+                                pal.accent,
+                                pal,
+                                cx.listener(|this, _, _, cx| {
+                                    this.trigger_hotkey(WorkbenchHotkeyPreset::Paste);
+                                    cx.notify();
+                                }),
+                            )),
+                    );
+            }
+            WorkbenchHudPopover::Audio => {
+                box_el = box_el.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(Self::hud_chip(
+                            "wb-audio-stream-toggle",
+                            tr_str(lang, "同步远程音频", "Remote Audio"),
+                            self.stream_settings.audio_enabled,
+                            0x22C55E,
+                            pal,
+                            cx.listener(|this, _, _, cx| {
+                                this.toggle_audio_enabled();
+                                cx.notify();
+                            }),
+                        ))
+                        .child(Self::hud_chip(
+                            "wb-audio-mute-host-toggle",
+                            tr_str(lang, "静音被控端扬声器", "Mute Host Speaker"),
+                            self.stream_settings.mute_remote_speaker,
+                            0xF59E0B,
+                            pal,
+                            cx.listener(|this, _, _, cx| {
+                                this.toggle_mute_remote_speaker();
+                                cx.notify();
+                            }),
+                        ))
+                        .child(Self::hud_chip(
+                            "wb-audio-mic-toggle",
+                            tr_str(lang, "麦克风透传", "Mic Passthrough"),
+                            self.stream_settings.mic_passthrough,
+                            0x38BDF8,
+                            pal,
+                            cx.listener(|this, _, _, cx| {
+                                this.toggle_mic_passthrough();
+                                cx.notify();
+                            }),
+                        )),
+                );
+            }
+            WorkbenchHudPopover::Power => {
+                box_el = box_el
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xE2E8F0))
+                            .child(tr_str(lang, "远程电源与唤醒控制", "Remote Power & WOL")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(px(6.0))
+                            .child(Self::hud_chip(
+                                "wb-pwr-lock",
+                                tr_str(lang, "锁屏", "Lock"),
+                                false,
+                                pal.accent,
+                                pal,
+                                cx.listener(|this, _, _, cx| {
+                                    this.trigger_power_action(PowerActionKind::Lock);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(Self::hud_chip(
+                                "wb-pwr-sleep",
+                                tr_str(lang, "休眠", "Sleep"),
+                                false,
+                                0xF59E0B,
+                                pal,
+                                cx.listener(|this, _, _, cx| {
+                                    this.trigger_power_action(PowerActionKind::Sleep);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(Self::hud_chip(
+                                "wb-pwr-reboot",
+                                tr_str(lang, "重启", "Reboot"),
+                                false,
+                                pal.danger,
+                                pal,
+                                cx.listener(|this, _, _, cx| {
+                                    this.trigger_power_action(PowerActionKind::Reboot);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(Self::hud_chip(
+                                "wb-pwr-shutdown",
+                                tr_str(lang, "关机", "Shutdown"),
+                                false,
+                                pal.danger,
+                                pal,
+                                cx.listener(|this, _, _, cx| {
+                                    this.trigger_power_action(PowerActionKind::Shutdown);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(Self::hud_chip(
+                                "wb-pwr-wol",
+                                tr_str(lang, "WOL 网络唤醒", "Wake-on-LAN"),
+                                false,
+                                0x22C55E,
+                                pal,
+                                cx.listener(|this, _, _, cx| {
+                                    this.trigger_wake_on_lan();
+                                    cx.notify();
+                                }),
+                            )),
+                    );
+            }
+        }
+        box_el.into_any_element()
+    }
 
     fn render_file_transfer_drawer(
         &self,
@@ -1141,11 +1780,230 @@ impl ComputerWorkbench {
         lang: &str,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-    let _ = cx;
-    div().id("computer-file-transfer-drawer").p(px(12.0)).bg(rgb(pal.card_bg)).text_size(px(12.5)).text_color(rgb(pal.text_secondary))
-        .child(tr_str(lang, "文件传输", "File Transfers"))
-        .into_any_element()
-}
+        let mut list = div().flex().flex_col().gap(px(6.0));
+        if self.file_transfers.is_empty() {
+            list = list.child(
+                div()
+                    .py(px(16.0))
+                    .text_xs()
+                    .text_color(rgb(pal.text_secondary))
+                    .child(tr_str(
+                        lang,
+                        "暂无文件传输任务，可从「远程终端与文件」页上传或下载文件（支持断点续传）",
+                        "No active transfers. Supports chunked resumable upload/download.",
+                    )),
+            );
+        } else {
+            for (idx, t) in self.file_transfers.iter().enumerate() {
+                let pct = if t.total_bytes == 0 {
+                    100u64
+                } else {
+                    (t.transferred_bytes.saturating_mul(100) / t.total_bytes).min(100)
+                };
+                let tid_resume = t.transfer_id.clone();
+                let tid_pause = t.transfer_id.clone();
+                let dir_tag = match t.direction {
+                    FileTransferDirection::Upload => "↑ UP",
+                    FileTransferDirection::Download => "↓ DOWN",
+                };
+                let is_paused = matches!(
+                    t.status,
+                    FileTransferStatus::Paused | FileTransferStatus::Failed
+                );
+                let toggle_id = SharedString::from(format!("wb-xfer-toggle-{idx}"));
+                list = list.child(
+                    div()
+                        .p(px(8.0))
+                        .rounded(px(8.0))
+                        .bg(rgb(pal.window_bg))
+                        .border_1()
+                        .border_color(rgb(pal.border_fg))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(pal.text_primary))
+                                        .truncate()
+                                        .child(format!("{dir_tag} {}", t.remote_path)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(rgb(pal.accent))
+                                        .child(format!("{pct}%")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(4.0))
+                                .rounded(px(2.0))
+                                .bg(rgb(pal.input_bg))
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(relative(pct as f32 / 100.0))
+                                        .rounded(px(2.0))
+                                        .bg(rgb(pal.accent)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(rgb(pal.text_secondary))
+                                        .child(format!(
+                                            "{}/{} bytes · {:?}",
+                                            t.transferred_bytes, t.total_bytes, t.status
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .id(toggle_id)
+                                        .cursor_pointer()
+                                        .px(px(7.0))
+                                        .py(px(2.0))
+                                        .rounded(px(5.0))
+                                        .bg(rgb(pal.hover_bg))
+                                        .text_size(px(10.5))
+                                        .text_color(rgb(pal.text_primary))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                if is_paused {
+                                                    this.resume_file_transfer(&tid_resume);
+                                                } else {
+                                                    this.pause_file_transfer(&tid_pause);
+                                                }
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(if is_paused {
+                                            tr_str(lang, "续传", "Resume")
+                                        } else {
+                                            tr_str(lang, "暂停", "Pause")
+                                        }),
+                                ),
+                        ),
+                );
+            }
+        }
+
+        div()
+            .id("wb-file-transfer-drawer")
+            .w(px(310.0))
+            .max_h(px(360.0))
+            .rounded(px(12.0))
+            .bg(rgb(pal.card_bg))
+            .border_1()
+            .border_color(rgb(pal.border_fg))
+            .shadow_xl()
+            .p(px(10.0))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(pal.text_primary))
+                            .child(tr_str(lang, "文件传输队列", "File Transfers")),
+                    )
+                    .child(
+                        div()
+                            .id("wb-file-drawer-close")
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(rgb(pal.text_secondary))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.file_drawer_open = false;
+                                    cx.notify();
+                                }),
+                            )
+                            .child("×"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(rgb(pal.text_secondary))
+                            .child(tr_str(lang, "冲突策略:", "Conflict:")),
+                    )
+                    .child(Self::hud_chip(
+                        "wb-conflict-overwrite",
+                        tr_str(lang, "覆盖", "Overwrite"),
+                        self.file_conflict_policy == FileConflictPolicy::Overwrite,
+                        pal.accent,
+                        pal,
+                        cx.listener(|this, _, _, cx| {
+                            this.set_file_conflict_policy(FileConflictPolicy::Overwrite);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(Self::hud_chip(
+                        "wb-conflict-rename",
+                        tr_str(lang, "重命名", "Rename"),
+                        self.file_conflict_policy == FileConflictPolicy::Rename,
+                        pal.accent,
+                        pal,
+                        cx.listener(|this, _, _, cx| {
+                            this.set_file_conflict_policy(FileConflictPolicy::Rename);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(Self::hud_chip(
+                        "wb-conflict-skip",
+                        tr_str(lang, "跳过", "Skip"),
+                        self.file_conflict_policy == FileConflictPolicy::Skip,
+                        pal.accent,
+                        pal,
+                        cx.listener(|this, _, _, cx| {
+                            this.set_file_conflict_policy(FileConflictPolicy::Skip);
+                            cx.notify();
+                        }),
+                    )),
+            )
+            .child(
+                div()
+                    .id("wb-file-drawer-scroll")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .child(list),
+            )
+            .into_any_element()
+    }
 
     fn toggle_chip(label: &str, active: bool, pal: &TdesktopThemePalette) -> Div {
         div()
@@ -1177,11 +2035,390 @@ impl ComputerWorkbench {
         dev: &HostDeviceSpec,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-    let _ = (dev, cx);
-    div().id("computer-screen-pane").flex_1().size_full().bg(rgb(pal.window_bg)).flex().items_center().justify_center()
-        .child(div().text_size(px(13.0)).text_color(rgb(pal.text_secondary)).child(tr_str(lang, "远程屏幕视图", "Remote Screen View")))
-        .into_any_element()
-}
+        let preview = if let Some(ref arc_img) = self.cached_frame_image {
+            img(arc_img.clone())
+                .size_full()
+                .object_fit(ObjectFit::Contain)
+                .into_any_element()
+        } else if let Some(src) = self.frame_source.as_ref().filter(|s| !s.starts_with("data:")) {
+            img(src.clone())
+                .size_full()
+                .object_fit(ObjectFit::Contain)
+                .into_any_element()
+        } else {
+            div()
+                .size_full()
+                .rounded(px(10.0))
+                .bg(rgb(pal.history_bg))
+                .border_1()
+                .border_color(rgb(pal.border_fg))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(10.0))
+                .child(tg_icon(IconName::ComputerDesktop, 44.0, pal.icon_fg))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(pal.text_primary))
+                        .child(if self.is_connected {
+                            tr_str(
+                                lang,
+                                "点击画布即可控制鼠标，或点击下方捕获最新桌面画面",
+                                "Click the viewport to send mouse events or refresh live frame",
+                            )
+                        } else {
+                            tr_str(
+                                lang,
+                                "远程设备当前离线或待连接",
+                                "Remote computer is offline or awaiting connection",
+                            )
+                        }),
+                )
+                .when(dev.is_tunnel_encrypted, |el| {
+                    el.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(tg_icon(IconName::Lock, 12.0, pal.success))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(pal.text_secondary))
+                                    .child(if self.tailnet_peer.is_some() {
+                                        tr_str(
+                                            lang,
+                                            "WireGuard 端到端加密通道已就绪 (X25519 + ChaCha20-Poly1305)",
+                                            "WireGuard E2E Channel Ready (X25519 + ChaCha20-Poly1305)",
+                                        )
+                                    } else {
+                                        tr_str(
+                                            lang,
+                                            "安全控制通道已就绪",
+                                            "Encrypted Control Channel Ready",
+                                        )
+                                    }),
+                            ),
+                    )
+                })
+                .into_any_element()
+        };
+
+        let vp_bounds_for_canvas = self.viewport_bounds.clone();
+        let bounds_tracker = canvas(
+            |bounds, _, _| bounds,
+            move |bounds, _, _, _| {
+                if let Ok(mut guard) = vp_bounds_for_canvas.lock() {
+                    *guard = Some(bounds);
+                }
+            },
+        )
+        .absolute()
+        .inset_0();
+
+        div()
+            .flex_1()
+            .min_h(px(0.0))
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .id("workbench-desktop-viewport")
+                    .relative()
+                    .cursor_pointer()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .rounded(px(12.0))
+                    .overflow_hidden()
+                    .bg(rgb(pal.history_bg))
+                    .border_1()
+                    .border_color(rgb(pal.border_fg))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                            if !this.is_mouse_captured {
+                                this.status_banner = Some(
+                                    tr_str(
+                                        &this.language_id,
+                                        "鼠标控制已暂停，请先点击顶部「鼠标」按钮启用",
+                                        "Mouse control is paused; enable Mouse in the toolbar first",
+                                    )
+                                    .to_string(),
+                                );
+                                cx.notify();
+                                return;
+                            }
+                            let (remote_w, remote_h) = parse_resolution_dims(&this.device.resolution)
+                                .unwrap_or((1440.0, 900.0));
+                            let (x, y) = if let Ok(guard) = this.viewport_bounds.lock() {
+                                if let Some(b) = *guard {
+                                    let bw = f32::from(b.size.width).max(1.0);
+                                    let bh = f32::from(b.size.height).max(1.0);
+                                    // Account for ObjectFit::Contain letterboxing inside viewport.
+                                    let remote_aspect = remote_w / remote_h.max(1.0);
+                                    let vp_aspect = bw / bh;
+                                    let (img_x, img_y, img_w, img_h) = if vp_aspect > remote_aspect {
+                                        let w = bh * remote_aspect;
+                                        ((bw - w) * 0.5, 0.0, w, bh)
+                                    } else {
+                                        let h = bw / remote_aspect;
+                                        (0.0, (bh - h) * 0.5, bw, h)
+                                    };
+                                    let rel_x = f32::from(ev.position.x) - f32::from(b.origin.x) - img_x;
+                                    let rel_y = f32::from(ev.position.y) - f32::from(b.origin.y) - img_y;
+                                    let nx = (rel_x / img_w.max(1.0)).clamp(0.0, 1.0);
+                                    let ny = (rel_y / img_h.max(1.0)).clamp(0.0, 1.0);
+                                    ((nx * remote_w).round() as i32, (ny * remote_h).round() as i32)
+                                } else {
+                                    (
+                                        f32::from(ev.position.x).max(0.0) as i32,
+                                        f32::from(ev.position.y).max(0.0) as i32,
+                                    )
+                                }
+                            } else {
+                                (
+                                    f32::from(ev.position.x).max(0.0) as i32,
+                                    f32::from(ev.position.y).max(0.0) as i32,
+                                )
+                            };
+                            this.terminal_focused = false;
+                            this.status_banner = Some(format!(
+                                "{} ({x}, {y})",
+                                tr_str(&this.language_id, "已发送远程点击", "Sent GUI click")
+                            ));
+                            this.pending_command = Some(WorkbenchCommand::SendGuiClick { x, y });
+                            this.pending_action = Some(format!("gui_click:{x}:{y}"));
+                            cx.notify();
+                        }),
+                    )
+                    .child(preview)
+                    .child(bounds_tracker)
+                    .child(
+                        div()
+                            .id("wb-hud-top-overlay")
+                            .absolute()
+                            .top(px(10.0))
+                            .left(px(12.0))
+                            .right(px(12.0))
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .child(self.render_floating_hud(pal, lang, dev, cx)),
+                    )
+                    .when(self.file_drawer_open, |vp| {
+                        vp.child(
+                            div()
+                                .absolute()
+                                .top(px(56.0))
+                                .right(px(12.0))
+                                .child(self.render_file_transfer_drawer(pal, lang, cx)),
+                        )
+                    })
+                    .when(self.stream_settings.privacy_screen, |vp| {
+                        vp.child(
+                            div()
+                                .id("wb-privacy-badge")
+                                .absolute()
+                                .bottom(px(12.0))
+                                .left(px(12.0))
+                                .px(px(10.0))
+                                .py(px(5.0))
+                                .rounded(px(999.0))
+                                .bg(rgba(0x0F766EE0))
+                                .border_1()
+                                .border_color(rgb(0x14B8A6))
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(0xFFFFFF))
+                                .child(tr_str(
+                                    lang,
+                                    "被控端隐私屏已启用（对方屏幕已隐藏）",
+                                    "Host privacy screen active",
+                                )),
+                        )
+                    })
+                    .when(
+                        (self.needs_screen_permission_guide
+                            || self.needs_accessibility_permission_guide
+                            || self.force_local_permission_modal)
+                            && (cfg!(target_os = "macos") || !self.is_local_device),
+                        |vp| {
+                            if (self.is_local_device || self.force_local_permission_modal)
+                                && cfg!(target_os = "macos")
+                            {
+                                let snap = cached_permissions_snapshot();
+                                vp.child(render_gemini_permission_modal(
+                                    &snap,
+                                    *pal,
+                                    lang,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.needs_screen_permission_guide = false;
+                                        this.needs_accessibility_permission_guide = false;
+                                        this.force_local_permission_modal = false;
+                                        this.remote_permission_error = None;
+                                        cx.notify();
+                                    }),
+                                    cx.listener(|this, _, _, cx| {
+                                        let snap = cached_permissions_snapshot();
+                                        this.needs_screen_permission_guide = false;
+                                        this.needs_accessibility_permission_guide = false;
+                                        this.force_local_permission_modal = false;
+                                        this.remote_permission_error = None;
+                                        if !this.is_local_device
+                                            || !cfg!(target_os = "macos")
+                                            || snap.screen_state.is_active()
+                                        {
+                                            this.enqueue_command(WorkbenchCommand::RefreshScreen);
+                                        }
+                                        cx.notify();
+                                    }),
+                                ))
+                            } else if !self.is_local_device {
+                                vp.child(render_remote_host_permission_modal(
+                                    &dev.name,
+                                    self.needs_screen_permission_guide,
+                                    self.needs_accessibility_permission_guide,
+                                    self.remote_permission_error.as_deref(),
+                                    *pal,
+                                    lang,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.needs_screen_permission_guide = false;
+                                        this.needs_accessibility_permission_guide = false;
+                                        this.remote_permission_error = None;
+                                        cx.notify();
+                                    }),
+                                    cx.listener(|this, _, _, cx| {
+                                        this.needs_screen_permission_guide = false;
+                                        this.needs_accessibility_permission_guide = false;
+                                        this.remote_permission_error = None;
+                                        this.enqueue_command(WorkbenchCommand::RefreshScreen);
+                                        cx.notify();
+                                    }),
+                                    cx.listener(|this, _, _, cx| {
+                                        this.force_local_permission_modal = true;
+                                        request_permissions_refresh(true);
+                                        cx.notify();
+                                    }),
+                                ))
+                            } else {
+                                vp
+                            }
+                        },
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(10.0))
+                    .bg(rgb(pal.card_bg))
+                    .border_1()
+                    .border_color(rgb(pal.border_fg))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .when(cfg!(target_os = "macos") || !self.is_local_device, |row| {
+                                row.child(Self::quick_cmd_btn(
+                                    "wb-perm-guide-btn",
+                                    tr_str(lang, "系统权限", "Permissions"),
+                                    self.needs_screen_permission_guide
+                                        || self.needs_accessibility_permission_guide
+                                        || self.force_local_permission_modal,
+                                    pal,
+                                    cx.listener(|this, _, _, cx| {
+                                        let is_open = this.needs_screen_permission_guide
+                                            || this.needs_accessibility_permission_guide
+                                            || this.force_local_permission_modal;
+                                        if is_open {
+                                            this.needs_screen_permission_guide = false;
+                                            this.needs_accessibility_permission_guide = false;
+                                            this.force_local_permission_modal = false;
+                                            this.remote_permission_error = None;
+                                            hide_drag_hud();
+                                        } else {
+                                            this.force_local_permission_modal = true;
+                                            request_permissions_refresh(true);
+                                        }
+                                        cx.notify();
+                                    }),
+                                ))
+                            })
+                            .child(Self::quick_cmd_btn(
+                                "wb-refresh-btn",
+                                tr_str(lang, "刷新画面", "Refresh Screen"),
+                                true,
+                                pal,
+                                cx.listener(|this, _, _, cx| {
+                                    this.pending_command = Some(WorkbenchCommand::RefreshScreen);
+                                    this.status_banner = Some(
+                                        tr_str(
+                                            &this.language_id,
+                                            "正在抓取远程桌面画面...",
+                                            "Capturing remote screen...",
+                                        )
+                                        .to_string(),
+                                    );
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(Self::quick_cmd_btn(
+                                "wb-open-term-btn",
+                                tr_str(lang, "打开终端", "Terminal"),
+                                false,
+                                pal,
+                                cx.listener(|this, _, _, cx| {
+                                    this.active_tab = WorkbenchTab::RemoteTerminal;
+                                    this.terminal_focused = true;
+                                    this.ensure_terminal_view(cx);
+                                    if let Some(term) = this.terminal_view.as_ref() {
+                                        term.update(cx, |t, _| t.is_focused = true);
+                                    }
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(Self::quick_cmd_btn(
+                                "wb-list-files-btn",
+                                tr_str(lang, "浏览文件", "Files"),
+                                false,
+                                pal,
+                                cx.listener(|this, _, _, cx| {
+                                    this.active_tab = WorkbenchTab::RemoteTerminal;
+                                    this.pending_command = Some(WorkbenchCommand::ListFiles {
+                                        path: this.remote_cwd.clone(),
+                                    });
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(pal.text_secondary))
+                            .child(format!(
+                                "{} · {}",
+                                tr_str(lang, "策略", "Policy"),
+                                if lang.starts_with("zh") {
+                                    self.run_policy.label_zh()
+                                } else {
+                                    self.run_policy.label_en()
+                                }
+                            )),
+                    ),
+            )
+            .into_any_element()
+    }
 
     fn render_terminal_pane(
         &self,
@@ -1189,11 +2426,413 @@ impl ComputerWorkbench {
         lang: &str,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-    let _ = cx;
-    div().id("computer-terminal-pane").flex_1().size_full().p(px(12.0)).bg(rgb(pal.window_bg))
-        .child(div().text_size(px(12.5)).text_color(rgb(pal.text_secondary)).child(tr_str(lang, "远程终端", "Remote Terminal")))
-        .into_any_element()
-}
+        let (draft_text, draft_preedit) = self
+            .terminal_input
+            .as_ref()
+            .map(|c| c.read(cx).text_and_preedit(self.terminal_draft.clone()))
+            .unwrap_or_else(|| (self.terminal_draft.clone(), None));
+        let is_zh = lang.starts_with("zh");
+        let term_bg = match pal.mode {
+            TdesktopThemeMode::Day => 0x111827,
+            _ => pal.window_bg,
+        };
+
+        let mut logs_col = div().flex().flex_col().gap(px(8.0));
+        if self.terminal_history.is_empty() {
+            logs_col = logs_col.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x94A3B8))
+                    .child(if is_zh {
+                        "在下方输入 Shell 命令以在远程计算机执行（策略为“每次询问”时会弹出授权确认）。"
+                    } else {
+                        "Enter a shell command below to run on this remote computer."
+                    }),
+            );
+        } else {
+            for entry in &self.terminal_history {
+                logs_col = logs_col.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .pb(px(6.0))
+                        .border_b_1()
+                        .border_color(rgb(0x1E293B))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(0x38BDF8))
+                                        .child(format!("{} $ {}", entry.cwd, entry.command)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(rgb(if entry.exit_code == 0 {
+                                            0x4ADE80
+                                        } else {
+                                            0xF87171
+                                        }))
+                                        .child(format!("exit {}", entry.exit_code)),
+                                ),
+                        )
+                        .when(!entry.stdout.is_empty(), |col| {
+                            col.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0xE2E8F0))
+                                    .child(entry.stdout.clone()),
+                            )
+                        })
+                        .when(!entry.stderr.is_empty(), |col| {
+                            col.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0xFCA5A5))
+                                    .child(entry.stderr.clone()),
+                            )
+                        }),
+                );
+            }
+        }
+
+        let mut files_col = div().flex().flex_col().gap(px(4.0));
+        files_col = files_col.child(
+            div()
+                .id("wb-parent-dir")
+                .cursor_pointer()
+                .px(px(8.0))
+                .py(px(5.0))
+                .rounded(px(6.0))
+                .hover(|s| s.bg(rgb(pal.dialogs_hover_bg)))
+                .text_xs()
+                .text_color(rgb(pal.accent))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        let next = parent_path(&this.remote_cwd);
+                        this.pending_command = Some(WorkbenchCommand::ListFiles { path: next });
+                        cx.notify();
+                    }),
+                )
+                .child(".. (上级目录)"),
+        );
+        if self.remote_files.is_empty() {
+            files_col = files_col.child(
+                div()
+                    .px(px(8.0))
+                    .py(px(10.0))
+                    .text_xs()
+                    .text_color(rgb(pal.text_secondary))
+                    .child(if is_zh {
+                        "点击“刷新目录”加载远程文件列表"
+                    } else {
+                        "Click Refresh to load remote directory"
+                    }),
+            );
+        } else {
+            for (idx, item) in self.remote_files.iter().enumerate() {
+                let item_name = item.clone();
+                let is_dir = item_name.ends_with('/');
+                files_col = files_col.child(
+                    div()
+                        .id(("wb-file-item", idx))
+                        .cursor_pointer()
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(6.0))
+                        .hover(|s| s.bg(rgb(pal.dialogs_hover_bg)))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                let clean = item_name.trim_end_matches('/');
+                                let joined = join_remote_path(&this.remote_cwd, clean);
+                                if is_dir {
+                                    this.pending_command =
+                                        Some(WorkbenchCommand::ListFiles { path: joined });
+                                } else {
+                                    this.pending_command =
+                                        Some(WorkbenchCommand::ReadRemoteFile { path: joined });
+                                }
+                                cx.notify();
+                            }),
+                        )
+                        .child(tg_icon(
+                            if is_dir {
+                                IconName::FolderAll
+                            } else {
+                                IconName::FileDoc
+                            },
+                            13.0,
+                            if is_dir { pal.accent } else { pal.icon_fg },
+                        ))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(pal.text_primary))
+                                .truncate()
+                                .child(item.clone()),
+                        ),
+                );
+            }
+        }
+
+        div()
+            .flex_1()
+            .min_h(px(0.0))
+            .flex()
+            .flex_row()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .h_full()
+                    .rounded(px(12.0))
+                    .bg(rgb(term_bg))
+                    .border_1()
+                    .border_color(rgb(pal.border_fg))
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .px(px(12.0))
+                            .py(px(8.0))
+                            .border_b_1()
+                            .border_color(rgb(0x1E293B))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(tg_icon(IconName::TerminalMcp, 14.0, 0x38BDF8))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0xE2E8F0))
+                                            .child(format!("cwd: {}", self.remote_cwd)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(6.0))
+                                    .child(Self::quick_cmd_btn(
+                                        "wb-quick-uname",
+                                        "uname -a",
+                                        false,
+                                        pal,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.pending_command =
+                                                Some(WorkbenchCommand::RunShell {
+                                                    command: "uname -a".to_string(),
+                                                    cwd: Some(this.remote_cwd.clone()),
+                                                });
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(Self::quick_cmd_btn(
+                                        "wb-quick-ls",
+                                        "ls -la",
+                                        false,
+                                        pal,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.pending_command =
+                                                Some(WorkbenchCommand::RunShell {
+                                                    command: "ls -la".to_string(),
+                                                    cwd: Some(this.remote_cwd.clone()),
+                                                });
+                                            cx.notify();
+                                        }),
+                                    )),
+                            ),
+                    )
+                    .child(
+                        if let Some(term) = self.terminal_view.as_ref() {
+                            div()
+                                .id("wb-pty-view-host")
+                                .flex_1()
+                                .min_h(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .child(term.clone())
+                                .into_any_element()
+                        } else {
+                            div()
+                                .id("wb-term-history")
+                                .flex_1()
+                                .min_h(px(0.0))
+                                .overflow_y_scroll()
+                                .p(px(12.0))
+                                .child(logs_col)
+                                .into_any_element()
+                        },
+                    )
+                    .child(
+                        div()
+                            .p(px(10.0))
+                            .border_t_1()
+                            .border_color(rgb(0x1E293B))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("wb-term-input-box")
+                                    .cursor_text()
+                                    .flex_1()
+                                    .min_h(px(34.0))
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .rounded(px(8.0))
+                                    .bg(rgb(0x0F172A))
+                                    .border_1()
+                                    .border_color(rgb(if self.terminal_focused {
+                                        pal.accent
+                                    } else {
+                                        0x334155
+                                    }))
+                                    .flex()
+                                    .items_center()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.ensure_terminal_input(cx);
+                                            this.terminal_focused = true;
+                                            if let Some(term) = this.terminal_view.as_ref() {
+                                                term.update(cx, |t, _| t.is_focused = false);
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(render_ime_text_preview(
+                                        &draft_text,
+                                        draft_preedit.as_deref(),
+                                        tr_str(
+                                            lang,
+                                            "输入远程 Shell 命令并回车...",
+                                            "Enter remote shell command...",
+                                        ),
+                                        self.terminal_focused,
+                                        false,
+                                        0xF8FAFC,
+                                        *pal,
+                                    )),
+                            )
+                            .child(Self::quick_cmd_btn(
+                                "wb-run-shell-btn",
+                                tr_str(lang, "执行", "Run"),
+                                true,
+                                pal,
+                                cx.listener(|this, _, _, cx| {
+                                    if this.submit_terminal_draft() {
+                                        cx.notify();
+                                    }
+                                }),
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .w(px(270.0))
+                    .flex_shrink_0()
+                    .h_full()
+                    .rounded(px(12.0))
+                    .bg(rgb(pal.card_bg))
+                    .border_1()
+                    .border_color(rgb(pal.border_fg))
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .px(px(12.0))
+                            .py(px(8.0))
+                            .border_b_1()
+                            .border_color(rgb(pal.border_fg))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(pal.text_primary))
+                                    .child(tr_str(lang, "远程文件", "Remote Files")),
+                            )
+                            .child(Self::quick_cmd_btn(
+                                "wb-refresh-files-btn",
+                                tr_str(lang, "刷新目录", "Refresh"),
+                                false,
+                                pal,
+                                cx.listener(|this, _, _, cx| {
+                                    this.pending_command = Some(WorkbenchCommand::ListFiles {
+                                        path: this.remote_cwd.clone(),
+                                    });
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("wb-files-scroll")
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .overflow_y_scroll()
+                            .p(px(8.0))
+                            .child(files_col),
+                    )
+                    .when_some(self.file_preview.as_ref(), |panel, (fname, content)| {
+                        panel.child(
+                            div()
+                                .max_h(px(160.0))
+                                .border_t_1()
+                                .border_color(rgb(pal.border_fg))
+                                .p(px(8.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(pal.accent))
+                                        .truncate()
+                                        .child(fname.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .id("wb-file-preview-scroll")
+                                        .flex_1()
+                                        .overflow_y_scroll()
+                                        .text_size(px(11.0))
+                                        .text_color(rgb(pal.text_secondary))
+                                        .child(content.clone()),
+                                ),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
 
     fn quick_cmd_btn(
         id: &'static str,

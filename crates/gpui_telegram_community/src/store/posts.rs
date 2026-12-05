@@ -8,11 +8,11 @@ use crate::moderation::AutoModEngine;
 use crate::recommender::scoring::{reddit_hot, wilson_lower_bound};
 use gpui_telegram_core::{Result, TelegramError};
 use gpui_telegram_proto::community_contracts::{
-    ActorKind, AutoModActionKind, BookmarkResponse, CommunityMemberRole,
-    CommunityNotificationKind, CommunityPollOptionDto, CommunityPostDto, CreatePostRequest,
-    CreatePostResponse, EmbeddedPostSummaryDto, GiveAwardRequest, LinkPreviewDto, PollDto,
-    PostAwardDto, PostEditRevisionDto, PostFormat, PostMediaAttachmentDto, PostStatus,
-    RepostResponse, ToggleActionResponse, UpdatePostRequest, VerifiedTier, VoteResponse,
+    ActorKind, AutoModActionKind, BookmarkResponse, CommunityMemberRole, CommunityNotificationKind,
+    CommunityPollOptionDto, CommunityPostDto, CreatePostRequest, CreatePostResponse,
+    EmbeddedPostSummaryDto, GiveAwardRequest, LinkPreviewDto, PollDto, PostAwardDto,
+    PostEditRevisionDto, PostFormat, PostMediaAttachmentDto, PostStatus, RepostResponse,
+    ToggleActionResponse, UpdatePostRequest, VerifiedTier, VoteResponse,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::collections::HashMap;
@@ -79,13 +79,16 @@ pub(crate) fn load_poll_for_post_conn(
     poll.viewer_voted_option_ids.clear();
     if let Some(vid) = viewer_actor_id {
         let mut vstmt = conn
-            .prepare("SELECT option_id FROM community_poll_votes WHERE post_id = ?1 AND actor_id = ?2")
+            .prepare(
+                "SELECT option_id FROM community_poll_votes WHERE post_id = ?1 AND actor_id = ?2",
+            )
             .map_err(|e| db_err("prepare viewer poll votes", e))?;
         let vrows = vstmt
             .query_map(params![post_id, vid], |r| r.get::<_, String>(0))
             .map_err(|e| db_err("query viewer poll votes", e))?;
         for vr in vrows {
-            poll.viewer_voted_option_ids.push(vr.map_err(|e| db_err("read viewer poll vote", e))?);
+            poll.viewer_voted_option_ids
+                .push(vr.map_err(|e| db_err("read viewer poll vote", e))?);
         }
     }
     Ok(Some(poll))
@@ -126,7 +129,10 @@ pub(crate) fn load_awards_conn(
     Ok(out)
 }
 
-fn load_embedded_summary_conn(conn: &Connection, post_id: &str) -> Result<Option<EmbeddedPostSummaryDto>> {
+fn load_embedded_summary_conn(
+    conn: &Connection,
+    post_id: &str,
+) -> Result<Option<EmbeddedPostSummaryDto>> {
     conn.query_row(
         "SELECT p.post_id, c.slug, p.author_actor_id, a.handle, a.display_name, a.actor_kind,
                 a.avatar_shape, a.avatar_color, p.title, p.body_markdown, p.post_format,
@@ -199,7 +205,9 @@ const HYDRATE_POST_SELECT_COLS: &str = "
     p.comments_count, p.bookmarks_count, p.views_count, p.scheduled_at_ms,
     p.created_at_ms, p.updated_at_ms";
 
-fn row_to_raw_post(r: &rusqlite::Row<'_>) -> rusqlite::Result<(CommunityPostDto, Option<String>, bool)> {
+fn row_to_raw_post(
+    r: &rusqlite::Row<'_>,
+) -> rusqlite::Result<(CommunityPostDto, Option<String>, bool)> {
     let kind_str: String = r.get(6)?;
     let tier_str: String = r.get(7)?;
     let fmt_str: String = r.get(13)?;
@@ -213,8 +221,7 @@ fn row_to_raw_post(r: &rusqlite::Row<'_>) -> rusqlite::Result<(CommunityPostDto,
     let link_preview: Option<LinkPreviewDto> = lp_json
         .as_deref()
         .and_then(|s| serde_json::from_str(s).ok());
-    let media: Vec<PostMediaAttachmentDto> =
-        serde_json::from_str(&media_json).unwrap_or_default();
+    let media: Vec<PostMediaAttachmentDto> = serde_json::from_str(&media_json).unwrap_or_default();
     let post = CommunityPostDto {
         post_id: r.get(0)?,
         community_id: r.get(1)?,
@@ -314,7 +321,13 @@ pub(crate) fn hydrate_post_row_conn(
         return Ok(None);
     };
 
-    post.poll = load_poll_for_post_conn(conn, &post.post_id, poll_json.as_deref(), poll_closed, viewer_actor_id)?;
+    post.poll = load_poll_for_post_conn(
+        conn,
+        &post.post_id,
+        poll_json.as_deref(),
+        poll_closed,
+        viewer_actor_id,
+    )?;
     post.awards = load_awards_conn(conn, "post", &post.post_id)?;
     post.edit_history = list_post_edits_conn(conn, &post.post_id)?;
 
@@ -416,11 +429,13 @@ pub(crate) fn hydrate_post_rows_conn(
                 .prepare(&sql)
                 .map_err(|e| db_err("prepare batch posts", e))?;
             let rows = stmt
-                .query_map(rusqlite::params_from_iter(chunk.iter().copied()), row_to_raw_post)
+                .query_map(
+                    rusqlite::params_from_iter(chunk.iter().copied()),
+                    row_to_raw_post,
+                )
                 .map_err(|e| db_err("query batch posts", e))?;
             for r in rows {
-                let (post, poll_json, poll_closed) =
-                    r.map_err(|e| db_err("read batch post", e))?;
+                let (post, poll_json, poll_closed) = r.map_err(|e| db_err("read batch post", e))?;
                 raw_posts.insert(post.post_id.clone(), (post, poll_json, poll_closed));
             }
         }
@@ -460,19 +475,25 @@ pub(crate) fn hydrate_post_rows_conn(
                     .prepare(&sql)
                     .map_err(|e| db_err("prepare batch poll tallies", e))?;
                 let rows = stmt
-                    .query_map(rusqlite::params_from_iter(poll_post_ids.iter().copied()), |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, String>(2)?,
-                            r.get::<_, i64>(3)?.max(0) as u64,
-                        ))
-                    })
+                    .query_map(
+                        rusqlite::params_from_iter(poll_post_ids.iter().copied()),
+                        |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, String>(2)?,
+                                r.get::<_, i64>(3)?.max(0) as u64,
+                            ))
+                        },
+                    )
                     .map_err(|e| db_err("query batch poll tallies", e))?;
                 for r in rows {
                     let (pid, opt_id, kind_str, cnt) =
                         r.map_err(|e| db_err("read batch poll tally", e))?;
-                    tallies.entry(pid).or_default().push((opt_id, kind_str, cnt));
+                    tallies
+                        .entry(pid)
+                        .or_default()
+                        .push((opt_id, kind_str, cnt));
                 }
             }
 
@@ -496,8 +517,7 @@ pub(crate) fn hydrate_post_rows_conn(
                     })
                     .map_err(|e| db_err("query batch viewer poll votes", e))?;
                 for r in rows {
-                    let (pid, opt_id) =
-                        r.map_err(|e| db_err("read batch viewer poll vote", e))?;
+                    let (pid, opt_id) = r.map_err(|e| db_err("read batch viewer poll vote", e))?;
                     viewer_poll_votes.entry(pid).or_default().push(opt_id);
                 }
             }
@@ -560,22 +580,25 @@ pub(crate) fn hydrate_post_rows_conn(
                 .prepare(&sql)
                 .map_err(|e| db_err("prepare batch awards", e))?;
             let rows = stmt
-                .query_map(rusqlite::params_from_iter(present_ids.iter().copied()), |r| {
-                    let target_id: String = r.get(0)?;
-                    let msg: String = r.get(6)?;
-                    Ok((
-                        target_id,
-                        PostAwardDto {
-                            award_id: r.get(1)?,
-                            award_kind: r.get(2)?,
-                            icon_emoji: r.get(3)?,
-                            giver_actor_id: r.get(4)?,
-                            giver_handle: r.get(5)?,
-                            message: (!msg.is_empty()).then_some(msg),
-                            created_at_ms: r.get(7)?,
-                        },
-                    ))
-                })
+                .query_map(
+                    rusqlite::params_from_iter(present_ids.iter().copied()),
+                    |r| {
+                        let target_id: String = r.get(0)?;
+                        let msg: String = r.get(6)?;
+                        Ok((
+                            target_id,
+                            PostAwardDto {
+                                award_id: r.get(1)?,
+                                award_kind: r.get(2)?,
+                                icon_emoji: r.get(3)?,
+                                giver_actor_id: r.get(4)?,
+                                giver_handle: r.get(5)?,
+                                message: (!msg.is_empty()).then_some(msg),
+                                created_at_ms: r.get(7)?,
+                            },
+                        ))
+                    },
+                )
                 .map_err(|e| db_err("query batch awards", e))?;
             for r in rows {
                 let (tid, award) = r.map_err(|e| db_err("read batch award", e))?;
@@ -597,17 +620,20 @@ pub(crate) fn hydrate_post_rows_conn(
                 .prepare(&sql)
                 .map_err(|e| db_err("prepare batch post edits", e))?;
             let rows = stmt
-                .query_map(rusqlite::params_from_iter(present_ids.iter().copied()), |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        PostEditRevisionDto {
-                            revision: r.get::<_, i64>(1)?.max(1) as u32,
-                            title: r.get(2)?,
-                            body: r.get(3)?,
-                            edited_at_ms: r.get(4)?,
-                        },
-                    ))
-                })
+                .query_map(
+                    rusqlite::params_from_iter(present_ids.iter().copied()),
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            PostEditRevisionDto {
+                                revision: r.get::<_, i64>(1)?.max(1) as u32,
+                                title: r.get(2)?,
+                                body: r.get(3)?,
+                                edited_at_ms: r.get(4)?,
+                            },
+                        ))
+                    },
+                )
                 .map_err(|e| db_err("query batch post edits", e))?;
             for r in rows {
                 let (pid, rev) = r.map_err(|e| db_err("read batch post edit", e))?;
@@ -665,7 +691,8 @@ pub(crate) fn hydrate_post_rows_conn(
                                 author_actor_id: r.get(2)?,
                                 author_handle: r.get(3)?,
                                 author_display_name: r.get(4)?,
-                                author_kind: ActorKind::parse(&kind_str).unwrap_or(ActorKind::Human),
+                                author_kind: ActorKind::parse(&kind_str)
+                                    .unwrap_or(ActorKind::Human),
                                 author_avatar_shape: r.get(6)?,
                                 author_avatar_color: r.get(7)?,
                                 title: r.get(8)?,
@@ -819,10 +846,15 @@ pub fn create_post_tx(
     now_ms: i64,
 ) -> Result<CreatePostResponse> {
     validate_create_post_request(req, now_ms)?;
-    let author = get_actor_conn(tx, author_actor_id, None)?
-        .ok_or_else(|| TelegramError::NotFound(format!("author actor '{author_actor_id}' not found")))?;
+    let author = get_actor_conn(tx, author_actor_id, None)?.ok_or_else(|| {
+        TelegramError::NotFound(format!("author actor '{author_actor_id}' not found"))
+    })?;
 
-    let community = if let Some(slug) = req.community_slug.as_deref().filter(|s| !s.trim().is_empty()) {
+    let community = if let Some(slug) = req
+        .community_slug
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
         let comm = get_community_conn(tx, slug, Some(author_actor_id))?
             .ok_or_else(|| TelegramError::NotFound(format!("community '{slug}' not found")))?;
         if author.actor_kind.is_bot_like() && !comm.allow_bots {
@@ -897,7 +929,11 @@ pub fn create_post_tx(
     let removed_reason = is_removed.then(|| automod_decision.reasons.join("; "));
 
     let poll_dto = req.poll.as_ref().map(|pi| {
-        let dur = if pi.duration_secs == 0 { 86_400 } else { pi.duration_secs };
+        let dur = if pi.duration_secs == 0 {
+            86_400
+        } else {
+            pi.duration_secs
+        };
         PollDto {
             poll_id: format!("poll_{}", Uuid::new_v4().simple()),
             question: pi.question.trim().to_string(),
@@ -967,10 +1003,16 @@ pub fn create_post_tx(
             author_actor_id,
             req.co_author_actor_id,
             req.format.as_str(),
-            req.title.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            req.title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
             req.body,
             link_url,
-            req.link_preview.as_ref().map(serde_json::to_string).transpose()?,
+            req.link_preview
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?,
             serde_json::to_string(&req.media)?,
             effective_flair,
             thread_root_id,
@@ -1023,7 +1065,11 @@ pub fn create_post_tx(
             )
             .map_err(|e| db_err("inc quotes_count", e))?;
             if let Some(orig_author) = tx
-                .query_row("SELECT author_actor_id FROM community_posts WHERE post_id = ?1", params![qid], |r| r.get::<_, String>(0))
+                .query_row(
+                    "SELECT author_actor_id FROM community_posts WHERE post_id = ?1",
+                    params![qid],
+                    |r| r.get::<_, String>(0),
+                )
                 .optional()
                 .map_err(|e| db_err("lookup quoted author", e))?
             {
@@ -1068,7 +1114,10 @@ pub fn create_post_tx(
                 None,
                 "automod",
                 &automod_decision.reasons.join("; "),
-                automod_decision.matched_rule_names.first().map(String::as_str),
+                automod_decision
+                    .matched_rule_names
+                    .first()
+                    .map(String::as_str),
                 now_ms,
             )?;
         }
@@ -1135,7 +1184,8 @@ pub fn create_post_tx(
         post,
         thread_posts,
         automod_action: automod_decision.action,
-        automod_note: (!automod_decision.reasons.is_empty()).then(|| automod_decision.reasons.join("; ")),
+        automod_note: (!automod_decision.reasons.is_empty())
+            .then(|| automod_decision.reasons.join("; ")),
     })
 }
 
@@ -1183,7 +1233,10 @@ pub fn update_post_tx(
             "scheduled posts must specify scheduled_at_ms".to_string(),
         ));
     }
-    if new_title.as_deref().is_some_and(|t| t.trim().chars().count() > 300) {
+    if new_title
+        .as_deref()
+        .is_some_and(|t| t.trim().chars().count() > 300)
+    {
         return Err(TelegramError::Validation(
             "post title must be <= 300 characters".to_string(),
         ));
@@ -1217,7 +1270,11 @@ pub fn update_post_tx(
     )
     .map_err(|e| db_err("record post edit snapshot", e))?;
 
-    let ent = extract_entities(&format!("{} {}", new_title.as_deref().unwrap_or(""), new_body));
+    let ent = extract_entities(&format!(
+        "{} {}",
+        new_title.as_deref().unwrap_or(""),
+        new_body
+    ));
 
     tx.execute(
         "UPDATE community_posts SET
@@ -1280,13 +1337,19 @@ pub fn update_post_tx(
         .ok_or_else(|| TelegramError::Internal("updated post missing".to_string()))
 }
 
-pub fn delete_post_tx(tx: &Transaction<'_>, post_id: &str, actor_id: &str, now_ms: i64) -> Result<bool> {
+pub fn delete_post_tx(
+    tx: &Transaction<'_>,
+    post_id: &str,
+    actor_id: &str,
+    now_ms: i64,
+) -> Result<bool> {
     let existing = hydrate_post_row_conn(tx, post_id, Some(actor_id))?
         .ok_or_else(|| TelegramError::NotFound(format!("post '{post_id}' not found")))?;
     let is_author = existing.author_actor_id == actor_id;
     let is_mod = match existing.community_id.as_deref() {
-        Some(cid) => get_member_role_conn(tx, cid, actor_id)?
-            .is_some_and(CommunityMemberRole::is_moderator),
+        Some(cid) => {
+            get_member_role_conn(tx, cid, actor_id)?.is_some_and(CommunityMemberRole::is_moderator)
+        }
         None => false,
     };
     if !is_author && !is_mod {
@@ -1328,9 +1391,17 @@ pub fn vote_post_tx(
     now_ms: i64,
 ) -> Result<VoteResponse> {
     if !matches!(direction, -1 | 0 | 1) {
-        return Err(TelegramError::Validation("vote direction must be -1, 0, or 1".to_string()));
+        return Err(TelegramError::Validation(
+            "vote direction must be -1, 0, or 1".to_string(),
+        ));
     }
-    let (author_id, comm_slug, mut up, mut down, created_at_ms): (String, Option<String>, i64, i64, i64) = tx
+    let (author_id, comm_slug, mut up, mut down, created_at_ms): (
+        String,
+        Option<String>,
+        i64,
+        i64,
+        i64,
+    ) = tx
         .query_row(
             "SELECT p.author_actor_id, c.slug, p.upvotes, p.downvotes, p.created_at_ms
              FROM community_posts p
@@ -1392,7 +1463,13 @@ pub fn vote_post_tx(
             params![author_id, d_score, now_ms],
         )
         .map_err(|e| db_err("update post_karma", e))?;
-        let aff_delta = if direction == 1 { 1.5 } else if direction == -1 { -1.5 } else { 0.0 };
+        let aff_delta = if direction == 1 {
+            1.5
+        } else if direction == -1 {
+            -1.5
+        } else {
+            0.0
+        };
         bump_affinity_conn(tx, actor_id, "author", &author_id, aff_delta, now_ms)?;
         if let Some(slug) = comm_slug.as_deref() {
             bump_affinity_conn(tx, actor_id, "community", slug, aff_delta * 0.7, now_ms)?;
@@ -1415,7 +1492,11 @@ pub fn toggle_like_post_tx(
     now_ms: i64,
 ) -> Result<ToggleActionResponse> {
     let author_id: String = tx
-        .query_row("SELECT author_actor_id FROM community_posts WHERE post_id = ?1", params![post_id], |r| r.get(0))
+        .query_row(
+            "SELECT author_actor_id FROM community_posts WHERE post_id = ?1",
+            params![post_id],
+            |r| r.get(0),
+        )
         .optional()
         .map_err(|e| db_err("lookup post for like", e))?
         .ok_or_else(|| TelegramError::NotFound(format!("post '{post_id}' not found")))?;
@@ -1427,8 +1508,11 @@ pub fn toggle_like_post_tx(
         )
         .map_err(|e| db_err("delete post like", e))?;
     let active = if deleted == 1 {
-        tx.execute("UPDATE community_posts SET likes_count = MAX(0, likes_count - 1) WHERE post_id = ?1", params![post_id])
-            .map_err(|e| db_err("dec post likes", e))?;
+        tx.execute(
+            "UPDATE community_posts SET likes_count = MAX(0, likes_count - 1) WHERE post_id = ?1",
+            params![post_id],
+        )
+        .map_err(|e| db_err("dec post likes", e))?;
         false
     } else {
         tx.execute(
@@ -1436,13 +1520,20 @@ pub fn toggle_like_post_tx(
             params![post_id, actor_id, now_ms],
         )
         .map_err(|e| db_err("insert post like", e))?;
-        tx.execute("UPDATE community_posts SET likes_count = likes_count + 1 WHERE post_id = ?1", params![post_id])
-            .map_err(|e| db_err("inc post likes", e))?;
+        tx.execute(
+            "UPDATE community_posts SET likes_count = likes_count + 1 WHERE post_id = ?1",
+            params![post_id],
+        )
+        .map_err(|e| db_err("inc post likes", e))?;
         bump_affinity_conn(tx, actor_id, "author", &author_id, 1.0, now_ms)?;
         true
     };
     let count: i64 = tx
-        .query_row("SELECT likes_count FROM community_posts WHERE post_id = ?1", params![post_id], |r| r.get(0))
+        .query_row(
+            "SELECT likes_count FROM community_posts WHERE post_id = ?1",
+            params![post_id],
+            |r| r.get(0),
+        )
         .map_err(|e| db_err("read post likes_count", e))?;
     Ok(ToggleActionResponse {
         target_id: post_id.to_string(),
@@ -1458,7 +1549,11 @@ pub fn toggle_repost_tx(
     now_ms: i64,
 ) -> Result<RepostResponse> {
     let author_id: String = tx
-        .query_row("SELECT author_actor_id FROM community_posts WHERE post_id = ?1", params![post_id], |r| r.get(0))
+        .query_row(
+            "SELECT author_actor_id FROM community_posts WHERE post_id = ?1",
+            params![post_id],
+            |r| r.get(0),
+        )
         .optional()
         .map_err(|e| db_err("lookup post for repost", e))?
         .ok_or_else(|| TelegramError::NotFound(format!("post '{post_id}' not found")))?;
@@ -1481,8 +1576,11 @@ pub fn toggle_repost_tx(
             params![actor_id, post_id, now_ms],
         )
         .map_err(|e| db_err("insert repost", e))?;
-        tx.execute("UPDATE community_posts SET reposts_count = reposts_count + 1 WHERE post_id = ?1", params![post_id])
-            .map_err(|e| db_err("inc reposts_count", e))?;
+        tx.execute(
+            "UPDATE community_posts SET reposts_count = reposts_count + 1 WHERE post_id = ?1",
+            params![post_id],
+        )
+        .map_err(|e| db_err("inc reposts_count", e))?;
         bump_affinity_conn(tx, actor_id, "author", &author_id, 2.5, now_ms)?;
         insert_notification_conn(
             tx,
@@ -1497,7 +1595,11 @@ pub fn toggle_repost_tx(
         true
     };
     let count: i64 = tx
-        .query_row("SELECT reposts_count FROM community_posts WHERE post_id = ?1", params![post_id], |r| r.get(0))
+        .query_row(
+            "SELECT reposts_count FROM community_posts WHERE post_id = ?1",
+            params![post_id],
+            |r| r.get(0),
+        )
         .map_err(|e| db_err("read reposts_count", e))?;
     Ok(RepostResponse {
         post_id: post_id.to_string(),
@@ -1516,7 +1618,9 @@ pub fn toggle_bookmark_tx(
     now_ms: i64,
 ) -> Result<BookmarkResponse> {
     if hydrate_post_row_conn(tx, post_id, None)?.is_none() {
-        return Err(TelegramError::NotFound(format!("post '{post_id}' not found")));
+        return Err(TelegramError::NotFound(format!(
+            "post '{post_id}' not found"
+        )));
     }
     let folder = folder_name
         .map(str::trim)
@@ -1561,7 +1665,11 @@ pub fn toggle_bookmark_tx(
         true
     };
     let count: i64 = tx
-        .query_row("SELECT bookmarks_count FROM community_posts WHERE post_id = ?1", params![post_id], |r| r.get(0))
+        .query_row(
+            "SELECT bookmarks_count FROM community_posts WHERE post_id = ?1",
+            params![post_id],
+            |r| r.get(0),
+        )
         .map_err(|e| db_err("read bookmarks_count", e))?;
     Ok(BookmarkResponse {
         post_id: post_id.to_string(),
@@ -1590,8 +1698,16 @@ pub fn vote_poll_tx(
         .map_err(|e| db_err("lookup post poll", e))?
         .ok_or_else(|| TelegramError::NotFound(format!("post '{post_id}' not found")))?;
 
-    let mut poll = load_poll_for_post_conn(tx, post_id, poll_json.as_deref(), poll_closed, Some(actor_id))?
-        .ok_or_else(|| TelegramError::Validation(format!("post '{post_id}' does not contain a poll")))?;
+    let mut poll = load_poll_for_post_conn(
+        tx,
+        post_id,
+        poll_json.as_deref(),
+        poll_closed,
+        Some(actor_id),
+    )?
+    .ok_or_else(|| {
+        TelegramError::Validation(format!("post '{post_id}' does not contain a poll"))
+    })?;
     let prev = poll.viewer_voted_option_ids.clone();
 
     apply_poll_vote(&mut poll, voter.actor_kind, option_ids, &prev, now_ms)?;
@@ -1628,13 +1744,19 @@ pub fn give_award_tx(
     now_ms: i64,
 ) -> Result<Vec<PostAwardDto>> {
     if !matches!(target_kind, "post" | "comment") {
-        return Err(TelegramError::Validation("target_kind must be 'post' or 'comment'".to_string()));
+        return Err(TelegramError::Validation(
+            "target_kind must be 'post' or 'comment'".to_string(),
+        ));
     }
     let giver = get_actor_conn(tx, giver_actor_id, None)?
         .ok_or_else(|| TelegramError::NotFound(format!("giver '{giver_actor_id}' not found")))?;
     let (recipient_actor_id, post_id_for_notif): (String, String) = if target_kind == "post" {
         let a: String = tx
-            .query_row("SELECT author_actor_id FROM community_posts WHERE post_id = ?1", params![target_id], |r| r.get(0))
+            .query_row(
+                "SELECT author_actor_id FROM community_posts WHERE post_id = ?1",
+                params![target_id],
+                |r| r.get(0),
+            )
             .optional()
             .map_err(|e| db_err("lookup post author for award", e))?
             .ok_or_else(|| TelegramError::NotFound(format!("post '{target_id}' not found")))?;
@@ -1677,11 +1799,17 @@ pub fn give_award_tx(
     .map_err(|e| db_err("insert award", e))?;
 
     if target_kind == "post" {
-        tx.execute("UPDATE community_posts SET awards_count = awards_count + 1 WHERE post_id = ?1", params![target_id])
-            .map_err(|e| db_err("inc post awards_count", e))?;
+        tx.execute(
+            "UPDATE community_posts SET awards_count = awards_count + 1 WHERE post_id = ?1",
+            params![target_id],
+        )
+        .map_err(|e| db_err("inc post awards_count", e))?;
     } else {
-        tx.execute("UPDATE community_comments SET awards_count = awards_count + 1 WHERE comment_id = ?1", params![target_id])
-            .map_err(|e| db_err("inc comment awards_count", e))?;
+        tx.execute(
+            "UPDATE community_comments SET awards_count = awards_count + 1 WHERE comment_id = ?1",
+            params![target_id],
+        )
+        .map_err(|e| db_err("inc comment awards_count", e))?;
     }
     if recipient_actor_id != giver_actor_id {
         tx.execute(
@@ -1704,7 +1832,10 @@ pub fn give_award_tx(
     load_awards_conn(tx, target_kind, target_id)
 }
 
-pub fn publish_due_scheduled_posts_tx(tx: &Transaction<'_>, now_ms: i64) -> Result<Vec<CommunityPostDto>> {
+pub fn publish_due_scheduled_posts_tx(
+    tx: &Transaction<'_>,
+    now_ms: i64,
+) -> Result<Vec<CommunityPostDto>> {
     let mut stmt = tx
         .prepare(
             "SELECT post_id, author_actor_id, community_id, upvotes, downvotes, is_removed, thread_index
@@ -1849,15 +1980,30 @@ pub fn is_media_referenced_publicly_conn(conn: &Connection, media_id: &str) -> R
 }
 
 impl CommunityStore {
-    pub fn create_post(&self, author_actor_id: &str, req: &CreatePostRequest, now_ms: i64) -> Result<CreatePostResponse> {
+    pub fn create_post(
+        &self,
+        author_actor_id: &str,
+        req: &CreatePostRequest,
+        now_ms: i64,
+    ) -> Result<CreatePostResponse> {
         self.with_transaction(|tx| create_post_tx(tx, author_actor_id, req, now_ms))
     }
 
-    pub fn get_post(&self, post_id: &str, viewer_actor_id: Option<&str>) -> Result<Option<CommunityPostDto>> {
+    pub fn get_post(
+        &self,
+        post_id: &str,
+        viewer_actor_id: Option<&str>,
+    ) -> Result<Option<CommunityPostDto>> {
         self.with_conn(|conn| get_post_conn(conn, post_id, viewer_actor_id))
     }
 
-    pub fn update_post(&self, post_id: &str, editor_actor_id: &str, patch: &UpdatePostRequest, now_ms: i64) -> Result<CommunityPostDto> {
+    pub fn update_post(
+        &self,
+        post_id: &str,
+        editor_actor_id: &str,
+        patch: &UpdatePostRequest,
+        now_ms: i64,
+    ) -> Result<CommunityPostDto> {
         self.with_transaction(|tx| update_post_tx(tx, post_id, editor_actor_id, patch, now_ms))
     }
 
@@ -1869,15 +2015,31 @@ impl CommunityStore {
         self.with_transaction(|tx| delete_post_tx(tx, post_id, actor_id, now_ms))
     }
 
-    pub fn vote_post(&self, actor_id: &str, post_id: &str, direction: i8, now_ms: i64) -> Result<VoteResponse> {
+    pub fn vote_post(
+        &self,
+        actor_id: &str,
+        post_id: &str,
+        direction: i8,
+        now_ms: i64,
+    ) -> Result<VoteResponse> {
         self.with_transaction(|tx| vote_post_tx(tx, actor_id, post_id, direction, now_ms))
     }
 
-    pub fn toggle_like_post(&self, actor_id: &str, post_id: &str, now_ms: i64) -> Result<ToggleActionResponse> {
+    pub fn toggle_like_post(
+        &self,
+        actor_id: &str,
+        post_id: &str,
+        now_ms: i64,
+    ) -> Result<ToggleActionResponse> {
         self.with_transaction(|tx| toggle_like_post_tx(tx, actor_id, post_id, now_ms))
     }
 
-    pub fn toggle_repost(&self, actor_id: &str, post_id: &str, now_ms: i64) -> Result<RepostResponse> {
+    pub fn toggle_repost(
+        &self,
+        actor_id: &str,
+        post_id: &str,
+        now_ms: i64,
+    ) -> Result<RepostResponse> {
         self.with_transaction(|tx| toggle_repost_tx(tx, actor_id, post_id, now_ms))
     }
 
@@ -1912,7 +2074,9 @@ impl CommunityStore {
         req: &GiveAwardRequest,
         now_ms: i64,
     ) -> Result<Vec<PostAwardDto>> {
-        self.with_transaction(|tx| give_award_tx(tx, giver_actor_id, target_kind, target_id, req, now_ms))
+        self.with_transaction(|tx| {
+            give_award_tx(tx, giver_actor_id, target_kind, target_id, req, now_ms)
+        })
     }
 
     pub fn publish_due_scheduled_posts(&self, now_ms: i64) -> Result<Vec<CommunityPostDto>> {
@@ -1928,7 +2092,11 @@ impl CommunityStore {
     }
 
     /// Loads thread posts sharing the same `thread_root_id` (plus quote chain ancestors) for a post.
-    pub fn list_thread_and_quote_pool(&self, post: &CommunityPostDto, viewer_actor_id: Option<&str>) -> Result<Vec<CommunityPostDto>> {
+    pub fn list_thread_and_quote_pool(
+        &self,
+        post: &CommunityPostDto,
+        viewer_actor_id: Option<&str>,
+    ) -> Result<Vec<CommunityPostDto>> {
         self.with_conn(|conn| {
             let mut ids = Vec::new();
             let root_id = post.thread_root_id.as_deref().unwrap_or(&post.post_id);
@@ -1957,5 +2125,134 @@ impl CommunityStore {
             }
             hydrate_post_rows_conn(conn, &ids, viewer_actor_id)
         })
+    }
+}
+
+#[cfg(test)]
+mod perf_proof_tests {
+    use super::*;
+    use crate::store::social::get_feed_conn;
+    use gpui_telegram_proto::community_contracts::{
+        CreatePostRequest, FeedRequestDto, FeedSort, FeedTab, GiveAwardRequest, PostFormat,
+    };
+    use std::time::Instant;
+
+    #[test]
+    fn batched_feed_and_sql_search_200_posts_sub_50ms_perf_proof() {
+        let now = 1_760_200_000_000_i64;
+        let store = CommunityStore::open_in_memory().expect("open in-memory community store");
+        store.seed_if_empty(now).expect("seed starter dataset");
+
+        let authors = ["u:900001", "u:900002", "b:910001", "b:910002"];
+        let communities: Vec<String> = store
+            .list_communities(Some("u:900001"), None, 16)
+            .expect("list seeded communities")
+            .into_iter()
+            .map(|c| c.slug)
+            .collect();
+        assert!(
+            !communities.is_empty(),
+            "starter dataset must seed communities"
+        );
+
+        for i in 0..200_usize {
+            let author = authors[i % authors.len()];
+            let community = &communities[i % communities.len()];
+            let ts = now + (i as i64) * 1_000;
+            let created = store
+                .create_post(
+                    author,
+                    &CreatePostRequest {
+                        community_slug: Some(community.clone()),
+                        format: PostFormat::Micro,
+                        title: Some(format!("Batched hydration benchmark post #{i}")),
+                        body: format!(
+                            "Fabushi Wave 1 batched SQLite hydration perf proof #{i} #perfbench"
+                        ),
+                        ..Default::default()
+                    },
+                    ts,
+                )
+                .expect("seed benchmark post");
+            let pid = &created.post.post_id;
+            if i % 2 == 0 {
+                store
+                    .vote_post("u:900001", pid, 1, ts + 10)
+                    .expect("seed viewer vote");
+            }
+            if i % 5 == 0 {
+                store
+                    .give_award(
+                        "b:910002",
+                        "post",
+                        pid,
+                        &GiveAwardRequest {
+                            award_kind: "gold".to_string(),
+                            message: None,
+                        },
+                        ts + 20,
+                    )
+                    .expect("seed award");
+            }
+        }
+
+        let feed_req = FeedRequestDto {
+            tab: FeedTab::All,
+            sort: FeedSort::New,
+            limit: 100,
+            ..Default::default()
+        };
+        let eval_now = now + 500_000;
+
+        // Measure Wave 1 batched `get_feed_conn` hydration over 200+ posts.
+        let t_feed = Instant::now();
+        let feed = store
+            .with_conn(|conn| get_feed_conn(conn, "u:900001", &feed_req, eval_now))
+            .expect("get_feed_conn");
+        let feed_ms = t_feed.elapsed().as_secs_f64() * 1_000.0;
+
+        // Measure Wave 1 SQL-pushed + batched `search_posts_sql` over 200 matching posts.
+        let t_search = Instant::now();
+        let found = store
+            .search_posts_sql("#perfbench", Some("u:900001"), 100)
+            .expect("search_posts_sql");
+        let search_ms = t_search.elapsed().as_secs_f64() * 1_000.0;
+
+        eprintln!(
+            "[community perf proof] 200-post batched get_feed_conn ({} items): {:.2} ms | search_posts_sql ({} items): {:.2} ms",
+            feed.items.len(),
+            feed_ms,
+            found.len(),
+            search_ms,
+        );
+
+        assert!(
+            feed.items.len() >= 50,
+            "expected hydrated feed items, got {}",
+            feed.items.len()
+        );
+        assert_eq!(
+            found.len(),
+            100,
+            "search_posts_sql should return clamped 100 matches"
+        );
+        assert!(
+            found
+                .iter()
+                .all(|p| !p.author_handle.is_empty() && p.community_slug.is_some()),
+            "all hydrated posts must carry author & community metadata"
+        );
+        assert!(
+            found.iter().any(|p| !p.awards.is_empty()) && found.iter().any(|p| p.viewer_vote == 1),
+            "batched hydration must populate awards and viewer votes"
+        );
+        assert!(
+            feed_ms < 50.0,
+            "batched get_feed_conn over 200 posts took {feed_ms:.2} ms (expected < 50ms)"
+        );
+        assert!(
+            search_ms < 50.0,
+            "batched search_posts_sql over 200 posts took {search_ms:.2} ms (expected < 50ms)"
+        );
     }
 }

@@ -82,9 +82,6 @@ impl Render for WindowSlideAnimation {
             return div().into_any_element();
         }
         let alpha = self.progress.clamp(0.0, 1.0);
-        div()
-            .size_full()
-            .opacity(alpha)
-            .into_any_element()
+        div().size_full().opacity(alpha).into_any_element()
     }
 }

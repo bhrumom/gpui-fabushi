@@ -2,29 +2,33 @@
 //! `CommunityClientFacade` (`BSKY-F20`), including 3-mode Act-As-Bot bridge and
 //! `Atproto-Repo-Rev` Read-After-Write tracking.
 
-use super::bsky_local_store::{next_local_tid, now_datetime, CreateBskyPostOptions};
-use super::{CommunityClientFacade, CommunityRuntimeMode, LocalCommunityRuntime, TIMEOUT_BACKOFF_SECS};
+use super::bsky_local_store::{CreateBskyPostOptions, next_local_tid, now_datetime};
+use super::{
+    CommunityClientFacade, CommunityRuntimeMode, LocalCommunityRuntime, TIMEOUT_BACKOFF_SECS,
+};
 use crate::net::api_atproto::{
-    extract_bsky_facets, resolve_atproto_base_url, AcceptLabelerSpec, AtProtoApiError,
-    AtProtoAuth, AtProtoClient, AtProtoRequestOptions, AtProtoSessionState, CreateDraftInput,
-    CreateDraftOutput, DeleteDraftInput, DraftWithId, GetActorLikesOutput, GetActorStarterPacksOutput,
-    GetAuthorFeedOutput, GetBlocksOutput, GetBotDeclarationOutput, GetFeedGeneratorsOutput,
-    GetFeedOutput, GetFollowersOutput, GetFollowsOutput, GetGroupedNotificationsOutput,
-    GetKnownFollowersOutput, GetLabelerServicesOutput, GetLikesOutput, GetListFeedOutput,
-    GetListOutput, GetListsOutput, GetMutesOutput, GetPopularFeedGeneratorsOutput,
-    GetPostThreadOutput, GetPostsOutput, GetProfilesOutput, GetQuotesOutput,
-    GetRelationshipsOutput, GetRepostedByOutput, GetStarterPacksOutput, GetSuggestedFeedsOutput,
-    GetSuggestionsOutput, GetTimelineOutput, GetTrendingTopicsOutput, JetstreamStream,
-    JetstreamSubscribeOptions, MuteActorInput, MuteThreadInput, OzoneQueryEventsParams,
-    OzoneQueryStatusesParams, SearchActorsOutput, SearchActorsTypeaheadOutput, SearchPostsOutput,
-    SearchPostsParams, UpdateDraftInput, XrpcResponse,
+    AcceptLabelerSpec, AtProtoApiError, AtProtoAuth, AtProtoClient, AtProtoRequestOptions,
+    AtProtoSessionState, CreateDraftInput, CreateDraftOutput, DeleteDraftInput, DraftWithId,
+    GetActorLikesOutput, GetActorStarterPacksOutput, GetAuthorFeedOutput, GetBlocksOutput,
+    GetBotDeclarationOutput, GetFeedGeneratorsOutput, GetFeedOutput, GetFollowersOutput,
+    GetFollowsOutput, GetGroupedNotificationsOutput, GetKnownFollowersOutput,
+    GetLabelerServicesOutput, GetLikesOutput, GetListFeedOutput, GetListOutput, GetListsOutput,
+    GetMutesOutput, GetPopularFeedGeneratorsOutput, GetPostThreadOutput, GetPostsOutput,
+    GetProfilesOutput, GetQuotesOutput, GetRelationshipsOutput, GetRepostedByOutput,
+    GetStarterPacksOutput, GetSuggestedFeedsOutput, GetSuggestionsOutput, GetTimelineOutput,
+    GetTrendingTopicsOutput, JetstreamStream, JetstreamSubscribeOptions, MuteActorInput,
+    MuteThreadInput, OzoneQueryEventsParams, OzoneQueryStatusesParams, SearchActorsOutput,
+    SearchActorsTypeaheadOutput, SearchPostsOutput, SearchPostsParams, UpdateDraftInput,
+    XrpcResponse, extract_bsky_facets, resolve_atproto_base_url,
 };
 use crate::net::api_community::validate_and_normalize_actor_id;
 use atproto_core::cid::CidV1;
 use atproto_core::lexicon::app_bsky::actor::{
     GetPreferencesOutput, Preferences, ProfileRecord, ProfileViewDetailed, PutPreferencesInput,
 };
-use atproto_core::lexicon::app_bsky::bookmark::{ CreateBookmarkInput, DeleteBookmarkInput, GetBookmarksOutput, };
+use atproto_core::lexicon::app_bsky::bookmark::{
+    CreateBookmarkInput, DeleteBookmarkInput, GetBookmarksOutput,
+};
 use atproto_core::lexicon::app_bsky::draft::{Draft, GetDraftsOutput};
 use atproto_core::lexicon::app_bsky::feed::{
     LikeRecord, PostRecord, PostView, PostgateRecord, ReplyRef, RepostRecord,
@@ -54,8 +58,8 @@ use atproto_core::lexicon::tools_ozone::team::ListMembersOutput;
 use atproto_core::syntax::{AtIdentifier, AtUri, Did, Nsid, RecordKey, Tid};
 use gpui_telegram_core::error::{Result, TelegramError};
 use std::future::Future;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 impl CommunityClientFacade {
@@ -84,17 +88,25 @@ impl CommunityClientFacade {
     }
 
     pub fn set_atproto_service_url(&self, url: Option<String>) {
-        let cleaned = url.map(|u| u.trim().to_string()).filter(|u| !u.is_empty())
+        let cleaned = url
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty())
             .map(|u| crate::config::ClientConfig::normalize_url(&u));
         *self.inner.atproto_base_url.write() = cleaned;
-        self.inner.remote_atproto_verified.store(false, Ordering::SeqCst);
+        self.inner
+            .remote_atproto_verified
+            .store(false, Ordering::SeqCst);
     }
 
-    pub fn atproto_session(&self) -> Option<AtProtoSessionState> { self.inner.atproto_session.read().clone() }
+    pub fn atproto_session(&self) -> Option<AtProtoSessionState> {
+        self.inner.atproto_session.read().clone()
+    }
 
     pub fn set_atproto_session(&self, session: Option<AtProtoSessionState>) {
         if let Some(ref s) = session {
-            if let Some(ref rev) = s.last_repo_rev { *self.inner.last_repo_rev.write() = Some(rev.clone()); }
+            if let Some(ref rev) = s.last_repo_rev {
+                *self.inner.last_repo_rev.write() = Some(rev.clone());
+            }
             let _ = self.inner.local.bsky_save_session_local(s);
         } else {
             *self.inner.last_repo_rev.write() = None;
@@ -103,7 +115,9 @@ impl CommunityClientFacade {
         *self.inner.atproto_session.write() = session;
     }
 
-    pub fn accepted_labelers(&self) -> Vec<AcceptLabelerSpec> { self.inner.accepted_labelers.read().clone() }
+    pub fn accepted_labelers(&self) -> Vec<AcceptLabelerSpec> {
+        self.inner.accepted_labelers.read().clone()
+    }
 
     pub fn set_accepted_labelers(&self, labelers: Vec<AcceptLabelerSpec>) -> Result<()> {
         if labelers.len() > crate::net::api_atproto::MAX_ACCEPT_LABELERS {
@@ -118,27 +132,41 @@ impl CommunityClientFacade {
 
     pub fn last_repo_rev(&self) -> Option<String> {
         self.inner.last_repo_rev.read().clone().or_else(|| {
-            self.inner.atproto_session.read().as_ref().and_then(|s| s.last_repo_rev.clone())
+            self.inner
+                .atproto_session
+                .read()
+                .as_ref()
+                .and_then(|s| s.last_repo_rev.clone())
         })
     }
 
     fn record_last_repo_rev(&self, rev: Option<&str>) {
-        let Some(r) = rev.map(str::trim).filter(|s| !s.is_empty()) else { return; };
+        let Some(r) = rev.map(str::trim).filter(|s| !s.is_empty()) else {
+            return;
+        };
         *self.inner.last_repo_rev.write() = Some(r.to_string());
-        if let Some(sess) = self.inner.atproto_session.write().as_mut() { sess.last_repo_rev = Some(r.to_string()); }
+        if let Some(sess) = self.inner.atproto_session.write().as_mut() {
+            sess.last_repo_rev = Some(r.to_string());
+        }
     }
 
     /// Resolves effective 3-mode + native ATProto authentication for an outgoing XRPC call.
     /// Does NOT mutate shared `active_actor_id`.
     pub fn bsky_resolve_auth(&self, explicit_act_as: Option<&str>) -> AtProtoAuth {
         let effective_actor = self.effective_act_as(explicit_act_as);
-        let trimmed_actor = effective_actor.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let trimmed_actor = effective_actor
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let human_token = self.current_token();
 
         if let Some(actor_id) = trimmed_actor {
             if actor_id.starts_with("b:") {
                 if let Some(tok) = human_token {
-                    return AtProtoAuth::ActAsOwnedActor { human_token: tok, actor_id: actor_id.to_string(), };
+                    return AtProtoAuth::ActAsOwnedActor {
+                        human_token: tok,
+                        actor_id: actor_id.to_string(),
+                    };
                 }
                 // Never silently degrade an explicit bot actor `b:*` to the Human's AccessJwt
                 // when no human_token is present; fail closed as Anonymous.
@@ -150,7 +178,10 @@ impl CommunityClientFacade {
         }
         if let Some(tok) = human_token {
             if let Some(actor_id) = explicit_act_as.map(str::trim).filter(|s| !s.is_empty()) {
-                return AtProtoAuth::ActAsOwnedActor { human_token: tok, actor_id: actor_id.to_string(), };
+                return AtProtoAuth::ActAsOwnedActor {
+                    human_token: tok,
+                    actor_id: actor_id.to_string(),
+                };
             }
             return AtProtoAuth::HumanBearer(tok);
         }
@@ -159,7 +190,10 @@ impl CommunityClientFacade {
 
     /// Constructs Mode 3 direct `Authorization: Bot <bot_token>` authentication.
     pub fn bsky_direct_bot_call_auth(bot_token: &str, actor_id: Option<&str>) -> AtProtoAuth {
-        AtProtoAuth::DirectBotToken { bot_token: bot_token.to_string(), actor_id: actor_id.map(str::to_string), }
+        AtProtoAuth::DirectBotToken {
+            bot_token: bot_token.to_string(),
+            actor_id: actor_id.map(str::to_string),
+        }
     }
 }
 
@@ -176,8 +210,14 @@ impl CommunityClientFacade {
         RemoteFut: Future<Output = std::result::Result<XrpcResponse<T>, AtProtoApiError>> + Send,
         LocalFn: FnOnce(Arc<LocalCommunityRuntime>, Option<String>) -> Result<T> + Send + 'static,
     {
-        self.execute_atproto_with_fallback_tagged(allow_downgrade_on_404, explicit_act_as, remote_call, local_call)
-        .await.map(|(val, _was_online, _epoch)| val)
+        self.execute_atproto_with_fallback_tagged(
+            allow_downgrade_on_404,
+            explicit_act_as,
+            remote_call,
+            local_call,
+        )
+        .await
+        .map(|(val, _was_online, _epoch)| val)
     }
 
     pub(crate) async fn execute_atproto_with_fallback_tagged<T, RemoteFut, LocalFn>(
@@ -195,7 +235,11 @@ impl CommunityClientFacade {
         let start_epoch = self.inner.session_epoch.load(Ordering::SeqCst);
         let act_as = self.effective_act_as(explicit_act_as);
         let force_local = self.inner.force_local.load(Ordering::SeqCst);
-        let in_timeout_backoff = self.inner.timeout_backoff_until.read().is_some_and(|until| until > Instant::now());
+        let in_timeout_backoff = self
+            .inner
+            .timeout_backoff_until
+            .read()
+            .is_some_and(|until| until > Instant::now());
 
         if !force_local && !in_timeout_backoff {
             let client = self.atproto_client();
@@ -204,7 +248,9 @@ impl CommunityClientFacade {
                 Ok(resp) => {
                     if self.inner.session_epoch.load(Ordering::SeqCst) == start_epoch {
                         *self.inner.mode.write() = CommunityRuntimeMode::Online;
-                        self.inner.remote_atproto_verified.store(true, Ordering::SeqCst);
+                        self.inner
+                            .remote_atproto_verified
+                            .store(true, Ordering::SeqCst);
                         *self.inner.timeout_backoff_until.write() = None;
                         self.record_last_repo_rev(resp.repo_rev.as_deref());
                     }
@@ -215,7 +261,9 @@ impl CommunityClientFacade {
                         AtProtoApiError::Transport { is_timeout, .. } => {
                             if self.inner.session_epoch.load(Ordering::SeqCst) == start_epoch {
                                 *self.inner.mode.write() = CommunityRuntimeMode::LocalFallback;
-                                self.inner.remote_atproto_verified.store(false, Ordering::SeqCst);
+                                self.inner
+                                    .remote_atproto_verified
+                                    .store(false, Ordering::SeqCst);
                                 if *is_timeout {
                                     *self.inner.timeout_backoff_until.write() = Some(
                                         Instant::now() + Duration::from_secs(TIMEOUT_BACKOFF_SECS),
@@ -225,12 +273,15 @@ impl CommunityClientFacade {
                             true
                         }
                         AtProtoApiError::UnmountedXrpcFallback { .. } => {
-                            let verified = self.inner.remote_atproto_verified.load(Ordering::SeqCst);
+                            let verified =
+                                self.inner.remote_atproto_verified.load(Ordering::SeqCst);
                             if verified && !allow_downgrade_on_404 {
                                 false
                             } else {
                                 if self.inner.session_epoch.load(Ordering::SeqCst) == start_epoch {
-                                    self.inner.remote_atproto_verified.store(false, Ordering::SeqCst);
+                                    self.inner
+                                        .remote_atproto_verified
+                                        .store(false, Ordering::SeqCst);
                                     *self.inner.mode.write() = CommunityRuntimeMode::LocalFallback;
                                 }
                                 true
@@ -238,7 +289,9 @@ impl CommunityClientFacade {
                         }
                         AtProtoApiError::Xrpc { status: 404, .. } => {
                             if self.inner.session_epoch.load(Ordering::SeqCst) == start_epoch {
-                                self.inner.remote_atproto_verified.store(true, Ordering::SeqCst);
+                                self.inner
+                                    .remote_atproto_verified
+                                    .store(true, Ordering::SeqCst);
                             }
                             false
                         }
@@ -248,7 +301,9 @@ impl CommunityClientFacade {
                         | AtProtoApiError::Serialization(_)
                         | AtProtoApiError::WebSocket(_) => false,
                     };
-                    if !should_fallback { return Err(TelegramError::from(api_err)); }
+                    if !should_fallback {
+                        return Err(TelegramError::from(api_err));
+                    }
                 }
             }
         } else if force_local {
@@ -256,60 +311,93 @@ impl CommunityClientFacade {
         }
 
         if self.inner.session_epoch.load(Ordering::SeqCst) != start_epoch {
-            return Err(TelegramError::Auth("Session changed before Bluesky local fallback".to_string(),));
+            return Err(TelegramError::Auth(
+                "Session changed before Bluesky local fallback".to_string(),
+            ));
         }
 
         let local = Arc::clone(&self.inner.local);
         let session_epoch = Arc::clone(&self.inner.session_epoch);
         let handle = self.inner.runtime_handle.clone();
-        let val = handle.spawn_blocking(move || {
+        let val = handle
+            .spawn_blocking(move || {
                 if session_epoch.load(Ordering::SeqCst) != start_epoch {
-                    return Err(TelegramError::Auth("Session changed before Bluesky local fallback".to_string(),));
+                    return Err(TelegramError::Auth(
+                        "Session changed before Bluesky local fallback".to_string(),
+                    ));
                 }
                 local_call(local, act_as)
-            }).await.map_err(|e| TelegramError::Internal(format!("Bluesky local task panicked: {e}")))??;
+            })
+            .await
+            .map_err(|e| TelegramError::Internal(format!("Bluesky local task panicked: {e}")))??;
         Ok((val, false, start_epoch))
     }
 
     pub(crate) async fn mirror_bsky_posts_local(&self, start_epoch: u64, posts: Vec<PostView>) {
-        if posts.is_empty() || self.inner.session_epoch.load(Ordering::SeqCst) != start_epoch { return; }
+        if posts.is_empty() || self.inner.session_epoch.load(Ordering::SeqCst) != start_epoch {
+            return;
+        }
         let local = Arc::clone(&self.inner.local);
         let session_epoch = Arc::clone(&self.inner.session_epoch);
-        let _ = self.inner.runtime_handle.spawn_blocking(move || {
+        let _ = self
+            .inner
+            .runtime_handle
+            .spawn_blocking(move || {
                 let _ = local.bsky_mirror_posts_local_if_epoch(&posts, &session_epoch, start_epoch);
-            }).await;
+            })
+            .await;
     }
 
-    pub(crate) async fn mirror_bsky_profile_local(&self, start_epoch: u64, profile: ProfileViewDetailed) {
-        if self.inner.session_epoch.load(Ordering::SeqCst) != start_epoch { return; }
+    pub(crate) async fn mirror_bsky_profile_local(
+        &self,
+        start_epoch: u64,
+        profile: ProfileViewDetailed,
+    ) {
+        if self.inner.session_epoch.load(Ordering::SeqCst) != start_epoch {
+            return;
+        }
         let local = Arc::clone(&self.inner.local);
         let session_epoch = Arc::clone(&self.inner.session_epoch);
-        let _ = self.inner.runtime_handle.spawn_blocking(move || {
+        let _ = self
+            .inner
+            .runtime_handle
+            .spawn_blocking(move || {
                 let _ =
                     local.bsky_upsert_profile_local_if_epoch(&profile, &session_epoch, start_epoch);
-            }).await;
+            })
+            .await;
     }
-
 
     // -----------------------------------------------------------------------
     // Account, Session, App Passwords & Service Auth
     // -----------------------------------------------------------------------
 
-
-
-
     pub async fn bsky_get_session(&self) -> Result<GetSessionOutput> {
         let client = self.atproto_client();
         let auth = self.bsky_resolve_auth(None);
-        client.get_session(Some(&auth)).await.map(|r| r.data).map_err(TelegramError::from)
+        client
+            .get_session(Some(&auth))
+            .await
+            .map(|r| r.data)
+            .map_err(TelegramError::from)
     }
 
-
-    pub async fn bsky_create_app_password(&self, name: &str, privileged: Option<bool>) -> Result<AppPassword> {
+    pub async fn bsky_create_app_password(
+        &self,
+        name: &str,
+        privileged: Option<bool>,
+    ) -> Result<AppPassword> {
         let client = self.atproto_client();
         let auth = self.bsky_resolve_auth(None);
-        let input = CreateAppPasswordInput { name: name.to_string(), privileged, };
-        client.create_app_password(&input, Some(&auth)).await.map(|r| r.data).map_err(TelegramError::from)
+        let input = CreateAppPasswordInput {
+            name: name.to_string(),
+            privileged,
+        };
+        client
+            .create_app_password(&input, Some(&auth))
+            .await
+            .map(|r| r.data)
+            .map_err(TelegramError::from)
     }
 
     /// Mode 2 Act-As-Bot App Password creation: validates `bot_actor_id`, sends `ActAsOwnedActor`
@@ -326,18 +414,32 @@ impl CommunityClientFacade {
         let human_token = self.current_token().ok_or_else(|| {
             TelegramError::Auth("Human auth token required for Act-As-Bot App Password".to_string())
         })?;
-        let auth = AtProtoAuth::ActAsOwnedActor { human_token, actor_id: clean_actor.to_string(), };
-        let input = CreateAppPasswordInput { name: name.to_string(), privileged, };
-        self.atproto_client().create_app_password(&input, Some(&auth)).await.map(|r| r.data)
+        let auth = AtProtoAuth::ActAsOwnedActor {
+            human_token,
+            actor_id: clean_actor.to_string(),
+        };
+        let input = CreateAppPasswordInput {
+            name: name.to_string(),
+            privileged,
+        };
+        self.atproto_client()
+            .create_app_password(&input, Some(&auth))
+            .await
+            .map(|r| r.data)
             .map_err(TelegramError::from)
     }
-
 
     pub async fn bsky_revoke_app_password(&self, name: &str) -> Result<()> {
         let client = self.atproto_client();
         let auth = self.bsky_resolve_auth(None);
-        let input = RevokeAppPasswordInput { name: name.to_string(), };
-        client.revoke_app_password(&input, Some(&auth)).await.map(|_| ()).map_err(TelegramError::from)
+        let input = RevokeAppPasswordInput {
+            name: name.to_string(),
+        };
+        client
+            .revoke_app_password(&input, Some(&auth))
+            .await
+            .map(|_| ())
+            .map_err(TelegramError::from)
     }
 
     pub async fn bsky_get_service_auth(
@@ -349,7 +451,11 @@ impl CommunityClientFacade {
     ) -> Result<GetServiceAuthOutput> {
         let client = self.atproto_client();
         let auth = self.bsky_resolve_auth(explicit_act_as);
-        client.get_service_auth(aud, exp, lxm, Some(&auth)).await.map(|r| r.data).map_err(TelegramError::from)
+        client
+            .get_service_auth(aud, exp, lxm, Some(&auth))
+            .await
+            .map(|r| r.data)
+            .map_err(TelegramError::from)
     }
 }
 
@@ -366,21 +472,24 @@ impl CommunityClientFacade {
     ) -> Result<GetTimelineOutput> {
         let alg = algorithm.map(str::to_string);
         let cur = cursor.map(str::to_string);
-        let (out, was_online, start_epoch) = self.execute_atproto_with_fallback_tagged(
+        let (out, was_online, start_epoch) = self
+            .execute_atproto_with_fallback_tagged(
                 true,
                 None,
                 move |client, auth| async move {
-                    client.get_timeline(alg.as_deref(), limit, cur.as_deref(), Some(&auth), None).await
+                    client
+                        .get_timeline(alg.as_deref(), limit, cur.as_deref(), Some(&auth), None)
+                        .await
                 },
                 move |local, act_as| local.bsky_get_timeline_local(limit, act_as.as_deref()),
-            ).await?;
+            )
+            .await?;
         if was_online {
             let posts: Vec<PostView> = out.feed.iter().map(|item| item.post.clone()).collect();
             self.mirror_bsky_posts_local(start_epoch, posts).await;
         }
         Ok(out)
     }
-
 
     pub async fn bsky_get_author_feed(
         &self,
@@ -394,11 +503,13 @@ impl CommunityClientFacade {
         let actor_local = actor.to_string();
         let cur = cursor.map(str::to_string);
         let flt = filter.map(str::to_string);
-        let (out, was_online, start_epoch) = self.execute_atproto_with_fallback_tagged(
+        let (out, was_online, start_epoch) = self
+            .execute_atproto_with_fallback_tagged(
                 true,
                 None,
                 move |client, auth| async move {
-                    client.get_author_feed(
+                    client
+                        .get_author_feed(
                             &actor_s,
                             limit,
                             cur.as_deref(),
@@ -406,17 +517,20 @@ impl CommunityClientFacade {
                             include_pins,
                             Some(&auth),
                             None,
-                        ).await
+                        )
+                        .await
                 },
-                move |local, act_as| { local.bsky_get_author_feed_local(&actor_local, limit, act_as.as_deref()) },
-            ).await?;
+                move |local, act_as| {
+                    local.bsky_get_author_feed_local(&actor_local, limit, act_as.as_deref())
+                },
+            )
+            .await?;
         if was_online {
             let posts: Vec<PostView> = out.feed.iter().map(|item| item.post.clone()).collect();
             self.mirror_bsky_posts_local(start_epoch, posts).await;
         }
         Ok(out)
     }
-
 
     pub async fn bsky_get_post_thread(
         &self,
@@ -430,16 +544,16 @@ impl CommunityClientFacade {
             true,
             None,
             move |client, auth| async move {
-                client.get_post_thread(&uri_owned, depth, parent_height, Some(&auth), None).await
+                client
+                    .get_post_thread(&uri_owned, depth, parent_height, Some(&auth), None)
+                    .await
             },
-            move |local, act_as| { local.bsky_get_post_thread_local(&uri_local, depth, act_as.as_deref()) },
-        ).await
+            move |local, act_as| {
+                local.bsky_get_post_thread_local(&uri_local, depth, act_as.as_deref())
+            },
+        )
+        .await
     }
-
-
-
-
-
 }
 
 impl CommunityClientFacade {
@@ -447,7 +561,11 @@ impl CommunityClientFacade {
         client: &AtProtoClient,
         auth: &AtProtoAuth,
     ) -> std::result::Result<Did, AtProtoApiError> {
-        if let Some(sess) = client.session() { if matches!(auth, AtProtoAuth::AccessJwt(_)) { return Ok(sess.did); } }
+        if let Some(sess) = client.session() {
+            if matches!(auth, AtProtoAuth::AccessJwt(_)) {
+                return Ok(sess.did);
+            }
+        }
         let sess = client.get_session(Some(auth)).await?;
         Ok(sess.data.did)
     }
@@ -618,11 +736,18 @@ impl CommunityClientFacade {
                 },
                 move |local, act_as| local.bsky_create_post_local(&text_l, &opts_l, act_as.as_deref()),
             ).await?;
-        if was_online { self.mirror_bsky_posts_local(start_epoch, vec![out.clone()]).await; }
+        if was_online {
+            self.mirror_bsky_posts_local(start_epoch, vec![out.clone()])
+                .await;
+        }
         Ok(out)
     }
 
-    pub async fn bsky_create_post(&self, text: &str, opts: CreateBskyPostOptions) -> Result<PostView> {
+    pub async fn bsky_create_post(
+        &self,
+        text: &str,
+        opts: CreateBskyPostOptions,
+    ) -> Result<PostView> {
         self.bsky_create_post_inner(text, opts, None).await
     }
 
@@ -634,11 +759,10 @@ impl CommunityClientFacade {
         text: &str,
         opts: CreateBskyPostOptions,
     ) -> Result<PostView> {
-        let clean = validate_and_normalize_actor_id(actor_id).map_err(|m| TelegramError::Validation(m.to_string()))?;
+        let clean = validate_and_normalize_actor_id(actor_id)
+            .map_err(|m| TelegramError::Validation(m.to_string()))?;
         self.bsky_create_post_inner(text, opts, Some(clean)).await
     }
-
-
 }
 
 impl CommunityClientFacade {
@@ -650,19 +774,29 @@ impl CommunityClientFacade {
             None,
             move |client, auth| async move {
                 let repo_did = Self::resolve_remote_repo_did(&client, &auth).await?;
-                let rec = LikeRecord { subject: subj_r, created_at: now_datetime(), via: None, };
+                let rec = LikeRecord {
+                    subject: subj_r,
+                    created_at: now_datetime(),
+                    via: None,
+                };
                 let input = CreateRecordInput {
                     repo: AtIdentifier::Did(repo_did),
                     collection: Nsid::parse(LikeRecord::COLLECTION).expect("nsid"),
                     rkey: None,
                     validate: Some(true),
-                    record: rec.to_record_json().map_err(|e| AtProtoApiError::Serialization(e.to_string()))?,
+                    record: rec
+                        .to_record_json()
+                        .map_err(|e| AtProtoApiError::Serialization(e.to_string()))?,
                     swap_commit: None,
                 };
                 let resp = client.create_record(&input, Some(&auth)).await?;
                 Ok(XrpcResponse {
                     data: resp.data.uri,
-                    repo_rev: resp.data.commit.map(|c| c.rev.as_str().to_string()).or(resp.repo_rev),
+                    repo_rev: resp
+                        .data
+                        .commit
+                        .map(|c| c.rev.as_str().to_string())
+                        .or(resp.repo_rev),
                     content_labelers: resp.content_labelers,
                 })
             },
@@ -676,9 +810,9 @@ impl CommunityClientFacade {
                 )?;
                 AtUri::parse(&uri_s).map_err(|e| TelegramError::Internal(e.to_string()))
             },
-        ).await
+        )
+        .await
     }
-
 
     pub async fn bsky_repost(&self, subject: StrongRef) -> Result<AtUri> {
         let subj_r = subject.clone();
@@ -688,19 +822,29 @@ impl CommunityClientFacade {
             None,
             move |client, auth| async move {
                 let repo_did = Self::resolve_remote_repo_did(&client, &auth).await?;
-                let rec = RepostRecord { subject: subj_r, created_at: now_datetime(), via: None, };
+                let rec = RepostRecord {
+                    subject: subj_r,
+                    created_at: now_datetime(),
+                    via: None,
+                };
                 let input = CreateRecordInput {
                     repo: AtIdentifier::Did(repo_did),
                     collection: Nsid::parse(RepostRecord::COLLECTION).expect("nsid"),
                     rkey: None,
                     validate: Some(true),
-                    record: rec.to_record_json().map_err(|e| AtProtoApiError::Serialization(e.to_string()))?,
+                    record: rec
+                        .to_record_json()
+                        .map_err(|e| AtProtoApiError::Serialization(e.to_string()))?,
                     swap_commit: None,
                 };
                 let resp = client.create_record(&input, Some(&auth)).await?;
                 Ok(XrpcResponse {
                     data: resp.data.uri,
-                    repo_rev: resp.data.commit.map(|c| c.rev.as_str().to_string()).or(resp.repo_rev),
+                    repo_rev: resp
+                        .data
+                        .commit
+                        .map(|c| c.rev.as_str().to_string())
+                        .or(resp.repo_rev),
                     content_labelers: resp.content_labelers,
                 })
             },
@@ -714,11 +858,9 @@ impl CommunityClientFacade {
                 )?;
                 AtUri::parse(&uri_s).map_err(|e| TelegramError::Internal(e.to_string()))
             },
-        ).await
+        )
+        .await
     }
-
-
-
 
     // -----------------------------------------------------------------------
     // Profiles, Graph & AI Bots
@@ -733,10 +875,12 @@ impl CommunityClientFacade {
                 move |client, auth| async move { client.get_profile(&actor_r, Some(&auth), None).await },
                 move |local, act_as| local.bsky_get_profile_local(&actor_l, act_as.as_deref()),
             ).await?;
-        if was_online { self.mirror_bsky_profile_local(start_epoch, prof.clone()).await; }
+        if was_online {
+            self.mirror_bsky_profile_local(start_epoch, prof.clone())
+                .await;
+        }
         Ok(prof)
     }
-
 
     pub async fn bsky_update_profile(&self, record: &ProfileRecord) -> Result<ProfileViewDetailed> {
         let rec_r = record.clone();
@@ -751,25 +895,38 @@ impl CommunityClientFacade {
                     collection: Nsid::parse(ProfileRecord::COLLECTION).expect("nsid"),
                     rkey: RecordKey::parse(ProfileRecord::RKEY).expect("self rkey"),
                     validate: Some(true),
-                    record: rec_r.to_record_json().map_err(|e| AtProtoApiError::Serialization(e.to_string()))?,
+                    record: rec_r
+                        .to_record_json()
+                        .map_err(|e| AtProtoApiError::Serialization(e.to_string()))?,
                     swap_record: None,
                     swap_commit: None,
                 };
                 let put_resp = client.put_record(&input, Some(&auth)).await?;
-                let mut prof = client.get_profile(repo_did.as_str(), Some(&auth), None).await?;
+                let mut prof = client
+                    .get_profile(repo_did.as_str(), Some(&auth), None)
+                    .await?;
                 if prof.repo_rev.is_none() {
-                    prof.repo_rev = put_resp.data.commit.map(|c| c.rev.as_str().to_string()).or(put_resp.repo_rev);
+                    prof.repo_rev = put_resp
+                        .data
+                        .commit
+                        .map(|c| c.rev.as_str().to_string())
+                        .or(put_resp.repo_rev);
                 }
                 Ok(prof)
             },
             move |local, act_as| local.bsky_update_profile_local(&rec_l, act_as.as_deref()),
-        ).await
+        )
+        .await
     }
 
     pub async fn bsky_get_bot_declaration(&self, actor: &str) -> Result<GetBotDeclarationOutput> {
         let client = self.atproto_client();
         let auth = self.bsky_resolve_auth(None);
-        client.get_bot_declaration(actor, Some(&auth), None).await.map(|r| r.data).map_err(TelegramError::from)
+        client
+            .get_bot_declaration(actor, Some(&auth), None)
+            .await
+            .map(|r| r.data)
+            .map_err(TelegramError::from)
     }
 
     pub async fn bsky_follow(&self, subject: Did) -> Result<AtUri> {
@@ -780,19 +937,29 @@ impl CommunityClientFacade {
             None,
             move |client, auth| async move {
                 let repo_did = Self::resolve_remote_repo_did(&client, &auth).await?;
-                let rec = FollowRecord { subject: subj_r, created_at: now_datetime(), via: None, };
+                let rec = FollowRecord {
+                    subject: subj_r,
+                    created_at: now_datetime(),
+                    via: None,
+                };
                 let input = CreateRecordInput {
                     repo: AtIdentifier::Did(repo_did),
                     collection: Nsid::parse(FollowRecord::COLLECTION).expect("nsid"),
                     rkey: None,
                     validate: Some(true),
-                    record: rec.to_record_json().map_err(|e| AtProtoApiError::Serialization(e.to_string()))?,
+                    record: rec
+                        .to_record_json()
+                        .map_err(|e| AtProtoApiError::Serialization(e.to_string()))?,
                     swap_commit: None,
                 };
                 let resp = client.create_record(&input, Some(&auth)).await?;
                 Ok(XrpcResponse {
                     data: resp.data.uri,
-                    repo_rev: resp.data.commit.map(|c| c.rev.as_str().to_string()).or(resp.repo_rev),
+                    repo_rev: resp
+                        .data
+                        .commit
+                        .map(|c| c.rev.as_str().to_string())
+                        .or(resp.repo_rev),
                     content_labelers: resp.content_labelers,
                 })
             },
@@ -806,28 +973,12 @@ impl CommunityClientFacade {
                 )?;
                 AtUri::parse(&uri_s).map_err(|e| TelegramError::Internal(e.to_string()))
             },
-        ).await
+        )
+        .await
     }
-
-
-
 }
 
 impl CommunityClientFacade {
-
-
-
-
-
-
-
-
-
-
-
-
-
-
     pub async fn bsky_get_suggested_feeds(
         &self,
         limit: Option<u32>,
@@ -838,10 +989,18 @@ impl CommunityClientFacade {
             true,
             None,
             move |client, auth| async move {
-                client.get_suggested_feeds(limit, cur.as_deref(), Some(&auth), None).await
+                client
+                    .get_suggested_feeds(limit, cur.as_deref(), Some(&auth), None)
+                    .await
             },
-            move |_, _| { Ok(GetSuggestedFeedsOutput { cursor: None, feeds: Vec::new(), }) },
-        ).await
+            move |_, _| {
+                Ok(GetSuggestedFeedsOutput {
+                    cursor: None,
+                    feeds: Vec::new(),
+                })
+            },
+        )
+        .await
     }
 
     pub async fn bsky_get_popular_feeds(
@@ -856,12 +1015,25 @@ impl CommunityClientFacade {
             true,
             None,
             move |client, auth| async move {
-                client.get_popular_feed_generators(q.as_deref(), limit, cur.as_deref(), Some(&auth), None).await
+                client
+                    .get_popular_feed_generators(
+                        q.as_deref(),
+                        limit,
+                        cur.as_deref(),
+                        Some(&auth),
+                        None,
+                    )
+                    .await
             },
-            move |_, _| { Ok(GetPopularFeedGeneratorsOutput { cursor: None, feeds: Vec::new(), }) },
-        ).await
+            move |_, _| {
+                Ok(GetPopularFeedGeneratorsOutput {
+                    cursor: None,
+                    feeds: Vec::new(),
+                })
+            },
+        )
+        .await
     }
-
 }
 
 impl CommunityClientFacade {
@@ -869,23 +1041,20 @@ impl CommunityClientFacade {
     // Search, Explore, Notifications, Bookmarks, Drafts & Preferences
     // -----------------------------------------------------------------------
 
-
-
-
-
-
-
-
-
-
-    pub async fn bsky_update_seen(&self, seen_at: Option<atproto_core::syntax::Datetime>) -> Result<()> {
-        let input = UpdateSeenInput { seen_at: seen_at.unwrap_or_else(now_datetime), };
+    pub async fn bsky_update_seen(
+        &self,
+        seen_at: Option<atproto_core::syntax::Datetime>,
+    ) -> Result<()> {
+        let input = UpdateSeenInput {
+            seen_at: seen_at.unwrap_or_else(now_datetime),
+        };
         self.execute_atproto_with_fallback(
             false,
             None,
             move |client, auth| async move { client.update_seen(&input, Some(&auth)).await },
             move |local, act_as| local.bsky_update_seen_local(act_as.as_deref()),
-        ).await
+        )
+        .await
     }
 
     pub async fn bsky_create_bookmark(&self, uri: AtUri, cid: CidV1) -> Result<()> {
@@ -897,10 +1066,18 @@ impl CommunityClientFacade {
             None,
             move |client, auth| async move { client.create_bookmark(&input, Some(&auth)).await },
             move |local, act_as| {
-                local.bsky_set_interaction_local("bookmark", &uri_l, None, Some(&cid_l), act_as.as_deref(),)
+                local
+                    .bsky_set_interaction_local(
+                        "bookmark",
+                        &uri_l,
+                        None,
+                        Some(&cid_l),
+                        act_as.as_deref(),
+                    )
                     .map(|_| ())
             },
-        ).await
+        )
+        .await
     }
 
     pub async fn bsky_delete_bookmark(&self, uri: AtUri) -> Result<()> {
@@ -910,18 +1087,30 @@ impl CommunityClientFacade {
             false,
             None,
             move |client, auth| async move { client.delete_bookmark(&input, Some(&auth)).await },
-            move |local, act_as| { local.bsky_remove_interaction_local("bookmark", &uri_l, act_as.as_deref()) },
-        ).await
+            move |local, act_as| {
+                local.bsky_remove_interaction_local("bookmark", &uri_l, act_as.as_deref())
+            },
+        )
+        .await
     }
 
-    pub async fn bsky_get_bookmarks(&self, limit: Option<u32>, cursor: Option<&str>) -> Result<GetBookmarksOutput> {
+    pub async fn bsky_get_bookmarks(
+        &self,
+        limit: Option<u32>,
+        cursor: Option<&str>,
+    ) -> Result<GetBookmarksOutput> {
         let cur = cursor.map(str::to_string);
         self.execute_atproto_with_fallback(
             true,
             None,
-            move |client, auth| async move { client.get_bookmarks(limit, cur.as_deref(), Some(&auth), None).await },
+            move |client, auth| async move {
+                client
+                    .get_bookmarks(limit, cur.as_deref(), Some(&auth), None)
+                    .await
+            },
             move |local, act_as| local.bsky_get_bookmarks_local(act_as.as_deref()),
-        ).await
+        )
+        .await
     }
 
     pub async fn bsky_create_draft(&self, draft: Draft) -> Result<CreateDraftOutput> {
@@ -935,19 +1124,25 @@ impl CommunityClientFacade {
                 let id = local.bsky_create_draft_local(&d_l, act_as.as_deref())?;
                 Ok(CreateDraftOutput { id })
             },
-        ).await
+        )
+        .await
     }
 
-
-
-    pub async fn bsky_get_drafts(&self, limit: Option<u32>, cursor: Option<&str>) -> Result<GetDraftsOutput> {
+    pub async fn bsky_get_drafts(
+        &self,
+        limit: Option<u32>,
+        cursor: Option<&str>,
+    ) -> Result<GetDraftsOutput> {
         let cur = cursor.map(str::to_string);
         self.execute_atproto_with_fallback(
             true,
             None,
-            move |client, auth| async move { client.get_drafts(limit, cur.as_deref(), Some(&auth)).await },
+            move |client, auth| async move {
+                client.get_drafts(limit, cur.as_deref(), Some(&auth)).await
+            },
             move |local, act_as| local.bsky_get_drafts_local(act_as.as_deref()),
-        ).await
+        )
+        .await
     }
 
     pub async fn bsky_get_preferences(&self) -> Result<GetPreferencesOutput> {
@@ -956,7 +1151,8 @@ impl CommunityClientFacade {
             None,
             move |client, auth| async move { client.get_preferences(Some(&auth)).await },
             move |local, act_as| local.bsky_get_preferences_local(act_as.as_deref()),
-        ).await
+        )
+        .await
     }
 
     pub async fn bsky_put_preferences(&self, preferences: Vec<Preferences>) -> Result<()> {
@@ -967,7 +1163,8 @@ impl CommunityClientFacade {
             None,
             move |client, auth| async move { client.put_preferences(&input, Some(&auth)).await },
             move |local, act_as| local.bsky_put_preferences_local(&p_l, act_as.as_deref()),
-        ).await
+        )
+        .await
     }
 
     /// Read-modify-write upsert for a single ATProto `Preferences` entry.
@@ -975,8 +1172,13 @@ impl CommunityClientFacade {
     /// ONLY the matching logical preference entry (`$type`, plus `(label, labeler_did)` for
     /// `ContentLabelPref` and `feed` for `FeedViewPref`), and persists the full merged array
     /// via `bsky_put_preferences()` so sibling preference entries are never wiped.
-    pub async fn bsky_upsert_preference_entry(&self, entry: Preferences) -> Result<Vec<Preferences>> {
-        entry.validate().map_err(|e| TelegramError::Validation(format!("Invalid preference: {e}")))?;
+    pub async fn bsky_upsert_preference_entry(
+        &self,
+        entry: Preferences,
+    ) -> Result<Vec<Preferences>> {
+        entry
+            .validate()
+            .map_err(|e| TelegramError::Validation(format!("Invalid preference: {e}")))?;
         let _guard = self.inner.atproto_prefs_lock.lock().await;
         let current = self.bsky_get_preferences().await?.preferences;
         let merged = merge_bsky_preference_entry(current, entry);
@@ -988,9 +1190,10 @@ impl CommunityClientFacade {
     // Moderation, Labelers, Ozone, Repo CAR Export & Jetstream WS
     // -----------------------------------------------------------------------
 
-
-
-    pub async fn bsky_create_report(&self, input: &CreateReportInput) -> Result<CreateReportOutput> {
+    pub async fn bsky_create_report(
+        &self,
+        input: &CreateReportInput,
+    ) -> Result<CreateReportOutput> {
         let in_r = input.clone();
         let in_l = input.clone();
         self.execute_atproto_with_fallback(
@@ -998,11 +1201,9 @@ impl CommunityClientFacade {
             None,
             move |client, auth| async move { client.create_report(&in_r, Some(&auth), None).await },
             move |local, act_as| local.bsky_create_report_local(&in_l, act_as.as_deref()),
-        ).await
+        )
+        .await
     }
-
-
-
 
     pub async fn bsky_ozone_emit_event(
         &self,
@@ -1020,14 +1221,17 @@ impl CommunityClientFacade {
                 client.ozone_emit_event(&in_r, Some(&a), None).await
             },
             move |local, _| local.bsky_ozone_emit_event_local(&in_l),
-        ).await
+        )
+        .await
     }
-
 
     pub async fn bsky_export_repo_car(&self, did: &Did, since: Option<&Tid>) -> Result<Vec<u8>> {
-        self.atproto_client().sync_get_repo(did, since).await.map(|r| r.data).map_err(TelegramError::from)
+        self.atproto_client()
+            .sync_get_repo(did, since)
+            .await
+            .map(|r| r.data)
+            .map_err(TelegramError::from)
     }
-
 }
 
 fn preference_entry_matches(existing: &Preferences, incoming: &Preferences) -> bool {
@@ -1043,16 +1247,24 @@ fn preference_entry_matches(existing: &Preferences, incoming: &Preferences) -> b
 /// Pure read-modify-write merger for ATProto `app.bsky.actor.defs#preferences`.
 /// Replaces only the matching logical entry (preserving all sibling preference variants
 /// and distinct `ContentLabelPref` / `FeedViewPref` keys) or appends if absent.
-pub fn merge_bsky_preference_entry(current: Vec<Preferences>, entry: Preferences) -> Vec<Preferences> {
+pub fn merge_bsky_preference_entry(
+    current: Vec<Preferences>,
+    entry: Preferences,
+) -> Vec<Preferences> {
     let mut out = Vec::with_capacity(current.len() + 1);
     let mut replaced = false;
     for existing in current {
         if preference_entry_matches(&existing, &entry) {
-            if !replaced { out.push(entry.clone()); replaced = true; }
+            if !replaced {
+                out.push(entry.clone());
+                replaced = true;
+            }
         } else {
             out.push(existing);
         }
     }
-    if !replaced { out.push(entry); }
+    if !replaced {
+        out.push(entry);
+    }
     out
 }

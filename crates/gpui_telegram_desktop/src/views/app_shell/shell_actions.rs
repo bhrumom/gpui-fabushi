@@ -1,5 +1,5 @@
-use gpui_telegram_client::net::http_client::{ChatDetails, ChatMemberItem};
 use gpui_telegram_client::AccountSessionRecord;
+use gpui_telegram_client::net::http_client::{ChatDetails, ChatMemberItem};
 use gpui_telegram_proto::contracts::auth::ContactDto;
 use gpui_telegram_proto::contracts::features::{CallRecordDto, ChannelStatisticsDto};
 
@@ -16,20 +16,34 @@ use crate::views::global_tasks_workspace::{AcpTaskEntry, McpServerEntry};
 use crate::views::media_viewer::MediaViewerItem;
 use crate::views::stage::cards::{MediaType, MessageContent, MessageItemModel};
 
-const PEER_COLORS: [u32; 7] = [0xE17076, 0xFAA774, 0xA695E7, 0x7BC862, 0x6EC9CB, 0x65AADD, 0xEE7AAE];
+const PEER_COLORS: [u32; 7] = [
+    0xE17076, 0xFAA774, 0xA695E7, 0x7BC862, 0x6EC9CB, 0x65AADD, 0xEE7AAE,
+];
 
 pub fn peer_avatar_color(id: u64) -> u32 {
     PEER_COLORS[(id as usize) % PEER_COLORS.len()]
 }
 
-pub fn resolve_active_target_chat_id(stage_chat_id: Option<u64>, sidebar_selected: Option<u64>) -> Option<u64> {
+pub fn resolve_active_target_chat_id(
+    stage_chat_id: Option<u64>,
+    sidebar_selected: Option<u64>,
+) -> Option<u64> {
     stage_chat_id.or(sidebar_selected).filter(|&id| id > 0)
 }
 
-pub fn chat_dialogs_to_forward_targets(dialogs: &[DialogItemModel]) -> Vec<(u64, String, String, u32)> {
+pub fn chat_dialogs_to_forward_targets(
+    dialogs: &[DialogItemModel],
+) -> Vec<(u64, String, String, u32)> {
     dialogs
         .iter()
-        .map(|d| (d.id, d.peer_name.clone(), d.avatar_initials.clone(), d.avatar_color))
+        .map(|d| {
+            (
+                d.id,
+                d.peer_name.clone(),
+                d.avatar_initials.clone(),
+                d.avatar_color,
+            )
+        })
         .collect()
 }
 
@@ -41,17 +55,29 @@ pub fn build_chat_profile_facts(details: &ChatDetails, lang_id: &str) -> Vec<(St
         1 => tr_str(lang_id, "群组", "Group"),
         _ => tr_str(lang_id, "私聊", "Private Chat"),
     };
-    facts.push((tr_str(lang_id, "类型", "Type").to_string(), kind_label.to_string()));
+    facts.push((
+        tr_str(lang_id, "类型", "Type").to_string(),
+        kind_label.to_string(),
+    ));
     if details.members_count > 0 {
-        facts.push((tr_str(lang_id, "成员", "Members").to_string(), details.members_count.to_string()));
+        facts.push((
+            tr_str(lang_id, "成员", "Members").to_string(),
+            details.members_count.to_string(),
+        ));
     }
     if details.is_forum {
-        facts.push((tr_str(lang_id, "话题论坛", "Topics").to_string(), tr_str(lang_id, "已启用", "Enabled").to_string()));
+        facts.push((
+            tr_str(lang_id, "话题论坛", "Topics").to_string(),
+            tr_str(lang_id, "已启用", "Enabled").to_string(),
+        ));
     }
     facts
 }
 
-pub fn map_chat_members_to_inspector(members: &[ChatMemberItem], contacts: &[ContactDto]) -> Vec<MemberItem> {
+pub fn map_chat_members_to_inspector(
+    members: &[ChatMemberItem],
+    contacts: &[ContactDto],
+) -> Vec<MemberItem> {
     members
         .iter()
         .map(|m| {
@@ -116,11 +142,16 @@ pub fn map_chat_members_to_inspector(members: &[ChatMemberItem], contacts: &[Con
         .collect()
 }
 
-pub fn map_channel_stats_to_chart(stats: &ChannelStatisticsDto) -> (u32, u32, u32, Vec<ChartDataPoint>) {
+pub fn map_channel_stats_to_chart(
+    stats: &ChannelStatisticsDto,
+) -> (u32, u32, u32, Vec<ChartDataPoint>) {
     let bars = stats
         .daily_series
         .iter()
-        .map(|pt| ChartDataPoint { label: pt.day.clone(), value: pt.messages as usize })
+        .map(|pt| ChartDataPoint {
+            label: pt.day.clone(),
+            value: pt.messages as usize,
+        })
         .collect();
     let target = stats.member_count.max(10) as u32;
     let current = stats.active_posters_7d as u32;
@@ -130,11 +161,24 @@ pub fn map_channel_stats_to_chart(stats: &ChannelStatisticsDto) -> (u32, u32, u3
 
 pub fn map_stage_media_to_gallery(
     messages: &[MessageItemModel],
-) -> (Vec<MediaViewerItem>, Vec<SharedMediaItem>, Vec<SharedFileItem>, Vec<SharedLinkItem>, Vec<SharedVoiceItem>) {
-    let (mut viewer, mut media, mut files, mut links, mut voices) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+) -> (
+    Vec<MediaViewerItem>,
+    Vec<SharedMediaItem>,
+    Vec<SharedFileItem>,
+    Vec<SharedLinkItem>,
+    Vec<SharedVoiceItem>,
+) {
+    let (mut viewer, mut media, mut files, mut links, mut voices) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for msg in messages {
         match &msg.content {
-            MessageContent::Media { media_type, url, duration_secs, caption, .. } => {
+            MessageContent::Media {
+                media_type,
+                url,
+                duration_secs,
+                caption,
+                ..
+            } => {
                 let is_video = matches!(media_type, MediaType::Video);
                 viewer.push(MediaViewerItem {
                     id: msg.id,
@@ -157,12 +201,18 @@ pub fn map_stage_media_to_gallery(
             MessageContent::Voice { duration_secs, .. } => {
                 voices.push(SharedVoiceItem {
                     id: msg.id,
-                    title: if msg.sender_name.is_empty() { format!("Voice #{}", msg.id) } else { msg.sender_name.clone() },
+                    title: if msg.sender_name.is_empty() {
+                        format!("Voice #{}", msg.id)
+                    } else {
+                        msg.sender_name.clone()
+                    },
                     duration_sec: *duration_secs,
                     date: msg.timestamp.clone(),
                 });
             }
-            MessageContent::VideoNote { url, duration_secs, .. } => {
+            MessageContent::VideoNote {
+                url, duration_secs, ..
+            } => {
                 viewer.push(MediaViewerItem {
                     id: msg.id,
                     url: url.clone(),
@@ -181,7 +231,11 @@ pub fn map_stage_media_to_gallery(
                     duration_sec: *duration_secs,
                 });
             }
-            MessageContent::Document { file_name, size_bytes, .. } => {
+            MessageContent::Document {
+                file_name,
+                size_bytes,
+                ..
+            } => {
                 let ext = file_name
                     .rsplit('.')
                     .next()
@@ -194,7 +248,12 @@ pub fn map_stage_media_to_gallery(
                     date: msg.timestamp.clone(),
                 });
             }
-            MessageContent::Audio { duration_secs, title, performer, .. } => {
+            MessageContent::Audio {
+                duration_secs,
+                title,
+                performer,
+                ..
+            } => {
                 let label = match (performer.as_deref(), title.as_deref()) {
                     (Some(p), Some(t)) if !p.is_empty() && !t.is_empty() => format!("{p} — {t}"),
                     (_, Some(t)) if !t.is_empty() => t.to_string(),
@@ -208,7 +267,12 @@ pub fn map_stage_media_to_gallery(
                     date: msg.timestamp.clone(),
                 });
             }
-            MessageContent::Animation { file_id, duration_secs, caption, .. } => {
+            MessageContent::Animation {
+                file_id,
+                duration_secs,
+                caption,
+                ..
+            } => {
                 viewer.push(MediaViewerItem {
                     id: msg.id,
                     url: file_id.clone(),
@@ -227,7 +291,12 @@ pub fn map_stage_media_to_gallery(
                     duration_sec: *duration_secs,
                 });
             }
-            MessageContent::WebPage { url, title, site_name, .. } => {
+            MessageContent::WebPage {
+                url,
+                title,
+                site_name,
+                ..
+            } => {
                 let domain = site_name
                     .clone()
                     .filter(|s| !s.is_empty())
@@ -247,16 +316,39 @@ pub fn map_stage_media_to_gallery(
             }
             MessageContent::Text { text, .. } => {
                 if let Some(url_start) = text.find("http://").or_else(|| text.find("https://")) {
-                    let raw = text[url_start..].split_whitespace().next().unwrap_or("").to_string();
-                    let domain = raw.trim_start_matches("https://").trim_start_matches("http://").split('/').next().unwrap_or("").to_string();
+                    let raw = text[url_start..]
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("")
+                        .to_string();
+                    let domain = raw
+                        .trim_start_matches("https://")
+                        .trim_start_matches("http://")
+                        .split('/')
+                        .next()
+                        .unwrap_or("")
+                        .to_string();
                     if !raw.is_empty() {
-                        links.push(SharedLinkItem { title: msg.sender_name.clone(), url: raw, domain });
+                        links.push(SharedLinkItem {
+                            title: msg.sender_name.clone(),
+                            url: raw,
+                            domain,
+                        });
                     }
                 }
                 if text.starts_with("📎 ") {
                     let name = text.trim_start_matches("📎 ").to_string();
-                    let ext = name.rsplit('.').next().unwrap_or("file").to_ascii_uppercase();
-                    files.push(SharedFileItem { name, size_text: String::new(), extension: ext, date: msg.timestamp.clone() });
+                    let ext = name
+                        .rsplit('.')
+                        .next()
+                        .unwrap_or("file")
+                        .to_ascii_uppercase();
+                    files.push(SharedFileItem {
+                        name,
+                        size_text: String::new(),
+                        extension: ext,
+                        date: msg.timestamp.clone(),
+                    });
                 }
             }
             _ => {}
@@ -279,7 +371,10 @@ pub fn shell_tasks_to_acp_entries(tasks: &[ShellAcpTaskRow]) -> Vec<AcpTaskEntry
         .collect()
 }
 
-pub fn shell_mcp_to_entries(servers: &[ShellMcpServerRow], tools: &[ShellMcpToolRow]) -> Vec<McpServerEntry> {
+pub fn shell_mcp_to_entries(
+    servers: &[ShellMcpServerRow],
+    tools: &[ShellMcpToolRow],
+) -> Vec<McpServerEntry> {
     servers
         .iter()
         .map(|srv| {
@@ -289,10 +384,15 @@ pub fn shell_mcp_to_entries(servers: &[ShellMcpServerRow], tools: &[ShellMcpTool
                 .map(|t| t.name.clone())
                 .collect();
             McpServerEntry {
-                id: if srv.server_id.is_empty() { srv.name.clone() } else { srv.server_id.clone() },
+                id: if srv.server_id.is_empty() {
+                    srv.name.clone()
+                } else {
+                    srv.server_id.clone()
+                },
                 name: srv.name.clone(),
                 endpoint: srv.status.clone(),
-                is_connected: srv.status.eq_ignore_ascii_case("connected") || srv.status.eq_ignore_ascii_case("online"),
+                is_connected: srv.status.eq_ignore_ascii_case("connected")
+                    || srv.status.eq_ignore_ascii_case("online"),
                 tools: srv_tools,
             }
         })
@@ -303,10 +403,23 @@ pub fn contacts_to_modal_rows(contacts: &[ContactDto]) -> Vec<(String, String, S
     contacts
         .iter()
         .map(|c| {
-            let name = format!("{} {}", c.first_name, c.last_name.as_deref().unwrap_or("")).trim().to_string();
-            let display = if name.is_empty() { c.username.clone().unwrap_or_else(|| format!("User {}", c.user_id)) } else { name };
+            let name = format!("{} {}", c.first_name, c.last_name.as_deref().unwrap_or(""))
+                .trim()
+                .to_string();
+            let display = if name.is_empty() {
+                c.username
+                    .clone()
+                    .unwrap_or_else(|| format!("User {}", c.user_id))
+            } else {
+                name
+            };
             let initials = derive_initials(&display);
-            let sub = c.username.as_deref().map(|u| format!("@{u}")).or_else(|| c.phone.clone()).unwrap_or_default();
+            let sub = c
+                .username
+                .as_deref()
+                .map(|u| format!("@{u}"))
+                .or_else(|| c.phone.clone())
+                .unwrap_or_default();
             (display, sub, initials, peer_avatar_color(c.user_id), false)
         })
         .collect()
@@ -325,7 +438,11 @@ pub fn localize_call_state(state: &str, lang_id: &str) -> String {
     }
 }
 
-pub fn calls_to_modal_logs(calls: &[CallRecordDto], contacts: &[ContactDto], lang_id: &str) -> Vec<CallLogEntry> {
+pub fn calls_to_modal_logs(
+    calls: &[CallRecordDto],
+    contacts: &[ContactDto],
+    lang_id: &str,
+) -> Vec<CallLogEntry> {
     calls
         .iter()
         .map(|c| {
@@ -333,10 +450,19 @@ pub fn calls_to_modal_logs(calls: &[CallRecordDto], contacts: &[ContactDto], lan
             let peer_name = contacts
                 .iter()
                 .find(|ct| ct.user_id == peer_id || ct.user_id == c.caller_id)
-                .map(|ct| format!("{} {}", ct.first_name, ct.last_name.as_deref().unwrap_or("")).trim().to_string())
+                .map(|ct| {
+                    format!(
+                        "{} {}",
+                        ct.first_name,
+                        ct.last_name.as_deref().unwrap_or("")
+                    )
+                    .trim()
+                    .to_string()
+                })
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| format!("User {}", peer_id));
-            let is_missed = c.state.eq_ignore_ascii_case("missed") || c.state.eq_ignore_ascii_case("declined");
+            let is_missed =
+                c.state.eq_ignore_ascii_case("missed") || c.state.eq_ignore_ascii_case("declined");
             let state_label = localize_call_state(&c.state, lang_id);
             let description = if c.duration_secs > 0 {
                 format!("{state_label} · {}s", c.duration_secs)
@@ -354,9 +480,23 @@ pub fn calls_to_modal_logs(calls: &[CallRecordDto], contacts: &[ContactDto], lan
         .collect()
 }
 
-pub fn build_account_record(user_id: u64, full_name: &str, username: &str, phone: &str, bio: &str) -> AccountSessionRecord {
-    let display = if full_name.trim().is_empty() { username.trim() } else { full_name.trim() };
-    let safe_name = if display.is_empty() { format!("User {user_id}") } else { display.to_string() };
+pub fn build_account_record(
+    user_id: u64,
+    full_name: &str,
+    username: &str,
+    phone: &str,
+    bio: &str,
+) -> AccountSessionRecord {
+    let display = if full_name.trim().is_empty() {
+        username.trim()
+    } else {
+        full_name.trim()
+    };
+    let safe_name = if display.is_empty() {
+        format!("User {user_id}")
+    } else {
+        display.to_string()
+    };
     AccountSessionRecord {
         account_id: user_id as u32,
         display_name: safe_name.clone(),

@@ -102,7 +102,8 @@ impl WorkspaceContextDiscovery {
     ) -> Result<DiscoveredWorkspaceContext> {
         let start = start_dir.as_ref();
         let canonical_start = std::fs::canonicalize(start).unwrap_or_else(|_| start.to_path_buf());
-        let canonical_stop = stop_at.map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+        let canonical_stop =
+            stop_at.map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
 
         let mut layers: Vec<Vec<DiscoveredContextFile>> = Vec::new();
         let mut seen_paths = BTreeSet::new();
@@ -117,7 +118,8 @@ impl WorkspaceContextDiscovery {
             for kind in ContextFileKind::all() {
                 let candidate = dir.join(kind.file_name());
                 if candidate.is_file() {
-                    let canon = std::fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
+                    let canon =
+                        std::fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
                     if seen_paths.insert(canon.clone()) {
                         if let Ok(content) = std::fs::read_to_string(&canon) {
                             layer.push(DiscoveredContextFile {
@@ -252,7 +254,10 @@ impl ContextRefResolver {
                     ));
                 }
             }
-            format!("{}\n\n[Resolved Context References]{blocks}", text.trim_end())
+            format!(
+                "{}\n\n[Resolved Context References]{blocks}",
+                text.trim_end()
+            )
         };
 
         ResolvedMessageContext {
@@ -365,10 +370,9 @@ impl ContextRefResolver {
                         let full_text = String::from_utf8_lossy(slice);
                         let lines: Vec<&str> = full_text.lines().collect();
                         let (start_line, end_line) = match line_range {
-                            Some((s, e)) => (
-                                s.saturating_sub(1).min(lines.len()),
-                                e.min(lines.len()),
-                            ),
+                            Some((s, e)) => {
+                                (s.saturating_sub(1).min(lines.len()), e.min(lines.len()))
+                            }
                             None => (0, lines.len()),
                         };
                         let numbered = lines[start_line..end_line]
@@ -409,7 +413,11 @@ impl ContextRefResolver {
     }
 
     fn resolve_dir_ref(&self, raw: &str, spec: &str) -> ResolvedContextRef {
-        let target = if spec.trim().is_empty() { "." } else { spec.trim() };
+        let target = if spec.trim().is_empty() {
+            "."
+        } else {
+            spec.trim()
+        };
         match self.resolve_workspace_path(target) {
             Ok(path) => {
                 if !path.is_dir() {
@@ -479,7 +487,11 @@ impl ContextRefResolver {
             .unwrap_or_else(|| PathBuf::from("git"));
         let mut cmd = Command::new(&git_bin);
         cmd.args(args).current_dir(&self.workspace_root);
-        gpui_telegram_core::shell_env::apply_launch_env_to_std_command(&mut cmd, Some(&git_bin), &[]);
+        gpui_telegram_core::shell_env::apply_launch_env_to_std_command(
+            &mut cmd,
+            Some(&git_bin),
+            &[],
+        );
         match cmd.output() {
             Ok(out) if out.status.success() => {
                 let stdout = String::from_utf8_lossy(&out.stdout).to_string();
@@ -526,8 +538,7 @@ impl ContextRefResolver {
 
     fn resolve_url_ref(&self, raw: &str, url: &str) -> ResolvedContextRef {
         let trimmed = url.trim();
-        let valid_scheme =
-            trimmed.starts_with("https://") || trimmed.starts_with("http://");
+        let valid_scheme = trimmed.starts_with("https://") || trimmed.starts_with("http://");
         if !valid_scheme || trimmed.len() < 10 {
             return ResolvedContextRef {
                 raw_token: raw.to_string(),
@@ -543,9 +554,7 @@ impl ContextRefResolver {
             raw_token: raw.to_string(),
             kind: ContextRefKind::Url,
             target: trimmed.to_string(),
-            resolved_content: format!(
-                "URL reference queued for web_extract/fetch: {trimmed}"
-            ),
+            resolved_content: format!("URL reference queued for web_extract/fetch: {trimmed}"),
             truncated: false,
             error: None,
         }
@@ -753,7 +762,11 @@ pub fn resolve_model_context_window(
         };
     }
     if short.starts_with("gpt-5") || short.contains("codex") {
-        if short.contains("5.4") || short.contains("5.3") || short.contains("5.2") || short.contains("codex") {
+        if short.contains("5.4")
+            || short.contains("5.3")
+            || short.contains("5.2")
+            || short.contains("codex")
+        {
             return if short.contains("1m") {
                 1_000_000
             } else if short.contains("codex") {
@@ -767,7 +780,10 @@ pub fn resolve_model_context_window(
     if short.starts_with("gpt-4.1") || short.starts_with("gpt-4-1") {
         return 1_047_576;
     }
-    if short.starts_with("gpt-4o") || short.starts_with("gpt-4-turbo") || short.starts_with("chatgpt-4o") {
+    if short.starts_with("gpt-4o")
+        || short.starts_with("gpt-4-turbo")
+        || short.starts_with("chatgpt-4o")
+    {
         return 128_000;
     }
     if short.starts_with("o1") || short.starts_with("o3") || short.starts_with("o4") {
@@ -777,7 +793,12 @@ pub fn resolve_model_context_window(
         if short.contains("sonnet-4") || short.contains("opus-4") || short.contains("haiku-4") {
             return 200_000;
         }
-        if short.contains("3-7") || short.contains("3.7") || short.contains("3-5") || short.contains("3.5") || short.contains("3-") {
+        if short.contains("3-7")
+            || short.contains("3.7")
+            || short.contains("3-5")
+            || short.contains("3.5")
+            || short.contains("3-")
+        {
             return 200_000;
         }
         return 200_000;
@@ -992,30 +1013,6 @@ impl ContextCompactionGuardState {
             None
         }
     }
-
-    /// Returns whether an idle session qualifies for OpenBot's cache-expiry compaction
-    /// (`>= 200K` tokens before prompt cache TTL expires).
-    pub fn should_compact_before_cache_expiry(
-        &self,
-        now_ms: i64,
-        prompt_cache_ttl_ms: i64,
-    ) -> bool {
-        if self.is_auto_paused() || prompt_cache_ttl_ms < 3_600_000 {
-            return false;
-        }
-        let Some(used) = self.last_actual_context_tokens else {
-            return false;
-        };
-        if used < CACHE_EXPIRY_COMPACTION_MIN_TOKENS {
-            return false;
-        }
-        let Some(last_ts) = self.last_activity_at_ms else {
-            return false;
-        };
-        let elapsed = now_ms.saturating_sub(last_ts);
-        let fire_at = ((prompt_cache_ttl_ms as f64) * 0.90) as i64;
-        elapsed >= fire_at && elapsed <= prompt_cache_ttl_ms + 60_000
-    }
 }
 
 /// Builds OpenBot-aligned category breakdown reconciled cleanly against `total_used_tokens`.
@@ -1145,7 +1142,8 @@ impl ContextCompressor {
     pub fn should_compress(&self, messages: &[ContextMessage]) -> bool {
         let total = estimate_messages_tokens(messages);
         total >= self.threshold_tokens()
-            && messages.len() > (self.config.preserve_head_turns + self.config.preserve_tail_turns + 2)
+            && messages.len()
+                > (self.config.preserve_head_turns + self.config.preserve_tail_turns + 2)
     }
 
     /// Computes a safe head / middle / tail partition without ever splitting tool call pairs.
@@ -1166,9 +1164,16 @@ impl ContextCompressor {
         }
 
         let (eff_head, eff_tail) = if !force {
-            (self.config.preserve_head_turns, self.config.preserve_tail_turns)
-        } else if non_sys_count > self.config.preserve_head_turns + self.config.preserve_tail_turns {
-            (self.config.preserve_head_turns, self.config.preserve_tail_turns)
+            (
+                self.config.preserve_head_turns,
+                self.config.preserve_tail_turns,
+            )
+        } else if non_sys_count > self.config.preserve_head_turns + self.config.preserve_tail_turns
+        {
+            (
+                self.config.preserve_head_turns,
+                self.config.preserve_tail_turns,
+            )
         } else if non_sys_count >= 4 {
             (0, 2)
         } else if non_sys_count >= 2 {
@@ -1277,7 +1282,11 @@ impl ContextCompressor {
                     .and_then(|v| v.as_array().cloned())
                     .unwrap_or_default()
                     .into_iter()
-                    .filter_map(|item| item.get("name").and_then(|n| n.as_str()).map(ToString::to_string))
+                    .filter_map(|item| {
+                        item.get("name")
+                            .and_then(|n| n.as_str())
+                            .map(ToString::to_string)
+                    })
                     .collect();
                 if called.is_empty() {
                     "[called tools]".to_string()
@@ -1305,7 +1314,12 @@ impl ContextCompressor {
 
         kept_rev.reverse();
         let mut transcript = String::with_capacity(
-            total_chars + if truncated_earlier { TRUNCATED_NOTICE.len() } else { 0 },
+            total_chars
+                + if truncated_earlier {
+                    TRUNCATED_NOTICE.len()
+                } else {
+                    0
+                },
         );
         if truncated_earlier {
             transcript.push_str(TRUNCATED_NOTICE);
@@ -1463,7 +1477,10 @@ fn build_structured_middle_summary(messages: &[&ContextMessage], max_chars: usiz
                     && !preview.is_empty()
                 {
                     decisions.push(preview.clone());
-                } else if (lower.contains("next") || lower.contains("todo") || lower.contains("remaining") || lower.contains("下一步"))
+                } else if (lower.contains("next")
+                    || lower.contains("todo")
+                    || lower.contains("remaining")
+                    || lower.contains("下一步"))
                     && next_steps.len() < 4
                     && !preview.is_empty()
                 {
@@ -1487,7 +1504,10 @@ fn build_structured_middle_summary(messages: &[&ContextMessage], max_chars: usiz
         goals.push("Continue fulfilling the active user request in the current workspace.".into());
     }
     if progress.is_empty() {
-        progress.push(format!("Processed {} earlier conversation turns.", messages.len()));
+        progress.push(format!(
+            "Processed {} earlier conversation turns.",
+            messages.len()
+        ));
     }
     if decisions.is_empty() {
         decisions.push("Preserved tool-grounded execution and workspace safety checks.".into());
@@ -1499,9 +1519,21 @@ fn build_structured_middle_summary(messages: &[&ContextMessage], max_chars: usiz
     let mut out = format!(
         "[Context Compression Summary — {} turns compacted]\n\n## Goal\n{}\n\n## Progress\n{}\n\n## Key Decisions\n{}\n",
         messages.len(),
-        goals.iter().map(|g| format!("- {g}")).collect::<Vec<_>>().join("\n"),
-        progress.iter().map(|p| format!("- {p}")).collect::<Vec<_>>().join("\n"),
-        decisions.iter().map(|d| format!("- {d}")).collect::<Vec<_>>().join("\n"),
+        goals
+            .iter()
+            .map(|g| format!("- {g}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        progress
+            .iter()
+            .map(|p| format!("- {p}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        decisions
+            .iter()
+            .map(|d| format!("- {d}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
     );
 
     out.push_str("\n## Files Touched\n");
@@ -1534,9 +1566,15 @@ fn first_line_preview(text: &str, max_chars: usize) -> String {
 fn collect_file_paths(text: &str, out: &mut BTreeSet<String>) {
     for token in text.split_whitespace() {
         let cleaned = token.trim_matches(|c: char| {
-            matches!(c, '`' | '\'' | '"' | ',' | ';' | '(' | ')' | '[' | ']' | '<' | '>')
+            matches!(
+                c,
+                '`' | '\'' | '"' | ',' | ';' | '(' | ')' | '[' | ']' | '<' | '>'
+            )
         });
-        if cleaned.contains('/') && !cleaned.starts_with("http://") && !cleaned.starts_with("https://") {
+        if cleaned.contains('/')
+            && !cleaned.starts_with("http://")
+            && !cleaned.starts_with("https://")
+        {
             let candidate = cleaned.strip_prefix("@file:").unwrap_or(cleaned);
             if candidate.len() >= 3 && candidate.len() <= 160 && candidate.contains('.') {
                 out.insert(candidate.to_string());
@@ -1631,20 +1669,24 @@ pub struct AssembledPrompt {
 impl AssembledPrompt {
     /// Returns the blocks suitable for Anthropic Messages `system` array with `cache_control`.
     pub fn to_anthropic_system_blocks(&self) -> Vec<serde_json::Value> {
-        [&self.tier1_stable, &self.tier2_context, &self.tier3_volatile]
-            .into_iter()
-            .filter(|b| !b.content.trim().is_empty())
-            .map(|b| {
-                let mut obj = serde_json::json!({
-                    "type": "text",
-                    "text": b.content,
-                });
-                if let Some(cc) = &b.cache_control {
-                    obj["cache_control"] = serde_json::json!({ "type": cc.cache_type });
-                }
-                obj
-            })
-            .collect()
+        [
+            &self.tier1_stable,
+            &self.tier2_context,
+            &self.tier3_volatile,
+        ]
+        .into_iter()
+        .filter(|b| !b.content.trim().is_empty())
+        .map(|b| {
+            let mut obj = serde_json::json!({
+                "type": "text",
+                "text": b.content,
+            });
+            if let Some(cc) = &b.cache_control {
+                obj["cache_control"] = serde_json::json!({ "type": cc.cache_type });
+            }
+            obj
+        })
+        .collect()
     }
 }
 
@@ -1742,7 +1784,10 @@ impl PromptBuilder {
         }
         if let Some(honcho) = input.honcho_summary {
             if !honcho.trim().is_empty() {
-                t2_parts.push(format!("## User Dialectic Profile (Honcho)\n{}", honcho.trim()));
+                t2_parts.push(format!(
+                    "## User Dialectic Profile (Honcho)\n{}",
+                    honcho.trim()
+                ));
             }
         }
 
@@ -1768,7 +1813,10 @@ impl PromptBuilder {
                 "Runtime: Fabushi Bot".to_string()
             }
         } else {
-            format!("Source: {} | Model: {}", input.volatile.source, input.volatile.model)
+            format!(
+                "Source: {} | Model: {}",
+                input.volatile.source, input.volatile.model
+            )
         };
         let mut t3_lines = vec![
             format!("Timestamp (UTC): {ts}"),

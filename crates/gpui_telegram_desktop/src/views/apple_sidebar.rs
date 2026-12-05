@@ -9,10 +9,10 @@
 use std::fs;
 use std::path::Path;
 
+use fabushi_ui_specs::contracts::providers::AgentProviderId;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_telegram_proto::creations::CreationKind;
-use fabushi_ui_specs::contracts::providers::AgentProviderId;
 use serde::{Deserialize, Serialize};
 
 use crate::components::avatar::render_plush_bot_avatar;
@@ -667,7 +667,8 @@ impl AppleAppSidebar {
     /// Reverses the last hidden optional bottom item and clears the Undo toast.
     pub fn undo_hide_bottom_item(&mut self) -> Option<PageRailHideableItem> {
         let item = self.undo_toast_item.take()?;
-        self.hidden_bottom_items.retain(|existing| *existing != item);
+        self.hidden_bottom_items
+            .retain(|existing| *existing != item);
         Some(item)
     }
 
@@ -1011,10 +1012,7 @@ impl Render for AppleAppSidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let layout = self.compute_layout(f32::from(window.viewport_size().height));
         if !layout.visible {
-            return div()
-                .id("apple-app-sidebar")
-                .size_0()
-                .overflow_hidden();
+            return div().id("apple-app-sidebar").size_0().overflow_hidden();
         }
         let ob = self.palette.openbot_palette();
         let lang = self.language_id.clone();
@@ -1193,7 +1191,9 @@ impl Render for AppleAppSidebar {
 
             bottom_group = bottom_group.child(
                 div()
-                    .id(SharedString::from(format!("apple-sidebar-usage-ring-{idx}")))
+                    .id(SharedString::from(format!(
+                        "apple-sidebar-usage-ring-{idx}"
+                    )))
                     .relative()
                     .cursor_pointer()
                     .w(px(RAIL_BUTTON_SIZE_PX))
@@ -1249,7 +1249,9 @@ impl Render for AppleAppSidebar {
                     .child(render_provider_icon(&icon_key, 13.0, icon_primary, false))
                     .when(show_card, |el| {
                         let refresh_btn = div()
-                            .id(SharedString::from(format!("apple-sidebar-usage-refresh-{idx}")))
+                            .id(SharedString::from(format!(
+                                "apple-sidebar-usage-refresh-{idx}"
+                            )))
                             .cursor_pointer()
                             .w(px(22.0))
                             .h(px(22.0))
@@ -1635,7 +1637,15 @@ impl Render for AppleAppSidebar {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(render_plush_bot_avatar(&account_seed, None, None, None, account_logo_tile_px, fabushi_ui_specs::contracts::avatar::AvatarMood::Idle, None))
+                            .child(render_plush_bot_avatar(
+                                &account_seed,
+                                None,
+                                None,
+                                None,
+                                account_logo_tile_px,
+                                fabushi_ui_specs::contracts::avatar::AvatarMood::Idle,
+                                None,
+                            ))
                             .child(
                                 div()
                                     .absolute()

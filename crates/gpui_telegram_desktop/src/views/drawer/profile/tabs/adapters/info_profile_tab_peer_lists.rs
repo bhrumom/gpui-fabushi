@@ -80,7 +80,9 @@ impl InfoProfileTabPeerListsProfileTabsAdapters {
         } else {
             self.rows
                 .iter()
-                .filter(|r| r.name.to_lowercase().contains(&q) || r.role.to_lowercase().contains(&q))
+                .filter(|r| {
+                    r.name.to_lowercase().contains(&q) || r.role.to_lowercase().contains(&q)
+                })
                 .collect()
         }
     }
@@ -113,106 +115,114 @@ impl Render for InfoProfileTabPeerListsProfileTabsAdapters {
                             .text_sm()
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(0x222222))
-                            .child(self.list_type.clone())
+                            .child(self.list_type.clone()),
                     )
                     .child(
                         div()
                             .text_xs()
                             .text_color(rgb(0x707579))
-                            .child(format!("{} entries", self.items_count))
-                    )
+                            .child(format!("{} entries", self.items_count)),
+                    ),
             )
-            .child(
-                if is_empty {
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .h(px(140.0))
-                        .text_sm()
-                        .text_color(rgb(0x707579))
-                        .child(format!("No {} available", self.list_type))
-                } else {
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .children(filtered.into_iter().map(|row| {
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .p(px(6.0))
-                                .rounded_sm()
-                                .hover(|s| s.bg(rgb(0xF5F7FA)))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(10.0))
-                                        .child(
-                                            div()
-                                                .size(px(36.0))
-                                                .rounded_full()
-                                                .bg(rgb(0x2AABEE))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .text_color(rgb(0xFFFFFF))
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_sm()
-                                                .child(row.name.chars().next().unwrap_or('?').to_string())
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_col()
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .flex_row()
-                                                        .items_center()
-                                                        .gap(px(4.0))
-                                                        .child(
-                                                            div()
-                                                                .text_sm()
-                                                                .font_weight(FontWeight::MEDIUM)
-                                                                .text_color(rgb(0x222222))
-                                                                .child(row.name.clone())
-                                                        )
-                                                        .children(row.badge.as_ref().map(|b| {
-                                                            div()
-                                                                .px(px(4.0))
-                                                                .rounded_xs()
-                                                                .bg(rgb(0xFEF2D6))
-                                                                .text_xs()
-                                                                .text_color(rgb(0xB78103))
-                                                                .child(b.clone())
-                                                        }))
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(rgb(0x707579))
-                                                        .child(row.role.clone())
-                                                )
-                                        )
-                                )
-                                .child(
-                                    div()
-                                        .px(px(10.0))
-                                        .py(px(4.0))
-                                        .rounded_sm()
-                                        .bg(if row.is_action_active { rgb(0x2AABEE) } else { rgb(0xF0F2F5) })
-                                        .text_color(if row.is_action_active { rgb(0xFFFFFF) } else { rgb(0x2AABEE) })
-                                        .text_xs()
-                                        .cursor_pointer()
-                                        .child(row.action_text.clone())
-                                )
-                        }))
-                }
-            )
+            .child(if is_empty {
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .h(px(140.0))
+                    .text_sm()
+                    .text_color(rgb(0x707579))
+                    .child(format!("No {} available", self.list_type))
+            } else {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .children(filtered.into_iter().map(|row| {
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .p(px(6.0))
+                            .rounded_sm()
+                            .hover(|s| s.bg(rgb(0xF5F7FA)))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .child(
+                                        div()
+                                            .size(px(36.0))
+                                            .rounded_full()
+                                            .bg(rgb(0x2AABEE))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_color(rgb(0xFFFFFF))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_sm()
+                                            .child(
+                                                row.name.chars().next().unwrap_or('?').to_string(),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(4.0))
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(rgb(0x222222))
+                                                            .child(row.name.clone()),
+                                                    )
+                                                    .children(row.badge.as_ref().map(|b| {
+                                                        div()
+                                                            .px(px(4.0))
+                                                            .rounded_xs()
+                                                            .bg(rgb(0xFEF2D6))
+                                                            .text_xs()
+                                                            .text_color(rgb(0xB78103))
+                                                            .child(b.clone())
+                                                    })),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgb(0x707579))
+                                                    .child(row.role.clone()),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .px(px(10.0))
+                                    .py(px(4.0))
+                                    .rounded_sm()
+                                    .bg(if row.is_action_active {
+                                        rgb(0x2AABEE)
+                                    } else {
+                                        rgb(0xF0F2F5)
+                                    })
+                                    .text_color(if row.is_action_active {
+                                        rgb(0xFFFFFF)
+                                    } else {
+                                        rgb(0x2AABEE)
+                                    })
+                                    .text_xs()
+                                    .cursor_pointer()
+                                    .child(row.action_text.clone()),
+                            )
+                    }))
+            })
     }
 }

@@ -325,7 +325,6 @@ pub(crate) fn rgb_mix(from: [u8; 3], to: [u8; 3], share: f64) -> String {
     format!("rgb({r} {g} {b})")
 }
 
-
 pub fn paint_chat_backdrop_scene<C: ChatBackdropCells + ?Sized>(
     cells: &mut C,
     frame: &ChatBackdropFrame,

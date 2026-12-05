@@ -23,19 +23,71 @@ use crate::views::shell::AppShell;
 fn preset_toolsets_for_name(preset: &str) -> Vec<String> {
     let items: &[&str] = match preset {
         "safe" => &[
-            "core", "web", "file", "memory", "vision", "audio_tts", "audio_stt", "kanban", "todo",
+            "core",
+            "web",
+            "file",
+            "memory",
+            "vision",
+            "audio_tts",
+            "audio_stt",
+            "kanban",
+            "todo",
         ],
         "full" => &[
-            "core", "web", "terminal", "file", "memory", "skills", "vision", "image_gen",
-            "video_gen", "browser", "audio_tts", "audio_stt", "cronjob", "subagents", "mcp",
-            "kanban", "todo", "clarify", "approval", "session_search", "delegate", "honcho", "rl",
-            "code_exec", "computer_use", "talk_mode", "telegram_bridge", "voice_call",
+            "core",
+            "web",
+            "terminal",
+            "file",
+            "memory",
+            "skills",
+            "vision",
+            "image_gen",
+            "video_gen",
+            "browser",
+            "audio_tts",
+            "audio_stt",
+            "cronjob",
+            "subagents",
+            "mcp",
+            "kanban",
+            "todo",
+            "clarify",
+            "approval",
+            "session_search",
+            "delegate",
+            "honcho",
+            "rl",
+            "code_exec",
+            "computer_use",
+            "talk_mode",
+            "telegram_bridge",
+            "voice_call",
         ],
         _ => &[
-            "core", "web", "terminal", "file", "memory", "skills", "vision", "audio_tts",
-            "audio_stt", "cronjob", "subagents", "mcp", "kanban", "todo", "clarify", "approval",
-            "session_search", "delegate", "honcho", "code_exec", "computer_use", "talk_mode",
-            "telegram_bridge", "voice_call",
+            "core",
+            "web",
+            "terminal",
+            "file",
+            "memory",
+            "skills",
+            "vision",
+            "audio_tts",
+            "audio_stt",
+            "cronjob",
+            "subagents",
+            "mcp",
+            "kanban",
+            "todo",
+            "clarify",
+            "approval",
+            "session_search",
+            "delegate",
+            "honcho",
+            "code_exec",
+            "computer_use",
+            "talk_mode",
+            "telegram_bridge",
+            "voice_call",
         ],
     };
     items.iter().map(|s| (*s).to_string()).collect()
@@ -47,28 +99,30 @@ fn spawn_honcho_request(
     req: HermesHonchoRequest,
     cx: &mut Context<AppShell>,
 ) {
-    cx.spawn(async move |weak: WeakEntity<AppShell>, app: &mut AsyncApp| {
-        if !fence.preflight_ui(&weak, app).await {
-            return;
-        }
-        let res = fence
-            .client
-            .hermes
-            .post_honcho_for_bot(&fence.token, bot_id, &req)
-            .await;
-        let _ = weak.update(app, |s, cx| {
-            if !fence.is_valid(s) {
+    cx.spawn(
+        async move |weak: WeakEntity<AppShell>, app: &mut AsyncApp| {
+            if !fence.preflight_ui(&weak, app).await {
                 return;
             }
-            if let Ok(h) = res {
-                s.tasks_workspace.update(cx, |w, w_cx| {
-                    w.sync_honcho_state(h);
-                    w_cx.notify();
-                });
-            }
-            cx.notify();
-        });
-    })
+            let res = fence
+                .client
+                .hermes
+                .post_honcho_for_bot(&fence.token, bot_id, &req)
+                .await;
+            let _ = weak.update(app, |s, cx| {
+                if !fence.is_valid(s) {
+                    return;
+                }
+                if let Ok(h) = res {
+                    s.tasks_workspace.update(cx, |w, w_cx| {
+                        w.sync_honcho_state(h);
+                        w_cx.notify();
+                    });
+                }
+                cx.notify();
+            });
+        },
+    )
     .detach();
 }
 
@@ -124,7 +178,8 @@ impl AppShell {
         };
         self.panel_state.tasks_loading = true;
         self.panel_state.mcp_loading = true;
-        self.tasks_workspace.update(cx, |w, _| w.set_loading(true, None));
+        self.tasks_workspace
+            .update(cx, |w, _| w.set_loading(true, None));
         let active_bot_id = self.active_chat_bot_id(cx);
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
             if !fence.preflight_ui(&weak, app).await {
@@ -259,12 +314,7 @@ impl AppShell {
             if !fence.preflight_ui(&weak, app).await {
                 return;
             }
-            let providers_res = fence
-                .client
-                .hermes
-                .list_providers(&fence.token)
-                .await
-                .ok();
+            let providers_res = fence.client.hermes.list_providers(&fence.token).await.ok();
             if !fence.preflight_ui(&weak, app).await {
                 return;
             }
@@ -312,20 +362,48 @@ impl AppShell {
                 shell.tasks_workspace.update(cx, |w, w_cx| {
                     w.sync_tasks(acp);
                     w.sync_mcp_servers(mcp);
-                    if let Some(st) = status_res { w.sync_studio_status(st); }
-                    if let Some(kb) = kanban_res { w.sync_kanban_boards(kb); }
-                    if let Some(ap) = approvals_res { w.sync_hermes_approvals(ap); }
-                    if let Some(sk) = skills_res { w.sync_skills(sk); }
-                    if let Some(mem) = memory_res { w.sync_memory_state(mem); }
-                    if let Some(soul) = soul_res { w.sync_soul_state(soul); }
-                    if let Some(honcho) = honcho_res { w.sync_honcho_state(honcho); }
-                    if let Some(ts) = toolsets_res { w.sync_toolsets(ts); }
-                    if let Some(procs) = procs_res { w.sync_terminal_processes(procs); }
-                    if let Some(cron) = cron_res { w.sync_cron_jobs(cron); }
-                    if let Some(hb) = hb_res { w.sync_heartbeat(hb); }
-                    if let Some(sess) = sessions_res { w.sync_sessions(sess); }
-                    if let Some(prov) = providers_res { w.sync_providers(prov); }
-                    if let Some(usage) = usage_res { w.sync_usage_summary(usage); }
+                    if let Some(st) = status_res {
+                        w.sync_studio_status(st);
+                    }
+                    if let Some(kb) = kanban_res {
+                        w.sync_kanban_boards(kb);
+                    }
+                    if let Some(ap) = approvals_res {
+                        w.sync_hermes_approvals(ap);
+                    }
+                    if let Some(sk) = skills_res {
+                        w.sync_skills(sk);
+                    }
+                    if let Some(mem) = memory_res {
+                        w.sync_memory_state(mem);
+                    }
+                    if let Some(soul) = soul_res {
+                        w.sync_soul_state(soul);
+                    }
+                    if let Some(honcho) = honcho_res {
+                        w.sync_honcho_state(honcho);
+                    }
+                    if let Some(ts) = toolsets_res {
+                        w.sync_toolsets(ts);
+                    }
+                    if let Some(procs) = procs_res {
+                        w.sync_terminal_processes(procs);
+                    }
+                    if let Some(cron) = cron_res {
+                        w.sync_cron_jobs(cron);
+                    }
+                    if let Some(hb) = hb_res {
+                        w.sync_heartbeat(hb);
+                    }
+                    if let Some(sess) = sessions_res {
+                        w.sync_sessions(sess);
+                    }
+                    if let Some(prov) = providers_res {
+                        w.sync_providers(prov);
+                    }
+                    if let Some(usage) = usage_res {
+                        w.sync_usage_summary(usage);
+                    }
                     w.set_loading(false, None);
                     w_cx.notify();
                 });
@@ -454,7 +532,10 @@ impl AppShell {
                 spawn_and_refresh!(cx, fence, |f| f.client.hermes.decide_approval(
                     &f.token,
                     &approval_id,
-                    &HermesApprovalDecisionRequest { decision, reason: None },
+                    &HermesApprovalDecisionRequest {
+                        decision,
+                        reason: None
+                    },
                 ));
             }
             TasksWorkspaceAction::SaveSkill {

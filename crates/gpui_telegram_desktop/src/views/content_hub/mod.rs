@@ -19,6 +19,7 @@ pub mod publish_review_modal;
 
 use std::collections::{BTreeMap, HashMap};
 
+use fabushi_harness::marketplace::{McpKeyValue, McpTransport};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_telegram_core::core::deep_links::{AppleDeepLink, AppleDeepLinkSection};
@@ -30,7 +31,6 @@ use gpui_telegram_proto::creations::{
     SubmitReviewRequest, UpdateCreationRequest, UpsertCreationStateRequest, UserCreationDto,
     UserCreationStateDto,
 };
-use fabushi_harness::marketplace::{McpKeyValue, McpTransport};
 
 use crate::components::ui::TextInputController;
 use crate::i18n::tr_str;
@@ -43,9 +43,9 @@ pub use book_reader::{
     MAX_READER_FONT_SIZE, MIN_READER_FONT_SIZE,
 };
 pub use creations_view::{
-    render_my_creations_view, render_quick_creations_drawer, QUICK_DRAWER_WIDTH,
+    QUICK_DRAWER_WIDTH, render_my_creations_view, render_quick_creations_drawer,
 };
-pub use game_runtime_sheet::{extract_game_payload, ActiveGameSession};
+pub use game_runtime_sheet::{ActiveGameSession, extract_game_payload};
 pub use marketplace_state::{
     ConnectorOAuthPhase, ConnectorSetupDraft, ConnectorWizardModal, CustomServerFormDraft,
     GitHubDevicePhase, MarketplaceAppEntry, MarketplaceBotSummary, MarketplaceHubState,
@@ -54,13 +54,11 @@ pub use marketplace_state::{
 };
 pub use music_player_bar::{build_music_track_entries_from_creation, synthesize_entry_from_track};
 pub use publish_review_modal::{
-    render_publish_review_modal_body, PublishModalField, PublishReviewModalState,
-    ReviewerAccessState,
+    PublishModalField, PublishReviewModalState, ReviewerAccessState,
+    render_publish_review_modal_body,
 };
 
-use apple_primitives::{
-    apple_grouped_card, apple_shelf_header, render_editable_field_box,
-};
+use apple_primitives::{apple_grouped_card, apple_shelf_header, render_editable_field_box};
 
 /// Top-level creative vertical or personal cloud studio section mounted inside `ContentHubWorkspace`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -583,14 +581,18 @@ impl ContentHubWorkspace {
             ContentHubInputTarget::MarketplaceSetupSecondary => {
                 self.marketplace.setup_draft.as_ref().map(|d| &d.secondary)
             }
-            ContentHubInputTarget::MarketplaceCustomName => Some(&self.marketplace.custom_form.name),
+            ContentHubInputTarget::MarketplaceCustomName => {
+                Some(&self.marketplace.custom_form.name)
+            }
             ContentHubInputTarget::MarketplaceCustomTagline => {
                 Some(&self.marketplace.custom_form.tagline)
             }
             ContentHubInputTarget::MarketplaceCustomCommand => {
                 Some(&self.marketplace.custom_form.command)
             }
-            ContentHubInputTarget::MarketplaceCustomArgs => Some(&self.marketplace.custom_form.args),
+            ContentHubInputTarget::MarketplaceCustomArgs => {
+                Some(&self.marketplace.custom_form.args)
+            }
             ContentHubInputTarget::MarketplaceCustomEnv => {
                 Some(&self.marketplace.custom_form.env_lines)
             }
@@ -625,12 +627,16 @@ impl ContentHubWorkspace {
             ContentHubInputTarget::ReviewTitle => Some(&mut self.review_draft_title),
             ContentHubInputTarget::ReviewBody => Some(&mut self.review_draft_body),
             ContentHubInputTarget::MarketplaceSearch => Some(&mut self.marketplace.search),
-            ContentHubInputTarget::MarketplaceSetupPrimary => {
-                self.marketplace.setup_draft.as_mut().map(|d| &mut d.primary)
-            }
-            ContentHubInputTarget::MarketplaceSetupSecondary => {
-                self.marketplace.setup_draft.as_mut().map(|d| &mut d.secondary)
-            }
+            ContentHubInputTarget::MarketplaceSetupPrimary => self
+                .marketplace
+                .setup_draft
+                .as_mut()
+                .map(|d| &mut d.primary),
+            ContentHubInputTarget::MarketplaceSetupSecondary => self
+                .marketplace
+                .setup_draft
+                .as_mut()
+                .map(|d| &mut d.secondary),
             ContentHubInputTarget::MarketplaceCustomName => {
                 Some(&mut self.marketplace.custom_form.name)
             }
@@ -1321,7 +1327,10 @@ impl ContentHubWorkspace {
 }
 
 impl ContentHubWorkspace {
-    pub(crate) fn active_catalog_items(&self, section: ContentHubSection) -> Vec<PublicCatalogItemDto> {
+    pub(crate) fn active_catalog_items(
+        &self,
+        section: ContentHubSection,
+    ) -> Vec<PublicCatalogItemDto> {
         let base: Vec<PublicCatalogItemDto> = match section {
             ContentHubSection::Marketplace => Vec::new(),
             ContentHubSection::Books => self.books_catalog.clone(),
@@ -1376,54 +1385,66 @@ impl ContentHubWorkspace {
             .as_ref()
             .filter(|c| c.creation_id == selected_id)?;
         let fallback_payload = cat.payload.clone().unwrap_or_else(|| match cat.kind {
-            CreationKind::Book => CreationPayload::Book(gpui_telegram_proto::creations::BookPayload {
-                author: cat.author_display_name.clone(),
-                series_name: None,
-                series_index: None,
-                blurb: cat.summary.clone(),
-                estimated_read_mins: 5,
-                word_count: cat.summary.chars().count() as u32,
-                chapters: Vec::new(),
-            }),
-            CreationKind::Music => CreationPayload::Music(gpui_telegram_proto::creations::MusicPayload {
-                artist: cat.author_display_name.clone(),
-                album_title: cat.title.clone(),
-                release_year: 2026,
-                primary_genre: cat.genres.first().cloned().unwrap_or_default(),
-                mood_tags: cat.tags.clone(),
-                bpm: 112,
-                musical_key: "C Major".to_string(),
-                time_signature: "4/4".to_string(),
-                total_duration_secs: 60,
-                tracks: Vec::new(),
-            }),
-            CreationKind::Game => CreationPayload::Game(gpui_telegram_proto::creations::GamePayload {
-                developer: cat.author_display_name.clone(),
-                category: gpui_telegram_proto::creations::GameCategory::Puzzle,
-                controls_hint: String::new(),
-                rules_markdown: cat.summary.clone(),
-                engine_kind: gpui_telegram_proto::creations::GameEngineKind::TriviaQuiz,
-                supports_leaderboard: true,
-                estimated_session_mins: 5,
-                spec: gpui_telegram_proto::creations::GameSpec::TriviaQuiz {
-                    time_limit_secs: None,
-                    questions: Vec::new(),
-                },
-                achievements: Vec::new(),
-            }),
-            CreationKind::App => CreationPayload::App(gpui_telegram_proto::creations::AppStoreListingPayload {
-                developer_name: cat.author_display_name.clone(),
-                version_string: format!("v{}.0", cat.published_version),
-                release_notes: String::new(),
-                category: cat.genres.first().cloned().unwrap_or_else(|| "Utilities".to_string()),
-                long_description: cat.summary.clone(),
-                screenshots: Vec::new(),
-                size_label: "Cloud App".to_string(),
-                price_label: "Free".to_string(),
-                permissions: Vec::new(),
-                linked_miniapp: None,
-                ui_schema_json: None,
-            }),
+            CreationKind::Book => {
+                CreationPayload::Book(gpui_telegram_proto::creations::BookPayload {
+                    author: cat.author_display_name.clone(),
+                    series_name: None,
+                    series_index: None,
+                    blurb: cat.summary.clone(),
+                    estimated_read_mins: 5,
+                    word_count: cat.summary.chars().count() as u32,
+                    chapters: Vec::new(),
+                })
+            }
+            CreationKind::Music => {
+                CreationPayload::Music(gpui_telegram_proto::creations::MusicPayload {
+                    artist: cat.author_display_name.clone(),
+                    album_title: cat.title.clone(),
+                    release_year: 2026,
+                    primary_genre: cat.genres.first().cloned().unwrap_or_default(),
+                    mood_tags: cat.tags.clone(),
+                    bpm: 112,
+                    musical_key: "C Major".to_string(),
+                    time_signature: "4/4".to_string(),
+                    total_duration_secs: 60,
+                    tracks: Vec::new(),
+                })
+            }
+            CreationKind::Game => {
+                CreationPayload::Game(gpui_telegram_proto::creations::GamePayload {
+                    developer: cat.author_display_name.clone(),
+                    category: gpui_telegram_proto::creations::GameCategory::Puzzle,
+                    controls_hint: String::new(),
+                    rules_markdown: cat.summary.clone(),
+                    engine_kind: gpui_telegram_proto::creations::GameEngineKind::TriviaQuiz,
+                    supports_leaderboard: true,
+                    estimated_session_mins: 5,
+                    spec: gpui_telegram_proto::creations::GameSpec::TriviaQuiz {
+                        time_limit_secs: None,
+                        questions: Vec::new(),
+                    },
+                    achievements: Vec::new(),
+                })
+            }
+            CreationKind::App => {
+                CreationPayload::App(gpui_telegram_proto::creations::AppStoreListingPayload {
+                    developer_name: cat.author_display_name.clone(),
+                    version_string: format!("v{}.0", cat.published_version),
+                    release_notes: String::new(),
+                    category: cat
+                        .genres
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| "Utilities".to_string()),
+                    long_description: cat.summary.clone(),
+                    screenshots: Vec::new(),
+                    size_label: "Cloud App".to_string(),
+                    price_label: "Free".to_string(),
+                    permissions: Vec::new(),
+                    linked_miniapp: None,
+                    ui_schema_json: None,
+                })
+            }
         });
         Some(UserCreationDto {
             creation_id: cat.creation_id.clone(),
@@ -1641,7 +1662,13 @@ pub(crate) fn render_community_reviews_panel(
         .when(!reviews.is_empty(), |el| {
             el.children(reviews.iter().take(12).map(|rev| {
                 let stars: String = (0..5)
-                    .map(|i| if i < rev.rating as usize { '★' } else { '☆' })
+                    .map(|i| {
+                        if i < rev.rating as usize {
+                            '★'
+                        } else {
+                            '☆'
+                        }
+                    })
                     .collect();
                 div()
                     .p(px(10.0))
@@ -1750,7 +1777,14 @@ impl Render for ContentHubWorkspace {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .child(div().flex_1().min_h(px(0.0)).w_full().overflow_hidden().child(body))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .w_full()
+                    .overflow_hidden()
+                    .child(body),
+            )
             .when(show_music_bar, |el| {
                 el.child(music_player_bar::render_music_player_bar(self, cx))
             })

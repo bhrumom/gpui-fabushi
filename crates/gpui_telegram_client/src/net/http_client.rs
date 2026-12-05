@@ -7,13 +7,24 @@ use thiserror::Error;
 use tokio::runtime::{Handle, Runtime};
 
 pub(crate) fn ensure_runtime_handle(explicit: Option<Handle>) -> Handle {
-    if let Some(h) = explicit { return h; }
-    if let Ok(h) = Handle::try_current() { return h; }
+    if let Some(h) = explicit {
+        return h;
+    }
+    if let Ok(h) = Handle::try_current() {
+        return h;
+    }
     static FALLBACK_RT: OnceLock<Runtime> = OnceLock::new();
-    FALLBACK_RT.get_or_init(|| {
-            tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("gpui-tokio-fallback")
-                .enable_all().build().expect("Failed to initialize fallback Tokio runtime")
-        }).handle().clone()
+    FALLBACK_RT
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("gpui-tokio-fallback")
+                .enable_all()
+                .build()
+                .expect("Failed to initialize fallback Tokio runtime")
+        })
+        .handle()
+        .clone()
 }
 
 #[derive(Error, Debug)]
@@ -96,7 +107,9 @@ pub struct AlipayStartResponse {
 }
 
 impl AlipayStartResponse {
-    pub fn auth_url(&self) -> &str { &self.login_url }
+    pub fn auth_url(&self) -> &str {
+        &self.login_url
+    }
 }
 
 /// Response returned by GET /api/v1/auth/alipay/poll/{attempt_id}.
@@ -116,11 +129,17 @@ pub struct AlipayPollResponse {
 }
 
 impl AlipayPollResponse {
-    pub fn is_completed(&self) -> bool { self.status == "complete" || self.status == "completed" }
+    pub fn is_completed(&self) -> bool {
+        self.status == "complete" || self.status == "completed"
+    }
 
-    pub fn is_pending(&self) -> bool { self.status == "pending" }
+    pub fn is_pending(&self) -> bool {
+        self.status == "pending"
+    }
 
-    pub fn is_expired(&self) -> bool { self.status == "expired" }
+    pub fn is_expired(&self) -> bool {
+        self.status == "expired"
+    }
 }
 
 /// Request sent to POST /api/v1/auth/alipay/simulate-scan.
@@ -135,9 +154,13 @@ pub struct EmailSendCodeRequest {
     pub email: String,
 }
 
-fn default_cooldown_seconds() -> u32 { 60 }
+fn default_cooldown_seconds() -> u32 {
+    60
+}
 
-fn default_expires_in_seconds() -> u32 { 600 }
+fn default_expires_in_seconds() -> u32 {
+    600
+}
 
 /// Response returned by POST /api/v1/auth/email/send-code.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -223,20 +246,37 @@ pub(crate) fn decode_auth_or_2fa_response(
     status: StatusCode,
     body: String,
 ) -> Result<AuthStepOutcome, HttpClientError> {
-    if !status.is_success() { return Err(crate::net::http_helpers::extract_api_error(status, &body)); }
+    if !status.is_success() {
+        return Err(crate::net::http_helpers::extract_api_error(status, &body));
+    }
     let val: serde_json::Value = serde_json::from_str(&body)?;
-    if val.get("requires_2fa").and_then(|v| v.as_bool()).unwrap_or(false)
+    if val
+        .get("requires_2fa")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
     {
-        let challenge_token = val.get("challenge_token").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        let challenge_token = val
+            .get("challenge_token")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
         if challenge_token.is_empty() {
             return Err(HttpClientError::Api {
                 status: status.as_u16(),
                 message: "Server requested 2FA without a challenge_token".to_string(),
             });
         }
-        let hint = val.get("hint").and_then(|v| v.as_str()).map(|s| s.to_string());
+        let hint = val
+            .get("hint")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
         let user_id = val.get("user_id").and_then(|v| v.as_u64());
-        return Ok(AuthStepOutcome::TwoFactorRequired(TwoFactorChallengeInfo { challenge_token, hint, user_id, }));
+        return Ok(AuthStepOutcome::TwoFactorRequired(TwoFactorChallengeInfo {
+            challenge_token,
+            hint,
+            user_id,
+        }));
     }
     let proto: gpui_telegram_proto::contracts::AuthResponse = serde_json::from_value(val)?;
     Ok(AuthStepOutcome::Authenticated(AuthResponse::from(proto)))
@@ -376,11 +416,22 @@ pub struct SearchResultItemDto {
     pub message_id: u64,
     #[serde(default, alias = "peer_name")]
     pub title: String,
-    #[serde(default, alias = "text", alias = "subtitle", alias = "preview", alias = "description")]
+    #[serde(
+        default,
+        alias = "text",
+        alias = "subtitle",
+        alias = "preview",
+        alias = "description"
+    )]
     pub snippet: String,
     #[serde(default)]
     pub category: String,
-    #[serde(default, alias = "timestamp", alias = "date_ms", deserialize_with = "deserialize_flexible_date")]
+    #[serde(
+        default,
+        alias = "timestamp",
+        alias = "date_ms",
+        deserialize_with = "deserialize_flexible_date"
+    )]
     pub date: Option<i64>,
     #[serde(default)]
     pub avatar_color: Option<u32>,
@@ -413,8 +464,13 @@ pub fn percent_encode_rfc3986(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for byte in input.bytes() {
         match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => { out.push(byte as char); }
-            _ => { out.push('%'); out.push_str(&format!("{:02X}", byte)); }
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char);
+            }
+            _ => {
+                out.push('%');
+                out.push_str(&format!("{:02X}", byte));
+            }
         }
     }
     out
@@ -423,13 +479,19 @@ pub fn percent_encode_rfc3986(input: &str) -> String {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ChatsListResponse {
-    Wrapped { chats: Vec<ChatSummary>, total: Option<usize>, },
+    Wrapped {
+        chats: Vec<ChatSummary>,
+        total: Option<usize>,
+    },
     List(Vec<ChatSummary>),
 }
 
 impl ChatsListResponse {
     pub fn into_chats(self) -> Vec<ChatSummary> {
-        match self { ChatsListResponse::Wrapped { chats, .. } => chats, ChatsListResponse::List(chats) => chats, }
+        match self {
+            ChatsListResponse::Wrapped { chats, .. } => chats,
+            ChatsListResponse::List(chats) => chats,
+        }
     }
 }
 
@@ -460,7 +522,9 @@ where
     match val {
         None | Some(serde_json::Value::Null) => Ok(None),
         Some(serde_json::Value::Number(n)) => Ok(n.as_u64()),
-        Some(serde_json::Value::Object(map)) => Ok(map.get("reply_to_msg_id").or_else(|| map.get("message_id"))
+        Some(serde_json::Value::Object(map)) => Ok(map
+            .get("reply_to_msg_id")
+            .or_else(|| map.get("message_id"))
             .and_then(|v| v.as_u64())),
         _ => Ok(None),
     }
@@ -487,10 +551,16 @@ pub struct HistoricalReplyToInfo {
 }
 
 impl HistoricalReplyToInfo {
-    pub fn resolved_message_id(&self) -> Option<u64> { self.reply_to_msg_id.or(self.message_id) }
+    pub fn resolved_message_id(&self) -> Option<u64> {
+        self.reply_to_msg_id.or(self.message_id)
+    }
 
     pub fn resolved_snippet(&self) -> Option<&str> {
-        self.quote_text.as_deref().or(self.snippet.as_deref()).or(self.text.as_deref()).map(str::trim)
+        self.quote_text
+            .as_deref()
+            .or(self.snippet.as_deref())
+            .or(self.text.as_deref())
+            .map(str::trim)
             .filter(|s| !s.is_empty())
     }
 }
@@ -506,7 +576,9 @@ pub struct HistoricalReaction {
     pub user_ids: Vec<u64>,
 }
 
-fn is_false_flag(v: &bool) -> bool { !*v }
+fn is_false_flag(v: &bool) -> bool {
+    !*v
+}
 
 #[derive(Debug, Deserialize)]
 struct HistoricalMessageWire {
@@ -624,7 +696,9 @@ pub struct HistoricalMessage {
 }
 
 impl HistoricalMessage {
-    pub fn has_authoritative_reactions(&self) -> bool { self.reactions_authoritative || !self.reactions.is_empty() }
+    pub fn has_authoritative_reactions(&self) -> bool {
+        self.reactions_authoritative || !self.reactions.is_empty()
+    }
 }
 
 impl From<HistoricalMessageWire> for HistoricalMessage {
@@ -669,7 +743,11 @@ impl From<HistoricalMessageWire> for HistoricalMessage {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum MessagesHistoryResponse {
-    Wrapped { messages: Vec<HistoricalMessage>, has_more: Option<bool>, current_pts: Option<u64>, },
+    Wrapped {
+        messages: Vec<HistoricalMessage>,
+        has_more: Option<bool>,
+        current_pts: Option<u64>,
+    },
     List(Vec<HistoricalMessage>),
 }
 
@@ -679,17 +757,26 @@ impl MessagesHistoryResponse {
             MessagesHistoryResponse::Wrapped { messages, .. } => messages,
             MessagesHistoryResponse::List(messages) => messages,
         };
-        list.into_iter().map(|mut m| {
+        list.into_iter()
+            .map(|mut m| {
                 if m.text.is_empty() {
                     if let Some(c) = &m.content {
-                        let extracted = c.get("text").or_else(|| c.get("caption"))
-                            .or_else(|| { c.get("data").and_then(|d| d.get("text").or_else(|| d.get("caption"))) })
+                        let extracted = c
+                            .get("text")
+                            .or_else(|| c.get("caption"))
+                            .or_else(|| {
+                                c.get("data")
+                                    .and_then(|d| d.get("text").or_else(|| d.get("caption")))
+                            })
                             .and_then(|v| v.as_str());
-                        if let Some(t) = extracted { m.text = t.to_string(); }
+                        if let Some(t) = extracted {
+                            m.text = t.to_string();
+                        }
                     }
                 }
                 m
-            }).collect()
+            })
+            .collect()
     }
 }
 
@@ -701,15 +788,26 @@ struct FabushiCompletedIdentity {
     user_id: Option<u64>,
 }
 
-fn build_fallback_poll_response(attempt_id: &str, identity: &FabushiCompletedIdentity) -> AlipayPollResponse {
+fn build_fallback_poll_response(
+    attempt_id: &str,
+    identity: &FabushiCompletedIdentity,
+) -> AlipayPollResponse {
     let uid = identity.user_id.unwrap_or(100003);
-    let uname_suffix: String = identity.alipay_uid.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect();
+    let uname_suffix: String = identity
+        .alipay_uid
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(8)
+        .collect();
     let username = if uname_suffix.is_empty() {
         "alipay_user".to_string()
     } else {
         format!("alipay_{}", uname_suffix.to_lowercase())
     };
-    let token = identity.access_token.clone().unwrap_or_else(|| format!("sess_token_alipay_{}", attempt_id));
+    let token = identity
+        .access_token
+        .clone()
+        .unwrap_or_else(|| format!("sess_token_alipay_{}", attempt_id));
     let session = AuthResponse {
         user_id: uid,
         username: username.clone(),
@@ -752,12 +850,6 @@ pub struct UpdateProfileRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CreateAlipayOrderRequest {
-    pub plan: String,
-    pub platform: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateAlipayOrderResponse {
     pub success: bool,
     #[serde(alias = "orderId")]
@@ -784,11 +876,6 @@ pub struct QueryAlipayOrderResponse {
     pub status: String,
     #[serde(alias = "createdAt")]
     pub created_at: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UseRedeemCodeRequest {
-    pub code: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -899,7 +986,6 @@ pub struct ForumTopicItem {
     pub unread_count: u32,
 }
 
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateChatResponse {
     #[serde(alias = "id")]
@@ -924,7 +1010,9 @@ pub struct SyncDifferenceResponse {
 static DEVICE_ID_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 fn generate_default_device_id() -> String {
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64)
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
         .unwrap_or(1);
     let seq = DEVICE_ID_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     format!("dev-{:x}-{:x}-{:x}", nanos, std::process::id(), seq)
@@ -937,13 +1025,25 @@ pub(crate) struct DeviceHttpClient {
 }
 
 impl DeviceHttpClient {
-    pub(crate) fn new(inner: Client, device_id: std::sync::Arc<parking_lot::RwLock<String>>) -> Self {
-        Self { inner: std::sync::Arc::new(parking_lot::RwLock::new(inner)), device_id, }
+    pub(crate) fn new(
+        inner: Client,
+        device_id: std::sync::Arc<parking_lot::RwLock<String>>,
+    ) -> Self {
+        Self {
+            inner: std::sync::Arc::new(parking_lot::RwLock::new(inner)),
+            device_id,
+        }
     }
 
-    pub(crate) fn replace_client(&self, next: Client) { *self.inner.write() = next; }
+    pub(crate) fn replace_client(&self, next: Client) {
+        *self.inner.write() = next;
+    }
 
-    pub(crate) fn request<U: reqwest::IntoUrl>(&self, method: reqwest::Method, url: U) -> reqwest::RequestBuilder {
+    pub(crate) fn request<U: reqwest::IntoUrl>(
+        &self,
+        method: reqwest::Method,
+        url: U,
+    ) -> reqwest::RequestBuilder {
         let did = self.device_id.read().clone();
         let client = self.inner.read().clone();
         client.request(method, url).header("X-Device-Id", did)
@@ -979,9 +1079,13 @@ fn build_reqwest_client(
                 builder = builder.no_proxy();
             }
         }
-        _ => { builder = builder.no_proxy(); }
+        _ => {
+            builder = builder.no_proxy();
+        }
     }
-    builder.build().map_err(|e| HttpClientError::Proxy(format!("Failed to build HTTP client: {e}")))
+    builder
+        .build()
+        .map_err(|e| HttpClientError::Proxy(format!("Failed to build HTTP client: {e}")))
 }
 
 #[derive(Clone)]
@@ -1001,16 +1105,21 @@ pub struct HttpClient {
 }
 
 impl HttpClient {
-    pub fn new(base_url: String) -> Self { Self::new_with_timeout(base_url, Duration::from_secs(15)) }
+    pub fn new(base_url: String) -> Self {
+        Self::new_with_timeout(base_url, Duration::from_secs(15))
+    }
 
     pub fn new_with_timeout(base_url: String, timeout: Duration) -> Self {
         Self::new_with_runtime(base_url, timeout, None)
     }
 
-    pub fn new_with_runtime(base_url: String, timeout: Duration, runtime_handle: Option<Handle>) -> Self {
+    pub fn new_with_runtime(
+        base_url: String,
+        timeout: Duration,
+        runtime_handle: Option<Handle>,
+    ) -> Self {
         Self::new_with_proxy(base_url, timeout, runtime_handle, None)
     }
-
 
     pub fn new_with_proxy(
         base_url: String,
@@ -1020,7 +1129,9 @@ impl HttpClient {
     ) -> Self {
         let handle = ensure_runtime_handle(runtime_handle);
         let _guard = handle.enter();
-        let fallback_allowed = proxy.as_ref().is_some_and(|cfg| !cfg.is_direct() && cfg.fallback_to_direct);
+        let fallback_allowed = proxy
+            .as_ref()
+            .is_some_and(|cfg| !cfg.is_direct() && cfg.fallback_to_direct);
         let (raw_client, proxy_err) = match build_reqwest_client(timeout, proxy.as_ref()) {
             Ok(c) => (c, None),
             Err(_) if fallback_allowed => (
@@ -1029,13 +1140,15 @@ impl HttpClient {
             ),
             Err(err) => {
                 // Fail closed: do not fall back to unproxied direct traffic when fallback_to_direct == false.
-                let dead_client = Client::builder().timeout(timeout).no_proxy().build()
+                let dead_client = Client::builder()
+                    .timeout(timeout)
+                    .no_proxy()
+                    .build()
                     .unwrap_or_else(|_| Client::new());
                 (dead_client, Some(err.to_string()))
             }
         };
-        let device_id =
-            std::sync::Arc::new(parking_lot::RwLock::new(generate_default_device_id()));
+        let device_id = std::sync::Arc::new(parking_lot::RwLock::new(generate_default_device_id()));
         let client = DeviceHttpClient::new(raw_client, device_id.clone());
 
         Self {
@@ -1046,14 +1159,19 @@ impl HttpClient {
             proxy: std::sync::Arc::new(parking_lot::RwLock::new(proxy)),
             proxy_error: std::sync::Arc::new(parking_lot::RwLock::new(proxy_err)),
             runtime_handle: handle,
-            fabushi_alipay_states: std::sync::Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new(),)),
+            fabushi_alipay_states: std::sync::Arc::new(parking_lot::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
             fabushi_completed_identities: std::sync::Arc::new(parking_lot::Mutex::new(
                 std::collections::HashMap::new(),
             )),
         }
     }
 
-    pub fn set_proxy(&self, proxy: Option<crate::net::proxy::ClientProxyConfig>) -> Result<(), HttpClientError> {
+    pub fn set_proxy(
+        &self,
+        proxy: Option<crate::net::proxy::ClientProxyConfig>,
+    ) -> Result<(), HttpClientError> {
         let _guard = self.runtime_handle.enter();
         let next = build_reqwest_client(self.timeout, proxy.as_ref())?;
         self.client.replace_client(next);
@@ -1062,29 +1180,42 @@ impl HttpClient {
         Ok(())
     }
 
-    pub fn proxy(&self) -> Option<crate::net::proxy::ClientProxyConfig> { self.proxy.read().clone() }
+    pub fn proxy(&self) -> Option<crate::net::proxy::ClientProxyConfig> {
+        self.proxy.read().clone()
+    }
 
-    pub async fn probe_proxy(&self, proxy: &crate::net::proxy::ClientProxyConfig) -> Result<u32, HttpClientError> {
+    pub async fn probe_proxy(
+        &self,
+        proxy: &crate::net::proxy::ClientProxyConfig,
+    ) -> Result<u32, HttpClientError> {
         let parsed = reqwest::Url::parse(&self.base_url).map_err(|e| {
             HttpClientError::Proxy(format!("Invalid base URL '{}': {e}", self.base_url))
         })?;
-        let host = parsed.host_str().ok_or_else(|| HttpClientError::Proxy("Base URL missing host".into()))?
-            .trim_matches(|c| c == '[' || c == ']').to_string();
+        let host = parsed
+            .host_str()
+            .ok_or_else(|| HttpClientError::Proxy("Base URL missing host".into()))?
+            .trim_matches(|c| c == '[' || c == ']')
+            .to_string();
         let port = parsed.port_or_known_default().unwrap_or(80);
         let proxy_owned = proxy.clone();
         let timeout = self.timeout.min(Duration::from_secs(5));
-        let report = self.run_on_tokio_raw(async move { proxy_owned.probe_health(&host, port, timeout).await })
+        let report = self
+            .run_on_tokio_raw(async move { proxy_owned.probe_health(&host, port, timeout).await })
             .await?;
         Ok(report.latency_ms)
     }
 
     /// Returns the active client device identifier sent via `X-Device-Id` on outgoing HTTP calls.
-    pub fn device_id(&self) -> String { self.device_id.read().clone() }
+    pub fn device_id(&self) -> String {
+        self.device_id.read().clone()
+    }
 
     /// Overrides the client device identifier sent via `X-Device-Id` on outgoing HTTP calls.
     pub fn set_device_id(&self, id: impl Into<String>) {
         let trimmed = id.into().trim().to_string();
-        if !trimmed.is_empty() { *self.device_id.write() = trimmed; }
+        if !trimmed.is_empty() {
+            *self.device_id.write() = trimmed;
+        }
     }
 
     pub(crate) async fn run_on_tokio_raw<F, T>(&self, fut: F) -> Result<T, HttpClientError>
@@ -1097,9 +1228,9 @@ impl HttpClient {
         } else {
             let handle = self.runtime_handle.clone();
             handle.spawn(fut).await.map_err(|e| HttpClientError::Api {
-                    status: 500,
-                    message: format!("Tokio runtime task join error: {}", e),
-                })?
+                status: 500,
+                message: format!("Tokio runtime task join error: {}", e),
+            })?
         }
     }
 
@@ -1108,7 +1239,9 @@ impl HttpClient {
         F: Future<Output = Result<T, HttpClientError>> + Send + 'static,
         T: Send + 'static,
     {
-        if let Some(err) = self.proxy_error.read().clone() { return Err(HttpClientError::Proxy(err)); }
+        if let Some(err) = self.proxy_error.read().clone() {
+            return Err(HttpClientError::Proxy(err));
+        }
         self.run_on_tokio_raw(fut).await
     }
 
@@ -1116,10 +1249,12 @@ impl HttpClient {
     pub async fn check_health(&self) -> Result<bool, HttpClientError> {
         let client = self.client.clone();
         let url = format!("{}/health", self.base_url);
-        self.run_on_tokio(async move { let resp = client.get(&url).send().await?; Ok(resp.status().is_success()) })
+        self.run_on_tokio(async move {
+            let resp = client.get(&url).send().await?;
+            Ok(resp.status().is_success())
+        })
         .await
     }
-
 
     /// Registers a new user account via POST /api/v1/auth/register.
     pub async fn register(&self, req: &RegisterRequest) -> Result<AuthResponse, HttpClientError> {
@@ -1137,9 +1272,13 @@ impl HttpClient {
                 Err(HttpClientError::Conflict(msg))
             } else {
                 let body = resp.text().await.unwrap_or_default();
-                Err(HttpClientError::Api { status: status.as_u16(), message: body, })
+                Err(HttpClientError::Api {
+                    status: status.as_u16(),
+                    message: body,
+                })
             }
-        }).await
+        })
+        .await
     }
 
     /// Authenticates user credentials via POST /api/v1/auth/login.
@@ -1158,14 +1297,21 @@ impl HttpClient {
                 Err(HttpClientError::Unauthorized(msg))
             } else {
                 let body = resp.text().await.unwrap_or_default();
-                Err(HttpClientError::Api { status: status.as_u16(), message: body, })
+                Err(HttpClientError::Api {
+                    status: status.as_u16(),
+                    message: body,
+                })
             }
-        }).await
+        })
+        .await
     }
 
     /// Authenticates user credentials via POST /api/v1/auth/login, cleanly returning
     /// `AuthStepOutcome::TwoFactorRequired` when the account has 2FA enabled.
-    pub async fn login_with_2fa(&self, req: &LoginRequest) -> Result<AuthStepOutcome, HttpClientError> {
+    pub async fn login_with_2fa(
+        &self,
+        req: &LoginRequest,
+    ) -> Result<AuthStepOutcome, HttpClientError> {
         let client = self.client.clone();
         let url = format!("{}/api/v1/auth/login", self.base_url);
         let req_owned = req.clone();
@@ -1174,21 +1320,31 @@ impl HttpClient {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
             decode_auth_or_2fa_response(status, text)
-        }).await
+        })
+        .await
     }
 
     fn resolve_explicit_cli_bridge_base() -> Option<String> {
-        if std::env::var("GPUI_OFFLINE_TEST").is_ok() { return None; }
+        if std::env::var("GPUI_OFFLINE_TEST").is_ok() {
+            return None;
+        }
         if let Ok(explicit) = std::env::var("FABUSHI_AUTH_BASE_URL") {
             let trimmed = explicit.trim().trim_end_matches('/');
-            if !trimmed.is_empty() { return Some(trimmed.to_string()); }
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
         }
         None
     }
 
     fn resolve_canonical_oauth_gateway(base_url: &str) -> Option<String> {
-        if std::env::var("GPUI_OFFLINE_TEST").is_ok() { return None; }
-        if base_url.contains("127.0.0.1") || base_url.contains("localhost") || base_url.contains("[::1]") {
+        if std::env::var("GPUI_OFFLINE_TEST").is_ok() {
+            return None;
+        }
+        if base_url.contains("127.0.0.1")
+            || base_url.contains("localhost")
+            || base_url.contains("[::1]")
+        {
             return None;
         }
         let gw = std::env::var("FABUSHI_CLOUD_GATEWAY_URL")
@@ -1296,7 +1452,10 @@ impl HttpClient {
     }
 
     /// Polls Alipay QR OAuth login status via GET /api/v1/auth/alipay/poll/{attempt_id}.
-    pub async fn alipay_poll(&self, attempt_id: &str) -> Result<AlipayPollResponse, HttpClientError> {
+    pub async fn alipay_poll(
+        &self,
+        attempt_id: &str,
+    ) -> Result<AlipayPollResponse, HttpClientError> {
         let client = self.client.clone();
         let base_url = self.base_url.clone();
         let attempt_owned = attempt_id.to_string();
@@ -1311,32 +1470,56 @@ impl HttpClient {
                     let gw_base = Self::resolve_canonical_oauth_gateway(&base_url)
                         .unwrap_or_else(|| "https://api.ombhrum.com".to_string());
                     let poll_url = format!("{}/api/auth/oauth/attempts/{}", gw_base, upstream_id);
-                    if let Ok(gw_resp) = client.get(&poll_url).timeout(Duration::from_secs(5)).send().await
+                    if let Ok(gw_resp) = client
+                        .get(&poll_url)
+                        .timeout(Duration::from_secs(5))
+                        .send()
+                        .await
                     {
                         let gw_status = gw_resp.status();
-                        let val = gw_resp.json::<serde_json::Value>().await.unwrap_or_default();
-                        let st = val.get("status").and_then(|v| v.as_str()).unwrap_or_default();
+                        let val = gw_resp
+                            .json::<serde_json::Value>()
+                            .await
+                            .unwrap_or_default();
+                        let st = val
+                            .get("status")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default();
                         if st == "completed" || st == "complete" {
                             fabushi_states.lock().remove(&attempt_owned);
-                            let user_obj = val.get("session")
+                            let user_obj = val
+                                .get("session")
                                 .and_then(|s| s.get("user"))
                                 .or_else(|| val.get("user"));
-                            let alipay_uid = user_obj.and_then(|u| {
+                            let alipay_uid = user_obj
+                                .and_then(|u| {
                                     u.get("alipayUserId").or_else(|| u.get("id")).and_then(|v| {
-                                            v.as_str().map(str::to_string)
-                                                .or_else(|| v.as_u64().map(|n| n.to_string()))
-                                        })
-                                }).unwrap_or_else(|| {
+                                        v.as_str()
+                                            .map(str::to_string)
+                                            .or_else(|| v.as_u64().map(|n| n.to_string()))
+                                    })
+                                })
+                                .unwrap_or_else(|| {
                                     let prefix: String = upstream_id.chars().take(12).collect();
                                     format!("alipay_{prefix}")
                                 });
-                            let nickname = user_obj.and_then(|u| {
-                                    u.get("alipayNickname").or_else(|| u.get("nickname"))
-                                        .or_else(|| u.get("username")).and_then(|v| v.as_str())
-                                }).unwrap_or("支付宝用户").to_string();
+                            let nickname = user_obj
+                                .and_then(|u| {
+                                    u.get("alipayNickname")
+                                        .or_else(|| u.get("nickname"))
+                                        .or_else(|| u.get("username"))
+                                        .and_then(|v| v.as_str())
+                                })
+                                .unwrap_or("支付宝用户")
+                                .to_string();
                             completed_identities.lock().insert(
                                 attempt_owned.clone(),
-                                FabushiCompletedIdentity { alipay_uid, nickname, access_token: None, user_id: None, },
+                                FabushiCompletedIdentity {
+                                    alipay_uid,
+                                    nickname,
+                                    access_token: None,
+                                    user_id: None,
+                                },
                             );
                         } else if gw_status == StatusCode::NOT_FOUND
                             || st == "expired"
@@ -1359,17 +1542,28 @@ impl HttpClient {
                         direct_pending = true;
                     }
                 } else {
-                    let fabushi_base = Self::resolve_explicit_cli_bridge_base().unwrap_or_else(|| base_url.clone());
+                    let fabushi_base = Self::resolve_explicit_cli_bridge_base()
+                        .unwrap_or_else(|| base_url.clone());
                     let cli_session_url = format!(
                         "{}/api/auth/alipay/cli-session?state={}",
                         fabushi_base.trim_end_matches('/'),
                         fb_state
                     );
-                    if let Ok(fb_resp) = client.get(&cli_session_url).timeout(Duration::from_secs(5)).send().await
+                    if let Ok(fb_resp) = client
+                        .get(&cli_session_url)
+                        .timeout(Duration::from_secs(5))
+                        .send()
+                        .await
                     {
                         let fb_status = fb_resp.status();
-                        let fb_json = fb_resp.json::<serde_json::Value>().await.unwrap_or_default();
-                        let state_status = fb_json.get("status").and_then(|v| v.as_str()).unwrap_or_default();
+                        let fb_json = fb_resp
+                            .json::<serde_json::Value>()
+                            .await
+                            .unwrap_or_default();
+                        let state_status = fb_json
+                            .get("status")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default();
                         if state_status == "complete"
                             || state_status == "completed"
                             || (fb_status.as_u16() == 409
@@ -1377,32 +1571,53 @@ impl HttpClient {
                         {
                             fabushi_states.lock().remove(&attempt_owned);
                             let user_obj = fb_json.get("user");
-                            let alipay_uid = user_obj.and_then(|u| u.get("alipayUserId").and_then(|v| v.as_str()))
-                                .map(str::to_string).or_else(|| {
+                            let alipay_uid = user_obj
+                                .and_then(|u| u.get("alipayUserId").and_then(|v| v.as_str()))
+                                .map(str::to_string)
+                                .or_else(|| {
                                     user_obj.and_then(|u| {
                                         u.get("id").and_then(|v| {
-                                            v.as_str().map(str::to_string)
+                                            v.as_str()
+                                                .map(str::to_string)
                                                 .or_else(|| v.as_u64().map(|n| n.to_string()))
                                                 .or_else(|| v.as_i64().map(|n| n.to_string()))
                                         })
                                     })
                                 })
-                                .or_else(|| { fb_json.get("username").and_then(|v| v.as_str()).map(str::to_string) })
+                                .or_else(|| {
+                                    fb_json
+                                        .get("username")
+                                        .and_then(|v| v.as_str())
+                                        .map(str::to_string)
+                                })
                                 .unwrap_or_else(|| {
                                     let prefix = &fb_state[..fb_state.len().min(12)];
                                     format!("alipay_{}", prefix)
                                 });
-                            let nickname = user_obj.and_then(|u| {
-                                    u.get("alipayNickname").or_else(|| u.get("nickname")).and_then(|v| v.as_str())
-                                }).or_else(|| fb_json.get("username").and_then(|v| v.as_str())).unwrap_or("支付宝用户")
+                            let nickname = user_obj
+                                .and_then(|u| {
+                                    u.get("alipayNickname")
+                                        .or_else(|| u.get("nickname"))
+                                        .and_then(|v| v.as_str())
+                                })
+                                .or_else(|| fb_json.get("username").and_then(|v| v.as_str()))
+                                .unwrap_or("支付宝用户")
                                 .to_string();
-                            let access_token = fb_json.get("accessToken").and_then(|v| v.as_str())
+                            let access_token = fb_json
+                                .get("accessToken")
+                                .and_then(|v| v.as_str())
                                 .map(str::to_string);
-                            let user_id = user_obj.and_then(|u| u.get("id")).and_then(|v| v.as_u64());
+                            let user_id =
+                                user_obj.and_then(|u| u.get("id")).and_then(|v| v.as_u64());
 
                             completed_identities.lock().insert(
                                 attempt_owned.clone(),
-                                FabushiCompletedIdentity { alipay_uid, nickname, access_token, user_id, },
+                                FabushiCompletedIdentity {
+                                    alipay_uid,
+                                    nickname,
+                                    access_token,
+                                    user_id,
+                                },
                             );
                         } else if fb_status == StatusCode::NOT_FOUND
                             || state_status == "expired"
@@ -1425,7 +1640,10 @@ impl HttpClient {
             }
 
             let cached_identity = completed_identities.lock().get(&attempt_owned).cloned();
-            if direct_pending && cached_identity.is_none() && attempt_owned.starts_with("fbs_direct_") {
+            if direct_pending
+                && cached_identity.is_none()
+                && attempt_owned.starts_with("fbs_direct_")
+            {
                 return Ok(AlipayPollResponse {
                     status: "pending".to_string(),
                     token: None,
@@ -1444,10 +1662,20 @@ impl HttpClient {
                         "mock_alipay_user_id": identity.alipay_uid,
                         "mock_nickname": identity.nickname,
                     });
-                    let first_sync_ok = client.post(&sync_url).timeout(Duration::from_secs(4)).json(&sync_payload)
-                        .send().await.map(|r| r.status().is_success()).unwrap_or(false);
+                    let first_sync_ok = client
+                        .post(&sync_url)
+                        .timeout(Duration::from_secs(4))
+                        .json(&sync_payload)
+                        .send()
+                        .await
+                        .map(|r| r.status().is_success())
+                        .unwrap_or(false);
                     if !first_sync_ok {
-                        let _ = client.post(&sync_url).timeout(Duration::from_secs(4)).json(&sync_payload).send()
+                        let _ = client
+                            .post(&sync_url)
+                            .timeout(Duration::from_secs(4))
+                            .json(&sync_payload)
+                            .send()
                             .await;
                     }
                 }
@@ -1473,52 +1701,76 @@ impl HttpClient {
             };
 
             if !attempt_owned.starts_with("fbs_direct_") {
-                let primary_resp = client.get(&url).timeout(Duration::from_secs(5)).send().await;
+                let primary_resp = client
+                    .get(&url)
+                    .timeout(Duration::from_secs(5))
+                    .send()
+                    .await;
                 if let Ok(resp) = primary_resp {
                     let status = resp.status();
                     if status.is_success() {
                         let data = normalize_poll_data(resp.json::<AlipayPollResponse>().await?);
                         if data.is_completed() || cached_identity.is_none() {
-                            if data.is_completed() { completed_identities.lock().remove(&attempt_owned); }
+                            if data.is_completed() {
+                                completed_identities.lock().remove(&attempt_owned);
+                            }
                             return Ok(data);
                         }
                     } else if cached_identity.is_none() {
                         let body = resp.text().await.unwrap_or_default();
-                        return Err(HttpClientError::Api { status: status.as_u16(), message: body, });
+                        return Err(HttpClientError::Api {
+                            status: status.as_u16(),
+                            message: body,
+                        });
                     }
                 } else if let Err(err) = primary_resp {
-                    if cached_identity.is_none() { return Err(HttpClientError::from(err)); }
+                    if cached_identity.is_none() {
+                        return Err(HttpClientError::from(err));
+                    }
                 }
             }
 
             if let Some(identity) = cached_identity {
                 completed_identities.lock().remove(&attempt_owned);
                 let start_url = format!("{}/api/v1/auth/alipay/start", base_url);
-                if let Ok(start_resp) = client.post(&start_url).timeout(Duration::from_secs(4))
-                    .json(&serde_json::json!({})).send().await
+                if let Ok(start_resp) = client
+                    .post(&start_url)
+                    .timeout(Duration::from_secs(4))
+                    .json(&serde_json::json!({}))
+                    .send()
+                    .await
                 {
                     if start_resp.status().is_success() {
                         if let Ok(started) = start_resp.json::<AlipayStartResponse>().await {
-                            let sync_url =
-                                format!("{}/api/v1/auth/alipay/simulate-scan", base_url);
-                            let _ = client.post(&sync_url).timeout(Duration::from_secs(4)).json(&serde_json::json!({
+                            let sync_url = format!("{}/api/v1/auth/alipay/simulate-scan", base_url);
+                            let _ = client
+                                .post(&sync_url)
+                                .timeout(Duration::from_secs(4))
+                                .json(&serde_json::json!({
                                     "attempt_id": started.attempt_id,
                                     "mock_alipay_user_id": identity.alipay_uid,
                                     "mock_nickname": identity.nickname,
-                                })).send().await;
+                                }))
+                                .send()
+                                .await;
                             let recovery_poll_url = format!(
                                 "{}/api/v1/auth/alipay/poll/{}",
                                 base_url, started.attempt_id
                             );
-                            if let Ok(rec_resp) = client.get(&recovery_poll_url).timeout(Duration::from_secs(4))
-                                .send().await
+                            if let Ok(rec_resp) = client
+                                .get(&recovery_poll_url)
+                                .timeout(Duration::from_secs(4))
+                                .send()
+                                .await
                             {
                                 if rec_resp.status().is_success() {
                                     if let Ok(rec_data) =
                                         rec_resp.json::<AlipayPollResponse>().await
                                     {
                                         let normalized = normalize_poll_data(rec_data);
-                                        if normalized.is_completed() { return Ok(normalized); }
+                                        if normalized.is_completed() {
+                                            return Ok(normalized);
+                                        }
                                     }
                                 }
                             }
@@ -1529,7 +1781,8 @@ impl HttpClient {
             }
 
             unreachable!("cached_identity is handled in all branches")
-        }).await
+        })
+        .await
     }
 
     /// Simulates mobile Alipay QR scan completion in dev/test via POST /api/v1/auth/alipay/simulate-scan.
@@ -1538,7 +1791,9 @@ impl HttpClient {
         self.fabushi_completed_identities.lock().remove(attempt_id);
         let client = self.client.clone();
         let url = format!("{}/api/v1/auth/alipay/simulate-scan", self.base_url);
-        let req_body = AlipaySimulateScanRequest { attempt_id: attempt_id.to_string(), };
+        let req_body = AlipaySimulateScanRequest {
+            attempt_id: attempt_id.to_string(),
+        };
         self.run_on_tokio(async move {
             let resp = client.post(&url).json(&req_body).send().await?;
             let status = resp.status();
@@ -1546,16 +1801,25 @@ impl HttpClient {
                 Ok(())
             } else {
                 let body = resp.text().await.unwrap_or_default();
-                Err(HttpClientError::Api { status: status.as_u16(), message: body, })
+                Err(HttpClientError::Api {
+                    status: status.as_u16(),
+                    message: body,
+                })
             }
-        }).await
+        })
+        .await
     }
 
     /// Dispatches an email verification challenge code via POST /api/v1/auth/email/send-code.
-    pub async fn email_send_code(&self, email: &str) -> Result<EmailSendCodeResponse, HttpClientError> {
+    pub async fn email_send_code(
+        &self,
+        email: &str,
+    ) -> Result<EmailSendCodeResponse, HttpClientError> {
         let client = self.client.clone();
         let url = format!("{}/api/v1/auth/email/send-code", self.base_url);
-        let req_body = EmailSendCodeRequest { email: email.to_string(), };
+        let req_body = EmailSendCodeRequest {
+            email: email.to_string(),
+        };
         self.run_on_tokio(async move {
             let resp = client.post(&url).json(&req_body).send().await?;
             let status = resp.status();
@@ -1567,18 +1831,28 @@ impl HttpClient {
                 Err(HttpClientError::Conflict(msg))
             } else {
                 let body = resp.text().await.unwrap_or_default();
-                Err(HttpClientError::Api { status: status.as_u16(), message: body, })
+                Err(HttpClientError::Api {
+                    status: status.as_u16(),
+                    message: body,
+                })
             }
-        }).await
+        })
+        .await
     }
 
     /// Convenience wrapper for email_send_code taking EmailSendCodeRequest.
-    pub async fn send_email_code(&self, req: &EmailSendCodeRequest) -> Result<EmailSendCodeResponse, HttpClientError> {
+    pub async fn send_email_code(
+        &self,
+        req: &EmailSendCodeRequest,
+    ) -> Result<EmailSendCodeResponse, HttpClientError> {
         self.email_send_code(&req.email).await
     }
 
     /// Completes email registration and returns session token via POST /api/v1/auth/email/register.
-    pub async fn email_register(&self, req: &EmailRegisterRequest) -> Result<AuthResponse, HttpClientError> {
+    pub async fn email_register(
+        &self,
+        req: &EmailRegisterRequest,
+    ) -> Result<AuthResponse, HttpClientError> {
         let client = self.client.clone();
         let url = format!("{}/api/v1/auth/email/register", self.base_url);
         let req_owned = req.clone();
@@ -1593,11 +1867,14 @@ impl HttpClient {
                 Err(HttpClientError::Conflict(msg))
             } else {
                 let body = resp.text().await.unwrap_or_default();
-                Err(HttpClientError::Api { status: status.as_u16(), message: body, })
+                Err(HttpClientError::Api {
+                    status: status.as_u16(),
+                    message: body,
+                })
             }
-        }).await
+        })
+        .await
     }
-
 
     /// Validates current session token and retrieves user profile via GET /api/v1/auth/me.
     pub async fn get_me(&self, token: &str) -> Result<UserMeResponse, HttpClientError> {
@@ -1615,19 +1892,32 @@ impl HttpClient {
                 Err(HttpClientError::Unauthorized(msg))
             } else {
                 let body = resp.text().await.unwrap_or_default();
-                Err(HttpClientError::Api { status: status.as_u16(), message: body, })
+                Err(HttpClientError::Api {
+                    status: status.as_u16(),
+                    message: body,
+                })
             }
-        }).await
+        })
+        .await
     }
 
     /// Dispatches an AI Bot execution request via POST /api/v1/agent/runs.
-    pub async fn agent_runs(&self, token: &str, req: &AgentRunRequest) -> Result<AgentRunResponse, HttpClientError> {
+    pub async fn agent_runs(
+        &self,
+        token: &str,
+        req: &AgentRunRequest,
+    ) -> Result<AgentRunResponse, HttpClientError> {
         let client = self.client.clone();
         let url = format!("{}/api/v1/agent/runs", self.base_url);
         let token_owned = token.to_string();
         let req_owned = req.clone();
         self.run_on_tokio(async move {
-            let resp = client.post(&url).bearer_auth(&token_owned).json(&req_owned).send().await?;
+            let resp = client
+                .post(&url)
+                .bearer_auth(&token_owned)
+                .json(&req_owned)
+                .send()
+                .await?;
             let status = resp.status();
             if status == StatusCode::OK {
                 let data = resp.json::<AgentRunResponse>().await?;
@@ -1637,14 +1927,21 @@ impl HttpClient {
                 Err(HttpClientError::Unauthorized(msg))
             } else {
                 let body = resp.text().await.unwrap_or_default();
-                Err(HttpClientError::Api { status: status.as_u16(), message: body, })
+                Err(HttpClientError::Api {
+                    status: status.as_u16(),
+                    message: body,
+                })
             }
-        }).await
+        })
+        .await
     }
 
-
     /// Revokes an active session via DELETE /api/v1/auth/sessions/{session_id}.
-    pub async fn revoke_session(&self, token: &str, session_id: &str) -> Result<bool, HttpClientError> {
+    pub async fn revoke_session(
+        &self,
+        token: &str,
+        session_id: &str,
+    ) -> Result<bool, HttpClientError> {
         let client = self.client.clone();
         let url = format!("{}/api/v1/auth/sessions/{}", self.base_url, session_id);
         let token_owned = token.to_string();
@@ -1653,14 +1950,17 @@ impl HttpClient {
             if resp.status().is_success() {
                 Ok(true)
             } else if resp.status() == StatusCode::UNAUTHORIZED {
-                Err(HttpClientError::Unauthorized(resp.text().await.unwrap_or_default(),))
+                Err(HttpClientError::Unauthorized(
+                    resp.text().await.unwrap_or_default(),
+                ))
             } else {
                 Err(HttpClientError::Api {
                     status: resp.status().as_u16(),
                     message: resp.text().await.unwrap_or_default(),
                 })
             }
-        }).await
+        })
+        .await
     }
 
     /// Sends a message via POST /api/v1/messages/send
@@ -1675,17 +1975,28 @@ impl HttpClient {
         let req_owned = req.clone();
 
         self.run_on_tokio(async move {
-            let resp = client.post(&url).bearer_auth(&token_owned).json(&req_owned).send().await?;
+            let resp = client
+                .post(&url)
+                .bearer_auth(&token_owned)
+                .json(&req_owned)
+                .send()
+                .await?;
             let status = resp.status();
             if status == StatusCode::OK || status == StatusCode::CREATED {
                 let data = resp.json::<SendMessageHttpResponse>().await?;
                 Ok(data)
             } else if status == StatusCode::UNAUTHORIZED {
-                Err(HttpClientError::Unauthorized(resp.text().await.unwrap_or_default()))
+                Err(HttpClientError::Unauthorized(
+                    resp.text().await.unwrap_or_default(),
+                ))
             } else {
-                Err(HttpClientError::Api { status: status.as_u16(), message: resp.text().await.unwrap_or_default(), })
+                Err(HttpClientError::Api {
+                    status: status.as_u16(),
+                    message: resp.text().await.unwrap_or_default(),
+                })
             }
-        }).await
+        })
+        .await
     }
 
     /// Fetches the user's active chats via GET /api/v1/chats
@@ -1701,11 +2012,17 @@ impl HttpClient {
                 let data = resp.json::<ChatsListResponse>().await?;
                 Ok(data.into_chats())
             } else if status == StatusCode::UNAUTHORIZED {
-                Err(HttpClientError::Unauthorized(resp.text().await.unwrap_or_default()))
+                Err(HttpClientError::Unauthorized(
+                    resp.text().await.unwrap_or_default(),
+                ))
             } else {
-                Err(HttpClientError::Api { status: status.as_u16(), message: resp.text().await.unwrap_or_default(), })
+                Err(HttpClientError::Api {
+                    status: status.as_u16(),
+                    message: resp.text().await.unwrap_or_default(),
+                })
             }
-        }).await
+        })
+        .await
     }
 
     /// Fetches chat message history, trying GET /api/v1/chats/:id/messages
@@ -1716,7 +2033,8 @@ impl HttpClient {
         chat_id: u64,
         limit: Option<usize>,
     ) -> Result<Vec<HistoricalMessage>, HttpClientError> {
-        self.get_chat_messages_in_topic(token, chat_id, limit, None).await
+        self.get_chat_messages_in_topic(token, chat_id, limit, None)
+            .await
     }
 
     /// Fetches chat message history optionally scoped to a forum `topic_id` (`?topic_id=`).
@@ -1729,15 +2047,22 @@ impl HttpClient {
     ) -> Result<Vec<HistoricalMessage>, HttpClientError> {
         let client = self.client.clone();
         let primary_url = format!("{}/api/v1/chats/{}/messages", self.base_url, chat_id);
-        let fallback_url = format!("{}/api/v1/messages/history?chat_id={}", self.base_url, chat_id);
+        let fallback_url = format!(
+            "{}/api/v1/messages/history?chat_id={}",
+            self.base_url, chat_id
+        );
         let token_owned = token.to_string();
         let valid_topic_id = topic_id.filter(|&tid| tid > 0);
 
         self.run_on_tokio(async move {
             let build_get = |url: &str| {
                 let mut req = client.get(url).bearer_auth(&token_owned);
-                if let Some(l) = limit { req = req.query(&[("limit", l.to_string())]); }
-                if let Some(tid) = valid_topic_id { req = req.query(&[("topic_id", tid.to_string())]); }
+                if let Some(l) = limit {
+                    req = req.query(&[("limit", l.to_string())]);
+                }
+                if let Some(tid) = valid_topic_id {
+                    req = req.query(&[("topic_id", tid.to_string())]);
+                }
                 req
             };
 
@@ -1750,7 +2075,9 @@ impl HttpClient {
                     return Ok(data.into_messages());
                 }
                 Ok(r) if r.status() == StatusCode::UNAUTHORIZED => {
-                    return Err(HttpClientError::Unauthorized(r.text().await.unwrap_or_default()));
+                    return Err(HttpClientError::Unauthorized(
+                        r.text().await.unwrap_or_default(),
+                    ));
                 }
                 _ => {} // 404 or connection error on primary -> fall through to fallback
             }
@@ -1762,16 +2089,18 @@ impl HttpClient {
                 let data = resp2.json::<MessagesHistoryResponse>().await?;
                 Ok(data.into_messages())
             } else if status2 == StatusCode::UNAUTHORIZED {
-                Err(HttpClientError::Unauthorized(resp2.text().await.unwrap_or_default()))
+                Err(HttpClientError::Unauthorized(
+                    resp2.text().await.unwrap_or_default(),
+                ))
             } else {
                 Err(HttpClientError::Api {
                     status: status2.as_u16(),
                     message: resp2.text().await.unwrap_or_default(),
                 })
             }
-        }).await
+        })
+        .await
     }
-
 
     /// Adds a contact (human friend or AI Bot) and creates/returns its 1:1 chat via `POST /api/v1/contacts/add`.
     pub async fn add_contact(
@@ -1779,7 +2108,8 @@ impl HttpClient {
         token: &str,
         payload: AddContactHttpRequest,
     ) -> Result<AddContactHttpResponse, HttpClientError> {
-        self.add_contact_with_avatar(token, payload, None, None).await
+        self.add_contact_with_avatar(token, payload, None, None)
+            .await
     }
 
     /// Adds a contact (human friend or AI Bot) with optional Grok dynamic avatar shape/color metadata.
@@ -1806,22 +2136,37 @@ impl HttpClient {
         let url = format!("{}/api/v1/contacts/add", self.base_url);
         let token_owned = token.to_string();
         let require_existing = !payload.is_bot;
-        let body = AddContactWithAvatarPayload { base: payload, avatar_shape, avatar_color, require_existing, };
+        let body = AddContactWithAvatarPayload {
+            base: payload,
+            avatar_shape,
+            avatar_color,
+            require_existing,
+        };
 
         self.run_on_tokio(async move {
-            let resp = client.post(&url).bearer_auth(&token_owned).json(&body).send().await?;
+            let resp = client
+                .post(&url)
+                .bearer_auth(&token_owned)
+                .json(&body)
+                .send()
+                .await?;
             let status = resp.status();
             if status.is_success() {
                 let data = resp.json::<AddContactHttpResponse>().await?;
                 Ok(data)
             } else if status == StatusCode::UNAUTHORIZED {
-                Err(HttpClientError::Unauthorized(resp.text().await.unwrap_or_default()))
+                Err(HttpClientError::Unauthorized(
+                    resp.text().await.unwrap_or_default(),
+                ))
             } else {
-                Err(HttpClientError::Api { status: status.as_u16(), message: resp.text().await.unwrap_or_default(), })
+                Err(HttpClientError::Api {
+                    status: status.as_u16(),
+                    message: resp.text().await.unwrap_or_default(),
+                })
             }
-        }).await
+        })
+        .await
     }
-
 
     /// Creates a new group chat via `POST /api/v1/chats/create` with an optional Lead Agent `lead_user_id`.
     pub async fn create_group_with_options_token(
@@ -1847,13 +2192,25 @@ impl HttpClient {
         };
 
         self.run_on_tokio(async move {
-            let resp = client.post(&url).bearer_auth(&token_owned).json(&payload).send().await?;
+            let resp = client
+                .post(&url)
+                .bearer_auth(&token_owned)
+                .json(&payload)
+                .send()
+                .await?;
             let status = resp.status();
             if status.is_success() {
                 let val: serde_json::Value = resp.json().await?;
-                let chat_id = val.get("chat_id").and_then(|v| v.as_u64())
-                    .or_else(|| val.get("id").and_then(|v| v.as_u64())).unwrap_or(0);
-                let title_str = val.get("title").and_then(|v| v.as_str()).unwrap_or(&payload.title).to_string();
+                let chat_id = val
+                    .get("chat_id")
+                    .and_then(|v| v.as_u64())
+                    .or_else(|| val.get("id").and_then(|v| v.as_u64()))
+                    .unwrap_or(0);
+                let title_str = val
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&payload.title)
+                    .to_string();
                 let chat_type = val.get("chat_type").and_then(|v| v.as_u64()).unwrap_or(1) as u8;
                 Ok(ChatSummary {
                     chat_id,
@@ -1867,13 +2224,18 @@ impl HttpClient {
                     updated_at: None,
                 })
             } else if status == StatusCode::UNAUTHORIZED {
-                Err(HttpClientError::Unauthorized(resp.text().await.unwrap_or_default()))
+                Err(HttpClientError::Unauthorized(
+                    resp.text().await.unwrap_or_default(),
+                ))
             } else {
-                Err(HttpClientError::Api { status: status.as_u16(), message: resp.text().await.unwrap_or_default(), })
+                Err(HttpClientError::Api {
+                    status: status.as_u16(),
+                    message: resp.text().await.unwrap_or_default(),
+                })
             }
-        }).await
+        })
+        .await
     }
-
 
     /// Creates an Alipay order for membership purchase via POST /api/alipay/create-order
     pub async fn create_alipay_order(
@@ -1888,17 +2250,28 @@ impl HttpClient {
         let body = serde_json::json!({ "plan": plan, "platform": platform, });
 
         self.run_on_tokio(async move {
-            let resp = client.post(&url).bearer_auth(&token_owned).json(&body).send().await?;
+            let resp = client
+                .post(&url)
+                .bearer_auth(&token_owned)
+                .json(&body)
+                .send()
+                .await?;
             let status = resp.status();
             if status.is_success() {
                 let data = resp.json::<CreateAlipayOrderResponse>().await?;
                 Ok(data)
             } else if status == StatusCode::UNAUTHORIZED {
-                Err(HttpClientError::Unauthorized(resp.text().await.unwrap_or_default()))
+                Err(HttpClientError::Unauthorized(
+                    resp.text().await.unwrap_or_default(),
+                ))
             } else {
-                Err(HttpClientError::Api { status: status.as_u16(), message: resp.text().await.unwrap_or_default(), })
+                Err(HttpClientError::Api {
+                    status: status.as_u16(),
+                    message: resp.text().await.unwrap_or_default(),
+                })
             }
-        }).await
+        })
+        .await
     }
 
     /// Queries the status of an Alipay order via GET /api/alipay/query-order
@@ -1908,7 +2281,10 @@ impl HttpClient {
         order_id: &str,
     ) -> Result<QueryAlipayOrderResponse, HttpClientError> {
         let client = self.client.clone();
-        let url = format!("{}/api/alipay/query-order?orderId={}", self.base_url, order_id);
+        let url = format!(
+            "{}/api/alipay/query-order?orderId={}",
+            self.base_url, order_id
+        );
         let token_owned = token.to_string();
 
         self.run_on_tokio(async move {
@@ -1918,38 +2294,64 @@ impl HttpClient {
                 let data = resp.json::<QueryAlipayOrderResponse>().await?;
                 Ok(data)
             } else if status == StatusCode::UNAUTHORIZED {
-                Err(HttpClientError::Unauthorized(resp.text().await.unwrap_or_default()))
+                Err(HttpClientError::Unauthorized(
+                    resp.text().await.unwrap_or_default(),
+                ))
             } else {
-                Err(HttpClientError::Api { status: status.as_u16(), message: resp.text().await.unwrap_or_default(), })
+                Err(HttpClientError::Api {
+                    status: status.as_u16(),
+                    message: resp.text().await.unwrap_or_default(),
+                })
             }
-        }).await
+        })
+        .await
     }
 
     /// Uses a membership redeem code via POST /api/admin/use-redeem-code
-    pub async fn use_redeem_code(&self, token: &str, code: &str) -> Result<UseRedeemCodeResponse, HttpClientError> {
+    pub async fn use_redeem_code(
+        &self,
+        token: &str,
+        code: &str,
+    ) -> Result<UseRedeemCodeResponse, HttpClientError> {
         let client = self.client.clone();
         let url = format!("{}/api/admin/use-redeem-code", self.base_url);
         let token_owned = token.to_string();
         let body = serde_json::json!({ "code": code });
 
         self.run_on_tokio(async move {
-            let resp = client.post(&url).bearer_auth(&token_owned).json(&body).send().await?;
+            let resp = client
+                .post(&url)
+                .bearer_auth(&token_owned)
+                .json(&body)
+                .send()
+                .await?;
             let status = resp.status();
             if status.is_success() {
                 let data = resp.json::<UseRedeemCodeResponse>().await?;
                 Ok(data)
             } else if status == StatusCode::CONFLICT {
-                Err(HttpClientError::Conflict(resp.text().await.unwrap_or_default()))
+                Err(HttpClientError::Conflict(
+                    resp.text().await.unwrap_or_default(),
+                ))
             } else if status == StatusCode::UNAUTHORIZED {
-                Err(HttpClientError::Unauthorized(resp.text().await.unwrap_or_default()))
+                Err(HttpClientError::Unauthorized(
+                    resp.text().await.unwrap_or_default(),
+                ))
             } else {
-                Err(HttpClientError::Api { status: status.as_u16(), message: resp.text().await.unwrap_or_default(), })
+                Err(HttpClientError::Api {
+                    status: status.as_u16(),
+                    message: resp.text().await.unwrap_or_default(),
+                })
             }
-        }).await
+        })
+        .await
     }
 
     /// Checks active membership status via GET /api/alipay/check-membership
-    pub async fn check_membership(&self, token: &str) -> Result<CheckMembershipResponse, HttpClientError> {
+    pub async fn check_membership(
+        &self,
+        token: &str,
+    ) -> Result<CheckMembershipResponse, HttpClientError> {
         let client = self.client.clone();
         let url = format!("{}/api/alipay/check-membership", self.base_url);
         let token_owned = token.to_string();
@@ -1961,11 +2363,17 @@ impl HttpClient {
                 let data = resp.json::<CheckMembershipResponse>().await?;
                 Ok(data)
             } else if status == StatusCode::UNAUTHORIZED {
-                Err(HttpClientError::Unauthorized(resp.text().await.unwrap_or_default()))
+                Err(HttpClientError::Unauthorized(
+                    resp.text().await.unwrap_or_default(),
+                ))
             } else {
-                Err(HttpClientError::Api { status: status.as_u16(), message: resp.text().await.unwrap_or_default(), })
+                Err(HttpClientError::Api {
+                    status: status.as_u16(),
+                    message: resp.text().await.unwrap_or_default(),
+                })
             }
-        }).await
+        })
+        .await
     }
 
     /// Returns streaming media URL
@@ -1978,7 +2386,13 @@ impl HttpClient {
         token: &str,
         req: &gpui_telegram_proto::contracts::ChunkedUploadInitRequest,
     ) -> Result<gpui_telegram_proto::contracts::MediaUploadInitResponse, HttpClientError> {
-        self.request_json(reqwest::Method::POST, "/api/v1/media/upload/init", Some(token), Some(req),).await
+        self.request_json(
+            reqwest::Method::POST,
+            "/api/v1/media/upload/init",
+            Some(token),
+            Some(req),
+        )
+        .await
     }
 
     pub async fn upload_chunk_part(
@@ -1989,17 +2403,26 @@ impl HttpClient {
         bytes: Vec<u8>,
     ) -> Result<(), HttpClientError> {
         let client = self.client.clone();
-        let url = format!("{}/api/v1/media/upload/{}/part/{}", self.base_url, upload_id, part_index);
+        let url = format!(
+            "{}/api/v1/media/upload/{}/part/{}",
+            self.base_url, upload_id, part_index
+        );
         let token_owned = token.to_string();
         self.run_on_tokio(async move {
-            let resp = client.put(&url).bearer_auth(&token_owned).body(bytes).send().await?;
+            let resp = client
+                .put(&url)
+                .bearer_auth(&token_owned)
+                .body(bytes)
+                .send()
+                .await?;
             let status = resp.status();
             if !status.is_success() {
                 let text = resp.text().await.unwrap_or_default();
                 return Err(crate::net::http_helpers::extract_api_error(status, &text));
             }
             Ok(())
-        }).await
+        })
+        .await
     }
 
     pub async fn get_chunked_upload_status(
@@ -2008,7 +2431,8 @@ impl HttpClient {
         upload_id: &str,
     ) -> Result<gpui_telegram_proto::contracts::ChunkedUploadStatusResponse, HttpClientError> {
         let path = format!("/api/v1/media/upload/{}/status", upload_id);
-        self.request_json(reqwest::Method::GET, &path, Some(token), None::<&()>).await
+        self.request_json(reqwest::Method::GET, &path, Some(token), None::<&()>)
+            .await
     }
 
     pub async fn complete_chunked_upload(
@@ -2021,15 +2445,27 @@ impl HttpClient {
     ) -> Result<gpui_telegram_proto::contracts::MediaUploadCompleteResponse, HttpClientError> {
         let path = format!("/api/v1/media/upload/{}/complete", upload_id);
         let mut body = serde_json::Map::new();
-        if let Some(f) = filename { body.insert("filename".into(), serde_json::Value::String(f.to_string())); }
-        if let Some(m) = mime_type { body.insert("mime_type".into(), serde_json::Value::String(m.to_string())); }
-        if let Some(cid) = chat_id { body.insert("chat_id".into(), serde_json::Value::Number(cid.into())); }
+        if let Some(f) = filename {
+            body.insert("filename".into(), serde_json::Value::String(f.to_string()));
+        }
+        if let Some(m) = mime_type {
+            body.insert("mime_type".into(), serde_json::Value::String(m.to_string()));
+        }
+        if let Some(cid) = chat_id {
+            body.insert("chat_id".into(), serde_json::Value::Number(cid.into()));
+        }
         let val = serde_json::Value::Object(body);
-        self.request_json(reqwest::Method::POST, &path, Some(token), Some(&val)).await
+        self.request_json(reqwest::Method::POST, &path, Some(token), Some(&val))
+            .await
     }
 
     /// Uploads media binary chunks to CAS storage
-    pub async fn upload_media(&self, token: &str, filename: &str, data: &[u8]) -> Result<String, HttpClientError> {
+    pub async fn upload_media(
+        &self,
+        token: &str,
+        filename: &str,
+        data: &[u8],
+    ) -> Result<String, HttpClientError> {
         let client = self.client.clone();
         let base = self.base_url.clone();
         let token_owned = token.to_string();
@@ -2038,8 +2474,14 @@ impl HttpClient {
 
         self.run_on_tokio(async move {
             let init_url = format!("{}/api/v1/media/upload/init", base);
-            let init_body = serde_json::json!({ "size_bytes": data_vec.len(), "filename": filename_owned, });
-            let init_resp = client.post(&init_url).bearer_auth(&token_owned).json(&init_body).send().await?;
+            let init_body =
+                serde_json::json!({ "size_bytes": data_vec.len(), "filename": filename_owned, });
+            let init_resp = client
+                .post(&init_url)
+                .bearer_auth(&token_owned)
+                .json(&init_body)
+                .send()
+                .await?;
             if !init_resp.status().is_success() {
                 return Err(HttpClientError::Api {
                     status: init_resp.status().as_u16(),
@@ -2047,19 +2489,32 @@ impl HttpClient {
                 });
             }
             let init_data: serde_json::Value = init_resp.json().await?;
-            let upload_id = init_data["upload_id"].as_str().ok_or_else(|| HttpClientError::Api {
+            let upload_id = init_data["upload_id"]
+                .as_str()
+                .ok_or_else(|| HttpClientError::Api {
                     status: 500,
                     message: "missing upload_id in response".into(),
-                })?.to_string();
-            let chunk_size = init_data["chunk_size"].as_u64().unwrap_or(data_vec.len() as u64) as usize;
+                })?
+                .to_string();
+            let chunk_size = init_data["chunk_size"]
+                .as_u64()
+                .unwrap_or(data_vec.len() as u64) as usize;
 
             let mut part_index = 0;
             let mut offset = 0;
             while offset < data_vec.len() {
                 let end = (offset + chunk_size).min(data_vec.len());
                 let chunk = data_vec[offset..end].to_vec();
-                let part_url = format!("{}/api/v1/media/upload/{}/part/{}", base, upload_id, part_index);
-                let part_resp = client.put(&part_url).bearer_auth(&token_owned).body(chunk).send().await?;
+                let part_url = format!(
+                    "{}/api/v1/media/upload/{}/part/{}",
+                    base, upload_id, part_index
+                );
+                let part_resp = client
+                    .put(&part_url)
+                    .bearer_auth(&token_owned)
+                    .body(chunk)
+                    .send()
+                    .await?;
                 if !part_resp.status().is_success() {
                     return Err(HttpClientError::Api {
                         status: part_resp.status().as_u16(),
@@ -2071,7 +2526,11 @@ impl HttpClient {
             }
 
             let comp_url = format!("{}/api/v1/media/upload/{}/complete", base, upload_id);
-            let comp_resp = client.post(&comp_url).bearer_auth(&token_owned).send().await?;
+            let comp_resp = client
+                .post(&comp_url)
+                .bearer_auth(&token_owned)
+                .send()
+                .await?;
             if !comp_resp.status().is_success() {
                 return Err(HttpClientError::Api {
                     status: comp_resp.status().as_u16(),
@@ -2079,14 +2538,22 @@ impl HttpClient {
                 });
             }
             let comp_data: serde_json::Value = comp_resp.json().await?;
-            let file_id = comp_data["file_id"].as_str().or_else(|| comp_data["sha256"].as_str()).unwrap_or_default()
+            let file_id = comp_data["file_id"]
+                .as_str()
+                .or_else(|| comp_data["sha256"].as_str())
+                .unwrap_or_default()
                 .to_string();
             Ok(file_id)
-        }).await
+        })
+        .await
     }
 
     /// Downloads media binary bytes from CAS storage
-    pub async fn download_media(&self, token: &str, file_id: &str) -> Result<Vec<u8>, HttpClientError> {
+    pub async fn download_media(
+        &self,
+        token: &str,
+        file_id: &str,
+    ) -> Result<Vec<u8>, HttpClientError> {
         let client = self.client.clone();
         let url = format!("{}/api/v1/media/stream/{}", self.base_url, file_id);
         let token_owned = token.to_string();
@@ -2098,15 +2565,25 @@ impl HttpClient {
                 let bytes = resp.bytes().await?;
                 Ok(bytes.to_vec())
             } else if status == StatusCode::UNAUTHORIZED {
-                Err(HttpClientError::Unauthorized(resp.text().await.unwrap_or_default()))
+                Err(HttpClientError::Unauthorized(
+                    resp.text().await.unwrap_or_default(),
+                ))
             } else {
-                Err(HttpClientError::Api { status: status.as_u16(), message: resp.text().await.unwrap_or_default(), })
+                Err(HttpClientError::Api {
+                    status: status.as_u16(),
+                    message: resp.text().await.unwrap_or_default(),
+                })
             }
-        }).await
+        })
+        .await
     }
 
     /// Gets chat details via GET /api/v1/chats/{chat_id}
-    pub async fn get_chat(&self, token: &str, chat_id: i64) -> Result<ChatDetails, HttpClientError> {
+    pub async fn get_chat(
+        &self,
+        token: &str,
+        chat_id: i64,
+    ) -> Result<ChatDetails, HttpClientError> {
         let client = self.client.clone();
         let url = format!("{}/api/v1/chats/{}", self.base_url, chat_id);
         let token_owned = token.to_string();
@@ -2118,11 +2595,17 @@ impl HttpClient {
                 let data = resp.json::<ChatDetails>().await?;
                 Ok(data)
             } else if status == StatusCode::UNAUTHORIZED {
-                Err(HttpClientError::Unauthorized(resp.text().await.unwrap_or_default()))
+                Err(HttpClientError::Unauthorized(
+                    resp.text().await.unwrap_or_default(),
+                ))
             } else {
-                Err(HttpClientError::Api { status: status.as_u16(), message: resp.text().await.unwrap_or_default(), })
+                Err(HttpClientError::Api {
+                    status: status.as_u16(),
+                    message: resp.text().await.unwrap_or_default(),
+                })
             }
-        }).await
+        })
+        .await
     }
 
     /// Updates chat information via PUT /api/v1/chats/{chat_id}
@@ -2137,26 +2620,48 @@ impl HttpClient {
         let url = format!("{}/api/v1/chats/{}", self.base_url, chat_id);
         let token_owned = token.to_string();
         let mut body = serde_json::Map::new();
-        if let Some(t) = title { body.insert("title".to_string(), serde_json::Value::String(t.to_string())); }
-        if let Some(a) = about { body.insert("about".to_string(), serde_json::Value::String(a.to_string())); }
+        if let Some(t) = title {
+            body.insert(
+                "title".to_string(),
+                serde_json::Value::String(t.to_string()),
+            );
+        }
+        if let Some(a) = about {
+            body.insert(
+                "about".to_string(),
+                serde_json::Value::String(a.to_string()),
+            );
+        }
 
         self.run_on_tokio(async move {
-            let resp = client.put(&url).bearer_auth(&token_owned).json(&body).send().await?;
+            let resp = client
+                .put(&url)
+                .bearer_auth(&token_owned)
+                .json(&body)
+                .send()
+                .await?;
             if resp.status().is_success() {
                 Ok(true)
             } else if resp.status() == StatusCode::UNAUTHORIZED {
-                Err(HttpClientError::Unauthorized(resp.text().await.unwrap_or_default()))
+                Err(HttpClientError::Unauthorized(
+                    resp.text().await.unwrap_or_default(),
+                ))
             } else {
                 Err(HttpClientError::Api {
                     status: resp.status().as_u16(),
                     message: resp.text().await.unwrap_or_default(),
                 })
             }
-        }).await
+        })
+        .await
     }
 
     /// Lists chat members via GET /api/v1/chats/{chat_id}/members
-    pub async fn get_chat_members(&self, token: &str, chat_id: i64) -> Result<Vec<ChatMemberItem>, HttpClientError> {
+    pub async fn get_chat_members(
+        &self,
+        token: &str,
+        chat_id: i64,
+    ) -> Result<Vec<ChatMemberItem>, HttpClientError> {
         let client = self.client.clone();
         let url = format!("{}/api/v1/chats/{}/members", self.base_url, chat_id);
         let token_owned = token.to_string();
@@ -2166,14 +2671,21 @@ impl HttpClient {
             let status = resp.status();
             if status.is_success() {
                 let v: serde_json::Value = resp.json().await?;
-                let members: Vec<ChatMemberItem> = serde_json::from_value(v["members"].clone()).unwrap_or_default();
+                let members: Vec<ChatMemberItem> =
+                    serde_json::from_value(v["members"].clone()).unwrap_or_default();
                 Ok(members)
             } else if status == StatusCode::UNAUTHORIZED {
-                Err(HttpClientError::Unauthorized(resp.text().await.unwrap_or_default()))
+                Err(HttpClientError::Unauthorized(
+                    resp.text().await.unwrap_or_default(),
+                ))
             } else {
-                Err(HttpClientError::Api { status: status.as_u16(), message: resp.text().await.unwrap_or_default(), })
+                Err(HttpClientError::Api {
+                    status: status.as_u16(),
+                    message: resp.text().await.unwrap_or_default(),
+                })
             }
-        }).await
+        })
+        .await
     }
 
     /// Adds members to a chat via POST /api/v1/chats/{chat_id}/members
@@ -2189,18 +2701,26 @@ impl HttpClient {
         let body = serde_json::json!({ "user_ids": user_ids });
 
         self.run_on_tokio(async move {
-            let resp = client.post(&url).bearer_auth(&token_owned).json(&body).send().await?;
+            let resp = client
+                .post(&url)
+                .bearer_auth(&token_owned)
+                .json(&body)
+                .send()
+                .await?;
             if resp.status().is_success() {
                 Ok(true)
             } else if resp.status() == StatusCode::UNAUTHORIZED {
-                Err(HttpClientError::Unauthorized(resp.text().await.unwrap_or_default()))
+                Err(HttpClientError::Unauthorized(
+                    resp.text().await.unwrap_or_default(),
+                ))
             } else {
                 Err(HttpClientError::Api {
                     status: resp.status().as_u16(),
                     message: resp.text().await.unwrap_or_default(),
                 })
             }
-        }).await
+        })
+        .await
     }
 
     /// Updates chat member role and permissions via PUT /api/v1/chats/{chat_id}/members/{user_id}
@@ -2214,31 +2734,54 @@ impl HttpClient {
         admin_rights: Option<u64>,
     ) -> Result<bool, HttpClientError> {
         let client = self.client.clone();
-        let url = format!("{}/api/v1/chats/{}/members/{}", self.base_url, chat_id, user_id);
+        let url = format!(
+            "{}/api/v1/chats/{}/members/{}",
+            self.base_url, chat_id, user_id
+        );
         let token_owned = token.to_string();
         let mut body = serde_json::json!({ "role": role });
-        if let Some(t) = admin_title { body["admin_title"] = serde_json::Value::String(t.to_string()); }
-        if let Some(r) = admin_rights { body["admin_rights"] = serde_json::Value::Number(r.into()); }
+        if let Some(t) = admin_title {
+            body["admin_title"] = serde_json::Value::String(t.to_string());
+        }
+        if let Some(r) = admin_rights {
+            body["admin_rights"] = serde_json::Value::Number(r.into());
+        }
 
         self.run_on_tokio(async move {
-            let resp = client.put(&url).bearer_auth(&token_owned).json(&body).send().await?;
+            let resp = client
+                .put(&url)
+                .bearer_auth(&token_owned)
+                .json(&body)
+                .send()
+                .await?;
             if resp.status().is_success() {
                 Ok(true)
             } else if resp.status() == StatusCode::UNAUTHORIZED {
-                Err(HttpClientError::Unauthorized(resp.text().await.unwrap_or_default()))
+                Err(HttpClientError::Unauthorized(
+                    resp.text().await.unwrap_or_default(),
+                ))
             } else {
                 Err(HttpClientError::Api {
                     status: resp.status().as_u16(),
                     message: resp.text().await.unwrap_or_default(),
                 })
             }
-        }).await
+        })
+        .await
     }
 
     /// Removes a member from chat via DELETE /api/v1/chats/{chat_id}/members/{user_id}
-    pub async fn remove_chat_member(&self, token: &str, chat_id: i64, user_id: u64) -> Result<bool, HttpClientError> {
+    pub async fn remove_chat_member(
+        &self,
+        token: &str,
+        chat_id: i64,
+        user_id: u64,
+    ) -> Result<bool, HttpClientError> {
         let client = self.client.clone();
-        let url = format!("{}/api/v1/chats/{}/members/{}", self.base_url, chat_id, user_id);
+        let url = format!(
+            "{}/api/v1/chats/{}/members/{}",
+            self.base_url, chat_id, user_id
+        );
         let token_owned = token.to_string();
 
         self.run_on_tokio(async move {
@@ -2246,18 +2789,25 @@ impl HttpClient {
             if resp.status().is_success() {
                 Ok(true)
             } else if resp.status() == StatusCode::UNAUTHORIZED {
-                Err(HttpClientError::Unauthorized(resp.text().await.unwrap_or_default()))
+                Err(HttpClientError::Unauthorized(
+                    resp.text().await.unwrap_or_default(),
+                ))
             } else {
                 Err(HttpClientError::Api {
                     status: resp.status().as_u16(),
                     message: resp.text().await.unwrap_or_default(),
                 })
             }
-        }).await
+        })
+        .await
     }
 
     /// Lists forum topics for a forum chat via GET /api/v1/chats/{chat_id}/topics
-    pub async fn list_forum_topics(&self, token: &str, chat_id: i64) -> Result<Vec<ForumTopicItem>, HttpClientError> {
+    pub async fn list_forum_topics(
+        &self,
+        token: &str,
+        chat_id: i64,
+    ) -> Result<Vec<ForumTopicItem>, HttpClientError> {
         let client = self.client.clone();
         let url = format!("{}/api/v1/chats/{}/topics", self.base_url, chat_id);
         let token_owned = token.to_string();
@@ -2267,14 +2817,21 @@ impl HttpClient {
             let status = resp.status();
             if status.is_success() {
                 let v: serde_json::Value = resp.json().await?;
-                let topics: Vec<ForumTopicItem> = serde_json::from_value(v["topics"].clone()).unwrap_or_default();
+                let topics: Vec<ForumTopicItem> =
+                    serde_json::from_value(v["topics"].clone()).unwrap_or_default();
                 Ok(topics)
             } else if status == StatusCode::UNAUTHORIZED {
-                Err(HttpClientError::Unauthorized(resp.text().await.unwrap_or_default()))
+                Err(HttpClientError::Unauthorized(
+                    resp.text().await.unwrap_or_default(),
+                ))
             } else {
-                Err(HttpClientError::Api { status: status.as_u16(), message: resp.text().await.unwrap_or_default(), })
+                Err(HttpClientError::Api {
+                    status: status.as_u16(),
+                    message: resp.text().await.unwrap_or_default(),
+                })
             }
-        }).await
+        })
+        .await
     }
 
     /// Creates a forum topic via POST /api/v1/chats/{chat_id}/topics
@@ -2296,17 +2853,28 @@ impl HttpClient {
         });
 
         self.run_on_tokio(async move {
-            let resp = client.post(&url).bearer_auth(&token_owned).json(&body).send().await?;
+            let resp = client
+                .post(&url)
+                .bearer_auth(&token_owned)
+                .json(&body)
+                .send()
+                .await?;
             let status = resp.status();
             if status == StatusCode::CREATED || status == StatusCode::OK {
                 let data = resp.json::<ForumTopicItem>().await?;
                 Ok(data)
             } else if status == StatusCode::UNAUTHORIZED {
-                Err(HttpClientError::Unauthorized(resp.text().await.unwrap_or_default()))
+                Err(HttpClientError::Unauthorized(
+                    resp.text().await.unwrap_or_default(),
+                ))
             } else {
-                Err(HttpClientError::Api { status: status.as_u16(), message: resp.text().await.unwrap_or_default(), })
+                Err(HttpClientError::Api {
+                    status: status.as_u16(),
+                    message: resp.text().await.unwrap_or_default(),
+                })
             }
-        }).await
+        })
+        .await
     }
 
     /// Updates a forum topic via PUT /api/v1/chats/{chat_id}/topics/{topic_id}
@@ -2320,26 +2888,46 @@ impl HttpClient {
         is_closed: Option<bool>,
     ) -> Result<bool, HttpClientError> {
         let client = self.client.clone();
-        let url = format!("{}/api/v1/chats/{}/topics/{}", self.base_url, chat_id, topic_id);
+        let url = format!(
+            "{}/api/v1/chats/{}/topics/{}",
+            self.base_url, chat_id, topic_id
+        );
         let token_owned = token.to_string();
         let mut body = serde_json::Map::new();
-        if let Some(t) = title { body.insert("title".to_string(), serde_json::Value::String(t.to_string())); }
-        if let Some(p) = is_pinned { body.insert("is_pinned".to_string(), serde_json::Value::Bool(p)); }
-        if let Some(c) = is_closed { body.insert("is_closed".to_string(), serde_json::Value::Bool(c)); }
+        if let Some(t) = title {
+            body.insert(
+                "title".to_string(),
+                serde_json::Value::String(t.to_string()),
+            );
+        }
+        if let Some(p) = is_pinned {
+            body.insert("is_pinned".to_string(), serde_json::Value::Bool(p));
+        }
+        if let Some(c) = is_closed {
+            body.insert("is_closed".to_string(), serde_json::Value::Bool(c));
+        }
 
         self.run_on_tokio(async move {
-            let resp = client.put(&url).bearer_auth(&token_owned).json(&body).send().await?;
+            let resp = client
+                .put(&url)
+                .bearer_auth(&token_owned)
+                .json(&body)
+                .send()
+                .await?;
             if resp.status().is_success() {
                 Ok(true)
             } else if resp.status() == StatusCode::UNAUTHORIZED {
-                Err(HttpClientError::Unauthorized(resp.text().await.unwrap_or_default()))
+                Err(HttpClientError::Unauthorized(
+                    resp.text().await.unwrap_or_default(),
+                ))
             } else {
                 Err(HttpClientError::Api {
                     status: resp.status().as_u16(),
                     message: resp.text().await.unwrap_or_default(),
                 })
             }
-        }).await
+        })
+        .await
     }
 
     /// Deletes a forum topic via DELETE /api/v1/chats/{chat_id}/topics/{topic_id}
@@ -2350,7 +2938,10 @@ impl HttpClient {
         topic_id: i64,
     ) -> Result<bool, HttpClientError> {
         let client = self.client.clone();
-        let url = format!("{}/api/v1/chats/{}/topics/{}", self.base_url, chat_id, topic_id);
+        let url = format!(
+            "{}/api/v1/chats/{}/topics/{}",
+            self.base_url, chat_id, topic_id
+        );
         let token_owned = token.to_string();
 
         self.run_on_tokio(async move {
@@ -2358,36 +2949,50 @@ impl HttpClient {
             if resp.status().is_success() {
                 Ok(true)
             } else if resp.status() == StatusCode::UNAUTHORIZED {
-                Err(HttpClientError::Unauthorized(resp.text().await.unwrap_or_default()))
+                Err(HttpClientError::Unauthorized(
+                    resp.text().await.unwrap_or_default(),
+                ))
             } else {
                 Err(HttpClientError::Api {
                     status: resp.status().as_u16(),
                     message: resp.text().await.unwrap_or_default(),
                 })
             }
-        }).await
+        })
+        .await
     }
 
     /// Updates current user profile via PUT /api/v1/auth/profile
-    pub async fn update_profile(&self, token: &str, req: &UpdateProfileRequest) -> Result<bool, HttpClientError> {
+    pub async fn update_profile(
+        &self,
+        token: &str,
+        req: &UpdateProfileRequest,
+    ) -> Result<bool, HttpClientError> {
         let client = self.client.clone();
         let url = format!("{}/api/v1/auth/profile", self.base_url);
         let token_owned = token.to_string();
         let req_owned = req.clone();
 
         self.run_on_tokio(async move {
-            let resp = client.put(&url).bearer_auth(&token_owned).json(&req_owned).send().await?;
+            let resp = client
+                .put(&url)
+                .bearer_auth(&token_owned)
+                .json(&req_owned)
+                .send()
+                .await?;
             if resp.status().is_success() {
                 Ok(true)
             } else if resp.status() == StatusCode::UNAUTHORIZED {
-                Err(HttpClientError::Unauthorized(resp.text().await.unwrap_or_default()))
+                Err(HttpClientError::Unauthorized(
+                    resp.text().await.unwrap_or_default(),
+                ))
             } else {
                 Err(HttpClientError::Api {
                     status: resp.status().as_u16(),
                     message: resp.text().await.unwrap_or_default(),
                 })
             }
-        }).await
+        })
+        .await
     }
 }
-

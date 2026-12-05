@@ -121,7 +121,11 @@ impl Render for InfoProfileTabStoriesProfileTabsAdapters {
                             .text_sm()
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(0x222222))
-                            .child(if self.is_archive { "Archived Stories" } else { "Active Stories" })
+                            .child(if self.is_archive {
+                                "Archived Stories"
+                            } else {
+                                "Active Stories"
+                            }),
                     )
                     .child(
                         div()
@@ -131,71 +135,69 @@ impl Render for InfoProfileTabStoriesProfileTabsAdapters {
                             .bg(rgb(0xF0F2F5))
                             .text_xs()
                             .text_color(rgb(0x2AABEE))
-                            .child(format!("{} stories", self.stories_count))
-                    )
+                            .child(format!("{} stories", self.stories_count)),
+                    ),
             )
-            .child(
-                if is_empty {
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .h(px(150.0))
-                        .text_sm()
-                        .text_color(rgb(0x707579))
-                        .child("No stories available")
-                } else {
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(12.0))
-                        .children(self.groups.iter().map(|group| {
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(0x707579))
-                                        .child(group.date_label.clone())
-                                )
-                                .child(
+            .child(if is_empty {
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .h(px(150.0))
+                    .text_sm()
+                    .text_color(rgb(0x707579))
+                    .child("No stories available")
+            } else {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .children(self.groups.iter().map(|group| {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0x707579))
+                                    .child(group.date_label.clone()),
+                            )
+                            .child(div().flex().flex_row().gap(px(8.0)).children(
+                                group.stories.iter().map(|story| {
                                     div()
                                         .flex()
-                                        .flex_row()
-                                        .gap(px(8.0))
-                                        .children(group.stories.iter().map(|story| {
+                                        .flex_col()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(
                                             div()
+                                                .size(px(64.0))
+                                                .rounded_full()
+                                                .border_2()
+                                                .border_color(if story.is_viewed {
+                                                    rgb(0xCCCCCC)
+                                                } else {
+                                                    rgb(0x2AABEE)
+                                                })
+                                                .bg(rgb(0xEEF2F5))
                                                 .flex()
-                                                .flex_col()
                                                 .items_center()
-                                                .gap(px(4.0))
-                                                .child(
-                                                    div()
-                                                        .size(px(64.0))
-                                                        .rounded_full()
-                                                        .border_2()
-                                                        .border_color(if story.is_viewed { rgb(0xCCCCCC) } else { rgb(0x2AABEE) })
-                                                        .bg(rgb(0xEEF2F5))
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .text_xs()
-                                                        .text_color(rgb(0x555555))
-                                                        .child("Story")
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(rgb(0x707579))
-                                                        .child(format!("👁 {}", story.views_count))
-                                                )
-                                        }))
-                                )
-                        }))
-                }
-            )
+                                                .justify_center()
+                                                .text_xs()
+                                                .text_color(rgb(0x555555))
+                                                .child("Story"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(0x707579))
+                                                .child(format!("👁 {}", story.views_count)),
+                                        )
+                                }),
+                            ))
+                    }))
+            })
     }
 }

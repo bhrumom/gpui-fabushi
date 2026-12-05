@@ -57,20 +57,34 @@ impl MiniAppWebMcpBroker {
     fn key(user_id: i64, bot_username: &str, short_name: &str) -> TakeoverKey {
         (
             user_id,
-            bot_username.trim().trim_start_matches('@').to_ascii_lowercase(),
+            bot_username
+                .trim()
+                .trim_start_matches('@')
+                .to_ascii_lowercase(),
             short_name.trim().to_ascii_lowercase(),
         )
     }
 
     /// Returns whether the user currently has at least one connected WebSocket client.
     pub fn has_connected_client(&self, user_id: UserId) -> bool {
-        self.gateway_hub.upgrade().is_some_and(|hub| hub.has_connected_user(user_id))
+        self.gateway_hub
+            .upgrade()
+            .is_some_and(|hub| hub.has_connected_user(user_id))
     }
 
     /// Current control mode for `(user_id, bot_username, short_name)`.
-    pub fn current_mode(&self, user_id: i64, bot_username: &str, short_name: &str) -> MiniAppControlMode {
+    pub fn current_mode(
+        &self,
+        user_id: i64,
+        bot_username: &str,
+        short_name: &str,
+    ) -> MiniAppControlMode {
         let key = Self::key(user_id, bot_username, short_name);
-        self.takeovers.read().get(&key).map(|entry| entry.mode).unwrap_or(MiniAppControlMode::Idle)
+        self.takeovers
+            .read()
+            .get(&key)
+            .map(|entry| entry.mode)
+            .unwrap_or(MiniAppControlMode::Idle)
     }
 
     /// Broadcasts `UpdateEvent::MiniAppControlStatus` to all active sessions of `user_id`.
@@ -94,9 +108,15 @@ impl MiniAppWebMcpBroker {
             let mut map = self.takeovers.write();
             let entry = map.entry(key).or_default();
             entry.mode = mode;
-            if chat_id.0 > 0 { entry.chat_id = chat_id.0; }
-            if bot_user_id.0 > 0 { entry.bot_user_id = bot_user_id.0 as i64; }
-            if !app_title.trim().is_empty() { entry.app_title = app_title.trim().to_string(); }
+            if chat_id.0 > 0 {
+                entry.chat_id = chat_id.0;
+            }
+            if bot_user_id.0 > 0 {
+                entry.bot_user_id = bot_user_id.0 as i64;
+            }
+            if !app_title.trim().is_empty() {
+                entry.app_title = app_title.trim().to_string();
+            }
         }
 
         if let Some(hub) = self.gateway_hub.upgrade() {
@@ -168,7 +188,10 @@ impl MiniAppWebMcpBroker {
         let rx_opt = {
             let mut map = self.takeovers.write();
             if let Some(entry) = map.get_mut(&key) {
-                if matches!(entry.mode, MiniAppControlMode::UserTakeover | MiniAppControlMode::WaitingForTakeover) {
+                if matches!(
+                    entry.mode,
+                    MiniAppControlMode::UserTakeover | MiniAppControlMode::WaitingForTakeover
+                ) {
                     let (tx, rx) = oneshot::channel();
                     entry.waiters.push(tx);
                     Some(rx)
@@ -180,7 +203,9 @@ impl MiniAppWebMcpBroker {
             }
         };
 
-        let Some(rx) = rx_opt else { return Ok(None); };
+        let Some(rx) = rx_opt else {
+            return Ok(None);
+        };
 
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(evt)) => Ok(Some(evt)),
@@ -201,25 +226,39 @@ impl MiniAppWebMcpBroker {
         mut cmd: MiniAppWebMcpCommand,
         timeout: Duration,
     ) -> Result<Option<MiniAppWebMcpResponse>, String> {
-        let _ = self.wait_if_user_taking_over(
+        let _ = self
+            .wait_if_user_taking_over(
                 user_id.0 as i64,
                 &cmd.bot_username,
                 &cmd.short_name,
                 timeout.max(Duration::from_secs(60)),
-            ).await?;
+            )
+            .await?;
 
-        let Some(hub) = self.gateway_hub.upgrade() else { return Ok(None); };
-        if !hub.has_connected_user(user_id) { return Ok(None); }
+        let Some(hub) = self.gateway_hub.upgrade() else {
+            return Ok(None);
+        };
+        if !hub.has_connected_user(user_id) {
+            return Ok(None);
+        }
 
-        if cmd.request_id.trim().is_empty() { cmd.request_id = uuid::Uuid::new_v4().to_string(); }
+        if cmd.request_id.trim().is_empty() {
+            cmd.request_id = uuid::Uuid::new_v4().to_string();
+        }
         cmd.bot_username = cmd.bot_username.trim().trim_start_matches('@').to_string();
         cmd.short_name = cmd.short_name.trim().to_string();
 
-        let status_text = cmd.status_message.clone().filter(|s| !s.trim().is_empty())
+        let status_text = cmd
+            .status_message
+            .clone()
+            .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| match cmd.operation.as_str() {
                 "discover" => "正在读取小程序 WebMCP 工具清单...".to_string(),
                 "get_state" => "正在读取小程序当前界面状态...".to_string(),
-                "call_tool" => format!("AI 正在操控小程序: {}", cmd.tool_name.as_deref().unwrap_or("tool")),
+                "call_tool" => format!(
+                    "AI 正在操控小程序: {}",
+                    cmd.tool_name.as_deref().unwrap_or("tool")
+                ),
                 _ => "AI 正在与小程序交互...".to_string(),
             });
 
@@ -237,9 +276,18 @@ impl MiniAppWebMcpBroker {
 
         let request_id = cmd.request_id.clone();
         let (tx, rx) = oneshot::channel();
-        self.pending_rpcs.write().insert(request_id.clone(), PendingRpc { sender_user_id: user_id.0 as i64, tx, });
+        self.pending_rpcs.write().insert(
+            request_id.clone(),
+            PendingRpc {
+                sender_user_id: user_id.0 as i64,
+                tx,
+            },
+        );
 
-        hub.broadcast_to_user(user_id, WsServerFrame::Update(UpdateEvent::MiniAppWebMcpCommand(cmd)),);
+        hub.broadcast_to_user(
+            user_id,
+            WsServerFrame::Update(UpdateEvent::MiniAppWebMcpCommand(cmd)),
+        );
 
         let wait_res = tokio::time::timeout(timeout, rx).await;
         self.pending_rpcs.write().remove(&request_id);
@@ -274,17 +322,28 @@ impl MiniAppWebMcpBroker {
             let mut map = self.takeovers.write();
             let entry = map.entry(key).or_default();
             entry.mode = MiniAppControlMode::WaitingForTakeover;
-            if chat_id.0 > 0 { entry.chat_id = chat_id.0; }
-            if bot_user_id.0 > 0 { entry.bot_user_id = bot_user_id.0 as i64; }
-            if !app_title.trim().is_empty() { entry.app_title = app_title.trim().to_string(); }
+            if chat_id.0 > 0 {
+                entry.chat_id = chat_id.0;
+            }
+            if bot_user_id.0 > 0 {
+                entry.bot_user_id = bot_user_id.0 as i64;
+            }
+            if !app_title.trim().is_empty() {
+                entry.app_title = app_title.trim().to_string();
+            }
             let (tx, rx) = oneshot::channel();
             entry.waiters.push(tx);
             rx
         };
 
-        let Some(hub) = self.gateway_hub.upgrade() else { return Err("GatewayHub unavailable".to_string()); };
+        let Some(hub) = self.gateway_hub.upgrade() else {
+            return Err("GatewayHub unavailable".to_string());
+        };
         if !hub.has_connected_user(user_id) {
-            return Err("No connected client session is available for interactive human takeover.".to_string(),);
+            return Err(
+                "No connected client session is available for interactive human takeover."
+                    .to_string(),
+            );
         }
 
         let cmd = MiniAppWebMcpCommand {
@@ -312,7 +371,10 @@ impl MiniAppWebMcpBroker {
             None,
         );
 
-        hub.broadcast_to_user(user_id, WsServerFrame::Update(UpdateEvent::MiniAppWebMcpCommand(cmd)),);
+        hub.broadcast_to_user(
+            user_id,
+            WsServerFrame::Update(UpdateEvent::MiniAppWebMcpCommand(cmd)),
+        );
 
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(evt)) => Ok(evt),
@@ -330,7 +392,10 @@ impl MiniAppWebMcpBroker {
                     "接管等待超时",
                     None,
                 );
-                Err(format!("Timed out after {}s waiting for user takeover completion", timeout.as_secs()))
+                Err(format!(
+                    "Timed out after {}s waiting for user takeover completion",
+                    timeout.as_secs()
+                ))
             }
         }
     }
@@ -378,20 +443,43 @@ impl MiniAppWebMcpBroker {
             let mut map = self.takeovers.write();
             let entry = map.entry(key).or_default();
             entry.mode = evt.mode;
-            if evt.chat_id > 0 { entry.chat_id = evt.chat_id; }
-            if evt.bot_user_id > 0 { entry.bot_user_id = evt.bot_user_id; }
-            let finished = matches!(evt.mode, MiniAppControlMode::Idle | MiniAppControlMode::AiControlling);
-            let waiters = if finished { std::mem::take(&mut entry.waiters) } else { Vec::new() };
+            if evt.chat_id > 0 {
+                entry.chat_id = evt.chat_id;
+            }
+            if evt.bot_user_id > 0 {
+                entry.bot_user_id = evt.bot_user_id;
+            }
+            let finished = matches!(
+                evt.mode,
+                MiniAppControlMode::Idle | MiniAppControlMode::AiControlling
+            );
+            let waiters = if finished {
+                std::mem::take(&mut entry.waiters)
+            } else {
+                Vec::new()
+            };
             (
                 waiters,
-                if evt.chat_id > 0 { evt.chat_id } else { entry.chat_id },
-                if evt.bot_user_id > 0 { evt.bot_user_id } else { entry.bot_user_id },
+                if evt.chat_id > 0 {
+                    evt.chat_id
+                } else {
+                    entry.chat_id
+                },
+                if evt.bot_user_id > 0 {
+                    evt.bot_user_id
+                } else {
+                    entry.bot_user_id
+                },
                 entry.app_title.clone(),
             )
         };
 
-        if evt.chat_id <= 0 { evt.chat_id = resolved_chat_id; }
-        if evt.bot_user_id <= 0 { evt.bot_user_id = resolved_bot_user_id; }
+        if evt.chat_id <= 0 {
+            evt.chat_id = resolved_chat_id;
+        }
+        if evt.bot_user_id <= 0 {
+            evt.bot_user_id = resolved_bot_user_id;
+        }
 
         let status_text = match evt.mode {
             MiniAppControlMode::UserTakeover => "用户正在手动接管小程序",
@@ -412,12 +500,17 @@ impl MiniAppWebMcpBroker {
         );
 
         let had_waiters = !drained_waiters.is_empty();
-        for tx in drained_waiters { let _ = tx.send(evt.clone()); }
+        for tx in drained_waiters {
+            let _ = tx.send(evt.clone());
+        }
 
         // If the user finished manual takeover outside a blocking waiter, wake the bot turn
         // with the latest state snapshot so the AI seamlessly continues where it left off.
         if !had_waiters
-            && matches!(evt.mode, MiniAppControlMode::Idle | MiniAppControlMode::AiControlling)
+            && matches!(
+                evt.mode,
+                MiniAppControlMode::Idle | MiniAppControlMode::AiControlling
+            )
             && resolved_chat_id > 0
             && resolved_bot_user_id > 0
         {
@@ -426,7 +519,9 @@ impl MiniAppWebMcpBroker {
                 let chat_id = ChatId(resolved_chat_id);
                 let prompt = build_takeover_resume_prompt(&evt);
                 tokio::spawn(async move {
-                    crate::routes::bots_miniapps::handle_ai_bot_reply(&state, chat_id, user_id, bot_uid, &prompt)
+                    crate::routes::bots_miniapps::handle_ai_bot_reply(
+                        &state, chat_id, user_id, bot_uid, &prompt,
+                    )
                     .await;
                 });
             }
@@ -439,14 +534,21 @@ fn build_takeover_resume_prompt(evt: &MiniAppTakeoverEvent) -> String {
         "[系统通知] 用户已结束对小程序 `{}/{}` 的手动接管，请结合当前最新状态继续执行之前的任务，并使用简短中文向用户确认进展。",
         evt.bot_username, evt.short_name
     );
-    if let Some(note) = evt.user_note.as_deref().map(str::trim).filter(|s| !s.is_empty())
-    { prompt.push_str(&format!("\n用户补充说明: {note}")); }
+    if let Some(note) = evt
+        .user_note
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        prompt.push_str(&format!("\n用户补充说明: {note}"));
+    }
     if let Some(snapshot) = evt.state_snapshot.as_ref() {
         if let Ok(json_str) = serde_json::to_string_pretty(snapshot) {
             let clipped: String = json_str.chars().take(1500).collect();
-            prompt.push_str(&format!("\n当前小程序最新状态快照:\n```json\n{clipped}\n```"));
+            prompt.push_str(&format!(
+                "\n当前小程序最新状态快照:\n```json\n{clipped}\n```"
+            ));
         }
     }
     prompt
 }
-

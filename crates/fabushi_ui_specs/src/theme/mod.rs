@@ -16,8 +16,8 @@ pub use oklab::{
     readable_chat_background,
 };
 pub use tokens::{
-    AppThemePalette, DARK_DEFAULT_TOKENS, LIGHT_DEFAULT_TOKENS, OpenBotColorScheme,
-    OpenBotPalette, OpenBotThemeColors, ThemePaletteError, srgb_clear, srgb_mix,
+    AppThemePalette, DARK_DEFAULT_TOKENS, LIGHT_DEFAULT_TOKENS, OpenBotColorScheme, OpenBotPalette,
+    OpenBotThemeColors, ThemePaletteError, srgb_clear, srgb_mix,
 };
 pub use transitions::{BEAM_MS, SWEEP_MS, ThemeTransitionKind, ThemeTransitionSpec};
 pub use watcher::{
@@ -25,11 +25,11 @@ pub use watcher::{
     ThemeDirectoryWatcher,
 };
 pub use watcher_validate::{
-    APPEARANCE_PREFERENCE_FILE_NAME, MAX_PALETTE_FILES, MAX_PALETTE_FILE_BYTES,
-    THEME_PALETTE_DIRECTORY, THEME_WATCHER_DEBOUNCE_MS, is_css_injection_like,
-    is_valid_palette_id, is_valid_palette_name, palette_id_from_file_name,
-    parse_theme_palette_json_str, read_theme_palette_file, read_theme_palettes_dir,
-    validate_chat_background_hex, validate_palette_hex_color,
+    APPEARANCE_PREFERENCE_FILE_NAME, MAX_PALETTE_FILE_BYTES, MAX_PALETTE_FILES,
+    THEME_PALETTE_DIRECTORY, THEME_WATCHER_DEBOUNCE_MS, is_css_injection_like, is_valid_palette_id,
+    is_valid_palette_name, palette_id_from_file_name, parse_theme_palette_json_str,
+    read_theme_palette_file, read_theme_palettes_dir, validate_chat_background_hex,
+    validate_palette_hex_color,
 };
 
 use std::collections::BTreeMap;
@@ -503,9 +503,18 @@ mod tests {
         assert_eq!(report.mode, "dark");
         assert_eq!(report.palette_id, "default-dark");
         assert_eq!(report.token_count, 58);
-        assert_eq!(report.tokens.get("--openbot-bg-frame").map(String::as_str), Some("#0d0d0d"));
-        assert_eq!(report.tokens.get("--openbot-bg-canvas").map(String::as_str), Some("#1a1a1a"));
-        assert_eq!(report.tokens.get("--openbot-accent").map(String::as_str), Some("#007cf7"));
+        assert_eq!(
+            report.tokens.get("--openbot-bg-frame").map(String::as_str),
+            Some("#0d0d0d")
+        );
+        assert_eq!(
+            report.tokens.get("--openbot-bg-canvas").map(String::as_str),
+            Some("#1a1a1a")
+        );
+        assert_eq!(
+            report.tokens.get("--openbot-accent").map(String::as_str),
+            Some("#007cf7")
+        );
         assert_eq!(report.chat_background.light, "#fceae8");
         assert_eq!(report.chat_background.dark, "#442321");
         assert_eq!(report.backdrop.scene, "pond");

@@ -17,10 +17,10 @@ use crate::views::app_shell::shell_actions::{map_chat_members_to_inspector, peer
 use crate::views::app_shell::shell_settings_sync::apply_folders_to_shell;
 use crate::views::app_shell::shell_state::reconcile_stage_message_list;
 use crate::views::app_shell::shell_truth::{
-    apply_poll_card_meta, decode_inline_keyboard_json, decode_service_action_type, derive_initials,
-    is_safe_inline_external_url, overlay_rich_message_metadata, proto_keyboard_to_stage,
-    proto_poll_card_to_stage_content, proto_reply_markup_to_inline_stage, ClientCallFence,
-    SessionRequestFence,
+    ClientCallFence, SessionRequestFence, apply_poll_card_meta, decode_inline_keyboard_json,
+    decode_service_action_type, derive_initials, is_safe_inline_external_url,
+    overlay_rich_message_metadata, proto_keyboard_to_stage, proto_poll_card_to_stage_content,
+    proto_reply_markup_to_inline_stage,
 };
 use crate::views::chat_sidebar::DialogDeliveryStatus;
 use crate::views::conversation_stage::PinnedBannerEntry;
@@ -35,14 +35,18 @@ use crate::views::{CallOverlay, ConversationStage};
 
 fn with_initials(name: String, color: u32) -> (String, String, u32) {
     let init = derive_initials(&name);
-    (name, if init.is_empty() { "TG".to_string() } else { init }, color)
+    (
+        name,
+        if init.is_empty() {
+            "TG".to_string()
+        } else {
+            init
+        },
+        color,
+    )
 }
 
-fn format_typing_indicator(
-    lang: &str,
-    sender_name: &str,
-    action: TypingAction,
-) -> Option<String> {
+fn format_typing_indicator(lang: &str, sender_name: &str, action: TypingAction) -> Option<String> {
     let verb = match action {
         TypingAction::Cancel => return None,
         TypingAction::Typing => tr_str(lang, "正在思考与输入...", "is typing..."),
@@ -128,7 +132,10 @@ fn is_horizontal_rule(trimmed: &str) -> bool {
 
 fn normalize_header_probe(trimmed: &str) -> String {
     let no_heading = trimmed.trim_start_matches('#').trim_start();
-    no_heading.replace("**", "").replace("__", "").replace('`', "")
+    no_heading
+        .replace("**", "")
+        .replace("__", "")
+        .replace('`', "")
 }
 
 fn is_thinking_header(trimmed: &str) -> bool {
@@ -436,10 +443,12 @@ fn extract_stage_message_snippet(msg: &MessageItemModel) -> Option<String> {
         MessageContent::LocalBotAssistCard(_) => Some("[安全存储卡片]".to_string()),
         MessageContent::AgentPlanCard(plan) => Some(plan.summary_text(true)),
         MessageContent::ContextCompactionMarker(marker) => Some(marker.summary_text(true)),
-        MessageContent::Document { file_name, caption, .. } => {
-            Some(caption.clone().unwrap_or_else(|| format!("📄 {file_name}")))
-        }
-        MessageContent::Audio { title, performer, .. } => Some(format!(
+        MessageContent::Document {
+            file_name, caption, ..
+        } => Some(caption.clone().unwrap_or_else(|| format!("📄 {file_name}"))),
+        MessageContent::Audio {
+            title, performer, ..
+        } => Some(format!(
             "🎵 {}",
             title.as_deref().or(performer.as_deref()).unwrap_or("Audio")
         )),
@@ -455,9 +464,11 @@ fn extract_stage_message_snippet(msg: &MessageItemModel) -> Option<String> {
         }
         MessageContent::Dice { emoji, value } => Some(format!("{emoji} ({value})")),
         MessageContent::Todo(todo) => Some(format!("☑️ {}", todo.title)),
-        MessageContent::HtmlWidget { title, .. } => {
-            Some(title.clone().unwrap_or_else(|| "Interactive Widget".to_string()))
-        }
+        MessageContent::HtmlWidget { title, .. } => Some(
+            title
+                .clone()
+                .unwrap_or_else(|| "Interactive Widget".to_string()),
+        ),
         _ => Some("Pinned message".to_string()),
     }
 }
@@ -539,12 +550,7 @@ pub fn should_dispatch_message_notification(
 }
 
 impl AppShell {
-    fn apply_pinned_ids_update(
-        &mut self,
-        chat_u64: u64,
-        ids: Vec<i64>,
-        cx: &mut Context<Self>,
-    ) {
+    fn apply_pinned_ids_update(&mut self, chat_u64: u64, ids: Vec<i64>, cx: &mut Context<Self>) {
         if chat_u64 == 0 {
             return;
         }
@@ -557,14 +563,11 @@ impl AppShell {
             let is_active = st.active_chat_id == Some(chat_u64);
             let existing_target = latest_id_u64.and_then(|pid| {
                 if is_active {
-                    st.messages
-                        .iter()
-                        .find(|m| m.id == pid)
-                        .or_else(|| {
-                            st.chat_histories
-                                .get(&chat_u64)
-                                .and_then(|h| h.iter().find(|m| m.id == pid))
-                        })
+                    st.messages.iter().find(|m| m.id == pid).or_else(|| {
+                        st.chat_histories
+                            .get(&chat_u64)
+                            .and_then(|h| h.iter().find(|m| m.id == pid))
+                    })
                 } else {
                     st.chat_histories
                         .get(&chat_u64)
@@ -572,9 +575,8 @@ impl AppShell {
                 }
             });
             let was_already_pinned = existing_target.is_some_and(|m| m.is_pinned);
-            let pinned_info = existing_target.and_then(|m| {
-                extract_stage_message_snippet(m).map(|s| (s, m.sender_name.clone()))
-            });
+            let pinned_info = existing_target
+                .and_then(|m| extract_stage_message_snippet(m).map(|s| (s, m.sender_name.clone())));
 
             if let Some(history) = st.chat_histories.get_mut(&chat_u64) {
                 for m in history.iter_mut() {
@@ -720,9 +722,13 @@ impl AppShell {
 
     fn has_stage_or_history_message(&self, chat_id: u64, msg_id: u64, cx: &App) -> bool {
         let st = self.stage.read(cx);
-        let in_active = st.active_chat_id == Some(chat_id)
-            && st.messages.iter().any(|m| m.id == msg_id);
-        in_active || st.chat_histories.get(&chat_id).is_some_and(|h| h.iter().any(|m| m.id == msg_id))
+        let in_active =
+            st.active_chat_id == Some(chat_id) && st.messages.iter().any(|m| m.id == msg_id);
+        in_active
+            || st
+                .chat_histories
+                .get(&chat_id)
+                .is_some_and(|h| h.iter().any(|m| m.id == msg_id))
     }
 
     fn resolve_reaction_target_chat_id(
@@ -774,9 +780,17 @@ impl AppShell {
             return;
         }
         if let UpdateEvent::MessageReactions(ev) | UpdateEvent::ReactionUpdated(ev) = event {
-            let cid = if ev.chat_id.0 > 0 { ev.chat_id.0 as u64 } else { fallback_chat_id };
+            let cid = if ev.chat_id.0 > 0 {
+                ev.chat_id.0 as u64
+            } else {
+                fallback_chat_id
+            };
             let mid = ev.message_id.0 as u64;
-            let entry = self.session_sync.reaction_pts_by_msg.entry((cid, mid)).or_insert(0);
+            let entry = self
+                .session_sync
+                .reaction_pts_by_msg
+                .entry((cid, mid))
+                .or_insert(0);
             if pts > *entry {
                 *entry = pts;
             }
@@ -848,9 +862,19 @@ impl AppShell {
                 }
             }
         }
-        if let Some(c) = self.session_sync.contacts_list.iter().find(|c| c.user_id == sender_id) {
+        if let Some(c) = self
+            .session_sync
+            .contacts_list
+            .iter()
+            .find(|c| c.user_id == sender_id)
+        {
             let mut full = c.first_name.trim().to_string();
-            if let Some(l) = c.last_name.as_deref().map(str::trim).filter(|l| !l.is_empty()) {
+            if let Some(l) = c
+                .last_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+            {
                 if !full.is_empty() {
                     full.push(' ');
                 }
@@ -993,11 +1017,13 @@ impl AppShell {
                         });
                         if chat_u64 > 0 && target_id > 0 {
                             let preview_snippet = format_sidebar_preview(&text);
-                            self.client.local_store.update_cached_historical_message_text(
-                                chat_u64,
-                                target_id,
-                                text.clone(),
-                            );
+                            self.client
+                                .local_store
+                                .update_cached_historical_message_text(
+                                    chat_u64,
+                                    target_id,
+                                    text.clone(),
+                                );
                             if is_latest_message {
                                 self.client.local_store.update_cached_dialog_preview(
                                     chat_u64,
@@ -1026,7 +1052,8 @@ impl AppShell {
                     gpui_telegram_proto::message::MessageContent::Todo(todo) => {
                         self.stage.update(cx, |st, st_cx| {
                             if st.active_chat_id == Some(chat_u64) {
-                                if let Some(m) = st.messages.iter_mut().find(|m| m.id == target_id) {
+                                if let Some(m) = st.messages.iter_mut().find(|m| m.id == target_id)
+                                {
                                     m.content = MessageContent::Todo(todo.clone());
                                     st.row_height_cache.mark_dirty();
                                 }
@@ -1049,7 +1076,8 @@ impl AppShell {
                         };
                         self.stage.update(cx, |st, st_cx| {
                             if st.active_chat_id == Some(chat_u64) {
-                                if let Some(m) = st.messages.iter_mut().find(|m| m.id == target_id) {
+                                if let Some(m) = st.messages.iter_mut().find(|m| m.id == target_id)
+                                {
                                     m.content = new_content.clone();
                                 }
                             }
@@ -1069,8 +1097,12 @@ impl AppShell {
                                     Some(edit_date_str.clone());
                             }
                             if st.active_chat_id == Some(chat_u64) {
-                                if let Some(m) = st.messages.iter_mut().find(|m| m.id == target_id) {
-                                    if let MessageContent::Media { caption: ref mut c, .. } = m.content {
+                                if let Some(m) = st.messages.iter_mut().find(|m| m.id == target_id)
+                                {
+                                    if let MessageContent::Media {
+                                        caption: ref mut c, ..
+                                    } = m.content
+                                    {
                                         *c = caption.clone();
                                     }
                                     st.row_height_cache.mark_dirty();
@@ -1078,7 +1110,10 @@ impl AppShell {
                             }
                             if let Some(hist) = st.chat_histories.get_mut(&chat_u64) {
                                 if let Some(m) = hist.iter_mut().find(|m| m.id == target_id) {
-                                    if let MessageContent::Media { caption: ref mut c, .. } = m.content {
+                                    if let MessageContent::Media {
+                                        caption: ref mut c, ..
+                                    } = m.content
+                                    {
                                         *c = caption;
                                     }
                                 }
@@ -1089,15 +1124,22 @@ impl AppShell {
                     gpui_telegram_proto::message::MessageContent::Animation(anim) => {
                         self.stage.update(cx, |st, st_cx| {
                             if st.active_chat_id == Some(chat_u64) {
-                                if let Some(m) = st.messages.iter_mut().find(|m| m.id == target_id) {
-                                    if let MessageContent::Animation { caption: ref mut c, .. } = m.content {
+                                if let Some(m) = st.messages.iter_mut().find(|m| m.id == target_id)
+                                {
+                                    if let MessageContent::Animation {
+                                        caption: ref mut c, ..
+                                    } = m.content
+                                    {
                                         *c = anim.caption.clone();
                                     }
                                 }
                             }
                             if let Some(hist) = st.chat_histories.get_mut(&chat_u64) {
                                 if let Some(m) = hist.iter_mut().find(|m| m.id == target_id) {
-                                    if let MessageContent::Animation { caption: ref mut c, .. } = m.content {
+                                    if let MessageContent::Animation {
+                                        caption: ref mut c, ..
+                                    } = m.content
+                                    {
                                         *c = anim.caption;
                                     }
                                 }
@@ -1112,7 +1154,8 @@ impl AppShell {
                     if target_id > 0 {
                         self.stage.update(cx, |st, st_cx| {
                             if st.active_chat_id == Some(chat_u64) {
-                                if let Some(m) = st.messages.iter_mut().find(|m| m.id == target_id) {
+                                if let Some(m) = st.messages.iter_mut().find(|m| m.id == target_id)
+                                {
                                     m.bot_keyboard = kb_opt.clone();
                                     st.row_heights_probe.borrow_mut().remove(&target_id);
                                     st.row_height_cache.measured_heights.remove(&target_id);
@@ -1149,13 +1192,18 @@ impl AppShell {
                 };
                 if chat_u64 == 0 {
                     if let Some(first_id) = tombstone.message_ids.first() {
-                        if let Some(found) = self.client.local_store.find_chat_id_for_message(*first_id) {
+                        if let Some(found) =
+                            self.client.local_store.find_chat_id_for_message(*first_id)
+                        {
                             chat_u64 = u64::try_from(found.0).unwrap_or(0);
                         }
                     }
                 }
-                let ids_to_delete: HashSet<u64> =
-                    tombstone.message_ids.iter().filter_map(|id| u64::try_from(id.0).ok()).collect();
+                let ids_to_delete: HashSet<u64> = tombstone
+                    .message_ids
+                    .iter()
+                    .filter_map(|id| u64::try_from(id.0).ok())
+                    .collect();
                 let del_ids: Vec<u64> = ids_to_delete.iter().copied().collect();
                 self.e2ee_state.remove_decrypted_plaintexts(
                     (chat_u64 > 0).then_some(chat_u64),
@@ -1284,7 +1332,10 @@ impl AppShell {
                 }
 
                 let is_self_actor = ev.user_id.0 > 0
-                    && self.session_sync.user_id.is_some_and(|uid| uid == ev.user_id.0);
+                    && self
+                        .session_sync
+                        .user_id
+                        .is_some_and(|uid| uid == ev.user_id.0);
                 let in_flight = self
                     .session_sync
                     .in_flight_reactions
@@ -1338,14 +1389,14 @@ impl AppShell {
                         let active_emojis: HashSet<String> =
                             mapped.iter().map(|r| r.emoji.clone()).collect();
                         let meta = st.message_meta.entry(msg_u64).or_default();
-                        meta.reaction_voters.retain(|k, _| active_emojis.contains(k));
+                        meta.reaction_voters
+                            .retain(|k, _| active_emojis.contains(k));
                         if ev.user_id.0 > 0 {
                             for r in &mapped {
-                                let entry = meta
-                                    .reaction_voters
-                                    .entry(r.emoji.clone())
-                                    .or_default();
-                                if (entry.len() as u32) < r.count && !entry.contains(&ev.user_id.0) {
+                                let entry =
+                                    meta.reaction_voters.entry(r.emoji.clone()).or_default();
+                                if (entry.len() as u32) < r.count && !entry.contains(&ev.user_id.0)
+                                {
                                     entry.push(ev.user_id.0);
                                 } else if (entry.len() as u32) > r.count {
                                     entry.retain(|&u| u != ev.user_id.0);
@@ -1427,12 +1478,18 @@ impl AppShell {
                 cx.notify();
             }
             UpdateEvent::ReadHistory(ev) => {
-                let target_chat = if ev.chat_id.0 > 0 { ev.chat_id } else { chat_id };
+                let target_chat = if ev.chat_id.0 > 0 {
+                    ev.chat_id
+                } else {
+                    chat_id
+                };
                 let target_u64 = u64::try_from(target_chat.0).unwrap_or(0);
                 if target_u64 > 0 {
                     if ev.is_outbox {
                         let max_u64 = u64::try_from(ev.max_id.0).unwrap_or(0);
-                        self.client.local_store.mark_read_outbox(target_chat, ev.max_id);
+                        self.client
+                            .local_store
+                            .mark_read_outbox(target_chat, ev.max_id);
                         self.stage.update(cx, |st, st_cx| {
                             if st.active_chat_id == Some(target_u64) {
                                 for m in &mut st.messages {
@@ -1465,9 +1522,11 @@ impl AppShell {
                             sb_cx.notify();
                         });
                     } else {
-                        self.client
-                            .local_store
-                            .mark_read_inbox(target_chat, ev.max_id, Some(ev.unread_count));
+                        self.client.local_store.mark_read_inbox(
+                            target_chat,
+                            ev.max_id,
+                            Some(ev.unread_count),
+                        );
                         self.sidebar.update(cx, |sb, sb_cx| {
                             if let Some(d) = sb.dialogs.iter_mut().find(|d| d.id == target_u64) {
                                 d.unread_count = ev.unread_count;
@@ -1635,17 +1694,20 @@ impl AppShell {
                         is_hidden: topic.is_hidden,
                         unread_count: 0,
                     };
-                    if let Some(existing) = entry.iter_mut().find(|t| t.topic_id == topic.topic_id) {
+                    if let Some(existing) = entry.iter_mut().find(|t| t.topic_id == topic.topic_id)
+                    {
                         let prev_unread = existing.unread_count;
                         *existing = dto;
                         existing.unread_count = prev_unread;
                     } else {
                         entry.push(dto);
                     }
-                    let sidebar_entries: Vec<crate::views::sidebar::ui::dialogs_topics_view::ForumTopicEntry> =
-                        entry
-                            .iter()
-                            .map(|t| crate::views::sidebar::ui::dialogs_topics_view::ForumTopicEntry {
+                    let sidebar_entries: Vec<
+                        crate::views::sidebar::ui::dialogs_topics_view::ForumTopicEntry,
+                    > = entry
+                        .iter()
+                        .map(
+                            |t| crate::views::sidebar::ui::dialogs_topics_view::ForumTopicEntry {
                                 topic_id: u64::try_from(t.topic_id).unwrap_or(0),
                                 title: t.title.clone(),
                                 icon_emoji: String::new(),
@@ -1654,8 +1716,9 @@ impl AppShell {
                                 is_hidden: t.is_hidden,
                                 is_pinned: t.is_pinned,
                                 icon_color: t.icon_color,
-                            })
-                            .collect();
+                            },
+                        )
+                        .collect();
                     let mut ui =
                         crate::views::sidebar::ui::dialogs_topics_view::DialogsTopicsViewUi::new(
                             target_u64,
@@ -1679,7 +1742,9 @@ impl AppShell {
                 }
                 cx.notify();
             }
-            UpdateEvent::ChatAction(action @ (ChatActionEvent::UserJoined { .. } | ChatActionEvent::UserLeft { .. })) => {
+            UpdateEvent::ChatAction(
+                action @ (ChatActionEvent::UserJoined { .. } | ChatActionEvent::UserLeft { .. }),
+            ) => {
                 let target_chat_u64 = u64::try_from(chat_id.0).unwrap_or(0);
                 if matches!(action, ChatActionEvent::UserLeft { .. })
                     && target_chat_u64 > 0
@@ -1716,7 +1781,8 @@ impl AppShell {
                                     if !fence.is_valid(shell) {
                                         return;
                                     }
-                                    if shell.stage.read(cx).active_chat_id != Some(target_chat_u64) {
+                                    if shell.stage.read(cx).active_chat_id != Some(target_chat_u64)
+                                    {
                                         return;
                                     }
                                     shell
@@ -1748,13 +1814,9 @@ impl AppShell {
                                     );
                                     let is_dark = shell.theme_state.palette.mode.is_dark();
                                     for item in &mut mapped {
-                                        if let Some(fb) = shell
-                                            .miniapps
-                                            .fabushi_bots
-                                            .iter()
-                                            .find(|b| {
-                                                b.bot_user_id > 0
-                                                    && b.bot_user_id as u64 == item.id
+                                        if let Some(fb) =
+                                            shell.miniapps.fabushi_bots.iter().find(|b| {
+                                                b.bot_user_id > 0 && b.bot_user_id as u64 == item.id
                                             })
                                         {
                                             if !fb.display_name.trim().is_empty() {
@@ -1781,12 +1843,8 @@ impl AppShell {
                                         }
                                     }
                                     let member_count = mapped.len();
-                                    let invite_link = shell
-                                        .inspector
-                                        .read(cx)
-                                        .members
-                                        .invite_link
-                                        .clone();
+                                    let invite_link =
+                                        shell.inspector.read(cx).members.invite_link.clone();
                                     shell.inspector.update(cx, |insp, icx| {
                                         insp.sync_members(mapped, invite_link, true);
                                         if let Some(juid) = joined_uid.filter(|&id| id > 0) {
@@ -1853,13 +1911,9 @@ impl AppShell {
                                         return resolved;
                                     }
                                 }
-                                if let Some(dlg) = self
-                                    .sidebar
-                                    .read(cx)
-                                    .dialogs
-                                    .iter()
-                                    .find(|d| d.id == target_chat_u64 && !d.peer_name.trim().is_empty())
-                                {
+                                if let Some(dlg) = self.sidebar.read(cx).dialogs.iter().find(|d| {
+                                    d.id == target_chat_u64 && !d.peer_name.trim().is_empty()
+                                }) {
                                     if !dlg.folder.eq_ignore_ascii_case("Groups")
                                         && !dlg.folder.eq_ignore_ascii_case("Channels")
                                     {
@@ -2059,17 +2113,16 @@ impl AppShell {
                 active_tool,
             } => {
                 let clean_un = bot_username.trim().trim_start_matches('@').to_string();
-                let next_status =
-                    crate::views::app_shell::shell_state::FloatingPipStatus {
-                        bot_username: clean_un.clone(),
-                        short_name: short_name.clone(),
-                        chat_id: ev_chat.0,
-                        bot_user_id: bot_user_id.0,
-                        app_title,
-                        mode,
-                        status_text: status_text.clone(),
-                        active_tool: active_tool.clone(),
-                    };
+                let next_status = crate::views::app_shell::shell_state::FloatingPipStatus {
+                    bot_username: clean_un.clone(),
+                    short_name: short_name.clone(),
+                    chat_id: ev_chat.0,
+                    bot_user_id: bot_user_id.0,
+                    app_title,
+                    mode,
+                    status_text: status_text.clone(),
+                    active_tool: active_tool.clone(),
+                };
                 self.miniapps.floating_pip_status = if mode == MiniAppControlMode::Idle
                     && !self.miniapps.is_miniapp_minimized
                     && self.miniapps.miniapp_overlay.is_none()
@@ -2178,13 +2231,16 @@ impl AppShell {
                 use crate::views::boxes::modal_types::{ModalActionOutcome, ModalDialogKind};
                 let target_u64 = u64::try_from(ev_chat.0).unwrap_or(0);
                 if target_u64 > 0 {
-                    let active_log_modal = match self.modal_container.read(cx).dialog.kind.as_ref() {
+                    let active_log_modal = match self.modal_container.read(cx).dialog.kind.as_ref()
+                    {
                         Some(ModalDialogKind::AdminLogViewer {
                             chat_id: c,
                             active_filter,
                             search_query,
                             ..
-                        }) if *c == target_u64 => Some((active_filter.clone(), search_query.clone())),
+                        }) if *c == target_u64 => {
+                            Some((active_filter.clone(), search_query.clone()))
+                        }
                         _ => None,
                     };
                     if let Some((filter, query)) = active_log_modal {
@@ -2323,12 +2379,7 @@ impl AppShell {
         }
     }
 
-    fn apply_new_message_event(
-        &mut self,
-        chat_id: ChatId,
-        msg: Message,
-        cx: &mut Context<Self>,
-    ) {
+    fn apply_new_message_event(&mut self, chat_id: ChatId, msg: Message, cx: &mut Context<Self>) {
         let is_outgoing = self
             .session_sync
             .user_id
@@ -2362,7 +2413,10 @@ impl AppShell {
                 .pending_outgoing_nonces
                 .remove(&nonce)
                 .is_some()
-                || self.session_sync.resolved_outgoing_nonces.contains_key(&nonce)
+                || self
+                    .session_sync
+                    .resolved_outgoing_nonces
+                    .contains_key(&nonce)
                 || self.has_stage_or_history_message(chat_u64, nonce, cx)
                 || (server_id > 0 && self.has_stage_or_history_message(chat_u64, server_id, cx));
             if was_tracked {
@@ -2411,10 +2465,9 @@ impl AppShell {
                 width,
                 height,
             } => {
-                let resolved_url =
-                    crate::views::stage::rich_meta::lookup_local_media_path(file_id)
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_else(|| file_id.clone());
+                let resolved_url = crate::views::stage::rich_meta::lookup_local_media_path(file_id)
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| file_id.clone());
                 let preview = caption
                     .as_deref()
                     .map(str::trim)
@@ -2443,10 +2496,9 @@ impl AppShell {
                 height,
                 caption,
             } => {
-                let resolved_url =
-                    crate::views::stage::rich_meta::lookup_local_media_path(file_id)
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_else(|| file_id.clone());
+                let resolved_url = crate::views::stage::rich_meta::lookup_local_media_path(file_id)
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| file_id.clone());
                 let preview = caption
                     .as_deref()
                     .map(str::trim)
@@ -2580,10 +2632,7 @@ impl AppShell {
                 title,
                 performer,
             } => {
-                let label = title
-                    .as_deref()
-                    .or(performer.as_deref())
-                    .unwrap_or("Audio");
+                let label = title.as_deref().or(performer.as_deref()).unwrap_or("Audio");
                 (
                     MessageContent::Audio {
                         file_id: file_id.clone(),
@@ -2735,7 +2784,13 @@ impl AppShell {
                 let status = match inv.status {
                     gpui_telegram_proto::cards::PaymentStatus::Paid => InvoiceStatus::Paid,
                     gpui_telegram_proto::cards::PaymentStatus::Refunded => InvoiceStatus::Refunded,
-                    _ => if inv.is_paid { InvoiceStatus::Paid } else { InvoiceStatus::Pending },
+                    _ => {
+                        if inv.is_paid {
+                            InvoiceStatus::Paid
+                        } else {
+                            InvoiceStatus::Pending
+                        }
+                    }
                 };
                 let preview = format!("⭐ {}", inv.title);
                 (
@@ -2745,7 +2800,8 @@ impl AppShell {
                         amount_stars: inv.total_amount.max(inv.amount_cents),
                         currency: inv.currency.clone(),
                         status,
-                        receipt_id: (!inv.invoice_id.trim().is_empty()).then(|| inv.invoice_id.clone()),
+                        receipt_id: (!inv.invoice_id.trim().is_empty())
+                            .then(|| inv.invoice_id.clone()),
                     },
                     preview.clone(),
                     preview,
@@ -2848,7 +2904,11 @@ impl AppShell {
             let init = derive_initials(&my_name);
             (
                 my_name,
-                if init.is_empty() { "ME".to_string() } else { init },
+                if init.is_empty() {
+                    "ME".to_string()
+                } else {
+                    init
+                },
                 peer_avatar_color(current_user_id),
             )
         } else {
@@ -2879,9 +2939,9 @@ impl AppShell {
                         MessageContent::Text { text, .. } => {
                             text.chars().take(80).collect::<String>()
                         }
-                        MessageContent::Media { caption, .. } => caption
-                            .clone()
-                            .unwrap_or_else(|| "[Media]".to_string()),
+                        MessageContent::Media { caption, .. } => {
+                            caption.clone().unwrap_or_else(|| "[Media]".to_string())
+                        }
                         _ => "[Message]".to_string(),
                     });
                 Some(crate::views::stage::cards::ReplyReference {
@@ -2913,7 +2973,11 @@ impl AppShell {
             } else {
                 MessageDirection::Incoming
             },
-            timestamp: msg.date.with_timezone(&chrono::Local).format("%H:%M").to_string(),
+            timestamp: msg
+                .date
+                .with_timezone(&chrono::Local)
+                .format("%H:%M")
+                .to_string(),
             delivery_status: outgoing_delivery_status,
             reply_to: reply_ref,
             reactions: vec![],
@@ -2959,8 +3023,9 @@ impl AppShell {
                 if !u.is_empty() {
                     incoming_meta.html_widget_url = Some(u.to_string());
                 }
-                incoming_meta.html_widget_bot_id =
-                    (w.bot_id > 0).then_some(w.bot_id).or_else(|| (msg.sender_id.0 > 0).then_some(msg.sender_id.0));
+                incoming_meta.html_widget_bot_id = (w.bot_id > 0)
+                    .then_some(w.bot_id)
+                    .or_else(|| (msg.sender_id.0 > 0).then_some(msg.sender_id.0));
                 incoming_meta.html_widget_state_json = w.state_json.clone();
                 Vec::new()
             }
@@ -2968,9 +3033,11 @@ impl AppShell {
         };
 
         let expires_at_opt = msg.expires_at_ms.or_else(|| {
-            msg.ttl_seconds
-                .filter(|&ttl| ttl > 0)
-                .map(|ttl| msg.date.timestamp_millis().saturating_add(i64::from(ttl) * 1000))
+            msg.ttl_seconds.filter(|&ttl| ttl > 0).map(|ttl| {
+                msg.date
+                    .timestamp_millis()
+                    .saturating_add(i64::from(ttl) * 1000)
+            })
         });
         let is_current_chat = self.stage.read(cx).active_chat_id == Some(chat_u64);
         let group_run_still_active = self
@@ -2979,90 +3046,96 @@ impl AppShell {
             .active_runs
             .contains_key(&chat_u64);
 
-        let try_merge_into_album =
-            |list: &mut Vec<MessageItemModel>,
-             metas: &std::collections::HashMap<u64, crate::views::stage::rich_meta::MessageRichMeta>,
-             new_model: &MessageItemModel,
-             gid: i64|
-             -> bool {
-                let MessageContent::Media {
-                    media_type,
-                    url,
-                    width,
-                    height,
-                    caption,
-                    ..
-                } = &new_model.content
-                else {
-                    return false;
-                };
-                let Some(last) = list.last_mut() else {
-                    return false;
-                };
-                if last.sender_id != new_model.sender_id {
-                    return false;
-                }
-                let last_gid = metas.get(&last.id).and_then(|m| m.grouped_id);
-                if last_gid != Some(gid) {
-                    return false;
-                }
-                let aspect = if *height > 0 && *width > 0 {
-                    *width as f32 / *height as f32
-                } else {
-                    1.33
-                };
-                let new_item = AlbumItem {
-                    id: new_model.id,
-                    media_type: *media_type,
-                    url: url.clone(),
-                    aspect_ratio: aspect,
-                    preview_color: 0x1E293B,
-                    caption: caption.clone(),
-                };
-                match &mut last.content {
-                    MessageContent::Album { items, caption: alb_cap } if items.len() < 10 => {
-                        if alb_cap.is_none() {
-                            if let Some(c) = caption.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                                *alb_cap = Some(c.to_string());
-                            }
-                        }
-                        items.push(new_item);
-                        true
-                    }
-                    MessageContent::Media {
-                        media_type: prev_mt,
-                        url: prev_url,
-                        width: prev_w,
-                        height: prev_h,
-                        caption: prev_cap,
-                        ..
-                    } => {
-                        let prev_aspect = if *prev_h > 0 && *prev_w > 0 {
-                            *prev_w as f32 / *prev_h as f32
-                        } else {
-                            1.33
-                        };
-                        let first_item = AlbumItem {
-                            id: last.id,
-                            media_type: *prev_mt,
-                            url: prev_url.clone(),
-                            aspect_ratio: prev_aspect,
-                            preview_color: 0x1E293B,
-                            caption: prev_cap.clone(),
-                        };
-                        let merged_caption = prev_cap
-                            .clone()
-                            .filter(|s| !s.trim().is_empty())
-                            .or_else(|| caption.clone().filter(|s| !s.trim().is_empty()));
-                        last.content = MessageContent::Album {
-                            items: vec![first_item, new_item],
-                            caption: merged_caption,
-                        };
-                        true
-                    }
-                    _ => false,
-                }
+        let try_merge_into_album = |list: &mut Vec<MessageItemModel>,
+                                    metas: &std::collections::HashMap<
+            u64,
+            crate::views::stage::rich_meta::MessageRichMeta,
+        >,
+                                    new_model: &MessageItemModel,
+                                    gid: i64|
+         -> bool {
+            let MessageContent::Media {
+                media_type,
+                url,
+                width,
+                height,
+                caption,
+                ..
+            } = &new_model.content
+            else {
+                return false;
             };
+            let Some(last) = list.last_mut() else {
+                return false;
+            };
+            if last.sender_id != new_model.sender_id {
+                return false;
+            }
+            let last_gid = metas.get(&last.id).and_then(|m| m.grouped_id);
+            if last_gid != Some(gid) {
+                return false;
+            }
+            let aspect = if *height > 0 && *width > 0 {
+                *width as f32 / *height as f32
+            } else {
+                1.33
+            };
+            let new_item = AlbumItem {
+                id: new_model.id,
+                media_type: *media_type,
+                url: url.clone(),
+                aspect_ratio: aspect,
+                preview_color: 0x1E293B,
+                caption: caption.clone(),
+            };
+            match &mut last.content {
+                MessageContent::Album {
+                    items,
+                    caption: alb_cap,
+                } if items.len() < 10 => {
+                    if alb_cap.is_none() {
+                        if let Some(c) = caption.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                        {
+                            *alb_cap = Some(c.to_string());
+                        }
+                    }
+                    items.push(new_item);
+                    true
+                }
+                MessageContent::Media {
+                    media_type: prev_mt,
+                    url: prev_url,
+                    width: prev_w,
+                    height: prev_h,
+                    caption: prev_cap,
+                    ..
+                } => {
+                    let prev_aspect = if *prev_h > 0 && *prev_w > 0 {
+                        *prev_w as f32 / *prev_h as f32
+                    } else {
+                        1.33
+                    };
+                    let first_item = AlbumItem {
+                        id: last.id,
+                        media_type: *prev_mt,
+                        url: prev_url.clone(),
+                        aspect_ratio: prev_aspect,
+                        preview_color: 0x1E293B,
+                        caption: prev_cap.clone(),
+                    };
+                    let merged_caption = prev_cap
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| caption.clone().filter(|s| !s.trim().is_empty()));
+                    last.content = MessageContent::Album {
+                        items: vec![first_item, new_item],
+                        caption: merged_caption,
+                    };
+                    true
+                }
+                _ => false,
+            }
+        };
 
         let msg_topic_id = msg.topic_id.map(|t| t.0).filter(|&t| t > 0);
         let active_topic_for_chat = self.active_topic_id_for_chat(chat_u64);
@@ -3144,10 +3217,9 @@ impl AppShell {
                 {
                     st.set_bot_activity("idle", None);
                 }
-                let merged = msg
-                    .grouped_id
-                    .filter(|&g| g != 0)
-                    .is_some_and(|gid| try_merge_into_album(&mut st.messages, &st.message_meta, &model, gid));
+                let merged = msg.grouped_id.filter(|&g| g != 0).is_some_and(|gid| {
+                    try_merge_into_album(&mut st.messages, &st.message_meta, &model, gid)
+                });
                 if merged {
                     st.row_height_cache.mark_dirty();
                     if let Some(hist) = st.chat_histories.get_mut(&chat_u64) {
@@ -3266,7 +3338,11 @@ impl AppShell {
             }
             if let Some(dialog) = sb.dialogs.iter_mut().find(|d| d.id == chat_u64) {
                 dialog.last_message = sb_preview_for_dialog;
-                dialog.timestamp = msg.date.with_timezone(&chrono::Local).format("%H:%M").to_string();
+                dialog.timestamp = msg
+                    .date
+                    .with_timezone(&chrono::Local)
+                    .format("%H:%M")
+                    .to_string();
                 if !is_current_chat && !is_outgoing {
                     dialog.unread_count += 1;
                 }
@@ -3323,10 +3399,7 @@ impl AppShell {
             .find(|d| d.id == chat_u64)
             .map(|d| (d.is_muted, d.folder.clone()));
         let is_muted = dialog_info.as_ref().map(|(m, _)| *m).unwrap_or(false);
-        let folder_name = dialog_info
-            .as_ref()
-            .map(|(_, f)| f.as_str())
-            .unwrap_or("");
+        let folder_name = dialog_info.as_ref().map(|(_, f)| f.as_str()).unwrap_or("");
         let rich_chat = self.session_sync.rich_chats_by_id.get(&chat_u64);
         let is_channel = rich_chat.map(|rc| rc.is_channel).unwrap_or(false)
             || folder_name.eq_ignore_ascii_case("Channels");
@@ -3350,14 +3423,18 @@ impl AppShell {
                 &sidebar_preview,
                 self.preferences.notifications.sound_enabled,
             );
-            let parsed = crate::platform::mac::UNNotificationParsed::new(1, chat_u64, server_id as i64);
-            let _ = self.window_runtime.mac_notifications.show_system_notification(
-                &sender_name,
-                "",
-                &sidebar_preview,
-                self.preferences.notifications.sound_enabled,
-                parsed,
-            );
+            let parsed =
+                crate::platform::mac::UNNotificationParsed::new(1, chat_u64, server_id as i64);
+            let _ = self
+                .window_runtime
+                .mac_notifications
+                .show_system_notification(
+                    &sender_name,
+                    "",
+                    &sidebar_preview,
+                    self.preferences.notifications.sound_enabled,
+                    parsed,
+                );
         }
 
         if !is_outgoing && is_bot_chat && inline_kb.is_none() && server_id > 0 {
@@ -3417,8 +3494,12 @@ impl AppShell {
             };
             self.handle_live_call_signal(&cid, req, cx);
             let frame_opt = match sig.signal_type.as_str() {
-                "offer" => sig.sdp.map(|sdp| SignalingFrame::Offer { call_id: cid, sdp }),
-                "answer" => sig.sdp.map(|sdp| SignalingFrame::Answer { call_id: cid, sdp }),
+                "offer" => sig
+                    .sdp
+                    .map(|sdp| SignalingFrame::Offer { call_id: cid, sdp }),
+                "answer" => sig
+                    .sdp
+                    .map(|sdp| SignalingFrame::Answer { call_id: cid, sdp }),
                 "ice_candidate" => sig.candidate.map(|candidate| SignalingFrame::IceCandidate {
                     call_id: cid,
                     candidate,
@@ -3452,7 +3533,8 @@ impl AppShell {
                         .as_ref()
                         .map(|ov| {
                             ov.update(cx, |o, ocx| {
-                                if o.duration_secs > 0 && !o.is_group_call_grid && !o.show_rate_call {
+                                if o.duration_secs > 0 && !o.is_group_call_grid && !o.show_rate_call
+                                {
                                     o.enter_rate_call();
                                     ocx.notify();
                                     true
@@ -3528,7 +3610,9 @@ impl AppShell {
                                 .list_calls_with_token(&fence.token, fence.client_epoch)
                                 .await
                             {
-                                if let Some(rec) = calls.into_iter().find(|c| c.call_id == lookup_cid) {
+                                if let Some(rec) =
+                                    calls.into_iter().find(|c| c.call_id == lookup_cid)
+                                {
                                     let _ = weak.update(app, |shell, cx| {
                                         if !fence.is_valid(shell)
                                             || shell.rtc_talk.active_call_id.as_deref()
@@ -3548,9 +3632,9 @@ impl AppShell {
                                                 if !f.is_empty() {
                                                     f.to_string()
                                                 } else {
-                                                    c.username
-                                                        .clone()
-                                                        .unwrap_or_else(|| format!("User #{}", rec.caller_id))
+                                                    c.username.clone().unwrap_or_else(|| {
+                                                        format!("User #{}", rec.caller_id)
+                                                    })
                                                 }
                                             })
                                             .unwrap_or_else(|| format!("User #{}", rec.caller_id));
@@ -3590,7 +3674,9 @@ impl AppShell {
         }
         let link_info = crate::views::app_shell::window_session_controller_link_info::WindowSessionControllerLinkInfo::parse_deep_link(url);
         match link_info {
-            crate::views::app_shell::window_session_controller_link_info::LinkInfoType::Peer(peer) => {
+            crate::views::app_shell::window_session_controller_link_info::LinkInfoType::Peer(
+                peer,
+            ) => {
                 use crate::views::app_shell::window_session_controller_link_info::RepliesByLinkInfo;
                 use crate::views::boxes::modal_types::ModalActionOutcome;
                 use gpui_telegram_proto::miniapp_contracts::MiniAppLaunchMode;
@@ -3603,9 +3689,7 @@ impl AppShell {
                     return true;
                 }
                 if let Some(cid) = peer.channel_id {
-                    let title_hint = peer
-                        .username_or_id
-                        .filter(|s| s.parse::<u64>().is_err());
+                    let title_hint = peer.username_or_id.filter(|s| s.parse::<u64>().is_err());
                     match peer.replies_info {
                         RepliesByLinkInfo::Thread(tid) if tid > 0 => {
                             self.open_or_select_chat(cid, title_hint, false, cx);
@@ -3616,7 +3700,11 @@ impl AppShell {
                             self.open_comments_thread(cid, post_mid as u64, cx);
                         }
                         _ => {
-                            if let Some(mid) = peer.message_id.and_then(|m| u64::try_from(m).ok()).filter(|&m| m > 0) {
+                            if let Some(mid) = peer
+                                .message_id
+                                .and_then(|m| u64::try_from(m).ok())
+                                .filter(|&m| m > 0)
+                            {
                                 self.jump_to_chat_message(cid, mid, title_hint, false, cx);
                             } else {
                                 self.open_or_select_chat(cid, title_hint, false, cx);
@@ -3627,7 +3715,11 @@ impl AppShell {
                 }
                 if let Some(uid_or_uname) = peer.username_or_id {
                     if let Ok(cid) = uid_or_uname.parse::<u64>() {
-                        if let Some(mid) = peer.message_id.and_then(|m| u64::try_from(m).ok()).filter(|&m| m > 0) {
+                        if let Some(mid) = peer
+                            .message_id
+                            .and_then(|m| u64::try_from(m).ok())
+                            .filter(|&m| m > 0)
+                        {
                             self.jump_to_chat_message(cid, mid, None, false, cx);
                         } else {
                             self.open_or_select_chat(cid, None, false, cx);
@@ -3638,7 +3730,10 @@ impl AppShell {
                     if uname.is_empty() {
                         return false;
                     }
-                    let msg_id_opt = peer.message_id.and_then(|m| u64::try_from(m).ok()).filter(|&m| m > 0);
+                    let msg_id_opt = peer
+                        .message_id
+                        .and_then(|m| u64::try_from(m).ok())
+                        .filter(|&m| m > 0);
                     let replies_info = peer.replies_info;
                     let bot_app_name = peer.bot_app_name;
                     self.spawn_authed_shell_fut(
@@ -3714,17 +3809,33 @@ impl AppShell {
                                         cx,
                                         move |f| async move {
                                             f.client
-                                                .create_chat_with_token(&f.token, f.client_epoch, &req)
+                                                .create_chat_with_token(
+                                                    &f.token,
+                                                    f.client_epoch,
+                                                    &req,
+                                                )
                                                 .await
                                         },
                                         move |sh, cr, cx| {
                                             if let Ok(created) = cr {
-                                                let cid = u64::try_from(created.chat_id).unwrap_or(0);
+                                                let cid =
+                                                    u64::try_from(created.chat_id).unwrap_or(0);
                                                 if cid > 0 {
                                                     if let Some(mid) = msg_id_opt {
-                                                        sh.jump_to_chat_message(cid, mid, Some(title), false, cx);
+                                                        sh.jump_to_chat_message(
+                                                            cid,
+                                                            mid,
+                                                            Some(title),
+                                                            false,
+                                                            cx,
+                                                        );
                                                     } else {
-                                                        sh.open_or_select_chat(cid, Some(title), false, cx);
+                                                        sh.open_or_select_chat(
+                                                            cid,
+                                                            Some(title),
+                                                            false,
+                                                            cx,
+                                                        );
                                                     }
                                                 }
                                                 sh.refresh_chats(cx);
@@ -3767,7 +3878,11 @@ impl AppShell {
                                 s.show_non_chat_toast(
                                     format!(
                                         "{}: @{uname}",
-                                        tr_str(s.active_lang_id(), "未找到该用户名", "Username not found")
+                                        tr_str(
+                                            s.active_lang_id(),
+                                            "未找到该用户名",
+                                            "Username not found"
+                                        )
                                     ),
                                     2400,
                                     cx,

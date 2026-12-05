@@ -3,8 +3,8 @@ use gpui_telegram_core::error::{Result, TelegramError};
 use parking_lot::{Condvar, Mutex, MutexGuard};
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 const DEFAULT_READER_CAPACITY: usize = 8;
@@ -29,31 +29,49 @@ pub struct SqlitePool {
 
 impl std::fmt::Debug for SqlitePool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SqlitePool").field("path", &self.path).field("connect_path", &self.connect_path)
+        f.debug_struct("SqlitePool")
+            .field("path", &self.path)
+            .field("connect_path", &self.connect_path)
             .field("reader_capacity", &self.reader_capacity)
-            .field("pooled_created", &self.pooled_created.load(Ordering::Relaxed))
+            .field(
+                "pooled_created",
+                &self.pooled_created.load(Ordering::Relaxed),
+            )
             .field("available_readers", &self.readers.len())
-            .field("ephemeral_active", &self.ephemeral_active.load(Ordering::Relaxed)).finish()
+            .field(
+                "ephemeral_active",
+                &self.ephemeral_active.load(Ordering::Relaxed),
+            )
+            .finish()
     }
 }
 
 impl SqlitePool {
     /// Opens or creates a SQLite database file at `path` and applies WAL pragmas.
-    pub fn open(path: impl AsRef<Path>) -> Result<Self> { Self::open_with_capacity(path, DEFAULT_READER_CAPACITY) }
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_capacity(path, DEFAULT_READER_CAPACITY)
+    }
 
     /// Opens or creates a SQLite database file with custom reader pool capacity.
     pub fn open_with_capacity(path: impl AsRef<Path>, reader_capacity: usize) -> Result<Self> {
         let path_ref = path.as_ref();
-        if path_ref == Path::new(":memory:") { return Self::open_in_memory_with_capacity(reader_capacity); }
+        if path_ref == Path::new(":memory:") {
+            return Self::open_in_memory_with_capacity(reader_capacity);
+        }
 
         let path_str = path_ref.to_string_lossy();
         if path_ref.as_os_str().is_empty() || path_str.trim().is_empty() {
-            return Err(TelegramError::Database("Database file path cannot be empty".to_string(),));
+            return Err(TelegramError::Database(
+                "Database file path cannot be empty".to_string(),
+            ));
         }
 
         let path_buf = path_ref.to_path_buf();
         if path_buf.is_dir() {
-            return Err(TelegramError::Database(format!("Database path '{}' is a directory", path_buf.display())));
+            return Err(TelegramError::Database(format!(
+                "Database path '{}' is a directory",
+                path_buf.display()
+            )));
         }
 
         if let Some(parent) = path_buf.parent() {
@@ -72,12 +90,20 @@ impl SqlitePool {
     }
 
     /// Opens an ephemeral WAL-backed SQLite database instance with concurrent multi-reader support.
-    pub fn open_in_memory() -> Result<Self> { Self::open_in_memory_with_capacity(DEFAULT_INMEM_READER_CAPACITY) }
+    pub fn open_in_memory() -> Result<Self> {
+        Self::open_in_memory_with_capacity(DEFAULT_INMEM_READER_CAPACITY)
+    }
 
     /// Opens an ephemeral WAL-backed SQLite database instance with custom reader capacity.
     pub fn open_in_memory_with_capacity(reader_capacity: usize) -> Result<Self> {
-        let tmp_dir = tempfile::Builder::new().prefix("gpui_tg_mem_").tempdir()
-            .map_err(|e| { TelegramError::Database(format!("Failed to create ephemeral WAL temp directory: {e}")) })?;
+        let tmp_dir = tempfile::Builder::new()
+            .prefix("gpui_tg_mem_")
+            .tempdir()
+            .map_err(|e| {
+                TelegramError::Database(format!(
+                    "Failed to create ephemeral WAL temp directory: {e}"
+                ))
+            })?;
         let db_path = tmp_dir.path().join("inmem.sqlite");
         Self::open_wal_pool(None, db_path, Some(Arc::new(tmp_dir)), reader_capacity)
     }
@@ -121,7 +147,11 @@ impl SqlitePool {
             | OpenFlags::SQLITE_OPEN_URI
             | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = Connection::open_with_flags(path, flags).map_err(|e| {
-            TelegramError::Database(format!("Failed to open SQLite read-only reader '{}': {}", path.display(), e))
+            TelegramError::Database(format!(
+                "Failed to open SQLite read-only reader '{}': {}",
+                path.display(),
+                e
+            ))
         })?;
         Self::apply_reader_pragmas(&conn)?;
         Ok(conn)
@@ -138,12 +168,19 @@ impl SqlitePool {
             PRAGMA temp_store = MEMORY;
             PRAGMA cache_size = -8000;
             "#,
-        ).map_err(|e| TelegramError::Database(format!("Failed to apply writer pragmas: {}", e)))?;
+        )
+        .map_err(|e| TelegramError::Database(format!("Failed to apply writer pragmas: {}", e)))?;
 
-        let integrity: String = conn.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))
-            .map_err(|e| TelegramError::Database(format!("SQLite integrity check failed: {}", e)))?;
+        let integrity: String = conn
+            .query_row("PRAGMA quick_check(1)", [], |row| row.get(0))
+            .map_err(|e| {
+                TelegramError::Database(format!("SQLite integrity check failed: {}", e))
+            })?;
         if !integrity.eq_ignore_ascii_case("ok") {
-            return Err(TelegramError::Database(format!("SQLite integrity check failed: {}", integrity)));
+            return Err(TelegramError::Database(format!(
+                "SQLite integrity check failed: {}",
+                integrity
+            )));
         }
 
         Ok(())
@@ -158,22 +195,34 @@ impl SqlitePool {
             PRAGMA foreign_keys = ON;
             PRAGMA cache_size = -8000;
             "#,
-        ).map_err(|e| TelegramError::Database(format!("Failed to apply reader pragmas: {}", e)))?;
+        )
+        .map_err(|e| TelegramError::Database(format!("Failed to apply reader pragmas: {}", e)))?;
 
         Ok(())
     }
 
     /// Backward-compatible alias for applying writer pragmas.
-    pub fn apply_pragmas(conn: &Connection) -> Result<()> { Self::apply_writer_pragmas(conn) }
+    pub fn apply_pragmas(conn: &Connection) -> Result<()> {
+        Self::apply_writer_pragmas(conn)
+    }
 
     /// Creates a read-only reader connection.
-    fn create_reader_connection(&self) -> Result<Connection> { Self::open_readonly_connection(&self.connect_path) }
+    fn create_reader_connection(&self) -> Result<Connection> {
+        Self::open_readonly_connection(&self.connect_path)
+    }
 
     fn try_reserve_pooled_slot(&self) -> bool {
         let mut cur = self.pooled_created.load(Ordering::Acquire);
         loop {
-            if cur >= self.reader_capacity { return false; }
-            match self.pooled_created.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            if cur >= self.reader_capacity {
+                return false;
+            }
+            match self.pooled_created.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
                 Ok(_) => return true,
                 Err(actual) => cur = actual,
             }
@@ -183,18 +232,30 @@ impl SqlitePool {
     fn try_acquire_ephemeral_slot(&self) -> bool {
         let mut cur = self.ephemeral_active.load(Ordering::Acquire);
         loop {
-            if cur >= MAX_EPHEMERAL_READERS { return false; }
-            match self.ephemeral_active.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            if cur >= MAX_EPHEMERAL_READERS {
+                return false;
+            }
+            match self.ephemeral_active.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
                 Ok(_) => return true,
                 Err(actual) => cur = actual,
             }
         }
     }
 
-    fn notify_reader_waiter(&self) { let _guard = self.reader_wakeup.0.lock(); self.reader_wakeup.1.notify_one(); }
+    fn notify_reader_waiter(&self) {
+        let _guard = self.reader_wakeup.0.lock();
+        self.reader_wakeup.1.notify_one();
+    }
 
     /// Acquires a lock on the exclusive writer connection.
-    pub fn acquire(&self) -> MutexGuard<'_, Connection> { self.writer.lock() }
+    pub fn acquire(&self) -> MutexGuard<'_, Connection> {
+        self.writer.lock()
+    }
 
     /// Executes a read query against the pooled concurrent readers without blocking or being blocked by writers.
     pub fn with_reader<F, R>(&self, f: F) -> Result<R>
@@ -227,11 +288,17 @@ impl SqlitePool {
             let (lock, cvar) = &*self.reader_wakeup;
             let mut guard = lock.lock();
             loop {
-                if let Some(c) = self.readers.pop() { acquired = Some((c, true)); break; }
+                if let Some(c) = self.readers.pop() {
+                    acquired = Some((c, true));
+                    break;
+                }
                 if self.try_reserve_pooled_slot() {
                     drop(guard);
                     match self.create_reader_connection() {
-                        Ok(pooled) => { acquired = Some((pooled, true)); break; }
+                        Ok(pooled) => {
+                            acquired = Some((pooled, true));
+                            break;
+                        }
                         Err(e) => {
                             self.pooled_created.fetch_sub(1, Ordering::Release);
                             self.notify_reader_waiter();
@@ -242,7 +309,10 @@ impl SqlitePool {
                 if self.try_acquire_ephemeral_slot() {
                     drop(guard);
                     match self.create_reader_connection() {
-                        Ok(ephemeral) => { acquired = Some((ephemeral, false)); break; }
+                        Ok(ephemeral) => {
+                            acquired = Some((ephemeral, false));
+                            break;
+                        }
                         Err(e) => {
                             self.ephemeral_active.fetch_sub(1, Ordering::Release);
                             self.notify_reader_waiter();
@@ -251,7 +321,9 @@ impl SqlitePool {
                     }
                 }
                 let now = Instant::now();
-                if now >= deadline { break; }
+                if now >= deadline {
+                    break;
+                }
                 cvar.wait_until(&mut guard, deadline);
             }
             match acquired {
@@ -274,9 +346,11 @@ impl SqlitePool {
             fn drop(&mut self) {
                 if self.should_return {
                     if let Some(c) = self.conn.take() {
-                        if !c.is_autocommit() { let _ = c.execute_batch("ROLLBACK;"); }
-                        let clean = c.is_autocommit()
-                            && c.execute_batch("PRAGMA query_only = ON;").is_ok();
+                        if !c.is_autocommit() {
+                            let _ = c.execute_batch("ROLLBACK;");
+                        }
+                        let clean =
+                            c.is_autocommit() && c.execute_batch("PRAGMA query_only = ON;").is_ok();
                         if clean {
                             let _ = self.pool.readers.push(c);
                         } else if let Ok(fresh) = self.pool.create_reader_connection() {
@@ -294,7 +368,11 @@ impl SqlitePool {
             }
         }
 
-        let guard = ReaderGuard { conn: Some(conn), pool: self, should_return, };
+        let guard = ReaderGuard {
+            conn: Some(conn),
+            pool: self,
+            should_return,
+        };
 
         f(guard.conn.as_ref().unwrap())
     }
@@ -303,7 +381,10 @@ impl SqlitePool {
     pub fn with_writer<F, R>(&self, f: F) -> Result<R>
     where
         F: FnOnce(&mut Connection) -> Result<R>,
-    { let mut guard = self.writer.lock(); f(&mut guard) }
+    {
+        let mut guard = self.writer.lock();
+        f(&mut guard)
+    }
 
     /// Executes a closure inside an atomic `BEGIN IMMEDIATE` SQLite transaction on the writer connection.
     /// Automatically commits if the closure returns `Ok`, or rolls back on `Err`.
@@ -312,15 +393,21 @@ impl SqlitePool {
         F: FnOnce(&Transaction<'_>) -> Result<R>,
     {
         let mut guard = self.writer.lock();
-        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)
+        let tx = guard
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| TelegramError::Database(format!("Failed to begin transaction: {}", e)))?;
 
         match f(&tx) {
             Ok(result) => {
-                tx.commit().map_err(|e| { TelegramError::Database(format!("Failed to commit transaction: {}", e)) })?;
+                tx.commit().map_err(|e| {
+                    TelegramError::Database(format!("Failed to commit transaction: {}", e))
+                })?;
                 Ok(result)
             }
-            Err(e) => { let _ = tx.rollback(); Err(e) }
+            Err(e) => {
+                let _ = tx.rollback();
+                Err(e)
+            }
         }
     }
 
@@ -328,14 +415,22 @@ impl SqlitePool {
     pub fn with_conn<F, R>(&self, f: F) -> Result<R>
     where
         F: FnOnce(&mut Connection) -> Result<R>,
-    { self.with_writer(f) }
+    {
+        self.with_writer(f)
+    }
 
     /// Returns the database path, if file-backed.
-    pub fn path(&self) -> Option<&Path> { self.path.as_deref() }
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
 
     /// Total reader connection capacity in the pool.
-    pub fn reader_capacity(&self) -> usize { self.reader_capacity }
+    pub fn reader_capacity(&self) -> usize {
+        self.reader_capacity
+    }
 
     /// Current available reader connections in the pool.
-    pub fn available_readers(&self) -> usize { self.readers.len() }
+    pub fn available_readers(&self) -> usize {
+        self.readers.len()
+    }
 }

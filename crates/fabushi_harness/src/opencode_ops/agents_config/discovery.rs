@@ -161,9 +161,7 @@ fn parse_agent_markdown(
         .filter(|s| !s.is_empty())
         .cloned()
         .unwrap_or_else(|| format!("Custom agent '{name}' loaded from {}", path.display()));
-    let temperature = meta
-        .get("temperature")
-        .and_then(|s| s.parse::<f32>().ok());
+    let temperature = meta.get("temperature").and_then(|s| s.parse::<f32>().ok());
     let permissions = match mode {
         AgentMode::Plan => plan_mode_rules(plan_dir),
         AgentMode::Explore => explore_mode_rules(),
@@ -262,8 +260,7 @@ pub fn discover_instruction_files(
     global_claude_md: Option<&Path>,
 ) -> Vec<DiscoveredInstructionFile> {
     let canon_start = std::fs::canonicalize(start_dir).unwrap_or_else(|_| start_dir.to_path_buf());
-    let canon_stop =
-        stop_at.map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+    let canon_stop = stop_at.map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
 
     let mut layers: Vec<Vec<DiscoveredInstructionFile>> = Vec::new();
     let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
@@ -308,7 +305,8 @@ pub fn discover_instruction_files(
     let mut out: Vec<DiscoveredInstructionFile> = Vec::new();
     if let Some(global_path) = global_claude_md {
         if global_path.is_file() {
-            let canon = std::fs::canonicalize(global_path).unwrap_or_else(|_| global_path.to_path_buf());
+            let canon =
+                std::fs::canonicalize(global_path).unwrap_or_else(|_| global_path.to_path_buf());
             if seen.insert(canon.clone()) {
                 if let Ok(content) = std::fs::read_to_string(&canon) {
                     out.push(DiscoveredInstructionFile {
@@ -364,10 +362,7 @@ impl InstructionDiscoveryTracker {
             return None;
         }
         self.last_hashes = next_hashes;
-        let names: Vec<String> = files
-            .iter()
-            .map(|f| f.file_name.clone())
-            .collect();
+        let names: Vec<String> = files.iter().map(|f| f.file_name.clone()).collect();
         Some(AgentNotice {
             kind: NoticeKind::Instructions,
             summary: format!("Loaded workspace instructions: {}", names.join(", ")),
@@ -575,10 +570,7 @@ impl LayeredConfigLoader {
         Self::merge_layers(&layers)
     }
 
-    fn load_dir_layers(
-        dir: &Path,
-        kind: ConfigLayerKind,
-    ) -> Result<Vec<ConfigLayer>, ConfigError> {
+    fn load_dir_layers(dir: &Path, kind: ConfigLayerKind) -> Result<Vec<ConfigLayer>, ConfigError> {
         let mut out = Vec::new();
         // Check `opencode.json`, `opencode.jsonc`, and `.opencode/opencode.json(c)`.
         let candidates = [

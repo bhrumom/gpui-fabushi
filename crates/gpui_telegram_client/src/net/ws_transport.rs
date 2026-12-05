@@ -1,31 +1,40 @@
-use crate::net::http_client::{ensure_runtime_handle, HttpClientError};
-use crate::net::proxy::{open_tunneled_tcp, ClientProxyConfig};
+use crate::net::http_client::{HttpClientError, ensure_runtime_handle};
+use crate::net::proxy::{ClientProxyConfig, open_tunneled_tcp};
 use crate::net::ws_channel::WsChannel;
 use futures::{SinkExt, StreamExt};
 use gpui_telegram_proto::ws::{WsClientFrame, WsServerFrame};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, watch};
 use tokio::task::AbortHandle;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{client_async_tls_with_config, connect_async, MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream, client_async_tls_with_config, connect_async,
+};
 use tracing::{debug, info, warn};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ConnectionStatus {
     Connecting,
     Connected,
-    Reconnecting { attempt: u32, next_retry_in_secs: u64 },
-    Offline { reason: String },
+    Reconnecting {
+        attempt: u32,
+        next_retry_in_secs: u64,
+    },
+    Offline {
+        reason: String,
+    },
 }
 
 impl ConnectionStatus {
-    pub fn is_connected(&self) -> bool { matches!(self, ConnectionStatus::Connected) }
+    pub fn is_connected(&self) -> bool {
+        matches!(self, ConnectionStatus::Connected)
+    }
 }
 
 pub struct WsTransport {
@@ -63,7 +72,11 @@ impl WsTransport {
         Self::new_with_runtime(server_url, ws_channel, None)
     }
 
-    pub fn new_with_runtime(server_url: String, ws_channel: WsChannel, runtime_handle: Option<Handle>) -> Self {
+    pub fn new_with_runtime(
+        server_url: String,
+        ws_channel: WsChannel,
+        runtime_handle: Option<Handle>,
+    ) -> Self {
         Self::new_with_runtime_and_max_attempts(
             server_url,
             ws_channel,
@@ -97,32 +110,60 @@ impl WsTransport {
         }
     }
 
-    pub fn set_proxy(&self, proxy: Option<ClientProxyConfig>) { *self.proxy.write() = proxy; }
+    pub fn set_proxy(&self, proxy: Option<ClientProxyConfig>) {
+        *self.proxy.write() = proxy;
+    }
 
-    pub fn proxy(&self) -> Option<ClientProxyConfig> { self.proxy.read().clone() }
+    pub fn proxy(&self) -> Option<ClientProxyConfig> {
+        self.proxy.read().clone()
+    }
 
-    pub fn with_proxy(self, proxy: Option<ClientProxyConfig>) -> Self { self.set_proxy(proxy); self }
+    pub fn with_proxy(self, proxy: Option<ClientProxyConfig>) -> Self {
+        self.set_proxy(proxy);
+        self
+    }
 
-    pub fn max_reconnect_attempts(&self) -> u32 { *self.max_reconnect_attempts.read() }
+    pub fn max_reconnect_attempts(&self) -> u32 {
+        *self.max_reconnect_attempts.read()
+    }
 
-    pub fn set_max_reconnect_attempts(&self, max: u32) { *self.max_reconnect_attempts.write() = max; }
+    pub fn set_max_reconnect_attempts(&self, max: u32) {
+        *self.max_reconnect_attempts.write() = max;
+    }
 
+    pub fn status(&self) -> ConnectionStatus {
+        self.status_rx.borrow().clone()
+    }
 
-    pub fn status(&self) -> ConnectionStatus { self.status_rx.borrow().clone() }
+    pub fn is_connected(&self) -> bool {
+        self.status().is_connected()
+    }
 
-    pub fn is_connected(&self) -> bool { self.status().is_connected() }
+    pub fn subscribe_status(&self) -> watch::Receiver<ConnectionStatus> {
+        self.status_rx.clone()
+    }
 
-    pub fn subscribe_status(&self) -> watch::Receiver<ConnectionStatus> { self.status_rx.clone() }
+    pub fn set_token(&self, token: Option<String>) {
+        *self.token.write() = token;
+    }
 
-    pub fn set_token(&self, token: Option<String>) { *self.token.write() = token; }
-
-    pub fn token(&self) -> Option<String> { self.token.read().clone() }
+    pub fn token(&self) -> Option<String> {
+        self.token.read().clone()
+    }
 
     pub fn start(&self) {
         let _lifecycle = self.lifecycle_lock.lock();
-        { let mut running = self.is_running.write(); if *running { return; } *running = true; }
+        {
+            let mut running = self.is_running.write();
+            if *running {
+                return;
+            }
+            *running = true;
+        }
 
-        if let Some(prev_abort) = self.active_task.lock().take() { prev_abort.abort(); }
+        if let Some(prev_abort) = self.active_task.lock().take() {
+            prev_abort.abort();
+        }
 
         let my_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let _ = self.generation_tx.send(my_gen);
@@ -281,8 +322,12 @@ impl WsTransport {
         *self.is_running.write() = false;
         let next_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let _ = self.generation_tx.send(next_gen);
-        if let Some(abort) = self.active_task.lock().take() { abort.abort(); }
-        let _ = self.status_tx.send(ConnectionStatus::Offline { reason: "Client disconnected".into(), });
+        if let Some(abort) = self.active_task.lock().take() {
+            abort.abort();
+        }
+        let _ = self.status_tx.send(ConnectionStatus::Offline {
+            reason: "Client disconnected".into(),
+        });
     }
 
     pub fn format_ws_url(http_base: &str, token: &str) -> String {
@@ -312,8 +357,11 @@ impl From<tokio_tungstenite::tungstenite::Error> for WsConnectError {
     fn from(err: tokio_tungstenite::tungstenite::Error) -> Self {
         match &err {
             tokio_tungstenite::tungstenite::Error::Http(resp)
-                if resp.status() == tokio_tungstenite::tungstenite::http::StatusCode::UNAUTHORIZED =>
-            { WsConnectError::Unauthorized }
+                if resp.status()
+                    == tokio_tungstenite::tungstenite::http::StatusCode::UNAUTHORIZED =>
+            {
+                WsConnectError::Unauthorized
+            }
             _ => WsConnectError::Transport(err.to_string()),
         }
     }
@@ -325,15 +373,28 @@ pub async fn connect_ws_with_proxy(
 ) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, WsConnectError> {
     crate::ensure_rustls_crypto_provider();
     match proxy {
-        None => { let (stream, _) = connect_async(ws_url).await?; Ok(stream) }
-        Some(cfg) if cfg.is_direct() => { let (stream, _) = connect_async(ws_url).await?; Ok(stream) }
+        None => {
+            let (stream, _) = connect_async(ws_url).await?;
+            Ok(stream)
+        }
+        Some(cfg) if cfg.is_direct() => {
+            let (stream, _) = connect_async(ws_url).await?;
+            Ok(stream)
+        }
         Some(cfg) => {
             let parsed = reqwest::Url::parse(ws_url)
                 .map_err(|e| WsConnectError::Proxy(format!("Invalid WebSocket URL: {e}")))?;
-            let host = parsed.host_str().ok_or_else(|| WsConnectError::Proxy("WebSocket URL missing host".into()))?
-                .trim_matches(|c| c == '[' || c == ']').to_string();
+            let host = parsed
+                .host_str()
+                .ok_or_else(|| WsConnectError::Proxy("WebSocket URL missing host".into()))?
+                .trim_matches(|c| c == '[' || c == ']')
+                .to_string();
             let port = parsed.port_or_known_default().unwrap_or_else(|| {
-                if parsed.scheme().eq_ignore_ascii_case("wss") { 443 } else { 80 }
+                if parsed.scheme().eq_ignore_ascii_case("wss") {
+                    443
+                } else {
+                    80
+                }
             });
             match open_tunneled_tcp(&host, port, cfg).await {
                 Ok(tcp) => {
@@ -351,4 +412,3 @@ pub async fn connect_ws_with_proxy(
         }
     }
 }
-

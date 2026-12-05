@@ -4,19 +4,17 @@
 //! - `24px` `ReferenceChip` token pills (`reference-chip.css`),
 //! - Fabushi -> M1 `render_plush_bot_avatar` normalization helper.
 
+use fabushi_ui_specs::contracts::avatar::{AgentStepActivity, AvatarHue, AvatarMood, BloubShape};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_telegram_proto::miniapp_contracts::FabushiBotSummaryDto;
-use fabushi_ui_specs::contracts::avatar::{AgentStepActivity, AvatarHue, AvatarMood, BloubShape};
 
 pub use crate::components::avatar::{
-    format_fabushi_avatar_shape_spec, parse_fabushi_avatar_spec, ParsedFabushiAvatarSpec,
+    ParsedFabushiAvatarSpec, format_fabushi_avatar_shape_spec, parse_fabushi_avatar_spec,
 };
-use crate::components::avatar::{
-    parse_fabushi_hex_color, render_plush_bot_avatar,
-};
-use crate::theme::openbot_palette::file_reference_tone;
+use crate::components::avatar::{parse_fabushi_hex_color, render_plush_bot_avatar};
 use crate::theme::TdesktopThemePalette;
+use crate::theme::openbot_palette::file_reference_tone;
 
 /// Crisp stroke-vector icons shared across OpenBot Stage Header, Bubbles, Pill Composer & Stack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,13 +145,44 @@ fn paint_stage_icon_part1(
 ) -> bool {
     match kind {
         OpenBotStageIcon::PanelRight => {
-            stroke_poly(window, o, s, w, &[(5.0, 3.5), (19.0, 3.5), (20.5, 5.0), (20.5, 19.0), (19.0, 20.5), (5.0, 20.5), (3.5, 19.0), (3.5, 5.0), (5.0, 3.5)], c);
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[
+                    (5.0, 3.5),
+                    (19.0, 3.5),
+                    (20.5, 5.0),
+                    (20.5, 19.0),
+                    (19.0, 20.5),
+                    (5.0, 20.5),
+                    (3.5, 19.0),
+                    (3.5, 5.0),
+                    (5.0, 3.5),
+                ],
+                c,
+            );
             stroke_poly(window, o, s, w, &[(14.5, 3.5), (14.5, 20.5)], c);
         }
         OpenBotStageIcon::Pin => {
             stroke_poly(window, o, s, w, &[(12.0, 17.0), (12.0, 22.0)], c);
             stroke_poly(window, o, s, w, &[(5.0, 17.0), (19.0, 17.0)], c);
-            stroke_poly(window, o, s, w, &[(7.5, 17.0), (9.0, 11.0), (8.0, 5.0), (16.0, 5.0), (15.0, 11.0), (16.5, 17.0)], c);
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[
+                    (7.5, 17.0),
+                    (9.0, 11.0),
+                    (8.0, 5.0),
+                    (16.0, 5.0),
+                    (15.0, 11.0),
+                    (16.5, 17.0),
+                ],
+                c,
+            );
         }
         OpenBotStageIcon::ChevronDown => {
             stroke_poly(window, o, s, w, &[(6.0, 9.0), (12.0, 15.0), (18.0, 9.0)], c);
@@ -162,54 +191,285 @@ fn paint_stage_icon_part1(
             stroke_poly(window, o, s, w, &[(9.0, 6.0), (15.0, 12.0), (9.0, 18.0)], c);
         }
         OpenBotStageIcon::ChevronUp => {
-            stroke_poly(window, o, s, w, &[(6.0, 15.0), (12.0, 9.0), (18.0, 15.0)], c);
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[(6.0, 15.0), (12.0, 9.0), (18.0, 15.0)],
+                c,
+            );
         }
         OpenBotStageIcon::Plus => {
             stroke_poly(window, o, s, w, &[(12.0, 5.0), (12.0, 19.0)], c);
             stroke_poly(window, o, s, w, &[(5.0, 12.0), (19.0, 12.0)], c);
         }
         OpenBotStageIcon::Search => {
-            stroke_poly(window, o, s, w, &[(11.0, 4.0), (15.5, 5.5), (17.5, 10.5), (15.5, 15.5), (11.0, 17.0), (6.5, 15.5), (4.5, 10.5), (6.5, 5.5), (11.0, 4.0)], c);
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[
+                    (11.0, 4.0),
+                    (15.5, 5.5),
+                    (17.5, 10.5),
+                    (15.5, 15.5),
+                    (11.0, 17.0),
+                    (6.5, 15.5),
+                    (4.5, 10.5),
+                    (6.5, 5.5),
+                    (11.0, 4.0),
+                ],
+                c,
+            );
             stroke_poly(window, o, s, w, &[(16.0, 16.0), (20.5, 20.5)], c);
         }
         OpenBotStageIcon::MoreHorizontal => {
             for cx in [5.5_f32, 12.0, 18.5] {
-                fill_poly(window, o, s, &[(cx - 1.3, 10.7), (cx + 1.3, 10.7), (cx + 1.3, 13.3), (cx - 1.3, 13.3)], c);
+                fill_poly(
+                    window,
+                    o,
+                    s,
+                    &[
+                        (cx - 1.3, 10.7),
+                        (cx + 1.3, 10.7),
+                        (cx + 1.3, 13.3),
+                        (cx - 1.3, 13.3),
+                    ],
+                    c,
+                );
             }
         }
         OpenBotStageIcon::Lock => {
-            stroke_poly(window, o, s, w, &[(6.0, 11.0), (18.0, 11.0), (19.0, 12.0), (19.0, 19.5), (18.0, 20.5), (6.0, 20.5), (5.0, 19.5), (5.0, 12.0), (6.0, 11.0)], c);
-            stroke_poly(window, o, s, w, &[(8.0, 11.0), (8.0, 7.5), (9.5, 5.0), (12.0, 4.2), (14.5, 5.0), (16.0, 7.5), (16.0, 11.0)], c);
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[
+                    (6.0, 11.0),
+                    (18.0, 11.0),
+                    (19.0, 12.0),
+                    (19.0, 19.5),
+                    (18.0, 20.5),
+                    (6.0, 20.5),
+                    (5.0, 19.5),
+                    (5.0, 12.0),
+                    (6.0, 11.0),
+                ],
+                c,
+            );
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[
+                    (8.0, 11.0),
+                    (8.0, 7.5),
+                    (9.5, 5.0),
+                    (12.0, 4.2),
+                    (14.5, 5.0),
+                    (16.0, 7.5),
+                    (16.0, 11.0),
+                ],
+                c,
+            );
         }
         OpenBotStageIcon::Copy => {
-            stroke_poly(window, o, s, w, &[(9.0, 9.0), (19.5, 9.0), (19.5, 19.5), (9.0, 19.5), (9.0, 9.0)], c);
-            stroke_poly(window, o, s, w, &[(6.0, 15.0), (4.5, 15.0), (4.5, 4.5), (15.0, 4.5), (15.0, 6.0)], c);
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[
+                    (9.0, 9.0),
+                    (19.5, 9.0),
+                    (19.5, 19.5),
+                    (9.0, 19.5),
+                    (9.0, 9.0),
+                ],
+                c,
+            );
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[
+                    (6.0, 15.0),
+                    (4.5, 15.0),
+                    (4.5, 4.5),
+                    (15.0, 4.5),
+                    (15.0, 6.0),
+                ],
+                c,
+            );
         }
         OpenBotStageIcon::Reply => {
             stroke_poly(window, o, s, w, &[(9.0, 7.0), (4.0, 12.0), (9.0, 17.0)], c);
-            stroke_poly(window, o, s, w, &[(4.5, 12.0), (15.5, 12.0), (18.5, 13.5), (20.0, 16.5), (20.0, 19.0)], c);
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[
+                    (4.5, 12.0),
+                    (15.5, 12.0),
+                    (18.5, 13.5),
+                    (20.0, 16.5),
+                    (20.0, 19.0),
+                ],
+                c,
+            );
         }
         OpenBotStageIcon::Smile => {
-            stroke_poly(window, o, s, w, &[(12.0, 3.0), (17.5, 5.0), (20.5, 10.0), (20.5, 14.0), (17.5, 19.0), (12.0, 21.0), (6.5, 19.0), (3.5, 14.0), (3.5, 10.0), (6.5, 5.0), (12.0, 3.0)], c);
-            stroke_poly(window, o, s, w, &[(8.5, 14.5), (10.5, 16.5), (13.5, 16.5), (15.5, 14.5)], c);
-            fill_poly(window, o, s, &[(8.2, 8.8), (9.8, 8.8), (9.8, 10.4), (8.2, 10.4)], c);
-            fill_poly(window, o, s, &[(14.2, 8.8), (15.8, 8.8), (15.8, 10.4), (14.2, 10.4)], c);
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[
+                    (12.0, 3.0),
+                    (17.5, 5.0),
+                    (20.5, 10.0),
+                    (20.5, 14.0),
+                    (17.5, 19.0),
+                    (12.0, 21.0),
+                    (6.5, 19.0),
+                    (3.5, 14.0),
+                    (3.5, 10.0),
+                    (6.5, 5.0),
+                    (12.0, 3.0),
+                ],
+                c,
+            );
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[(8.5, 14.5), (10.5, 16.5), (13.5, 16.5), (15.5, 14.5)],
+                c,
+            );
+            fill_poly(
+                window,
+                o,
+                s,
+                &[(8.2, 8.8), (9.8, 8.8), (9.8, 10.4), (8.2, 10.4)],
+                c,
+            );
+            fill_poly(
+                window,
+                o,
+                s,
+                &[(14.2, 8.8), (15.8, 8.8), (15.8, 10.4), (14.2, 10.4)],
+                c,
+            );
         }
         OpenBotStageIcon::Sparkles => {
-            stroke_poly(window, o, s, w, &[(12.0, 3.0), (14.2, 9.8), (21.0, 12.0), (14.2, 14.2), (12.0, 21.0), (9.8, 14.2), (3.0, 12.0), (9.8, 9.8), (12.0, 3.0)], c);
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[
+                    (12.0, 3.0),
+                    (14.2, 9.8),
+                    (21.0, 12.0),
+                    (14.2, 14.2),
+                    (12.0, 21.0),
+                    (9.8, 14.2),
+                    (3.0, 12.0),
+                    (9.8, 9.8),
+                    (12.0, 3.0),
+                ],
+                c,
+            );
         }
         OpenBotStageIcon::Puzzle => {
-            stroke_poly(window, o, s, w, &[(5.0, 9.0), (9.5, 9.0), (10.5, 6.0), (13.5, 6.0), (14.5, 9.0), (19.0, 9.0), (19.0, 19.0), (5.0, 19.0), (5.0, 9.0)], c);
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[
+                    (5.0, 9.0),
+                    (9.5, 9.0),
+                    (10.5, 6.0),
+                    (13.5, 6.0),
+                    (14.5, 9.0),
+                    (19.0, 9.0),
+                    (19.0, 19.0),
+                    (5.0, 19.0),
+                    (5.0, 9.0),
+                ],
+                c,
+            );
         }
         OpenBotStageIcon::Brain => {
             stroke_poly(window, o, s, w, &[(12.0, 5.0), (12.0, 19.5)], c);
-            stroke_poly(window, o, s, w, &[(12.0, 6.0), (8.0, 5.5), (5.0, 8.5), (5.5, 12.0), (5.0, 15.5), (8.0, 18.5), (12.0, 18.0)], c);
-            stroke_poly(window, o, s, w, &[(12.0, 6.0), (16.0, 5.5), (19.0, 8.5), (18.5, 12.0), (19.0, 15.5), (16.0, 18.5), (12.0, 18.0)], c);
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[
+                    (12.0, 6.0),
+                    (8.0, 5.5),
+                    (5.0, 8.5),
+                    (5.5, 12.0),
+                    (5.0, 15.5),
+                    (8.0, 18.5),
+                    (12.0, 18.0),
+                ],
+                c,
+            );
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[
+                    (12.0, 6.0),
+                    (16.0, 5.5),
+                    (19.0, 8.5),
+                    (18.5, 12.0),
+                    (19.0, 15.5),
+                    (16.0, 18.5),
+                    (12.0, 18.0),
+                ],
+                c,
+            );
         }
         OpenBotStageIcon::AlertCircle => {
-            stroke_poly(window, o, s, w, &[(12.0, 3.0), (18.0, 5.5), (21.0, 12.0), (18.0, 18.5), (12.0, 21.0), (6.0, 18.5), (3.0, 12.0), (6.0, 5.5), (12.0, 3.0)], c);
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[
+                    (12.0, 3.0),
+                    (18.0, 5.5),
+                    (21.0, 12.0),
+                    (18.0, 18.5),
+                    (12.0, 21.0),
+                    (6.0, 18.5),
+                    (3.0, 12.0),
+                    (6.0, 5.5),
+                    (12.0, 3.0),
+                ],
+                c,
+            );
             stroke_poly(window, o, s, w, &[(12.0, 7.5), (12.0, 13.0)], c);
-            fill_poly(window, o, s, &[(11.0, 15.5), (13.0, 15.5), (13.0, 17.5), (11.0, 17.5)], c);
+            fill_poly(
+                window,
+                o,
+                s,
+                &[(11.0, 15.5), (13.0, 15.5), (13.0, 17.5), (11.0, 17.5)],
+                c,
+            );
         }
         _ => return false,
     }
@@ -233,17 +493,59 @@ fn paint_stage_icon_part2(
             stroke_poly(window, o, s, w, &[(18.0, 6.0), (6.0, 18.0)], c);
         }
         OpenBotStageIcon::Mic => {
-            stroke_poly(window, o, s, w, &[(9.5, 4.0), (14.5, 4.0), (15.0, 12.0), (13.5, 14.0), (10.5, 14.0), (9.0, 12.0), (9.5, 4.0)], c);
-            stroke_poly(window, o, s, w, &[(6.0, 11.5), (6.5, 15.5), (9.5, 17.5), (14.5, 17.5), (17.5, 15.5), (18.0, 11.5)], c);
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[
+                    (9.5, 4.0),
+                    (14.5, 4.0),
+                    (15.0, 12.0),
+                    (13.5, 14.0),
+                    (10.5, 14.0),
+                    (9.0, 12.0),
+                    (9.5, 4.0),
+                ],
+                c,
+            );
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[
+                    (6.0, 11.5),
+                    (6.5, 15.5),
+                    (9.5, 17.5),
+                    (14.5, 17.5),
+                    (17.5, 15.5),
+                    (18.0, 11.5),
+                ],
+                c,
+            );
             stroke_poly(window, o, s, w, &[(12.0, 17.5), (12.0, 21.0)], c);
             stroke_poly(window, o, s, w, &[(9.0, 21.0), (15.0, 21.0)], c);
         }
         OpenBotStageIcon::ArrowUp => {
             stroke_poly(window, o, s, w, &[(12.0, 19.0), (12.0, 5.0)], c);
-            stroke_poly(window, o, s, w, &[(6.0, 11.0), (12.0, 5.0), (18.0, 11.0)], c);
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[(6.0, 11.0), (12.0, 5.0), (18.0, 11.0)],
+                c,
+            );
         }
         OpenBotStageIcon::StopSquare => {
-            fill_poly(window, o, s, &[(6.5, 6.5), (17.5, 6.5), (17.5, 17.5), (6.5, 17.5)], c);
+            fill_poly(
+                window,
+                o,
+                s,
+                &[(6.5, 6.5), (17.5, 6.5), (17.5, 17.5), (6.5, 17.5)],
+                c,
+            );
         }
         OpenBotStageIcon::AudioLines => {
             stroke_poly(window, o, s, w, &[(4.0, 10.0), (4.0, 14.0)], c);
@@ -253,53 +555,296 @@ fn paint_stage_icon_part2(
             stroke_poly(window, o, s, w, &[(20.0, 10.0), (20.0, 14.0)], c);
         }
         OpenBotStageIcon::FileText => {
-            stroke_poly(window, o, s, w, &[(6.0, 3.5), (14.0, 3.5), (18.5, 8.0), (18.5, 20.5), (6.0, 20.5), (6.0, 3.5)], c);
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[
+                    (6.0, 3.5),
+                    (14.0, 3.5),
+                    (18.5, 8.0),
+                    (18.5, 20.5),
+                    (6.0, 20.5),
+                    (6.0, 3.5),
+                ],
+                c,
+            );
             stroke_poly(window, o, s, w, &[(14.0, 3.5), (14.0, 8.0), (18.5, 8.0)], c);
             stroke_poly(window, o, s, w, &[(9.0, 12.5), (15.5, 12.5)], c);
             stroke_poly(window, o, s, w, &[(9.0, 16.0), (15.5, 16.0)], c);
         }
         OpenBotStageIcon::Globe => {
-            stroke_poly(window, o, s, w, &[(12.0, 3.0), (18.0, 5.5), (21.0, 12.0), (18.0, 18.5), (12.0, 21.0), (6.0, 18.5), (3.0, 12.0), (6.0, 5.5), (12.0, 3.0)], c);
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[
+                    (12.0, 3.0),
+                    (18.0, 5.5),
+                    (21.0, 12.0),
+                    (18.0, 18.5),
+                    (12.0, 21.0),
+                    (6.0, 18.5),
+                    (3.0, 12.0),
+                    (6.0, 5.5),
+                    (12.0, 3.0),
+                ],
+                c,
+            );
             stroke_poly(window, o, s, w, &[(3.2, 12.0), (20.8, 12.0)], c);
-            stroke_poly(window, o, s, w, &[(12.0, 3.0), (9.0, 12.0), (12.0, 21.0), (15.0, 12.0), (12.0, 3.0)], c);
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[
+                    (12.0, 3.0),
+                    (9.0, 12.0),
+                    (12.0, 21.0),
+                    (15.0, 12.0),
+                    (12.0, 3.0),
+                ],
+                c,
+            );
         }
         OpenBotStageIcon::UsersRound => {
-            stroke_poly(window, o, s, w, &[(10.0, 5.0), (13.0, 6.5), (13.0, 10.0), (10.0, 11.5), (7.0, 10.0), (7.0, 6.5), (10.0, 5.0)], c);
-            stroke_poly(window, o, s, w, &[(4.0, 19.5), (5.5, 15.5), (10.0, 14.5), (14.5, 15.5), (16.0, 19.5)], c);
-            stroke_poly(window, o, s, w, &[(15.5, 6.0), (18.0, 7.5), (18.0, 10.5), (15.5, 11.8)], c);
-            stroke_poly(window, o, s, w, &[(17.0, 15.0), (19.5, 16.2), (20.5, 19.5)], c);
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[
+                    (10.0, 5.0),
+                    (13.0, 6.5),
+                    (13.0, 10.0),
+                    (10.0, 11.5),
+                    (7.0, 10.0),
+                    (7.0, 6.5),
+                    (10.0, 5.0),
+                ],
+                c,
+            );
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[
+                    (4.0, 19.5),
+                    (5.5, 15.5),
+                    (10.0, 14.5),
+                    (14.5, 15.5),
+                    (16.0, 19.5),
+                ],
+                c,
+            );
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[(15.5, 6.0), (18.0, 7.5), (18.0, 10.5), (15.5, 11.8)],
+                c,
+            );
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[(17.0, 15.0), (19.5, 16.2), (20.5, 19.5)],
+                c,
+            );
         }
         OpenBotStageIcon::SideQuestion => {
-            stroke_poly(window, o, s, w, &[(12.0, 3.5), (18.0, 6.0), (20.5, 12.0), (18.0, 18.0), (12.0, 20.0), (7.5, 19.5), (4.0, 20.5), (5.0, 16.5), (3.5, 12.0), (6.0, 6.0), (12.0, 3.5)], c);
-            stroke_poly(window, o, s, w, &[(9.5, 9.5), (10.5, 7.8), (13.2, 7.8), (14.2, 9.5), (12.0, 11.5), (12.0, 13.5)], c);
-            fill_poly(window, o, s, &[(11.1, 15.4), (12.9, 15.4), (12.9, 17.2), (11.1, 17.2)], c);
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[
+                    (12.0, 3.5),
+                    (18.0, 6.0),
+                    (20.5, 12.0),
+                    (18.0, 18.0),
+                    (12.0, 20.0),
+                    (7.5, 19.5),
+                    (4.0, 20.5),
+                    (5.0, 16.5),
+                    (3.5, 12.0),
+                    (6.0, 6.0),
+                    (12.0, 3.5),
+                ],
+                c,
+            );
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[
+                    (9.5, 9.5),
+                    (10.5, 7.8),
+                    (13.2, 7.8),
+                    (14.2, 9.5),
+                    (12.0, 11.5),
+                    (12.0, 13.5),
+                ],
+                c,
+            );
+            fill_poly(
+                window,
+                o,
+                s,
+                &[(11.1, 15.4), (12.9, 15.4), (12.9, 17.2), (11.1, 17.2)],
+                c,
+            );
         }
         OpenBotStageIcon::Workflow => {
-            stroke_poly(window, o, s, w, &[(4.0, 4.0), (10.0, 4.0), (10.0, 10.0), (4.0, 10.0), (4.0, 4.0)], c);
-            stroke_poly(window, o, s, w, &[(14.0, 14.0), (20.0, 14.0), (20.0, 20.0), (14.0, 20.0), (14.0, 14.0)], c);
-            stroke_poly(window, o, s, w, &[(7.0, 10.0), (7.0, 17.0), (14.0, 17.0)], c);
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[
+                    (4.0, 4.0),
+                    (10.0, 4.0),
+                    (10.0, 10.0),
+                    (4.0, 10.0),
+                    (4.0, 4.0),
+                ],
+                c,
+            );
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[
+                    (14.0, 14.0),
+                    (20.0, 14.0),
+                    (20.0, 20.0),
+                    (14.0, 20.0),
+                    (14.0, 14.0),
+                ],
+                c,
+            );
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[(7.0, 10.0), (7.0, 17.0), (14.0, 17.0)],
+                c,
+            );
         }
         OpenBotStageIcon::NewChat => {
-            stroke_poly(window, o, s, w, &[(11.0, 5.0), (5.0, 5.0), (4.0, 6.0), (4.0, 19.0), (5.0, 20.0), (18.0, 20.0), (19.0, 19.0), (19.0, 13.0)], c);
-            stroke_poly(window, o, s, w, &[(10.0, 14.0), (18.5, 5.5), (20.0, 7.0), (11.5, 15.5), (9.5, 16.0), (10.0, 14.0)], c);
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[
+                    (11.0, 5.0),
+                    (5.0, 5.0),
+                    (4.0, 6.0),
+                    (4.0, 19.0),
+                    (5.0, 20.0),
+                    (18.0, 20.0),
+                    (19.0, 19.0),
+                    (19.0, 13.0),
+                ],
+                c,
+            );
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[
+                    (10.0, 14.0),
+                    (18.5, 5.5),
+                    (20.0, 7.0),
+                    (11.5, 15.5),
+                    (9.5, 16.0),
+                    (10.0, 14.0),
+                ],
+                c,
+            );
         }
         OpenBotStageIcon::Pause => {
-            fill_poly(window, o, s, &[(6.0, 5.0), (10.0, 5.0), (10.0, 19.0), (6.0, 19.0)], c);
-            fill_poly(window, o, s, &[(14.0, 5.0), (18.0, 5.0), (18.0, 19.0), (14.0, 19.0)], c);
+            fill_poly(
+                window,
+                o,
+                s,
+                &[(6.0, 5.0), (10.0, 5.0), (10.0, 19.0), (6.0, 19.0)],
+                c,
+            );
+            fill_poly(
+                window,
+                o,
+                s,
+                &[(14.0, 5.0), (18.0, 5.0), (18.0, 19.0), (14.0, 19.0)],
+                c,
+            );
         }
         OpenBotStageIcon::Play => {
             fill_poly(window, o, s, &[(7.0, 5.0), (19.0, 12.0), (7.0, 19.0)], c);
         }
         OpenBotStageIcon::SteerZap => {
-            stroke_poly(window, o, s, w, &[(13.0, 3.0), (5.0, 13.5), (11.5, 13.5), (10.5, 21.0), (19.0, 10.5), (12.5, 10.5), (13.0, 3.0)], c);
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[
+                    (13.0, 3.0),
+                    (5.0, 13.5),
+                    (11.5, 13.5),
+                    (10.5, 21.0),
+                    (19.0, 10.5),
+                    (12.5, 10.5),
+                    (13.0, 3.0),
+                ],
+                c,
+            );
         }
         OpenBotStageIcon::Trash => {
             stroke_poly(window, o, s, w, &[(4.5, 6.5), (19.5, 6.5)], c);
-            stroke_poly(window, o, s, w, &[(9.0, 6.5), (9.5, 4.0), (14.5, 4.0), (15.0, 6.5)], c);
-            stroke_poly(window, o, s, w, &[(6.5, 6.5), (7.5, 20.0), (16.5, 20.0), (17.5, 6.5)], c);
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[(9.0, 6.5), (9.5, 4.0), (14.5, 4.0), (15.0, 6.5)],
+                c,
+            );
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[(6.5, 6.5), (7.5, 20.0), (16.5, 20.0), (17.5, 6.5)],
+                c,
+            );
         }
         OpenBotStageIcon::Edit => {
-            stroke_poly(window, o, s, w, &[(4.5, 19.5), (6.0, 14.5), (16.5, 4.0), (20.0, 7.5), (9.5, 18.0), (4.5, 19.5)], c);
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[
+                    (4.5, 19.5),
+                    (6.0, 14.5),
+                    (16.5, 4.0),
+                    (20.0, 7.5),
+                    (9.5, 18.0),
+                    (4.5, 19.5),
+                ],
+                c,
+            );
         }
         OpenBotStageIcon::Menu => {
             stroke_poly(window, o, s, w, &[(4.5, 7.0), (19.5, 7.0)], c);
@@ -307,9 +852,23 @@ fn paint_stage_icon_part2(
             stroke_poly(window, o, s, w, &[(4.5, 17.0), (15.5, 17.0)], c);
         }
         OpenBotStageIcon::MaximizeDiagonal => {
-            stroke_poly(window, o, s, w, &[(14.0, 5.0), (19.0, 5.0), (19.0, 10.0)], c);
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[(14.0, 5.0), (19.0, 5.0), (19.0, 10.0)],
+                c,
+            );
             stroke_poly(window, o, s, w, &[(19.0, 5.0), (13.5, 10.5)], c);
-            stroke_poly(window, o, s, w, &[(10.0, 19.0), (5.0, 19.0), (5.0, 14.0)], c);
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[(10.0, 19.0), (5.0, 19.0), (5.0, 14.0)],
+                c,
+            );
             stroke_poly(window, o, s, w, &[(5.0, 19.0), (10.5, 13.5)], c);
         }
         OpenBotStageIcon::MinimizeBar => {
@@ -340,15 +899,46 @@ fn paint_stage_icon_part2(
             );
         }
         OpenBotStageIcon::Terminal => {
-            stroke_poly(window, o, s, w, &[(4.5, 4.5), (19.5, 4.5), (20.5, 5.5), (20.5, 18.5), (19.5, 19.5), (4.5, 19.5), (3.5, 18.5), (3.5, 5.5), (4.5, 4.5)], c);
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[
+                    (4.5, 4.5),
+                    (19.5, 4.5),
+                    (20.5, 5.5),
+                    (20.5, 18.5),
+                    (19.5, 19.5),
+                    (4.5, 19.5),
+                    (3.5, 18.5),
+                    (3.5, 5.5),
+                    (4.5, 4.5),
+                ],
+                c,
+            );
             stroke_poly(window, o, s, w, &[(7.5, 9.5), (10.5, 12.0), (7.5, 14.5)], c);
             stroke_poly(window, o, s, w, &[(12.5, 14.5), (16.5, 14.5)], c);
         }
         OpenBotStageIcon::Presentation => {
             stroke_poly(window, o, s, w, &[(4.0, 4.5), (20.0, 4.5)], c);
-            stroke_poly(window, o, s, w, &[(5.5, 4.5), (5.5, 15.0), (18.5, 15.0), (18.5, 4.5)], c);
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[(5.5, 4.5), (5.5, 15.0), (18.5, 15.0), (18.5, 4.5)],
+                c,
+            );
             stroke_poly(window, o, s, w, &[(12.0, 15.0), (12.0, 20.0)], c);
-            stroke_poly(window, o, s, w, &[(8.5, 20.0), (12.0, 17.5), (15.5, 20.0)], c);
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[(8.5, 20.0), (12.0, 17.5), (15.5, 20.0)],
+                c,
+            );
         }
         OpenBotStageIcon::Phone => {
             stroke_poly(
@@ -378,16 +968,62 @@ fn paint_stage_icon_part2(
         }
         OpenBotStageIcon::Bell => {
             stroke_poly(window, o, s, w, &[(6.0, 16.5), (18.0, 16.5)], c);
-            stroke_poly(window, o, s, w, &[(7.2, 16.5), (7.5, 10.5), (9.2, 6.5), (12.0, 5.0), (14.8, 6.5), (16.5, 10.5), (16.8, 16.5)], c);
-            stroke_poly(window, o, s, w, &[(10.2, 19.2), (12.0, 20.5), (13.8, 19.2)], c);
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[
+                    (7.2, 16.5),
+                    (7.5, 10.5),
+                    (9.2, 6.5),
+                    (12.0, 5.0),
+                    (14.8, 6.5),
+                    (16.5, 10.5),
+                    (16.8, 16.5),
+                ],
+                c,
+            );
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[(10.2, 19.2), (12.0, 20.5), (13.8, 19.2)],
+                c,
+            );
         }
         OpenBotStageIcon::Laptop => {
-            stroke_poly(window, o, s, w, &[(5.5, 5.5), (18.5, 5.5), (18.5, 15.5), (5.5, 15.5), (5.5, 5.5)], c);
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[
+                    (5.5, 5.5),
+                    (18.5, 5.5),
+                    (18.5, 15.5),
+                    (5.5, 15.5),
+                    (5.5, 5.5),
+                ],
+                c,
+            );
             stroke_poly(window, o, s, w, &[(3.0, 18.5), (21.0, 18.5)], c);
         }
         OpenBotStageIcon::ListTasks => {
             for y in [7.0_f32, 12.0, 17.0] {
-                fill_poly(window, o, s, &[(4.2, y - 1.1), (6.4, y - 1.1), (6.4, y + 1.1), (4.2, y + 1.1)], c);
+                fill_poly(
+                    window,
+                    o,
+                    s,
+                    &[
+                        (4.2, y - 1.1),
+                        (6.4, y - 1.1),
+                        (6.4, y + 1.1),
+                        (4.2, y + 1.1),
+                    ],
+                    c,
+                );
                 stroke_poly(window, o, s, w, &[(9.0, y), (19.5, y)], c);
             }
         }
@@ -410,20 +1046,98 @@ fn paint_stage_icon_part2(
                 ],
                 c,
             );
-            stroke_poly(window, o, s, w, &[(8.8, 12.2), (11.2, 14.6), (15.8, 9.6)], c);
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[(8.8, 12.2), (11.2, 14.6), (15.8, 9.6)],
+                c,
+            );
         }
         OpenBotStageIcon::Fingerprint => {
-            stroke_poly(window, o, s, w, &[(7.5, 6.5), (10.0, 4.5), (14.0, 4.5), (16.5, 6.5)], c);
-            stroke_poly(window, o, s, w, &[(5.5, 12.5), (5.5, 9.5), (8.0, 7.2), (12.0, 6.8), (16.0, 7.2), (18.5, 9.5), (18.5, 13.5), (17.5, 17.5)], c);
-            stroke_poly(window, o, s, w, &[(8.2, 17.0), (8.2, 11.2), (10.0, 9.5), (14.0, 9.5), (15.8, 11.2), (15.8, 14.8), (14.2, 19.2)], c);
-            stroke_poly(window, o, s, w, &[(11.2, 19.8), (11.2, 12.5), (12.8, 12.0), (13.0, 15.8), (11.8, 19.5)], c);
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[(7.5, 6.5), (10.0, 4.5), (14.0, 4.5), (16.5, 6.5)],
+                c,
+            );
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[
+                    (5.5, 12.5),
+                    (5.5, 9.5),
+                    (8.0, 7.2),
+                    (12.0, 6.8),
+                    (16.0, 7.2),
+                    (18.5, 9.5),
+                    (18.5, 13.5),
+                    (17.5, 17.5),
+                ],
+                c,
+            );
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[
+                    (8.2, 17.0),
+                    (8.2, 11.2),
+                    (10.0, 9.5),
+                    (14.0, 9.5),
+                    (15.8, 11.2),
+                    (15.8, 14.8),
+                    (14.2, 19.2),
+                ],
+                c,
+            );
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[
+                    (11.2, 19.8),
+                    (11.2, 12.5),
+                    (12.8, 12.0),
+                    (13.0, 15.8),
+                    (11.8, 19.5),
+                ],
+                c,
+            );
         }
         OpenBotStageIcon::CalendarClock => {
-            stroke_poly(window, o, s, w, &[(4.5, 6.5), (19.5, 6.5), (19.5, 19.5), (4.5, 19.5), (4.5, 6.5)], c);
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[
+                    (4.5, 6.5),
+                    (19.5, 6.5),
+                    (19.5, 19.5),
+                    (4.5, 19.5),
+                    (4.5, 6.5),
+                ],
+                c,
+            );
             stroke_poly(window, o, s, w, &[(8.0, 3.8), (8.0, 6.5)], c);
             stroke_poly(window, o, s, w, &[(16.0, 3.8), (16.0, 6.5)], c);
             stroke_poly(window, o, s, w, &[(4.5, 10.2), (19.5, 10.2)], c);
-            stroke_poly(window, o, s, w, &[(12.0, 12.2), (12.0, 15.2), (14.5, 16.5)], c);
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[(12.0, 12.2), (12.0, 15.2), (14.5, 16.5)],
+                c,
+            );
         }
         OpenBotStageIcon::Folder => {
             stroke_poly(
@@ -444,7 +1158,20 @@ fn paint_stage_icon_part2(
             );
         }
         OpenBotStageIcon::Table => {
-            stroke_poly(window, o, s, w, &[(4.0, 5.0), (20.0, 5.0), (20.0, 19.0), (4.0, 19.0), (4.0, 5.0)], c);
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[
+                    (4.0, 5.0),
+                    (20.0, 5.0),
+                    (20.0, 19.0),
+                    (4.0, 19.0),
+                    (4.0, 5.0),
+                ],
+                c,
+            );
             stroke_poly(window, o, s, w, &[(4.0, 9.8), (20.0, 9.8)], c);
             stroke_poly(window, o, s, w, &[(4.0, 14.4), (20.0, 14.4)], c);
             stroke_poly(window, o, s, w, &[(10.0, 5.0), (10.0, 19.0)], c);
@@ -453,9 +1180,27 @@ fn paint_stage_icon_part2(
             stroke_poly(window, o, s, w, &[(4.5, 7.0), (19.5, 7.0)], c);
             stroke_poly(window, o, s, w, &[(4.5, 12.0), (19.5, 12.0)], c);
             stroke_poly(window, o, s, w, &[(4.5, 17.0), (19.5, 17.0)], c);
-            fill_poly(window, o, s, &[(8.5, 5.2), (11.5, 5.2), (11.5, 8.8), (8.5, 8.8)], c);
-            fill_poly(window, o, s, &[(13.5, 10.2), (16.5, 10.2), (16.5, 13.8), (13.5, 13.8)], c);
-            fill_poly(window, o, s, &[(7.5, 15.2), (10.5, 15.2), (10.5, 18.8), (7.5, 18.8)], c);
+            fill_poly(
+                window,
+                o,
+                s,
+                &[(8.5, 5.2), (11.5, 5.2), (11.5, 8.8), (8.5, 8.8)],
+                c,
+            );
+            fill_poly(
+                window,
+                o,
+                s,
+                &[(13.5, 10.2), (16.5, 10.2), (16.5, 13.8), (13.5, 13.8)],
+                c,
+            );
+            fill_poly(
+                window,
+                o,
+                s,
+                &[(7.5, 15.2), (10.5, 15.2), (10.5, 18.8), (7.5, 18.8)],
+                c,
+            );
         }
         OpenBotStageIcon::Gauge => {
             stroke_poly(
@@ -475,12 +1220,39 @@ fn paint_stage_icon_part2(
                 c,
             );
             stroke_poly(window, o, s, w, &[(12.0, 15.0), (16.0, 10.2)], c);
-            fill_poly(window, o, s, &[(10.8, 13.8), (13.2, 13.8), (13.2, 16.2), (10.8, 16.2)], c);
+            fill_poly(
+                window,
+                o,
+                s,
+                &[(10.8, 13.8), (13.2, 13.8), (13.2, 16.2), (10.8, 16.2)],
+                c,
+            );
         }
         OpenBotStageIcon::Shuffle => {
-            stroke_poly(window, o, s, w, &[(4.0, 7.0), (8.5, 7.0), (15.5, 17.0), (19.5, 17.0)], c);
-            stroke_poly(window, o, s, w, &[(17.0, 14.5), (19.5, 17.0), (17.0, 19.5)], c);
-            stroke_poly(window, o, s, w, &[(4.0, 17.0), (8.5, 17.0), (15.5, 7.0), (19.5, 7.0)], c);
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[(4.0, 7.0), (8.5, 7.0), (15.5, 17.0), (19.5, 17.0)],
+                c,
+            );
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[(17.0, 14.5), (19.5, 17.0), (17.0, 19.5)],
+                c,
+            );
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[(4.0, 17.0), (8.5, 17.0), (15.5, 7.0), (19.5, 7.0)],
+                c,
+            );
             stroke_poly(window, o, s, w, &[(17.0, 4.5), (19.5, 7.0), (17.0, 9.5)], c);
         }
         OpenBotStageIcon::RotateCcw => {
@@ -506,11 +1278,44 @@ fn paint_stage_icon_part2(
         OpenBotStageIcon::Upload => {
             stroke_poly(window, o, s, w, &[(12.0, 15.5), (12.0, 5.0)], c);
             stroke_poly(window, o, s, w, &[(7.5, 9.5), (12.0, 5.0), (16.5, 9.5)], c);
-            stroke_poly(window, o, s, w, &[(4.5, 15.5), (4.5, 19.0), (19.5, 19.0), (19.5, 15.5)], c);
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[(4.5, 15.5), (4.5, 19.0), (19.5, 19.0), (19.5, 15.5)],
+                c,
+            );
         }
         OpenBotStageIcon::Cpu => {
-            stroke_poly(window, o, s, w, &[(7.0, 7.0), (17.0, 7.0), (17.0, 17.0), (7.0, 17.0), (7.0, 7.0)], c);
-            stroke_poly(window, o, s, w, &[(10.0, 10.0), (14.0, 10.0), (14.0, 14.0), (10.0, 14.0), (10.0, 10.0)], c);
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[
+                    (7.0, 7.0),
+                    (17.0, 7.0),
+                    (17.0, 17.0),
+                    (7.0, 17.0),
+                    (7.0, 7.0),
+                ],
+                c,
+            );
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[
+                    (10.0, 10.0),
+                    (14.0, 10.0),
+                    (14.0, 14.0),
+                    (10.0, 14.0),
+                    (10.0, 10.0),
+                ],
+                c,
+            );
             for p in [9.5_f32, 14.5] {
                 stroke_poly(window, o, s, w, &[(p, 4.0), (p, 7.0)], c);
                 stroke_poly(window, o, s, w, &[(p, 17.0), (p, 20.0)], c);
@@ -520,26 +1325,125 @@ fn paint_stage_icon_part2(
         }
         OpenBotStageIcon::ArrowLeftRight => {
             stroke_poly(window, o, s, w, &[(5.0, 8.5), (19.0, 8.5)], c);
-            stroke_poly(window, o, s, w, &[(15.5, 5.2), (19.0, 8.5), (15.5, 11.8)], c);
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[(15.5, 5.2), (19.0, 8.5), (15.5, 11.8)],
+                c,
+            );
             stroke_poly(window, o, s, w, &[(19.0, 15.5), (5.0, 15.5)], c);
             stroke_poly(window, o, s, w, &[(8.5, 12.2), (5.0, 15.5), (8.5, 18.8)], c);
         }
         OpenBotStageIcon::Blocks => {
-            stroke_poly(window, o, s, w, &[(4.5, 4.5), (10.5, 4.5), (10.5, 10.5), (4.5, 10.5), (4.5, 4.5)], c);
-            stroke_poly(window, o, s, w, &[(13.5, 4.5), (19.5, 4.5), (19.5, 10.5), (13.5, 10.5), (13.5, 4.5)], c);
-            stroke_poly(window, o, s, w, &[(4.5, 13.5), (10.5, 13.5), (10.5, 19.5), (4.5, 19.5), (4.5, 13.5)], c);
-            stroke_poly(window, o, s, w, &[(13.5, 13.5), (19.5, 13.5), (19.5, 19.5), (13.5, 19.5), (13.5, 13.5)], c);
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[
+                    (4.5, 4.5),
+                    (10.5, 4.5),
+                    (10.5, 10.5),
+                    (4.5, 10.5),
+                    (4.5, 4.5),
+                ],
+                c,
+            );
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[
+                    (13.5, 4.5),
+                    (19.5, 4.5),
+                    (19.5, 10.5),
+                    (13.5, 10.5),
+                    (13.5, 4.5),
+                ],
+                c,
+            );
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[
+                    (4.5, 13.5),
+                    (10.5, 13.5),
+                    (10.5, 19.5),
+                    (4.5, 19.5),
+                    (4.5, 13.5),
+                ],
+                c,
+            );
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[
+                    (13.5, 13.5),
+                    (19.5, 13.5),
+                    (19.5, 19.5),
+                    (13.5, 19.5),
+                    (13.5, 13.5),
+                ],
+                c,
+            );
         }
         OpenBotStageIcon::BookMarked => {
-            stroke_poly(window, o, s, w, &[(5.5, 4.0), (18.5, 4.0), (18.5, 20.0), (5.5, 20.0), (5.5, 4.0)], c);
-            stroke_poly(window, o, s, w, &[(11.0, 4.0), (11.0, 11.5), (13.5, 9.5), (16.0, 11.5), (16.0, 4.0)], c);
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[
+                    (5.5, 4.0),
+                    (18.5, 4.0),
+                    (18.5, 20.0),
+                    (5.5, 20.0),
+                    (5.5, 4.0),
+                ],
+                c,
+            );
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[
+                    (11.0, 4.0),
+                    (11.0, 11.5),
+                    (13.5, 9.5),
+                    (16.0, 11.5),
+                    (16.0, 4.0),
+                ],
+                c,
+            );
             stroke_poly(window, o, s, w, &[(5.5, 16.8), (18.5, 16.8)], c);
         }
         OpenBotStageIcon::Minimize2 => {
             // Lucide minimize-2: opposing diagonal inward arrows (OpenBot "立即压缩" / "Compact now")
-            stroke_poly(window, o, s, w, &[(4.0, 14.0), (10.0, 14.0), (10.0, 20.0)], c);
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[(4.0, 14.0), (10.0, 14.0), (10.0, 20.0)],
+                c,
+            );
             stroke_poly(window, o, s, w, &[(3.5, 20.5), (10.0, 14.0)], c);
-            stroke_poly(window, o, s, w, &[(20.0, 10.0), (14.0, 10.0), (14.0, 4.0)], c);
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[(20.0, 10.0), (14.0, 10.0), (14.0, 4.0)],
+                c,
+            );
             stroke_poly(window, o, s, w, &[(20.5, 3.5), (14.0, 10.0)], c);
         }
         OpenBotStageIcon::CircleCheck => {
@@ -563,12 +1467,32 @@ fn paint_stage_icon_part2(
                 ],
                 c,
             );
-            stroke_poly(window, o, s, w, &[(8.5, 12.2), (11.0, 14.8), (16.0, 9.5)], c);
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[(8.5, 12.2), (11.0, 14.8), (16.0, 9.5)],
+                c,
+            );
         }
         OpenBotStageIcon::TriangleAlert => {
-            stroke_poly(window, o, s, w, &[(12.0, 3.5), (20.8, 19.5), (3.2, 19.5), (12.0, 3.5)], c);
+            stroke_poly(
+                window,
+                o,
+                s,
+                w,
+                &[(12.0, 3.5), (20.8, 19.5), (3.2, 19.5), (12.0, 3.5)],
+                c,
+            );
             stroke_poly(window, o, s, w, &[(12.0, 9.5), (12.0, 14.0)], c);
-            fill_poly(window, o, s, &[(11.1, 16.0), (12.9, 16.0), (12.9, 17.8), (11.1, 17.8)], c);
+            fill_poly(
+                window,
+                o,
+                s,
+                &[(11.1, 16.0), (12.9, 16.0), (12.9, 17.8), (11.1, 17.8)],
+                c,
+            );
         }
         _ => {}
     }
@@ -722,7 +1646,10 @@ pub fn render_fabushi_plush_avatar_interactive(
                 format!("{seed}:flat:0")
             };
             let auto_hex = if parsed.color_hex.is_none() && parsed.hue.is_none() {
-                Some(fabushi_ui_specs::contracts::avatar::bloub_avatar_profile(seed, None, None).color)
+                Some(
+                    fabushi_ui_specs::contracts::avatar::bloub_avatar_profile(seed, None, None)
+                        .color,
+                )
             } else {
                 None
             };
@@ -839,12 +1766,12 @@ pub fn render_fabushi_plush_avatar(
 /// Maps `bot_activity_state` string to OpenBot `AvatarMood` & optional `AgentStepActivity`.
 /// Generic `"thinking" | "working" | "reviewing"` returns `(Working, None)` so OpenBot renders
 /// `PlushState::Thinking` (3 pulsing thinking dots + up-right gaze) in stage headers/activity rows.
-pub fn activity_str_to_openbot_mood(
-    state: &str,
-) -> (AvatarMood, Option<AgentStepActivity>) {
+pub fn activity_str_to_openbot_mood(state: &str) -> (AvatarMood, Option<AgentStepActivity>) {
     match state.trim().to_ascii_lowercase().as_str() {
         "" | "idle" => (AvatarMood::Idle, None),
-        "tool" | "searching" | "search" => (AvatarMood::Working, Some(AgentStepActivity::Searching)),
+        "tool" | "searching" | "search" => {
+            (AvatarMood::Working, Some(AgentStepActivity::Searching))
+        }
         "browsing" | "browser" => (AvatarMood::Working, Some(AgentStepActivity::Browsing)),
         "reading" | "read" => (AvatarMood::Working, Some(AgentStepActivity::Reading)),
         "running" | "shell" | "terminal" | "coding" => {

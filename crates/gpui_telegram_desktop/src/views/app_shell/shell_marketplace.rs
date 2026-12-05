@@ -14,17 +14,13 @@ use fabushi_harness::marketplace::{
 use gpui::{ClipboardItem, Context};
 use gpui_telegram_agent::mcp::registry::McpRegistry;
 use gpui_telegram_client::TelegramClient;
-use gpui_telegram_proto::marketplace::{
-    ConnectMarketplaceAppRequest, MarketplaceConnectionDto,
-};
+use gpui_telegram_proto::marketplace::{ConnectMarketplaceAppRequest, MarketplaceConnectionDto};
 use parking_lot::RwLock;
 
 use crate::i18n::tr_str;
-use crate::views::app_shell::provider_reauth::open_external_url_in_system_browser;
 use crate::views::app_shell::bot_fusion_runtime::FabushiBotFusionRuntime;
-use crate::views::content_hub::{
-    ContentHubSection, MarketplaceNavTab, MarketplaceRoute,
-};
+use crate::views::app_shell::provider_reauth::open_external_url_in_system_browser;
+use crate::views::content_hub::{ContentHubSection, MarketplaceNavTab, MarketplaceRoute};
 use crate::views::shell::{ActiveWorkspacePanel, AppShell};
 
 #[derive(Clone)]
@@ -74,7 +70,12 @@ pub fn sync_openbot_marketplace_into_mcp_registry_with_live_ctx(
 
 impl AppShell {
     pub fn sync_marketplace_connections_to_local_fabushi(&mut self, cx: &mut Context<Self>) {
-        let conns = self.content_hub.read(cx).marketplace.server_connections.clone();
+        let conns = self
+            .content_hub
+            .read(cx)
+            .marketplace
+            .server_connections
+            .clone();
         let connected_count = conns.values().filter(|c| c.status == "connected").count();
         self.content_hub.update(cx, |hub, hcx| {
             hub.marketplace.connected_apps = conns
@@ -103,7 +104,10 @@ impl AppShell {
     pub fn open_marketplace_app_detail(&mut self, app_id: String, cx: &mut Context<Self>) {
         self.open_marketplace_tab(MarketplaceNavTab::Apps, cx);
         self.content_hub.update(cx, |hub, hcx| {
-            hub.marketplace.stack = vec![MarketplaceRoute::Browse, MarketplaceRoute::AppDetail { app_id }];
+            hub.marketplace.stack = vec![
+                MarketplaceRoute::Browse,
+                MarketplaceRoute::AppDetail { app_id },
+            ];
             hcx.notify();
         });
     }
@@ -270,14 +274,20 @@ impl AppShell {
 
     pub fn handle_marketplace_probe_app(&mut self, app_id: String, cx: &mut Context<Self>) {
         self.refresh_marketplace_from_server(cx);
-        let msg = tr_str(self.active_lang_id(), "已刷新应用连接状态", "Refreshed app connection status");
+        let msg = tr_str(
+            self.active_lang_id(),
+            "已刷新应用连接状态",
+            "Refreshed app connection status",
+        );
         self.show_non_chat_toast(format!("{msg}: {app_id}"), 2000, cx);
     }
 
     pub fn handle_marketplace_disconnect_app(&mut self, app_id: String, cx: &mut Context<Self>) {
         self.content_hub.update(cx, |hub, hcx| {
             hub.marketplace.server_connections.remove(&app_id);
-            hub.marketplace.connected_apps.retain(|a| a.app_id != app_id);
+            hub.marketplace
+                .connected_apps
+                .retain(|a| a.app_id != app_id);
             hcx.notify();
         });
         let Some(token) = self.session_sync.session_token.clone() else {
@@ -376,10 +386,18 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         let target = if !url.trim().is_empty() { url } else { name };
-        self.show_non_chat_toast(format!("MCP server configuration valid: {target}"), 2000, cx);
+        self.show_non_chat_toast(
+            format!("MCP server configuration valid: {target}"),
+            2000,
+            cx,
+        );
     }
 
-    pub fn handle_marketplace_remove_custom_mcp(&mut self, server_id: String, cx: &mut Context<Self>) {
+    pub fn handle_marketplace_remove_custom_mcp(
+        &mut self,
+        server_id: String,
+        cx: &mut Context<Self>,
+    ) {
         self.content_hub.update(cx, |hub, hcx| {
             hub.marketplace.mcp_servers.retain(|s| s.id != server_id);
             hcx.notify();
@@ -441,7 +459,13 @@ impl AppShell {
                     .iter()
                     .find(|s| s.slug == slug)
                 {
-                    let _ = rt.save_skill_simple(&agent_id, &item.slug, &item.name, &item.description, &item.skill_md);
+                    let _ = rt.save_skill_simple(
+                        &agent_id,
+                        &item.slug,
+                        &item.name,
+                        &item.description,
+                        &item.skill_md,
+                    );
                 }
             } else {
                 rt.remove_skill(&agent_id, &slug);
@@ -497,7 +521,11 @@ impl AppShell {
         url: String,
         cx: &mut Context<Self>,
     ) {
-        self.show_non_chat_toast(format!("Processed OAuth callback ({} chars)", url.len()), 2000, cx);
+        self.show_non_chat_toast(
+            format!("Processed OAuth callback ({} chars)", url.len()),
+            2000,
+            cx,
+        );
         self.refresh_marketplace_from_server(cx);
     }
 

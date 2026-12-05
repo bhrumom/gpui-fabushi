@@ -42,9 +42,6 @@ impl Default for WindowHistoryHider {
 
 impl Render for WindowHistoryHider {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .absolute()
-            .inset_0()
-            .bg(rgba(0x0E1621FF))
+        div().absolute().inset_0().bg(rgba(0x0E1621FF))
     }
 }

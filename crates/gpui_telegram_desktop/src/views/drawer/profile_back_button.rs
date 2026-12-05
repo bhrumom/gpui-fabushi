@@ -119,14 +119,20 @@ impl Render for ProfileBackButton {
             .cursor_pointer()
             .opacity(self.opacity)
             .hover(|s| s.bg(rgb(0xF5F7FA)))
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _window, cx| {
-                this.set_pressed(true);
-                cx.notify();
-            }))
-            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _window, cx| {
-                this.set_pressed(false);
-                cx.notify();
-            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _window, cx| {
+                    this.set_pressed(true);
+                    cx.notify();
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _window, cx| {
+                    this.set_pressed(false);
+                    cx.notify();
+                }),
+            )
             .child(
                 div()
                     .flex()
@@ -144,7 +150,7 @@ impl Render for ProfileBackButton {
                     })
                     .text_color(rgb(0x222222))
                     .font_weight(FontWeight::BOLD)
-                    .child("‹")
+                    .child("‹"),
             )
             .child(
                 div()
@@ -158,7 +164,7 @@ impl Render for ProfileBackButton {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(0x222222))
                             .overflow_hidden()
-                            .child(self.text.clone())
+                            .child(self.text.clone()),
                     )
                     .children(self.subtext.as_ref().map(|sub| {
                         div()
@@ -166,7 +172,7 @@ impl Render for ProfileBackButton {
                             .text_color(rgb(0x707579))
                             .overflow_hidden()
                             .child(sub.clone())
-                    }))
+                    })),
             )
     }
 }

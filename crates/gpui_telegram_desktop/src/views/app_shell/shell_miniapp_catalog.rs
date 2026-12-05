@@ -5,8 +5,9 @@ use std::collections::HashMap;
 use gpui::{AppContext, AsyncApp, Context, WeakEntity};
 use gpui_telegram_client::net::http_client::AddContactHttpRequest;
 use gpui_telegram_proto::miniapp_contracts::{
-    parse_miniapp_uri, sanitize_webapp_custom_url, AcceptMiniAppTosRequest, BotPublicProfileDto,
-    BotRegistryEntry, FabushiBotSummaryDto, MiniAppEntry, MiniAppLaunchMode, BOTFATHER_USER_ID,
+    AcceptMiniAppTosRequest, BOTFATHER_USER_ID, BotPublicProfileDto, BotRegistryEntry,
+    FabushiBotSummaryDto, MiniAppEntry, MiniAppLaunchMode, parse_miniapp_uri,
+    sanitize_webapp_custom_url,
 };
 
 use crate::components::bots::bot_attach_web_view::{peer_types, peer_types_mask_from_strings};
@@ -14,7 +15,7 @@ use crate::i18n::tr_str;
 use crate::views::app_shell::peer_avatar_color;
 use crate::views::app_shell::shell_actions::resolve_active_target_chat_id;
 use crate::views::app_shell::shell_state::{PendingMiniAppConfirm, ShellMiniAppState};
-use crate::views::app_shell::shell_truth::{derive_initials, ClientCallFence};
+use crate::views::app_shell::shell_truth::{ClientCallFence, derive_initials};
 use crate::views::canonical_composer::BotSlashCommandItem;
 use crate::views::chat_sidebar::{DialogDeliveryStatus, DialogItemModel, SidebarCatalogAppItem};
 use crate::views::composer::attachments_drawer::ComposerAttachMiniApp;
@@ -112,9 +113,7 @@ fn build_bot_main_app_uris(shell: &AppShell) -> HashMap<u64, String> {
             .unwrap_or("")
             .trim()
             .trim_start_matches('@');
-        if rc_un.eq_ignore_ascii_case("BotFather")
-            || peer_uid == Some(BOTFATHER_USER_ID as u64)
-        {
+        if rc_un.eq_ignore_ascii_case("BotFather") || peer_uid == Some(BOTFATHER_USER_ID as u64) {
             continue;
         }
         let prof_key = rc_un.to_ascii_lowercase();
@@ -193,10 +192,8 @@ fn build_attach_mini_apps(miniapps: &ShellMiniAppState) -> Vec<ComposerAttachMin
         .map(|app| {
             let mut mask = peer_types_mask_from_strings(&app.peer_types);
             if mask == 0 {
-                mask = peer_types::USER
-                    | peer_types::BOT
-                    | peer_types::GROUP
-                    | peer_types::BROADCAST;
+                mask =
+                    peer_types::USER | peer_types::BOT | peer_types::GROUP | peer_types::BROADCAST;
             }
             ComposerAttachMiniApp {
                 bot_id: app.bot_user_id.max(0) as u64,
@@ -271,7 +268,12 @@ impl AppShell {
             }
             let catalog_res = fence
                 .client
-                .list_mini_apps_with_token(&fence.token, fence.client_epoch, q_trimmed.as_deref(), None)
+                .list_mini_apps_with_token(
+                    &fence.token,
+                    fence.client_epoch,
+                    q_trimmed.as_deref(),
+                    None,
+                )
                 .await;
             if !fence.preflight_ui(&weak, app).await {
                 return;
@@ -421,7 +423,9 @@ impl AppShell {
                             .session_sync
                             .rich_chats_by_id
                             .get(&cid)
-                            .map(|rc| !rc.is_group && !rc.is_channel && !matches!(rc.chat_type, 1 | 2 | 3))
+                            .map(|rc| {
+                                !rc.is_group && !rc.is_channel && !matches!(rc.chat_type, 1 | 2 | 3)
+                            })
                             .unwrap_or(true);
                         if is_direct {
                             visuals.insert(cid, pair.clone());
@@ -594,8 +598,7 @@ impl AppShell {
                 (peer_uid > 0 && b.bot_user_id == peer_uid as i64)
                     || (!rc_username.is_empty() && b.username.eq_ignore_ascii_case(&rc_username))
             });
-        let bot_reg_or_prof: Option<&BotRegistryEntry> =
-            cached_profile.map(|p| &p.bot).or(bot_reg);
+        let bot_reg_or_prof: Option<&BotRegistryEntry> = cached_profile.map(|p| &p.bot).or(bot_reg);
 
         let matched_app: Option<&MiniAppEntry> = cached_profile
             .and_then(|p| p.main_app.as_ref().or_else(|| p.apps.first()))
@@ -643,19 +646,22 @@ impl AppShell {
             .or_else(|| {
                 rc_opt
                     .as_ref()
-                    .and_then(|rc| rc.peer_display_name.clone().or_else(|| Some(rc.title.clone())))
+                    .and_then(|rc| {
+                        rc.peer_display_name
+                            .clone()
+                            .or_else(|| Some(rc.title.clone()))
+                    })
                     .filter(|s| !s.trim().is_empty())
             })
             .unwrap_or_else(|| bot_username.clone());
 
-        let is_botfather = bot_username.eq_ignore_ascii_case("BotFather")
-            || bot_id == BOTFATHER_USER_ID as u64;
+        let is_botfather =
+            bot_username.eq_ignore_ascii_case("BotFather") || bot_id == BOTFATHER_USER_ID as u64;
         let viewer_uid = self.session_sync.user_id;
         let is_viewer_owner_fabushi = !is_botfather
             && (self.miniapps.fabushi_bots.iter().any(|fb| {
                 (bot_id > 0 && fb.bot_user_id == bot_id as i64)
-                    || (!bot_username.is_empty()
-                        && fb.username.eq_ignore_ascii_case(&bot_username))
+                    || (!bot_username.is_empty() && fb.username.eq_ignore_ascii_case(&bot_username))
                     || active_chat.is_some_and(|cid| fb.companion_chat_id == Some(cid as i64))
             }) || bot_reg_or_prof.is_some_and(|b| {
                 b.is_fabushi_bot && viewer_uid.is_some_and(|u| b.owner_user_id == u as i64)
@@ -711,25 +717,69 @@ impl AppShell {
             .unwrap_or_else(|| {
                 if is_botfather {
                     vec![
-                        ("newbot".into(), tr_str(&lang, "创建新机器人", "Create a new bot").into()),
-                        ("newapp".into(), tr_str(&lang, "创建小程序", "Create a Mini App").into()),
-                        ("mybots".into(), tr_str(&lang, "管理我的机器人", "Manage my bots").into()),
-                        ("myapps".into(), tr_str(&lang, "管理我的小程序", "Manage my apps").into()),
+                        (
+                            "newbot".into(),
+                            tr_str(&lang, "创建新机器人", "Create a new bot").into(),
+                        ),
+                        (
+                            "newapp".into(),
+                            tr_str(&lang, "创建小程序", "Create a Mini App").into(),
+                        ),
+                        (
+                            "mybots".into(),
+                            tr_str(&lang, "管理我的机器人", "Manage my bots").into(),
+                        ),
+                        (
+                            "myapps".into(),
+                            tr_str(&lang, "管理我的小程序", "Manage my apps").into(),
+                        ),
                     ]
-                } else if bot_id == gpui_telegram_proto::creations::CREATOR_STUDIO_BOT_USER_ID as u64
+                } else if bot_id
+                    == gpui_telegram_proto::creations::CREATOR_STUDIO_BOT_USER_ID as u64
                     || bot_username.eq_ignore_ascii_case(
                         gpui_telegram_proto::creations::CREATOR_STUDIO_BOT_USERNAME,
                     )
                 {
                     vec![
-                        ("newbook".into(), tr_str(&lang, "创作图书并保存到云端", "Create a cloud book").into()),
-                        ("newmusic".into(), tr_str(&lang, "创作音乐并保存到云端", "Create a cloud music track").into()),
-                        ("newgame".into(), tr_str(&lang, "创作小游戏并保存到云端", "Create a playable cloud game").into()),
-                        ("mycreations".into(), tr_str(&lang, "查看我的云端作品", "List my cloud creations").into()),
-                        ("editwork".into(), tr_str(&lang, "编辑已有云端作品", "Edit an existing creation").into()),
-                        ("submitwork".into(), tr_str(&lang, "提交作品审核上架", "Submit creation for review").into()),
-                        ("recommend".into(), tr_str(&lang, "推荐公开上架内容", "Recommend published creations").into()),
-                        ("help".into(), tr_str(&lang, "查看创作工作室帮助", "Creator Studio help").into()),
+                        (
+                            "newbook".into(),
+                            tr_str(&lang, "创作图书并保存到云端", "Create a cloud book").into(),
+                        ),
+                        (
+                            "newmusic".into(),
+                            tr_str(&lang, "创作音乐并保存到云端", "Create a cloud music track")
+                                .into(),
+                        ),
+                        (
+                            "newgame".into(),
+                            tr_str(
+                                &lang,
+                                "创作小游戏并保存到云端",
+                                "Create a playable cloud game",
+                            )
+                            .into(),
+                        ),
+                        (
+                            "mycreations".into(),
+                            tr_str(&lang, "查看我的云端作品", "List my cloud creations").into(),
+                        ),
+                        (
+                            "editwork".into(),
+                            tr_str(&lang, "编辑已有云端作品", "Edit an existing creation").into(),
+                        ),
+                        (
+                            "submitwork".into(),
+                            tr_str(&lang, "提交作品审核上架", "Submit creation for review").into(),
+                        ),
+                        (
+                            "recommend".into(),
+                            tr_str(&lang, "推荐公开上架内容", "Recommend published creations")
+                                .into(),
+                        ),
+                        (
+                            "help".into(),
+                            tr_str(&lang, "查看创作工作室帮助", "Creator Studio help").into(),
+                        ),
                     ]
                 } else {
                     Vec::new()
@@ -737,11 +787,7 @@ impl AppShell {
             });
         let bot_initials = {
             let i = derive_initials(&bot_display_name);
-            if i.is_empty() {
-                "BT".to_string()
-            } else {
-                i
-            }
+            if i.is_empty() { "BT".to_string() } else { i }
         };
         let bot_color = peer_avatar_color(if bot_id > 0 {
             bot_id
@@ -960,9 +1006,9 @@ impl AppShell {
                 .find(|fb| {
                     fb.companion_chat_id == Some(chat_id as i64)
                         || (fb.bot_user_id > 0 && fb.bot_user_id as u64 == chat_id)
-                        || title_hint
-                            .as_deref()
-                            .is_some_and(|t| !t.trim().is_empty() && fb.display_name.eq_ignore_ascii_case(t.trim()))
+                        || title_hint.as_deref().is_some_and(|t| {
+                            !t.trim().is_empty() && fb.display_name.eq_ignore_ascii_case(t.trim())
+                        })
                 })
                 .map(|fb| {
                     (
@@ -982,9 +1028,13 @@ impl AppShell {
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| format!("Chat #{chat_id}"));
                 if is_bot {
-                    let (aid, shape, color) = matched_fabushi_visual
-                        .clone()
-                        .unwrap_or_else(|| (format!("bot-{chat_id}"), "plush:cercle".to_string(), "#3b93f0".to_string()));
+                    let (aid, shape, color) = matched_fabushi_visual.clone().unwrap_or_else(|| {
+                        (
+                            format!("bot-{chat_id}"),
+                            "plush:cercle".to_string(),
+                            "#3b93f0".to_string(),
+                        )
+                    });
                     sb.append_plush_bot_dialog(chat_id, &peer_name, &aid, &shape, &color);
                 } else {
                     let init = derive_initials(&peer_name);
@@ -1024,7 +1074,8 @@ impl AppShell {
         let prev_chat_id = self.stage.read(cx).active_chat_id;
         activate_chats_workspace(self, cx);
         self.sync_selected_chat_inspector_and_stage(chat_id, cx);
-        if self.composer.read(cx).is_compose_isolated && !self.is_compose_or_creation_modal_active(cx)
+        if self.composer.read(cx).is_compose_isolated
+            && !self.is_compose_or_creation_modal_active(cx)
         {
             if prev_chat_id == Some(chat_id) {
                 self.exit_compose_or_modal_isolation(true, cx);
@@ -1064,19 +1115,18 @@ impl AppShell {
             }
             return;
         }
-        let existing_cid = self
-            .session_sync
-            .rich_chats_by_id
-            .iter()
-            .find(|(_, rc)| {
-                (target_un.eq_ignore_ascii_case("BotFather")
-                    && rc.peer_user_id == Some(BOTFATHER_USER_ID as u64))
-                    || rc
-                        .peer_username
-                        .as_deref()
-                        .is_some_and(|u| u.trim_start_matches('@').eq_ignore_ascii_case(&target_un))
-            })
-            .map(|(cid, _)| *cid);
+        let existing_cid =
+            self.session_sync
+                .rich_chats_by_id
+                .iter()
+                .find(|(_, rc)| {
+                    (target_un.eq_ignore_ascii_case("BotFather")
+                        && rc.peer_user_id == Some(BOTFATHER_USER_ID as u64))
+                        || rc.peer_username.as_deref().is_some_and(|u| {
+                            u.trim_start_matches('@').eq_ignore_ascii_case(&target_un)
+                        })
+                })
+                .map(|(cid, _)| *cid);
         if let Some(cid) = existing_cid {
             self.open_or_select_chat(cid, Some(target_un), true, cx);
             return;
@@ -1101,7 +1151,11 @@ impl AppShell {
             if !fence.preflight_ui(&weak, app).await {
                 return;
             }
-            let res = fence.client.http_client.add_contact(&fence.token, req).await;
+            let res = fence
+                .client
+                .http_client
+                .add_contact(&fence.token, req)
+                .await;
             let _ = weak.update(app, |shell, cx| {
                 if !fence.is_valid(shell) {
                     return;
@@ -1124,7 +1178,8 @@ impl AppShell {
             sb.open_apps_center();
             sb_cx.notify();
         });
-        if self.composer.read(cx).is_compose_isolated && !self.is_compose_or_creation_modal_active(cx)
+        if self.composer.read(cx).is_compose_isolated
+            && !self.is_compose_or_creation_modal_active(cx)
         {
             self.exit_compose_or_modal_isolation(true, cx);
         }
@@ -1198,9 +1253,9 @@ impl AppShell {
                 || p.bot.app_tos_accepted
                 || p.main_app.as_ref().is_some_and(|a| a.app_tos_accepted)
                 || (!short_name.is_empty()
-                    && p.apps
-                        .iter()
-                        .any(|a| a.short_name.eq_ignore_ascii_case(short_name) && a.app_tos_accepted))
+                    && p.apps.iter().any(|a| {
+                        a.short_name.eq_ignore_ascii_case(short_name) && a.app_tos_accepted
+                    }))
             {
                 return true;
             }
@@ -1275,9 +1330,7 @@ impl AppShell {
         if bot_un.is_empty() || short.is_empty() {
             return;
         }
-        let clean_custom_url = custom_url
-            .as_deref()
-            .and_then(sanitize_webapp_custom_url);
+        let clean_custom_url = custom_url.as_deref().and_then(sanitize_webapp_custom_url);
         if self.try_restore_running_miniapp(
             &bot_un,
             &short,
@@ -1320,15 +1373,25 @@ impl AppShell {
             .as_ref()
             .map(|p| p.bot.bot_user_id.max(0) as u64)
             .filter(|&id| id > 0)
-            .or_else(|| app_opt.as_ref().map(|a| a.bot_user_id.max(0) as u64).filter(|&id| id > 0))
-            .or_else(|| reg_opt.map(|b| b.bot_user_id.max(0) as u64).filter(|&id| id > 0))
+            .or_else(|| {
+                app_opt
+                    .as_ref()
+                    .map(|a| a.bot_user_id.max(0) as u64)
+                    .filter(|&id| id > 0)
+            })
+            .or_else(|| {
+                reg_opt
+                    .map(|b| b.bot_user_id.max(0) as u64)
+                    .filter(|&id| id > 0)
+            })
             .or_else(|| {
                 source_chat_id
                     .and_then(|cid| self.session_sync.rich_chats_by_id.get(&cid))
                     .and_then(|rc| rc.peer_user_id)
             })
             .or_else(|| {
-                source_chat_id.and_then(|cid| self.session_sync.chat_peer_user_ids.get(&cid).copied())
+                source_chat_id
+                    .and_then(|cid| self.session_sync.chat_peer_user_ids.get(&cid).copied())
             })
             .or_else(|| bot_un.parse::<u64>().ok().filter(|&id| id > 0))
             .unwrap_or(0);
@@ -1350,8 +1413,17 @@ impl AppShell {
             .as_ref()
             .map(|p| p.bot.display_name.clone())
             .filter(|s| !s.trim().is_empty())
-            .or_else(|| reg_opt.map(|b| b.display_name.clone()).filter(|s| !s.trim().is_empty()))
-            .or_else(|| app_opt.as_ref().map(|a| a.bot_display_name.clone()).filter(|s| !s.trim().is_empty()))
+            .or_else(|| {
+                reg_opt
+                    .map(|b| b.display_name.clone())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| {
+                app_opt
+                    .as_ref()
+                    .map(|a| a.bot_display_name.clone())
+                    .filter(|s| !s.trim().is_empty())
+            })
             .unwrap_or_else(|| bot_un.clone());
         let app_title = app_opt
             .as_ref()
@@ -1387,7 +1459,11 @@ impl AppShell {
         if resolved_bot_id > 0 {
             self.miniapps.accepted_app_tos_bots.insert(resolved_bot_id);
         }
-        let cache_key = confirm.bot_username.trim().trim_start_matches('@').to_ascii_lowercase();
+        let cache_key = confirm
+            .bot_username
+            .trim()
+            .trim_start_matches('@')
+            .to_ascii_lowercase();
         if let Some(prof) = self.miniapps.bot_profiles_cache.get_mut(&cache_key) {
             prof.app_tos_accepted = true;
             prof.bot.app_tos_accepted = true;
@@ -1422,7 +1498,11 @@ impl AppShell {
                 if resolved_bot_id == 0 {
                     if let Ok(prof) = fence
                         .client
-                        .get_bot_public_profile_with_token(&fence.token, fence.client_epoch, &bot_un)
+                        .get_bot_public_profile_with_token(
+                            &fence.token,
+                            fence.client_epoch,
+                            &bot_un,
+                        )
                         .await
                     {
                         resolved_bot_id = prof.bot.bot_user_id.max(0) as u64;
@@ -1580,7 +1660,8 @@ impl AppShell {
                     && ctx_bot.is_none_or(|b| b.eq_ignore_ascii_case(w_bot))
                     && (!w.is_loading
                         || w.launching_short_name.is_empty()
-                        || ctx_short.is_some_and(|s| s.eq_ignore_ascii_case(&w.launching_short_name)));
+                        || ctx_short
+                            .is_some_and(|s| s.eq_ignore_ascii_case(&w.launching_short_name)));
                 (
                     target_matches && (!w.is_loading || has_ctx),
                     target_matches && w.is_loading && !has_ctx,
@@ -1726,9 +1807,7 @@ impl AppShell {
                     }
                 };
                 let short_matches = running_short.eq_ignore_ascii_case(short)
-                    || (short.eq_ignore_ascii_case("app")
-                        && custom_url.is_some()
-                        && url_matches);
+                    || (short.eq_ignore_ascii_case("app") && custom_url.is_some() && url_matches);
                 let req_sp = start_param.map(str::trim).filter(|s| !s.is_empty());
                 let running_sp = w
                     .launch_context
@@ -1861,9 +1940,7 @@ impl AppShell {
             self.stage.read(cx).active_chat_id,
             self.sidebar.read(cx).active_chat_id,
         );
-        let clean_custom_url = custom_url
-            .as_deref()
-            .and_then(sanitize_webapp_custom_url);
+        let clean_custom_url = custom_url.as_deref().and_then(sanitize_webapp_custom_url);
         if !force_reload
             && !start_minimized
             && self.try_restore_running_miniapp(
@@ -1958,18 +2035,16 @@ impl AppShell {
                         let match_bot = ctx.app.bot_username.trim_start_matches('@').to_string();
                         let match_short = ctx.app.short_name.clone();
                         if !is_current_launch {
-                            let same_target_active = shell
-                                .miniapps
-                                .miniapp_overlay
-                                .as_ref()
-                                .is_some_and(|ov| {
+                            let same_target_active =
+                                shell.miniapps.miniapp_overlay.as_ref().is_some_and(|ov| {
                                     let w = ov.read(cx);
                                     let w_bot = w.bot_username.trim().trim_start_matches('@');
-                                    let w_short = if w.is_loading && !w.launching_short_name.is_empty() {
-                                        w.launching_short_name.clone()
-                                    } else {
-                                        w.current_short_name()
-                                    };
+                                    let w_short =
+                                        if w.is_loading && !w.launching_short_name.is_empty() {
+                                            w.launching_short_name.clone()
+                                        } else {
+                                            w.current_short_name()
+                                        };
                                     (w_bot.eq_ignore_ascii_case(&bot_un)
                                         && w_short.eq_ignore_ascii_case(&short))
                                         || (!match_bot.is_empty()
@@ -1977,13 +2052,15 @@ impl AppShell {
                                             && w_short.eq_ignore_ascii_case(&match_short))
                                 });
                             if !same_target_active {
-                                let _ = shell
-                                    .take_matching_pending_webmcp_commands(&match_bot, &match_short);
+                                let _ = shell.take_matching_pending_webmcp_commands(
+                                    &match_bot,
+                                    &match_short,
+                                );
                                 if !match_bot.eq_ignore_ascii_case(&bot_un)
                                     || !match_short.eq_ignore_ascii_case(&short)
                                 {
-                                    let _ =
-                                        shell.take_matching_pending_webmcp_commands(&bot_un, &short);
+                                    let _ = shell
+                                        .take_matching_pending_webmcp_commands(&bot_un, &short);
                                 }
                             }
                             return;
@@ -1997,11 +2074,13 @@ impl AppShell {
                         if !match_bot.eq_ignore_ascii_case(&bot_un)
                             || !match_short.eq_ignore_ascii_case(&short)
                         {
-                            queued_cmds
-                                .extend(shell.take_matching_pending_webmcp_commands(&bot_un, &short));
+                            queued_cmds.extend(
+                                shell.take_matching_pending_webmcp_commands(&bot_un, &short),
+                            );
                         }
-                        let has_takeover =
-                            queued_cmds.iter().any(|c| c.operation == "request_takeover");
+                        let has_takeover = queued_cmds
+                            .iter()
+                            .any(|c| c.operation == "request_takeover");
                         let stay_in_pip = shell.miniapps.is_miniapp_minimized && !has_takeover;
                         if has_takeover {
                             shell.occlude_browser_for_overlay(cx);
@@ -2031,23 +2110,22 @@ impl AppShell {
                     }
                     Err(e) => {
                         if !is_current_launch {
-                            let same_target_active = shell
-                                .miniapps
-                                .miniapp_overlay
-                                .as_ref()
-                                .is_some_and(|ov| {
+                            let same_target_active =
+                                shell.miniapps.miniapp_overlay.as_ref().is_some_and(|ov| {
                                     let w = ov.read(cx);
                                     let w_bot = w.bot_username.trim().trim_start_matches('@');
-                                    let w_short = if w.is_loading && !w.launching_short_name.is_empty() {
-                                        w.launching_short_name.clone()
-                                    } else {
-                                        w.current_short_name()
-                                    };
+                                    let w_short =
+                                        if w.is_loading && !w.launching_short_name.is_empty() {
+                                            w.launching_short_name.clone()
+                                        } else {
+                                            w.current_short_name()
+                                        };
                                     w_bot.eq_ignore_ascii_case(&bot_un)
                                         && w_short.eq_ignore_ascii_case(&short)
                                 });
                             if !same_target_active {
-                                let _ = shell.take_matching_pending_webmcp_commands(&bot_un, &short);
+                                let _ =
+                                    shell.take_matching_pending_webmcp_commands(&bot_un, &short);
                             }
                             return;
                         }
@@ -2511,11 +2589,7 @@ impl AppShell {
         .detach();
     }
 
-    fn show_bot_profile_box_entity(
-        &mut self,
-        prof: BotPublicProfileDto,
-        cx: &mut Context<Self>,
-    ) {
+    fn show_bot_profile_box_entity(&mut self, prof: BotPublicProfileDto, cx: &mut Context<Self>) {
         self.occlude_browser_for_overlay(cx);
         self.prepare_for_lower_z_overlay_open(cx);
         let pal = self.theme_state.palette;
@@ -2567,12 +2641,7 @@ impl AppShell {
         activate_chats_workspace(self, cx);
         if let Some(cid) = existing_chat_id.filter(|&c| c > 0) {
             self.miniapps.pending_prestart_bot = None;
-            self.open_or_select_chat(
-                cid as u64,
-                Some(display_name.to_string()),
-                true,
-                cx,
-            );
+            self.open_or_select_chat(cid as u64, Some(display_name.to_string()), true, cx);
             if !has_started_chat {
                 self.sync_composer_and_inspector_miniapp_state(cx);
             }
@@ -2650,11 +2719,7 @@ impl AppShell {
             st.is_saved_messages = false;
             st.is_bot_chat = true;
             st.pinned_message = None;
-            st.set_bot_prestart_state(
-                Some(description.to_string()),
-                true,
-                is_owner_fabushi,
-            );
+            st.set_bot_prestart_state(Some(description.to_string()), true, is_owner_fabushi);
             st_cx.notify();
         });
         self.inspector.update(cx, |insp, insp_cx| {
@@ -2728,7 +2793,11 @@ impl AppShell {
             if !fence.preflight_ui(&weak, app).await {
                 return;
             }
-            let res = fence.client.http_client.add_contact(&fence.token, req).await;
+            let res = fence
+                .client
+                .http_client
+                .add_contact(&fence.token, req)
+                .await;
             let _ = weak.update(app, |shell, cx| {
                 if !fence.is_valid(shell) {
                     return;
@@ -2787,7 +2856,13 @@ impl AppShell {
             }
             let res = fence
                 .client
-                .install_mini_app_with_token(&fence.token, fence.client_epoch, &bot_un, &short, true)
+                .install_mini_app_with_token(
+                    &fence.token,
+                    fence.client_epoch,
+                    &bot_un,
+                    &short,
+                    true,
+                )
                 .await;
             let _ = weak.update(app, |shell, cx| {
                 if !fence.is_valid(shell) {
@@ -2862,7 +2937,9 @@ fn normalize_miniapp_url_for_reuse(
 ) -> String {
     let without_frag = raw_url.split('#').next().unwrap_or("").trim();
     if without_frag.is_empty()
-        || without_frag.to_ascii_lowercase().starts_with("gpui-miniapp://")
+        || without_frag
+            .to_ascii_lowercase()
+            .starts_with("gpui-miniapp://")
     {
         return format!(
             "/miniapps/{}/{}",

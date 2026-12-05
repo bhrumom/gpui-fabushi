@@ -105,7 +105,9 @@ pub(crate) async fn read_http_request_head<R: AsyncBufRead + Unpin>(
             "authorization" => head.authorization = Some(val),
             "mcp-session-id" => head.mcp_session_id = Some(val),
             "content-length" => {
-                head.content_length = val.parse::<usize>().map_err(|_| RelayError::UnexpectedEof)?;
+                head.content_length = val
+                    .parse::<usize>()
+                    .map_err(|_| RelayError::UnexpectedEof)?;
             }
             _ => {}
         }

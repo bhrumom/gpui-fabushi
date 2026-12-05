@@ -14,6 +14,7 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 use fabushi_remote_engine::terminal::pty_os::SpawnedPty;
+use fabushi_ui_specs::contracts::avatar::BloubExpression;
 use gpui::{App, AppContext, Application, Entity};
 use gpui_telegram_client::{ClientConfig, TelegramClient};
 use gpui_telegram_desktop::theme::{TdesktopThemeMode, TdesktopThemePalette, TelegramAssetSource};
@@ -55,7 +56,6 @@ use gpui_telegram_desktop::views::stage::stage_bars::{
     resolve_muse_stage_active_topic_label,
 };
 use gpui_telegram_proto::miniapp_contracts::FabushiBotSummaryDto;
-use fabushi_ui_specs::contracts::avatar::BloubExpression;
 use tempfile::TempDir;
 
 fn sample_text_msg(id: u64, out: bool, text: &str) -> MessageItemModel {
@@ -137,8 +137,14 @@ fn header_removes_model_picker_and_new_thread_button() {
         message_ttl_seconds: 0,
     };
     let layout = compute_openbot_header_layout(&props, &dark);
-    assert!(!layout.model_picker_visible, "model selector must live in composer, not top header");
-    assert!(!layout.new_thread_btn_visible, "new thread creation must live in floating side-chats popover");
+    assert!(
+        !layout.model_picker_visible,
+        "model selector must live in composer, not top header"
+    );
+    assert!(
+        !layout.new_thread_btn_visible,
+        "new thread creation must live in floating side-chats popover"
+    );
 }
 
 #[test]
@@ -205,7 +211,10 @@ fn lazy_draft_side_chat_only_materializes_on_first_outgoing_message() {
         stage.thread_tabs.is_empty(),
         "clicking + must NOT prematurely create a side chat tab"
     );
-    assert!(stage.messages.is_empty(), "draft side chat must open a clean blank canvas");
+    assert!(
+        stage.messages.is_empty(),
+        "draft side chat must open a clean blank canvas"
+    );
 
     // Incoming background message while in blank draft routes safely to Main Chat without polluting draft
     stage.add_message(sample_text_msg(3, false, "Background main reply"));
@@ -260,7 +269,10 @@ fn composer_inline_model_selector_and_side_chat_placeholder_sync() {
     assert!(!composer.take_open_ai_providers_settings());
 
     composer.set_side_chat_placeholder(Some("  项目排期  ".to_string()));
-    assert_eq!(composer.side_chat_title_placeholder.as_deref(), Some("项目排期"));
+    assert_eq!(
+        composer.side_chat_title_placeholder.as_deref(),
+        Some("项目排期")
+    );
     composer.set_side_chat_placeholder(Some("   ".to_string()));
     assert!(composer.side_chat_title_placeholder.is_none());
 }
@@ -314,9 +326,15 @@ fn right_sidebar_new_tab_custom_tabs_and_fullscreen_three_state_bot_dock() {
 
     // 3-state Floating Bot Dock cycle: ComposerBar -> ExpandedChat -> MinimizedIcon -> ComposerBar
     sp.set_full_view_bot_dock_mode(FullViewBotDockMode::ExpandedChat);
-    assert_eq!(sp.full_view_bot_dock_mode, FullViewBotDockMode::ExpandedChat);
+    assert_eq!(
+        sp.full_view_bot_dock_mode,
+        FullViewBotDockMode::ExpandedChat
+    );
     sp.set_full_view_bot_dock_mode(FullViewBotDockMode::MinimizedIcon);
-    assert_eq!(sp.full_view_bot_dock_mode, FullViewBotDockMode::MinimizedIcon);
+    assert_eq!(
+        sp.full_view_bot_dock_mode,
+        FullViewBotDockMode::MinimizedIcon
+    );
     sp.set_full_view_bot_dock_mode(FullViewBotDockMode::ComposerBar);
     assert_eq!(sp.full_view_bot_dock_mode, FullViewBotDockMode::ComposerBar);
 

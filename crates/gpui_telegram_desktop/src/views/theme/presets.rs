@@ -101,7 +101,10 @@ impl fmt::Display for ThemeParseError {
             Self::InvalidJson(msg) => write!(f, "invalid theme JSON: {msg}"),
             Self::EmptyField(field) => write!(f, "theme JSON field '{field}' must not be empty"),
             Self::InvalidColorHex { field, value } => {
-                write!(f, "theme color '{field}' out of 24-bit RGB range: 0x{value:X}")
+                write!(
+                    f,
+                    "theme color '{field}' out of 24-bit RGB range: 0x{value:X}"
+                )
             }
         }
     }

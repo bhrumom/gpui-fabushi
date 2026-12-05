@@ -159,10 +159,7 @@ pub fn inspect_cli_status_with(
             let msg = if on_path {
                 format!("CLI ready ({})", cand.display())
             } else {
-                format!(
-                    "Installed at {} (add its folder to PATH)",
-                    cand.display()
-                )
+                format!("Installed at {} (add its folder to PATH)", cand.display())
             };
             return CliInstallStatus {
                 installed: true,

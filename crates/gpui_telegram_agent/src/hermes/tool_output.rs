@@ -172,7 +172,11 @@ pub fn summarize_json_structure(val: &Value) -> String {
             if let Some(first_obj) = items.first().and_then(Value::as_object) {
                 let keys: Vec<&str> = first_obj.keys().take(8).map(String::as_str).collect();
                 if !keys.is_empty() {
-                    let suffix = if first_obj.len() > keys.len() { ", …" } else { "" };
+                    let suffix = if first_obj.len() > keys.len() {
+                        ", …"
+                    } else {
+                        ""
+                    };
                     desc.push_str(&format!("; item keys: [{}{suffix}]", keys.join(", ")));
                 }
             }
@@ -185,8 +189,12 @@ pub fn summarize_json_structure(val: &Value) -> String {
                     Value::Array(arr) => parts.push(format!("{k}: [{} items]", arr.len())),
                     Value::Number(n) => parts.push(format!("{k}: {n}")),
                     Value::Bool(b) => parts.push(format!("{k}: {b}")),
-                    Value::String(s) if s.chars().count() <= 48 => parts.push(format!("{k}: {s:?}")),
-                    Value::String(s) => parts.push(format!("{k}: <string {} chars>", s.chars().count())),
+                    Value::String(s) if s.chars().count() <= 48 => {
+                        parts.push(format!("{k}: {s:?}"))
+                    }
+                    Value::String(s) => {
+                        parts.push(format!("{k}: <string {} chars>", s.chars().count()))
+                    }
                     Value::Object(sub) => parts.push(format!("{k}: {{{} keys}}", sub.len())),
                     Value::Null => {}
                 }
@@ -247,7 +255,10 @@ fn is_hypermedia_noise_key(key: &str, val: &Value) -> bool {
     if matches!(key, "node_id" | "gravatar_id" | "site_admin") {
         return true;
     }
-    if key.ends_with("_url") || key.ends_with("_urls") || key.ends_with("Url") || key.ends_with("Urls")
+    if key.ends_with("_url")
+        || key.ends_with("_urls")
+        || key.ends_with("Url")
+        || key.ends_with("Urls")
     {
         return matches!(val, Value::String(_) | Value::Null);
     }
@@ -697,12 +708,12 @@ pub fn process_tool_output_for_model(
 
     let (sec_prefix, payload) = split_security_prefix(raw_output);
     let trimmed_payload = payload.trim();
-    let parsed_json: Option<Value> = if trimmed_payload.starts_with('{') || trimmed_payload.starts_with('[')
-    {
-        serde_json::from_str::<Value>(trimmed_payload).ok()
-    } else {
-        None
-    };
+    let parsed_json: Option<Value> =
+        if trimmed_payload.starts_with('{') || trimmed_payload.starts_with('[') {
+            serde_json::from_str::<Value>(trimmed_payload).ok()
+        } else {
+            None
+        };
 
     // Stage 1: Persist the 100% untruncated output to workspace before any compaction/truncation.
     let spill = workspace_root.and_then(|ws| {
@@ -807,7 +818,10 @@ pub fn process_tool_output_for_model(
                     "Full untruncated output saved to: {} ({} chars, {} lines, {} bytes).",
                     sp.rel_path, sp.char_count, sp.line_count, sp.byte_len
                 ));
-                lines.push("To inspect or count the full data accurately (never guess omitted items):".to_string());
+                lines.push(
+                    "To inspect or count the full data accurately (never guess omitted items):"
+                        .to_string(),
+                );
                 lines.push(format!(
                     "- Slice lines: read_file(path=\"{}\", start_line=1, limit=200)",
                     sp.rel_path

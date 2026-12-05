@@ -10,8 +10,17 @@ use gpui_telegram_proto::user_vault::{
 use reqwest::Method;
 
 impl HttpClient {
-    pub async fn get_user_vault_envelope(&self, token: &str) -> Result<UserVaultEnvelopeResponse, HttpClientError> {
-        self.request_json(Method::GET, "/api/v1/user-vault/envelope", Some(token), None::<&()>,).await
+    pub async fn get_user_vault_envelope(
+        &self,
+        token: &str,
+    ) -> Result<UserVaultEnvelopeResponse, HttpClientError> {
+        self.request_json(
+            Method::GET,
+            "/api/v1/user-vault/envelope",
+            Some(token),
+            None::<&()>,
+        )
+        .await
     }
 
     pub async fn put_user_vault_envelope(
@@ -19,7 +28,13 @@ impl HttpClient {
         token: &str,
         envelope: &UserVaultKeyEnvelopeDto,
     ) -> Result<UserVaultEnvelopeResponse, HttpClientError> {
-        self.request_json(Method::PUT, "/api/v1/user-vault/envelope", Some(token), Some(envelope),).await
+        self.request_json(
+            Method::PUT,
+            "/api/v1/user-vault/envelope",
+            Some(token),
+            Some(envelope),
+        )
+        .await
     }
 
     pub async fn pull_user_vault_items(
@@ -29,7 +44,9 @@ impl HttpClient {
         category: Option<&str>,
     ) -> Result<UserVaultSyncPullResponse, HttpClientError> {
         let mut params = Vec::new();
-        if let Some(rev) = since_revision { params.push(format!("since_revision={rev}")); }
+        if let Some(rev) = since_revision {
+            params.push(format!("since_revision={rev}"));
+        }
         if let Some(cat) = category.map(str::trim).filter(|s| !s.is_empty()) {
             params.push(format!("category={}", percent_encode_rfc3986(cat)));
         }
@@ -38,7 +55,8 @@ impl HttpClient {
         } else {
             format!("/api/v1/user-vault/items?{}", params.join("&"))
         };
-        self.request_json(Method::GET, &path, Some(token), None::<&()>).await
+        self.request_json(Method::GET, &path, Some(token), None::<&()>)
+            .await
     }
 
     pub async fn put_user_vault_item(
@@ -53,7 +71,8 @@ impl HttpClient {
             percent_encode_rfc3986(category.trim()),
             percent_encode_rfc3986(item_key.trim())
         );
-        self.request_json(Method::PUT, &path, Some(token), Some(req)).await
+        self.request_json(Method::PUT, &path, Some(token), Some(req))
+            .await
     }
 
     pub async fn delete_user_vault_item(
@@ -68,8 +87,11 @@ impl HttpClient {
             percent_encode_rfc3986(category.trim()),
             percent_encode_rfc3986(item_key.trim())
         );
-        if let Some(rev) = expected_revision { path.push_str(&format!("?expected_revision={rev}")); }
-        self.request_json(Method::DELETE, &path, Some(token), None::<&()>).await
+        if let Some(rev) = expected_revision {
+            path.push_str(&format!("?expected_revision={rev}"));
+        }
+        self.request_json(Method::DELETE, &path, Some(token), None::<&()>)
+            .await
     }
 
     pub async fn archive_local_bot_reply(
@@ -79,7 +101,8 @@ impl HttpClient {
         req: &ArchiveLocalBotReplyRequest,
     ) -> Result<ArchiveLocalBotReplyResponse, HttpClientError> {
         let path = format!("/api/v1/chats/{}/messages/archive-local-bot-reply", chat_id);
-        self.request_json(Method::POST, &path, Some(token), Some(req)).await
+        self.request_json(Method::POST, &path, Some(token), Some(req))
+            .await
     }
 
     pub async fn device_sync_request(
@@ -87,11 +110,26 @@ impl HttpClient {
         token: &str,
         req: &DeviceSyncRequestBody,
     ) -> Result<DeviceSyncRequestResponse, HttpClientError> {
-        self.request_json(Method::POST, "/api/v1/user-vault/device-sync/request", Some(token), Some(req),).await
+        self.request_json(
+            Method::POST,
+            "/api/v1/user-vault/device-sync/request",
+            Some(token),
+            Some(req),
+        )
+        .await
     }
 
-    pub async fn device_sync_pending(&self, token: &str) -> Result<PendingDeviceSyncListResponse, HttpClientError> {
-        self.request_json(Method::GET, "/api/v1/user-vault/device-sync/pending", Some(token), None::<&()>,).await
+    pub async fn device_sync_pending(
+        &self,
+        token: &str,
+    ) -> Result<PendingDeviceSyncListResponse, HttpClientError> {
+        self.request_json(
+            Method::GET,
+            "/api/v1/user-vault/device-sync/pending",
+            Some(token),
+            None::<&()>,
+        )
+        .await
     }
 
     pub async fn device_sync_approve(
@@ -100,8 +138,12 @@ impl HttpClient {
         request_id: &str,
         req: &ApproveDeviceSyncRequest,
     ) -> Result<DeviceSyncActionResponse, HttpClientError> {
-        let path = format!("/api/v1/user-vault/device-sync/{}/approve", percent_encode_rfc3986(request_id.trim()));
-        self.request_json(Method::POST, &path, Some(token), Some(req)).await
+        let path = format!(
+            "/api/v1/user-vault/device-sync/{}/approve",
+            percent_encode_rfc3986(request_id.trim())
+        );
+        self.request_json(Method::POST, &path, Some(token), Some(req))
+            .await
     }
 
     pub async fn device_sync_deny(
@@ -109,8 +151,12 @@ impl HttpClient {
         token: &str,
         request_id: &str,
     ) -> Result<DeviceSyncActionResponse, HttpClientError> {
-        let path = format!("/api/v1/user-vault/device-sync/{}/deny", percent_encode_rfc3986(request_id.trim()));
-        self.request_json(Method::POST, &path, Some(token), None::<&()>).await
+        let path = format!(
+            "/api/v1/user-vault/device-sync/{}/deny",
+            percent_encode_rfc3986(request_id.trim())
+        );
+        self.request_json(Method::POST, &path, Some(token), None::<&()>)
+            .await
     }
 
     pub async fn device_sync_status(
@@ -118,7 +164,11 @@ impl HttpClient {
         token: &str,
         request_id: &str,
     ) -> Result<DeviceSyncStatusResponse, HttpClientError> {
-        let path = format!("/api/v1/user-vault/device-sync/{}/status", percent_encode_rfc3986(request_id.trim()));
-        self.request_json(Method::GET, &path, Some(token), None::<&()>).await
+        let path = format!(
+            "/api/v1/user-vault/device-sync/{}/status",
+            percent_encode_rfc3986(request_id.trim())
+        );
+        self.request_json(Method::GET, &path, Some(token), None::<&()>)
+            .await
     }
 }

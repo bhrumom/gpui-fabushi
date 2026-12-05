@@ -180,7 +180,10 @@ impl QueueDelivery {
             && is_bounded_string(&self.text, INPUT_LIMITS.message_text)
             && self.attachments.len() <= INPUT_LIMITS.attachments
             && self.attachments.iter().all(AttachmentSummary::is_valid)
-            && self.reply_to_message_id.as_deref().is_none_or(is_identifier)
+            && self
+                .reply_to_message_id
+                .as_deref()
+                .is_none_or(is_identifier)
             && self.position.is_none_or(|p| p >= 1)
             && self.turn_id.as_deref().is_none_or(is_identifier)
             && self
@@ -260,7 +263,11 @@ impl QueueHold {
 pub struct QueueSnapshot {
     pub agent_id: String,
     pub deliveries: Vec<QueueDelivery>,
-    #[serde(default, skip_serializing_if = "Option::is_none", with = "double_option")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "double_option"
+    )]
     pub hold: Option<Option<QueueHold>>,
     #[serde(
         default,
@@ -321,9 +328,18 @@ pub enum QueueEditRequest {
 impl QueueEditRequest {
     pub fn validate(&self) -> Result<(), ContractError> {
         match self {
-            Self::Begin { delivery_id, edit_id } | Self::Cancel { delivery_id, edit_id } => {
+            Self::Begin {
+                delivery_id,
+                edit_id,
+            }
+            | Self::Cancel {
+                delivery_id,
+                edit_id,
+            } => {
                 if !is_identifier(delivery_id) || !is_identifier(edit_id) {
-                    return Err(ContractError::InvalidValue("Invalid queue edit request.".to_string()));
+                    return Err(ContractError::InvalidValue(
+                        "Invalid queue edit request.".to_string(),
+                    ));
                 }
             }
             Self::RetainAttachments {
@@ -336,7 +352,9 @@ impl QueueEditRequest {
                     || attachment_draft_ids.len() > INPUT_LIMITS.attachments
                     || !attachment_draft_ids.iter().all(|id| is_identifier(id))
                 {
-                    return Err(ContractError::InvalidValue("Invalid queue edit request.".to_string()));
+                    return Err(ContractError::InvalidValue(
+                        "Invalid queue edit request.".to_string(),
+                    ));
                 }
             }
             Self::Save {
@@ -351,9 +369,12 @@ impl QueueEditRequest {
                     || !is_bounded_string(text, INPUT_LIMITS.message_text)
                     || !keep_attachment_ids.iter().all(|id| is_identifier(id))
                     || !attachment_draft_ids.iter().all(|id| is_identifier(id))
-                    || keep_attachment_ids.len() + attachment_draft_ids.len() > INPUT_LIMITS.attachments
+                    || keep_attachment_ids.len() + attachment_draft_ids.len()
+                        > INPUT_LIMITS.attachments
                 {
-                    return Err(ContractError::InvalidValue("Invalid queue edit request.".to_string()));
+                    return Err(ContractError::InvalidValue(
+                        "Invalid queue edit request.".to_string(),
+                    ));
                 }
             }
         }

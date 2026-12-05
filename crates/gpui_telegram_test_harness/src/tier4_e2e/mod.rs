@@ -1,8 +1,8 @@
 use crate::temp_dir::TempTestDir;
 use axum::Router;
-use gpui_telegram_server::{build_router_with_state, server::AppState, ServerConfig};
+use gpui_telegram_server::{ServerConfig, build_router_with_state, server::AppState};
 use reqwest::{Client, Method, Response};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::TcpListener;
@@ -172,7 +172,11 @@ impl E2eSystemDriver {
     }
 
     /// Registers a new user and returns `(user_id, token)`.
-    pub async fn register_user(&self, username: &str, password: &str) -> anyhow::Result<(u64, String)> {
+    pub async fn register_user(
+        &self,
+        username: &str,
+        password: &str,
+    ) -> anyhow::Result<(u64, String)> {
         let (st, v) = self
             .json_req(
                 Method::POST,

@@ -2,12 +2,14 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use gpui::{AsyncApp, Context, WeakEntity};
 use gpui_telegram_client::cache::local_store::LocalStore;
-use gpui_telegram_client::e2ee::keys::{b64_decode_32, b64_encode, random_32, x25519_pub_from_secret};
+use gpui_telegram_client::e2ee::keys::{
+    b64_decode_32, b64_encode, random_32, x25519_pub_from_secret,
+};
 use gpui_telegram_client::net::m2_dtos::{
     AcceptSecretChatRequest, InitSecretChatRequest, RekeySecretChatRequest, SecretChatDto,
 };
 use gpui_telegram_client::net::{HistoricalMessage, HttpClientError, RichSendMessageRequest};
-use gpui_telegram_client::{compute_safety_number_emojis, E2eeManager};
+use gpui_telegram_client::{E2eeManager, compute_safety_number_emojis};
 use gpui_telegram_core::types::ChatId;
 use gpui_telegram_proto::e2ee::{EncryptedEnvelope, EncryptedPayloadKind};
 use gpui_telegram_proto::message::MessageContent as ProtoMessageContent;
@@ -365,7 +367,10 @@ pub fn decrypt_envelope_cached(
                 state.persist_encrypted_groups(local_store);
             }
             if state.processed_skd_ids.contains(&(chat_id, msg_id)) {
-                return (DecryptedEnvelopeOutcome::SenderKeyDistributionControl, false);
+                return (
+                    DecryptedEnvelopeOutcome::SenderKeyDistributionControl,
+                    false,
+                );
             }
             let otpk = envelope_consumed_otpk(env);
             let _ = e2ee.decrypt_envelope(env);
@@ -384,7 +389,10 @@ pub fn decrypt_envelope_cached(
 
     if msg_id > 0 {
         if let Some(cached) = state.lookup_decrypted_plaintext(chat_id, msg_id) {
-            return (DecryptedEnvelopeOutcome::Plaintext(cached.to_string()), false);
+            return (
+                DecryptedEnvelopeOutcome::Plaintext(cached.to_string()),
+                false,
+            );
         }
     }
 
@@ -486,8 +494,10 @@ pub fn build_secret_chat_inspector_snapshot(
     self_user_id: u64,
 ) -> SecretChatInspectorSnapshot {
     let is_initiator = sc.initiator_user_id == self_user_id;
-    let can_accept = sc.state == "requested" && !is_initiator && sc.participant_user_id == self_user_id;
-    let safety_emojis = derive_secret_chat_safety_emojis(e2ee, sc, self_user_id).unwrap_or_default();
+    let can_accept =
+        sc.state == "requested" && !is_initiator && sc.participant_user_id == self_user_id;
+    let safety_emojis =
+        derive_secret_chat_safety_emojis(e2ee, sc, self_user_id).unwrap_or_default();
     SecretChatInspectorSnapshot {
         chat_id: u64::try_from(sc.chat_id).unwrap_or(0),
         state: sc.state.clone(),
@@ -505,12 +515,7 @@ impl AppShell {
     pub fn bootstrap_e2ee_on_session_auth(&mut self, cx: &mut Context<Self>) {
         self.e2ee_state
             .hydrate_from_local_store(&self.client.local_store);
-        let secret_cids: Vec<u64> = self
-            .e2ee_state
-            .secret_chats_by_id
-            .keys()
-            .copied()
-            .collect();
+        let secret_cids: Vec<u64> = self.e2ee_state.secret_chats_by_id.keys().copied().collect();
         for sc_cid in secret_cids {
             self.enforce_secret_chat_no_forwards(sc_cid, cx);
         }
@@ -595,7 +600,9 @@ impl AppShell {
                 match res {
                     Ok(sc) => {
                         if sc.state == "destroyed" {
-                            shell.e2ee_state.purge_chat(chat_id, &shell.client.local_store);
+                            shell
+                                .e2ee_state
+                                .purge_chat(chat_id, &shell.client.local_store);
                         } else {
                             shell
                                 .e2ee_state
@@ -633,10 +640,9 @@ impl AppShell {
         self.enforce_secret_chat_no_forwards(chat_id, cx);
         let self_uid = self.session_sync.user_id.unwrap_or(0);
         let lang = self.active_lang_id().to_string();
-        let snapshot = self
-            .e2ee_state
-            .secret_chat(chat_id)
-            .map(|sc| build_secret_chat_inspector_snapshot(self.client.e2ee_manager(), sc, self_uid));
+        let snapshot = self.e2ee_state.secret_chat(chat_id).map(|sc| {
+            build_secret_chat_inspector_snapshot(self.client.e2ee_manager(), sc, self_uid)
+        });
         let encrypted_group = self.e2ee_state.is_encrypted_group(chat_id);
 
         self.inspector.update(cx, |insp, icx| {
@@ -766,7 +772,9 @@ impl AppShell {
                     }
                     let lang = shell.active_lang_id();
                     let toast = match state_toast.as_str() {
-                        "requested" => tr_str(lang, "收到新的私密聊天请求", "New Secret Chat request"),
+                        "requested" => {
+                            tr_str(lang, "收到新的私密聊天请求", "New Secret Chat request")
+                        }
                         "rekeyed" => tr_str(lang, "私密聊天密钥已轮换", "Secret Chat keys rotated"),
                         _ => tr_str(lang, "私密聊天已激活", "Secret Chat active"),
                     };
@@ -927,12 +935,13 @@ impl AppShell {
                     let Ok(id_keys) = fence.client.e2ee_manager().identity() else {
                         return;
                     };
-                    let fp = init_pub
-                        .as_deref()
-                        .and_then(|k| b64_decode_32(k).ok())
-                        .map(|other_32| {
-                            compute_safety_number_emojis(&id_keys.x25519_pub, &other_32)
-                        });
+                    let fp =
+                        init_pub
+                            .as_deref()
+                            .and_then(|k| b64_decode_32(k).ok())
+                            .map(|other_32| {
+                                compute_safety_number_emojis(&id_keys.x25519_pub, &other_32)
+                            });
                     let req = AcceptSecretChatRequest {
                         chat_id: chat_id as i64,
                         dh_public_key_b64: b64_encode(&id_keys.x25519_pub),
@@ -1016,10 +1025,7 @@ impl AppShell {
                         .await
                     {
                         for b in &bundles.devices {
-                            let _ = fence
-                                .client
-                                .e2ee_manager()
-                                .establish_session_from_bundle(b);
+                            let _ = fence.client.e2ee_manager().establish_session_from_bundle(b);
                         }
                     }
                     let new_fp = other_pub
@@ -1110,7 +1116,8 @@ impl AppShell {
                 if let Some(sc) = self.e2ee_state.secret_chats_by_id.get_mut(&target_cid) {
                     sc.ttl_seconds = ttl_seconds;
                 }
-                self.e2ee_state.persist_secret_chats(&self.client.local_store);
+                self.e2ee_state
+                    .persist_secret_chats(&self.client.local_store);
                 self.stage.update(cx, |st, scx| {
                     if st.active_chat_id == Some(target_cid) {
                         st.message_ttl_seconds = ttl_seconds;
@@ -1203,8 +1210,12 @@ impl AppShell {
             if sc.state == "destroyed" {
                 self.show_chat_toast(
                     chat_id,
-                    tr_str(&lang, "此私密聊天已销毁", "This Secret Chat has been destroyed")
-                        .to_string(),
+                    tr_str(
+                        &lang,
+                        "此私密聊天已销毁",
+                        "This Secret Chat has been destroyed",
+                    )
+                    .to_string(),
                     2800,
                     cx,
                 );
@@ -1345,7 +1356,11 @@ impl AppShell {
                 if members.is_empty() {
                     if let Ok(mems) = fence
                         .client
-                        .get_chat_members_with_token(&fence.token, fence.client_epoch, chat_id as i64)
+                        .get_chat_members_with_token(
+                            &fence.token,
+                            fence.client_epoch,
+                            chat_id as i64,
+                        )
                         .await
                     {
                         members = mems.into_iter().map(|m| m.user_id).collect();
@@ -1412,7 +1427,11 @@ impl AppShell {
                 if !fence.is_valid(shell) {
                     return;
                 }
-                if let Some(q) = shell.e2ee_state.pending_outgoing_plaintexts.get_mut(&chat_id) {
+                if let Some(q) = shell
+                    .e2ee_state
+                    .pending_outgoing_plaintexts
+                    .get_mut(&chat_id)
+                {
                     q.retain(|(lid, _)| *lid != msg_id);
                 }
                 match send_res {
@@ -1456,7 +1475,11 @@ impl AppShell {
                         } else {
                             format!(
                                 "{}: {}",
-                                tr_str(shell.active_lang_id(), "加密消息发送失败", "Encrypted send failed"),
+                                tr_str(
+                                    shell.active_lang_id(),
+                                    "加密消息发送失败",
+                                    "Encrypted send failed"
+                                ),
                                 raw
                             )
                         };
@@ -1495,17 +1518,20 @@ impl AppShell {
                 sender_name: String::new(),
                 snippet: String::new(),
             });
-            return self.try_dispatch_encrypted_outgoing_text(
-                chat_id, my_uid, text, false, reply_ref, cx,
-            );
+            return self
+                .try_dispatch_encrypted_outgoing_text(chat_id, my_uid, text, false, reply_ref, cx);
         }
         if let Some(sc) = self.e2ee_state.secret_chat(chat_id) {
             if sc.state == "requested" || sc.state == "destroyed" {
                 let lang = self.active_lang_id();
                 self.show_chat_toast(
                     chat_id,
-                    tr_str(lang, "私密聊天尚未就绪或已销毁", "Secret Chat is not ready or destroyed")
-                        .to_string(),
+                    tr_str(
+                        lang,
+                        "私密聊天尚未就绪或已销毁",
+                        "Secret Chat is not ready or destroyed",
+                    )
+                    .to_string(),
                     2800,
                     cx,
                 );
@@ -1542,7 +1568,11 @@ impl AppShell {
                 if members.is_empty() {
                     if let Ok(mems) = fence
                         .client
-                        .get_chat_members_with_token(&fence.token, fence.client_epoch, chat_id as i64)
+                        .get_chat_members_with_token(
+                            &fence.token,
+                            fence.client_epoch,
+                            chat_id as i64,
+                        )
                         .await
                     {
                         members = mems.into_iter().map(|m| m.user_id).collect();
@@ -1652,7 +1682,10 @@ impl AppShell {
         }
 
         if is_outgoing {
-            if let Some(cached) = self.e2ee_state.lookup_decrypted_plaintext(chat_id, server_id) {
+            if let Some(cached) = self
+                .e2ee_state
+                .lookup_decrypted_plaintext(chat_id, server_id)
+            {
                 let text = cached.to_string();
                 let preview = super::shell_pts_updates::format_sidebar_preview(&text);
                 return Some((
@@ -1664,7 +1697,11 @@ impl AppShell {
                     preview,
                 ));
             }
-            if let Some(q) = self.e2ee_state.pending_outgoing_plaintexts.get_mut(&chat_id) {
+            if let Some(q) = self
+                .e2ee_state
+                .pending_outgoing_plaintexts
+                .get_mut(&chat_id)
+            {
                 if let Some((local_id, pt)) = q.pop_front() {
                     self.e2ee_state.cache_decrypted_plaintext(
                         chat_id,

@@ -4,8 +4,8 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use crate::components::grok_bot_avatar::{
-    render_grok_bot_avatar, render_grok_persona_avatar, trigger_grok_avatar_spin,
-    GrokBotAvatarProps, GrokPersonaState,
+    GrokBotAvatarProps, GrokPersonaState, render_grok_bot_avatar, render_grok_persona_avatar,
+    trigger_grok_avatar_spin,
 };
 use crate::components::ui::{TextInputController, delete_prev_word, pop_last_char};
 use crate::i18n::tr_str;
@@ -25,11 +25,11 @@ use crate::views::drawer::inspector_panels::{
 };
 use crate::views::drawer::inspector_tabs::*;
 use crate::views::drawer::statistics::info_statistics_inner_widget::ChartDataPoint;
+use fabushi_ui_specs::contracts::avatar::{BloubExpression, BloubShape};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_telegram_proto::miniapp_contracts::CLASSIC_INITIALS_AVATAR_SHAPE;
 use gpui_telegram_proto::{BotComputerProfileDto, ComputerNodeDto, ComputerRunPolicy};
-use fabushi_ui_specs::contracts::avatar::{BloubExpression, BloubShape};
 
 pub const DRAWER_WIDTH: f32 = 320.0;
 pub const CONTEXT_INSPECTOR_WIDTH: f32 = DRAWER_WIDTH;
@@ -103,7 +103,12 @@ pub fn build_add_member_candidates(
             continue;
         }
         let mut full = c.first_name.trim().to_string();
-        if let Some(last) = c.last_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(last) = c
+            .last_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             if !full.is_empty() {
                 full.push(' ');
             }
@@ -115,7 +120,9 @@ pub fn build_add_member_candidates(
             .map(|u| u.trim().trim_start_matches('@').to_string())
             .filter(|u| !u.is_empty());
         let display_name = if full.is_empty() {
-            uname.clone().unwrap_or_else(|| format!("User {}", c.user_id))
+            uname
+                .clone()
+                .unwrap_or_else(|| format!("User {}", c.user_id))
         } else {
             full
         };
@@ -439,8 +446,10 @@ impl ContextInspector {
             bot_profile_card_tab: 0,
             hovered_bot_profile_tab: None,
             bot_profile_scroll_handle: ScrollHandle::new(),
-            floating_card_width_px: crate::views::app_shell::shell_bot_fusion::PROFILE_CARD_DEFAULT_WIDTH_PX,
-            floating_card_height_px: crate::views::app_shell::shell_bot_fusion::PROFILE_CARD_MAX_HEIGHT_PX,
+            floating_card_width_px:
+                crate::views::app_shell::shell_bot_fusion::PROFILE_CARD_DEFAULT_WIDTH_PX,
+            floating_card_height_px:
+                crate::views::app_shell::shell_bot_fusion::PROFILE_CARD_MAX_HEIGHT_PX,
             floating_card_compact: false,
             bot_identity_editing: false,
             hero_avatar_hovered: false,
@@ -492,8 +501,24 @@ impl ContextInspector {
             is_blocked: false,
         };
         s.members.members = vec![
-            MemberItem { id: 1, name: "Alice Smith".into(), initials: "AS".into(), color: 0x2AABEE, role: "Owner".into(), is_online: true, ..Default::default() },
-            MemberItem { id: 2, name: "Bob Builder".into(), initials: "BB".into(), color: 0x9B59B6, role: "Admin".into(), is_online: false, ..Default::default() },
+            MemberItem {
+                id: 1,
+                name: "Alice Smith".into(),
+                initials: "AS".into(),
+                color: 0x2AABEE,
+                role: "Owner".into(),
+                is_online: true,
+                ..Default::default()
+            },
+            MemberItem {
+                id: 2,
+                name: "Bob Builder".into(),
+                initials: "BB".into(),
+                color: 0x9B59B6,
+                role: "Admin".into(),
+                is_online: false,
+                ..Default::default()
+            },
         ];
         s.settings.e2ee_fingerprint =
             gpui_telegram_client::compute_safety_number_emojis(&[0x11u8; 32], &[0x22u8; 32]);
@@ -537,23 +562,50 @@ impl ContextInspector {
 
     fn empty_profile() -> ProfileTabModel {
         ProfileTabModel {
-            name: String::new(), username: String::new(), phone: String::new(), bio: String::new(),
-            status: String::new(), avatar_initials: String::new(), avatar_color: 0, avatar_path: None,
-            facts: Vec::new(), is_notifications_enabled: true,
-            is_bot: false, bot_id: 0, bot_persona_prompt: String::new(), bot_commands: Vec::new(),
-            miniapp_title: None, miniapp_url: None, in_attach_menu: false,
-            bot_mau_count: 0, bot_has_main_app: false, bot_privacy_policy_url: String::new(),
-            bot_has_settings: false, bot_can_join_groups: false, is_viewer_owner: false,
-            is_verified: false, is_blocked: false,
+            name: String::new(),
+            username: String::new(),
+            phone: String::new(),
+            bio: String::new(),
+            status: String::new(),
+            avatar_initials: String::new(),
+            avatar_color: 0,
+            avatar_path: None,
+            facts: Vec::new(),
+            is_notifications_enabled: true,
+            is_bot: false,
+            bot_id: 0,
+            bot_persona_prompt: String::new(),
+            bot_commands: Vec::new(),
+            miniapp_title: None,
+            miniapp_url: None,
+            in_attach_menu: false,
+            bot_mau_count: 0,
+            bot_has_main_app: false,
+            bot_privacy_policy_url: String::new(),
+            bot_has_settings: false,
+            bot_can_join_groups: false,
+            is_viewer_owner: false,
+            is_verified: false,
+            is_blocked: false,
         }
     }
     fn empty_members() -> MembersTabModel {
-        MembersTabModel { members: Vec::new(), search_query: String::new(), invite_link: String::new(), is_group_or_channel: false }
+        MembersTabModel {
+            members: Vec::new(),
+            search_query: String::new(),
+            invite_link: String::new(),
+            is_group_or_channel: false,
+        }
     }
     fn empty_media() -> SharedMediaTabModel {
         SharedMediaTabModel {
-            active_subtab: SharedMediaSubTab::Media, media_count: 0, media_items: Vec::new(),
-            files: Vec::new(), links: Vec::new(), voice_notes: Vec::new(), music_items: Vec::new(),
+            active_subtab: SharedMediaSubTab::Media,
+            media_count: 0,
+            media_items: Vec::new(),
+            files: Vec::new(),
+            links: Vec::new(),
+            voice_notes: Vec::new(),
+            music_items: Vec::new(),
             remote_items_by_tab: std::collections::HashMap::new(),
             next_offset_by_tab: std::collections::HashMap::new(),
             has_more_by_tab: std::collections::HashMap::new(),
@@ -561,7 +613,11 @@ impl ContextInspector {
         }
     }
     fn empty_settings() -> SettingsTabModel {
-        SettingsTabModel { e2ee_fingerprint: String::new(), auto_delete_period: "Off".into(), notification_sound: "Default (Aurora)".into() }
+        SettingsTabModel {
+            e2ee_fingerprint: String::new(),
+            auto_delete_period: "Off".into(),
+            notification_sound: "Default (Aurora)".into(),
+        }
     }
 
     pub fn clear_peer_facts(&mut self) {
@@ -615,7 +671,8 @@ impl ContextInspector {
         self.avatar_editor_open = false;
         self.bot_profile_card_tab = 0;
         self.hovered_bot_profile_tab = None;
-        self.bot_profile_scroll_handle.set_offset(point(px(0.0), px(0.0)));
+        self.bot_profile_scroll_handle
+            .set_offset(point(px(0.0), px(0.0)));
         self.bot_identity_editing = false;
         self.hero_avatar_hovered = false;
         self.floating_hero_avatar_hidden = false;
@@ -705,7 +762,11 @@ impl ContextInspector {
         }
     }
 
-    pub fn clear_peer(&mut self) { self.is_open = false; self.active_tab = InspectorTab::Profile; self.clear_peer_facts(); }
+    pub fn clear_peer(&mut self) {
+        self.is_open = false;
+        self.active_tab = InspectorTab::Profile;
+        self.clear_peer_facts();
+    }
     pub fn configure_for_cloud_workspace(&mut self, _server_url: &str) {
         self.clear_peer();
         self.clear_ai_models();
@@ -725,15 +786,27 @@ impl ContextInspector {
         self.memory_input = None;
         self.openbot_text_input = None;
     }
-    pub fn sync_ai_models(&mut self, catalog: InspectorAiModelCatalog) { self.ai_models = catalog; }
-    pub fn clear_ai_models(&mut self) { self.ai_models = InspectorAiModelCatalog::default(); }
-    pub fn set_palette(&mut self, palette: TdesktopThemePalette) { self.palette = palette; }
-    pub fn set_language(&mut self, lang: impl Into<String>) { self.language_id = lang.into(); }
-    pub fn take_action(&mut self) -> Option<InspectorAction> { self.pending_action.take() }
+    pub fn sync_ai_models(&mut self, catalog: InspectorAiModelCatalog) {
+        self.ai_models = catalog;
+    }
+    pub fn clear_ai_models(&mut self) {
+        self.ai_models = InspectorAiModelCatalog::default();
+    }
+    pub fn set_palette(&mut self, palette: TdesktopThemePalette) {
+        self.palette = palette;
+    }
+    pub fn set_language(&mut self, lang: impl Into<String>) {
+        self.language_id = lang.into();
+    }
+    pub fn take_action(&mut self) -> Option<InspectorAction> {
+        self.pending_action.take()
+    }
     pub fn take_openbot_action(&mut self) -> Option<OpenBotInspectorAction> {
         self.pending_openbot_action.take()
     }
-    pub fn take_pending_leave_chat(&mut self) -> bool { std::mem::take(&mut self.pending_leave_chat) }
+    pub fn take_pending_leave_chat(&mut self) -> bool {
+        std::mem::take(&mut self.pending_leave_chat)
+    }
 
     pub fn sync_published_creations(&mut self, creations: Vec<BotPublishedCreationSummary>) {
         self.published_creations = creations;
@@ -1186,10 +1259,8 @@ impl ContextInspector {
         self.profile.name = name.clone();
         self.profile.bio = about.clone();
         self.channel_draft_name = name.clone();
-        self.pending_openbot_action = Some(OpenBotInspectorAction::UpdateChatInfo {
-            title: name,
-            about,
-        });
+        self.pending_openbot_action =
+            Some(OpenBotInspectorAction::UpdateChatInfo { title: name, about });
         true
     }
 
@@ -1198,7 +1269,11 @@ impl ContextInspector {
         if model.is_empty() || self.bot_backup_models.len() >= 8 {
             return false;
         }
-        if !self.bot_backup_models.iter().any(|m| m.eq_ignore_ascii_case(&model)) {
+        if !self
+            .bot_backup_models
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case(&model))
+        {
             self.bot_backup_models.push(model);
         }
         self.bot_backup_model_draft.clear();
@@ -1351,16 +1426,17 @@ impl ContextInspector {
     pub fn active_confirm_dialog_state(
         &self,
     ) -> Option<crate::views::boxes::modal_theme::ConfirmDialogState> {
-        self.pending_confirm_guard
-            .as_ref()
-            .map(|guard| {
-                crate::views::boxes::modal_theme::ConfirmDialogState::open_dialog(
-                    guard.is_destructive(),
-                )
-            })
+        self.pending_confirm_guard.as_ref().map(|guard| {
+            crate::views::boxes::modal_theme::ConfirmDialogState::open_dialog(
+                guard.is_destructive(),
+            )
+        })
     }
 
-    pub fn set_active_fabushi_bot(&mut self, bot: Option<gpui_telegram_proto::miniapp_contracts::FabushiBotSummaryDto>) {
+    pub fn set_active_fabushi_bot(
+        &mut self,
+        bot: Option<gpui_telegram_proto::miniapp_contracts::FabushiBotSummaryDto>,
+    ) {
         let editing_coding = self.subpage == InspectorSubpage::Main
             && matches!(
                 self.bot_config_focus,
@@ -1398,9 +1474,8 @@ impl ContextInspector {
             );
             self.active_fabushi_bot = bot.clone();
             self.bot_avatar_style_flat = parsed_avatar.style_flat;
-            self.bot_avatar_expression = parsed_avatar
-                .expression
-                .unwrap_or(BloubExpression::Neutre);
+            self.bot_avatar_expression =
+                parsed_avatar.expression.unwrap_or(BloubExpression::Neutre);
             if !same_modal_bot {
                 if self.openbot_text_focus != Some(OpenBotInspectorTextField::BotName) {
                     self.bot_draft_name = next_name;
@@ -1479,7 +1554,9 @@ impl ContextInspector {
         });
         true
     }
-    pub fn set_tab(&mut self, tab: InspectorTab) { self.active_tab = tab; }
+    pub fn set_tab(&mut self, tab: InspectorTab) {
+        self.active_tab = tab;
+    }
     pub fn toggle_open(&mut self) {
         if self.is_open {
             self.close();
@@ -1487,23 +1564,34 @@ impl ContextInspector {
             self.open();
         }
     }
-    pub fn open(&mut self) { self.is_open = true; }
+    pub fn open(&mut self) {
+        self.is_open = true;
+    }
     pub fn close(&mut self) {
         self.is_open = false;
         self.floating_card_mode = false;
         self.close_bot_identity_avatar_editor();
         self.hero_avatar_hovered = false;
         self.hovered_bot_profile_tab = None;
-        self.bot_profile_scroll_handle.set_offset(point(px(0.0), px(0.0)));
+        self.bot_profile_scroll_handle
+            .set_offset(point(px(0.0), px(0.0)));
         self.floating_hero_avatar_hidden = false;
         self.pending_leave_chat = false;
         self.clear_copied_feedback();
     }
-    pub fn set_auto_delete_period(&mut self, period: impl Into<String>) { self.settings.auto_delete_period = period.into(); }
+    pub fn set_auto_delete_period(&mut self, period: impl Into<String>) {
+        self.settings.auto_delete_period = period.into();
+    }
 
     pub fn set_peer(&mut self, name: &str, subtitle: &str, initials: &str, color: u32) {
-        if name.trim().is_empty() { self.clear_peer(); return; }
-        let same = !self.profile.name.is_empty() && self.profile.name == name && self.profile.avatar_initials == initials && self.profile.avatar_color == color;
+        if name.trim().is_empty() {
+            self.clear_peer();
+            return;
+        }
+        let same = !self.profile.name.is_empty()
+            && self.profile.name == name
+            && self.profile.avatar_initials == initials
+            && self.profile.avatar_color == color;
         if !same {
             self.bot_autosave.flush_before_agent_switch(
                 format!("peer:{name}"),
@@ -1538,9 +1626,19 @@ impl ContextInspector {
         }
     }
 
-    pub fn sync_profile_details(&mut self, username: String, phone: String, status: String, avatar_path: Option<String>, facts: Vec<(String, String)>) {
-        self.profile.username = username; self.profile.phone = phone; self.profile.status = status;
-        self.profile.avatar_path = avatar_path; self.profile.facts = facts;
+    pub fn sync_profile_details(
+        &mut self,
+        username: String,
+        phone: String,
+        status: String,
+        avatar_path: Option<String>,
+        facts: Vec<(String, String)>,
+    ) {
+        self.profile.username = username;
+        self.profile.phone = phone;
+        self.profile.status = status;
+        self.profile.avatar_path = avatar_path;
+        self.profile.facts = facts;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1596,12 +1694,21 @@ impl ContextInspector {
         self.is_contact_blocked = is_blocked;
     }
 
-    pub fn sync_shared_content(&mut self, media: Vec<SharedMediaItem>, files: Vec<SharedFileItem>, links: Vec<SharedLinkItem>, voice_notes: Vec<SharedVoiceItem>, music_items: Vec<SharedFileItem>) {
+    pub fn sync_shared_content(
+        &mut self,
+        media: Vec<SharedMediaItem>,
+        files: Vec<SharedFileItem>,
+        links: Vec<SharedLinkItem>,
+        voice_notes: Vec<SharedVoiceItem>,
+        music_items: Vec<SharedFileItem>,
+    ) {
         self.shared_media.media_count = media.len() as u32;
         self.media_items = media.clone();
         self.shared_media.media_items = media;
-        self.shared_media.files = files; self.shared_media.links = links;
-        self.shared_media.voice_notes = voice_notes; self.shared_media.music_items = music_items;
+        self.shared_media.files = files;
+        self.shared_media.links = links;
+        self.shared_media.voice_notes = voice_notes;
+        self.shared_media.music_items = music_items;
     }
 
     pub fn sync_shared_media_page(
@@ -1620,7 +1727,11 @@ impl ContextInspector {
             .has_more_by_tab
             .insert(key.clone(), page.has_more);
         if append {
-            let entry = self.shared_media.remote_items_by_tab.entry(key).or_default();
+            let entry = self
+                .shared_media
+                .remote_items_by_tab
+                .entry(key)
+                .or_default();
             for item in page.items {
                 if !entry.iter().any(|existing| {
                     existing.message_id == item.message_id && existing.chat_id == item.chat_id
@@ -1629,7 +1740,9 @@ impl ContextInspector {
                 }
             }
         } else {
-            self.shared_media.remote_items_by_tab.insert(key, page.items);
+            self.shared_media
+                .remote_items_by_tab
+                .insert(key, page.items);
         }
     }
 
@@ -1661,7 +1774,12 @@ impl ContextInspector {
             self.viewer_is_owner || role_lower == "admin" || self.viewer_admin_rights != 0;
     }
 
-    pub fn sync_members(&mut self, members: Vec<MemberItem>, invite_link: String, is_group_or_channel: bool) {
+    pub fn sync_members(
+        &mut self,
+        members: Vec<MemberItem>,
+        invite_link: String,
+        is_group_or_channel: bool,
+    ) {
         let explicit_lead = members
             .iter()
             .find(|m| m.role.eq_ignore_ascii_case("lead") || m.role == "主理人")
@@ -1691,8 +1809,17 @@ impl ContextInspector {
         self.members.is_group_or_channel = is_group_or_channel;
     }
 
-    pub fn sync_channel_statistics(&mut self, boost_level: u32, current: u32, target: u32, bars: Vec<ChartDataPoint>) {
-        self.channel_boost_level = boost_level; self.channel_boosts_current = current; self.channel_boosts_target = target; self.channel_stats = bars;
+    pub fn sync_channel_statistics(
+        &mut self,
+        boost_level: u32,
+        current: u32,
+        target: u32,
+        bars: Vec<ChartDataPoint>,
+    ) {
+        self.channel_boost_level = boost_level;
+        self.channel_boosts_current = current;
+        self.channel_boosts_target = target;
+        self.channel_stats = bars;
     }
 
     pub fn ensure_bot_inputs(&mut self, cx: &mut Context<Self>) {
@@ -1836,7 +1963,10 @@ impl ContextInspector {
             return true;
         }
         self.is_open
-            && matches!(self.active_tab, InspectorTab::Profile | InspectorTab::Members)
+            && matches!(
+                self.active_tab,
+                InspectorTab::Profile | InspectorTab::Members
+            )
             && self.profile.is_bot
             && ((self.subpage == InspectorSubpage::BotConfigEditor
                 && matches!(
@@ -2038,10 +2168,12 @@ impl ContextInspector {
             }
             "enter" => {
                 if self.is_add_member_search_active() {
-                    if let Some(first) =
-                        filter_add_member_candidates(&self.add_member_candidates, &self.add_member_query)
-                            .first()
-                            .map(|c| c.user_id)
+                    if let Some(first) = filter_add_member_candidates(
+                        &self.add_member_candidates,
+                        &self.add_member_query,
+                    )
+                    .first()
+                    .map(|c| c.user_id)
                     {
                         self.request_add_member_to_active_group(first);
                         cx.notify();
@@ -2434,7 +2566,11 @@ impl ContextInspector {
     }
 }
 
-impl Default for ContextInspector { fn default() -> Self { Self::new() } }
+impl Default for ContextInspector {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl Render for ContextInspector {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2442,10 +2578,17 @@ impl Render for ContextInspector {
             if self.copied_feedback.is_some() {
                 self.clear_copied_feedback();
             }
-            return div().w(px(0.0)).h_full().overflow_hidden().into_any_element();
+            return div()
+                .w(px(0.0))
+                .h_full()
+                .overflow_hidden()
+                .into_any_element();
         }
         let pal = self.palette;
-        if !self.profile.is_bot && !self.members.is_group_or_channel && self.active_tab == InspectorTab::Members {
+        if !self.profile.is_bot
+            && !self.members.is_group_or_channel
+            && self.active_tab == InspectorTab::Members
+        {
             self.active_tab = InspectorTab::Profile;
         }
         let active_tab = self.active_tab;
@@ -2477,7 +2620,9 @@ impl Render for ContextInspector {
             } else {
                 match subpage {
                     InspectorSubpage::ComputersList => Some(tr_str(lang, "远程电脑", "Computers")),
-                    InspectorSubpage::BotConfigEditor => Some(tr_str(lang, "模型与配置", "Model & Config")),
+                    InspectorSubpage::BotConfigEditor => {
+                        Some(tr_str(lang, "模型与配置", "Model & Config"))
+                    }
                     InspectorSubpage::Main => None,
                 }
             };
@@ -2519,9 +2664,19 @@ impl Render for ContextInspector {
                 rgb(0xFFFFFF).into()
             };
             let close_hover_bg = if is_dark {
-                Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.09 }
+                Rgba {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 0.09,
+                }
             } else {
-                Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.06 }
+                Rgba {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 0.06,
+                }
             };
             return div()
                 .id("openbot-embedded-settings-root")
@@ -2753,7 +2908,9 @@ impl Render for ContextInspector {
                     render_members_panel_with_picker(self, pal, lang, cx)
                 }
             }
-            InspectorTab::SharedMedia => render_shared_media_panel(&self.shared_media, pal, lang, cx),
+            InspectorTab::SharedMedia => {
+                render_shared_media_panel(&self.shared_media, pal, lang, cx)
+            }
             InspectorTab::Settings => {
                 if self.profile.is_bot {
                     render_bot_settings_tab(self, pal, lang, cx)
@@ -2879,9 +3036,14 @@ impl Render for ContextInspector {
                 if !trimmed.is_empty() && trimmed != "?" {
                     trimmed.to_string()
                 } else {
-                    let derived = crate::views::app_shell::shell_truth::derive_initials(&model.name);
+                    let derived =
+                        crate::views::app_shell::shell_truth::derive_initials(&model.name);
                     if derived.is_empty() {
-                        if model.is_bot { "BOT".to_string() } else { "?".to_string() }
+                        if model.is_bot {
+                            "BOT".to_string()
+                        } else {
+                            "?".to_string()
+                        }
                     } else {
                         derived
                     }
@@ -3023,7 +3185,11 @@ impl Render for ContextInspector {
                     .child(tg_icon(
                         IconName::Edit,
                         12.0,
-                        if self.avatar_editor_open { pal.accent } else { pal.icon_fg },
+                        if self.avatar_editor_open {
+                            pal.accent
+                        } else {
+                            pal.icon_fg
+                        },
                     ))
             });
 
@@ -3111,10 +3277,38 @@ impl Render for ContextInspector {
 
             if self.profile.is_bot {
                 seg_track = seg_track
-                    .child(Self::icon_tab_btn("inspector-tab-profile", IconName::FolderAll, InspectorTab::Profile, active_tab, pal, cx))
-                    .child(Self::icon_tab_btn("inspector-tab-agent", IconName::BotRobot, InspectorTab::Members, active_tab, pal, cx))
-                    .child(Self::icon_tab_btn("inspector-tab-media", IconName::Camera, InspectorTab::SharedMedia, active_tab, pal, cx))
-                    .child(Self::icon_tab_btn("inspector-tab-settings", IconName::SettingsGear, InspectorTab::Settings, active_tab, pal, cx));
+                    .child(Self::icon_tab_btn(
+                        "inspector-tab-profile",
+                        IconName::FolderAll,
+                        InspectorTab::Profile,
+                        active_tab,
+                        pal,
+                        cx,
+                    ))
+                    .child(Self::icon_tab_btn(
+                        "inspector-tab-agent",
+                        IconName::BotRobot,
+                        InspectorTab::Members,
+                        active_tab,
+                        pal,
+                        cx,
+                    ))
+                    .child(Self::icon_tab_btn(
+                        "inspector-tab-media",
+                        IconName::Camera,
+                        InspectorTab::SharedMedia,
+                        active_tab,
+                        pal,
+                        cx,
+                    ))
+                    .child(Self::icon_tab_btn(
+                        "inspector-tab-settings",
+                        IconName::SettingsGear,
+                        InspectorTab::Settings,
+                        active_tab,
+                        pal,
+                        cx,
+                    ));
             } else {
                 seg_track = seg_track.child(Self::icon_tab_btn(
                     "inspector-tab-profile",
@@ -3153,16 +3347,14 @@ impl Render for ContextInspector {
                     ));
             }
 
-            root = root
-                .child(hero)
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .px(px(14.0))
-                        .pt(px(8.0))
-                        .pb(px(10.0))
-                        .child(seg_track),
-                );
+            root = root.child(hero).child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(14.0))
+                    .pt(px(8.0))
+                    .pb(px(10.0))
+                    .child(seg_track),
+            );
         }
 
         root.child(
@@ -3229,7 +3421,11 @@ impl ContextInspector {
             .when(!sel, |el| {
                 el.hover(move |s| {
                     s.bg(TdesktopThemePalette::rgba_with_alpha(
-                        if pal.mode.is_dark() { 0xFFFFFF } else { 0x000000 },
+                        if pal.mode.is_dark() {
+                            0xFFFFFF
+                        } else {
+                            0x000000
+                        },
                         0.04,
                     ))
                 })

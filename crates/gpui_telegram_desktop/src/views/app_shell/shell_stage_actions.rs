@@ -12,7 +12,7 @@ use gpui_telegram_core::types::ChatId;
 use gpui_telegram_proto::contracts::auth::ContactDto;
 use gpui_telegram_proto::contracts::{CreateChatRequest, DraftDto};
 use gpui_telegram_proto::miniapp_contracts::{
-    parse_miniapp_uri, FabushiBotSummaryDto, MiniAppLaunchMode,
+    FabushiBotSummaryDto, MiniAppLaunchMode, parse_miniapp_uri,
 };
 
 use crate::app::session::send_as_peers::{SendAsKey, SendAsPeer};
@@ -21,22 +21,24 @@ use crate::components::tool_permission_dock::{
 };
 use crate::i18n::tr_str;
 use crate::theme::{TdesktopThemeMode, TdesktopThemePalette};
+use crate::views::MediaViewer;
 use crate::views::app_shell::shell_actions::{
     build_chat_profile_facts, map_channel_stats_to_chart, map_chat_members_to_inspector,
     map_stage_media_to_gallery, peer_avatar_color, resolve_active_target_chat_id,
 };
 use crate::views::app_shell::shell_theme::{
-    compute_shell_palette, propagate_theme_and_locale, tdesktop_mode_to_app_theme, ShellThemeTargets,
+    ShellThemeTargets, compute_shell_palette, propagate_theme_and_locale,
+    tdesktop_mode_to_app_theme,
 };
 use crate::views::app_shell::shell_truth::{
-    build_cached_history_models, derive_initials, select_authoritative_dialog, ClientCallFence,
+    ClientCallFence, build_cached_history_models, derive_initials, select_authoritative_dialog,
 };
 use crate::views::boxes::modal_types::ModalDialogKind;
 use crate::views::composer::field_autocomplete::MentionRow;
 use crate::views::conversation_stage::{PinnedBannerEntry, StageAction};
 use crate::views::drawer::downloads_manager::{
-    allocate_unique_download_path, resolve_default_downloads_dir, sanitize_download_filename,
     DownloadsManagerAction, ManagedTransferItem, ManagedTransferStatus, TransferDirection,
+    allocate_unique_download_path, resolve_default_downloads_dir, sanitize_download_filename,
 };
 use crate::views::iv::IvViewer;
 use crate::views::media_viewer::{MediaViewerItem, VideoPipState};
@@ -44,11 +46,15 @@ use crate::views::nav_rail::NavDestination;
 use crate::views::shell::{ActiveWorkspacePanel, AppShell};
 use crate::views::stage::audio_player_bar::{AudioBarTrack, AudioPlayerBarAction};
 use crate::views::stage::cards::models::MessageContent;
-use crate::views::MediaViewer;
 
 fn contact_display_name(c: &ContactDto) -> String {
     let mut full = c.first_name.trim().to_string();
-    if let Some(last) = c.last_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(last) = c
+        .last_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         if !full.is_empty() {
             full.push(' ');
         }
@@ -196,11 +202,13 @@ pub fn build_mention_candidates(
         }
         if !clean_un.is_empty() || !display_name.trim().is_empty() {
             let role = if is_bot { "AI Bot" } else { "成员" };
-            let fb_dm = is_bot.then(|| {
-                fabushi_bots
-                    .iter()
-                    .find(|b| uid > 0 && b.bot_user_id > 0 && b.bot_user_id as u64 == uid)
-            }).flatten();
+            let fb_dm = is_bot
+                .then(|| {
+                    fabushi_bots
+                        .iter()
+                        .find(|b| uid > 0 && b.bot_user_id > 0 && b.bot_user_id as u64 == uid)
+                })
+                .flatten();
             let row = if let Some(fb) = fb_dm {
                 MentionRow::new(uid, clean_un, display_name, true).with_avatar(
                     (!fb.agent_id.trim().is_empty()).then(|| fb.agent_id.clone()),
@@ -279,17 +287,29 @@ fn enrich_facts_with_rich_chat(
             ));
         }
     } else if rc.members_count > 0 && !facts.iter().any(|(k, _)| k == "Members" || k == "成员") {
-        facts.push((tr_str(lang, "成员", "Members").to_string(), rc.members_count.to_string()));
+        facts.push((
+            tr_str(lang, "成员", "Members").to_string(),
+            rc.members_count.to_string(),
+        ));
     }
     facts
 }
 
 fn derive_media_filename(item: Option<&MediaViewerItem>, url: &str) -> String {
     if let Some(it) = item {
-        if let Some(cap) = it.caption.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(cap) = it
+            .caption
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let ext = if it.is_video { "mp4" } else { "jpg" };
             let stem: String = cap.chars().take(48).collect();
-            let candidate = if stem.contains('.') { stem } else { format!("{stem}.{ext}") };
+            let candidate = if stem.contains('.') {
+                stem
+            } else {
+                format!("{stem}.{ext}")
+            };
             return sanitize_download_filename(&candidate);
         }
     }
@@ -320,52 +340,55 @@ pub(crate) fn attach_media_viewer_overlay(
     let overlay = cx.new(|_| viewer);
     let overlay_for_video = overlay.clone();
     if let (Some(video_key), Some(fence)) = (active_remote_video, shell.capture_client_fence()) {
-        cx.spawn(async move |weak: WeakEntity<AppShell>, app: &mut AsyncApp| {
-            if !fence.preflight_ui(&weak, app).await {
-                return;
-            }
-            let local_cached = crate::views::stage::rich_meta::lookup_local_media_path(&video_key)
-                .or_else(|| fence.client.local_media_path(&video_key));
-            let decoded_path = if let Some(p) = local_cached {
-                Some(p)
-            } else {
-                let dl = fence
-                    .client
-                    .download_media_range_with_token(
-                        &fence.token,
-                        fence.client_epoch,
-                        &video_key,
-                        0,
-                        None,
-                    )
-                    .await
-                    .ok();
-                if let Some((_, bytes, _)) = dl {
-                    let cache_dir = std::env::temp_dir().join("fabushi_media_cache");
-                    let _ = std::fs::create_dir_all(&cache_dir);
-                    let safe = sanitize_download_filename(&video_key);
-                    let target = cache_dir.join(format!("vid_{safe}.mp4"));
-                    if std::fs::write(&target, &bytes).is_ok() {
-                        crate::views::stage::rich_meta::register_local_media_path(
+        cx.spawn(
+            async move |weak: WeakEntity<AppShell>, app: &mut AsyncApp| {
+                if !fence.preflight_ui(&weak, app).await {
+                    return;
+                }
+                let local_cached =
+                    crate::views::stage::rich_meta::lookup_local_media_path(&video_key)
+                        .or_else(|| fence.client.local_media_path(&video_key));
+                let decoded_path = if let Some(p) = local_cached {
+                    Some(p)
+                } else {
+                    let dl = fence
+                        .client
+                        .download_media_range_with_token(
+                            &fence.token,
+                            fence.client_epoch,
                             &video_key,
-                            target.clone(),
-                        );
-                        Some(target)
+                            0,
+                            None,
+                        )
+                        .await
+                        .ok();
+                    if let Some((_, bytes, _)) = dl {
+                        let cache_dir = std::env::temp_dir().join("fabushi_media_cache");
+                        let _ = std::fs::create_dir_all(&cache_dir);
+                        let safe = sanitize_download_filename(&video_key);
+                        let target = cache_dir.join(format!("vid_{safe}.mp4"));
+                        if std::fs::write(&target, &bytes).is_ok() {
+                            crate::views::stage::rich_meta::register_local_media_path(
+                                &video_key,
+                                target.clone(),
+                            );
+                            Some(target)
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     }
-                } else {
-                    None
+                };
+                if let Some(path) = decoded_path {
+                    let _ = overlay_for_video.update(app, |v, vcx| {
+                        if v.load_video_file(&path) {
+                            vcx.notify();
+                        }
+                    });
                 }
-            };
-            if let Some(path) = decoded_path {
-                let _ = overlay_for_video.update(app, |v, vcx| {
-                    if v.load_video_file(&path) {
-                        vcx.notify();
-                    }
-                });
-            }
-        })
+            },
+        )
         .detach();
     }
 
@@ -488,7 +511,11 @@ fn toggle_chat_dialog_flag(
     cx: &mut Context<AppShell>,
 ) {
     shell.sidebar.update(cx, |sb, sb_cx| {
-        if is_pin { sb.toggle_pin_dialog(cid); } else { sb.toggle_mute_dialog(cid); }
+        if is_pin {
+            sb.toggle_pin_dialog(cid);
+        } else {
+            sb.toggle_mute_dialog(cid);
+        }
         sb_cx.notify();
     });
     let flag = shell
@@ -500,10 +527,18 @@ fn toggle_chat_dialog_flag(
         .map(|d| if is_pin { d.is_pinned } else { d.is_muted })
         .unwrap_or(true);
     shell.stage.update(cx, |st, _| {
-        if is_pin { st.is_pinned_chat = flag; } else { st.is_muted_chat = flag; }
+        if is_pin {
+            st.is_pinned_chat = flag;
+        } else {
+            st.is_muted_chat = flag;
+        }
     });
     if let Some(rc) = shell.session_sync.rich_chats_by_id.get_mut(&cid) {
-        if is_pin { rc.is_pinned = flag; } else { rc.is_muted = flag; }
+        if is_pin {
+            rc.is_pinned = flag;
+        } else {
+            rc.is_muted = flag;
+        }
     }
     let toast_msg = match (is_pin, flag) {
         (true, true) => tr_str(lang, "已置顶该对话", "Chat pinned"),
@@ -518,33 +553,35 @@ fn toggle_chat_dialog_flag(
         shell.show_chat_toast(cid, toast_msg, 2000, cx);
     }
     if let Some(fence) = shell.capture_client_fence() {
-        cx.spawn(async move |weak: WeakEntity<AppShell>, app: &mut AsyncApp| {
-            if !fence.preflight_ui(&weak, app).await {
-                return;
-            }
-            if is_pin {
-                let _ = fence
-                    .client
-                    .set_chat_pinned_with_token(
-                        &fence.token,
-                        fence.client_epoch,
-                        cid as i64,
-                        flag,
-                    )
-                    .await;
-            } else {
-                let _ = fence
-                    .client
-                    .set_chat_muted_with_token(
-                        &fence.token,
-                        fence.client_epoch,
-                        cid as i64,
-                        flag,
-                        None,
-                    )
-                    .await;
-            }
-        })
+        cx.spawn(
+            async move |weak: WeakEntity<AppShell>, app: &mut AsyncApp| {
+                if !fence.preflight_ui(&weak, app).await {
+                    return;
+                }
+                if is_pin {
+                    let _ = fence
+                        .client
+                        .set_chat_pinned_with_token(
+                            &fence.token,
+                            fence.client_epoch,
+                            cid as i64,
+                            flag,
+                        )
+                        .await;
+                } else {
+                    let _ = fence
+                        .client
+                        .set_chat_muted_with_token(
+                            &fence.token,
+                            fence.client_epoch,
+                            cid as i64,
+                            flag,
+                            None,
+                        )
+                        .await;
+                }
+            },
+        )
         .detach();
     }
 }
@@ -674,7 +711,11 @@ impl AppShell {
         };
         let text = self.composer.read(cx).text().to_string();
         let trimmed_empty = text.trim().is_empty();
-        if trimmed_empty && self.session_sync.has_unmodified_in_flight_send_draft(chat_id) {
+        if trimmed_empty
+            && self
+                .session_sync
+                .has_unmodified_in_flight_send_draft(chat_id)
+        {
             return;
         }
         let already_saved = self
@@ -690,8 +731,8 @@ impl AppShell {
         if already_saved {
             return;
         }
-        let is_e2ee_chat = self.e2ee_state.is_secret_chat(chat_id)
-            || self.e2ee_state.is_encrypted_group(chat_id);
+        let is_e2ee_chat =
+            self.e2ee_state.is_secret_chat(chat_id) || self.e2ee_state.is_encrypted_group(chat_id);
         let flushed_gen = self
             .session_sync
             .bump_draft_op_gen_and_clear_in_flight(chat_id);
@@ -701,8 +742,7 @@ impl AppShell {
         self.session_sync
             .last_saved_draft_by_chat
             .insert(chat_id, text.clone());
-        self.session_sync.draft_debounce_gen =
-            self.session_sync.draft_debounce_gen.wrapping_add(1);
+        self.session_sync.draft_debounce_gen = self.session_sync.draft_debounce_gen.wrapping_add(1);
         self.sidebar
             .update(cx, |sb, _| sb.set_draft(chat_id, text.clone()));
         if is_e2ee_chat {
@@ -751,7 +791,9 @@ impl AppShell {
                                 .local_store
                                 .set_draft(ChatId(chat_id as i64), None);
                         } else if fence.is_valid(shell)
-                            && !shell.session_sync.has_unmodified_in_flight_send_draft(chat_id)
+                            && !shell
+                                .session_sync
+                                .has_unmodified_in_flight_send_draft(chat_id)
                         {
                             let cur_text = shell
                                 .session_sync
@@ -836,8 +878,7 @@ impl AppShell {
             (!text.trim().is_empty()).then(|| draft_dto.clone()),
         );
 
-        self.session_sync.draft_debounce_gen =
-            self.session_sync.draft_debounce_gen.wrapping_add(1);
+        self.session_sync.draft_debounce_gen = self.session_sync.draft_debounce_gen.wrapping_add(1);
         let debounce_gen = self.session_sync.draft_debounce_gen;
         let Some(fence) = self.capture_client_fence() else {
             return;
@@ -854,11 +895,7 @@ impl AppShell {
                         && !shell.e2ee_state.is_encrypted_group(chat_id)
                         && shell.session_sync.draft_debounce_gen == debounce_gen
                         && shell.session_sync.is_current_draft_op_gen(chat_id, op_gen)
-                        && shell
-                            .session_sync
-                            .last_saved_draft_by_chat
-                            .get(&chat_id)
-                            != Some(&text)
+                        && shell.session_sync.last_saved_draft_by_chat.get(&chat_id) != Some(&text)
                 })
                 .unwrap_or(false);
             if !should_save {
@@ -866,12 +903,7 @@ impl AppShell {
             }
             if fence
                 .client
-                .save_draft_with_token(
-                    &fence.token,
-                    fence.client_epoch,
-                    chat_id as i64,
-                    &draft_dto,
-                )
+                .save_draft_with_token(&fence.token, fence.client_epoch, chat_id as i64, &draft_dto)
                 .await
                 .is_ok()
             {
@@ -890,7 +922,10 @@ impl AppShell {
                             .session_sync
                             .last_saved_draft_by_chat
                             .insert(chat_id, text);
-                    } else if !shell.session_sync.has_unmodified_in_flight_send_draft(chat_id) {
+                    } else if !shell
+                        .session_sync
+                        .has_unmodified_in_flight_send_draft(chat_id)
+                    {
                         let cur_text = shell
                             .session_sync
                             .last_draft_text_by_chat
@@ -961,18 +996,12 @@ impl AppShell {
                 .and_then(|rc| rc.peer_user_id)
                 .or_else(|| self.session_sync.chat_peer_user_ids.get(&chat_id).copied())
                 .unwrap_or(0);
-            let fb_match = self
-                .miniapps
-                .fabushi_bots
-                .iter()
-                .find(|b| peer_uid > 0 && b.bot_user_id > 0 && b.bot_user_id as u64 == peer_uid);
+            let fb_match =
+                self.miniapps.fabushi_bots.iter().find(|b| {
+                    peer_uid > 0 && b.bot_user_id > 0 && b.bot_user_id as u64 == peer_uid
+                });
             if let Some(fb) = fb_match {
-                Some((
-                    peer_uid,
-                    fb.username.clone(),
-                    fb.display_name.clone(),
-                    true,
-                ))
+                Some((peer_uid, fb.username.clone(), fb.display_name.clone(), true))
             } else if let Some(ref rc) = rc_opt {
                 let uname = rc
                     .peer_username
@@ -1031,7 +1060,11 @@ impl AppShell {
         if let Some(ref rc) = rc_opt {
             if rc.is_bot {
                 if let Some(pid) = rc.peer_user_id.filter(|&u| u > 0) {
-                    if let Some(col) = rc.peer_avatar_color.as_deref().filter(|c| !c.trim().is_empty()) {
+                    if let Some(col) = rc
+                        .peer_avatar_color
+                        .as_deref()
+                        .filter(|c| !c.trim().is_empty())
+                    {
                         bot_hues.entry(pid).or_insert_with(|| col.to_string());
                     }
                     bot_avatar_specs.entry(pid).or_insert_with(|| {
@@ -1087,7 +1120,11 @@ impl AppShell {
                         });
                     if member_tiles.len() < 3 {
                         member_tiles.push((
-                            if init.is_empty() { "B".to_string() } else { init },
+                            if init.is_empty() {
+                                "B".to_string()
+                            } else {
+                                init
+                            },
                             fill,
                         ));
                     }
@@ -1132,14 +1169,17 @@ impl AppShell {
                         });
                     if member_tiles.len() < 3 {
                         member_tiles.push((
-                            if init.is_empty() { "B".to_string() } else { init },
+                            if init.is_empty() {
+                                "B".to_string()
+                            } else {
+                                init
+                            },
                             fill,
                         ));
                     }
                     let (shape_opt, ob_hue, ob_color) =
                         crate::views::stage::openbot_stage_chrome::normalize_fabushi_plush_spec(
-                            raw_shape,
-                            raw_color,
+                            raw_shape, raw_color,
                         );
                     let agent_seed = m
                         .agent_id
@@ -1172,7 +1212,11 @@ impl AppShell {
                     );
                     if member_tiles.len() < 3 {
                         member_tiles.push((
-                            if init.is_empty() { "U".to_string() } else { init },
+                            if init.is_empty() {
+                                "U".to_string()
+                            } else {
+                                init
+                            },
                             fill,
                         ));
                     }
@@ -1404,7 +1448,9 @@ impl AppShell {
             || self.inspector.read(cx).members.is_group_or_channel
             || active_chat
                 .and_then(|cid| self.session_sync.rich_chats_by_id.get(&cid))
-                .is_some_and(|rc| rc.is_group || rc.is_channel || matches!(rc.chat_type, 1 | 2 | 3));
+                .is_some_and(|rc| {
+                    rc.is_group || rc.is_channel || matches!(rc.chat_type, 1 | 2 | 3)
+                });
         let header = if is_group {
             tr_str(lang, "退出群组", "Leave Group")
         } else {
@@ -1412,7 +1458,10 @@ impl AppShell {
         };
         self.open_modal_dialog(
             header,
-            ModalDialogKind::LeaveOrDeleteChat { peer_name, is_group },
+            ModalDialogKind::LeaveOrDeleteChat {
+                peer_name,
+                is_group,
+            },
             390.0,
             230.0,
             cx,
@@ -1619,7 +1668,9 @@ impl AppShell {
             return;
         }
         self.sync_stage_channel_activity_for_chat(chat_id, cx);
-        self.client.local_store.set_last_active_chat_id(Some(chat_id));
+        self.client
+            .local_store
+            .set_last_active_chat_id(Some(chat_id));
         if prev_chat_id != Some(chat_id) {
             self.cancel_floating_profile_card_immediately(cx);
             let _ = self.client.subscribe_chat(chat_id as i64);
@@ -1692,7 +1743,9 @@ impl AppShell {
             && self
                 .session_sync
                 .history_in_flight_chat
-                .is_some_and(|(id, t)| id == chat_id && t.elapsed() < std::time::Duration::from_secs(3));
+                .is_some_and(|(id, t)| {
+                    id == chat_id && t.elapsed() < std::time::Duration::from_secs(3)
+                });
         if !history_fresh_in_flight {
             self.load_historical_messages(chat_id, cx);
         }
@@ -2550,11 +2603,19 @@ impl AppShell {
         let trusted_hermes = self.is_trusted_hermes_message_or_chat(source_msg_id, active_chat, cx);
 
         if parse_miniapp_uri(&trimmed).is_some() {
-            self.launch_miniapp_from_uri(&trimmed, active_chat, MiniAppLaunchMode::InlineKeyboard, cx);
+            self.launch_miniapp_from_uri(
+                &trimmed,
+                active_chat,
+                MiniAppLaunchMode::InlineKeyboard,
+                cx,
+            );
             return;
         }
 
-        if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("url:") {
+        if lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("url:")
+        {
             let url = if lower.starts_with("url:") {
                 trimmed.get(4..).unwrap_or("").trim().to_string()
             } else {
@@ -2562,7 +2623,11 @@ impl AppShell {
             };
             if active_chat.is_some_and(|cid| self.is_chat_no_forwards(cid, cx)) {
                 self.show_toast(
-                    tr_str(lang, "此会话禁止转发和复制内容", "Forwarding and copying are restricted in this chat"),
+                    tr_str(
+                        lang,
+                        "此会话禁止转发和复制内容",
+                        "Forwarding and copying are restricted in this chat",
+                    ),
                     2400,
                     cx,
                 );
@@ -2585,8 +2650,8 @@ impl AppShell {
                 | "/providers"
                 | "/magpie"
         );
-        let is_reauth_or_refresh =
-            trimmed.starts_with("hermes:reauth:") || trimmed.starts_with("hermes:refresh_provider:");
+        let is_reauth_or_refresh = trimmed.starts_with("hermes:reauth:")
+            || trimmed.starts_with("hermes:refresh_provider:");
         let is_talk_action = matches!(
             lower.as_str(),
             "action_talk_mode" | "talk_mode" | "talk:start" | "/talk" | "launch talk mode"
@@ -2594,7 +2659,11 @@ impl AppShell {
             || lower.starts_with("talk:");
         let is_computer_action = matches!(
             lower.as_str(),
-            "action_remote_computer" | "remote_computer" | "computer:open" | "/computer" | "remote computer"
+            "action_remote_computer"
+                | "remote_computer"
+                | "computer:open"
+                | "/computer"
+                | "remote computer"
         ) || lower.contains("remote_computer")
             || lower.starts_with("computer:");
         let is_privileged_rpc = lower.starts_with("approval:")
@@ -2652,13 +2721,17 @@ impl AppShell {
         }
 
         if is_talk_action {
-            self.nav_rail.update(cx, |r, _| r.set_active_destination(NavDestination::TalkMode));
+            self.nav_rail.update(cx, |r, _| {
+                r.set_active_destination(NavDestination::TalkMode)
+            });
             self.start_ai_talk_mode_session(false, cx);
             return;
         }
 
         if is_computer_action {
-            self.nav_rail.update(cx, |r, _| r.set_active_destination(NavDestination::RemoteComputer));
+            self.nav_rail.update(cx, |r, _| {
+                r.set_active_destination(NavDestination::RemoteComputer)
+            });
             self.open_remote_computers_hub(cx);
             return;
         }
@@ -2705,7 +2778,11 @@ impl AppShell {
                         Err(e) => format!("Approval error: {}", e),
                     }
                 } else {
-                    let cmd_text = trimmed.strip_prefix("hermes:").unwrap_or(&trimmed).trim().to_string();
+                    let cmd_text = trimmed
+                        .strip_prefix("hermes:")
+                        .unwrap_or(&trimmed)
+                        .trim()
+                        .to_string();
                     match call_fence
                         .client
                         .hermes
@@ -2737,7 +2814,13 @@ impl AppShell {
                     if !call_fence.is_valid(shell) {
                         return;
                     }
-                    let summary: String = toast.lines().next().unwrap_or(&toast).chars().take(120).collect();
+                    let summary: String = toast
+                        .lines()
+                        .next()
+                        .unwrap_or(&toast)
+                        .chars()
+                        .take(120)
+                        .collect();
                     if let Some(cid) = active_chat {
                         if shell.active_panel == ActiveWorkspacePanel::Chats
                             && !shell.sidebar.read(cx).is_plus_menu_open
@@ -2805,14 +2888,33 @@ impl AppShell {
         );
         let (
             (call_v, call_vid),
-            (media_single, open_url_req, open_url_external, media_gal_items, media_gal_legacy, iv_url),
+            (
+                media_single,
+                open_url_req,
+                open_url_external,
+                media_gal_items,
+                media_gal_legacy,
+                iv_url,
+            ),
             (reply_req, edit_req, fwd_ids, del_ids, pin_req, tr_id, poll_vote, react_reqs),
             (voice_play, video_note_play, dl_req, drops, open_prof),
-            (clear_hist, export_chat, toggle_mute, change_wallpaper, toggle_pin_chat, set_ttl_secs, toggle_block_peer, delete_or_leave_chat),
+            (
+                clear_hist,
+                export_chat,
+                toggle_mute,
+                change_wallpaper,
+                toggle_pin_chat,
+                set_ttl_secs,
+                toggle_block_peer,
+                delete_or_leave_chat,
+            ),
             (bot_act, bot_act_msg_id, bot_btn_act, open_html_widget),
         ) = self.stage.update(cx, |st, _| {
             (
-                (mem::take(&mut st.pending_call_request), mem::take(&mut st.pending_video_call)),
+                (
+                    mem::take(&mut st.pending_call_request),
+                    mem::take(&mut st.pending_video_call),
+                ),
                 (
                     st.pending_media_url.take(),
                     st.pending_open_url.take(),
@@ -2823,9 +2925,12 @@ impl AppShell {
                 ),
                 (
                     st.pending_reply.take(),
-                    st.pending_edit_message.take(), st.pending_forward_message_ids.take(),
-                    st.pending_delete_message_ids.take(), st.pending_pin_toggle.take(),
-                    st.pending_translate_message_id.take(), st.pending_poll_vote.take(),
+                    st.pending_edit_message.take(),
+                    st.pending_forward_message_ids.take(),
+                    st.pending_delete_message_ids.take(),
+                    st.pending_pin_toggle.take(),
+                    st.pending_translate_message_id.take(),
+                    st.pending_poll_vote.take(),
                     st.drain_pending_reaction_actions(),
                 ),
                 (
@@ -2836,10 +2941,14 @@ impl AppShell {
                     st.pending_open_profile_peer_id.take(),
                 ),
                 (
-                    mem::take(&mut st.pending_clear_history), mem::take(&mut st.pending_export_chat),
-                    mem::take(&mut st.pending_toggle_mute), mem::take(&mut st.pending_change_wallpaper),
-                    mem::take(&mut st.pending_toggle_pin_chat), st.pending_set_ttl_seconds.take(),
-                    mem::take(&mut st.pending_toggle_block_peer), mem::take(&mut st.pending_delete_or_leave_chat),
+                    mem::take(&mut st.pending_clear_history),
+                    mem::take(&mut st.pending_export_chat),
+                    mem::take(&mut st.pending_toggle_mute),
+                    mem::take(&mut st.pending_change_wallpaper),
+                    mem::take(&mut st.pending_toggle_pin_chat),
+                    st.pending_set_ttl_seconds.take(),
+                    mem::take(&mut st.pending_toggle_block_peer),
+                    mem::take(&mut st.pending_delete_or_leave_chat),
                 ),
                 (
                     st.pending_bot_action.take(),
@@ -2902,12 +3011,17 @@ impl AppShell {
             } else if let Some(pid) = self.current_peer_user_id(cx) {
                 let name = self.stage.read(cx).chat_title.clone();
                 self.start_webrtc_call(pid, name, call_vid, cx);
-            } else if let Some(cid) = active_chat.filter(|&c| self.is_chat_group_or_channel(c, cx)) {
+            } else if let Some(cid) = active_chat.filter(|&c| self.is_chat_group_or_channel(c, cx))
+            {
                 let name = self.stage.read(cx).chat_title.clone();
                 self.start_or_join_group_call(cid, name, call_vid, cx);
             } else {
                 self.show_toast(
-                    tr_str(lang, "当前会话未绑定通话目标，请选择私聊、群组或机器人对话。", "Select a direct peer, group, or bot chat for a call."),
+                    tr_str(
+                        lang,
+                        "当前会话未绑定通话目标，请选择私聊、群组或机器人对话。",
+                        "Select a direct peer, group, or bot chat for a call.",
+                    ),
                     3000,
                     cx,
                 );
@@ -3106,7 +3220,11 @@ impl AppShell {
                                 Err(err) => {
                                     let msg = format!(
                                         "{}: {}",
-                                        tr_str(&lang_id, "无法加载即时预览", "Instant View unavailable"),
+                                        tr_str(
+                                            &lang_id,
+                                            "无法加载即时预览",
+                                            "Instant View unavailable"
+                                        ),
                                         err
                                     );
                                     iv.set_load_error(msg);
@@ -3135,19 +3253,47 @@ impl AppShell {
         }
         if let Some(ids) = fwd_ids {
             let preview_snippet = format!("{} {}", ids.len(), tr_str(lang, "条消息", "messages"));
-            let kind = ModalDialogKind::ForwardMessages { message_ids: ids, preview_snippet };
-            self.open_modal_dialog(tr_str(lang, "转发消息", "Forward Messages"), kind, 420.0, 460.0, cx);
+            let kind = ModalDialogKind::ForwardMessages {
+                message_ids: ids,
+                preview_snippet,
+            };
+            self.open_modal_dialog(
+                tr_str(lang, "转发消息", "Forward Messages"),
+                kind,
+                420.0,
+                460.0,
+                cx,
+            );
         }
         if let Some(ids) = del_ids {
             let peer_name = self.stage.read(cx).chat_title.clone();
-            let kind = ModalDialogKind::DeleteMessages { message_ids: ids, peer_name };
-            self.open_modal_dialog(tr_str(lang, "删除消息", "Delete Messages"), kind, 380.0, 260.0, cx);
+            let kind = ModalDialogKind::DeleteMessages {
+                message_ids: ids,
+                peer_name,
+            };
+            self.open_modal_dialog(
+                tr_str(lang, "删除消息", "Delete Messages"),
+                kind,
+                380.0,
+                260.0,
+                cx,
+            );
         }
         if let Some((mid, pin)) = pin_req {
             if pin {
                 let peer_name = self.stage.read(cx).chat_title.clone();
-                let kind = ModalDialogKind::PinMessage { message_id: mid, peer_name, is_group: false };
-                self.open_modal_dialog(tr_str(lang, "置顶消息", "Pin Message"), kind, 380.0, 240.0, cx);
+                let kind = ModalDialogKind::PinMessage {
+                    message_id: mid,
+                    peer_name,
+                    is_group: false,
+                };
+                self.open_modal_dialog(
+                    tr_str(lang, "置顶消息", "Pin Message"),
+                    kind,
+                    380.0,
+                    240.0,
+                    cx,
+                );
             } else if let Some(cid) = active_chat {
                 self.stage.update(cx, |st, _| st.toggle_pin_message(mid));
                 if let Some(fence) = self.capture_client_fence() {
@@ -3172,7 +3318,11 @@ impl AppShell {
         if let Some(mid) = tr_id {
             if let Some(original_text) = self.stage.read(cx).copy_message_text(mid) {
                 let target_lang_code = if lang.starts_with("zh") { "en" } else { "zh" };
-                let target_lang_label = if target_lang_code == "zh" { "简体中文" } else { "English" };
+                let target_lang_label = if target_lang_code == "zh" {
+                    "简体中文"
+                } else {
+                    "English"
+                };
                 let kind = ModalDialogKind::TranslateMessage {
                     original_text: original_text.clone(),
                 };
@@ -3252,7 +3402,11 @@ impl AppShell {
                                 Err(err) => {
                                     let err_msg = format!(
                                         "{}: {}",
-                                        tr_str(&lang_id, "翻译服务暂不可用", "Translation unavailable"),
+                                        tr_str(
+                                            &lang_id,
+                                            "翻译服务暂不可用",
+                                            "Translation unavailable"
+                                        ),
                                         err
                                     );
                                     s.modal_container.update(cx, |m, mcx| {
@@ -3371,7 +3525,8 @@ impl AppShell {
                 move |s, res, cx| {
                     if let Ok(resp) = res {
                         s.stage.update(cx, |st, st_cx| {
-                            if st.active_chat_id != Some(target_cid) || st.search_remote_seq != seq {
+                            if st.active_chat_id != Some(target_cid) || st.search_remote_seq != seq
+                            {
                                 return;
                             }
                             let mut ids: Vec<u64> = Vec::new();
@@ -3460,12 +3615,7 @@ impl AppShell {
                     }
                     let _ = fence
                         .client
-                        .vote_poll_with_token(
-                            &fence.token,
-                            fence.client_epoch,
-                            poll_id,
-                            option_ids,
-                        )
+                        .vote_poll_with_token(&fence.token, fence.client_epoch, poll_id, option_ids)
                         .await;
                 })
                 .detach();
@@ -3542,7 +3692,10 @@ impl AppShell {
                             if fence.is_valid(s) {
                                 s.stage.update(cx, |st, scx| {
                                     if let Some(m) = st.messages.iter_mut().find(|m| m.id == mid) {
-                                        if let MessageContent::Poll { ref mut is_closed, .. } = m.content {
+                                        if let MessageContent::Poll {
+                                            ref mut is_closed, ..
+                                        } = m.content
+                                        {
                                             *is_closed = true;
                                         }
                                     }
@@ -3558,15 +3711,24 @@ impl AppShell {
         if let Some(mid) = poll_voters {
             let (poll_id, question, opt_labels) = {
                 let st = self.stage.read(cx);
-                let pid = st.message_meta.get(&mid).and_then(|m| m.poll_id).unwrap_or(mid);
+                let pid = st
+                    .message_meta
+                    .get(&mid)
+                    .and_then(|m| m.poll_id)
+                    .unwrap_or(mid);
                 let (q, labels) = st
                     .messages
                     .iter()
                     .find(|m| m.id == mid)
                     .map(|m| match &m.content {
-                        MessageContent::Poll { question, options, .. } => (
+                        MessageContent::Poll {
+                            question, options, ..
+                        } => (
                             question.clone(),
-                            options.iter().map(|o| (o.id as u8, o.text.clone())).collect::<Vec<_>>(),
+                            options
+                                .iter()
+                                .map(|o| (o.id as u8, o.text.clone()))
+                                .collect::<Vec<_>>(),
                         ),
                         _ => (String::new(), Vec::new()),
                     })
@@ -3597,17 +3759,26 @@ impl AppShell {
                             r.voters
                                 .into_iter()
                                 .map(|v| {
-                                    let opt_idx = v.option_id.or_else(|| v.option_ids.first().copied());
+                                    let opt_idx =
+                                        v.option_id.or_else(|| v.option_ids.first().copied());
                                     let opt_lbl = opt_idx
                                         .and_then(|oid| {
                                             opt_labels
                                                 .iter()
-                                                .find(|(id, _)| *id == oid || *id == oid.saturating_add(1))
+                                                .find(|(id, _)| {
+                                                    *id == oid || *id == oid.saturating_add(1)
+                                                })
                                                 .map(|(_, t)| t.clone())
                                         })
-                                        .unwrap_or_else(|| format!("Option #{}", opt_idx.unwrap_or(0)));
+                                        .unwrap_or_else(|| {
+                                            format!("Option #{}", opt_idx.unwrap_or(0))
+                                        });
                                     let name = if !v.first_name.trim().is_empty() {
-                                        match v.last_name.as_deref().filter(|s| !s.trim().is_empty()) {
+                                        match v
+                                            .last_name
+                                            .as_deref()
+                                            .filter(|s| !s.trim().is_empty())
+                                        {
                                             Some(ln) => format!("{} {}", v.first_name, ln),
                                             None => v.first_name,
                                         }
@@ -3705,9 +3876,19 @@ impl AppShell {
                     let display = if uid == my_uid {
                         my_name.clone()
                     } else if let Some(mem) = members.iter().find(|m| m.user_id == uid) {
-                        if let Some(fn_s) = mem.first_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        if let Some(fn_s) = mem
+                            .first_name
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
                             fn_s.to_string()
-                        } else if let Some(un_s) = mem.username.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        } else if let Some(un_s) = mem
+                            .username
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
                             format!("@{un_s}")
                         } else {
                             format!("User {uid}")
@@ -3724,7 +3905,10 @@ impl AppShell {
                         if rx.user_reacted {
                             entries.push((rx.emoji.clone(), my_name.clone()));
                         } else if rx.count > 0 {
-                            entries.push((rx.emoji.clone(), format!("{} {}", rx.count, tr_str(lang, "位成员", "member(s)"))));
+                            entries.push((
+                                rx.emoji.clone(),
+                                format!("{} {}", rx.count, tr_str(lang, "位成员", "member(s)")),
+                            ));
                         }
                     }
                 }
@@ -3897,29 +4081,41 @@ impl AppShell {
         }
         if let Some((mid, play, _muted)) = video_note_play {
             if play {
-                let vn_item = self.stage.read(cx).messages.iter().find(|m| m.id == mid).and_then(|m| {
-                    if let MessageContent::VideoNote { file_id, url, duration_secs, .. } = &m.content {
-                        let resolved = file_id
-                            .clone()
-                            .filter(|s| !s.trim().is_empty())
-                            .unwrap_or_else(|| url.clone());
-                        Some(MediaViewerItem {
-                            id: m.id,
-                            url: resolved,
-                            is_video: true,
-                            caption: None,
-                            sender_name: m.sender_name.clone(),
-                            date: m.timestamp.clone(),
-                            duration_secs: Some(*duration_secs),
-                        })
-                    } else {
-                        None
-                    }
-                });
+                let vn_item = self
+                    .stage
+                    .read(cx)
+                    .messages
+                    .iter()
+                    .find(|m| m.id == mid)
+                    .and_then(|m| {
+                        if let MessageContent::VideoNote {
+                            file_id,
+                            url,
+                            duration_secs,
+                            ..
+                        } = &m.content
+                        {
+                            let resolved = file_id
+                                .clone()
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or_else(|| url.clone());
+                            Some(MediaViewerItem {
+                                id: m.id,
+                                url: resolved,
+                                is_video: true,
+                                caption: None,
+                                sender_name: m.sender_name.clone(),
+                                date: m.timestamp.clone(),
+                                duration_secs: Some(*duration_secs),
+                            })
+                        } else {
+                            None
+                        }
+                    });
                 if let Some(item) = vn_item {
                     let chat_no_forwards = self.stage.read(cx).no_forwards;
-                    let mut viewer = MediaViewer::from_gallery(vec![item], 0)
-                        .with_no_forwards(chat_no_forwards);
+                    let mut viewer =
+                        MediaViewer::from_gallery(vec![item], 0).with_no_forwards(chat_no_forwards);
                     viewer.toggle_play();
                     attach_media_viewer_overlay(self, viewer, lang, cx);
                 }
@@ -3958,7 +4154,13 @@ impl AppShell {
         }
         if clear_hist {
             let peer_name = self.stage.read(cx).chat_title.clone();
-            self.open_modal_dialog(tr_str(lang, "清空聊天记录", "Clear History"), ModalDialogKind::ClearChatHistory { peer_name }, 390.0, 250.0, cx);
+            self.open_modal_dialog(
+                tr_str(lang, "清空聊天记录", "Clear History"),
+                ModalDialogKind::ClearChatHistory { peer_name },
+                390.0,
+                250.0,
+                cx,
+            );
         }
         if export_chat {
             if active_chat.is_some_and(|cid| self.is_chat_no_forwards(cid, cx)) {
@@ -3987,7 +4189,13 @@ impl AppShell {
         }
         if change_wallpaper {
             let peer_name = Some(self.stage.read(cx).chat_title.clone());
-            self.open_modal_dialog(tr_str(lang, "聊天背景设置", "Chat Wallpaper"), ModalDialogKind::BackgroundPicker { peer_name }, 440.0, 420.0, cx);
+            self.open_modal_dialog(
+                tr_str(lang, "聊天背景设置", "Chat Wallpaper"),
+                ModalDialogKind::BackgroundPicker { peer_name },
+                440.0,
+                420.0,
+                cx,
+            );
         }
         if let (true, Some(cid)) = (toggle_pin_chat, active_chat) {
             toggle_chat_dialog_flag(self, cid, true, lang, cx);
@@ -4028,13 +4236,29 @@ impl AppShell {
                             Ok(_) => {
                                 if can_show_chat_toast {
                                     let toast_msg = if ttl_secs == 0 {
-                                        tr_str(&lang_owned, "已关闭自动删除消息", "Auto-delete turned off")
+                                        tr_str(
+                                            &lang_owned,
+                                            "已关闭自动删除消息",
+                                            "Auto-delete turned off",
+                                        )
                                     } else if ttl_secs <= 86_400 {
-                                        tr_str(&lang_owned, "自动删除已设为 1 天", "Auto-delete set to 1 day")
+                                        tr_str(
+                                            &lang_owned,
+                                            "自动删除已设为 1 天",
+                                            "Auto-delete set to 1 day",
+                                        )
                                     } else if ttl_secs <= 604_800 {
-                                        tr_str(&lang_owned, "自动删除已设为 1 周", "Auto-delete set to 1 week")
+                                        tr_str(
+                                            &lang_owned,
+                                            "自动删除已设为 1 周",
+                                            "Auto-delete set to 1 week",
+                                        )
                                     } else {
-                                        tr_str(&lang_owned, "自动删除已设为 1 个月", "Auto-delete set to 1 month")
+                                        tr_str(
+                                            &lang_owned,
+                                            "自动删除已设为 1 个月",
+                                            "Auto-delete set to 1 month",
+                                        )
                                     };
                                     s.show_chat_toast(cid, toast_msg, 2200, cx);
                                 }
@@ -4052,7 +4276,11 @@ impl AppShell {
                                 if can_show_chat_toast {
                                     s.show_chat_toast(
                                         cid,
-                                        tr_str(&lang_owned, "自动删除设置保存失败", "Failed to update auto-delete timer"),
+                                        tr_str(
+                                            &lang_owned,
+                                            "自动删除设置保存失败",
+                                            "Failed to update auto-delete timer",
+                                        ),
                                         2500,
                                         cx,
                                     );
@@ -4067,10 +4295,18 @@ impl AppShell {
         if toggle_block_peer {
             let prev_blocked = self.stage.read(cx).is_peer_blocked;
             let my_uid = self.session_sync.user_id;
-            if let Some(peer_uid) = self.current_peer_user_id(cx).filter(|&pid| pid > 0 && Some(pid) != my_uid) {
+            if let Some(peer_uid) = self
+                .current_peer_user_id(cx)
+                .filter(|&pid| pid > 0 && Some(pid) != my_uid)
+            {
                 let blocked_now = !prev_blocked;
-                self.stage.update(cx, |st, st_cx| { st.is_peer_blocked = blocked_now; st_cx.notify(); });
-                if let Some(rc) = active_chat.and_then(|cid| self.session_sync.rich_chats_by_id.get_mut(&cid)) {
+                self.stage.update(cx, |st, st_cx| {
+                    st.is_peer_blocked = blocked_now;
+                    st_cx.notify();
+                });
+                if let Some(rc) =
+                    active_chat.and_then(|cid| self.session_sync.rich_chats_by_id.get_mut(&cid))
+                {
                     rc.is_blocked = blocked_now;
                 }
                 if let Some(fence) = self.capture_client_fence() {
@@ -4116,23 +4352,33 @@ impl AppShell {
                                     && resolve_active_target_chat_id(
                                         s.stage.read(cx).active_chat_id,
                                         s.sidebar.read(cx).active_chat_id,
-                                    ).is_none()
+                                    )
+                                    .is_none()
                                 {
                                     s.show_non_chat_toast(toast_msg, 2200, cx);
                                 }
                                 s.refresh_settings_truth(cx);
                             } else {
-                                if let Some(rc) = active_chat.and_then(|cid| s.session_sync.rich_chats_by_id.get_mut(&cid)) {
+                                if let Some(rc) = active_chat
+                                    .and_then(|cid| s.session_sync.rich_chats_by_id.get_mut(&cid))
+                                {
                                     rc.is_blocked = prev_blocked;
                                 }
                                 s.stage.update(cx, |st, st_cx| {
-                                    if st.active_chat_id == active_chat { st.is_peer_blocked = prev_blocked; st_cx.notify(); }
+                                    if st.active_chat_id == active_chat {
+                                        st.is_peer_blocked = prev_blocked;
+                                        st_cx.notify();
+                                    }
                                 });
                                 let cur_active = resolve_active_target_chat_id(
                                     s.stage.read(cx).active_chat_id,
                                     s.sidebar.read(cx).active_chat_id,
                                 );
-                                let msg = tr_str(&lang_owned, "屏蔽状态同步失败", "Failed to update block status");
+                                let msg = tr_str(
+                                    &lang_owned,
+                                    "屏蔽状态同步失败",
+                                    "Failed to update block status",
+                                );
                                 if let Some(cid) = active_chat {
                                     if s.active_panel == ActiveWorkspacePanel::Chats
                                         && !s.sidebar.read(cx).is_plus_menu_open
@@ -4152,7 +4398,11 @@ impl AppShell {
                     .detach();
                 }
             } else {
-                let msg = tr_str(lang, "群组或收藏夹不支持单用户屏蔽", "Blocking applies only to direct user peers");
+                let msg = tr_str(
+                    lang,
+                    "群组或收藏夹不支持单用户屏蔽",
+                    "Blocking applies only to direct user peers",
+                );
                 if let Some(cid) = active_chat {
                     if self.active_panel == ActiveWorkspacePanel::Chats
                         && !self.sidebar.read(cx).is_plus_menu_open
@@ -4165,7 +4415,9 @@ impl AppShell {
                 }
             }
         }
-        let leave_from_inspector = self.inspector.update(cx, |insp, _| insp.take_pending_leave_chat());
+        let leave_from_inspector = self
+            .inspector
+            .update(cx, |insp, _| insp.take_pending_leave_chat());
         let delete_or_leave_chat = delete_or_leave_chat || leave_from_inspector;
         if delete_or_leave_chat {
             handled_any = true;
@@ -4308,12 +4560,12 @@ impl AppShell {
 
                     if let Some(ref eff) = thinking_level {
                         if let Some(bid) = bot_id.filter(|_| active_fab.is_some()) {
-                            let patch_model = if is_strict_fabushi_owner || has_existing_bot_override
-                            {
-                                model_id.clone()
-                            } else {
-                                None
-                            };
+                            let patch_model =
+                                if is_strict_fabushi_owner || has_existing_bot_override {
+                                    model_id.clone()
+                                } else {
+                                    None
+                                };
                             self.patch_fabushi_bot_from_ui(
                                 bid,
                                 gpui_telegram_proto::miniapp_contracts::PatchFabushiBotRequest {
@@ -4390,7 +4642,9 @@ impl AppShell {
                                     cx,
                                 );
                             }
-                        } else if has_existing_bot_override && active_fab.is_some() && trimmed.is_empty()
+                        } else if has_existing_bot_override
+                            && active_fab.is_some()
+                            && trimmed.is_empty()
                         {
                             if let Some(bid) = bot_id {
                                 self.patch_fabushi_bot_from_ui(
@@ -4483,12 +4737,20 @@ impl AppShell {
                                 let msg = match res {
                                     Ok(a) => format!(
                                         "{}: {}",
-                                        tr_str(&lang_owned, "已处理工具审批", "Tool approval updated"),
+                                        tr_str(
+                                            &lang_owned,
+                                            "已处理工具审批",
+                                            "Tool approval updated"
+                                        ),
                                         a.status
                                     ),
                                     Err(e) => format!(
                                         "{}: {}",
-                                        tr_str(&lang_owned, "审批提交失败", "Approval decision failed"),
+                                        tr_str(
+                                            &lang_owned,
+                                            "审批提交失败",
+                                            "Approval decision failed"
+                                        ),
                                         e
                                     ),
                                 };
@@ -4667,11 +4929,7 @@ impl AppShell {
                                 title: if m.sender_name.is_empty() {
                                     tr_str(lang, "语音消息", "Voice message").to_string()
                                 } else {
-                                    format!(
-                                        "{} · {}",
-                                        m.sender_name,
-                                        tr_str(lang, "语音", "Voice")
-                                    )
+                                    format!("{} · {}", m.sender_name, tr_str(lang, "语音", "Voice"))
                                 },
                                 performer: m.timestamp.clone(),
                                 duration_ms: (*duration_secs as i64) * 1000,
@@ -4704,7 +4962,9 @@ impl AppShell {
                                 title: title
                                     .clone()
                                     .filter(|s| !s.trim().is_empty())
-                                    .unwrap_or_else(|| tr_str(lang, "音频", "Audio Track").to_string()),
+                                    .unwrap_or_else(|| {
+                                        tr_str(lang, "音频", "Audio Track").to_string()
+                                    }),
                                 performer: performer
                                     .clone()
                                     .filter(|s| !s.trim().is_empty())
@@ -4806,7 +5066,12 @@ impl AppShell {
             .or_else(|| self.client.local_media_path(&file_id));
         if let Some(path) = local_path {
             if let Ok(bytes) = std::fs::read(&path) {
-                if self.rtc_talk.audio_player.play_wav_bytes(&file_id, &bytes).is_ok() {
+                if self
+                    .rtc_talk
+                    .audio_player
+                    .play_wav_bytes(&file_id, &bytes)
+                    .is_ok()
+                {
                     if seek_ms > 0 {
                         let _ = self.rtc_talk.audio_player.seek_ms(seek_ms);
                     }
@@ -4830,7 +5095,13 @@ impl AppShell {
             }
             if let Ok((_, bytes, _)) = fence
                 .client
-                .download_media_range_with_token(&fence.token, fence.client_epoch, &file_id, 0, None)
+                .download_media_range_with_token(
+                    &fence.token,
+                    fence.client_epoch,
+                    &file_id,
+                    0,
+                    None,
+                )
                 .await
             {
                 let cache_dir = std::env::temp_dir().join("fabushi_media_cache");
@@ -4957,7 +5228,12 @@ impl AppShell {
             AudioPlayerBarAction::TogglePlayPause => {
                 let (is_playing, cur_track, speed, pos_ms) = {
                     let b = self.audio_player_bar.read(cx);
-                    (b.is_playing, b.current_track().cloned(), b.speed, b.position_ms)
+                    (
+                        b.is_playing,
+                        b.current_track().cloned(),
+                        b.speed,
+                        b.position_ms,
+                    )
                 };
                 if is_playing {
                     let _ = self.rtc_talk.audio_player.pause();
@@ -4969,7 +5245,8 @@ impl AppShell {
                     });
                 } else if let Some(track) = cur_track {
                     self.overlays.active_voice_msg_id = Some((track.chat_id, track.msg_id));
-                    if self.rtc_talk.audio_player.current_track_key() == Some(track.file_id.as_str())
+                    if self.rtc_talk.audio_player.current_track_key()
+                        == Some(track.file_id.as_str())
                     {
                         let _ = self.rtc_talk.audio_player.set_speed_live(speed);
                         let _ = self.rtc_talk.audio_player.resume();
@@ -5022,7 +5299,8 @@ impl AppShell {
                     .audio_player
                     .duration_ms()
                     .max(self.audio_player_bar.read(cx).duration_ms);
-                let target_ms = ((dur.max(0) as f64) * (ratio.clamp(0.0, 1.0) as f64)).round() as i64;
+                let target_ms =
+                    ((dur.max(0) as f64) * (ratio.clamp(0.0, 1.0) as f64)).round() as i64;
                 let _ = self.rtc_talk.audio_player.seek_ms(target_ms);
                 let playing = self.audio_player_bar.read(cx).is_playing;
                 self.audio_player_bar.update(cx, |bar, bcx| {
@@ -5158,7 +5436,11 @@ impl AppShell {
     ) {
         let safe_name = sanitize_download_filename(&file_name);
         if self.preferences.ask_download_path {
-            let prompt_title = tr_str(self.active_lang_id(), "选择下载保存目录", "Choose Download Folder");
+            let prompt_title = tr_str(
+                self.active_lang_id(),
+                "选择下载保存目录",
+                "Choose Download Folder",
+            );
             let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
                 files: false,
                 directories: true,
@@ -5190,7 +5472,13 @@ impl AppShell {
                 .filter(|p| !p.is_empty())
                 .map(std::path::PathBuf::from)
                 .unwrap_or_else(|| resolve_default_downloads_dir(&self.app_root_dir));
-            self.start_chunked_download_to_dir(file_id_or_url, safe_name, target_dir, origin_msg, cx);
+            self.start_chunked_download_to_dir(
+                file_id_or_url,
+                safe_name,
+                target_dir,
+                origin_msg,
+                cx,
+            );
         }
     }
 
@@ -5203,7 +5491,10 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         let origin_chat_id = origin_msg.map(|(c, _)| c);
-        if self.downloads_manager.read(cx).is_chat_protected(origin_chat_id)
+        if self
+            .downloads_manager
+            .read(cx)
+            .is_chat_protected(origin_chat_id)
             || (origin_chat_id.is_some()
                 && self.stage.read(cx).active_chat_id == origin_chat_id
                 && self.stage.read(cx).no_forwards)
@@ -5271,7 +5562,15 @@ impl AppShell {
                 let _ = weak.update(app, |s, cx| {
                     s.overlays.download_controls.remove(&tid);
                     s.downloads_manager.update(cx, |dm, dcx| {
-                        dm.update_progress(&tid, 0, 0, 0, ManagedTransferStatus::Failed, None, Some("Cannot create .part file".into()));
+                        dm.update_progress(
+                            &tid,
+                            0,
+                            0,
+                            0,
+                            ManagedTransferStatus::Failed,
+                            None,
+                            Some("Cannot create .part file".into()),
+                        );
                         dcx.notify();
                     });
                 });
@@ -5292,7 +5591,15 @@ impl AppShell {
                 if control.paused.load(Ordering::SeqCst) {
                     let _ = weak.update(app, |s, cx| {
                         s.downloads_manager.update(cx, |dm, dcx| {
-                            dm.update_progress(&tid, offset, total_bytes, 0, ManagedTransferStatus::Paused, None, None);
+                            dm.update_progress(
+                                &tid,
+                                offset,
+                                total_bytes,
+                                0,
+                                ManagedTransferStatus::Paused,
+                                None,
+                                None,
+                            );
                             dcx.notify();
                         });
                     });
@@ -5334,12 +5641,24 @@ impl AppShell {
                         };
                         let _ = weak.update(app, |s, cx| {
                             s.downloads_manager.update(cx, |dm, dcx| {
-                                dm.update_progress(&tid, offset, total_bytes.max(offset), speed, ManagedTransferStatus::Active, None, None);
+                                dm.update_progress(
+                                    &tid,
+                                    offset,
+                                    total_bytes.max(offset),
+                                    speed,
+                                    ManagedTransferStatus::Active,
+                                    None,
+                                    None,
+                                );
                                 dcx.notify();
                             });
                             if let Some((_, mid)) = origin_msg.filter(|&(_, m)| m > 0) {
                                 s.stage.update(cx, |st, scx| {
-                                    if let Some(doc) = st.message_meta.get_mut(&mid).and_then(|m| m.document.as_mut()) {
+                                    if let Some(doc) = st
+                                        .message_meta
+                                        .get_mut(&mid)
+                                        .and_then(|m| m.document.as_mut())
+                                    {
                                         doc.is_downloading = true;
                                         doc.download_progress = prog;
                                         scx.notify();
@@ -5347,7 +5666,10 @@ impl AppShell {
                                 });
                             }
                         });
-                        if status == 200 || (total_bytes > 0 && offset >= total_bytes) || (bytes.len() as u64) < CHUNK_BYTES {
+                        if status == 200
+                            || (total_bytes > 0 && offset >= total_bytes)
+                            || (bytes.len() as u64) < CHUNK_BYTES
+                        {
                             total_bytes = total_bytes.max(offset);
                             break;
                         }
@@ -5360,11 +5682,15 @@ impl AppShell {
             }
             drop(part_file);
 
-            let final_ok = !cancelled && last_err.is_none() && std::fs::rename(&part_path, &dest_path).is_ok();
+            let final_ok =
+                !cancelled && last_err.is_none() && std::fs::rename(&part_path, &dest_path).is_ok();
             if !final_ok {
                 let _ = std::fs::remove_file(&part_path);
             } else {
-                crate::views::stage::rich_meta::register_local_media_path(&file_id_or_url, dest_path.clone());
+                crate::views::stage::rich_meta::register_local_media_path(
+                    &file_id_or_url,
+                    dest_path.clone(),
+                );
             }
 
             let _ = weak.update(app, |s, cx| {
@@ -5375,15 +5701,30 @@ impl AppShell {
                 } else if final_ok {
                     (ManagedTransferStatus::Completed, None)
                 } else {
-                    (ManagedTransferStatus::Failed, last_err.or_else(|| Some("Save failed".into())))
+                    (
+                        ManagedTransferStatus::Failed,
+                        last_err.or_else(|| Some("Save failed".into())),
+                    )
                 };
                 s.downloads_manager.update(cx, |dm, dcx| {
-                    dm.update_progress(&tid, offset, total_bytes.max(offset), 0, status, final_ok.then(|| dest_path.clone()), err_opt);
+                    dm.update_progress(
+                        &tid,
+                        offset,
+                        total_bytes.max(offset),
+                        0,
+                        status,
+                        final_ok.then(|| dest_path.clone()),
+                        err_opt,
+                    );
                     dcx.notify();
                 });
                 if let Some((_, mid)) = origin_msg.filter(|&(_, m)| m > 0) {
                     s.stage.update(cx, |st, scx| {
-                        if let Some(doc) = st.message_meta.get_mut(&mid).and_then(|m| m.document.as_mut()) {
+                        if let Some(doc) = st
+                            .message_meta
+                            .get_mut(&mid)
+                            .and_then(|m| m.document.as_mut())
+                        {
                             doc.is_downloading = false;
                             if final_ok {
                                 doc.download_progress = 1.0;
@@ -5430,7 +5771,15 @@ impl AppShell {
                 }
                 self.downloads_manager.update(cx, |dm, dcx| {
                     if let Some(it) = dm.items.iter().find(|i| i.transfer_id == tid).cloned() {
-                        dm.update_progress(&tid, it.transferred_bytes, it.total_bytes, 0, ManagedTransferStatus::Paused, None, None);
+                        dm.update_progress(
+                            &tid,
+                            it.transferred_bytes,
+                            it.total_bytes,
+                            0,
+                            ManagedTransferStatus::Paused,
+                            None,
+                            None,
+                        );
                     }
                     dcx.notify();
                 });
@@ -5440,16 +5789,35 @@ impl AppShell {
                     ctrl.resume();
                     self.downloads_manager.update(cx, |dm, dcx| {
                         if let Some(it) = dm.items.iter().find(|i| i.transfer_id == tid).cloned() {
-                            dm.update_progress(&tid, it.transferred_bytes, it.total_bytes, 0, ManagedTransferStatus::Active, None, None);
+                            dm.update_progress(
+                                &tid,
+                                it.transferred_bytes,
+                                it.total_bytes,
+                                0,
+                                ManagedTransferStatus::Active,
+                                None,
+                                None,
+                            );
                         }
                         dcx.notify();
                     });
                 } else {
                     self.client.chunked_transfers.resume_transfer_flag(&tid);
-                    let item = self.downloads_manager.read(cx).items.iter().find(|i| i.transfer_id == tid).cloned();
+                    let item = self
+                        .downloads_manager
+                        .read(cx)
+                        .items
+                        .iter()
+                        .find(|i| i.transfer_id == tid)
+                        .cloned();
                     if let Some(it) = item {
                         if it.direction == TransferDirection::Download {
-                            self.enqueue_file_download(it.file_id, it.file_name, it.chat_id.map(|c| (c, it.message_id.unwrap_or(0))), cx);
+                            self.enqueue_file_download(
+                                it.file_id,
+                                it.file_name,
+                                it.chat_id.map(|c| (c, it.message_id.unwrap_or(0))),
+                                cx,
+                            );
                         } else if let Some(path) = it.local_path {
                             self.upload_and_send_paths(vec![path], cx);
                         }
@@ -5464,13 +5832,27 @@ impl AppShell {
                 }
                 self.downloads_manager.update(cx, |dm, dcx| {
                     if let Some(it) = dm.items.iter().find(|i| i.transfer_id == tid).cloned() {
-                        dm.update_progress(&tid, it.transferred_bytes, it.total_bytes, 0, ManagedTransferStatus::Cancelled, None, None);
+                        dm.update_progress(
+                            &tid,
+                            it.transferred_bytes,
+                            it.total_bytes,
+                            0,
+                            ManagedTransferStatus::Cancelled,
+                            None,
+                            None,
+                        );
                     }
                     dcx.notify();
                 });
             }
             DownloadsManagerAction::Retry(tid) => {
-                let item = self.downloads_manager.read(cx).items.iter().find(|i| i.transfer_id == tid).cloned();
+                let item = self
+                    .downloads_manager
+                    .read(cx)
+                    .items
+                    .iter()
+                    .find(|i| i.transfer_id == tid)
+                    .cloned();
                 if let Some(it) = item {
                     if it.transfer_id.starts_with("browser:") {
                         let url = it.file_id.trim();
@@ -5493,7 +5875,12 @@ impl AppShell {
                     } else {
                         match it.direction {
                             TransferDirection::Download => {
-                                self.enqueue_file_download(it.file_id, it.file_name, it.chat_id.map(|c| (c, it.message_id.unwrap_or(0))), cx);
+                                self.enqueue_file_download(
+                                    it.file_id,
+                                    it.file_name,
+                                    it.chat_id.map(|c| (c, it.message_id.unwrap_or(0))),
+                                    cx,
+                                );
                             }
                             TransferDirection::Upload => {
                                 if let Some(path) = it.local_path {
@@ -5534,7 +5921,9 @@ impl AppShell {
                 self.refresh_forum_topics(chat_id, cx);
             }
             crate::views::chat_sidebar::SidebarForumAction::SelectTopic { chat_id, topic_id } => {
-                let tid_opt = topic_id.and_then(|t| i64::try_from(t).ok()).filter(|&t| t > 0);
+                let tid_opt = topic_id
+                    .and_then(|t| i64::try_from(t).ok())
+                    .filter(|&t| t > 0);
                 self.apply_active_topic_state(chat_id, tid_opt, cx);
             }
             crate::views::chat_sidebar::SidebarForumAction::OpenCreateTopic { chat_id } => {
@@ -5607,16 +5996,18 @@ impl AppShell {
                         );
                     ui.topics = topics
                         .iter()
-                        .map(|t| crate::views::sidebar::ui::dialogs_topics_view::ForumTopicEntry {
-                            topic_id: u64::try_from(t.topic_id).unwrap_or(0),
-                            title: t.title.clone(),
-                            icon_emoji: String::new(),
-                            unread_count: t.unread_count,
-                            is_closed: t.is_closed,
-                            is_hidden: t.is_hidden,
-                            is_pinned: t.is_pinned,
-                            icon_color: t.icon_color,
-                        })
+                        .map(
+                            |t| crate::views::sidebar::ui::dialogs_topics_view::ForumTopicEntry {
+                                topic_id: u64::try_from(t.topic_id).unwrap_or(0),
+                                title: t.title.clone(),
+                                icon_emoji: String::new(),
+                                unread_count: t.unread_count,
+                                is_closed: t.is_closed,
+                                is_hidden: t.is_hidden,
+                                is_pinned: t.is_pinned,
+                                icon_color: t.icon_color,
+                            },
+                        )
                         .collect();
                     s.sidebar.update(cx, |sb, sbcx| {
                         sb.set_forum_topics(ui);
@@ -5675,8 +6066,12 @@ impl AppShell {
             }
             sbcx.notify();
         });
-        let cached_topic_msgs = topic_id
-            .and_then(|tid| self.session_sync.topic_histories.get(&(chat_id, tid)).cloned());
+        let cached_topic_msgs = topic_id.and_then(|tid| {
+            self.session_sync
+                .topic_histories
+                .get(&(chat_id, tid))
+                .cloned()
+        });
         self.stage.update(cx, |st, scx| {
             st.is_forum_chat = true;
             st.active_topic_id = topic_id;
@@ -5746,16 +6141,17 @@ impl AppShell {
             (st.chat_title.clone(), preview, disc)
         };
         self.stage.update(cx, |st, scx| {
-            st.active_comments_thread = Some(crate::views::conversation_stage::ActiveCommentsThread {
-                channel_chat_id,
-                channel_title: channel_title.clone(),
-                post_message_id,
-                post_preview: post_preview.clone(),
-                discussion_chat_id: disc_hint,
-                discussion_message_id: 0,
-                comments: Vec::new(),
-                is_loading: true,
-            });
+            st.active_comments_thread =
+                Some(crate::views::conversation_stage::ActiveCommentsThread {
+                    channel_chat_id,
+                    channel_title: channel_title.clone(),
+                    post_message_id,
+                    post_preview: post_preview.clone(),
+                    discussion_chat_id: disc_hint,
+                    discussion_message_id: 0,
+                    comments: Vec::new(),
+                    is_loading: true,
+                });
             scx.notify();
         });
         let viewer_uid = self.session_sync.user_id.unwrap_or(0);
@@ -5763,7 +6159,11 @@ impl AppShell {
             cx,
             move |f| async move {
                 f.client
-                    .get_channel_post_comments(channel_chat_id as i64, post_message_id as i64, Some(100))
+                    .get_channel_post_comments(
+                        channel_chat_id as i64,
+                        post_message_id as i64,
+                        Some(100),
+                    )
                     .await
             },
             move |s, res, cx| match res {
@@ -5777,64 +6177,66 @@ impl AppShell {
                         .discussion_message_id
                         .and_then(|id| u64::try_from(id).ok())
                         .unwrap_or(0);
-                    let comments_models: Vec<crate::views::stage::cards::MessageItemModel> = thread_dto
-                        .comments
-                        .iter()
-                        .map(|hm| {
-                            let is_out = hm.sender_id == viewer_uid && viewer_uid > 0;
-                            let sender = s
-                                .session_sync
-                                .contacts_list
-                                .iter()
-                                .find(|c| c.user_id == hm.sender_id)
-                                .map(|c| {
-                                    format!(
-                                        "{} {}",
-                                        c.first_name,
-                                        c.last_name.as_deref().unwrap_or("")
-                                    )
-                                    .trim()
-                                    .to_string()
-                                })
-                                .filter(|n| !n.is_empty())
-                                .unwrap_or_else(|| format!("User #{}", hm.sender_id));
-                            let ts = hm
-                                .date
-                                .map(|d| {
-                                    let secs = if d > 10_000_000_000 { d / 1000 } else { d };
-                                    chrono::DateTime::<chrono::Utc>::from_timestamp(secs, 0)
-                                        .map(|dt| {
-                                            dt.with_timezone(&chrono::Local)
-                                                .format("%H:%M")
-                                                .to_string()
-                                        })
-                                        .unwrap_or_default()
-                                })
-                                .unwrap_or_default();
-                            crate::views::stage::cards::MessageItemModel {
-                                id: hm.message_id,
-                                sender_id: hm.sender_id,
-                                sender_name: sender.clone(),
-                                avatar_initials: derive_initials(&sender),
-                                avatar_color: peer_avatar_color(hm.sender_id),
-                                direction: if is_out {
-                                    crate::views::stage::cards::MessageDirection::Outgoing
-                                } else {
-                                    crate::views::stage::cards::MessageDirection::Incoming
-                                },
-                                content: MessageContent::Text {
-                                    text: hm.text.clone(),
-                                    is_edited: hm.edit_date_ms.is_some(),
-                                },
-                                timestamp: ts,
-                                delivery_status: crate::views::stage::cards::DeliveryStatus::Sent,
-                                reactions: Vec::new(),
-                                reply_to: None,
-                                bot_keyboard: None,
-                                is_pinned: false,
-                            }
-                        })
-                        .collect();
+                    let comments_models: Vec<crate::views::stage::cards::MessageItemModel> =
+                        thread_dto
+                            .comments
+                            .iter()
+                            .map(|hm| {
+                                let is_out = hm.sender_id == viewer_uid && viewer_uid > 0;
+                                let sender = s
+                                    .session_sync
+                                    .contacts_list
+                                    .iter()
+                                    .find(|c| c.user_id == hm.sender_id)
+                                    .map(|c| {
+                                        format!(
+                                            "{} {}",
+                                            c.first_name,
+                                            c.last_name.as_deref().unwrap_or("")
+                                        )
+                                        .trim()
+                                        .to_string()
+                                    })
+                                    .filter(|n| !n.is_empty())
+                                    .unwrap_or_else(|| format!("User #{}", hm.sender_id));
+                                let ts = hm
+                                    .date
+                                    .map(|d| {
+                                        let secs = if d > 10_000_000_000 { d / 1000 } else { d };
+                                        chrono::DateTime::<chrono::Utc>::from_timestamp(secs, 0)
+                                            .map(|dt| {
+                                                dt.with_timezone(&chrono::Local)
+                                                    .format("%H:%M")
+                                                    .to_string()
+                                            })
+                                            .unwrap_or_default()
+                                    })
+                                    .unwrap_or_default();
+                                crate::views::stage::cards::MessageItemModel {
+                                    id: hm.message_id,
+                                    sender_id: hm.sender_id,
+                                    sender_name: sender.clone(),
+                                    avatar_initials: derive_initials(&sender),
+                                    avatar_color: peer_avatar_color(hm.sender_id),
+                                    direction: if is_out {
+                                        crate::views::stage::cards::MessageDirection::Outgoing
+                                    } else {
+                                        crate::views::stage::cards::MessageDirection::Incoming
+                                    },
+                                    content: MessageContent::Text {
+                                        text: hm.text.clone(),
+                                        is_edited: hm.edit_date_ms.is_some(),
+                                    },
+                                    timestamp: ts,
+                                    delivery_status:
+                                        crate::views::stage::cards::DeliveryStatus::Sent,
+                                    reactions: Vec::new(),
+                                    reply_to: None,
+                                    bot_keyboard: None,
+                                    is_pinned: false,
+                                }
+                            })
+                            .collect();
                     let count_u32 = (thread_dto.total as u32).max(comments_models.len() as u32);
                     s.stage.update(cx, |st, scx| {
                         let meta = st.message_meta.entry(post_message_id).or_default();
@@ -5868,7 +6270,11 @@ impl AppShell {
                         channel_chat_id,
                         format!(
                             "{}: {}",
-                            tr_str(s.active_lang_id(), "加载评论失败", "Failed to load comments"),
+                            tr_str(
+                                s.active_lang_id(),
+                                "加载评论失败",
+                                "Failed to load comments"
+                            ),
                             err
                         ),
                         2600,
@@ -5908,7 +6314,11 @@ impl AppShell {
 
     /// Lazily hydrates `MessageRichMeta.webpage` previews via `GET /api/v1/webpages/preview?url=...`
     /// for recent visible text messages containing `http(s)://` URLs.
-    pub(crate) fn hydrate_webpage_previews_for_stage(&mut self, chat_id: u64, cx: &mut Context<Self>) {
+    pub(crate) fn hydrate_webpage_previews_for_stage(
+        &mut self,
+        chat_id: u64,
+        cx: &mut Context<Self>,
+    ) {
         let candidates: Vec<(u64, String)> = {
             let st = self.stage.read(cx);
             if st.active_chat_id != Some(chat_id) {
@@ -5919,12 +6329,19 @@ impl AppShell {
                 .rev()
                 .take(16)
                 .filter_map(|m| {
-                    if st.message_meta.get(&m.id).and_then(|meta| meta.webpage.as_ref()).is_some() {
+                    if st
+                        .message_meta
+                        .get(&m.id)
+                        .and_then(|meta| meta.webpage.as_ref())
+                        .is_some()
+                    {
                         return None;
                     }
                     let txt = match &m.content {
                         MessageContent::Text { text, .. } => text.as_str(),
-                        MessageContent::Media { caption: Some(c), .. } => c.as_str(),
+                        MessageContent::Media {
+                            caption: Some(c), ..
+                        } => c.as_str(),
                         _ => return None,
                     };
                     let url = extract_first_http_url(txt)?;
@@ -5935,7 +6352,11 @@ impl AppShell {
         };
 
         for (mid, url) in candidates {
-            if !self.session_sync.webpage_preview_attempted.insert(url.clone()) {
+            if !self
+                .session_sync
+                .webpage_preview_attempted
+                .insert(url.clone())
+            {
                 continue;
             }
             let url_req = url.clone();
@@ -5977,12 +6398,20 @@ impl AppShell {
     }
 
     /// Arms a per-chat slowmode cooldown deadline and notifies the user with remaining wait seconds.
-    pub(crate) fn arm_slowmode_timer(&mut self, chat_id: u64, seconds: u32, cx: &mut Context<Self>) {
+    pub(crate) fn arm_slowmode_timer(
+        &mut self,
+        chat_id: u64,
+        seconds: u32,
+        cx: &mut Context<Self>,
+    ) {
         if seconds == 0 {
             return;
         }
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(u64::from(seconds));
-        self.session_sync.slowmode_until_by_chat.insert(chat_id, deadline);
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_secs(u64::from(seconds));
+        self.session_sync
+            .slowmode_until_by_chat
+            .insert(chat_id, deadline);
         let msg = if self.active_lang_id().starts_with("zh") {
             format!("慢速模式生效中，请等待 {seconds} 秒后再发送")
         } else {
@@ -6050,7 +6479,10 @@ impl AppShell {
                         .collect();
                     let dest = cache_dir.join(format!("chat_avatar_{safe}.img"));
                     if std::fs::write(&dest, &bytes).is_ok() {
-                        crate::views::stage::rich_meta::register_local_media_path(&fid, dest.clone());
+                        crate::views::stage::rich_meta::register_local_media_path(
+                            &fid,
+                            dest.clone(),
+                        );
                         let path_s = dest.display().to_string();
                         if s.stage.read(cx).active_chat_id == Some(chat_id) {
                             s.inspector.update(cx, |insp, icx| {
@@ -6074,10 +6506,12 @@ fn extract_first_http_url(text: &str) -> Option<String> {
         let cleaned = raw
             .trim_start_matches(|c: char| matches!(c, '(' | '[' | '<' | '"' | '\''))
             .trim_end_matches(|c: char| {
-                matches!(c, ')' | ']' | '>' | '"' | '\'' | '.' | ',' | ';' | '!' | '?')
+                matches!(
+                    c,
+                    ')' | ']' | '>' | '"' | '\'' | '.' | ',' | ';' | '!' | '?'
+                )
             });
-        if (cleaned.starts_with("https://") || cleaned.starts_with("http://"))
-            && cleaned.len() > 10
+        if (cleaned.starts_with("https://") || cleaned.starts_with("http://")) && cleaned.len() > 10
         {
             return Some(cleaned.to_string());
         }

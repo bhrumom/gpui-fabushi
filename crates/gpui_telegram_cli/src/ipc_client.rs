@@ -1,11 +1,11 @@
 use crate::cli_parser::GlobalOptions;
 use crate::error::CliError;
 use crate::http_client::ActionHttpClient;
-use crate::session_store::{load_cli_session, CliSession};
-use fabushi_remote_engine::ipc::{default_ipc_endpoint, LocalIpcClient};
+use crate::session_store::{CliSession, load_cli_session};
+use fabushi_remote_engine::ipc::{LocalIpcClient, default_ipc_endpoint};
 use gpui_telegram_proto::remote_control_contracts::LocalIpcResponse;
 use reqwest::Method;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,8 +28,13 @@ impl FabushiBackendClient {
     pub fn from_options(opts: &GlobalOptions) -> Self {
         let saved_session = load_cli_session();
         let ipc_explicit = opts.socket_path.is_some()
-            || std::env::var_os("FABUSHI_IPC_SOCKET").map(|v| !v.is_empty()).unwrap_or(false);
-        let ipc_endpoint = opts.socket_path.clone().unwrap_or_else(default_ipc_endpoint);
+            || std::env::var_os("FABUSHI_IPC_SOCKET")
+                .map(|v| !v.is_empty())
+                .unwrap_or(false);
+        let ipc_endpoint = opts
+            .socket_path
+            .clone()
+            .unwrap_or_else(default_ipc_endpoint);
 
         let server_url = if opts.server_explicit {
             opts.server_url.clone()
@@ -43,7 +48,10 @@ impl FabushiBackendClient {
             opts.server_url.clone()
         };
 
-        let token = opts.token.clone().or_else(|| saved_session.as_ref().map(|s| s.token.clone()));
+        let token = opts
+            .token
+            .clone()
+            .or_else(|| saved_session.as_ref().map(|s| s.token.clone()));
 
         Self {
             ipc_endpoint,
@@ -56,17 +64,29 @@ impl FabushiBackendClient {
         }
     }
 
-    pub fn ipc_endpoint(&self) -> &PathBuf { &self.ipc_endpoint }
+    pub fn ipc_endpoint(&self) -> &PathBuf {
+        &self.ipc_endpoint
+    }
 
-    pub fn ipc_client(&self) -> LocalIpcClient { LocalIpcClient::new(self.ipc_endpoint.clone()) }
+    pub fn ipc_client(&self) -> LocalIpcClient {
+        LocalIpcClient::new(self.ipc_endpoint.clone())
+    }
 
-    pub fn server_url(&self) -> &str { &self.server_url }
+    pub fn server_url(&self) -> &str {
+        &self.server_url
+    }
 
-    pub fn token(&self) -> Option<&str> { self.token.as_deref() }
+    pub fn token(&self) -> Option<&str> {
+        self.token.as_deref()
+    }
 
-    pub fn saved_session(&self) -> Option<&CliSession> { self.saved_session.as_ref() }
+    pub fn saved_session(&self) -> Option<&CliSession> {
+        self.saved_session.as_ref()
+    }
 
-    pub fn http_client(&self) -> Result<ActionHttpClient, CliError> { ActionHttpClient::new(&self.server_url) }
+    pub fn http_client(&self) -> Result<ActionHttpClient, CliError> {
+        ActionHttpClient::new(&self.server_url)
+    }
 
     pub fn require_token(&self) -> Result<&str, CliError> {
         self.token.as_deref().ok_or_else(|| {
@@ -79,14 +99,22 @@ impl FabushiBackendClient {
     /// Attempts local IPC call against running Fabushi Desktop or `fabushi-remote-daemon`.
     /// Returns `Ok(Some(resp))` when IPC responded, `Ok(None)` if IPC endpoint is offline/unreachable
     /// or the target does not implement `method`.
-    pub async fn try_ipc(&self, method: &str, params: Value) -> Result<Option<LocalIpcResponse>, CliError> {
-        if self.force_remote || (self.server_explicit && !self.ipc_explicit) { return Ok(None); }
+    pub async fn try_ipc(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<Option<LocalIpcResponse>, CliError> {
+        if self.force_remote || (self.server_explicit && !self.ipc_explicit) {
+            return Ok(None);
+        }
         let client = LocalIpcClient::new(self.ipc_endpoint.clone());
         match client.call(method, params).await {
             Ok(resp) => {
                 if !resp.success {
                     let code = resp.error.as_ref().map(|e| e.code.as_str()).unwrap_or("");
-                    if matches!(code, "method_not_found" | "not_implemented" | "unsupported") { return Ok(None); }
+                    if matches!(code, "method_not_found" | "not_implemented" | "unsupported") {
+                        return Ok(None);
+                    }
                 }
                 Ok(Some(resp))
             }
@@ -98,7 +126,10 @@ impl FabushiBackendClient {
     pub async fn call_ipc_required(&self, method: &str, params: Value) -> Result<Value, CliError> {
         let client = LocalIpcClient::new(self.ipc_endpoint.clone());
         let resp = client.call(method, params).await.map_err(|e| {
-            CliError::Execution(format!("Local Fabushi IPC unavailable at '{}': {e}", self.ipc_endpoint.display()))
+            CliError::Execution(format!(
+                "Local Fabushi IPC unavailable at '{}': {e}",
+                self.ipc_endpoint.display()
+            ))
         })?;
         map_ipc_response(resp)
     }
@@ -134,7 +165,8 @@ impl FabushiBackendClient {
     ) -> Result<Value, CliError> {
         let token = self.require_token()?;
         let http = self.http_client()?;
-        http.request_json(method, path, Some(token), body, query).await
+        http.request_json(method, path, Some(token), body, query)
+            .await
     }
 
     pub async fn probe_ipc_status(&self) -> Value {
@@ -160,7 +192,9 @@ impl FabushiBackendClient {
 }
 
 pub fn map_ipc_response(resp: LocalIpcResponse) -> Result<Value, CliError> {
-    if resp.success { return Ok(resp.data.unwrap_or_else(|| json!({ "ok": true }))); }
+    if resp.success {
+        return Ok(resp.data.unwrap_or_else(|| json!({ "ok": true })));
+    }
     let err = resp.error.unwrap_or_default();
     match err.code.as_str() {
         "unauthorized" => Err(CliError::Unauthorized(err.message)),

@@ -115,12 +115,19 @@ impl Render for WindowPeerMenu {
                     PeerMenuAction::BlockUser => "Block User",
                     PeerMenuAction::Report => "Report",
                 };
-                let is_danger = matches!(act, PeerMenuAction::DeleteChat | PeerMenuAction::BlockUser | PeerMenuAction::Report);
+                let is_danger = matches!(
+                    act,
+                    PeerMenuAction::DeleteChat | PeerMenuAction::BlockUser | PeerMenuAction::Report
+                );
                 div()
                     .px(px(12.0))
                     .py(px(8.0))
                     .text_xs()
-                    .text_color(if is_danger { rgb(0xE57373) } else { rgb(0xFFFFFF) })
+                    .text_color(if is_danger {
+                        rgb(0xE57373)
+                    } else {
+                        rgb(0xFFFFFF)
+                    })
                     .child(label)
             }))
             .into_any_element()

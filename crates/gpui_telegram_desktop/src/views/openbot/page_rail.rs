@@ -10,9 +10,9 @@ use std::f32::consts::{FRAC_PI_2, TAU};
 use std::rc::Rc;
 
 use chrono::Utc;
+use fabushi_ui_specs::contracts::providers::AgentProviderId;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use fabushi_ui_specs::contracts::providers::AgentProviderId;
 
 use crate::components::openbot_model_picker::render_provider_icon;
 use crate::theme::openbot_palette::OpenBotPalette;
@@ -38,7 +38,11 @@ fn tone_ring_rgba(tone: UsageTone, dark_scheme: bool) -> Rgba {
 fn tone_bar_rgba(tone: UsageTone, palette: &OpenBotPalette) -> Rgba {
     let dark = palette.scheme.is_dark();
     match tone {
-        UsageTone::Neutral => pal(palette, "--openbot-text-secondary", if dark { 0xDCDCDC } else { 0x3A3A3C }),
+        UsageTone::Neutral => pal(
+            palette,
+            "--openbot-text-secondary",
+            if dark { 0xDCDCDC } else { 0x3A3A3C },
+        ),
         UsageTone::Warning => rgb(if dark { 0xFF9412 } else { 0xF08A00 }),
         UsageTone::Critical => rgb(if dark { 0xFD2F3B } else { 0xE8222D }),
     }
@@ -228,11 +232,27 @@ pub fn paint_usage_rings_canvas(
         let radii = [outer_r, inner_r];
         for (idx, win) in ring_windows.iter().enumerate() {
             let r = radii[idx];
-            stroke_arc(window, center, r, spec.stroke_px, -FRAC_PI_2, TAU, track_rgba);
+            stroke_arc(
+                window,
+                center,
+                r,
+                spec.stroke_px,
+                -FRAC_PI_2,
+                TAU,
+                track_rgba,
+            );
             let tone_color = tone_ring_rgba(win.tone(), dark_scheme);
             let sweep = TAU * win.remaining_ratio();
             if sweep > 0.005 {
-                stroke_arc(window, center, r, spec.stroke_px, -FRAC_PI_2, sweep, tone_color);
+                stroke_arc(
+                    window,
+                    center,
+                    r,
+                    spec.stroke_px,
+                    -FRAC_PI_2,
+                    sweep,
+                    tone_color,
+                );
             }
             if let Some(pace) = win.pace_remaining_ratio(now_sec) {
                 stroke_pace_tick(window, center, r, pace, 3.75, 1.5, tick_rgba);
@@ -242,7 +262,15 @@ pub fn paint_usage_rings_canvas(
     }
 
     // Legacy fallback when only primary/secondary ratios are populated (e.g. unit test fixtures)
-    stroke_arc(window, center, outer_r, spec.stroke_px, -FRAC_PI_2, TAU, track_rgba);
+    stroke_arc(
+        window,
+        center,
+        outer_r,
+        spec.stroke_px,
+        -FRAC_PI_2,
+        TAU,
+        track_rgba,
+    );
     if let Some(primary) = metric.primary_ratio {
         stroke_arc(
             window,
@@ -256,7 +284,15 @@ pub fn paint_usage_rings_canvas(
     }
 
     if let Some(secondary) = metric.secondary_ratio {
-        stroke_arc(window, center, inner_r, spec.stroke_px, -FRAC_PI_2, TAU, track_rgba);
+        stroke_arc(
+            window,
+            center,
+            inner_r,
+            spec.stroke_px,
+            -FRAC_PI_2,
+            TAU,
+            track_rgba,
+        );
         stroke_arc(
             window,
             center,
@@ -287,7 +323,11 @@ pub fn render_usage_ring_button(
     );
     let track_rgba = pal(palette, "--openbot-border-strong", 0x333335);
     let hover_bg = pal(palette, "--openbot-bg-control-hover", 0x242424);
-    let icon_color = pal(palette, "--openbot-text-primary", if dark { 0xFFFFFF } else { 0x111111 });
+    let icon_color = pal(
+        palette,
+        "--openbot-text-primary",
+        if dark { 0xFFFFFF } else { 0x111111 },
+    );
     let metric_for_paint = metric.clone();
     let size = spec.size_px;
     let icon_key = if metric.provider_icon_key.trim().is_empty() {
@@ -355,10 +395,26 @@ pub fn render_usage_hover_card_with_header_action(
 ) -> Div {
     let dark = palette.scheme.is_dark();
     let bg = if dark { rgb(0x1E1E20) } else { rgb(0xFFFFFF) };
-    let border = pal(palette, "--openbot-border-grouped", if dark { 0x333335 } else { 0xE2E2E4 });
-    let text_pri = pal(palette, "--openbot-text-primary", if dark { 0xFFFFFF } else { 0x111111 });
-    let text_muted = pal(palette, "--openbot-text-muted", if dark { 0x979797 } else { 0x6E6E73 });
-    let bar_track = pal(palette, "--openbot-border-strong", if dark { 0x333335 } else { 0xE5E5EA });
+    let border = pal(
+        palette,
+        "--openbot-border-grouped",
+        if dark { 0x333335 } else { 0xE2E2E4 },
+    );
+    let text_pri = pal(
+        palette,
+        "--openbot-text-primary",
+        if dark { 0xFFFFFF } else { 0x111111 },
+    );
+    let text_muted = pal(
+        palette,
+        "--openbot-text-muted",
+        if dark { 0x979797 } else { 0x6E6E73 },
+    );
+    let bar_track = pal(
+        palette,
+        "--openbot-border-strong",
+        if dark { 0x333335 } else { 0xE5E5EA },
+    );
     let now_sec = Utc::now().timestamp();
 
     let mut flat_accounts: Vec<&UsageRingMetric> = Vec::new();
@@ -409,45 +465,41 @@ pub fn render_usage_hover_card_with_header_action(
         } else {
             metric.provider_icon_key.as_str()
         };
-        let mut section = div()
-            .flex()
-            .flex_col()
-            .gap(px(7.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(7.0))
-                            .flex_shrink_0()
-                            .child(render_provider_icon(icon_key, 15.0, text_pri, false))
-                            .child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(text_pri)
-                                    .child(metric.label.clone()),
-                            ),
-                    )
-                    .when_some(metric.account_label.clone(), |el, acct| {
-                        el.child(
+        let mut section = div().flex().flex_col().gap(px(7.0)).child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(7.0))
+                        .flex_shrink_0()
+                        .child(render_provider_icon(icon_key, 15.0, text_pri, false))
+                        .child(
                             div()
-                                .min_w(px(0.0))
-                                .flex_1()
-                                .text_right()
-                                .text_size(px(11.5))
-                                .text_color(text_muted)
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .child(acct),
-                        )
-                    }),
-            );
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(text_pri)
+                                .child(metric.label.clone()),
+                        ),
+                )
+                .when_some(metric.account_label.clone(), |el, acct| {
+                    el.child(
+                        div()
+                            .min_w(px(0.0))
+                            .flex_1()
+                            .text_right()
+                            .text_size(px(11.5))
+                            .text_color(text_muted)
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .child(acct),
+                    )
+                }),
+        );
 
         if metric.windows.is_empty() {
             let empty_msg = if metric.unavailable {
@@ -458,17 +510,14 @@ pub fn render_usage_hover_card_with_header_action(
                 }
                 .to_string()
             } else {
-                metric
-                    .detail_summary
-                    .clone()
-                    .unwrap_or_else(|| {
-                        if is_zh {
-                            "暂无实时限额数据"
-                        } else {
-                            "No live rate limits available"
-                        }
-                        .to_string()
-                    })
+                metric.detail_summary.clone().unwrap_or_else(|| {
+                    if is_zh {
+                        "暂无实时限额数据"
+                    } else {
+                        "No live rate limits available"
+                    }
+                    .to_string()
+                })
             };
             section = section.child(
                 div()
@@ -588,9 +637,21 @@ pub fn render_credits_sparkle_chip(
     let dark = palette.scheme.is_dark();
     let sparkle_rgba = rgb(if dark { 0xD0AFED } else { 0x9A6AD6 });
     let pill_ink = rgb(if dark { 0x1C1524 } else { 0xFFFFFF });
-    let frame_cutout = pal(palette, "--openbot-bg-frame", if dark { 0x121212 } else { 0xF5F5F7 });
-    let active_bg = pal(palette, "--openbot-bg-control-active", if dark { 0x262628 } else { 0xE8E8ED });
-    let hover_bg = pal(palette, "--openbot-bg-control-hover", if dark { 0x202022 } else { 0xEFEFF4 });
+    let frame_cutout = pal(
+        palette,
+        "--openbot-bg-frame",
+        if dark { 0x121212 } else { 0xF5F5F7 },
+    );
+    let active_bg = pal(
+        palette,
+        "--openbot-bg-control-active",
+        if dark { 0x262628 } else { 0xE8E8ED },
+    );
+    let hover_bg = pal(
+        palette,
+        "--openbot-bg-control-hover",
+        if dark { 0x202022 } else { 0xEFEFF4 },
+    );
 
     div()
         .w(px(36.0))
@@ -656,4 +717,3 @@ pub fn render_credits_sparkle_chip(
                 .child(balance_label.to_string()),
         )
 }
-

@@ -38,16 +38,7 @@ const MAX_JSONRPC_LINE_BYTES: usize = 4 * 1024 * 1024;
 
 const BLOCKED_INHERITED_PREFIXES: &[&str] = &["ORCA_", "FABUSHI_", "GPUI_TELEGRAM_", "GPUI_TG_"];
 const SAFE_BASELINE_ENV_KEYS: &[&str] = &[
-    "PATH",
-    "LANG",
-    "LC_ALL",
-    "LC_CTYPE",
-    "TERM",
-    "TMPDIR",
-    "TEMP",
-    "TMP",
-    "TZ",
-    "NO_COLOR",
+    "PATH", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TMPDIR", "TEMP", "TMP", "TZ", "NO_COLOR",
 ];
 
 /// Errors produced by [`StdioMcpPool`].
@@ -55,7 +46,9 @@ const SAFE_BASELINE_ENV_KEYS: &[&str] = &[
 pub enum StdioMcpError {
     #[error("invalid MCP server configuration: {0}")]
     InvalidConfig(String),
-    #[error("MCP server `{logical_id}` recently failed to start (retry in {retry_after_ms}ms): {last_error}")]
+    #[error(
+        "MCP server `{logical_id}` recently failed to start (retry in {retry_after_ms}ms): {last_error}"
+    )]
     FailedStartDebounced {
         logical_id: String,
         retry_after_ms: u64,
@@ -64,7 +57,10 @@ pub enum StdioMcpError {
     #[error("failed to spawn MCP server `{command}`: {reason}")]
     SpawnFailed { command: String, reason: String },
     #[error("MCP handshake failed: {reason}{stderr_suffix}")]
-    HandshakeFailed { reason: String, stderr_suffix: String },
+    HandshakeFailed {
+        reason: String,
+        stderr_suffix: String,
+    },
     #[error("MCP RPC `{method}` failed: {reason}{stderr_suffix}")]
     RpcFailed {
         method: String,
@@ -106,7 +102,10 @@ fn default_require_handshake() -> bool {
 }
 
 impl StdioMcpServerConfig {
-    pub fn new(command: impl Into<String>, args: impl IntoIterator<Item = impl Into<String>>) -> Self {
+    pub fn new(
+        command: impl Into<String>,
+        args: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
         Self {
             command: command.into(),
             args: args.into_iter().map(Into::into).collect(),
@@ -264,18 +263,27 @@ impl LiveStdioProcess {
             reason: e.to_string(),
         })?;
         let pid = child.id();
-        let stdin = child.stdin.take().ok_or_else(|| StdioMcpError::SpawnFailed {
-            command: config.command.clone(),
-            reason: "child stdin pipe unavailable".to_string(),
-        })?;
-        let stdout = child.stdout.take().ok_or_else(|| StdioMcpError::SpawnFailed {
-            command: config.command.clone(),
-            reason: "child stdout pipe unavailable".to_string(),
-        })?;
-        let stderr = child.stderr.take().ok_or_else(|| StdioMcpError::SpawnFailed {
-            command: config.command.clone(),
-            reason: "child stderr pipe unavailable".to_string(),
-        })?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| StdioMcpError::SpawnFailed {
+                command: config.command.clone(),
+                reason: "child stdin pipe unavailable".to_string(),
+            })?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| StdioMcpError::SpawnFailed {
+                command: config.command.clone(),
+                reason: "child stdout pipe unavailable".to_string(),
+            })?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| StdioMcpError::SpawnFailed {
+                command: config.command.clone(),
+                reason: "child stderr pipe unavailable".to_string(),
+            })?;
 
         let (writer_tx, mut writer_rx) = mpsc::channel::<String>(128);
         let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, StdioMcpError>>>>> =
@@ -343,13 +351,17 @@ impl LiveStdioProcess {
                         };
                         if let Some(tx) = pending_c.lock().remove(&id) {
                             if let Some(err_obj) = msg.get("error") {
-                                let code = err_obj.get("code").and_then(Value::as_i64).unwrap_or(-32000);
+                                let code = err_obj
+                                    .get("code")
+                                    .and_then(Value::as_i64)
+                                    .unwrap_or(-32000);
                                 let message = err_obj
                                     .get("message")
                                     .and_then(Value::as_str)
                                     .unwrap_or("unknown JSON-RPC error")
                                     .to_string();
-                                let _ = tx.send(Err(StdioMcpError::RemoteJsonRpcError { code, message }));
+                                let _ = tx
+                                    .send(Err(StdioMcpError::RemoteJsonRpcError { code, message }));
                             } else {
                                 let result = msg.get("result").cloned().unwrap_or(Value::Null);
                                 let _ = tx.send(Ok(result));
@@ -636,7 +648,9 @@ impl StdioMcpPool {
             // Reap previous process if this logical_id switched to a different fingerprint.
             if let Some(prev_fp) = guard.logical_to_fp.get(logical_id).cloned() {
                 if prev_fp != fp {
-                    guard.logical_to_fp.insert(logical_id.to_string(), fp.clone());
+                    guard
+                        .logical_to_fp
+                        .insert(logical_id.to_string(), fp.clone());
                     let still_used = guard.logical_to_fp.values().any(|v| v == &prev_fp);
                     if !still_used {
                         old_to_reap = guard.by_fingerprint.remove(&prev_fp);
@@ -662,7 +676,9 @@ impl StdioMcpPool {
             Ok(live) => {
                 let mut guard = self.state.lock().await;
                 guard.failed_starts.remove(&fp);
-                guard.logical_to_fp.insert(logical_id.to_string(), fp.clone());
+                guard
+                    .logical_to_fp
+                    .insert(logical_id.to_string(), fp.clone());
                 guard.by_fingerprint.insert(fp, Arc::clone(&live));
                 Ok(live)
             }
@@ -751,10 +767,8 @@ done
     #[tokio::test]
     async fn stdio_pool_attaches_stderr_on_crash_and_debounces_failed_start() {
         let pool = StdioMcpPool::new();
-        let crash_cfg = StdioMcpServerConfig::new(
-            "/bin/sh",
-            ["-c", "echo 'fatal-boot-boom' >&2; exit 2"],
-        );
+        let crash_cfg =
+            StdioMcpServerConfig::new("/bin/sh", ["-c", "echo 'fatal-boot-boom' >&2; exit 2"]);
 
         let err1 = pool
             .call_jsonrpc("bad-srv", &crash_cfg, "tools/list", json!({}))

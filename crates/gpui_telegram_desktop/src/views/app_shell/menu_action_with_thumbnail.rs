@@ -48,7 +48,10 @@ impl Render for MenuActionWithThumbnail {
             .text_xs()
             .text_color(rgb(0xFFFFFF))
             .children(self.thumbnail_path.as_ref().map(|_| {
-                div().size(px(self.thumbnail_size)).rounded_full().bg(rgb(0x5288C1))
+                div()
+                    .size(px(self.thumbnail_size))
+                    .rounded_full()
+                    .bg(rgb(0x5288C1))
             }))
             .child(self.label.clone())
     }

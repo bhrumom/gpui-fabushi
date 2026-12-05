@@ -1,4 +1,6 @@
-use super::super::{PushDeliveryReceipt, PushDispatcher, PushError, PushNotification, PushPlatform};
+use super::super::{
+    PushDeliveryReceipt, PushDispatcher, PushError, PushNotification, PushPlatform,
+};
 use async_trait::async_trait;
 use serde_json::json;
 
@@ -8,9 +10,15 @@ pub struct ApnsDispatcher {
 }
 
 impl ApnsDispatcher {
-    pub fn new(bundle_id: impl Into<String>) -> Self { Self { bundle_id: bundle_id.into(), } }
+    pub fn new(bundle_id: impl Into<String>) -> Self {
+        Self {
+            bundle_id: bundle_id.into(),
+        }
+    }
 
-    pub fn bundle_id(&self) -> &str { &self.bundle_id }
+    pub fn bundle_id(&self) -> &str {
+        &self.bundle_id
+    }
 
     pub fn format_apns_payload(&self, notification: &PushNotification) -> serde_json::Value {
         let mut aps = json!({
@@ -18,13 +26,21 @@ impl ApnsDispatcher {
             "sound": notification.sound.as_deref().unwrap_or("default"),
         });
 
-        if let Some(badge) = notification.badge { aps["badge"] = json!(badge); }
+        if let Some(badge) = notification.badge {
+            aps["badge"] = json!(badge);
+        }
 
         let mut payload = json!({ "aps": aps });
         if let Some(obj) = payload.as_object_mut() {
-            if let Some(chat_id) = notification.chat_id { obj.insert("chat_id".to_string(), json!(chat_id)); }
-            if let Some(msg_id) = notification.message_id { obj.insert("message_id".to_string(), json!(msg_id)); }
-            for (k, v) in &notification.custom_data { obj.insert(k.clone(), v.clone()); }
+            if let Some(chat_id) = notification.chat_id {
+                obj.insert("chat_id".to_string(), json!(chat_id));
+            }
+            if let Some(msg_id) = notification.message_id {
+                obj.insert("message_id".to_string(), json!(msg_id));
+            }
+            for (k, v) in &notification.custom_data {
+                obj.insert(k.clone(), v.clone());
+            }
         }
         payload
     }
@@ -32,10 +48,18 @@ impl ApnsDispatcher {
 
 #[async_trait]
 impl PushDispatcher for ApnsDispatcher {
-    fn platform(&self) -> PushPlatform { PushPlatform::Apns }
+    fn platform(&self) -> PushPlatform {
+        PushPlatform::Apns
+    }
 
-    async fn dispatch(&self, token: &str, notification: &PushNotification) -> Result<PushDeliveryReceipt, PushError> {
-        if token.trim().is_empty() { return Err(PushError::InvalidToken("Empty APNs device token".into())); }
+    async fn dispatch(
+        &self,
+        token: &str,
+        notification: &PushNotification,
+    ) -> Result<PushDeliveryReceipt, PushError> {
+        if token.trim().is_empty() {
+            return Err(PushError::InvalidToken("Empty APNs device token".into()));
+        }
 
         let _payload = self.format_apns_payload(notification);
 

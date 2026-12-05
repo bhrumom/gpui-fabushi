@@ -13,26 +13,26 @@ use gpui::*;
 use crate::components::avatar::{
     legacy_shape_to_bloub_shape, parse_fabushi_hex_color, render_plush_bot_avatar,
 };
-use crate::components::bloub_avatar::{render_agent_avatar, AgentAvatarProps};
+use crate::components::bloub_avatar::{AgentAvatarProps, render_agent_avatar};
 use crate::components::openbot_model_picker::{
-    openbot_effort_label, render_openbot_provider_model_picker_card, render_provider_icon,
-    OpenBotModelPickerAction, OpenBotModelPickerState,
+    OpenBotModelPickerAction, OpenBotModelPickerState, openbot_effort_label,
+    render_openbot_provider_model_picker_card, render_provider_icon,
 };
 use crate::i18n::tr_str;
-use crate::theme::openbot_palette::parse_css_color_to_rgba;
 use crate::theme::TdesktopThemePalette;
+use crate::theme::openbot_palette::parse_css_color_to_rgba;
 use crate::views::settings::sections::settings_ai_providers::SubscriptionAccountDto;
-use crate::views::stage::openbot_stage_chrome::{openbot_stage_icon, OpenBotStageIcon};
+use crate::views::stage::openbot_stage_chrome::{OpenBotStageIcon, openbot_stage_icon};
+use fabushi_ui_specs::contracts::avatar::{
+    AVATAR_COLOR_CHOICES, AvatarColorChoice, AvatarMood, BloubExpression, BloubShape,
+    PlushTransition,
+};
 use gpui_telegram_client::net::hermes_client::MagpieStateDto;
 use gpui_telegram_proto::miniapp_contracts::{
-    CreateFabushiBotRequest, CLASSIC_INITIALS_AVATAR_SHAPE,
+    CLASSIC_INITIALS_AVATAR_SHAPE, CreateFabushiBotRequest,
 };
 use gpui_telegram_proto::{
     CodingAgentBotConfig, CodingPermissionMode, CodingProviderKind, DetectedCodingProvider,
-};
-use fabushi_ui_specs::contracts::avatar::{
-    AvatarColorChoice, AvatarMood, BloubExpression, BloubShape, PlushTransition,
-    AVATAR_COLOR_CHOICES,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -509,7 +509,12 @@ impl CreateManagedBotBoxPeers {
         }
     }
 
-    pub fn set_created_bot_token_banner(&mut self, bot_id: u64, username: String, bot_token: String) {
+    pub fn set_created_bot_token_banner(
+        &mut self,
+        bot_id: u64,
+        username: String,
+        bot_token: String,
+    ) {
         self.is_submitting = false;
         self.created_bot_token_banner = Some((bot_id, username, bot_token));
     }
@@ -528,7 +533,8 @@ impl CreateManagedBotBoxPeers {
         if !trimmed.is_empty() {
             return trimmed.to_string();
         }
-        if !self.ai_models.needs_provider_selection && !self.ai_models.active_model.trim().is_empty()
+        if !self.ai_models.needs_provider_selection
+            && !self.ai_models.active_model.trim().is_empty()
         {
             self.ai_models.active_model.trim().to_string()
         } else if self.ai_models.synced && self.ai_models.needs_provider_selection {
@@ -571,14 +577,24 @@ impl CreateManagedBotBoxPeers {
         let slug: String = tpl
             .id
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' })
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '_'
+                }
+            })
             .collect();
         self.bot_username = format!("{slug}_bot");
         let soul = tpl.soul_md.trim();
         self.description = if soul.is_empty() {
             tpl.tagline.to_string()
         } else {
-            format!("{} — {}", tpl.tagline, soul.lines().take(3).collect::<Vec<_>>().join(" "))
+            format!(
+                "{} — {}",
+                tpl.tagline,
+                soul.lines().take(3).collect::<Vec<_>>().join(" ")
+            )
         };
         self.avatar_shape = template_plush_avatar_spec(idx);
         self.avatar_color = tpl.avatar_color.to_ascii_lowercase();
@@ -586,7 +602,11 @@ impl CreateManagedBotBoxPeers {
         self.use_dynamic_avatar = true;
         self.avatar_style_tab = 0;
         self.selected_template_id = Some(tpl.id.to_string());
-        self.selected_template_skills = tpl.bundled_skills.iter().map(|s| (*s).to_string()).collect();
+        self.selected_template_skills = tpl
+            .bundled_skills
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
         self.is_template_mode = false;
         self.is_coding_agent_mode = false;
         self.is_fabushi_mode = true;
@@ -728,8 +748,8 @@ impl CreateManagedBotBoxPeers {
         server_subs: &[SubscriptionAccountDto],
         local_subs: &[SubscriptionAccountDto],
     ) {
-        let cur_model = (!self.preferred_model.trim().is_empty())
-            .then_some(self.preferred_model.as_str());
+        let cur_model =
+            (!self.preferred_model.trim().is_empty()).then_some(self.preferred_model.as_str());
         self.model_picker.sync_from_magpie(
             state,
             server_subs,
@@ -1101,10 +1121,7 @@ impl CreateManagedBotBoxPeers {
                 self.is_submitting = true;
                 let (av_shape, av_color) = self.effective_avatar_choice();
                 let model_override = opt_str(&self.preferred_model);
-                let bound_device_id = self
-                    .coding_bound_device_id
-                    .as_deref()
-                    .and_then(opt_str);
+                let bound_device_id = self.coding_bound_device_id.as_deref().and_then(opt_str);
                 let config = CodingAgentBotConfig {
                     provider_kind: self.selected_coding_provider,
                     workspace_path: self.coding_workspace_path.trim().to_string(),
@@ -1353,10 +1370,9 @@ impl CreateManagedBotBoxPeers {
                 | AvatarColorChoice::Preset { swatch, .. } => swatch,
             };
             let normalized_hex = swatch_hex.to_ascii_lowercase();
-            let is_selected = !self.auto_avatar_color
-                && active_hex.eq_ignore_ascii_case(&normalized_hex);
-            let swatch_rgba =
-                parse_css_color_to_rgba(swatch_hex).unwrap_or_else(|| rgb(0x3B93F0));
+            let is_selected =
+                !self.auto_avatar_color && active_hex.eq_ignore_ascii_case(&normalized_hex);
+            let swatch_rgba = parse_css_color_to_rgba(swatch_hex).unwrap_or_else(|| rgb(0x3B93F0));
             let hex_for_click = normalized_hex.clone();
             swatch_cells.push(
                 div()
@@ -1397,13 +1413,27 @@ impl CreateManagedBotBoxPeers {
             .flex_col()
             .items_center()
             .gap(px(4.0))
-            .child(div().flex().items_center().justify_center().gap(px(4.0)).children(row_1))
-            .child(div().flex().items_center().justify_center().gap(px(4.0)).children(row_2));
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(4.0))
+                    .children(row_1),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(4.0))
+                    .children(row_2),
+            );
 
         // Exact 12 selectable 33x33px 3D plush faces (24x24px preview, rainbow in Auto mode)
         const RAINBOW_AUTO_HEX: [&str; 12] = [
-            "#8b5cf6", "#e8483f", "#3b93f0", "#e152b0", "#5d67ee", "#f08a24",
-            "#38bdf8", "#8b5cf6", "#e8483f", "#f27ba5", "#3b93f0", "#e8483f",
+            "#8b5cf6", "#e8483f", "#3b93f0", "#e152b0", "#5d67ee", "#f08a24", "#38bdf8", "#8b5cf6",
+            "#e8483f", "#f27ba5", "#3b93f0", "#e8483f",
         ];
         let mut face_row = div()
             .flex()
@@ -1471,66 +1501,63 @@ impl CreateManagedBotBoxPeers {
         lang: &str,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let provider_pills = div()
-            .flex()
-            .flex_wrap()
-            .gap(px(5.0))
-            .children(CodingProviderKind::ALL.into_iter().enumerate().map(|(idx, kind)| {
-                let active = self.selected_coding_provider == kind;
-                let detected = self
-                    .detected_coding_providers
-                    .iter()
-                    .find(|p| p.kind == kind);
-                let installed = kind == CodingProviderKind::AcpCustom
-                    || detected.is_some_and(|d| d.installed);
-                let badge = format_detected_provider_badge(kind, detected, lang);
-                let badge_color = if active {
-                    0xFFFFFF
-                } else if installed {
-                    pal.success
-                } else {
-                    pal.text_secondary
-                };
-                div()
-                    .id(SharedString::from(format!("coding-provider-pill-{idx}")))
-                    .cursor_pointer()
-                    .px(px(8.0))
-                    .py(px(5.0))
-                    .rounded(px(8.0))
-                    .bg(rgb(if active { pal.accent } else { pal.card_bg }))
-                    .border_1()
-                    .border_color(rgb(if active { pal.accent } else { pal.border_fg }))
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            this.select_coding_provider(kind);
-                            cx.notify();
-                        }),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(if active { 0xFFFFFF } else { pal.text_primary }))
-                            .child(kind.display_name()),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.0))
-                            .text_color(rgb(badge_color))
-                            .child(badge),
-                    )
-            }));
+        let provider_pills = div().flex().flex_wrap().gap(px(5.0)).children(
+            CodingProviderKind::ALL
+                .into_iter()
+                .enumerate()
+                .map(|(idx, kind)| {
+                    let active = self.selected_coding_provider == kind;
+                    let detected = self
+                        .detected_coding_providers
+                        .iter()
+                        .find(|p| p.kind == kind);
+                    let installed = kind == CodingProviderKind::AcpCustom
+                        || detected.is_some_and(|d| d.installed);
+                    let badge = format_detected_provider_badge(kind, detected, lang);
+                    let badge_color = if active {
+                        0xFFFFFF
+                    } else if installed {
+                        pal.success
+                    } else {
+                        pal.text_secondary
+                    };
+                    div()
+                        .id(SharedString::from(format!("coding-provider-pill-{idx}")))
+                        .cursor_pointer()
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(8.0))
+                        .bg(rgb(if active { pal.accent } else { pal.card_bg }))
+                        .border_1()
+                        .border_color(rgb(if active { pal.accent } else { pal.border_fg }))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.select_coding_provider(kind);
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(if active { 0xFFFFFF } else { pal.text_primary }))
+                                .child(kind.display_name()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(rgb(badge_color))
+                                .child(badge),
+                        )
+                }),
+        );
 
         let exec_label = if self.selected_coding_provider == CodingProviderKind::AcpCustom {
-            tr_str(
-                lang,
-                "ACP 可执行命令路径 *",
-                "ACP Executable Path *",
-            )
+            tr_str(lang, "ACP 可执行命令路径 *", "ACP Executable Path *")
         } else {
             tr_str(
                 lang,
@@ -1542,11 +1569,7 @@ impl CreateManagedBotBoxPeers {
             (
                 10,
                 tr_str(lang, "工作区本地目录 *", "Local Workspace Path *"),
-                tr_str(
-                    lang,
-                    "例如：/Users/dev/project",
-                    "e.g. /Users/dev/project",
-                ),
+                tr_str(lang, "例如：/Users/dev/project", "e.g. /Users/dev/project"),
                 self.coding_workspace_path.clone(),
             ),
             (
@@ -1568,7 +1591,11 @@ impl CreateManagedBotBoxPeers {
             (
                 13,
                 tr_str(lang, "模型覆盖（可选）", "Model Override (optional)"),
-                tr_str(lang, "留空使用 CLI 默认模型", "Leave blank for provider default"),
+                tr_str(
+                    lang,
+                    "留空使用 CLI 默认模型",
+                    "Leave blank for provider default",
+                ),
                 self.preferred_model.clone(),
             ),
             (
@@ -1679,7 +1706,11 @@ impl CreateManagedBotBoxPeers {
                     .child(if self.coding_use_worktree {
                         tr_str(lang, "✓ Git Worktree 隔离", "✓ Git Worktree Isolation")
                     } else {
-                        tr_str(lang, "Git Worktree 隔离（关）", "Git Worktree Isolation (Off)")
+                        tr_str(
+                            lang,
+                            "Git Worktree 隔离（关）",
+                            "Git Worktree Isolation (Off)",
+                        )
                     }),
             )
             .child(
@@ -1730,11 +1761,7 @@ impl CreateManagedBotBoxPeers {
                         .border_color(rgb(pal.border_fg))
                         .text_size(px(10.0))
                         .text_color(rgb(pal.text_secondary))
-                        .child(format!(
-                            "{}: {}",
-                            tr_str(lang, "绑定设备", "Host"),
-                            dev_id
-                        )),
+                        .child(format!("{}: {}", tr_str(lang, "绑定设备", "Host"), dev_id)),
                 )
             });
 
@@ -1757,45 +1784,49 @@ impl CreateManagedBotBoxPeers {
                     )),
             )
             .child(provider_pills)
-            .children(coding_fields.into_iter().map(|(fid, label, placeholder, val)| {
-                let active = self.active_field == fid;
-                div()
-                    .id(("coding-field", fid as u64))
-                    .cursor_pointer()
-                    .px(px(10.0))
-                    .py(px(5.0))
-                    .rounded(px(8.0))
-                    .bg(rgb(pal.input_bg))
-                    .border_1()
-                    .border_color(rgb(if active { pal.accent } else { pal.border_fg }))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            this.active_field = fid;
-                            cx.notify();
-                        }),
-                    )
-                    .child(
+            .children(
+                coding_fields
+                    .into_iter()
+                    .map(|(fid, label, placeholder, val)| {
+                        let active = self.active_field == fid;
                         div()
-                            .text_size(px(10.0))
-                            .text_color(rgb(pal.text_secondary))
-                            .child(label),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(rgb(if val.is_empty() {
-                                pal.text_secondary
-                            } else {
-                                pal.text_primary
-                            }))
-                            .child(if val.is_empty() {
-                                placeholder.to_string()
-                            } else {
-                                val
-                            }),
-                    )
-            }))
+                            .id(("coding-field", fid as u64))
+                            .cursor_pointer()
+                            .px(px(10.0))
+                            .py(px(5.0))
+                            .rounded(px(8.0))
+                            .bg(rgb(pal.input_bg))
+                            .border_1()
+                            .border_color(rgb(if active { pal.accent } else { pal.border_fg }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.active_field = fid;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(pal.text_secondary))
+                                    .child(label),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(if val.is_empty() {
+                                        pal.text_secondary
+                                    } else {
+                                        pal.text_primary
+                                    }))
+                                    .child(if val.is_empty() {
+                                        placeholder.to_string()
+                                    } else {
+                                        val
+                                    }),
+                            )
+                    }),
+            )
             .child(permission_pills)
             .child(toggles_row)
     }
@@ -1891,8 +1922,12 @@ impl CreateManagedBotBoxPeers {
                     div()
                         .id(SharedString::from(format!("studio-starter-card-{idx}")))
                         .cursor_pointer()
-                        .w(px(crate::views::openbot::agent_studio::FIRST_AGENT_REC_CARD_WIDTH_PX))
-                        .h(px(crate::views::openbot::agent_studio::FIRST_AGENT_REC_CARD_HEIGHT_PX))
+                        .w(px(
+                            crate::views::openbot::agent_studio::FIRST_AGENT_REC_CARD_WIDTH_PX,
+                        ))
+                        .h(px(
+                            crate::views::openbot::agent_studio::FIRST_AGENT_REC_CARD_HEIGHT_PX,
+                        ))
                         .flex_shrink_0()
                         .p(px(16.0))
                         .rounded(px(12.0))
@@ -1976,7 +2011,9 @@ impl CreateManagedBotBoxPeers {
             );
             cards.push(
                 div()
-                    .id(SharedString::from(format!("studio-orca-tpl-card-{global_idx}")))
+                    .id(SharedString::from(format!(
+                        "studio-orca-tpl-card-{global_idx}"
+                    )))
                     .cursor_pointer()
                     .w(px(256.0))
                     .h(px(112.0))
@@ -2177,14 +2214,18 @@ impl Render for CreateManagedBotBoxPeers {
                     .gap(px(3.0))
                     .flex_shrink_0()
                     .child(
-                        mode_pill("create-bot-tab-fabushi", tr_str(lang, "助手", "Agent"), is_fabushi)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.open_fabushi_creator();
-                                    cx.notify();
-                                }),
-                            ),
+                        mode_pill(
+                            "create-bot-tab-fabushi",
+                            tr_str(lang, "助手", "Agent"),
+                            is_fabushi,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.open_fabushi_creator();
+                                cx.notify();
+                            }),
+                        ),
                     )
                     .child(div().w(px(1.0)).h(px(14.0)).mx(px(4.0)).bg(border_strong))
                     .child(
@@ -2633,55 +2674,51 @@ impl Render for CreateManagedBotBoxPeers {
 
         let presets: [(&str, &str); 3] = [
             ("☕ 咖啡点单", "创建一个精品咖啡点单和会员积分小程序"),
-            ("✅ 团队待办", "创建一个支持分配负责人、优先级和 AI 总结的待办清单小程序"),
+            (
+                "✅ 团队待办",
+                "创建一个支持分配负责人、优先级和 AI 总结的待办清单小程序",
+            ),
             ("📊 投票决策", "创建一个实时团队投票和数据分析小程序"),
         ];
 
         let secondary_submit = (!is_fabushi).then(|| {
-            div()
-                .mt(px(8.0))
-                .w_full()
-                .flex()
-                .justify_center()
-                .child(
-                    div()
-                        .id("create-managed-bot-submit-btn")
-                        .cursor_pointer()
-                        .min_w(px(164.0))
-                        .h(px(36.0))
-                        .px(px(18.0))
-                        .rounded(px(8.0))
-                        .bg(cta_bg)
-                        .when(!can_submit, |el| el.opacity(0.42))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(13.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(cta_fg)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.submit();
-                                cx.notify();
-                            }),
-                        )
-                        .child(if self.is_submitting {
-                            tr_str(lang, "正在创建…", "Provisioning…")
-                        } else if is_coding {
-                            tr_str(lang, "创建编程助手", "Create Coding Agent")
-                        } else if is_ai {
-                            tr_str(lang, "立即生成助手", "Create AI Agent")
-                        } else {
-                            tr_str(lang, "保存并连接", "Connect Bot")
+            div().mt(px(8.0)).w_full().flex().justify_center().child(
+                div()
+                    .id("create-managed-bot-submit-btn")
+                    .cursor_pointer()
+                    .min_w(px(164.0))
+                    .h(px(36.0))
+                    .px(px(18.0))
+                    .rounded(px(8.0))
+                    .bg(cta_bg)
+                    .when(!can_submit, |el| el.opacity(0.42))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(13.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(cta_fg)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.submit();
+                            cx.notify();
                         }),
-                )
+                    )
+                    .child(if self.is_submitting {
+                        tr_str(lang, "正在创建…", "Provisioning…")
+                    } else if is_coding {
+                        tr_str(lang, "创建编程助手", "Create Coding Agent")
+                    } else if is_ai {
+                        tr_str(lang, "立即生成助手", "Create AI Agent")
+                    } else {
+                        tr_str(lang, "保存并连接", "Connect Bot")
+                    }),
+            )
         });
 
         let floating_model_picker = (is_fabushi && self.model_picker_open).then(|| {
-            let effective_picker_model = self
-                .effective_selected_model_id()
-                .unwrap_or_default();
+            let effective_picker_model = self.effective_selected_model_id().unwrap_or_default();
             let card = render_openbot_provider_model_picker_card(
                 "studio-model",
                 &self.model_picker,
@@ -2960,5 +2997,205 @@ impl Render for CreateManagedBotBoxPeers {
             )
             .when_some(floating_model_picker, |el, overlay| el.child(overlay))
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::components::grok_bot_avatar::GROK_COLOR_PALETTE;
+    use gpui_telegram_proto::miniapp_contracts::GROK_AVATAR_SHAPES;
+
+    #[std::prelude::v1::test]
+    fn test_create_bot_box_defaults_and_dynamic_classic_toggle() {
+        let mut box_ui = CreateManagedBotBoxPeers::new();
+        assert_eq!(box_ui.avatar_shape, "blob");
+        assert_eq!(box_ui.avatar_color, "blue");
+        assert!(box_ui.use_dynamic_avatar);
+        assert_eq!(
+            box_ui.effective_avatar_choice(),
+            (Some("blob".to_string()), Some("blue".to_string()))
+        );
+
+        // Select custom Grok shape & color
+        box_ui.avatar_shape = GROK_AVATAR_SHAPES[6].to_string(); // "cloud"
+        box_ui.avatar_color = GROK_COLOR_PALETTE[8].id.to_string(); // "violet"
+        assert_eq!(
+            box_ui.effective_avatar_choice(),
+            (Some("cloud".to_string()), Some("violet".to_string()))
+        );
+
+        // Toggle to Classic initials mode
+        box_ui.use_dynamic_avatar = false;
+        assert_eq!(
+            box_ui.effective_avatar_choice(),
+            (Some(CLASSIC_INITIALS_AVATAR_SHAPE.to_string()), None)
+        );
+
+        // Toggle back to Dynamic mode preserves shape & color selection
+        box_ui.use_dynamic_avatar = true;
+        assert_eq!(
+            box_ui.effective_avatar_choice(),
+            (Some("cloud".to_string()), Some("violet".to_string()))
+        );
+    }
+
+    #[std::prelude::v1::test]
+    fn test_effective_avatar_choice_across_all_three_creation_modes() {
+        let mut box_ui = CreateManagedBotBoxPeers::new();
+
+        // 1. Fabushi Agent tab
+        box_ui.open_fabushi_creator();
+        assert!(box_ui.is_fabushi_mode);
+        assert!(!box_ui.is_ai_mode);
+        box_ui.bot_name = "Research Lead".to_string();
+        box_ui.avatar_shape = "teardrop".to_string();
+        box_ui.avatar_color = "cyan".to_string();
+        box_ui.submit();
+        let fab_req = box_ui
+            .take_submit_fabushi()
+            .expect("fabushi submit payload");
+        assert_eq!(fab_req.avatar_shape.as_deref(), Some("teardrop"));
+        assert_eq!(fab_req.avatar_color.as_deref(), Some("cyan"));
+
+        box_ui.is_submitting = false;
+        box_ui.use_dynamic_avatar = false;
+        box_ui.submit();
+        let fab_classic_req = box_ui
+            .take_submit_fabushi()
+            .expect("fabushi classic submit payload");
+        assert_eq!(
+            fab_classic_req.avatar_shape.as_deref(),
+            Some(CLASSIC_INITIALS_AVATAR_SHAPE)
+        );
+        assert_eq!(fab_classic_req.avatar_color, None);
+
+        // 2. One-Click AI tab
+        box_ui.open_ai_creator();
+        assert!(!box_ui.is_fabushi_mode);
+        assert!(box_ui.is_ai_mode);
+        box_ui.use_dynamic_avatar = true;
+        box_ui.avatar_shape = "pebble".to_string();
+        box_ui.avatar_color = "orange".to_string();
+        box_ui.push_text("Build a daily standup mini app");
+        box_ui.submit();
+        assert_eq!(
+            box_ui.take_submit_nl().as_deref(),
+            Some("Build a daily standup mini app")
+        );
+        assert_eq!(
+            box_ui.effective_avatar_choice(),
+            (Some("pebble".to_string()), Some("orange".to_string()))
+        );
+
+        // 3. Advanced / Token tab
+        box_ui.is_fabushi_mode = false;
+        box_ui.is_ai_mode = false;
+        box_ui.is_submitting = false;
+        box_ui.set_credentials("Ops Helper", "ops_helper_bot", "600010:token");
+        box_ui.avatar_shape = "wedge".to_string();
+        box_ui.avatar_color = "black".to_string();
+        box_ui.submit();
+        let creds = box_ui
+            .take_submit_credentials()
+            .expect("credentials submit payload");
+        assert_eq!(creds.0, "Ops Helper");
+        assert_eq!(creds.1, "ops_helper_bot");
+        assert_eq!(
+            box_ui.effective_avatar_choice(),
+            (Some("wedge".to_string()), Some("black".to_string()))
+        );
+        box_ui.use_dynamic_avatar = false;
+        assert_eq!(
+            box_ui.effective_avatar_choice(),
+            (Some(CLASSIC_INITIALS_AVATAR_SHAPE.to_string()), None)
+        );
+    }
+
+    #[std::prelude::v1::test]
+    fn test_openbot_model_picker_actions_search_escape_and_header_cleanup() {
+        let mut box_ui = CreateManagedBotBoxPeers::new();
+        box_ui.open_fabushi_creator();
+
+        // Sync live Magpie state into the New Agent modal's two-column OpenBot model picker
+        let magpie = gpui_telegram_client::net::hermes_client::MagpieStateDto {
+            active_provider: "codex:local".to_string(),
+            active_model: "gpt-6-luna".to_string(),
+            needs_provider_selection: false,
+            ..Default::default()
+        };
+        let subs = vec![
+            crate::views::settings::sections::settings_ai_providers::SubscriptionAccountDto {
+                id: "codex:local".to_string(),
+                account_id: Some("dev@example.com".to_string()),
+                kind: "codex_chatgpt".to_string(),
+                label: "ChatGPT".to_string(),
+                plan: Some("plus".to_string()),
+                models: vec![
+                    "gpt-6.2-sol".to_string(),
+                    "gpt-6-luna".to_string(),
+                    "gpt-4o".to_string(),
+                ],
+                active: true,
+                ..Default::default()
+            },
+            crate::views::settings::sections::settings_ai_providers::SubscriptionAccountDto {
+                id: "claude:local".to_string(),
+                account_id: None,
+                kind: "claude_code".to_string(),
+                label: "Claude".to_string(),
+                plan: None,
+                models: vec!["claude-sonnet-4-6".to_string()],
+                active: false,
+                ..Default::default()
+            },
+        ];
+        box_ui.sync_magpie_catalog(&magpie, &[], &subs);
+        assert_eq!(box_ui.model_picker.selected_provider_id, "codex:local");
+        assert_eq!(
+            box_ui
+                .model_picker
+                .resolve_trigger_display(&box_ui.preferred_model, "GPT-6-Luna"),
+            ("codex", "GPT-6-Luna".to_string())
+        );
+
+        // Open picker, focus search (field 5), type filter, press Enter to pick first match
+        box_ui.model_picker_open = true;
+        box_ui.handle_model_picker_action(OpenBotModelPickerAction::FocusSearch);
+        assert_eq!(box_ui.active_field, 5);
+        box_ui.push_text("4o");
+        assert_eq!(box_ui.model_picker.search_query, "4o");
+        box_ui.handle_enter_key();
+        assert_eq!(box_ui.preferred_model, "gpt-4o");
+        assert!(!box_ui.model_picker_open);
+
+        // Switch provider rail, toggle effort menu, select High, and verify progressive Escape cascade
+        box_ui.model_picker_open = true;
+        box_ui.handle_model_picker_action(OpenBotModelPickerAction::SelectProvider(
+            "claude:local".to_string(),
+        ));
+        assert_eq!(box_ui.model_picker.selected_provider_id, "claude:local");
+        box_ui.handle_model_picker_action(OpenBotModelPickerAction::ToggleEffortMenu);
+        assert!(box_ui.model_picker.effort_menu_open);
+        assert!(box_ui.handle_escape_in_modal());
+        assert!(!box_ui.model_picker.effort_menu_open);
+        assert!(box_ui.model_picker_open);
+        box_ui
+            .handle_model_picker_action(OpenBotModelPickerAction::SelectEffort("high".to_string()));
+        assert_eq!(box_ui.thinking_level, "high");
+
+        // Clicking '+' inside provider rail closes modal popover and signals opening Providers settings
+        box_ui.handle_model_picker_action(OpenBotModelPickerAction::OpenProvidersSettings);
+        assert!(!box_ui.model_picker_open);
+        assert!(box_ui.take_open_providers_settings());
+        assert!(!box_ui.take_open_providers_settings());
+
+        // Header source guard: removed 编程 / AI / Token tabs next to 助手 in production render code
+        let src = include_str!("create_managed_bot_box.rs");
+        let prod_src = src.split("#[cfg(test)]").next().unwrap_or(src);
+        assert!(prod_src.contains("create-bot-tab-fabushi"));
+        assert!(!prod_src.contains("create-bot-tab-coding"));
+        assert!(!prod_src.contains("create-bot-tab-ai"));
+        assert!(!prod_src.contains("create-bot-tab-manual"));
     }
 }

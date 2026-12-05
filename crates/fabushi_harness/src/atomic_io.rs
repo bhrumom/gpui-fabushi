@@ -65,8 +65,7 @@ pub fn harden_sqlite_permissions(db_path: &Path) -> Result<(), String> {
     enforce_owner_only_0600(db_path).map_err(|e| format!("{}: {e}", db_path.display()))?;
     for sidecar in sqlite_sidecar_paths(db_path) {
         if sidecar.exists() {
-            enforce_owner_only_0600(&sidecar)
-                .map_err(|e| format!("{}: {e}", sidecar.display()))?;
+            enforce_owner_only_0600(&sidecar).map_err(|e| format!("{}: {e}", sidecar.display()))?;
         }
     }
     Ok(())

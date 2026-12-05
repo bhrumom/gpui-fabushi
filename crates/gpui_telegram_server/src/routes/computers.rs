@@ -1,22 +1,30 @@
+use crate::db::ServerDatabase;
 use crate::db::computer_store::{
-    decrypt_computer_secret, parse_cloud_auth_method, resolve_computer_master_key,
-    DEFAULT_SANDBOX_NODE_ID,
+    DEFAULT_SANDBOX_NODE_ID, decrypt_computer_secret, parse_cloud_auth_method,
+    resolve_computer_master_key,
 };
 use crate::db::schema::UserRecord;
-use crate::db::ServerDatabase;
-use crate::routes::{err_resp, hermes::{load_bot_persona_config, save_bot_persona_kv}, map_telegram_err};
+use crate::routes::{
+    err_resp,
+    hermes::{load_bot_persona_config, save_bot_persona_kv},
+    map_telegram_err,
+};
 use crate::server::{AppState, AuthBearer};
-use axum::{ extract::{Path, State}, http::{HeaderMap, StatusCode}, response::{IntoResponse, Json, Response}, };
+use axum::{
+    extract::{Path, State},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Json, Response},
+};
 use base64::Engine as _;
 use gpui_telegram_agent::computer::cloud_bridge::{
-    redact_cloud_secrets, AgentCloudServerConfigInput, AgentComputerExecInput,
-    AgentComputerExecOutput, AgentComputerNodeSummary, BoxFuture, ComputerCloudProvider,
+    AgentCloudServerConfigInput, AgentComputerExecInput, AgentComputerExecOutput,
+    AgentComputerNodeSummary, BoxFuture, ComputerCloudProvider, redact_cloud_secrets,
 };
 use gpui_telegram_core::error::{Result as CoreResult, TelegramError};
-use gpui_telegram_core::types::{UserId};
+use gpui_telegram_core::types::UserId;
 use gpui_telegram_proto::computer_contracts::{
-    ApproveComputerCommandRequest, AuthorizedControllerKind, BotComputerProfileDto, CloudAuthMethod,
-    ComputerListResponse, ComputerNodeDto, ComputerNodeKind, ComputerRunPolicy,
+    ApproveComputerCommandRequest, AuthorizedControllerKind, BotComputerProfileDto,
+    CloudAuthMethod, ComputerListResponse, ComputerNodeDto, ComputerNodeKind, ComputerRunPolicy,
     PendingComputerCommandDto, RegisterLocalComputerRequest, RemoteComputerCommandRequest,
     RemoteComputerCommandResult, RemoteComputerOp, UpdateBotComputerRequest,
     UpdateComputerPolicyRequest, UpsertCloudComputerRequest,
@@ -69,11 +77,15 @@ impl TempDirGuard {
         Ok(Self { path: dir })
     }
 
-    fn path(&self) -> &StdPath { &self.path }
+    fn path(&self) -> &StdPath {
+        &self.path
+    }
 }
 
 impl Drop for TempDirGuard {
-    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.path); }
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -118,7 +130,9 @@ impl ComputerControlService {
         self.ssrf_allow_private_nets.store(allow, Ordering::Relaxed);
     }
 
-    pub fn ssrf_allow_private_nets(&self) -> bool { self.ssrf_allow_private_nets.load(Ordering::Relaxed) }
+    pub fn ssrf_allow_private_nets(&self) -> bool {
+        self.ssrf_allow_private_nets.load(Ordering::Relaxed)
+    }
 
     pub fn set_tailnet_service(&self, svc: Arc<crate::routes::tailnet::TailnetCoordService>) {
         *self.tailnet.write() = Some(svc);
@@ -131,13 +145,19 @@ impl ComputerControlService {
     fn apply_derp_online_override(&self, owner_user_id: u64, dto: &mut ComputerNodeDto) {
         if dto.kind == ComputerNodeKind::LocalDevice && !dto.online {
             if let Some(ref did) = dto.device_id {
-                if self.tailnet_service().is_some_and(|t| t.is_device_derp_connected(owner_user_id, did))
-                { dto.online = true; }
+                if self
+                    .tailnet_service()
+                    .is_some_and(|t| t.is_device_derp_connected(owner_user_id, did))
+                {
+                    dto.online = true;
+                }
             }
         }
     }
 
-    pub fn db(&self) -> &ServerDatabase { &self.db }
+    pub fn db(&self) -> &ServerDatabase {
+        &self.db
+    }
 
     fn authorize_bot_computer_for_service(&self, user_id: u64, bot_id: u64) -> CoreResult<bool> {
         if bot_id == 0 || i64::try_from(bot_id).is_err() {
@@ -147,14 +167,31 @@ impl ComputerControlService {
         }
         match self.db.get_user(UserId(bot_id))? {
             Some(u) if u.is_bot => {}
-            Some(_) => { return Err(TelegramError::Validation("Target user_id is not a bot account".to_string(),)); }
-            None => { return Err(TelegramError::NotFound("Target bot user not found".to_string(),)); }
+            Some(_) => {
+                return Err(TelegramError::Validation(
+                    "Target user_id is not a bot account".to_string(),
+                ));
+            }
+            None => {
+                return Err(TelegramError::NotFound(
+                    "Target bot user not found".to_string(),
+                ));
+            }
         }
-        let is_admin = self.db.get_user(UserId(user_id)).ok().flatten().is_some_and(|u| u.is_support);
+        let is_admin = self
+            .db
+            .get_user(UserId(user_id))
+            .ok()
+            .flatten()
+            .is_some_and(|u| u.is_support);
         let bot_rec = self.db.get_bot_by_user_id(bot_id as i64).ok().flatten();
         let owns_bot = is_admin
-            || bot_rec.as_ref().is_some_and(|b| b.owner_user_id == user_id as i64);
-        if owns_bot { return Ok(true); }
+            || bot_rec
+                .as_ref()
+                .is_some_and(|b| b.owner_user_id == user_id as i64);
+        if owns_bot {
+            return Ok(true);
+        }
         let has_human_owner = bot_rec.as_ref().is_some_and(|b| b.owner_user_id > 0);
         let is_official = bot_id == 777_000
             || bot_id == crate::db::miniapp_store::BOTFATHER_USER_ID
@@ -168,42 +205,71 @@ impl ComputerControlService {
     }
 
     pub fn set_agent_exec_token(&self, token: Option<String>) {
-        let normalized = token.map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+        let normalized = token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
         *self.agent_exec_token.write() = normalized;
     }
 
     fn effective_agent_exec_token(&self) -> Option<Zeroizing<String>> {
         if let Some(ref configured) = *self.agent_exec_token.read() {
-            if !configured.trim().is_empty() { return Some(Zeroizing::new(configured.clone())); }
+            if !configured.trim().is_empty() {
+                return Some(Zeroizing::new(configured.clone()));
+            }
         }
-        std::env::var(AGENT_EXEC_TOKEN_ENV).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+        std::env::var(AGENT_EXEC_TOKEN_ENV)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
             .map(Zeroizing::new)
     }
 
-    pub fn master_key_bytes(&self) -> &[u8] { &self.master_key }
+    pub fn master_key_bytes(&self) -> &[u8] {
+        &self.master_key
+    }
 
     pub fn pending_approvals_for_device(
         &self,
         owner_user_id: u64,
         device_id: Option<&str>,
     ) -> Vec<PendingComputerCommandDto> {
-        let Some(dev) = device_id.map(str::trim).filter(|s| !s.is_empty()) else { return Vec::new(); };
-        let mut items: Vec<PendingComputerCommandDto> = self.pending_commands.lock().values().filter(|entry| {
+        let Some(dev) = device_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Vec::new();
+        };
+        let mut items: Vec<PendingComputerCommandDto> = self
+            .pending_commands
+            .lock()
+            .values()
+            .filter(|entry| {
                 entry.owner_user_id == owner_user_id
                     && entry.dto.target_device_id == dev
                     && entry.dto.requires_user_approval
                     && !entry.dto.approved
-            }).map(|entry| entry.dto.clone()).collect();
+            })
+            .map(|entry| entry.dto.clone())
+            .collect();
         items.sort_by_key(|d| d.created_at_ms);
         items
     }
 
-    pub fn poll_commands_for_device(&self, owner_user_id: u64, device_id: &str) -> Vec<PendingComputerCommandDto> {
+    pub fn poll_commands_for_device(
+        &self,
+        owner_user_id: u64,
+        device_id: &str,
+    ) -> Vec<PendingComputerCommandDto> {
         let trimmed = device_id.trim();
-        if trimmed.is_empty() { return Vec::new(); }
-        let mut items: Vec<PendingComputerCommandDto> = self.pending_commands.lock().values()
-            .filter(|entry| entry.owner_user_id == owner_user_id && entry.dto.target_device_id == trimmed)
-            .map(|entry| entry.dto.clone()).collect();
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+        let mut items: Vec<PendingComputerCommandDto> = self
+            .pending_commands
+            .lock()
+            .values()
+            .filter(|entry| {
+                entry.owner_user_id == owner_user_id && entry.dto.target_device_id == trimmed
+            })
+            .map(|entry| entry.dto.clone())
+            .collect();
         items.sort_by_key(|d| d.created_at_ms);
         items
     }
@@ -288,14 +354,20 @@ impl ComputerControlService {
                     ));
                 }
             } else if !self.waiters.lock().contains_key(command_id) {
-                return Err(TelegramError::NotFound(format!("Pending command `{command_id}` not found")));
+                return Err(TelegramError::NotFound(format!(
+                    "Pending command `{command_id}` not found"
+                )));
             }
             guard.remove(command_id)
         };
 
-        if result.command_id.is_empty() { result.command_id = command_id.to_string(); }
+        if result.command_id.is_empty() {
+            result.command_id = command_id.to_string();
+        }
         if result.node_id.is_empty() {
-            if let Some(ref entry) = removed_entry { result.node_id = entry.dto.node_id.clone(); }
+            if let Some(ref entry) = removed_entry {
+                result.node_id = entry.dto.node_id.clone();
+            }
         }
 
         if !result.node_id.is_empty() {
@@ -320,7 +392,9 @@ impl ComputerControlService {
             );
         }
 
-        if let Some(tx) = self.waiters.lock().remove(command_id) { let _ = tx.send(result); }
+        if let Some(tx) = self.waiters.lock().remove(command_id) {
+            let _ = tx.send(result);
+        }
         Ok(())
     }
 
@@ -330,10 +404,21 @@ impl ComputerControlService {
         let mut removed = Vec::new();
         {
             let mut guard = self.pending_commands.lock();
-            let matching_ids: Vec<String> = guard.iter().filter_map(|(cid, entry)| {
-                    if entry.owner_user_id == owner_user_id { Some(cid.clone()) } else { None }
-                }).collect();
-            for cid in matching_ids { if let Some(entry) = guard.remove(&cid) { removed.push((cid, entry.dto)); } }
+            let matching_ids: Vec<String> = guard
+                .iter()
+                .filter_map(|(cid, entry)| {
+                    if entry.owner_user_id == owner_user_id {
+                        Some(cid.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for cid in matching_ids {
+                if let Some(entry) = guard.remove(&cid) {
+                    removed.push((cid, entry.dto));
+                }
+            }
         }
         let count = removed.len();
         let now_ms = chrono::Utc::now().timestamp_millis();
@@ -366,15 +451,23 @@ impl ComputerControlService {
         count
     }
 
-    pub async fn verify_cloud_request(&self, owner_user_id: u64, req: &UpsertCloudComputerRequest) -> CoreResult<()> {
+    pub async fn verify_cloud_request(
+        &self,
+        owner_user_id: u64,
+        req: &UpsertCloudComputerRequest,
+    ) -> CoreResult<()> {
         let secret = match req.secret.as_deref() {
             Some(s) if !s.is_empty() => Zeroizing::new(s.to_string()),
             _ => {
                 if let Some(ref existing_id) = req.node_id {
                     let now_ms = chrono::Utc::now().timestamp_millis();
-                    let rec = self.db.get_computer_node_with_secret(owner_user_id, existing_id, None, now_ms)?
+                    let rec = self
+                        .db
+                        .get_computer_node_with_secret(owner_user_id, existing_id, None, now_ms)?
                         .ok_or_else(|| {
-                            TelegramError::NotFound(format!("Cloud computer `{existing_id}` not found"))
+                            TelegramError::NotFound(format!(
+                                "Cloud computer `{existing_id}` not found"
+                            ))
                         })?;
                     let ct = rec.encrypted_secret.as_deref().ok_or_else(|| {
                         TelegramError::Validation("Missing cloud credential".to_string())
@@ -392,15 +485,26 @@ impl ComputerControlService {
         };
 
         let host_trimmed = req.host.trim();
-        let agent_url = req.agent_endpoint_url.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        let agent_url = req
+            .agent_endpoint_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(ToString::to_string);
         let temp_dto = ComputerNodeDto {
-            node_id: req.node_id.clone().unwrap_or_else(|| "cloud:verify".to_string()),
+            node_id: req
+                .node_id
+                .clone()
+                .unwrap_or_else(|| "cloud:verify".to_string()),
             owner_user_id,
             kind: ComputerNodeKind::CloudServer,
             display_name: req.display_name.clone(),
             ip_address: host_trimmed.to_string(),
-            host: if host_trimmed.is_empty() { None } else { Some(host_trimmed.to_string()) },
+            host: if host_trimmed.is_empty() {
+                None
+            } else {
+                Some(host_trimmed.to_string())
+            },
             ssh_port: Some(if req.port == 0 { 22 } else { req.port }),
             ssh_username: Some(if req.username.trim().is_empty() {
                 "root".to_string()
@@ -410,7 +514,8 @@ impl ComputerControlService {
             auth_method: Some(req.auth_method),
             agent_endpoint_url: agent_url,
             workdir: req.workdir.clone(),
-            has_saved_credential: true,..Default::default()
+            has_saved_credential: true,
+            ..Default::default()
         };
 
         let secret_for_redaction = secret.clone();
@@ -420,7 +525,8 @@ impl ComputerControlService {
             Some(secret),
             "verify-conn",
             &RemoteComputerOp::TestConnection,
-        ).await;
+        )
+        .await;
         if res.ok {
             Ok(())
         } else {
@@ -444,7 +550,8 @@ impl ComputerControlService {
         req: RemoteComputerCommandRequest,
         header_device_id: Option<&str>,
     ) -> CoreResult<RemoteComputerCommandResult> {
-        self.execute_remote_command_inner(owner_user_id, req, header_device_id, false).await
+        self.execute_remote_command_inner(owner_user_id, req, header_device_id, false)
+            .await
     }
 
     /// Executes a remote computer command already authorized via an Official MCP OAuth 2.1 token
@@ -457,7 +564,8 @@ impl ComputerControlService {
         req: RemoteComputerCommandRequest,
         header_device_id: Option<&str>,
     ) -> CoreResult<RemoteComputerCommandResult> {
-        self.execute_remote_command_inner(owner_user_id, req, header_device_id, true).await
+        self.execute_remote_command_inner(owner_user_id, req, header_device_id, true)
+            .await
     }
 
     async fn execute_remote_command_inner(
@@ -468,8 +576,13 @@ impl ComputerControlService {
         preauthorized_by_oauth: bool,
     ) -> CoreResult<RemoteComputerCommandResult> {
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let caller_device_id = req.caller_device_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
-            .or_else(|| { header_device_id.map(str::trim).filter(|s| !s.is_empty()) }).map(ToString::to_string);
+        let caller_device_id = req
+            .caller_device_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| header_device_id.map(str::trim).filter(|s| !s.is_empty()))
+            .map(ToString::to_string);
         let caller_label = if req.caller_label.trim().is_empty() {
             if let Some(bid) = req.caller_bot_id {
                 format!("Bot {bid}")
@@ -482,9 +595,17 @@ impl ComputerControlService {
             req.caller_label.trim().to_string()
         };
 
-        let mut node_rec = self.db
-            .get_computer_node_with_secret(owner_user_id, req.node_id.trim(), caller_device_id.as_deref(), now_ms)?
-            .ok_or_else(|| { TelegramError::NotFound(format!("Computer node `{}` not found", req.node_id)) })?;
+        let mut node_rec = self
+            .db
+            .get_computer_node_with_secret(
+                owner_user_id,
+                req.node_id.trim(),
+                caller_device_id.as_deref(),
+                now_ms,
+            )?
+            .ok_or_else(|| {
+                TelegramError::NotFound(format!("Computer node `{}` not found", req.node_id))
+            })?;
         self.apply_derp_online_override(owner_user_id, &mut node_rec.dto);
 
         let command_id = format!("cmd:{}", uuid::Uuid::new_v4());
@@ -507,7 +628,10 @@ impl ComputerControlService {
         }
 
         let bot_profile = if let Some(bid) = req.caller_bot_id {
-            Some(self.db.get_bot_computer_profile_or_default(owner_user_id, bid)?)
+            Some(
+                self.db
+                    .get_bot_computer_profile_or_default(owner_user_id, bid)?,
+            )
         } else {
             None
         };
@@ -629,14 +753,22 @@ impl ComputerControlService {
                     self.waiters.lock().insert(command_id.clone(), tx);
                     self.pending_commands.lock().insert(
                         command_id.clone(),
-                        PendingLocalCommandEntry { owner_user_id, dto: pending.clone(), },
+                        PendingLocalCommandEntry {
+                            owner_user_id,
+                            dto: pending.clone(),
+                        },
                     );
                 }
                 if let Some(tailnet) = self.tailnet_service() {
-                    let _ = tailnet.dispatch_command_to_device(owner_user_id, &target_device_id, pending);
+                    let _ = tailnet.dispatch_command_to_device(
+                        owner_user_id,
+                        &target_device_id,
+                        pending,
+                    );
                 }
 
-                match tokio::time::timeout(Duration::from_secs(LOCAL_COMMAND_TIMEOUT_SECS), rx).await
+                match tokio::time::timeout(Duration::from_secs(LOCAL_COMMAND_TIMEOUT_SECS), rx)
+                    .await
                 {
                     Ok(Ok(res)) => Ok(res),
                     _ => {
@@ -679,7 +811,8 @@ impl ComputerControlService {
                     Some(&sandbox_dir),
                     true,
                     "cloud_sandbox",
-                ).await;
+                )
+                .await;
                 let end_ms = chrono::Utc::now().timestamp_millis();
                 let _ = self.db.touch_computer_node_heartbeat_and_frame(
                     owner_user_id,
@@ -700,7 +833,10 @@ impl ComputerControlService {
                 Ok(res)
             }
             ComputerNodeKind::CloudServer => {
-                let decrypted = match (node_rec.encrypted_secret.as_deref(), node_rec.secret_nonce.as_deref(),) {
+                let decrypted = match (
+                    node_rec.encrypted_secret.as_deref(),
+                    node_rec.secret_nonce.as_deref(),
+                ) {
                     (Some(ct), Some(nonce)) => Some(decrypt_computer_secret(
                         &self.master_key,
                         owner_user_id,
@@ -715,7 +851,8 @@ impl ComputerControlService {
                     decrypted,
                     &command_id,
                     &req.operation,
-                ).await;
+                )
+                .await;
                 res.stdout = redact_cloud_secrets(&res.stdout);
                 res.stderr = redact_cloud_secrets(&res.stderr);
                 let end_ms = chrono::Utc::now().timestamp_millis();
@@ -754,7 +891,13 @@ fn evaluate_node_authorization(
             return Err("Computer execution is disabled by node run policy".to_string());
         }
         ComputerRunPolicy::AskEveryTime => !is_same_device_owner,
-        ComputerRunPolicy::AllowReadOnly => { if is_same_device_owner || op.is_read_only() { false } else { true } }
+        ComputerRunPolicy::AllowReadOnly => {
+            if is_same_device_owner || op.is_read_only() {
+                false
+            } else {
+                true
+            }
+        }
         ComputerRunPolicy::AlwaysAllowAuthorized => {
             if is_same_device_owner {
                 false
@@ -762,15 +905,18 @@ fn evaluate_node_authorization(
                 match node.kind {
                     ComputerNodeKind::LocalDevice => {
                         if caller_bot_id.is_some() {
-                            return Err("Bot is not listed in local device authorized_controllers".to_string(),);
+                            return Err("Bot is not listed in local device authorized_controllers"
+                                .to_string());
                         }
                         false
                     }
                     ComputerNodeKind::CloudServer | ComputerNodeKind::CloudSandbox => false,
                 }
             } else {
-                let authorized = node.authorized_controllers.iter().any(|entry| {
-                    match entry.kind {
+                let authorized = node
+                    .authorized_controllers
+                    .iter()
+                    .any(|entry| match entry.kind {
                         AuthorizedControllerKind::AccountAllBots => caller_bot_id.is_some(),
                         AuthorizedControllerKind::Bot => caller_bot_id.is_some_and(|bid| {
                             let id_str = bid.to_string();
@@ -785,9 +931,10 @@ fn evaluate_node_authorization(
                                         || entry.controller_id == format!("device:{did}")
                                 })
                         }
-                    }
-                });
-                if !authorized { return Err("Caller is not authorized on this computer node".to_string()); }
+                    });
+                if !authorized {
+                    return Err("Caller is not authorized on this computer node".to_string());
+                }
                 false
             }
         }
@@ -797,7 +944,9 @@ fn evaluate_node_authorization(
         if let Some(profile) = bot_profile {
             match profile.approval_mode {
                 ComputerRunPolicy::AskEveryTime => requires_approval = true,
-                ComputerRunPolicy::AllowReadOnly if !op.is_read_only() => { requires_approval = true; }
+                ComputerRunPolicy::AllowReadOnly if !op.is_read_only() => {
+                    requires_approval = true;
+                }
                 _ => {}
             }
         }
@@ -815,13 +964,20 @@ impl ComputerCloudProvider for ComputerControlService {
         Box::pin(async move {
             let now_ms = chrono::Utc::now().timestamp_millis();
             let mut nodes = self.db.list_computer_nodes(user_id, None, now_ms)?;
-            for dto in &mut nodes { self.apply_derp_online_override(user_id, dto); }
+            for dto in &mut nodes {
+                self.apply_derp_online_override(user_id, dto);
+            }
             let bound_node_id = if let Some(bid) = bot_id {
-                self.db.get_bot_computer_profile(user_id, bid)?.and_then(|p| p.bound_node_id)
+                self.db
+                    .get_bot_computer_profile(user_id, bid)?
+                    .and_then(|p| p.bound_node_id)
             } else {
                 None
             };
-            Ok(nodes.into_iter().map(|dto| dto_to_agent_summary(&dto, bot_id, bound_node_id.as_deref())).collect())
+            Ok(nodes
+                .into_iter()
+                .map(|dto| dto_to_agent_summary(&dto, bot_id, bound_node_id.as_deref()))
+                .collect())
         })
     }
 
@@ -834,20 +990,39 @@ impl ComputerCloudProvider for ComputerControlService {
         Box::pin(async move {
             let _owns_bot = self.authorize_bot_computer_for_service(user_id, bot_id)?;
             let now_ms = chrono::Utc::now().timestamp_millis();
-            let trimmed_id = node_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string);
+            let trimmed_id = node_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
             let update = UpdateBotComputerRequest {
                 bound_node_id: trimmed_id.clone(),
-                clear_bound_node: trimmed_id.is_none(),..Default::default()
+                clear_bound_node: trimmed_id.is_none(),
+                ..Default::default()
             };
-            let profile = self.db.upsert_bot_computer_profile(user_id, bot_id, &update, now_ms)?;
+            let profile = self
+                .db
+                .upsert_bot_computer_profile(user_id, bot_id, &update, now_ms)?;
             if let Some(ref target_id) = profile.bound_node_id {
-                let mut node = self.db.get_computer_node(user_id, target_id, None, now_ms)?
-                    .ok_or_else(|| { TelegramError::NotFound(format!("Computer node `{target_id}` not found")) })?;
+                let mut node = self
+                    .db
+                    .get_computer_node(user_id, target_id, None, now_ms)?
+                    .ok_or_else(|| {
+                        TelegramError::NotFound(format!("Computer node `{target_id}` not found"))
+                    })?;
                 self.apply_derp_online_override(user_id, &mut node);
-                Ok(dto_to_agent_summary(&node, Some(bot_id), profile.bound_node_id.as_deref(),))
+                Ok(dto_to_agent_summary(
+                    &node,
+                    Some(bot_id),
+                    profile.bound_node_id.as_deref(),
+                ))
             } else {
-                let sandbox = self.db.get_computer_node(user_id, DEFAULT_SANDBOX_NODE_ID, None, now_ms)?
-                    .ok_or_else(|| { TelegramError::Internal("Default cloud sandbox missing".to_string()) })?;
+                let sandbox = self
+                    .db
+                    .get_computer_node(user_id, DEFAULT_SANDBOX_NODE_ID, None, now_ms)?
+                    .ok_or_else(|| {
+                        TelegramError::Internal("Default cloud sandbox missing".to_string())
+                    })?;
                 let mut summary = dto_to_agent_summary(&sandbox, Some(bot_id), None);
                 summary.bound_to_this_bot = false;
                 Ok(summary)
@@ -874,7 +1049,10 @@ impl ComputerCloudProvider for ComputerControlService {
             }
 
             let auth_method = parse_cloud_auth_method(&cfg.auth_method).unwrap_or_else(|| {
-                if cfg.agent_endpoint_url.as_deref().is_some_and(|u| !u.trim().is_empty())
+                if cfg
+                    .agent_endpoint_url
+                    .as_deref()
+                    .is_some_and(|u| !u.trim().is_empty())
                 {
                     CloudAuthMethod::AgentHttpToken
                 } else if cfg.secret.contains("PRIVATE KEY") {
@@ -894,10 +1072,18 @@ impl ComputerCloudProvider for ComputerControlService {
                 node_id: cfg.node_id.clone(),
                 display_name: cfg.display_name,
                 host: cfg.host,
-                port: if cfg.port == 0 && auth_method != CloudAuthMethod::AgentHttpToken { 22 } else { cfg.port },
+                port: if cfg.port == 0 && auth_method != CloudAuthMethod::AgentHttpToken {
+                    22
+                } else {
+                    cfg.port
+                },
                 username: cfg.username,
                 auth_method,
-                secret: if cfg.secret.is_empty() { None } else { Some(cfg.secret) },
+                secret: if cfg.secret.is_empty() {
+                    None
+                } else {
+                    Some(cfg.secret)
+                },
                 agent_endpoint_url: cfg.agent_endpoint_url,
                 workdir: cfg.workdir,
                 bind_bot_id: if cfg.bind_to_bot { bot_id } else { None },
@@ -906,9 +1092,19 @@ impl ComputerCloudProvider for ComputerControlService {
 
             self.verify_cloud_request(user_id, &upsert_req).await?;
 
-            let saved = self.db.upsert_cloud_computer_node(user_id, &upsert_req, &self.master_key, None, now_ms)?;
+            let saved = self.db.upsert_cloud_computer_node(
+                user_id,
+                &upsert_req,
+                &self.master_key,
+                None,
+                now_ms,
+            )?;
 
-            let bound_id = if cfg.bind_to_bot && bot_id.is_some() { Some(saved.node_id.as_str()) } else { None };
+            let bound_id = if cfg.bind_to_bot && bot_id.is_some() {
+                Some(saved.node_id.as_str())
+            } else {
+                None
+            };
             Ok(dto_to_agent_summary(&saved, bot_id, bound_id))
         })
     }
@@ -926,22 +1122,41 @@ impl ComputerCloudProvider for ComputerControlService {
                 None
             };
 
-            let resolved_node_id = if let Some(explicit) = req.node_id.as_deref().map(str::trim)
+            let resolved_node_id = if let Some(explicit) = req
+                .node_id
+                .as_deref()
+                .map(str::trim)
                 .filter(|s| !s.is_empty())
-            { explicit.to_string() } else if let Some(bound) = bot_profile.as_ref()
-                .and_then(|p| p.bound_node_id.as_deref()).map(str::trim).filter(|s| !s.is_empty())
+            {
+                explicit.to_string()
+            } else if let Some(bound) = bot_profile
+                .as_ref()
+                .and_then(|p| p.bound_node_id.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
             {
                 bound.to_string()
             } else {
                 let mut nodes = self.db.list_computer_nodes(user_id, None, now_ms)?;
-                for dto in &mut nodes { self.apply_derp_online_override(user_id, dto); }
-                nodes.iter().find(|n| n.kind == ComputerNodeKind::CloudServer && n.online)
-                    .or_else(|| { nodes.iter().find(|n| n.kind == ComputerNodeKind::LocalDevice && n.online) })
-                    .map(|n| n.node_id.clone()).unwrap_or_else(|| DEFAULT_SANDBOX_NODE_ID.to_string())
+                for dto in &mut nodes {
+                    self.apply_derp_online_override(user_id, dto);
+                }
+                nodes
+                    .iter()
+                    .find(|n| n.kind == ComputerNodeKind::CloudServer && n.online)
+                    .or_else(|| {
+                        nodes
+                            .iter()
+                            .find(|n| n.kind == ComputerNodeKind::LocalDevice && n.online)
+                    })
+                    .map(|n| n.node_id.clone())
+                    .unwrap_or_else(|| DEFAULT_SANDBOX_NODE_ID.to_string())
             };
 
             let operation = agent_input_to_remote_op(&req)?;
-            let caller_label = req.caller_bot_id.map(|bid| format!("Bot {bid}"))
+            let caller_label = req
+                .caller_bot_id
+                .map(|bid| format!("Bot {bid}"))
                 .unwrap_or_else(|| format!("Fabushi User {user_id}"));
 
             let cmd_req = RemoteComputerCommandRequest {
@@ -1006,8 +1221,14 @@ fn agent_input_to_remote_op(req: &AgentComputerExecInput) -> CoreResult<RemoteCo
     let op = req.op.trim().to_ascii_lowercase();
     match op.as_str() {
         "shell_exec" | "exec" => {
-            let command = req.command.as_deref().map(str::trim).filter(|s| !s.is_empty())
-                .ok_or_else(|| { TelegramError::Validation("Missing command for shell_exec".to_string()) })?
+            let command = req
+                .command
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    TelegramError::Validation("Missing command for shell_exec".to_string())
+                })?
                 .to_string();
             Ok(RemoteComputerOp::ShellExec {
                 command,
@@ -1016,18 +1237,43 @@ fn agent_input_to_remote_op(req: &AgentComputerExecInput) -> CoreResult<RemoteCo
             })
         }
         "read_file" | "read" => {
-            let path = req.path.as_deref().map(str::trim).filter(|s| !s.is_empty())
-                .ok_or_else(|| { TelegramError::Validation("Missing path for read_file".to_string()) })?.to_string();
-            Ok(RemoteComputerOp::ReadFile { path, max_bytes: Some(MAX_READ_BYTES_CAP), })
+            let path = req
+                .path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| TelegramError::Validation("Missing path for read_file".to_string()))?
+                .to_string();
+            Ok(RemoteComputerOp::ReadFile {
+                path,
+                max_bytes: Some(MAX_READ_BYTES_CAP),
+            })
         }
         "write_file" | "write" => {
-            let path = req.path.as_deref().map(str::trim).filter(|s| !s.is_empty())
-                .ok_or_else(|| { TelegramError::Validation("Missing path for write_file".to_string()) })?.to_string();
+            let path = req
+                .path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    TelegramError::Validation("Missing path for write_file".to_string())
+                })?
+                .to_string();
             let content = req.content.clone().unwrap_or_default();
-            Ok(RemoteComputerOp::WriteFile { path, content, create_dirs: true, })
+            Ok(RemoteComputerOp::WriteFile {
+                path,
+                content,
+                create_dirs: true,
+            })
         }
         "list_dir" | "list" => {
-            let path = req.path.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(".").to_string();
+            let path = req
+                .path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(".")
+                .to_string();
             Ok(RemoteComputerOp::ListDir { path })
         }
         "capture_screen" | "screenshot" => Ok(RemoteComputerOp::CaptureScreen),
@@ -1039,7 +1285,9 @@ fn agent_input_to_remote_op(req: &AgentComputerExecInput) -> CoreResult<RemoteCo
             key: req.key.clone(),
         }),
         "test_connection" | "test" => Ok(RemoteComputerOp::TestConnection),
-        other => Err(TelegramError::Validation(format!("Unsupported remote computer operation `{other}`"))),
+        other => Err(TelegramError::Validation(format!(
+            "Unsupported remote computer operation `{other}`"
+        ))),
     }
 }
 
@@ -1050,11 +1298,16 @@ pub(crate) fn format_computer_context_block(
     profile: Option<&BotComputerProfileDto>,
     now_ms: i64,
 ) -> String {
-    let mut nodes = state.db.list_computer_nodes(user_id, None, now_ms).unwrap_or_default();
+    let mut nodes = state
+        .db
+        .list_computer_nodes(user_id, None, now_ms)
+        .unwrap_or_default();
     for dto in &mut nodes {
         if dto.kind == ComputerNodeKind::LocalDevice && !dto.online {
             if let Some(ref did) = dto.device_id {
-                if state.tailnet.is_device_derp_connected(user_id, did) { dto.online = true; }
+                if state.tailnet.is_device_derp_connected(user_id, did) {
+                    dto.online = true;
+                }
             }
         }
     }
@@ -1074,11 +1327,23 @@ pub(crate) fn format_computer_context_block(
     }
     lines.push(format!("- Controllable computers ({}):", nodes.len()));
     for n in &nodes {
-        let host_label = n.agent_endpoint_url.as_deref().or(n.host.as_deref()).filter(|s| !s.is_empty())
-            .unwrap_or(if n.ip_address.is_empty() { "local" } else { n.ip_address.as_str() });
+        let host_label = n
+            .agent_endpoint_url
+            .as_deref()
+            .or(n.host.as_deref())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(if n.ip_address.is_empty() {
+                "local"
+            } else {
+                n.ip_address.as_str()
+            });
         let bound_tag = if bound_node_id == Some(n.node_id.as_str())
             || bot_id.is_some_and(|bid| n.bound_bot_ids.contains(&bid))
-        { " [BOUND]" } else { "" };
+        {
+            " [BOUND]"
+        } else {
+            ""
+        };
         lines.push(format!(
             "  * {} | {} | kind={} | tier={} | online={} | policy={} | host={}{}",
             n.node_id,
@@ -1112,14 +1377,35 @@ pub(crate) fn enrich_bot_turn_prompt_and_model(
     fallback_model: Option<String>,
 ) -> (Option<String>, Option<String>) {
     let now_ms = chrono::Utc::now().timestamp_millis();
-    let profile = bot_id.and_then(|bid| { state.db.get_bot_computer_profile_or_default(user_id, bid).ok() });
+    let profile = bot_id.and_then(|bid| {
+        state
+            .db
+            .get_bot_computer_profile_or_default(user_id, bid)
+            .ok()
+    });
     let effective_base = match base_system_prompt {
         Some(sp) if !sp.trim().is_empty() => Some(sp),
-        _ => profile.as_ref().map(|p| p.persona_prompt.trim()).filter(|s| !s.is_empty()).map(ToString::to_string),
+        _ => profile
+            .as_ref()
+            .map(|p| p.persona_prompt.trim())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
     };
-    let effective_model = explicit_model.map(|m| m.trim().to_string()).filter(|m| !m.is_empty()).or_else(|| {
-            profile.as_ref().map(|p| p.preferred_model.trim()).filter(|m| !m.is_empty()).map(ToString::to_string)
-        }).or_else(|| { fallback_model.map(|m| m.trim().to_string()).filter(|m| !m.is_empty()) });
+    let effective_model = explicit_model
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty())
+        .or_else(|| {
+            profile
+                .as_ref()
+                .map(|p| p.preferred_model.trim())
+                .filter(|m| !m.is_empty())
+                .map(ToString::to_string)
+        })
+        .or_else(|| {
+            fallback_model
+                .map(|m| m.trim().to_string())
+                .filter(|m| !m.is_empty())
+        });
 
     let ctx_block = format_computer_context_block(state, user_id, bot_id, profile.as_ref(), now_ms);
     let merged_prompt = merge_bot_system_prompt(effective_base, Some(ctx_block));
@@ -1142,14 +1428,24 @@ pub(crate) fn merge_bot_system_prompt(
                 Some(format!("{b}\n\n{c}"))
             }
         }
-        (Some(b), None) => { let t = b.trim(); (!t.is_empty()).then(|| t.to_string()) }
-        (None, Some(c)) => { let t = c.trim(); (!t.is_empty()).then(|| t.to_string()) }
+        (Some(b), None) => {
+            let t = b.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        }
+        (None, Some(c)) => {
+            let t = c.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        }
         (None, None) => None,
     }
 }
 
 fn header_device_id(headers: &HeaderMap) -> Option<String> {
-    headers.get("x-device-id").and_then(|v| v.to_str().ok()).map(str::trim).filter(|s| !s.is_empty())
+    headers
+        .get("x-device-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(ToString::to_string)
 }
 
@@ -1187,13 +1483,17 @@ fn sandbox_root_dir(owner_user_id: u64, configured_workdir: Option<&str>) -> Pat
 
 fn resolve_contained_path(base: &StdPath, raw_path: &str) -> CoreResult<PathBuf> {
     let trimmed = raw_path.trim();
-    if trimmed.is_empty() || trimmed == "." { return Ok(base.to_path_buf()); }
+    if trimmed.is_empty() || trimmed == "." {
+        return Ok(base.to_path_buf());
+    }
     let candidate = StdPath::new(trimmed);
     let mut normalized = PathBuf::new();
 
     if candidate.is_absolute() {
         let stripped = candidate.strip_prefix(base).map_err(|_| {
-            TelegramError::PermissionDenied(format!("Sandbox path escapes root directory: `{trimmed}`"))
+            TelegramError::PermissionDenied(format!(
+                "Sandbox path escapes root directory: `{trimmed}`"
+            ))
         })?;
         for comp in stripped.components() {
             match comp {
@@ -1230,13 +1530,22 @@ fn resolve_contained_path(base: &StdPath, raw_path: &str) -> CoreResult<PathBuf>
     Ok(base.join(normalized))
 }
 
-fn canonicalize_under_sandbox_for_existing(base_canon: &StdPath, target: &StdPath) -> CoreResult<()> {
+fn canonicalize_under_sandbox_for_existing(
+    base_canon: &StdPath,
+    target: &StdPath,
+) -> CoreResult<()> {
     let mut probe = target.to_path_buf();
-    while !probe.exists() { if !probe.pop() { break; } }
+    while !probe.exists() {
+        if !probe.pop() {
+            break;
+        }
+    }
     if probe.exists() {
         let canon = std::fs::canonicalize(&probe)?;
         if !canon.starts_with(base_canon) {
-            return Err(TelegramError::PermissionDenied("Symlink escape out of sandbox blocked".to_string(),));
+            return Err(TelegramError::PermissionDenied(
+                "Symlink escape out of sandbox blocked".to_string(),
+            ));
         }
     }
     Ok(())
@@ -1256,7 +1565,10 @@ fn crc32_ieee(data: &[u8]) -> u32 {
     let mut crc: u32 = 0xFFFF_FFFF;
     for &b in data {
         crc ^= b as u32;
-        for _ in 0..8 { let mask = (crc & 1).wrapping_neg(); crc = (crc >> 1) ^ (0xEDB8_8320 & mask); }
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
     }
     !crc
 }
@@ -1264,7 +1576,10 @@ fn crc32_ieee(data: &[u8]) -> u32 {
 fn adler32(data: &[u8]) -> u32 {
     let mut a: u32 = 1;
     let mut b: u32 = 0;
-    for &byte in data { a = (a + byte as u32) % 65521; b = (b + a) % 65521; }
+    for &byte in data {
+        a = (a + byte as u32) % 65521;
+        b = (b + a) % 65521;
+    }
     (b << 16) | a
 }
 
@@ -1365,7 +1680,11 @@ async fn execute_local_fs_and_shell_op(
             Ok(resolved)
         } else if let Some(base) = base_canon.as_deref() {
             let p = StdPath::new(raw.trim());
-            if p.is_absolute() { Ok(p.to_path_buf()) } else { Ok(base.join(p)) }
+            if p.is_absolute() {
+                Ok(p.to_path_buf())
+            } else {
+                Ok(base.join(p))
+            }
         } else {
             Ok(PathBuf::from(raw.trim()))
         }
@@ -1877,7 +2196,11 @@ async fn execute_local_fs_and_shell_op(
 }
 
 fn resolve_agent_exec_url(node: &ComputerNodeDto) -> CoreResult<String> {
-    if let Some(raw) = node.agent_endpoint_url.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    if let Some(raw) = node
+        .agent_endpoint_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
     {
         if !(raw.starts_with("http://") || raw.starts_with("https://")) {
             return Err(TelegramError::Validation(format!(
@@ -1891,21 +2214,35 @@ fn resolve_agent_exec_url(node: &ComputerNodeDto) -> CoreResult<String> {
         return Ok(format!("{trimmed}/api/v1/computer-agent/exec"));
     }
 
-    let host = node.host.as_deref().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| {
-            TelegramError::Validation("Cloud agent node requires agent_endpoint_url or host".to_string(),)
+    let host = node
+        .host
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            TelegramError::Validation(
+                "Cloud agent node requires agent_endpoint_url or host".to_string(),
+            )
         })?;
     let port = node.ssh_port.unwrap_or(8080);
     Ok(format!("http://{host}:{port}/api/v1/computer-agent/exec"))
 }
 
-fn shell_quote_posix(s: &str) -> String { let escaped = s.replace('\'', "'\"'\"'"); format!("'{escaped}'") }
+fn shell_quote_posix(s: &str) -> String {
+    let escaped = s.replace('\'', "'\"'\"'");
+    format!("'{escaped}'")
+}
 
 fn validate_ssh_token(field_name: &str, value: &str) -> CoreResult<String> {
     let trimmed = value.trim();
     if trimmed.is_empty()
         || trimmed.starts_with('-')
         || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
-    { return Err(TelegramError::Validation(format!("Invalid SSH {field_name}: `{trimmed}`"))); }
+    {
+        return Err(TelegramError::Validation(format!(
+            "Invalid SSH {field_name}: `{trimmed}`"
+        )));
+    }
     Ok(trimmed.to_string())
 }
 
@@ -1922,10 +2259,21 @@ fn build_remote_posix_script(op: &RemoteComputerOp, workdir: Option<&str>) -> St
     };
 
     match op {
-        RemoteComputerOp::TestConnection => { "printf 'gpui-cloud-ok:%s\\n' \"$(uname -srm)\"".to_string() }
+        RemoteComputerOp::TestConnection => {
+            "printf 'gpui-cloud-ok:%s\\n' \"$(uname -srm)\"".to_string()
+        }
         RemoteComputerOp::ShellExec { command, cwd, .. } => {
-            let effective_cwd = cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string)
-                .or_else(|| { workdir.map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string) });
+            let effective_cwd = cwd
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| {
+                    workdir
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                });
             if let Some(dir) = effective_cwd {
                 format!("cd {} && {}", shell_quote_posix(&dir), command)
             } else {
@@ -1933,7 +2281,9 @@ fn build_remote_posix_script(op: &RemoteComputerOp, workdir: Option<&str>) -> St
             }
         }
         RemoteComputerOp::ReadFile { path, max_bytes } => {
-            let cap = max_bytes.unwrap_or(MAX_READ_BYTES_DEFAULT).clamp(1, MAX_READ_BYTES_CAP);
+            let cap = max_bytes
+                .unwrap_or(MAX_READ_BYTES_DEFAULT)
+                .clamp(1, MAX_READ_BYTES_CAP);
             let target = shell_quote_posix(&join_with_workdir(path));
             format!("head -c {cap} {target}")
         }
@@ -1945,25 +2295,36 @@ fn build_remote_posix_script(op: &RemoteComputerOp, workdir: Option<&str>) -> St
             let full = join_with_workdir(path);
             let target = shell_quote_posix(&full);
             let b64 = base64::engine::general_purpose::STANDARD.encode(content.as_bytes());
-            let dir_part = if *create_dirs { format!("mkdir -p \"$(dirname {target})\" && ") } else { String::new() };
-            format!("{dir_part}printf '%s' '{}' | (base64 -d 2>/dev/null || base64 -D) > {target}", b64)
+            let dir_part = if *create_dirs {
+                format!("mkdir -p \"$(dirname {target})\" && ")
+            } else {
+                String::new()
+            };
+            format!(
+                "{dir_part}printf '%s' '{}' | (base64 -d 2>/dev/null || base64 -D) > {target}",
+                b64
+            )
         }
         RemoteComputerOp::ListDir { path } => {
             let target = shell_quote_posix(&join_with_workdir(path));
             format!("ls -1A {target}")
         }
         RemoteComputerOp::CaptureScreen => {
-            "echo 'capture_screen is unsupported without a remote graphical agent' >&2; exit 1".to_string()
+            "echo 'capture_screen is unsupported without a remote graphical agent' >&2; exit 1"
+                .to_string()
         }
         RemoteComputerOp::GuiInput { action, .. } => {
             format!(
                 "echo {} >&2; exit 1",
-                shell_quote_posix(&format!("gui_input `{action}` requires an HTTP desktop/agent endpoint"))
+                shell_quote_posix(&format!(
+                    "gui_input `{action}` requires an HTTP desktop/agent endpoint"
+                ))
             )
         }
         RemoteComputerOp::TerminalOp {
             op: term_op,
-            command,..
+            command,
+            ..
         } if term_op == "exec" => {
             let cmd_str = command.as_deref().unwrap_or("");
             if let Some(wd) = workdir.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1975,7 +2336,10 @@ fn build_remote_posix_script(op: &RemoteComputerOp, workdir: Option<&str>) -> St
         other => {
             format!(
                 "echo {} >&2; exit 1",
-                shell_quote_posix(&format!("Operation `{}` requires an interactive Fabushi host", op_summary(other)))
+                shell_quote_posix(&format!(
+                    "Operation `{}` requires an interactive Fabushi host",
+                    op_summary(other)
+                ))
             )
         }
     }
@@ -1988,16 +2352,23 @@ enum BoundedCmdError {
 
 #[cfg(unix)]
 fn kill_process_group_unix(pid: u32) {
-    unsafe extern "C" { fn kill(pid: i32, sig: i32) -> i32; }
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
     if let Ok(pgid) = i32::try_from(pid) {
         if pgid > 1 {
             // SIGKILL (9) to entire child process group (`-pgid`) so grandchildren cannot outlive timeout.
-            unsafe { let _ = kill(-pgid, 9); }
+            unsafe {
+                let _ = kill(-pgid, 9);
+            }
         }
     }
 }
 
-async fn read_pipe_bounded<R: tokio::io::AsyncRead + Unpin>(mut reader: R, max_bytes: usize) -> Vec<u8> {
+async fn read_pipe_bounded<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    max_bytes: usize,
+) -> Vec<u8> {
     let mut out = Vec::with_capacity(max_bytes.min(8192));
     let mut chunk = [0u8; 4096];
     let limit = max_bytes.saturating_add(1);
@@ -2005,7 +2376,10 @@ async fn read_pipe_bounded<R: tokio::io::AsyncRead + Unpin>(mut reader: R, max_b
         match reader.read(&mut chunk).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
-                if out.len() < limit { let take = (limit - out.len()).min(n); out.extend_from_slice(&chunk[..take]); }
+                if out.len() < limit {
+                    let take = (limit - out.len()).min(n);
+                    out.extend_from_slice(&chunk[..take]);
+                }
             }
         }
     }
@@ -2024,15 +2398,37 @@ async fn run_command_bounded(
     if strip_server_env {
         cmd.env_clear();
         const SAFE_ENV_KEYS: &[&str] = &[
-            "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TMPDIR",
-            "TEMP", "TMP", "SYSTEMROOT", "WINDIR", "COMSPEC",
+            "PATH",
+            "HOME",
+            "USER",
+            "LOGNAME",
+            "LANG",
+            "LC_ALL",
+            "LC_CTYPE",
+            "TERM",
+            "TMPDIR",
+            "TEMP",
+            "TMP",
+            "SYSTEMROOT",
+            "WINDIR",
+            "COMSPEC",
         ];
-        for key in SAFE_ENV_KEYS { if let Ok(val) = std::env::var(key) { cmd.env(key, val); } }
-        if std::env::var_os("PATH").is_none() { cmd.env("PATH", "/usr/local/bin:/usr/bin:/bin"); }
+        for key in SAFE_ENV_KEYS {
+            if let Ok(val) = std::env::var(key) {
+                cmd.env(key, val);
+            }
+        }
+        if std::env::var_os("PATH").is_none() {
+            cmd.env("PATH", "/usr/local/bin:/usr/bin:/bin");
+        }
     }
     #[cfg(unix)]
-    { cmd.process_group(0); }
-    cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).kill_on_drop(true);
+    {
+        cmd.process_group(0);
+    }
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
 
     let mut child = cmd.spawn().map_err(BoundedCmdError::Spawn)?;
     let child_pid = child.id();
@@ -2041,10 +2437,16 @@ async fn run_command_bounded(
 
     let wait_fut = async {
         let out_fut = async {
-            match stdout_pipe { Some(r) => read_pipe_bounded(r, max_bytes).await, None => Vec::new(), }
+            match stdout_pipe {
+                Some(r) => read_pipe_bounded(r, max_bytes).await,
+                None => Vec::new(),
+            }
         };
         let err_fut = async {
-            match stderr_pipe { Some(r) => read_pipe_bounded(r, max_bytes).await, None => Vec::new(), }
+            match stderr_pipe {
+                Some(r) => read_pipe_bounded(r, max_bytes).await,
+                None => Vec::new(),
+            }
         };
         let (stdout_buf, stderr_buf, status_res) = tokio::join!(out_fut, err_fut, child.wait());
         let status = status_res.map_err(BoundedCmdError::Spawn)?;
@@ -2055,7 +2457,9 @@ async fn run_command_bounded(
         Ok(res) => res,
         Err(_) => {
             #[cfg(unix)]
-            if let Some(pid) = child_pid { kill_process_group_unix(pid); }
+            if let Some(pid) = child_pid {
+                kill_process_group_unix(pid);
+            }
             let _ = child.kill().await;
             let _ = child.wait().await;
             Err(BoundedCmdError::TimedOut)
@@ -2068,15 +2472,25 @@ fn resolve_managed_ssh_known_hosts_path() -> PathBuf {
         let trimmed = explicit.trim();
         if !trimmed.is_empty() {
             let p = PathBuf::from(trimmed);
-            if let Some(parent) = p.parent() { let _ = std::fs::create_dir_all(parent); }
+            if let Some(parent) = p.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
             return p;
         }
     }
-    let base = std::env::var("FABUSHI_HOME").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
-        .map(PathBuf::from).or_else(|| {
-            std::env::var("HOME").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    let base = std::env::var("FABUSHI_HOME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
                 .map(|h| PathBuf::from(h).join(".fabushi"))
-        }).unwrap_or_else(|| std::env::temp_dir().join("fabushi_ssh"));
+        })
+        .unwrap_or_else(|| std::env::temp_dir().join("fabushi_ssh"));
     let _ = std::fs::create_dir_all(&base);
     base.join("ssh_known_hosts")
 }
@@ -2093,7 +2507,10 @@ async fn execute_cloud_operation_with_secret(
     let executed_by = format!(
         "{}:{}",
         method.as_str(),
-        node.host.as_deref().or(node.agent_endpoint_url.as_deref()).unwrap_or(&node.node_id)
+        node.host
+            .as_deref()
+            .or(node.agent_endpoint_url.as_deref())
+            .unwrap_or(&node.node_id)
     );
 
     if method == CloudAuthMethod::AgentHttpToken {
@@ -2177,19 +2594,35 @@ async fn execute_cloud_operation_with_secret(
             "operation": op,
         });
 
-        match http_client.post(&url).bearer_auth(token.as_str().trim()).json(&body).send().await
+        match http_client
+            .post(&url)
+            .bearer_auth(token.as_str().trim())
+            .json(&body)
+            .send()
+            .await
         {
             Ok(resp) => {
                 let status = resp.status();
                 let text = crate::security::ssrf::read_response_bytes_bounded(
                     resp,
                     MAX_OUTPUT_BYTES.saturating_mul(2),
-                ).await.map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+                )
+                .await
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .unwrap_or_default();
                 if status.is_success() {
-                    if let Ok(mut parsed) = serde_json::from_str::<RemoteComputerCommandResult>(&text) {
-                        if parsed.command_id.is_empty() { parsed.command_id = command_id.to_string(); }
-                        if parsed.node_id.is_empty() { parsed.node_id = node.node_id.clone(); }
-                        if parsed.executed_by.is_empty() { parsed.executed_by = executed_by; }
+                    if let Ok(mut parsed) =
+                        serde_json::from_str::<RemoteComputerCommandResult>(&text)
+                    {
+                        if parsed.command_id.is_empty() {
+                            parsed.command_id = command_id.to_string();
+                        }
+                        if parsed.node_id.is_empty() {
+                            parsed.node_id = node.node_id.clone();
+                        }
+                        if parsed.executed_by.is_empty() {
+                            parsed.executed_by = executed_by;
+                        }
                         return parsed;
                     }
                     return RemoteComputerCommandResult {
@@ -2253,23 +2686,24 @@ async fn execute_cloud_operation_with_secret(
                 };
             }
         };
-        let username = match validate_ssh_token("username", node.ssh_username.as_deref().unwrap_or("root"),) {
-            Ok(u) => u,
-            Err(e) => {
-                return RemoteComputerCommandResult {
-                    command_id: command_id.to_string(),
-                    node_id: node.node_id.clone(),
-                    ok: false,
-                    exit_code: 400,
-                    stdout: String::new(),
-                    stderr: e.to_string(),
-                    entries: Vec::new(),
-                    frame_data_url: None,
-                    executed_by,
-                    duration_ms: started.elapsed().as_millis() as u64,
-                };
-            }
-        };
+        let username =
+            match validate_ssh_token("username", node.ssh_username.as_deref().unwrap_or("root")) {
+                Ok(u) => u,
+                Err(e) => {
+                    return RemoteComputerCommandResult {
+                        command_id: command_id.to_string(),
+                        node_id: node.node_id.clone(),
+                        ok: false,
+                        exit_code: 400,
+                        stdout: String::new(),
+                        stderr: e.to_string(),
+                        entries: Vec::new(),
+                        frame_data_url: None,
+                        executed_by,
+                        duration_ms: started.elapsed().as_millis() as u64,
+                    };
+                }
+            };
         let port = node.ssh_port.unwrap_or(22);
         let Some(secret_val) = secret.filter(|s| !s.is_empty()) else {
             return RemoteComputerCommandResult {
@@ -2306,14 +2740,22 @@ async fn execute_cloud_operation_with_secret(
 
         let known_hosts_path = resolve_managed_ssh_known_hosts_path();
         let mut cmd = Command::new("ssh");
-        cmd.arg("-o").arg("ConnectTimeout=10").arg("-o").arg("StrictHostKeyChecking=accept-new").arg("-o")
-            .arg(format!("UserKnownHostsFile={}", known_hosts_path.display())).arg("-p").arg(port.to_string());
+        cmd.arg("-o")
+            .arg("ConnectTimeout=10")
+            .arg("-o")
+            .arg("StrictHostKeyChecking=accept-new")
+            .arg("-o")
+            .arg(format!("UserKnownHostsFile={}", known_hosts_path.display()))
+            .arg("-p")
+            .arg(port.to_string());
 
         match method {
             CloudAuthMethod::SshPrivateKey => {
                 let key_path = temp_guard.path().join("id_key");
                 let mut key_contents = secret_val.as_str().trim_end_matches('\r').to_string();
-                if !key_contents.ends_with('\n') { key_contents.push('\n'); }
+                if !key_contents.ends_with('\n') {
+                    key_contents.push('\n');
+                }
                 if let Err(e) = std::fs::write(&key_path, key_contents.as_bytes()) {
                     return RemoteComputerCommandResult {
                         command_id: command_id.to_string(),
@@ -2331,9 +2773,15 @@ async fn execute_cloud_operation_with_secret(
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600),);
+                    let _ =
+                        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
                 }
-                cmd.arg("-i").arg(&key_path).arg("-o").arg("IdentitiesOnly=yes").arg("-o").arg("BatchMode=yes");
+                cmd.arg("-i")
+                    .arg(&key_path)
+                    .arg("-o")
+                    .arg("IdentitiesOnly=yes")
+                    .arg("-o")
+                    .arg("BatchMode=yes");
             }
             CloudAuthMethod::SshPassword => {
                 let askpass_path = temp_guard.path().join("askpass.sh");
@@ -2355,9 +2803,16 @@ async fn execute_cloud_operation_with_secret(
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(&askpass_path, std::fs::Permissions::from_mode(0o700),);
+                    let _ = std::fs::set_permissions(
+                        &askpass_path,
+                        std::fs::Permissions::from_mode(0o700),
+                    );
                 }
-                cmd.arg("-o").arg("BatchMode=no").arg("-o").arg("PubkeyAuthentication=no").arg("-o")
+                cmd.arg("-o")
+                    .arg("BatchMode=no")
+                    .arg("-o")
+                    .arg("PubkeyAuthentication=no")
+                    .arg("-o")
                     .arg("PreferredAuthentications=password,keyboard-interactive");
                 cmd.env("SSH_ASKPASS", &askpass_path);
                 cmd.env("SSH_ASKPASS_REQUIRE", "force");
@@ -2370,10 +2825,13 @@ async fn execute_cloud_operation_with_secret(
 
         let remote_script = build_remote_posix_script(op, node.workdir.as_deref());
         let remote_cmd = format!("sh -lc {}", shell_quote_posix(&remote_script));
-        cmd.arg("--").arg(format!("{username}@{host}")).arg(remote_cmd);
+        cmd.arg("--")
+            .arg(format!("{username}@{host}"))
+            .arg(remote_cmd);
 
         let timeout_ms = match op {
-            RemoteComputerOp::ShellExec { timeout_ms, .. } => timeout_ms.unwrap_or(REMOTE_EXEC_TIMEOUT_MS_DEFAULT)
+            RemoteComputerOp::ShellExec { timeout_ms, .. } => timeout_ms
+                .unwrap_or(REMOTE_EXEC_TIMEOUT_MS_DEFAULT)
                 .clamp(1_000, REMOTE_EXEC_TIMEOUT_MS_MAX),
             _ => REMOTE_EXEC_TIMEOUT_MS_DEFAULT,
         };
@@ -2383,10 +2841,18 @@ async fn execute_cloud_operation_with_secret(
 
         match result {
             Ok((status, out_bytes, err_bytes)) => {
-                let exit_code = status.code().unwrap_or(if status.success() { 0 } else { 1 });
+                let exit_code = status
+                    .code()
+                    .unwrap_or(if status.success() { 0 } else { 1 });
                 let stdout = truncate_output_utf8(&out_bytes, MAX_OUTPUT_BYTES);
-                let entries = if matches!(op, RemoteComputerOp::ListDir { .. }) && status.success() {
-                    stdout.lines().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string).collect()
+                let entries = if matches!(op, RemoteComputerOp::ListDir { .. }) && status.success()
+                {
+                    stdout
+                        .lines()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .collect()
                 } else {
                     Vec::new()
                 };
@@ -2431,7 +2897,10 @@ async fn execute_cloud_operation_with_secret(
     }
 }
 
-fn validate_target_bot_exists(state: &AppState, bot_id: u64) -> std::result::Result<UserRecord, Response> {
+fn validate_target_bot_exists(
+    state: &AppState,
+    bot_id: u64,
+) -> std::result::Result<UserRecord, Response> {
     if bot_id == 0 || i64::try_from(bot_id).is_err() {
         return Err(err_resp(
             StatusCode::BAD_REQUEST,
@@ -2441,8 +2910,16 @@ fn validate_target_bot_exists(state: &AppState, bot_id: u64) -> std::result::Res
     }
     match state.db.get_user(UserId(bot_id)) {
         Ok(Some(u)) if u.is_bot => Ok(u),
-        Ok(Some(_)) => Err(err_resp(StatusCode::BAD_REQUEST, "not_a_bot", "Target user_id is not a bot account")),
-        Ok(None) => Err(err_resp(StatusCode::NOT_FOUND, "not_found", "Target bot user not found")),
+        Ok(Some(_)) => Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            "not_a_bot",
+            "Target user_id is not a bot account",
+        )),
+        Ok(None) => Err(err_resp(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "Target bot user not found",
+        )),
         Err(e) => Err(map_telegram_err(e)),
     }
 }
@@ -2453,7 +2930,9 @@ fn authorize_bot_computer_access(
     bot_id: u64,
 ) -> std::result::Result<bool, Response> {
     let owns_bot = crate::routes::hermes::caller_owns_bot_or_admin(state, user_id, bot_id).is_ok();
-    if owns_bot { return Ok(true); }
+    if owns_bot {
+        return Ok(true);
+    }
     if crate::routes::hermes::bot_has_human_owner(state, bot_id)
         || crate::routes::hermes::is_official_bot(state, bot_id)
     {
@@ -2470,23 +2949,42 @@ fn authorize_bot_computer_access(
 // HTTP Route Handlers
 // ============================================================================
 
-pub async fn computers_list(auth: AuthBearer, headers: HeaderMap, State(state): State<Arc<AppState>>,) -> Response {
+pub async fn computers_list(
+    auth: AuthBearer,
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+) -> Response {
     let now_ms = chrono::Utc::now().timestamp_millis();
     let req_dev = header_device_id(&headers);
-    let mut computers = match state.db.list_computer_nodes(auth.user_id.0, req_dev.as_deref(), now_ms) {
-        Ok(list) => list,
-        Err(e) => return map_telegram_err(e),
-    };
+    let mut computers =
+        match state
+            .db
+            .list_computer_nodes(auth.user_id.0, req_dev.as_deref(), now_ms)
+        {
+            Ok(list) => list,
+            Err(e) => return map_telegram_err(e),
+        };
     for dto in &mut computers {
         if dto.kind == ComputerNodeKind::LocalDevice && !dto.online {
             if let Some(ref did) = dto.device_id {
-                if state.tailnet.is_device_derp_connected(auth.user_id.0, did) { dto.online = true; }
+                if state.tailnet.is_device_derp_connected(auth.user_id.0, did) {
+                    dto.online = true;
+                }
             }
         }
     }
-    let pending_approvals = state.computers.pending_approvals_for_device(auth.user_id.0, req_dev.as_deref());
+    let pending_approvals = state
+        .computers
+        .pending_approvals_for_device(auth.user_id.0, req_dev.as_deref());
 
-    (StatusCode::OK, Json(ComputerListResponse { computers, pending_approvals, })).into_response()
+    (
+        StatusCode::OK,
+        Json(ComputerListResponse {
+            computers,
+            pending_approvals,
+        }),
+    )
+        .into_response()
 }
 
 pub async fn computers_local_register(
@@ -2495,10 +2993,19 @@ pub async fn computers_local_register(
     State(state): State<Arc<AppState>>,
     Json(mut req): Json<RegisterLocalComputerRequest>,
 ) -> Response {
-    if req.device_id.trim().is_empty() { if let Some(hdr) = header_device_id(&headers) { req.device_id = hdr; } }
+    if req.device_id.trim().is_empty() {
+        if let Some(hdr) = header_device_id(&headers) {
+            req.device_id = hdr;
+        }
+    }
     let now_ms = chrono::Utc::now().timestamp_millis();
-    match state.db.upsert_local_computer_node(auth.user_id.0, &req, now_ms)
-    { Ok(dto) => (StatusCode::OK, Json(dto)).into_response(), Err(e) => map_telegram_err(e), }
+    match state
+        .db
+        .upsert_local_computer_node(auth.user_id.0, &req, now_ms)
+    {
+        Ok(dto) => (StatusCode::OK, Json(dto)).into_response(),
+        Err(e) => map_telegram_err(e),
+    }
 }
 
 pub async fn computers_local_poll(
@@ -2507,11 +3014,19 @@ pub async fn computers_local_poll(
     State(state): State<Arc<AppState>>,
 ) -> Response {
     let Some(device_id) = header_device_id(&headers) else {
-        return (StatusCode::OK, Json(Vec::<PendingComputerCommandDto>::new())).into_response();
+        return (
+            StatusCode::OK,
+            Json(Vec::<PendingComputerCommandDto>::new()),
+        )
+            .into_response();
     };
     let now_ms = chrono::Utc::now().timestamp_millis();
-    let _ = state.db.touch_local_device_heartbeat_by_device_id(auth.user_id.0, &device_id, now_ms);
-    let pending = state.computers.poll_commands_for_device(auth.user_id.0, &device_id);
+    let _ = state
+        .db
+        .touch_local_device_heartbeat_by_device_id(auth.user_id.0, &device_id, now_ms);
+    let pending = state
+        .computers
+        .poll_commands_for_device(auth.user_id.0, &device_id);
     (StatusCode::OK, Json(pending)).into_response()
 }
 
@@ -2521,11 +3036,17 @@ pub async fn computers_command_approve(
     Path(command_id): Path<String>,
     Json(body): Json<ApproveComputerCommandRequest>,
 ) -> Response {
-    match state.computers.approve_pending_command(auth.user_id.0, &command_id, body.approved)
+    match state
+        .computers
+        .approve_pending_command(auth.user_id.0, &command_id, body.approved)
     {
         Ok(dto) => {
             if body.approved {
-                let _ = state.tailnet.dispatch_command_to_device(auth.user_id.0, &dto.target_device_id, dto.clone(),);
+                let _ = state.tailnet.dispatch_command_to_device(
+                    auth.user_id.0,
+                    &dto.target_device_id,
+                    dto.clone(),
+                );
             }
             (StatusCode::OK, Json(dto)).into_response()
         }
@@ -2539,8 +3060,13 @@ pub async fn computers_command_complete(
     Path(command_id): Path<String>,
     Json(result): Json<RemoteComputerCommandResult>,
 ) -> Response {
-    match state.computers.complete_pending_command(auth.user_id.0, &command_id, result)
-    { Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))).into_response(), Err(e) => map_telegram_err(e), }
+    match state
+        .computers
+        .complete_pending_command(auth.user_id.0, &command_id, result)
+    {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))).into_response(),
+        Err(e) => map_telegram_err(e),
+    }
 }
 
 pub async fn computers_cloud_upsert(
@@ -2550,13 +3076,26 @@ pub async fn computers_cloud_upsert(
     Json(req): Json<UpsertCloudComputerRequest>,
 ) -> Response {
     if let Some(bot_id) = req.bind_bot_id {
-        if let Err(resp) = validate_target_bot_exists(&state, bot_id) { return resp; }
-        if let Err(resp) = authorize_bot_computer_access(&state, auth.user_id, bot_id) { return resp; }
+        if let Err(resp) = validate_target_bot_exists(&state, bot_id) {
+            return resp;
+        }
+        if let Err(resp) = authorize_bot_computer_access(&state, auth.user_id, bot_id) {
+            return resp;
+        }
     }
 
     if req.verify_connection {
-        if let Err(err) = state.computers.verify_cloud_request(auth.user_id.0, &req).await
-        { return err_resp(StatusCode::BAD_GATEWAY, "cloud_connection_failed", &err.to_string(),); }
+        if let Err(err) = state
+            .computers
+            .verify_cloud_request(auth.user_id.0, &req)
+            .await
+        {
+            return err_resp(
+                StatusCode::BAD_GATEWAY,
+                "cloud_connection_failed",
+                &err.to_string(),
+            );
+        }
     }
 
     let now_ms = chrono::Utc::now().timestamp_millis();
@@ -2567,7 +3106,10 @@ pub async fn computers_cloud_upsert(
         state.computers.master_key_bytes(),
         req_dev.as_deref(),
         now_ms,
-    ) { Ok(dto) => (StatusCode::OK, Json(dto)).into_response(), Err(e) => map_telegram_err(e), }
+    ) {
+        Ok(dto) => (StatusCode::OK, Json(dto)).into_response(),
+        Err(e) => map_telegram_err(e),
+    }
 }
 
 pub async fn computers_policy_patch(
@@ -2579,12 +3121,22 @@ pub async fn computers_policy_patch(
 ) -> Response {
     let now_ms = chrono::Utc::now().timestamp_millis();
     let req_dev = header_device_id(&headers);
-    match state.db.update_computer_node_policy(auth.user_id.0, &node_id, &req, req_dev.as_deref(), now_ms) {
+    match state.db.update_computer_node_policy(
+        auth.user_id.0,
+        &node_id,
+        &req,
+        req_dev.as_deref(),
+        now_ms,
+    ) {
         Ok(Some(dto)) => {
             state.tailnet.broadcast_netmap_for_user(auth.user_id.0);
             (StatusCode::OK, Json(dto)).into_response()
         }
-        Ok(None) => err_resp(StatusCode::NOT_FOUND, "not_found", "Computer node not found"),
+        Ok(None) => err_resp(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "Computer node not found",
+        ),
         Err(e) => map_telegram_err(e),
     }
 }
@@ -2595,12 +3147,19 @@ pub async fn computers_delete(
     Path(node_id): Path<String>,
 ) -> Response {
     let now_ms = chrono::Utc::now().timestamp_millis();
-    match state.db.delete_computer_node(auth.user_id.0, &node_id, now_ms) {
+    match state
+        .db
+        .delete_computer_node(auth.user_id.0, &node_id, now_ms)
+    {
         Ok(true) => {
             state.tailnet.broadcast_netmap_for_user(auth.user_id.0);
             (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
         }
-        Ok(false) => err_resp(StatusCode::NOT_FOUND, "not_found", "Computer node not found"),
+        Ok(false) => err_resp(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "Computer node not found",
+        ),
         Err(e) => map_telegram_err(e),
     }
 }
@@ -2619,7 +3178,10 @@ pub async fn computers_test(
         caller_label: format!("User {}", auth.user_id.0),
         operation: RemoteComputerOp::TestConnection,
     };
-    match state.computers.execute_remote_command(auth.user_id.0, req, hdr_dev.as_deref()).await
+    match state
+        .computers
+        .execute_remote_command(auth.user_id.0, req, hdr_dev.as_deref())
+        .await
     {
         Ok(res) => (StatusCode::OK, Json(res)).into_response(),
         Err(TelegramError::PermissionDenied(reason)) => (
@@ -2631,7 +3193,8 @@ pub async fn computers_test(
                 "exit_code": 403,
                 "stderr": reason,
             })),
-        ).into_response(),
+        )
+            .into_response(),
         Err(e) => map_telegram_err(e),
     }
 }
@@ -2643,7 +3206,10 @@ pub async fn computers_exec(
     Json(req): Json<RemoteComputerCommandRequest>,
 ) -> Response {
     let hdr_dev = header_device_id(&headers);
-    match state.computers.execute_remote_command(auth.user_id.0, req, hdr_dev.as_deref()).await
+    match state
+        .computers
+        .execute_remote_command(auth.user_id.0, req, hdr_dev.as_deref())
+        .await
     {
         Ok(res) => (StatusCode::OK, Json(res)).into_response(),
         Err(TelegramError::PermissionDenied(reason)) => (
@@ -2655,7 +3221,8 @@ pub async fn computers_exec(
                 "exit_code": 403,
                 "stderr": reason,
             })),
-        ).into_response(),
+        )
+            .into_response(),
         Err(e) => map_telegram_err(e),
     }
 }
@@ -2665,14 +3232,22 @@ pub async fn bot_computer_get(
     State(state): State<Arc<AppState>>,
     Path(bot_id): Path<u64>,
 ) -> Response {
-    let bot_user = match validate_target_bot_exists(&state, bot_id) { Ok(u) => u, Err(resp) => return resp, };
+    let bot_user = match validate_target_bot_exists(&state, bot_id) {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
     let owns_bot = match authorize_bot_computer_access(&state, auth.user_id, bot_id) {
         Ok(v) => v,
         Err(resp) => return resp,
     };
     if !owns_bot {
-        return match state.db.get_bot_computer_profile_or_default(auth.user_id.0, bot_id)
-        { Ok(profile) => (StatusCode::OK, Json(profile)).into_response(), Err(e) => map_telegram_err(e), };
+        return match state
+            .db
+            .get_bot_computer_profile_or_default(auth.user_id.0, bot_id)
+        {
+            Ok(profile) => (StatusCode::OK, Json(profile)).into_response(),
+            Err(e) => map_telegram_err(e),
+        };
     }
     match state.db.get_bot_computer_profile(auth.user_id.0, bot_id) {
         Ok(Some(mut profile)) => {
@@ -2681,23 +3256,33 @@ pub async fn bot_computer_get(
                 let (fallback_sp, fallback_model, _) =
                     load_bot_persona_config(&state, UserId(bot_id));
                 if profile.persona_prompt.trim().is_empty() {
-                    if let Some(sp) = fallback_sp { profile.persona_prompt = sp; }
+                    if let Some(sp) = fallback_sp {
+                        profile.persona_prompt = sp;
+                    }
                 }
                 if profile.preferred_model.trim().is_empty() {
-                    if let Some(m) = fallback_model { profile.preferred_model = m; }
+                    if let Some(m) = fallback_model {
+                        profile.preferred_model = m;
+                    }
                 }
             }
             (StatusCode::OK, Json(profile)).into_response()
         }
         Ok(None) => {
-            let mut profile = state.db.get_bot_computer_profile_or_default(auth.user_id.0, bot_id)
+            let mut profile = state
+                .db
+                .get_bot_computer_profile_or_default(auth.user_id.0, bot_id)
                 .unwrap_or_default();
             let (fallback_sp, fallback_model, _) = load_bot_persona_config(&state, UserId(bot_id));
-            if let Some(sp) = fallback_sp { profile.persona_prompt = sp; }
+            if let Some(sp) = fallback_sp {
+                profile.persona_prompt = sp;
+            }
             if let Some(m) = fallback_model {
                 profile.preferred_model = m;
             } else if let Ok(Some(reg)) = state.db.get_bot_by_user_id(bot_id as i64) {
-                if !reg.preferred_model.trim().is_empty() { profile.preferred_model = reg.preferred_model; }
+                if !reg.preferred_model.trim().is_empty() {
+                    profile.preferred_model = reg.preferred_model;
+                }
             }
             let _ = bot_user;
             (StatusCode::OK, Json(profile)).into_response()
@@ -2712,14 +3297,22 @@ pub async fn bot_computer_put(
     Path(bot_id): Path<u64>,
     Json(req): Json<UpdateBotComputerRequest>,
 ) -> Response {
-    let bot_user = match validate_target_bot_exists(&state, bot_id) { Ok(u) => u, Err(resp) => return resp, };
+    let bot_user = match validate_target_bot_exists(&state, bot_id) {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
     let owns_bot = match authorize_bot_computer_access(&state, auth.user_id, bot_id) {
         Ok(v) => v,
         Err(resp) => return resp,
     };
     let now_ms = chrono::Utc::now().timestamp_millis();
-    let saved = match state.db.upsert_bot_computer_profile(auth.user_id.0, bot_id, &req, now_ms)
-    { Ok(p) => p, Err(e) => return map_telegram_err(e), };
+    let saved = match state
+        .db
+        .upsert_bot_computer_profile(auth.user_id.0, bot_id, &req, now_ms)
+    {
+        Ok(p) => p,
+        Err(e) => return map_telegram_err(e),
+    };
 
     if owns_bot && (req.persona_prompt.is_some() || req.preferred_model.is_some()) {
         let (existing_persona, existing_model, existing_welcome) =
@@ -2735,14 +3328,18 @@ pub async fn bot_computer_put(
             existing_persona.as_deref()
         };
         if req.persona_prompt.is_some() {
-            let _ = state.db.sync_bot_ai_persona(bot_id, &saved.persona_prompt, now_ms);
+            let _ = state
+                .db
+                .sync_bot_ai_persona(bot_id, &saved.persona_prompt, now_ms);
         }
         let bot_key = bot_id.to_string();
         if let Ok(Some(existing_soul_raw)) =
             state.fabushi_core().store().kv_get("bot_soul", &bot_key)
         {
-            let mut soul_obj = serde_json::from_str::<serde_json::Value>(&existing_soul_raw).ok()
-                .and_then(|v| v.as_object().cloned()).unwrap_or_default();
+            let mut soul_obj = serde_json::from_str::<serde_json::Value>(&existing_soul_raw)
+                .ok()
+                .and_then(|v| v.as_object().cloned())
+                .unwrap_or_default();
             soul_obj.insert("bot_id".to_string(), json!(bot_id));
             if req.persona_prompt.is_some() {
                 soul_obj.insert("system_prompt".to_string(), json!(saved.persona_prompt));
@@ -2750,13 +3347,20 @@ pub async fn bot_computer_put(
             }
             if req.preferred_model.is_some() {
                 match model_opt {
-                    Some(m) => { soul_obj.insert("model".to_string(), json!(m)); }
-                    None => { soul_obj.remove("model"); }
+                    Some(m) => {
+                        soul_obj.insert("model".to_string(), json!(m));
+                    }
+                    None => {
+                        soul_obj.remove("model");
+                    }
                 }
             }
             soul_obj.insert("updated_at_ms".to_string(), json!(now_ms));
             if let Ok(raw) = serde_json::to_string(&serde_json::Value::Object(soul_obj)) {
-                let _ = state.fabushi_core().store().kv_set("bot_soul", &bot_key, &raw);
+                let _ = state
+                    .fabushi_core()
+                    .store()
+                    .kv_set("bot_soul", &bot_key, &raw);
             }
         }
         if req.preferred_model.is_some() {
@@ -2777,14 +3381,18 @@ pub async fn bot_computer_put(
             let _ = state.fabushi_bots.update_bot(
                 bot_id as i64,
                 gpui_telegram_agent::fabushi_bot::FabushiBotPatch {
-                    preferred_model: Some(saved.preferred_model.clone()),..Default::default()
+                    preferred_model: Some(saved.preferred_model.clone()),
+                    ..Default::default()
                 },
             );
         }
         let display_name = if !bot_user.first_name.trim().is_empty() {
             bot_user.first_name.clone()
         } else {
-            bot_user.username.clone().unwrap_or_else(|| format!("Bot {bot_id}"))
+            bot_user
+                .username
+                .clone()
+                .unwrap_or_else(|| format!("Bot {bot_id}"))
         };
         save_bot_persona_kv(
             &state,
@@ -2814,12 +3422,19 @@ pub async fn computer_agent_exec(
         );
     };
 
-    let provided_token = headers.get(axum::http::header::AUTHORIZATION).and_then(|v| v.to_str().ok())
-        .and_then(|raw| raw.strip_prefix("Bearer ")).map(str::trim).unwrap_or("");
+    let provided_token = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| raw.strip_prefix("Bearer "))
+        .map(str::trim)
+        .unwrap_or("");
 
     let matches = !provided_token.is_empty()
         && provided_token.as_bytes().len() == expected_token.as_bytes().len()
-        && provided_token.as_bytes().ct_eq(expected_token.as_bytes()).into();
+        && provided_token
+            .as_bytes()
+            .ct_eq(expected_token.as_bytes())
+            .into();
 
     if !matches {
         return err_resp(
@@ -2830,7 +3445,12 @@ pub async fn computer_agent_exec(
     }
 
     let (op, workdir, node_id, command_id) = match payload {
-        AgentExecWireRequest::Wrapped { operation, workdir, node_id, command_id, } => (
+        AgentExecWireRequest::Wrapped {
+            operation,
+            workdir,
+            node_id,
+            command_id,
+        } => (
             operation,
             workdir.filter(|s| !s.trim().is_empty()).map(PathBuf::from),
             node_id.unwrap_or_else(|| "cloud:agent".to_string()),
@@ -2851,7 +3471,8 @@ pub async fn computer_agent_exec(
         workdir.as_deref(),
         false,
         "computer_agent_http",
-    ).await;
+    )
+    .await;
 
     (StatusCode::OK, Json(res)).into_response()
 }
@@ -2861,8 +3482,8 @@ mod tests {
     use super::*;
     use crate::auth::session_manager::hash_password;
     use crate::config::ServerConfig;
-    use crate::server::{build_router_with_state, AppState};
-    use axum::body::{to_bytes, Body};
+    use crate::server::{AppState, build_router_with_state};
+    use axum::body::{Body, to_bytes};
     use axum::http::Request;
     use gpui_telegram_proto::computer_contracts::AuthorizedControllerEntry;
     use serde_json::Value;
@@ -2879,7 +3500,12 @@ mod tests {
         (state, media_guard)
     }
 
-    fn seed_user_and_token(state: &AppState, user_id: u64, is_bot: bool, device_id: &str) -> String {
+    fn seed_user_and_token(
+        state: &AppState,
+        user_id: u64,
+        is_bot: bool,
+        device_id: &str,
+    ) -> String {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let rec = UserRecord {
             user_id: UserId(user_id),
@@ -2917,17 +3543,27 @@ mod tests {
         body: Option<Value>,
     ) -> (StatusCode, Value) {
         let mut builder = Request::builder().method(method).uri(uri);
-        if let Some(t) = token { builder = builder.header(axum::http::header::AUTHORIZATION, format!("Bearer {t}")); }
-        if let Some(d) = device_id { builder = builder.header("X-Device-Id", d); }
+        if let Some(t) = token {
+            builder = builder.header(axum::http::header::AUTHORIZATION, format!("Bearer {t}"));
+        }
+        if let Some(d) = device_id {
+            builder = builder.header("X-Device-Id", d);
+        }
         let body_bytes = if let Some(b) = body {
             builder = builder.header(axum::http::header::CONTENT_TYPE, "application/json");
             Body::from(b.to_string())
         } else {
             Body::empty()
         };
-        let resp = app.clone().oneshot(builder.body(body_bytes).expect("request")).await.expect("oneshot");
+        let resp = app
+            .clone()
+            .oneshot(builder.body(body_bytes).expect("request"))
+            .await
+            .expect("oneshot");
         let status = resp.status();
-        let bytes = to_bytes(resp.into_body(), 32 * 1024 * 1024).await.expect("bytes");
+        let bytes = to_bytes(resp.into_body(), 32 * 1024 * 1024)
+            .await
+            .expect("bytes");
         let val = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
         (status, val)
     }
@@ -2951,9 +3587,13 @@ mod tests {
                 caller_device_id: Some("dev-2".to_string()),
                 caller_bot_id: None,
                 caller_label: "User".to_string(),
-                operation: RemoteComputerOp::ReadFile { path: "../../etc/passwd".to_string(), max_bytes: Some(128), },
+                operation: RemoteComputerOp::ReadFile {
+                    path: "../../etc/passwd".to_string(),
+                    max_bytes: Some(128),
+                },
             })),
-        ).await;
+        )
+        .await;
         assert_eq!(st, StatusCode::OK);
         let blocked: RemoteComputerCommandResult = serde_json::from_value(val).expect("res");
         assert!(!blocked.ok);
@@ -2977,8 +3617,13 @@ mod tests {
                     create_dirs: true,
                 },
             })),
-        ).await;
-        assert!(serde_json::from_value::<RemoteComputerCommandResult>(wval).unwrap().ok);
+        )
+        .await;
+        assert!(
+            serde_json::from_value::<RemoteComputerCommandResult>(wval)
+                .unwrap()
+                .ok
+        );
 
         let (_, rval) = json_request(
             &app,
@@ -2991,9 +3636,13 @@ mod tests {
                 caller_device_id: Some("dev-2".to_string()),
                 caller_bot_id: None,
                 caller_label: "User".to_string(),
-                operation: RemoteComputerOp::ReadFile { path: "notes/hello.txt".to_string(), max_bytes: None, },
+                operation: RemoteComputerOp::ReadFile {
+                    path: "notes/hello.txt".to_string(),
+                    max_bytes: None,
+                },
             })),
-        ).await;
+        )
+        .await;
         let read_res: RemoteComputerCommandResult = serde_json::from_value(rval).unwrap();
         assert!(read_res.ok);
         assert_eq!(read_res.stdout, "sandbox ok");
@@ -3011,10 +3660,16 @@ mod tests {
                 caller_label: "User".to_string(),
                 operation: RemoteComputerOp::CaptureScreen,
             })),
-        ).await;
+        )
+        .await;
         let screen_res: RemoteComputerCommandResult = serde_json::from_value(sval).unwrap();
         assert!(screen_res.ok);
-        assert!(screen_res.frame_data_url.as_deref().is_some_and(|u| u.starts_with("data:image/png;base64,")));
+        assert!(
+            screen_res
+                .frame_data_url
+                .as_deref()
+                .is_some_and(|u| u.starts_with("data:image/png;base64,"))
+        );
 
         let _ = std::fs::remove_dir_all(&sandbox_dir);
     }
@@ -3022,7 +3677,9 @@ mod tests {
     #[tokio::test]
     async fn test_cloud_agent_http_dispatch_and_bot_profile_binding() {
         let (state, _media_guard) = make_test_state();
-        state.computers.set_agent_exec_token(Some("agent-secret-token-xyz".to_string()));
+        state
+            .computers
+            .set_agent_exec_token(Some("agent-secret-token-xyz".to_string()));
         let token = seed_user_and_token(&state, 3003, false, "dev-3");
         let _bot = seed_user_and_token(&state, 8801, true, "bot-dev");
         let app = build_router_with_state(state.clone());
@@ -3035,7 +3692,8 @@ mod tests {
             Some("wrong-token"),
             None,
             Some(json!(RemoteComputerOp::TestConnection)),
-        ).await;
+        )
+        .await;
         assert_eq!(unauth_st, StatusCode::UNAUTHORIZED);
 
         // Bind TCP listener serving the real router for CloudServer AgentHttpToken verification.
@@ -3043,7 +3701,9 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         let srv_app = app.clone();
-        let srv_handle = tokio::spawn(async move { let _ = axum::serve(listener, srv_app).await; });
+        let srv_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, srv_app).await;
+        });
 
         let workdir_guard = TempDirGuard::create("gpui-cloud-agent-test").expect("temp");
         let workdir_str = workdir_guard.path().to_string_lossy().to_string();
@@ -3067,22 +3727,28 @@ mod tests {
                 bind_bot_id: Some(8801),
                 verify_connection: true,
             })),
-        ).await;
+        )
+        .await;
         assert_eq!(cst, StatusCode::OK, "cloud upsert failed: {cval}");
         let cloud_dto: ComputerNodeDto = serde_json::from_value(cval).expect("cloud dto");
         assert!(cloud_dto.has_saved_credential);
         assert_eq!(cloud_dto.bound_bot_ids, vec![8801]);
 
         // Bot executes command via ComputerCloudProvider without specifying node_id (uses bound node).
-        let exec_out = state.computers.execute_on_computer(
+        let exec_out = state
+            .computers
+            .execute_on_computer(
                 3003,
                 AgentComputerExecInput {
                     node_id: None,
                     caller_bot_id: Some(8801),
                     op: "shell_exec".to_string(),
-                    command: Some("printf 'from-cloud-agent'".to_string()),..Default::default()
+                    command: Some("printf 'from-cloud-agent'".to_string()),
+                    ..Default::default()
                 },
-            ).await.expect("exec");
+            )
+            .await
+            .expect("exec");
         assert!(exec_out.ok);
         assert_eq!(exec_out.node_id, cloud_dto.node_id);
         assert_eq!(exec_out.stdout, "from-cloud-agent");
@@ -3097,9 +3763,11 @@ mod tests {
             Some(json!(UpdateBotComputerRequest {
                 bound_node_id: Some(cloud_dto.node_id.clone()),
                 persona_prompt: Some("You manage cloud Linux hosts safely.".to_string()),
-                preferred_model: Some("gpt-5-mini".to_string()),..Default::default()
+                preferred_model: Some("gpt-5-mini".to_string()),
+                ..Default::default()
             })),
-        ).await;
+        )
+        .await;
         assert_eq!(bst, StatusCode::OK);
         let profile: BotComputerProfileDto = serde_json::from_value(bval).expect("profile");
         assert_eq!(profile.preferred_model, "gpt-5-mini");
@@ -3107,7 +3775,10 @@ mod tests {
         // For unowned non-official bots, PUT /computer writes strictly to per-user bot_computer_configs
         // without mutating global load_bot_persona_config, and isolates across users.
         let (loaded_sp, loaded_model, _) = load_bot_persona_config(&state, UserId(8801));
-        assert_ne!(loaded_sp.as_deref(), Some("You manage cloud Linux hosts safely."));
+        assert_ne!(
+            loaded_sp.as_deref(),
+            Some("You manage cloud Linux hosts safely.")
+        );
         assert_ne!(loaded_model.as_deref(), Some("gpt-5-mini"));
 
         let (get_bst, get_bval) = json_request(
@@ -3117,12 +3788,19 @@ mod tests {
             Some(&token),
             None,
             None,
-        ).await;
+        )
+        .await;
         assert_eq!(get_bst, StatusCode::OK);
         let fetched_profile: BotComputerProfileDto =
             serde_json::from_value(get_bval).expect("get bot computer");
-        assert_eq!(fetched_profile.bound_node_id.as_deref(), Some(cloud_dto.node_id.as_str()));
-        assert_eq!(fetched_profile.persona_prompt, "You manage cloud Linux hosts safely.");
+        assert_eq!(
+            fetched_profile.bound_node_id.as_deref(),
+            Some(cloud_dto.node_id.as_str())
+        );
+        assert_eq!(
+            fetched_profile.persona_prompt,
+            "You manage cloud Linux hosts safely."
+        );
         assert_eq!(fetched_profile.preferred_model, "gpt-5-mini");
 
         let token_other = seed_user_and_token(&state, 3004, false, "dev-4");
@@ -3133,7 +3811,8 @@ mod tests {
             Some(&token_other),
             None,
             None,
-        ).await;
+        )
+        .await;
         assert_eq!(other_st, StatusCode::OK);
         let other_profile: BotComputerProfileDto =
             serde_json::from_value(other_val).expect("get bot computer for other user");
@@ -3148,9 +3827,14 @@ mod tests {
             Some(&token),
             Some("dev-3"),
             Some(json!({})),
-        ).await;
+        )
+        .await;
         assert_eq!(test_st, StatusCode::OK);
-        assert!(serde_json::from_value::<RemoteComputerCommandResult>(test_val).unwrap().ok);
+        assert!(
+            serde_json::from_value::<RemoteComputerCommandResult>(test_val)
+                .unwrap()
+                .ok
+        );
 
         let (ctx_prompt, ctx_model) =
             enrich_bot_turn_prompt_and_model(&state, 3003, Some(8801), None, None, None);
@@ -3168,7 +3852,8 @@ mod tests {
             Some(&token),
             None,
             Some(json!({ "bot_id": "8801", "prompt": "列出我有哪些电脑和云服务器" })),
-        ).await;
+        )
+        .await;
         assert_eq!(ht_st, StatusCode::OK, "hermes turn failed: {ht_val}");
         let ht_text = ht_val.to_string();
         assert!(
@@ -3183,7 +3868,8 @@ mod tests {
             Some(&token),
             None,
             None,
-        ).await;
+        )
+        .await;
         assert_eq!(del_st, StatusCode::OK);
 
         let (get_after_del_st, get_after_del_val) = json_request(
@@ -3193,7 +3879,8 @@ mod tests {
             Some(&token),
             None,
             None,
-        ).await;
+        )
+        .await;
         assert_eq!(get_after_del_st, StatusCode::OK);
         let cleared_profile: BotComputerProfileDto =
             serde_json::from_value(get_after_del_val).unwrap();
@@ -3201,7 +3888,9 @@ mod tests {
 
         // Verify ComputerCloudProvider::configure_cloud_server verifies connection BEFORE persisting.
         let bad_secret = "bad-unverified-token-999";
-        let bad_cfg_err = state.computers.configure_cloud_server(
+        let bad_cfg_err = state
+            .computers
+            .configure_cloud_server(
                 3003,
                 Some(8801),
                 AgentCloudServerConfigInput {
@@ -3216,13 +3905,23 @@ mod tests {
                     workdir: None,
                     bind_to_bot: true,
                 },
-            ).await.expect_err("wrong agent token must fail verification");
+            )
+            .await
+            .expect_err("wrong agent token must fail verification");
         assert!(!bad_cfg_err.to_string().contains(bad_secret));
-        let nodes_after_fail = state.db.list_computer_nodes(3003, None, chrono::Utc::now().timestamp_millis())
+        let nodes_after_fail = state
+            .db
+            .list_computer_nodes(3003, None, chrono::Utc::now().timestamp_millis())
             .expect("list");
-        assert!(!nodes_after_fail.iter().any(|n| n.display_name == "Unverified Cloud"));
+        assert!(
+            !nodes_after_fail
+                .iter()
+                .any(|n| n.display_name == "Unverified Cloud")
+        );
 
-        let verified_summary = state.computers.configure_cloud_server(
+        let verified_summary = state
+            .computers
+            .configure_cloud_server(
                 3003,
                 Some(8801),
                 AgentCloudServerConfigInput {
@@ -3237,11 +3936,12 @@ mod tests {
                     workdir: None,
                     bind_to_bot: true,
                 },
-            ).await.expect("verified cloud config succeeds");
+            )
+            .await
+            .expect("verified cloud config succeeds");
         assert!(verified_summary.bound_to_this_bot);
         assert!(verified_summary.online);
 
         srv_handle.abort();
     }
-
 }

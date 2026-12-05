@@ -107,9 +107,7 @@ impl WindowConnectingWidget {
     }
 
     pub fn set_last_error(&mut self, err: Option<String>) {
-        self.last_error = err
-            .map(|e| e.trim().to_string())
-            .filter(|e| !e.is_empty());
+        self.last_error = err.map(|e| e.trim().to_string()).filter(|e| !e.is_empty());
     }
 
     pub fn set_pending_outbox_count(&mut self, count: usize) {
@@ -197,7 +195,8 @@ impl WindowConnectingWidget {
             ConnectionStatus::Connecting
             | ConnectionStatus::Updating
             | ConnectionStatus::ProxyConnecting => {
-                self.status_changed_at.elapsed() >= Duration::from_millis(CONNECTING_BANNER_GRACE_MS)
+                self.status_changed_at.elapsed()
+                    >= Duration::from_millis(CONNECTING_BANNER_GRACE_MS)
             }
         }
     }

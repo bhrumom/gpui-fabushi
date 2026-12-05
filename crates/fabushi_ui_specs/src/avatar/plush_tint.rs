@@ -212,10 +212,24 @@ impl PlushCharacterId {
                 ink: "#e45206",
                 body_asset: "bloub/nexo-corps.webp",
                 split: 16.0,
-                gaze: GazeAngles { yaw: 1.0, pitch: -7.0, roll: -1.0 },
+                gaze: GazeAngles {
+                    yaw: 1.0,
+                    pitch: -7.0,
+                    roll: -1.0,
+                },
                 eyes: [
-                    EyeSpec { w: 0.205, h: 0.43, tilt: -28.0, open: 1.0 },
-                    EyeSpec { w: 0.205, h: 0.43, tilt: 35.0, open: 1.0 },
+                    EyeSpec {
+                        w: 0.205,
+                        h: 0.43,
+                        tilt: -28.0,
+                        open: 1.0,
+                    },
+                    EyeSpec {
+                        w: 0.205,
+                        h: 0.43,
+                        tilt: 35.0,
+                        open: 1.0,
+                    },
                 ],
                 left_pad: PlushPadSpec {
                     file_x: "bloub/nexo-oeil0-x.webp",
@@ -243,10 +257,24 @@ impl PlushCharacterId {
                 ink: "#22c377",
                 body_asset: "bloub/vita-corps.webp",
                 split: 17.0,
-                gaze: GazeAngles { yaw: -4.0, pitch: 5.0, roll: 8.0 },
+                gaze: GazeAngles {
+                    yaw: -4.0,
+                    pitch: 5.0,
+                    roll: 8.0,
+                },
                 eyes: [
-                    EyeSpec { w: 0.27, h: 0.51, tilt: 3.0, open: 1.0 },
-                    EyeSpec { w: 0.49, h: 0.13, tilt: -4.0, open: 1.0 },
+                    EyeSpec {
+                        w: 0.27,
+                        h: 0.51,
+                        tilt: 3.0,
+                        open: 1.0,
+                    },
+                    EyeSpec {
+                        w: 0.49,
+                        h: 0.13,
+                        tilt: -4.0,
+                        open: 1.0,
+                    },
                 ],
                 left_pad: PlushPadSpec {
                     file_x: "bloub/vita-oeil0-x.webp",
@@ -274,10 +302,24 @@ impl PlushCharacterId {
                 ink: "#df2986",
                 body_asset: "bloub/cloe-corps.webp",
                 split: 20.0,
-                gaze: GazeAngles { yaw: 3.0, pitch: 16.0, roll: 0.0 },
+                gaze: GazeAngles {
+                    yaw: 3.0,
+                    pitch: 16.0,
+                    roll: 0.0,
+                },
                 eyes: [
-                    EyeSpec { w: 0.33, h: 0.12, tilt: 28.0, open: 1.0 },
-                    EyeSpec { w: 0.34, h: 0.11, tilt: -26.0, open: 1.0 },
+                    EyeSpec {
+                        w: 0.33,
+                        h: 0.12,
+                        tilt: 28.0,
+                        open: 1.0,
+                    },
+                    EyeSpec {
+                        w: 0.34,
+                        h: 0.11,
+                        tilt: -26.0,
+                        open: 1.0,
+                    },
                 ],
                 left_pad: PlushPadSpec {
                     file_x: "bloub/cloe-oeil0-x.webp",
@@ -305,10 +347,24 @@ impl PlushCharacterId {
                 ink: "#9a55ef",
                 body_asset: "bloub/malu-corps.webp",
                 split: 15.0,
-                gaze: GazeAngles { yaw: 9.0, pitch: 4.0, roll: -8.0 },
+                gaze: GazeAngles {
+                    yaw: 9.0,
+                    pitch: 4.0,
+                    roll: -8.0,
+                },
                 eyes: [
-                    EyeSpec { w: 0.23, h: 0.42, tilt: -3.0, open: 1.0 },
-                    EyeSpec { w: 0.19, h: 0.18, tilt: 0.0, open: 1.0 },
+                    EyeSpec {
+                        w: 0.23,
+                        h: 0.42,
+                        tilt: -3.0,
+                        open: 1.0,
+                    },
+                    EyeSpec {
+                        w: 0.19,
+                        h: 0.18,
+                        tilt: 0.0,
+                        open: 1.0,
+                    },
                 ],
                 left_pad: PlushPadSpec {
                     file_x: "bloub/malu-oeil0-x.webp",
@@ -336,10 +392,24 @@ impl PlushCharacterId {
                 ink: "#e94741",
                 body_asset: "bloub/yoshi-corps.webp",
                 split: 18.0,
-                gaze: GazeAngles { yaw: 11.0, pitch: 20.0, roll: 2.0 },
+                gaze: GazeAngles {
+                    yaw: 11.0,
+                    pitch: 20.0,
+                    roll: 2.0,
+                },
                 eyes: [
-                    EyeSpec { w: 0.30, h: 0.16, tilt: 17.0, open: 1.0 },
-                    EyeSpec { w: 0.31, h: 0.15, tilt: -18.0, open: 1.0 },
+                    EyeSpec {
+                        w: 0.30,
+                        h: 0.16,
+                        tilt: 17.0,
+                        open: 1.0,
+                    },
+                    EyeSpec {
+                        w: 0.31,
+                        h: 0.15,
+                        tilt: -18.0,
+                        open: 1.0,
+                    },
                 ],
                 left_pad: PlushPadSpec {
                     file_x: "bloub/yoshi-oeil0-x.webp",
@@ -367,10 +437,24 @@ impl PlushCharacterId {
                 ink: "#efb428",
                 body_asset: "bloub/fred-corps.webp",
                 split: 21.0,
-                gaze: GazeAngles { yaw: 7.0, pitch: -3.0, roll: 0.0 },
+                gaze: GazeAngles {
+                    yaw: 7.0,
+                    pitch: -3.0,
+                    roll: 0.0,
+                },
                 eyes: [
-                    EyeSpec { w: 0.46, h: 0.50, tilt: 0.0, open: 1.0 },
-                    EyeSpec { w: 0.48, h: 0.50, tilt: 0.0, open: 1.0 },
+                    EyeSpec {
+                        w: 0.46,
+                        h: 0.50,
+                        tilt: 0.0,
+                        open: 1.0,
+                    },
+                    EyeSpec {
+                        w: 0.48,
+                        h: 0.50,
+                        tilt: 0.0,
+                        open: 1.0,
+                    },
                 ],
                 left_pad: PlushPadSpec {
                     file_x: "bloub/fred-oeil0-x.webp",
@@ -597,4 +681,3 @@ pub(crate) fn ease_in_out_cubic(t: f64) -> f64 {
 pub(crate) fn ease_out_quint(t: f64) -> f64 {
     1.0 - (1.0 - clamp01(t)).powi(5)
 }
-

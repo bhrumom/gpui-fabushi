@@ -37,7 +37,6 @@ impl MentionableAgent for MentionableAgentInfo {
     }
 }
 
-
 static UNICODE_MARK_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\p{M}+").expect("valid Unicode Mark regex"));
 
@@ -65,9 +64,7 @@ const OWN_LABEL_WORDS: [&str; 10] = [
 /// Exact NFD + `\p{M}` (`Mn | Mc | Me`) stripping + lowercase folding (`agent-mention-rank.ts:L7-L9`).
 pub fn fold_mention_text(text: &str) -> String {
     let decomposed: String = text.nfd().collect();
-    UNICODE_MARK_RE
-        .replace_all(&decomposed, "")
-        .to_lowercase()
+    UNICODE_MARK_RE.replace_all(&decomposed, "").to_lowercase()
 }
 
 pub fn agent_mention_rank<A: MentionableAgent>(agent: &A, query: &str) -> Option<u8> {
@@ -210,10 +207,7 @@ pub fn mid_text_typed_addresses(eligible_agents: &[NamedChannelAgent], text: &st
     let mut prev_char: Option<char> = None;
     for (idx, ch) in text.char_indices() {
         let inside_tag = tags.iter().any(|t| idx >= t.start && idx < t.end);
-        if ch == '@'
-            && !inside_tag
-            && prev_char.is_none_or(|p| p.is_whitespace() || p == '(')
-        {
+        if ch == '@' && !inside_tag && prev_char.is_none_or(|p| p.is_whitespace() || p == '(') {
             for id in typed_address(eligible_agents, &text[idx..]) {
                 if seen.insert(id.clone()) {
                     found.push(id);
@@ -294,8 +288,7 @@ pub fn without_own_name_label(text: &str, name: &str, streaming: bool) -> String
     let label = raw_label.as_str().trim().to_lowercase();
     let own_space = format!("{own} ");
     let suffix_word = label.strip_prefix(&own_space).map(str::trim);
-    let matches_own = label == own
-        || suffix_word.is_some_and(|w| OWN_LABEL_WORDS.contains(&w));
+    let matches_own = label == own || suffix_word.is_some_and(|w| OWN_LABEL_WORDS.contains(&w));
     if !matches_own {
         return text.to_string();
     }

@@ -3,7 +3,9 @@ use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() {
-    let _ = tracing_subscriber::fmt().with_env_filter(EnvFilter::from_default_env()).with_writer(std::io::stderr)
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::from_default_env())
+        .with_writer(std::io::stderr)
         .try_init();
 
     match run_cli_from_env().await {
@@ -15,7 +17,9 @@ async fn main() {
                     println!("{}", outcome.stdout);
                 }
             }
-            if outcome.exit_code != 0 { std::process::exit(outcome.exit_code); }
+            if outcome.exit_code != 0 {
+                std::process::exit(outcome.exit_code);
+            }
         }
         Err(err) => {
             let err_json =

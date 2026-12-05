@@ -4,8 +4,8 @@ use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use serde::de::DeserializeOwned;
 use fabushi_ui_specs::contracts::providers::AgentProviderId;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 pub const PAGE_RAIL_WIDTH_PX: f32 = 52.0;
@@ -247,7 +247,11 @@ impl UsageRingWindow {
 }
 
 /// Formats remaining time until `resets_at_unix_sec` matching OpenBot (`5 小时 0 分`, `5 天 15 小时`).
-pub fn format_usage_reset_in(resets_at_unix_sec: i64, now_unix_sec: i64, is_zh: bool) -> Option<String> {
+pub fn format_usage_reset_in(
+    resets_at_unix_sec: i64,
+    now_unix_sec: i64,
+    is_zh: bool,
+) -> Option<String> {
     let diff = resets_at_unix_sec - now_unix_sec;
     if diff <= 0 {
         return None;
@@ -487,11 +491,12 @@ impl PageRailState {
         rings: &'a [UsageRingMetric],
         available_height_px: f32,
     ) -> (&'a [UsageRingMetric], &'a [UsageRingMetric]) {
-        let base_sz = if self.usage_ring_spec.size_px.is_finite() && self.usage_ring_spec.size_px > 0.0 {
-            self.usage_ring_spec.size_px
-        } else {
-            28.0
-        };
+        let base_sz =
+            if self.usage_ring_spec.size_px.is_finite() && self.usage_ring_spec.size_px > 0.0 {
+                self.usage_ring_spec.size_px
+            } else {
+                28.0
+            };
         let slot_h = base_sz + 6.0;
         let safe_avail = if available_height_px.is_finite() {
             available_height_px.max(slot_h)
@@ -556,7 +561,6 @@ impl ServerPlatform {
     }
 }
 
-
 static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Atomically persists JSON by writing to a unique sibling `.tmp` file and renaming into place.
@@ -591,7 +595,6 @@ pub fn load_json_or_default<T: DeserializeOwned + Default>(path: &Path) -> T {
     };
     serde_json::from_slice(&bytes).unwrap_or_default()
 }
-
 
 #[derive(Debug, Clone)]
 pub struct OpenBotShellState {

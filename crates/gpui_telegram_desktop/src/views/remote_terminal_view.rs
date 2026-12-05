@@ -19,8 +19,8 @@ const DEFAULT_FG: u32 = 0xE2E8F0;
 const DEFAULT_BG: u32 = 0x0B1120;
 
 const ANSI_16: [u32; 16] = [
-    0x1E293B, 0xEF4444, 0x22C55E, 0xEAB308, 0x3B82F6, 0xA855F7, 0x06B6D4, 0xCBD5E1,
-    0x64748B, 0xF87171, 0x4ADE80, 0xFACC15, 0x60A5FA, 0xC084FC, 0x22D3EE, 0xF8FAFC,
+    0x1E293B, 0xEF4444, 0x22C55E, 0xEAB308, 0x3B82F6, 0xA855F7, 0x06B6D4, 0xCBD5E1, 0x64748B,
+    0xF87171, 0x4ADE80, 0xFACC15, 0x60A5FA, 0xC084FC, 0x22D3EE, 0xF8FAFC,
 ];
 
 fn xterm_256_color(idx: u8) -> u32 {
@@ -35,13 +35,7 @@ fn xterm_256_color(idx: u8) -> u32 {
     let r_idx = n / 36;
     let g_idx = (n / 6) % 6;
     let b_idx = n % 6;
-    let level = |v: u8| -> u32 {
-        if v == 0 {
-            0
-        } else {
-            55 + (v as u32) * 40
-        }
-    };
+    let level = |v: u8| -> u32 { if v == 0 { 0 } else { 55 + (v as u32) * 40 } };
     (level(r_idx) << 16) | (level(g_idx) << 8) | level(b_idx)
 }
 
@@ -56,10 +50,7 @@ fn decode_base64_str(input: &str) -> Option<String> {
             _ => None,
         }
     }
-    let cleaned: Vec<u8> = input
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
+    let cleaned: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     if cleaned.is_empty() || cleaned.len() % 4 == 1 {
         return None;
     }
@@ -219,8 +210,7 @@ impl TerminalScreen {
             row.resize(cols as usize, TerminalCell::default());
         }
         while self.grid.len() < rows as usize {
-            self.grid
-                .push(vec![TerminalCell::default(); cols as usize]);
+            self.grid.push(vec![TerminalCell::default(); cols as usize]);
         }
         if self.grid.len() > rows as usize {
             let extra = self.grid.len() - rows as usize;
@@ -243,7 +233,8 @@ impl TerminalScreen {
 
     pub fn scroll_lines(&mut self, delta_up: i32) {
         if delta_up > 0 {
-            self.scroll_offset = (self.scroll_offset + delta_up as usize).min(self.scrollback.len());
+            self.scroll_offset =
+                (self.scroll_offset + delta_up as usize).min(self.scrollback.len());
         } else if delta_up < 0 {
             self.scroll_offset = self.scroll_offset.saturating_sub((-delta_up) as usize);
         }
@@ -491,7 +482,13 @@ impl TerminalScreen {
         } else {
             clean
                 .split(';')
-                .map(|p| p.split(':').next().unwrap_or("").parse::<u16>().unwrap_or(0))
+                .map(|p| {
+                    p.split(':')
+                        .next()
+                        .unwrap_or("")
+                        .parse::<u16>()
+                        .unwrap_or(0)
+                })
                 .collect()
         };
         let p0 = params.first().copied().unwrap_or(0);
@@ -504,7 +501,10 @@ impl TerminalScreen {
                         self.cursor_visible = true;
                     }
                     if params.contains(&1049) && self.alt_grid.is_none() {
-                        let blank = vec![vec![TerminalCell::default(); self.cols as usize]; self.rows as usize];
+                        let blank = vec![
+                            vec![TerminalCell::default(); self.cols as usize];
+                            self.rows as usize
+                        ];
                         let prev = std::mem::replace(&mut self.grid, blank);
                         self.alt_grid = Some(prev);
                         self.cursor_row = 0;
@@ -714,11 +714,12 @@ impl TerminalScreen {
                         }
                     } else if tokens.get(i + 1) == Some(&2) {
                         // Handle both `38;2;R;G;B` and `38:2::R:G:B`
-                        let offset = if tokens.len() > i + 5 && tokens[i + 2] == 0 && clean.contains("::") {
-                            1
-                        } else {
-                            0
-                        };
+                        let offset =
+                            if tokens.len() > i + 5 && tokens[i + 2] == 0 && clean.contains("::") {
+                                1
+                            } else {
+                                0
+                            };
                         if let (Some(&r), Some(&g), Some(&b)) = (
                             tokens.get(i + 2 + offset),
                             tokens.get(i + 3 + offset),
@@ -740,11 +741,12 @@ impl TerminalScreen {
                             i += 2;
                         }
                     } else if tokens.get(i + 1) == Some(&2) {
-                        let offset = if tokens.len() > i + 5 && tokens[i + 2] == 0 && clean.contains("::") {
-                            1
-                        } else {
-                            0
-                        };
+                        let offset =
+                            if tokens.len() > i + 5 && tokens[i + 2] == 0 && clean.contains("::") {
+                                1
+                            } else {
+                                0
+                            };
                         if let (Some(&r), Some(&g), Some(&b)) = (
                             tokens.get(i + 2 + offset),
                             tokens.get(i + 3 + offset),
@@ -792,10 +794,8 @@ pub fn encode_terminal_key(
         }
     }
 
-    let mod_param = 1u8
-        + if shift { 1 } else { 0 }
-        + if alt { 2 } else { 0 }
-        + if ctrl { 4 } else { 0 };
+    let mod_param =
+        1u8 + if shift { 1 } else { 0 } + if alt { 2 } else { 0 } + if ctrl { 4 } else { 0 };
 
     let csi_arrow = |letter: char| -> Vec<u8> {
         if mod_param == 1 {
@@ -928,7 +928,11 @@ pub struct TerminalTabSession {
 }
 
 impl TerminalTabSession {
-    pub fn new(session_id: impl Into<String>, name: impl Into<String>, shell: impl Into<String>) -> Self {
+    pub fn new(
+        session_id: impl Into<String>,
+        name: impl Into<String>,
+        shell: impl Into<String>,
+    ) -> Self {
         Self {
             session_id: session_id.into(),
             name: name.into(),
@@ -1275,7 +1279,9 @@ impl RemoteTerminalView {
         let cur_r = tab.screen.cursor_row as usize;
         let cur_c = tab.screen.cursor_col as usize;
         let show_cursor = tab.screen.cursor_visible && tab.screen.scroll_offset == 0;
-        let sel_norm = self.selection.map(|(a, b)| if a <= b { (a, b) } else { (b, a) });
+        let sel_norm = self
+            .selection
+            .map(|(a, b)| if a <= b { (a, b) } else { (b, a) });
 
         let mut col_div = div()
             .w_full()
@@ -1420,12 +1426,8 @@ impl Render for RemoteTerminalView {
                             .bg(rgb(if tab.alive { 0x22C55E } else { 0xF59E0B })),
                     )
                     .child(if is_renaming {
-                        div()
-                            .w(px(96.0))
-                            .cursor_text()
-                            .flex()
-                            .items_center()
-                            .child(crate::components::ui::render_single_line_input_text(
+                        div().w(px(96.0)).cursor_text().flex().items_center().child(
+                            crate::components::ui::render_single_line_input_text(
                                 crate::components::ui::SingleLineInputProps {
                                     text: &self.rename_draft,
                                     preedit: self.ime_preedit.as_deref(),
@@ -1446,7 +1448,8 @@ impl Render for RemoteTerminalView {
                                     ),
                                     anchor_key: crate::components::ui::ImeAnchorKey::TerminalInput,
                                 },
-                            ))
+                            ),
+                        )
                     } else {
                         div()
                             .text_xs()
@@ -1528,7 +1531,11 @@ impl Render for RemoteTerminalView {
                     .px(px(8.0))
                     .py(px(4.0))
                     .rounded(px(6.0))
-                    .bg(rgb(if keep_alive_active { 0x1E293B } else { 0x0F172A }))
+                    .bg(rgb(if keep_alive_active {
+                        0x1E293B
+                    } else {
+                        0x0F172A
+                    }))
                     .border_1()
                     .border_color(rgb(if keep_alive_active {
                         0x38BDF8
@@ -1689,24 +1696,21 @@ impl Render for RemoteTerminalView {
                                     .child(footer_info),
                             ),
                     )
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .text_color(rgb(0x64748B))
-                            .child(if self.is_focused {
-                                tr_str(
-                                    &lang,
-                                    "PTY 已聚焦 · 直接键入命令 · Ctrl+C/D · 滚轮回看",
-                                    "PTY Focused · Type directly · Ctrl+C/D · Scrollback",
-                                )
-                            } else {
-                                tr_str(
-                                    &lang,
-                                    "点击终端聚焦输入 · 支持 ANSI/TrueColor",
-                                    "Click terminal to type · ANSI/TrueColor",
-                                )
-                            }),
-                    ),
+                    .child(div().text_size(px(10.5)).text_color(rgb(0x64748B)).child(
+                        if self.is_focused {
+                            tr_str(
+                                &lang,
+                                "PTY 已聚焦 · 直接键入命令 · Ctrl+C/D · 滚轮回看",
+                                "PTY Focused · Type directly · Ctrl+C/D · Scrollback",
+                            )
+                        } else {
+                            tr_str(
+                                &lang,
+                                "点击终端聚焦输入 · 支持 ANSI/TrueColor",
+                                "Click terminal to type · ANSI/TrueColor",
+                            )
+                        },
+                    )),
             )
     }
 }

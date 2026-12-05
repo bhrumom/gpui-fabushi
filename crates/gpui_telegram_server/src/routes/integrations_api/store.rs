@@ -7,13 +7,13 @@ use std::collections::BTreeMap;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use chrono::Utc;
+use fabushi_harness::gateway::oauth::{
+    ConnectionKind, CredentialValue, IntegrationConnection, canonical_integration_id,
+};
 use gpui_telegram_core::error::{Result, TelegramError};
 use gpui_telegram_core::types::UserId;
 use hkdf::Hkdf;
-use fabushi_harness::gateway::oauth::{
-    canonical_integration_id, ConnectionKind, CredentialValue, IntegrationConnection,
-};
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -57,7 +57,8 @@ pub struct CredentialSummary {
 impl CredentialSummary {
     pub fn to_integration_connection(&self) -> IntegrationConnection {
         let now_ms = Utc::now().timestamp_millis();
-        let expired_without_refresh = self.expires_at_ms
+        let expired_without_refresh = self
+            .expires_at_ms
             .is_some_and(|exp| exp > 0 && exp <= now_ms && !self.has_refresh_token);
         IntegrationConnection {
             kind: ConnectionKind::Credential,
@@ -140,7 +141,9 @@ pub fn derive_credential_key(state: &AppState) -> Result<Zeroizing<[u8; 32]>> {
     } else if state.action_approval_secret.iter().any(|&b| b != 0) {
         &state.action_approval_secret
     } else {
-        return Err(TelegramError::Internal("server key material is uninitialized".to_string(),));
+        return Err(TelegramError::Internal(
+            "server key material is uninitialized".to_string(),
+        ));
     };
     let hkdf = Hkdf::<Sha256>::new(Some(HKDF_SALT), ikm);
     let mut key = Zeroizing::new([0u8; 32]);
@@ -150,7 +153,11 @@ pub fn derive_credential_key(state: &AppState) -> Result<Zeroizing<[u8; 32]>> {
 }
 
 fn build_aad(user_id: UserId, credential_id: &str, integration_id: &str) -> Vec<u8> {
-    format!("provider_credential:v1|{}|{credential_id}|{integration_id}", user_id.0).into_bytes()
+    format!(
+        "provider_credential:v1|{}|{credential_id}|{integration_id}",
+        user_id.0
+    )
+    .into_bytes()
 }
 
 pub fn encrypt_credential_value(
@@ -161,7 +168,8 @@ pub fn encrypt_credential_value(
     value: &CredentialValue,
 ) -> Result<Vec<u8>> {
     let plaintext = Zeroizing::new(
-        serde_json::to_vec(value).map_err(|e| TelegramError::Internal(format!("credential serialize error: {e}")))?,
+        serde_json::to_vec(value)
+            .map_err(|e| TelegramError::Internal(format!("credential serialize error: {e}")))?,
     );
     let mut nonce_bytes = [0u8; NONCE_LEN];
     getrandom::getrandom(&mut nonce_bytes)
@@ -170,7 +178,13 @@ pub fn encrypt_credential_value(
         .map_err(|e| TelegramError::Internal(format!("cipher init failed: {e}")))?;
     let aad = build_aad(user_id, credential_id, integration_id);
     let ciphertext = cipher
-        .encrypt(Nonce::from_slice(&nonce_bytes), Payload { msg: plaintext.as_slice(), aad: aad.as_slice(), })
+        .encrypt(
+            Nonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: plaintext.as_slice(),
+                aad: aad.as_slice(),
+            },
+        )
         .map_err(|_| TelegramError::Internal("credential AEAD encryption failed".to_string()))?;
 
     let mut blob = Vec::with_capacity(1 + NONCE_LEN + ciphertext.len());
@@ -188,10 +202,15 @@ pub fn decrypt_credential_value(
     blob: &[u8],
 ) -> Result<CredentialValue> {
     if blob.len() <= 1 + NONCE_LEN {
-        return Err(TelegramError::Database("corrupted encrypted_payload: too short".to_string(),));
+        return Err(TelegramError::Database(
+            "corrupted encrypted_payload: too short".to_string(),
+        ));
     }
     if blob[0] != PAYLOAD_VERSION_V1 {
-        return Err(TelegramError::Database(format!("unsupported encrypted_payload version {}", blob[0])));
+        return Err(TelegramError::Database(format!(
+            "unsupported encrypted_payload version {}",
+            blob[0]
+        )));
     }
     let nonce = Nonce::from_slice(&blob[1..1 + NONCE_LEN]);
     let ciphertext = &blob[1 + NONCE_LEN..];
@@ -199,8 +218,18 @@ pub fn decrypt_credential_value(
     let cipher = ChaCha20Poly1305::new_from_slice(key)
         .map_err(|e| TelegramError::Internal(format!("cipher init failed: {e}")))?;
     let plaintext = Zeroizing::new(
-        cipher.decrypt(nonce, Payload { msg: ciphertext, aad: aad.as_slice(), }).map_err(|_| {
-                TelegramError::Database("credential AEAD decryption or AAD verification failed".to_string())
+        cipher
+            .decrypt(
+                nonce,
+                Payload {
+                    msg: ciphertext,
+                    aad: aad.as_slice(),
+                },
+            )
+            .map_err(|_| {
+                TelegramError::Database(
+                    "credential AEAD decryption or AAD verification failed".to_string(),
+                )
             })?,
     );
     serde_json::from_slice(&plaintext)
@@ -241,15 +270,29 @@ pub(super) fn parse_metadata_json(raw: &str) -> BTreeMap<String, Value> {
     serde_json::from_str::<BTreeMap<String, Value>>(raw).unwrap_or_default()
 }
 
-pub(super) fn build_summary(raw: &RawCredentialRow, value: Option<&CredentialValue>) -> CredentialSummary {
+pub(super) fn build_summary(
+    raw: &RawCredentialRow,
+    value: Option<&CredentialValue>,
+) -> CredentialSummary {
     let metadata = parse_metadata_json(&raw.metadata_json);
     let (email, account_id, expires_at_ms, has_refresh_token, has_dpop_key) = match value {
-        Some(CredentialValue::OAuth { refresh_token, expires_at_ms, account_id, email, dpop_key_pkcs8_b64,.. }) => (
+        Some(CredentialValue::OAuth {
+            refresh_token,
+            expires_at_ms,
+            account_id,
+            email,
+            dpop_key_pkcs8_b64,
+            ..
+        }) => (
             email.clone(),
             account_id.clone(),
             *expires_at_ms,
-            refresh_token.as_deref().is_some_and(|s| !s.trim().is_empty()),
-            dpop_key_pkcs8_b64.as_deref().is_some_and(|s| !s.trim().is_empty()),
+            refresh_token
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()),
+            dpop_key_pkcs8_b64
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()),
         ),
         _ => (None, None, None, false, false),
     };
@@ -275,13 +318,18 @@ pub(super) fn build_summary(raw: &RawCredentialRow, value: Option<&CredentialVal
 pub fn normalize_stored_integration_id(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        fabushi_harness::gateway::oauth::normalize_wellknown_origin(trimmed).unwrap_or_else(|_| trimmed.to_string())
+        fabushi_harness::gateway::oauth::normalize_wellknown_origin(trimmed)
+            .unwrap_or_else(|_| trimmed.to_string())
     } else {
         canonical_integration_id(trimmed).to_ascii_lowercase()
     }
 }
 
-pub(super) fn value_fingerprint(integration_id: &str, method_id: &str, value: &CredentialValue) -> String {
+pub(super) fn value_fingerprint(
+    integration_id: &str,
+    method_id: &str,
+    value: &CredentialValue,
+) -> String {
     let canonical = serde_json::to_vec(value).unwrap_or_default();
     let mut hasher = Sha256::new();
     hasher.update(integration_id.as_bytes());
@@ -291,7 +339,10 @@ pub(super) fn value_fingerprint(integration_id: &str, method_id: &str, value: &C
     hasher.update(&canonical);
     let digest = hasher.finalize();
     let mut hex = String::with_capacity(64);
-    for b in digest { use std::fmt::Write as _; let _ = write!(hex, "{b:02x}"); }
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
     hex
 }
 
@@ -301,7 +352,9 @@ pub fn insert_credential(
     input: InsertCredentialInput,
 ) -> Result<CredentialSummary> {
     let now_ms = Utc::now().timestamp_millis();
-    let credential_id = input.credential_id.filter(|s| !s.trim().is_empty())
+    let credential_id = input
+        .credential_id
+        .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("cred_{}", uuid::Uuid::new_v4().simple()));
     let integration_id = normalize_stored_integration_id(&input.integration_id);
     let label = if input.label.trim().is_empty() {
@@ -310,8 +363,13 @@ pub fn insert_credential(
         input.label.trim().to_string()
     };
     let value_kind = input.value.kind_str().to_string();
-    let encrypted_payload =
-        encrypt_credential_value(key, input.user_id, &credential_id, &integration_id, &input.value)?;
+    let encrypted_payload = encrypt_credential_value(
+        key,
+        input.user_id,
+        &credential_id,
+        &integration_id,
+        &input.value,
+    )?;
     let metadata_json = serde_json::to_string(&input.metadata)
         .map_err(|e| TelegramError::Validation(format!("invalid metadata JSON: {e}")))?;
 
@@ -375,7 +433,10 @@ pub(super) fn load_raw_rows(
     user_id: UserId,
     integration_id: Option<&str>,
 ) -> Result<Vec<RawCredentialRow>> {
-    let normalized = integration_id.map(str::trim).filter(|s| !s.is_empty()).map(normalize_stored_integration_id);
+    let normalized = integration_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(normalize_stored_integration_id);
     db.pool().with_reader(|conn| {
         if let Some(ref int_id) = normalized {
             let sql = format!(
@@ -384,8 +445,11 @@ pub(super) fn load_raw_rows(
                  ORDER BY active DESC, created_at_ms DESC, credential_id DESC"
             );
             let mut stmt = conn.prepare(&sql).map_db()?;
-            let rows = stmt.query_map(params![user_id.0 as i64, int_id], read_raw_row).map_db()?
-                .collect::<std::result::Result<Vec<_>, _>>().map_db()?;
+            let rows = stmt
+                .query_map(params![user_id.0 as i64, int_id], read_raw_row)
+                .map_db()?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_db()?;
             Ok(rows)
         } else {
             let sql = format!(
@@ -394,8 +458,11 @@ pub(super) fn load_raw_rows(
                  ORDER BY active DESC, created_at_ms DESC, credential_id DESC"
             );
             let mut stmt = conn.prepare(&sql).map_db()?;
-            let rows = stmt.query_map(params![user_id.0 as i64], read_raw_row).map_db()?
-                .collect::<std::result::Result<Vec<_>, _>>().map_db()?;
+            let rows = stmt
+                .query_map(params![user_id.0 as i64], read_raw_row)
+                .map_db()?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_db()?;
             Ok(rows)
         }
     })
@@ -416,7 +483,8 @@ pub fn list_credentials(
             &raw.credential_id,
             &raw.integration_id,
             &raw.encrypted_payload,
-        ).ok();
+        )
+        .ok();
         out.push(build_summary(&raw, decrypted.as_ref()));
     }
     Ok(out)
@@ -433,9 +501,13 @@ pub fn get_credential_decrypted(
             "SELECT {SELECT_CRED_COLS} FROM provider_credentials \
              WHERE credential_id = ?1 AND user_id = ?2"
         );
-        conn.query_row(&sql, params![credential_id, user_id.0 as i64], read_raw_row).optional().map_db()
+        conn.query_row(&sql, params![credential_id, user_id.0 as i64], read_raw_row)
+            .optional()
+            .map_db()
     })?;
-    let Some(raw) = raw_opt else { return Ok(None); };
+    let Some(raw) = raw_opt else {
+        return Ok(None);
+    };
     let value = decrypt_credential_value(
         key,
         raw.user_id,
@@ -469,20 +541,32 @@ pub fn update_credential(
             "SELECT {SELECT_CRED_COLS} FROM provider_credentials \
              WHERE credential_id = ?1 AND user_id = ?2"
         );
-        let Some(mut raw) = tx.query_row(&sql, params![credential_id, user_id.0 as i64], read_raw_row).optional()
+        let Some(mut raw) = tx
+            .query_row(&sql, params![credential_id, user_id.0 as i64], read_raw_row)
+            .optional()
             .map_db()?
-        else { return Ok(None); };
+        else {
+            return Ok(None);
+        };
 
         if let Some(new_label) = input.label {
             let trimmed = new_label.trim();
             if trimmed.is_empty() {
-                return Err(TelegramError::Validation("credential label cannot be empty".to_string(),));
+                return Err(TelegramError::Validation(
+                    "credential label cannot be empty".to_string(),
+                ));
             }
             raw.label = trimmed.to_string();
         }
         if let Some(meta_patch) = input.metadata {
             let mut merged = parse_metadata_json(&raw.metadata_json);
-            for (k, v) in meta_patch { if v.is_null() { merged.remove(&k); } else { merged.insert(k, v); } }
+            for (k, v) in meta_patch {
+                if v.is_null() {
+                    merged.remove(&k);
+                } else {
+                    merged.insert(k, v);
+                }
+            }
             raw.metadata_json = serde_json::to_string(&merged)
                 .map_err(|e| TelegramError::Validation(format!("invalid metadata: {e}")))?;
         }
@@ -503,15 +587,22 @@ pub fn update_credential(
                 &raw.credential_id,
                 &raw.integration_id,
                 &raw.encrypted_payload,
-            ).ok()
+            )
+            .ok()
         };
 
         if input.activate == Some(true) {
             tx.execute(
                 "UPDATE provider_credentials SET active = 0, updated_at_ms = ?1 \
                  WHERE user_id = ?2 AND integration_id = ?3 AND credential_id != ?4",
-                params![now_ms, user_id.0 as i64, &raw.integration_id, &raw.credential_id],
-            ).map_db()?;
+                params![
+                    now_ms,
+                    user_id.0 as i64,
+                    &raw.integration_id,
+                    &raw.credential_id
+                ],
+            )
+            .map_db()?;
             raw.active = true;
         }
         raw.updated_at_ms = now_ms;
@@ -531,7 +622,8 @@ pub fn update_credential(
                 &raw.credential_id,
                 user_id.0 as i64,
             ],
-        ).map_db()?;
+        )
+        .map_db()?;
 
         Ok(Some(build_summary(&raw, updated_val.as_ref())))
     })
@@ -549,20 +641,31 @@ pub fn activate_credential(
             "SELECT {SELECT_CRED_COLS} FROM provider_credentials \
              WHERE credential_id = ?1 AND user_id = ?2"
         );
-        let Some(mut raw) = tx.query_row(&sql, params![credential_id, user_id.0 as i64], read_raw_row).optional()
+        let Some(mut raw) = tx
+            .query_row(&sql, params![credential_id, user_id.0 as i64], read_raw_row)
+            .optional()
             .map_db()?
-        else { return Ok(None); };
+        else {
+            return Ok(None);
+        };
 
         tx.execute(
             "UPDATE provider_credentials SET active = 0, updated_at_ms = ?1 \
              WHERE user_id = ?2 AND integration_id = ?3 AND credential_id != ?4",
-            params![now_ms, user_id.0 as i64, &raw.integration_id, &raw.credential_id],
-        ).map_db()?;
+            params![
+                now_ms,
+                user_id.0 as i64,
+                &raw.integration_id,
+                &raw.credential_id
+            ],
+        )
+        .map_db()?;
         tx.execute(
             "UPDATE provider_credentials SET active = 1, updated_at_ms = ?1 \
              WHERE user_id = ?2 AND credential_id = ?3",
             params![now_ms, user_id.0 as i64, &raw.credential_id],
-        ).map_db()?;
+        )
+        .map_db()?;
 
         raw.active = true;
         raw.updated_at_ms = now_ms;
@@ -572,7 +675,8 @@ pub fn activate_credential(
             &raw.credential_id,
             &raw.integration_id,
             &raw.encrypted_payload,
-        ).ok();
+        )
+        .ok();
         Ok(Some(build_summary(&raw, decrypted.as_ref())))
     })
 }
@@ -584,34 +688,44 @@ pub fn delete_credential(
 ) -> Result<Option<DeleteCredentialOutcome>> {
     let now_ms = Utc::now().timestamp_millis();
     db.pool().with_transaction(|tx| {
-        let existing: Option<(String, i64)> = tx.query_row(
+        let existing: Option<(String, i64)> = tx
+            .query_row(
                 "SELECT integration_id, active FROM provider_credentials \
                  WHERE credential_id = ?1 AND user_id = ?2",
                 params![credential_id, user_id.0 as i64],
                 |r| Ok((r.get(0)?, r.get(1)?)),
-            ).optional().map_db()?;
-        let Some((integration_id, active_flag)) = existing else { return Ok(None); };
+            )
+            .optional()
+            .map_db()?;
+        let Some((integration_id, active_flag)) = existing else {
+            return Ok(None);
+        };
         let was_active = active_flag != 0;
 
         tx.execute(
             "DELETE FROM provider_credentials WHERE credential_id = ?1 AND user_id = ?2",
             params![credential_id, user_id.0 as i64],
-        ).map_db()?;
+        )
+        .map_db()?;
 
         let fallback_active_credential_id = if was_active {
-            let next_id: Option<String> = tx.query_row(
+            let next_id: Option<String> = tx
+                .query_row(
                     "SELECT credential_id FROM provider_credentials \
                      WHERE user_id = ?1 AND integration_id = ?2 \
                      ORDER BY created_at_ms DESC, updated_at_ms DESC, credential_id DESC LIMIT 1",
                     params![user_id.0 as i64, &integration_id],
                     |r| r.get(0),
-                ).optional().map_db()?;
+                )
+                .optional()
+                .map_db()?;
             if let Some(ref fid) = next_id {
                 tx.execute(
                     "UPDATE provider_credentials SET active = 1, updated_at_ms = ?1 \
                      WHERE user_id = ?2 AND credential_id = ?3",
                     params![now_ms, user_id.0 as i64, fid],
-                ).map_db()?;
+                )
+                .map_db()?;
             }
             next_id
         } else {

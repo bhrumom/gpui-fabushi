@@ -118,63 +118,69 @@ impl Render for InfoProfileTabSavedProfileTabsAdapters {
                             .px(px(8.0))
                             .py(px(4.0))
                             .rounded_full()
-                            .bg(if is_active { rgb(0x2AABEE) } else { rgb(0xF0F2F5) })
-                            .text_color(if is_active { rgb(0xFFFFFF) } else { rgb(0x222222) })
+                            .bg(if is_active {
+                                rgb(0x2AABEE)
+                            } else {
+                                rgb(0xF0F2F5)
+                            })
+                            .text_color(if is_active {
+                                rgb(0xFFFFFF)
+                            } else {
+                                rgb(0x222222)
+                            })
                             .text_xs()
                             .child(format!("#{} ({})", tag.tag, tag.count))
+                    })),
+            )
+            .child(if is_empty {
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .h(px(140.0))
+                    .text_sm()
+                    .text_color(rgb(0x707579))
+                    .child("No saved sublists found")
+            } else {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .children(filtered.into_iter().map(|item| {
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .p(px(8.0))
+                            .rounded_sm()
+                            .hover(|s| s.bg(rgb(0xF5F7FA)))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(0x222222))
+                                            .child(item.title.clone()),
+                                    )
+                                    .children(if item.pinned {
+                                        Some(div().text_xs().text_color(rgb(0x707579)).child("📌"))
+                                    } else {
+                                        None
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0x707579))
+                                    .child(format!("{} msgs", item.messages_count)),
+                            )
                     }))
-            )
-            .child(
-                if is_empty {
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .h(px(140.0))
-                        .text_sm()
-                        .text_color(rgb(0x707579))
-                        .child("No saved sublists found")
-                } else {
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .children(filtered.into_iter().map(|item| {
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .p(px(8.0))
-                                .rounded_sm()
-                                .hover(|s| s.bg(rgb(0xF5F7FA)))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(8.0))
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(rgb(0x222222))
-                                                .child(item.title.clone())
-                                        )
-                                        .children(if item.pinned {
-                                            Some(div().text_xs().text_color(rgb(0x707579)).child("📌"))
-                                        } else {
-                                            None
-                                        })
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(rgb(0x707579))
-                                        .child(format!("{} msgs", item.messages_count))
-                                )
-                        }))
-                }
-            )
+            })
     }
 }

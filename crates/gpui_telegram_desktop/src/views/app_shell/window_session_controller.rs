@@ -78,7 +78,10 @@ impl WindowSessionController {
         };
         self.navigation_stack.push(entry);
         self.active_topic_id = Some(topic_id);
-        self.current_section = NavigationSection::TopicHistory { channel_id, topic_id };
+        self.current_section = NavigationSection::TopicHistory {
+            channel_id,
+            topic_id,
+        };
     }
 
     pub fn show_peer_info(&mut self, peer_id: u64) {
@@ -98,7 +101,9 @@ impl WindowSessionController {
             draft_text: None,
         };
         self.navigation_stack.push(entry);
-        self.current_section = NavigationSection::Settings { section: section.into() };
+        self.current_section = NavigationSection::Settings {
+            section: section.into(),
+        };
     }
 
     pub fn navigate_back(&mut self) -> bool {
@@ -178,7 +183,10 @@ impl Render for WindowSessionController {
         let section_title = match &self.current_section {
             NavigationSection::DialogsList => "Dialogs".to_string(),
             NavigationSection::History { peer_id, .. } => format!("Chat History [{}]", peer_id),
-            NavigationSection::TopicHistory { channel_id, topic_id } => {
+            NavigationSection::TopicHistory {
+                channel_id,
+                topic_id,
+            } => {
                 format!("Topic [{}:{}]", channel_id, topic_id)
             }
             NavigationSection::PeerInfo { peer_id } => format!("Profile Info [{}]", peer_id),
@@ -207,22 +215,19 @@ impl Render for WindowSessionController {
                         div()
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(0xFFFFFF))
-                            .child(section_title)
+                            .child(section_title),
                     )
-                    .children((self.navigation_stack.len() > 0).then(|| {
-                        div().text_sm().text_color(rgb(0x5288C1)).child("← Back")
-                    }))
+                    .children(
+                        (self.navigation_stack.len() > 0)
+                            .then(|| div().text_sm().text_color(rgb(0x5288C1)).child("← Back")),
+                    ),
             )
             .child(
-                div()
-                    .flex_1()
-                    .p(px(16.0))
-                    .text_color(rgb(0x82868A))
-                    .child(
-                        self.active_folder_id
-                            .map(|fid| format!("Folder #{} active", fid))
-                            .unwrap_or_else(|| "Select a chat to start messaging".to_string()),
-                    ),
+                div().flex_1().p(px(16.0)).text_color(rgb(0x82868A)).child(
+                    self.active_folder_id
+                        .map(|fid| format!("Folder #{} active", fid))
+                        .unwrap_or_else(|| "Select a chat to start messaging".to_string()),
+                ),
             )
     }
 }

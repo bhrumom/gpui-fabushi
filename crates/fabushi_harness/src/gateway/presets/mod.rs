@@ -381,7 +381,8 @@ fn region(
     }
 }
 
-
 mod part_2;
-pub use part_2::*;
 use part_2::canonical_region_id;
+pub use part_2::*;
+
+mod part_3;

@@ -34,16 +34,20 @@ impl InProcessEventBus {
         }
     }
 
-
-
     fn subscribe_in_map(
         &self,
         map_lock: &RwLock<HashMap<String, broadcast::Sender<ServerEvent>>>,
         key: &str,
     ) -> broadcast::Receiver<ServerEvent> {
         let mut map = map_lock.write();
-        if map.len() > 256 { map.retain(|_, tx| tx.receiver_count() > 0); }
-        if let Some(existing) = map.get(key) { if existing.receiver_count() > 0 { return existing.subscribe(); } }
+        if map.len() > 256 {
+            map.retain(|_, tx| tx.receiver_count() > 0);
+        }
+        if let Some(existing) = map.get(key) {
+            if existing.receiver_count() > 0 {
+                return existing.subscribe();
+            }
+        }
         let (tx, rx) = broadcast::channel(self.capacity);
         map.insert(key.to_string(), tx);
         rx
@@ -60,7 +64,11 @@ impl CrossNodeEventBus for InProcessEventBus {
         {
             let map = self.channels.read();
             if let Some(tx) = map.get(channel) {
-                if tx.receiver_count() > 0 { targets.push(tx.clone()); } else { saw_dead_exact = true; }
+                if tx.receiver_count() > 0 {
+                    targets.push(tx.clone());
+                } else {
+                    saw_dead_exact = true;
+                }
             }
         }
 
@@ -68,15 +76,29 @@ impl CrossNodeEventBus for InProcessEventBus {
             let wmap = self.wildcard_channels.read();
             for (prefix, tx) in wmap.iter() {
                 if channel.starts_with(prefix) {
-                    if tx.receiver_count() > 0 { targets.push(tx.clone()); } else { saw_dead_wild = true; }
+                    if tx.receiver_count() > 0 {
+                        targets.push(tx.clone());
+                    } else {
+                        saw_dead_wild = true;
+                    }
                 }
             }
         }
 
-        for tx in targets { let _ = tx.send(event.clone()); }
+        for tx in targets {
+            let _ = tx.send(event.clone());
+        }
 
-        if saw_dead_exact { self.channels.write().retain(|_, tx| tx.receiver_count() > 0); }
-        if saw_dead_wild { self.wildcard_channels.write().retain(|_, tx| tx.receiver_count() > 0); }
+        if saw_dead_exact {
+            self.channels
+                .write()
+                .retain(|_, tx| tx.receiver_count() > 0);
+        }
+        if saw_dead_wild {
+            self.wildcard_channels
+                .write()
+                .retain(|_, tx| tx.receiver_count() > 0);
+        }
 
         Ok(())
     }
@@ -90,5 +112,7 @@ impl CrossNodeEventBus for InProcessEventBus {
         Ok(EventSubscription::new(channel.to_string(), rx))
     }
 
-    fn node_id(&self) -> &str { &self.node_id }
+    fn node_id(&self) -> &str {
+        &self.node_id
+    }
 }

@@ -1,16 +1,19 @@
 //! Signal definitions, deterministic 64-dim text embeddings, affinity deltas, and viewer context.
 
 use gpui_telegram_proto::community_contracts::{
-    AlgoPreferencesDto, ActorKind, CommunityPostDto, EngagementSignalKind,
+    ActorKind, AlgoPreferencesDto, CommunityPostDto, EngagementSignalKind,
 };
-use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 
 pub const EMBEDDING_DIMS: usize = 64;
 
 /// Deterministic 64-bit FNV-1a hash (zero external RNG).
 pub fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    fnv1a_64_extend(0xcbf2_9ce4_8422_2325, bytes)
+}
+
+#[inline]
+fn fnv1a_64_extend(mut hash: u64, bytes: &[u8]) -> u64 {
     for &b in bytes {
         hash ^= u64::from(b);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
@@ -18,13 +21,17 @@ pub fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
-/// Deterministic SplitMix64 pseudorandom float in `[0.0, 1.0)`.
-pub fn splitmix64_unit(mut x: u64) -> f64 {
+#[inline]
+fn splitmix64_mix(mut x: u64) -> u64 {
     x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    let mut z = x;
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    z ^= z >> 31;
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+/// Deterministic SplitMix64 pseudorandom float in `[0.0, 1.0)`.
+pub fn splitmix64_unit(x: u64) -> f64 {
+    let z = splitmix64_mix(x);
     // Use top 53 bits for uniform IEEE-754 f64 in [0, 1)
     ((z >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
 }
@@ -41,10 +48,23 @@ fn is_cjk(c: char) -> bool {
     )
 }
 
-fn project_feature(vec: &mut [f32; EMBEDDING_DIMS], tag: &str, weight: f32) {
-    let digest = Sha256::digest(tag.as_bytes());
-    let bucket = ((u16::from(digest[0]) | (u16::from(digest[1]) << 8)) as usize) % EMBEDDING_DIMS;
-    let sign = if digest[2] & 1 == 0 { 1.0_f32 } else { -1.0_f32 };
+/// Zero-allocation deterministic signed random projection using streaming FNV-1a + SplitMix64.
+#[inline]
+fn project_feature_parts(
+    vec: &mut [f32; EMBEDDING_DIMS],
+    prefix: &[u8],
+    part_a: &[u8],
+    part_b: &[u8],
+    weight: f32,
+) {
+    let h = fnv1a_64_extend(fnv1a_64_extend(fnv1a_64(prefix), part_a), part_b);
+    let mixed = splitmix64_mix(h);
+    let bucket = (mixed as usize) & (EMBEDDING_DIMS - 1);
+    let sign = if (mixed >> 6) & 1 == 0 {
+        1.0_f32
+    } else {
+        -1.0_f32
+    };
     vec[bucket] += sign * weight;
 }
 
@@ -56,29 +76,34 @@ pub fn embed_text_64(text: &str) -> [f32; EMBEDDING_DIMS] {
         return vec;
     }
 
-    // 1. Word tokens + ASCII byte trigrams
+    // 1. Word tokens + ASCII byte trigrams (zero per-feature heap allocations)
     for token in normalized
         .split(|c: char| !c.is_alphanumeric() && c != '_')
         .filter(|t| !t.is_empty())
     {
-        project_feature(&mut vec, &format!("tok:{token}"), 1.0);
+        project_feature_parts(&mut vec, b"tok:", token.as_bytes(), b"", 1.0);
         if token.is_ascii() && token.len() >= 3 {
-            let bytes = token.as_bytes();
-            for win in bytes.windows(3) {
-                if let Ok(tri) = std::str::from_utf8(win) {
-                    project_feature(&mut vec, &format!("tri:{tri}"), 0.5);
-                }
+            for win in token.as_bytes().windows(3) {
+                project_feature_parts(&mut vec, b"tri:", win, b"", 0.5);
             }
         }
     }
 
     // 2. CJK character unigrams and bigrams for Chinese/Japanese/Korean semantic matching
-    let cjk_chars: Vec<char> = normalized.chars().filter(|c| is_cjk(*c)).collect();
-    for &c in &cjk_chars {
-        project_feature(&mut vec, &format!("cjk1:{c}"), 0.6);
-    }
-    for pair in cjk_chars.windows(2) {
-        project_feature(&mut vec, &format!("cjk2:{}{}", pair[0], pair[1]), 1.2);
+    let mut prev_cjk: Option<[u8; 4]> = None;
+    let mut prev_len = 0usize;
+    let mut cur_buf = [0u8; 4];
+    for c in normalized.chars() {
+        if !is_cjk(c) {
+            continue;
+        }
+        let cur_bytes = c.encode_utf8(&mut cur_buf).as_bytes();
+        project_feature_parts(&mut vec, b"cjk1:", cur_bytes, b"", 0.6);
+        if let Some(prev) = prev_cjk {
+            project_feature_parts(&mut vec, b"cjk2:", &prev[..prev_len], cur_bytes, 1.2);
+        }
+        prev_len = cur_bytes.len();
+        prev_cjk = Some(cur_buf);
     }
 
     let norm_sq: f32 = vec.iter().map(|v| v * v).sum();

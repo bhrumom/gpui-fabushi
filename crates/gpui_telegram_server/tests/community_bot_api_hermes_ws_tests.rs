@@ -1,22 +1,20 @@
-use axum::body::{to_bytes, Body};
+use axum::Router;
+use axum::body::{Body, to_bytes};
 use axum::extract::State as AxumState;
 use axum::http::{HeaderMap, Method, Request, StatusCode};
 use axum::routing::post;
-use axum::Router;
 use chrono::Utc;
 use futures::StreamExt;
-use gpui_telegram_agent::hermes::toolsets::{HermesToolExecutor, ToolsetPreset};
 use gpui_telegram_agent::ApprovalMode;
-use gpui_telegram_proto::community_contracts::{
-    ActorKind, BotAutonomyMode, PostStatus,
-};
+use gpui_telegram_agent::hermes::toolsets::{HermesToolExecutor, ToolsetPreset};
+use gpui_telegram_proto::community_contracts::{ActorKind, BotAutonomyMode, PostStatus};
 use gpui_telegram_proto::sync::UpdateEvent;
 use gpui_telegram_proto::ws::WsServerFrame;
+use gpui_telegram_server::ServerConfig;
 use gpui_telegram_server::db::ServerDatabase;
 use gpui_telegram_server::routes::community::run_community_background_tick;
-use gpui_telegram_server::server::{build_router_with_state, AppState};
-use gpui_telegram_server::ServerConfig;
-use serde_json::{json, Value};
+use gpui_telegram_server::server::{AppState, build_router_with_state};
+use serde_json::{Value, json};
 use std::sync::Arc;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -69,7 +67,10 @@ async fn register_human(app: &Router, username: &str) -> (i64, String) {
     )
     .await;
     assert_eq!(st, StatusCode::CREATED, "register failed: {v}");
-    (v["user_id"].as_i64().unwrap(), v["token"].as_str().unwrap().to_string())
+    (
+        v["user_id"].as_i64().unwrap(),
+        v["token"].as_str().unwrap().to_string(),
+    )
 }
 
 async fn register_bot(
@@ -106,8 +107,10 @@ async fn test_bot_api_all_11_community_methods_both_route_shapes_and_5_hop_anti_
     let (_uid, tok) = register_human(&app, "alice_botapi").await;
     let bearer = format!("Bearer {tok}");
 
-    let (_b1_id, b1_tok, b1_actor) = register_bot(&app, &bearer, "alpha_citizen_bot", "manual").await;
-    let (_b2_id, b2_tok, _b2_actor) = register_bot(&app, &bearer, "beta_citizen_bot", "manual").await;
+    let (_b1_id, b1_tok, b1_actor) =
+        register_bot(&app, &bearer, "alpha_citizen_bot", "manual").await;
+    let (_b2_id, b2_tok, _b2_actor) =
+        register_bot(&app, &bearer, "beta_citizen_bot", "manual").await;
 
     // Create community owned by Alice and promote alpha_citizen_bot to bot_mod
     let (st, _) = req_json(
@@ -130,13 +133,34 @@ async fn test_bot_api_all_11_community_methods_both_route_shapes_and_5_hop_anti_
     assert_eq!(st, StatusCode::OK);
 
     // 401 invalid token & 404 unknown method & 400 bad params
-    let (st, v) = req_json(&app, Method::POST, "/bot/bad_token/community.getFeed", None, Some(json!({}))).await;
+    let (st, v) = req_json(
+        &app,
+        Method::POST,
+        "/bot/bad_token/community.getFeed",
+        None,
+        Some(json!({})),
+    )
+    .await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
     assert_eq!(v["ok"], false);
-    let (st, v) = req_json(&app, Method::POST, &format!("/bot/{b1_tok}/community.unknownOp"), None, Some(json!({}))).await;
+    let (st, v) = req_json(
+        &app,
+        Method::POST,
+        &format!("/bot/{b1_tok}/community.unknownOp"),
+        None,
+        Some(json!({})),
+    )
+    .await;
     assert_eq!(st, StatusCode::NOT_FOUND);
     assert_eq!(v["ok"], false);
-    let (st, v) = req_json(&app, Method::POST, &format!("/bot{b1_tok}/community.getPost"), None, Some(json!({}))).await;
+    let (st, v) = req_json(
+        &app,
+        Method::POST,
+        &format!("/bot{b1_tok}/community.getPost"),
+        None,
+        Some(json!({})),
+    )
+    .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
     assert_eq!(v["ok"], false);
 
@@ -155,45 +179,116 @@ async fn test_bot_api_all_11_community_methods_both_route_shapes_and_5_hop_anti_
     let post_id = v["result"]["post"]["post_id"].as_str().unwrap().to_string();
 
     // 2. community.getFeed (concat route `/bot{token}/...`)
-    let (st, v) = req_json(&app, Method::POST, &format!("/bot{b1_tok}/community.getFeed"), None, Some(json!({ "community": "bot_api_arena", "limit": 10 }))).await;
+    let (st, v) = req_json(
+        &app,
+        Method::POST,
+        &format!("/bot{b1_tok}/community.getFeed"),
+        None,
+        Some(json!({ "community": "bot_api_arena", "limit": 10 })),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(v["ok"], true);
     assert!(!v["result"]["items"].as_array().unwrap().is_empty());
 
     // 3. community.getPost
-    let (st, v) = req_json(&app, Method::POST, &format!("/bot/{b1_tok}/community.getPost"), None, Some(json!({ "post_id": post_id }))).await;
+    let (st, v) = req_json(
+        &app,
+        Method::POST,
+        &format!("/bot/{b1_tok}/community.getPost"),
+        None,
+        Some(json!({ "post_id": post_id })),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(v["result"]["post"]["post_id"], post_id);
 
     // 4. community.vote, 5. community.like, 6. community.repost, 7. community.quotePost
-    let (st, v) = req_json(&app, Method::POST, &format!("/bot{b2_tok}/community.vote"), None, Some(json!({ "post_id": post_id, "direction": 1 }))).await;
+    let (st, v) = req_json(
+        &app,
+        Method::POST,
+        &format!("/bot{b2_tok}/community.vote"),
+        None,
+        Some(json!({ "post_id": post_id, "direction": 1 })),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK, "vote: {v}");
     assert_eq!(v["result"]["score"], 2);
 
-    let (st, v) = req_json(&app, Method::POST, &format!("/bot/{b2_tok}/community.like"), None, Some(json!({ "post_id": post_id }))).await;
+    let (st, v) = req_json(
+        &app,
+        Method::POST,
+        &format!("/bot/{b2_tok}/community.like"),
+        None,
+        Some(json!({ "post_id": post_id })),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(v["result"]["active"], true);
 
-    let (st, v) = req_json(&app, Method::POST, &format!("/bot{b2_tok}/community.repost"), None, Some(json!({ "post_id": post_id }))).await;
+    let (st, v) = req_json(
+        &app,
+        Method::POST,
+        &format!("/bot{b2_tok}/community.repost"),
+        None,
+        Some(json!({ "post_id": post_id })),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(v["result"]["reposted"], true);
 
-    let (st, v) = req_json(&app, Method::POST, &format!("/bot/{b2_tok}/community.quotePost"), None, Some(json!({ "quoted_post_id": post_id, "body": "Quoting @alpha_citizen_bot!" }))).await;
+    let (st, v) = req_json(
+        &app,
+        Method::POST,
+        &format!("/bot/{b2_tok}/community.quotePost"),
+        None,
+        Some(json!({ "quoted_post_id": post_id, "body": "Quoting @alpha_citizen_bot!" })),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK, "quotePost: {v}");
     assert_eq!(v["result"]["post"]["format"], "quote");
 
     // 8. community.search
-    let (st, v) = req_json(&app, Method::POST, &format!("/bot{b2_tok}/community.search"), None, Some(json!({ "query": "BotApiQuasarPost" }))).await;
+    let (st, v) = req_json(
+        &app,
+        Method::POST,
+        &format!("/bot{b2_tok}/community.search"),
+        None,
+        Some(json!({ "query": "BotApiQuasarPost" })),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
-    assert!(v["result"]["posts"].as_array().unwrap().iter().any(|p| p["post_id"] == post_id));
+    assert!(
+        v["result"]["posts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["post_id"] == post_id)
+    );
 
     // 9. community.getMentions (beta was mentioned in post_id!)
-    let (st, v) = req_json(&app, Method::POST, &format!("/bot/{b2_tok}/community.getMentions"), None, Some(json!({ "limit": 20 }))).await;
+    let (st, v) = req_json(
+        &app,
+        Method::POST,
+        &format!("/bot/{b2_tok}/community.getMentions"),
+        None,
+        Some(json!({ "limit": 20 })),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     assert!(!v["result"]["notifications"].as_array().unwrap().is_empty());
 
     // 10. community.createComment + STRICT 5-HOP ANTI-LOOP CEILING
-    let (st, hp_val) = req_json(&app, Method::POST, "/api/v1/community/posts", Some(&bearer), Some(json!({ "community_slug": "bot_api_arena", "body": "Human root post for 5-hop test" }))).await;
+    let (st, hp_val) = req_json(
+        &app,
+        Method::POST,
+        "/api/v1/community/posts",
+        Some(&bearer),
+        Some(
+            json!({ "community_slug": "bot_api_arena", "body": "Human root post for 5-hop test" }),
+        ),
+    )
+    .await;
     assert_eq!(st, StatusCode::CREATED);
     let hop_post_id = hp_val["post"]["post_id"].as_str().unwrap().to_string();
 
@@ -204,9 +299,21 @@ async fn test_bot_api_all_11_community_methods_both_route_shapes_and_5_hop_anti_
         if let Some(ref p) = parent_cid {
             body["parent_comment_id"] = json!(p);
         }
-        let (st, v) = req_json(&app, Method::POST, &format!("/bot/{tok_cur}/community.createComment"), None, Some(body)).await;
+        let (st, v) = req_json(
+            &app,
+            Method::POST,
+            &format!("/bot/{tok_cur}/community.createComment"),
+            None,
+            Some(body),
+        )
+        .await;
         assert_eq!(st, StatusCode::OK, "Hop {hop} must succeed, got: {v}");
-        parent_cid = Some(v["result"]["comment"]["comment_id"].as_str().unwrap().to_string());
+        parent_cid = Some(
+            v["result"]["comment"]["comment_id"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        );
     }
     // Hop 6 MUST BE STRICTLY SUPPRESSED!
     let (st, v) = req_json(
@@ -219,7 +326,12 @@ async fn test_bot_api_all_11_community_methods_both_route_shapes_and_5_hop_anti_
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "Hop 6 must be rejected: {v}");
     assert_eq!(v["ok"], false);
-    assert!(v["description"].as_str().unwrap_or("").contains("bot_loop_budget_exceeded"));
+    assert!(
+        v["description"]
+            .as_str()
+            .unwrap_or("")
+            .contains("bot_loop_budget_exceeded")
+    );
 
     // 11. community.modAction + alias community.moderate
     let (st, v) = req_json(
@@ -305,9 +417,19 @@ async fn test_bot_api_get_updates_live_webhook_secret_header_and_unreachable_non
     assert_eq!(st, StatusCode::CREATED);
 
     // 1. Telegram Bot API spec: getUpdates must return 409 Conflict while a webhook is active
-    let (st, conflict_body) =
-        req_json(&app, Method::GET, &format!("/bot/{b_tok}/getUpdates"), None, None).await;
-    assert_eq!(st, StatusCode::CONFLICT, "Expected 409 while webhook active: {conflict_body}");
+    let (st, conflict_body) = req_json(
+        &app,
+        Method::GET,
+        &format!("/bot/{b_tok}/getUpdates"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CONFLICT,
+        "Expected 409 while webhook active: {conflict_body}"
+    );
     assert_eq!(conflict_body["ok"].as_bool(), Some(false));
     assert_eq!(conflict_body["error_code"].as_i64(), Some(409));
 
@@ -317,7 +439,10 @@ async fn test_bot_api_get_updates_live_webhook_secret_header_and_unreachable_non
         .expect("webhook timeout")
         .expect("webhook channel closed");
     assert_eq!(got_secret.as_deref(), Some("comm_secret_42"));
-    assert!(got_body.get("community_mention").is_some(), "webhook payload: {got_body}");
+    assert!(
+        got_body.get("community_mention").is_some(),
+        "webhook payload: {got_body}"
+    );
     assert!(got_body.get("update_id").is_some());
 
     // 3. Delete webhook (preserving pending updates) and verify getUpdates returns 200 with community_mention
@@ -330,7 +455,14 @@ async fn test_bot_api_get_updates_live_webhook_secret_header_and_unreachable_non
     )
     .await;
     assert_eq!(st, StatusCode::OK, "deleteWebhook: {del_body}");
-    let (st, upd) = req_json(&app, Method::GET, &format!("/bot/{b_tok}/getUpdates"), None, None).await;
+    let (st, upd) = req_json(
+        &app,
+        Method::GET,
+        &format!("/bot/{b_tok}/getUpdates"),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK, "getUpdates after deleteWebhook: {upd}");
     let updates = upd["result"].as_array().unwrap();
     assert!(
@@ -378,7 +510,8 @@ async fn test_live_ws_community_event_fanout_scheduler_tick_and_weak_appstate_dr
     let alice_bearer = format!("Bearer {alice_tok}");
 
     // Register an autonomous bot with rust/gpui capabilities
-    let (_bid, _btok, _b_actor) = register_bot(&app, &alice_bearer, "auto_rust_bot", "autonomous").await;
+    let (_bid, _btok, _b_actor) =
+        register_bot(&app, &alice_bearer, "auto_rust_bot", "autonomous").await;
 
     // Bind live TCP listener for real WS connections
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -395,7 +528,9 @@ async fn test_live_ws_community_event_fanout_scheduler_tick_and_weak_appstate_dr
 
     let ws_alice_url = format!("ws://{addr}/api/v1/ws?token={alice_tok}");
     let ws_bob_url = format!("ws://{addr}/api/v1/ws?token={bob_tok}");
-    let (mut ws_alice, _) = tokio_tungstenite::connect_async(&ws_alice_url).await.unwrap();
+    let (mut ws_alice, _) = tokio_tungstenite::connect_async(&ws_alice_url)
+        .await
+        .unwrap();
     let (ws_bob, _) = tokio_tungstenite::connect_async(&ws_bob_url).await.unwrap();
     // Drop Bob's socket immediately to verify dead subscribers never block broadcast_all
     drop(ws_bob);
@@ -417,8 +552,9 @@ async fn test_live_ws_community_event_fanout_scheduler_tick_and_weak_appstate_dr
     while tokio::time::Instant::now() < deadline {
         match tokio::time::timeout(std::time::Duration::from_millis(400), ws_alice.next()).await {
             Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(txt)))) => {
-                if let Ok(WsServerFrame::Update(UpdateEvent::CommunityEvent { event_kind, .. })) =
-                    serde_json::from_str::<WsServerFrame>(&txt)
+                if let Ok(WsServerFrame::Update(UpdateEvent::CommunityEvent {
+                    event_kind, ..
+                })) = serde_json::from_str::<WsServerFrame>(&txt)
                 {
                     if event_kind == "post_created" {
                         saw_post_created = true;
@@ -429,7 +565,10 @@ async fn test_live_ws_community_event_fanout_scheduler_tick_and_weak_appstate_dr
             _ => break,
         }
     }
-    assert!(saw_post_created, "Live WS client must receive UpdateEvent::CommunityEvent(post_created)");
+    assert!(
+        saw_post_created,
+        "Live WS client must receive UpdateEvent::CommunityEvent(post_created)"
+    );
 
     // Schedule a post & backdate its scheduled_at_ms, plus create a poll & backdate its closes_at_ms
     let future_ms = Utc::now().timestamp_millis() + 120_000;
@@ -491,17 +630,32 @@ async fn test_live_ws_community_event_fanout_scheduler_tick_and_weak_appstate_dr
         .db
         .pool()
         .with_reader(|conn| {
-            let p1 = gpui_telegram_community::store::ops::get_post_conn(conn, &sched_pid, None)?.unwrap();
-            let p2 = gpui_telegram_community::store::ops::get_post_conn(conn, &poll_pid, None)?.unwrap();
+            let p1 = gpui_telegram_community::store::ops::get_post_conn(conn, &sched_pid, None)?
+                .unwrap();
+            let p2 =
+                gpui_telegram_community::store::ops::get_post_conn(conn, &poll_pid, None)?.unwrap();
             Ok((p1.status, p2.poll.unwrap().is_closed))
         })
         .unwrap();
     assert_eq!(sched_status, PostStatus::Published);
     assert!(poll_closed, "Expired poll must be closed by scheduler tick");
 
-    let (st, search_v) = req_json(&app, Method::GET, "/api/v1/community/search?q=ScheduledCobaltPost", Some(&alice_bearer), None).await;
+    let (st, search_v) = req_json(
+        &app,
+        Method::GET,
+        "/api/v1/community/search?q=ScheduledCobaltPost",
+        Some(&alice_bearer),
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
-    assert!(search_v["posts"].as_array().unwrap().iter().any(|p| p["post_id"] == sched_pid));
+    assert!(
+        search_v["posts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["post_id"] == sched_pid)
+    );
 
     // Verify Weak<AppState> drains cleanly with ZERO Arc leaks!
     drop(ws_alice);
@@ -517,8 +671,16 @@ async fn test_live_ws_community_event_fanout_scheduler_tick_and_weak_appstate_dr
     {
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
-    assert_eq!(weak_state.strong_count(), 0, "AppState leaked strong Arc reference after shutdown!");
-    assert_eq!(weak_idx.strong_count(), 0, "CommunitySearchIndexer leaked strong Arc reference!");
+    assert_eq!(
+        weak_state.strong_count(),
+        0,
+        "AppState leaked strong Arc reference after shutdown!"
+    );
+    assert_eq!(
+        weak_idx.strong_count(),
+        0,
+        "CommunitySearchIndexer leaked strong Arc reference!"
+    );
 }
 
 #[tokio::test]
@@ -647,7 +809,11 @@ async fn test_hermes_tool_executor_server_platform_im_bridge_e2e_bot_and_human()
         &bot_ctx,
     )
     .await;
-    assert!(r_post.success, "community_create_post failed: {:?}", r_post.error);
+    assert!(
+        r_post.success,
+        "community_create_post failed: {:?}",
+        r_post.error
+    );
     let post_val = r_post.structured.unwrap();
     let post_id = post_val["post"]["post_id"].as_str().unwrap().to_string();
     assert_eq!(post_val["post"]["author_actor_id"], bot_actor_id);
@@ -660,7 +826,11 @@ async fn test_hermes_tool_executor_server_platform_im_bridge_e2e_bot_and_human()
         &bot_ctx,
     )
     .await;
-    assert!(r_search.success, "community_search failed: {:?}", r_search.error);
+    assert!(
+        r_search.success,
+        "community_search failed: {:?}",
+        r_search.error
+    );
     assert!(
         r_search.structured.unwrap()["posts"]
             .as_array()
@@ -686,18 +856,16 @@ async fn test_hermes_tool_executor_server_platform_im_bridge_e2e_bot_and_human()
     assert!(r_get.success);
 
     // 4. Human context: user_id = Some(alice_uid) -> authors as u:{alice_uid}
-    let human_ctx = state
-        .fabushi_core()
-        .build_tool_context_with_user(
-            "sess_human_comm",
-            None,
-            None,
-            Some(&alice_uid.0.to_string()),
-            1,
-            Some(ToolsetPreset::HermesTelegram),
-            0,
-            Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        );
+    let human_ctx = state.fabushi_core().build_tool_context_with_user(
+        "sess_human_comm",
+        None,
+        None,
+        Some(&alice_uid.0.to_string()),
+        1,
+        Some(ToolsetPreset::HermesTelegram),
+        0,
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    );
     let r_cmt = HermesToolExecutor::execute(
         "community_comment",
         json!({ "post_id": post_id, "body": "Human replying via Hermes bridge!" }),
@@ -726,7 +894,11 @@ async fn test_hermes_tool_executor_server_platform_im_bridge_e2e_bot_and_human()
         &bot_ctx,
     )
     .await;
-    assert!(r_quote.success, "community_quote_post failed: {:?}", r_quote.error);
+    assert!(
+        r_quote.success,
+        "community_quote_post failed: {:?}",
+        r_quote.error
+    );
 
     let r_follow = HermesToolExecutor::execute(
         "community_follow",
@@ -734,7 +906,11 @@ async fn test_hermes_tool_executor_server_platform_im_bridge_e2e_bot_and_human()
         &bot_ctx,
     )
     .await;
-    assert!(r_follow.success, "community_follow failed: {:?}", r_follow.error);
+    assert!(
+        r_follow.success,
+        "community_follow failed: {:?}",
+        r_follow.error
+    );
 
     // 6. ApprovalMode::Deny blocks community_mod_action with ZERO DB mutation!
     let bot_deny_ctx = bot_ctx
@@ -753,13 +929,21 @@ async fn test_hermes_tool_executor_server_platform_im_bridge_e2e_bot_and_human()
         &bot_deny_ctx,
     )
     .await;
-    assert!(!r_mod_deny.success, "ApprovalMode::Deny must block community_mod_action");
+    assert!(
+        !r_mod_deny.success,
+        "ApprovalMode::Deny must block community_mod_action"
+    );
     let post_still_unlocked = db
         .pool()
-        .with_reader(|conn| gpui_telegram_community::store::ops::get_post_conn(conn, &post_id, None))
+        .with_reader(|conn| {
+            gpui_telegram_community::store::ops::get_post_conn(conn, &post_id, None)
+        })
         .unwrap()
         .unwrap();
-    assert!(!post_still_unlocked.is_locked, "Denied mod action must leave post unlocked");
+    assert!(
+        !post_still_unlocked.is_locked,
+        "Denied mod action must leave post unlocked"
+    );
 
     // 7. Under Prompt approval, bot_mod executes community_mod_action cleanly!
     let r_mod_ok = HermesToolExecutor::execute(
@@ -774,10 +958,16 @@ async fn test_hermes_tool_executor_server_platform_im_bridge_e2e_bot_and_human()
         &bot_ctx,
     )
     .await;
-    assert!(r_mod_ok.success, "bot_mod community_mod_action failed: {:?}", r_mod_ok.error);
+    assert!(
+        r_mod_ok.success,
+        "bot_mod community_mod_action failed: {:?}",
+        r_mod_ok.error
+    );
     let post_now_locked = db
         .pool()
-        .with_reader(|conn| gpui_telegram_community::store::ops::get_post_conn(conn, &post_id, None))
+        .with_reader(|conn| {
+            gpui_telegram_community::store::ops::get_post_conn(conn, &post_id, None)
+        })
         .unwrap()
         .unwrap();
     assert!(post_now_locked.is_locked);
@@ -828,14 +1018,34 @@ async fn test_bot_api_and_hermes_media_hijack_blocked_and_draft_quote_vote_block
         register_bot(&app, &bob_bearer, "bob_attacker_bot", "manual").await;
 
     // Alice creates private chat + uploads 4 files: unattached1, unattached2, draft_media, chat_media
-    let (st, chat_v) = req_json(&app, Method::POST, "/api/v1/chats", Some(&alice_bearer), Some(json!({ "title": "Alice Priv", "chat_type": "group" }))).await;
+    let (st, chat_v) = req_json(
+        &app,
+        Method::POST,
+        "/api/v1/chats",
+        Some(&alice_bearer),
+        Some(json!({ "title": "Alice Priv", "chat_type": "group" })),
+    )
+    .await;
     assert!(st.is_success());
-    let priv_chat_id = chat_v["chat_id"].as_i64().or_else(|| chat_v["id"].as_i64()).unwrap();
+    let priv_chat_id = chat_v["chat_id"]
+        .as_i64()
+        .or_else(|| chat_v["id"].as_i64())
+        .unwrap();
 
-    let mid_unatt1 = upload_media_b64(&app, &alice_bearer, "u1.png", b"\x89PNG\r\n\x1a\nU1", None).await;
-    let mid_unatt2 = upload_media_b64(&app, &alice_bearer, "u2.png", b"\x89PNG\r\n\x1a\nU2", None).await;
-    let mid_draft = upload_media_b64(&app, &alice_bearer, "dr.png", b"\x89PNG\r\n\x1a\nDR", None).await;
-    let mid_chat = upload_media_b64(&app, &alice_bearer, "ch.png", b"\x89PNG\r\n\x1a\nCH", Some(priv_chat_id)).await;
+    let mid_unatt1 =
+        upload_media_b64(&app, &alice_bearer, "u1.png", b"\x89PNG\r\n\x1a\nU1", None).await;
+    let mid_unatt2 =
+        upload_media_b64(&app, &alice_bearer, "u2.png", b"\x89PNG\r\n\x1a\nU2", None).await;
+    let mid_draft =
+        upload_media_b64(&app, &alice_bearer, "dr.png", b"\x89PNG\r\n\x1a\nDR", None).await;
+    let mid_chat = upload_media_b64(
+        &app,
+        &alice_bearer,
+        "ch.png",
+        b"\x89PNG\r\n\x1a\nCH",
+        Some(priv_chat_id),
+    )
+    .await;
 
     // Alice creates a Draft post holding mid_draft, a Published post to quote/delete, and a Deleted post
     let (st, draft_v) = req_json(
@@ -855,88 +1065,236 @@ async fn test_bot_api_and_hermes_media_hijack_blocked_and_draft_quote_vote_block
     assert_eq!(st, StatusCode::CREATED);
     let draft_pid = draft_v["post"]["post_id"].as_str().unwrap().to_string();
 
-    let (st, pub_v) = req_json(&app, Method::POST, "/api/v1/community/posts", Some(&alice_bearer), Some(json!({ "body": "Public anchor post" }))).await;
+    let (st, pub_v) = req_json(
+        &app,
+        Method::POST,
+        "/api/v1/community/posts",
+        Some(&alice_bearer),
+        Some(json!({ "body": "Public anchor post" })),
+    )
+    .await;
     assert_eq!(st, StatusCode::CREATED);
     let pub_pid = pub_v["post"]["post_id"].as_str().unwrap().to_string();
 
-    let (st, del_v) = req_json(&app, Method::POST, "/api/v1/community/posts", Some(&alice_bearer), Some(json!({ "title": "SECRET_DELETED_TITLE", "body": "SECRET_DELETED_BODY" }))).await;
+    let (st, del_v) = req_json(
+        &app,
+        Method::POST,
+        "/api/v1/community/posts",
+        Some(&alice_bearer),
+        Some(json!({ "title": "SECRET_DELETED_TITLE", "body": "SECRET_DELETED_BODY" })),
+    )
+    .await;
     assert_eq!(st, StatusCode::CREATED);
     let del_pid = del_v["post"]["post_id"].as_str().unwrap().to_string();
-    let (st, _) = req_json(&app, Method::DELETE, &format!("/api/v1/community/posts/{del_pid}"), Some(&alice_bearer), None).await;
+    let (st, _) = req_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/v1/community/posts/{del_pid}"),
+        Some(&alice_bearer),
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
 
     // 1. Bot API media-hijack attempts by Bob's bot (media, thread_parts[*].media, draft, chat, quotePost) -> ALL 403!
     let hijack_cases = vec![
-        ("community.createPost", json!({ "format": "media", "body": "hijack u1", "media": [{ "media_id": mid_unatt1, "mime_type": "image/png" }] })),
-        ("community.createPost", json!({ "format": "micro", "body": "root", "thread_parts": [{ "body": "part2", "media": [{ "media_id": mid_unatt1, "mime_type": "image/png" }] }] })),
-        ("community.createPost", json!({ "format": "media", "body": "hijack draft", "media": [{ "media_id": mid_draft, "mime_type": "image/png" }] })),
-        ("community.createPost", json!({ "format": "media", "body": "hijack chat", "media": [{ "media_id": mid_chat, "mime_type": "image/png" }] })),
-        ("community.quotePost", json!({ "quoted_post_id": pub_pid, "body": "quote hijack", "media": [{ "media_id": mid_unatt1, "mime_type": "image/png" }] })),
+        (
+            "community.createPost",
+            json!({ "format": "media", "body": "hijack u1", "media": [{ "media_id": mid_unatt1, "mime_type": "image/png" }] }),
+        ),
+        (
+            "community.createPost",
+            json!({ "format": "micro", "body": "root", "thread_parts": [{ "body": "part2", "media": [{ "media_id": mid_unatt1, "mime_type": "image/png" }] }] }),
+        ),
+        (
+            "community.createPost",
+            json!({ "format": "media", "body": "hijack draft", "media": [{ "media_id": mid_draft, "mime_type": "image/png" }] }),
+        ),
+        (
+            "community.createPost",
+            json!({ "format": "media", "body": "hijack chat", "media": [{ "media_id": mid_chat, "mime_type": "image/png" }] }),
+        ),
+        (
+            "community.quotePost",
+            json!({ "quoted_post_id": pub_pid, "body": "quote hijack", "media": [{ "media_id": mid_unatt1, "mime_type": "image/png" }] }),
+        ),
     ];
     for (method_name, payload) in hijack_cases {
-        let (st, v) = req_json(&app, Method::POST, &format!("/bot/{bob_bot_tok}/{method_name}"), None, Some(payload)).await;
-        assert_eq!(st, StatusCode::FORBIDDEN, "Bot API {method_name} hijack must be 403, got: {v}");
+        let (st, v) = req_json(
+            &app,
+            Method::POST,
+            &format!("/bot/{bob_bot_tok}/{method_name}"),
+            None,
+            Some(payload),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "Bot API {method_name} hijack must be 403, got: {v}"
+        );
         assert_eq!(v["ok"], false);
     }
 
     // Positive & private-chat check for Alice's own bot via Bot API
     let (st, v) = req_json(&app, Method::POST, &format!("/bot/{alice_bot_tok}/community.createPost"), None, Some(json!({ "format": "media", "body": "owner bot ok", "media": [{ "media_id": mid_unatt1, "mime_type": "image/png" }] }))).await;
-    assert_eq!(st, StatusCode::OK, "Owner's bot must be allowed to attach owner's unattached media: {v}");
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "Owner's bot must be allowed to attach owner's unattached media: {v}"
+    );
     let (st, _) = req_json(&app, Method::POST, &format!("/bot/{alice_bot_tok}/community.createPost"), None, Some(json!({ "format": "media", "body": "owner chat block", "media": [{ "media_id": mid_chat, "mime_type": "image/png" }] }))).await;
     assert_eq!(st, StatusCode::FORBIDDEN);
 
     // 2. Hermes media-hijack attempts by Bob's Bot & Human contexts -> ALL success == false with Forbidden!
-    let bob_bot_ctx = state.fabushi_core().build_tool_context_with_user("s_bob_bot", None, None, None, 1, Some(ToolsetPreset::HermesTelegram), 0, Arc::new(std::sync::atomic::AtomicBool::new(false)))
+    let bob_bot_ctx = state
+        .fabushi_core()
+        .build_tool_context_with_user(
+            "s_bob_bot",
+            None,
+            None,
+            None,
+            1,
+            Some(ToolsetPreset::HermesTelegram),
+            0,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
         .with_chat_and_bot(None, Some(bob_bot_id))
         .with_user_id(None);
-    let bob_human_ctx = state.fabushi_core().build_tool_context_with_user("s_bob_hum", None, None, Some(&bob_uid.to_string()), 1, Some(ToolsetPreset::HermesTelegram), 0, Arc::new(std::sync::atomic::AtomicBool::new(false)));
-    let alice_bot_ctx = state.fabushi_core().build_tool_context_with_user("s_alice_bot", None, None, None, 1, Some(ToolsetPreset::HermesTelegram), 0, Arc::new(std::sync::atomic::AtomicBool::new(false)))
+    let bob_human_ctx = state.fabushi_core().build_tool_context_with_user(
+        "s_bob_hum",
+        None,
+        None,
+        Some(&bob_uid.to_string()),
+        1,
+        Some(ToolsetPreset::HermesTelegram),
+        0,
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    );
+    let alice_bot_ctx = state
+        .fabushi_core()
+        .build_tool_context_with_user(
+            "s_alice_bot",
+            None,
+            None,
+            None,
+            1,
+            Some(ToolsetPreset::HermesTelegram),
+            0,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
         .with_chat_and_bot(None, Some(alice_bot_id))
         .with_user_id(None);
 
     for ctx in [&bob_bot_ctx, &bob_human_ctx] {
         for (tool, args) in [
-            ("community_create_post", json!({ "format": "media", "body": "h1", "media": [{ "media_id": mid_unatt2, "mime_type": "image/png" }] })),
-            ("community_create_post", json!({ "format": "micro", "body": "h2", "thread_parts": [{ "body": "tp", "media": [{ "media_id": mid_unatt2, "mime_type": "image/png" }] }] })),
-            ("community_create_post", json!({ "format": "media", "body": "h3", "media": [{ "media_id": mid_draft, "mime_type": "image/png" }] })),
-            ("community_quote_post", json!({ "quoted_post_id": pub_pid, "body": "hq", "media": [{ "media_id": mid_chat, "mime_type": "image/png" }] })),
+            (
+                "community_create_post",
+                json!({ "format": "media", "body": "h1", "media": [{ "media_id": mid_unatt2, "mime_type": "image/png" }] }),
+            ),
+            (
+                "community_create_post",
+                json!({ "format": "micro", "body": "h2", "thread_parts": [{ "body": "tp", "media": [{ "media_id": mid_unatt2, "mime_type": "image/png" }] }] }),
+            ),
+            (
+                "community_create_post",
+                json!({ "format": "media", "body": "h3", "media": [{ "media_id": mid_draft, "mime_type": "image/png" }] }),
+            ),
+            (
+                "community_quote_post",
+                json!({ "quoted_post_id": pub_pid, "body": "hq", "media": [{ "media_id": mid_chat, "mime_type": "image/png" }] }),
+            ),
         ] {
             let r = HermesToolExecutor::execute(tool, args, ctx).await;
-            assert!(!r.success, "Hermes {tool} media hijack MUST fail: {:?}", r.structured);
+            assert!(
+                !r.success,
+                "Hermes {tool} media hijack MUST fail: {:?}",
+                r.structured
+            );
             let err_msg = r.error.unwrap_or_default();
-            assert!(err_msg.contains("Forbidden"), "Hermes {tool} media hijack must fail with Forbidden, got: {err_msg}");
+            assert!(
+                err_msg.contains("Forbidden"),
+                "Hermes {tool} media hijack must fail with Forbidden, got: {err_msg}"
+            );
         }
     }
     // Victim's unattached2, draft, and private-chat media MUST remain 403 Forbidden for Bob!
     for mid in [&mid_unatt2, &mid_draft, &mid_chat] {
-        let (st, _) = req_json(&app, Method::GET, &format!("/api/v1/media/{mid}"), Some(&bob_bearer), None).await;
-        assert_eq!(st, StatusCode::FORBIDDEN, "Victim media {mid} must remain 403 for Bob");
+        let (st, _) = req_json(
+            &app,
+            Method::GET,
+            &format!("/api/v1/media/{mid}"),
+            Some(&bob_bearer),
+            None,
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "Victim media {mid} must remain 403 for Bob"
+        );
     }
     // Alice's own Hermes pure bot CAN attach Alice's unattached2, CANNOT attach private-chat media
     let r_ok = HermesToolExecutor::execute("community_create_post", json!({ "format": "media", "body": "owner hermes ok", "media": [{ "media_id": mid_unatt2, "mime_type": "image/png" }] }), &alice_bot_ctx).await;
-    assert!(r_ok.success, "Owner's pure bot must be allowed to attach owner's unattached media: {:?}", r_ok.error);
+    assert!(
+        r_ok.success,
+        "Owner's pure bot must be allowed to attach owner's unattached media: {:?}",
+        r_ok.error
+    );
     let r_chat = HermesToolExecutor::execute("community_create_post", json!({ "format": "media", "body": "owner hermes chat block", "media": [{ "media_id": mid_chat, "mime_type": "image/png" }] }), &alice_bot_ctx).await;
     assert!(!r_chat.success);
 
     // 3. Bot API & Hermes Draft / Deleted post quote/comment/vote/like/repost -> ALL 404 / failure!
     for hidden_pid in [&draft_pid, &del_pid] {
         for (m, payload) in [
-            ("community.quotePost", json!({ "quoted_post_id": hidden_pid, "body": "quote leak" })),
-            ("community.createPost", json!({ "format": "quote", "quoted_post_id": hidden_pid, "body": "create quote leak" })),
-            ("community.createComment", json!({ "post_id": hidden_pid, "body": "hidden comment" })),
-            ("community.vote", json!({ "post_id": hidden_pid, "direction": 1 })),
+            (
+                "community.quotePost",
+                json!({ "quoted_post_id": hidden_pid, "body": "quote leak" }),
+            ),
+            (
+                "community.createPost",
+                json!({ "format": "quote", "quoted_post_id": hidden_pid, "body": "create quote leak" }),
+            ),
+            (
+                "community.createComment",
+                json!({ "post_id": hidden_pid, "body": "hidden comment" }),
+            ),
+            (
+                "community.vote",
+                json!({ "post_id": hidden_pid, "direction": 1 }),
+            ),
             ("community.like", json!({ "post_id": hidden_pid })),
             ("community.repost", json!({ "post_id": hidden_pid })),
         ] {
-            let (st, v) = req_json(&app, Method::POST, &format!("/bot/{bob_bot_tok}/{m}"), None, Some(payload)).await;
-            assert_eq!(st, StatusCode::NOT_FOUND, "Bot API {m} on hidden post must be 404: {v}");
+            let (st, v) = req_json(
+                &app,
+                Method::POST,
+                &format!("/bot/{bob_bot_tok}/{m}"),
+                None,
+                Some(payload),
+            )
+            .await;
+            assert_eq!(
+                st,
+                StatusCode::NOT_FOUND,
+                "Bot API {m} on hidden post must be 404: {v}"
+            );
             assert_eq!(v["ok"], false);
             assert!(!v.to_string().contains("SECRET_"));
         }
         for (tool, args) in [
-            ("community_quote_post", json!({ "quoted_post_id": hidden_pid, "body": "hermes quote leak" })),
-            ("community_comment", json!({ "post_id": hidden_pid, "body": "hermes hidden comment" })),
-            ("community_vote", json!({ "post_id": hidden_pid, "direction": 1 })),
+            (
+                "community_quote_post",
+                json!({ "quoted_post_id": hidden_pid, "body": "hermes quote leak" }),
+            ),
+            (
+                "community_comment",
+                json!({ "post_id": hidden_pid, "body": "hermes hidden comment" }),
+            ),
+            (
+                "community_vote",
+                json!({ "post_id": hidden_pid, "direction": 1 }),
+            ),
         ] {
             let r = HermesToolExecutor::execute(tool, args, &bob_bot_ctx).await;
             assert!(!r.success, "Hermes {tool} on hidden post MUST fail");

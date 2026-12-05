@@ -68,8 +68,19 @@ impl Render for NotificationsManagerDefault {
                     .bg(rgb(0x18222D))
                     .rounded(px(8.0))
                     .shadow_lg()
-                    .child(div().font_weight(FontWeight::BOLD).text_sm().text_color(rgb(0xFFFFFF)).child(card.title.clone()))
-                    .child(div().text_xs().text_color(rgb(0x82868A)).child(card.snippet.clone()))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::BOLD)
+                            .text_sm()
+                            .text_color(rgb(0xFFFFFF))
+                            .child(card.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x82868A))
+                            .child(card.snippet.clone()),
+                    )
             }))
     }
 }

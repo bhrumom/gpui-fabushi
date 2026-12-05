@@ -78,9 +78,7 @@ impl SlashCommandParser {
             return None;
         }
         let (cmd_raw, bot_mention) = match head.split_once('@') {
-            Some((cmd, bot)) if !cmd.is_empty() && !bot.is_empty() => {
-                (cmd, Some(bot.to_string()))
-            }
+            Some((cmd, bot)) if !cmd.is_empty() && !bot.is_empty() => (cmd, Some(bot.to_string())),
             _ => (head, None),
         };
         if !cmd_raw
@@ -213,16 +211,36 @@ pub enum CommandUiEffect {
     None,
     OpenTalkMode,
     OpenRemoteComputer,
-    OpenHermesStudio { tab: String },
+    OpenHermesStudio {
+        tab: String,
+    },
     ClearChatDisplay,
     RefreshSessionState,
-    LaunchMoa { prompt: String, models: Vec<String> },
-    StartGoalLoop { goal: String, max_iterations: usize },
-    RunCronNow { job_id: String },
-    StopActiveTurn { session_id: String },
-    SteerActiveTurn { session_id: String, instruction: String },
-    QueueMessage { session_id: String, message: String },
-    LearnFromSession { skill_name: Option<String> },
+    LaunchMoa {
+        prompt: String,
+        models: Vec<String>,
+    },
+    StartGoalLoop {
+        goal: String,
+        max_iterations: usize,
+    },
+    RunCronNow {
+        job_id: String,
+    },
+    StopActiveTurn {
+        session_id: String,
+    },
+    SteerActiveTurn {
+        session_id: String,
+        instruction: String,
+    },
+    QueueMessage {
+        session_id: String,
+        message: String,
+    },
+    LearnFromSession {
+        skill_name: Option<String>,
+    },
     DistillBrowserScript {
         app_id: String,
         slug: String,
@@ -230,7 +248,11 @@ pub enum CommandUiEffect {
         app_json: String,
     },
     ShowDiff,
-    ExportFile { filename: String, format: String, content: String },
+    ExportFile {
+        filename: String,
+        format: String,
+        content: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -384,7 +406,12 @@ pub trait CommandHost {
     }
     fn mcp_action(&mut self, action: &str, arg: Option<&str>) -> Result<String, String>;
 
-    fn memory_action(&mut self, target: &str, action: &str, args: &[String]) -> Result<String, String>;
+    fn memory_action(
+        &mut self,
+        target: &str,
+        action: &str,
+        args: &[String],
+    ) -> Result<String, String>;
     fn soul_action(&mut self, action: &str, text: Option<&str>) -> Result<String, String>;
     fn reload_memory(&mut self) -> Result<String, String>;
     fn honcho_action(&mut self, action: &str, arg: Option<&str>) -> Result<String, String>;
@@ -404,7 +431,11 @@ pub trait CommandHost {
 
     fn cron_action(&mut self, action: &str, args: &[String]) -> Result<String, String>;
     fn kanban_action(&mut self, action: &str, args: &[String]) -> Result<String, String>;
-    fn heartbeat_action(&mut self, action: &str, interval_secs: Option<u64>) -> Result<String, String>;
+    fn heartbeat_action(
+        &mut self,
+        action: &str,
+        interval_secs: Option<u64>,
+    ) -> Result<String, String>;
 
     fn approval_action(
         &mut self,
@@ -414,7 +445,12 @@ pub trait CommandHost {
     ) -> Result<String, String>;
     fn queue_action(&mut self, action: &str, text: Option<&str>) -> Result<String, String>;
     fn set_toggle(&mut self, key: &str, value: Option<&str>) -> Result<String, String>;
-    fn config_action(&mut self, action: &str, key: Option<&str>, val: Option<&str>) -> Result<String, String>;
+    fn config_action(
+        &mut self,
+        action: &str,
+        key: Option<&str>,
+        val: Option<&str>,
+    ) -> Result<String, String>;
 }
 
 // ============================================================================
@@ -445,7 +481,9 @@ pub struct StandaloneCommandHost {
 impl Default for StandaloneCommandHost {
     fn default() -> Self {
         let mut toolsets = HashMap::new();
-        for ts in ["core", "file", "terminal", "web", "memory", "skills", "kanban", "cronjob"] {
+        for ts in [
+            "core", "file", "terminal", "web", "memory", "skills", "kanban", "cronjob",
+        ] {
             toolsets.insert(ts.to_string(), true);
         }
         let mut toggles = HashMap::new();
@@ -652,7 +690,12 @@ impl CommandHost for StandaloneCommandHost {
         Ok(format!("MCP action={action} arg={}", arg.unwrap_or("")))
     }
 
-    fn memory_action(&mut self, target: &str, action: &str, args: &[String]) -> Result<String, String> {
+    fn memory_action(
+        &mut self,
+        target: &str,
+        action: &str,
+        args: &[String],
+    ) -> Result<String, String> {
         let store = if target == "user" {
             &mut self.user_entries
         } else {
@@ -698,7 +741,9 @@ impl CommandHost for StandaloneCommandHost {
     }
 
     fn search_sessions(&self, query: &str) -> Result<String, String> {
-        Ok(format!("Search results for '{query}': 0 matches in standalone host"))
+        Ok(format!(
+            "Search results for '{query}': 0 matches in standalone host"
+        ))
     }
 
     fn session_history(&self, limit: usize) -> Result<String, String> {
@@ -764,10 +809,17 @@ impl CommandHost for StandaloneCommandHost {
         if action == "add" && !args.is_empty() {
             self.kanban_cards.push(args.join(" "));
         }
-        Ok(format!("Kanban ({action}): {} cards", self.kanban_cards.len()))
+        Ok(format!(
+            "Kanban ({action}): {} cards",
+            self.kanban_cards.len()
+        ))
     }
 
-    fn heartbeat_action(&mut self, action: &str, interval_secs: Option<u64>) -> Result<String, String> {
+    fn heartbeat_action(
+        &mut self,
+        action: &str,
+        interval_secs: Option<u64>,
+    ) -> Result<String, String> {
         match action {
             "on" | "enable" => self.heartbeat_enabled = true,
             "off" | "disable" => self.heartbeat_enabled = false,
@@ -794,9 +846,15 @@ impl CommandHost for StandaloneCommandHost {
                 Some("on") | Some("true") => true,
                 _ => !self.yolo,
             };
-            return Ok(format!("YOLO mode: {}", if self.yolo { "ON" } else { "OFF" }));
+            return Ok(format!(
+                "YOLO mode: {}",
+                if self.yolo { "ON" } else { "OFF" }
+            ));
         }
-        Ok(format!("Approval action '{action}' applied ({})", target.unwrap_or("latest")))
+        Ok(format!(
+            "Approval action '{action}' applied ({})",
+            target.unwrap_or("latest")
+        ))
     }
 
     fn queue_action(&mut self, action: &str, text: Option<&str>) -> Result<String, String> {
@@ -879,7 +937,9 @@ impl SlashCommandRegistry {
         };
         self.index_by_name.insert(name.to_string(), idx);
         for alias in aliases {
-            self.index_by_name.entry((*alias).to_string()).or_insert(idx);
+            self.index_by_name
+                .entry((*alias).to_string())
+                .or_insert(idx);
         }
         self.descriptors.push(desc);
     }
@@ -888,84 +948,511 @@ impl SlashCommandRegistry {
         use CommandCategory::*;
 
         // --- Session & History Management ---
-        self.add("help", &["h", "?"], "/help [command|category]", Session, "Show Fabushi slash commands and usage help", true);
-        self.add("new", &["start"], "/new [title]", Session, "Start a fresh conversation session", true);
-        self.add("reset", &[], "/reset", Session, "Reset current conversation and reload fresh snapshot", false);
-        self.add("clear", &[], "/clear", Session, "Clear messages in the active session", false);
-        self.add("compact", &[], "/compact [focus]", Session, "Summarize middle turns to fit context budget", true);
-        self.add("compress", &[], "/compress [focus]", Session, "Compress active conversation context with structured summary", true);
-        self.add("undo", &[], "/undo", Session, "Undo the last user/assistant turn pair", false);
-        self.add("rollback", &[], "/rollback [turn]", Session, "Restore files from automatic pre-edit checkpoints", true);
-        self.add("branch", &[], "/branch [name]", Session, "Fork current session into a new named branch", true);
-        self.add("branches", &[], "/branches", Session, "List all branches of the current conversation tree", false);
-        self.add("checkout", &[], "/checkout <branch_id|title>", Session, "Switch active session to another branch", true);
+        self.add(
+            "help",
+            &["h", "?"],
+            "/help [command|category]",
+            Session,
+            "Show Fabushi slash commands and usage help",
+            true,
+        );
+        self.add(
+            "new",
+            &["start"],
+            "/new [title]",
+            Session,
+            "Start a fresh conversation session",
+            true,
+        );
+        self.add(
+            "reset",
+            &[],
+            "/reset",
+            Session,
+            "Reset current conversation and reload fresh snapshot",
+            false,
+        );
+        self.add(
+            "clear",
+            &[],
+            "/clear",
+            Session,
+            "Clear messages in the active session",
+            false,
+        );
+        self.add(
+            "compact",
+            &[],
+            "/compact [focus]",
+            Session,
+            "Summarize middle turns to fit context budget",
+            true,
+        );
+        self.add(
+            "compress",
+            &[],
+            "/compress [focus]",
+            Session,
+            "Compress active conversation context with structured summary",
+            true,
+        );
+        self.add(
+            "undo",
+            &[],
+            "/undo",
+            Session,
+            "Undo the last user/assistant turn pair",
+            false,
+        );
+        self.add(
+            "rollback",
+            &[],
+            "/rollback [turn]",
+            Session,
+            "Restore files from automatic pre-edit checkpoints",
+            true,
+        );
+        self.add(
+            "branch",
+            &[],
+            "/branch [name]",
+            Session,
+            "Fork current session into a new named branch",
+            true,
+        );
+        self.add(
+            "branches",
+            &[],
+            "/branches",
+            Session,
+            "List all branches of the current conversation tree",
+            false,
+        );
+        self.add(
+            "checkout",
+            &[],
+            "/checkout <branch_id|title>",
+            Session,
+            "Switch active session to another branch",
+            true,
+        );
 
         // --- Model, Provider & MoA ---
-        self.add("model", &["m"], "/model [provider/model]", ModelAndProvider, "View or switch the active LLM model", true);
-        self.add("provider", &[], "/provider [list|use <id>]", ModelAndProvider, "Inspect or switch active inference provider", true);
+        self.add(
+            "model",
+            &["m"],
+            "/model [provider/model]",
+            ModelAndProvider,
+            "View or switch the active LLM model",
+            true,
+        );
+        self.add(
+            "provider",
+            &[],
+            "/provider [list|use <id>]",
+            ModelAndProvider,
+            "Inspect or switch active inference provider",
+            true,
+        );
         self.add("api-mode", &["apimode"], "/api-mode [chat_completions|codex_responses|anthropic_messages|gemini_generate_content|local_hermes]", ModelAndProvider, "Switch wire protocol mode", true);
-        self.add("moa", &[], "/moa <prompt>", ModelAndProvider, "Run Mixture-of-Agents across multiple models/perspectives and synthesize", true);
+        self.add(
+            "moa",
+            &[],
+            "/moa <prompt>",
+            ModelAndProvider,
+            "Run Mixture-of-Agents across multiple models/perspectives and synthesize",
+            true,
+        );
 
         // --- Tools, Toolsets, Skills & MCP ---
-        self.add("toolsets", &[], "/toolsets [list|enable <name>|disable <name>|preset <name>]", ToolsAndSkills, "Inspect or toggle the 28 Fabushi toolsets", true);
-        self.add("tools", &[], "/tools [filter]", ToolsAndSkills, "List active tools exposed to the model", true);
-        self.add("skills", &[], "/skills [search|list|approve <name>]", ToolsAndSkills, "List and manage SKILL.md skills", true);
-        self.add("skill", &[], "/skill <name>", ToolsAndSkills, "View full instructions for a specific SKILL.md skill", true);
-        self.add("learn", &[], "/learn [skill_name]", ToolsAndSkills, "Extract a reusable procedural skill from the current session", true);
-        self.add("distill", &["distill-script"], "/distill [name]", ToolsAndSkills, "Compile the recorded browser action trace into a reusable AutomationScriptApp", true);
-        self.add("mcp", &[], "/mcp [list|call <tool> <json>|status]", ToolsAndSkills, "Inspect and invoke MCP server tools", true);
+        self.add(
+            "toolsets",
+            &[],
+            "/toolsets [list|enable <name>|disable <name>|preset <name>]",
+            ToolsAndSkills,
+            "Inspect or toggle the 28 Fabushi toolsets",
+            true,
+        );
+        self.add(
+            "tools",
+            &[],
+            "/tools [filter]",
+            ToolsAndSkills,
+            "List active tools exposed to the model",
+            true,
+        );
+        self.add(
+            "skills",
+            &[],
+            "/skills [search|list|approve <name>]",
+            ToolsAndSkills,
+            "List and manage SKILL.md skills",
+            true,
+        );
+        self.add(
+            "skill",
+            &[],
+            "/skill <name>",
+            ToolsAndSkills,
+            "View full instructions for a specific SKILL.md skill",
+            true,
+        );
+        self.add(
+            "learn",
+            &[],
+            "/learn [skill_name]",
+            ToolsAndSkills,
+            "Extract a reusable procedural skill from the current session",
+            true,
+        );
+        self.add(
+            "distill",
+            &["distill-script"],
+            "/distill [name]",
+            ToolsAndSkills,
+            "Compile the recorded browser action trace into a reusable AutomationScriptApp",
+            true,
+        );
+        self.add(
+            "mcp",
+            &[],
+            "/mcp [list|call <tool> <json>|status]",
+            ToolsAndSkills,
+            "Inspect and invoke MCP server tools",
+            true,
+        );
 
         // --- Memory, Persona & Honcho ---
-        self.add("memory", &["mem"], "/memory [view|add <text>|replace <old> => <new>|remove <text>]", MemoryAndPersona, "Inspect or edit bounded MEMORY.md (2200 chars)", true);
-        self.add("soul", &[], "/soul [view|set <persona>]", MemoryAndPersona, "Inspect or update the bot's SOUL.md persona", true);
-        self.add("user", &[], "/user [view|add <text>|remove <text>]", MemoryAndPersona, "Inspect or edit bounded USER.md profile (1375 chars)", true);
-        self.add("honcho", &[], "/honcho [profile|query <text>|observe <note>]", MemoryAndPersona, "Inspect or query Honcho dialectic user model", true);
-        self.add("reload-memory", &["reload_memory"], "/reload-memory", MemoryAndPersona, "Refresh frozen MEMORY.md/USER.md snapshot mid-session", false);
+        self.add(
+            "memory",
+            &["mem"],
+            "/memory [view|add <text>|replace <old> => <new>|remove <text>]",
+            MemoryAndPersona,
+            "Inspect or edit bounded MEMORY.md (2200 chars)",
+            true,
+        );
+        self.add(
+            "soul",
+            &[],
+            "/soul [view|set <persona>]",
+            MemoryAndPersona,
+            "Inspect or update the bot's SOUL.md persona",
+            true,
+        );
+        self.add(
+            "user",
+            &[],
+            "/user [view|add <text>|remove <text>]",
+            MemoryAndPersona,
+            "Inspect or edit bounded USER.md profile (1375 chars)",
+            true,
+        );
+        self.add(
+            "honcho",
+            &[],
+            "/honcho [profile|query <text>|observe <note>]",
+            MemoryAndPersona,
+            "Inspect or query Honcho dialectic user model",
+            true,
+        );
+        self.add(
+            "reload-memory",
+            &["reload_memory"],
+            "/reload-memory",
+            MemoryAndPersona,
+            "Refresh frozen MEMORY.md/USER.md snapshot mid-session",
+            false,
+        );
 
         // --- Search, History & Export ---
-        self.add("search", &["find"], "/search <query>", InspectionAndExport, "Full-text search (FTS5 + CJK) across past sessions", true);
-        self.add("history", &[], "/history [limit]", InspectionAndExport, "Show recent turns in the active session", true);
-        self.add("sessions", &[], "/sessions [limit]", InspectionAndExport, "List persisted Fabushi sessions", true);
-        self.add("export", &[], "/export [sharegpt|openai|anthropic|native]", InspectionAndExport, "Export redacted training trajectory for this session", true);
-        self.add("save", &[], "/save [path] [format]", InspectionAndExport, "Save redacted session trajectory or transcript to file", true);
+        self.add(
+            "search",
+            &["find"],
+            "/search <query>",
+            InspectionAndExport,
+            "Full-text search (FTS5 + CJK) across past sessions",
+            true,
+        );
+        self.add(
+            "history",
+            &[],
+            "/history [limit]",
+            InspectionAndExport,
+            "Show recent turns in the active session",
+            true,
+        );
+        self.add(
+            "sessions",
+            &[],
+            "/sessions [limit]",
+            InspectionAndExport,
+            "List persisted Fabushi sessions",
+            true,
+        );
+        self.add(
+            "export",
+            &[],
+            "/export [sharegpt|openai|anthropic|native]",
+            InspectionAndExport,
+            "Export redacted training trajectory for this session",
+            true,
+        );
+        self.add(
+            "save",
+            &[],
+            "/save [path] [format]",
+            InspectionAndExport,
+            "Save redacted session trajectory or transcript to file",
+            true,
+        );
 
         // --- Telemetry & Diagnostics ---
-        self.add("usage", &[], "/usage", InspectionAndExport, "Show token usage, cache hit stats, and cost breakdown", false);
-        self.add("cost", &[], "/cost", InspectionAndExport, "Show estimated USD cost for current session & totals", false);
-        self.add("insights", &[], "/insights", InspectionAndExport, "Show session analytics, top tools, and usage insights", false);
-        self.add("status", &[], "/status", InspectionAndExport, "Show active session, model, toolsets, and background loops", false);
-        self.add("doctor", &[], "/doctor", InspectionAndExport, "Run diagnostics on SQLite DB, memory budgets, providers, and tools", false);
-        self.add("diff", &[], "/diff", InspectionAndExport, "Show workspace git diff or modified checkpoint summary", false);
-        self.add("context", &[], "/context", InspectionAndExport, "Inspect 3-tier system prompt tokens, frozen snapshot, and skill index", false);
-        self.add("version", &["ver"], "/version", InspectionAndExport, "Display Fabushi Pure-Rust Agent Engine version and protocol capabilities", false);
+        self.add(
+            "usage",
+            &[],
+            "/usage",
+            InspectionAndExport,
+            "Show token usage, cache hit stats, and cost breakdown",
+            false,
+        );
+        self.add(
+            "cost",
+            &[],
+            "/cost",
+            InspectionAndExport,
+            "Show estimated USD cost for current session & totals",
+            false,
+        );
+        self.add(
+            "insights",
+            &[],
+            "/insights",
+            InspectionAndExport,
+            "Show session analytics, top tools, and usage insights",
+            false,
+        );
+        self.add(
+            "status",
+            &[],
+            "/status",
+            InspectionAndExport,
+            "Show active session, model, toolsets, and background loops",
+            false,
+        );
+        self.add(
+            "doctor",
+            &[],
+            "/doctor",
+            InspectionAndExport,
+            "Run diagnostics on SQLite DB, memory budgets, providers, and tools",
+            false,
+        );
+        self.add(
+            "diff",
+            &[],
+            "/diff",
+            InspectionAndExport,
+            "Show workspace git diff or modified checkpoint summary",
+            false,
+        );
+        self.add(
+            "context",
+            &[],
+            "/context",
+            InspectionAndExport,
+            "Inspect 3-tier system prompt tokens, frozen snapshot, and skill index",
+            false,
+        );
+        self.add(
+            "version",
+            &["ver"],
+            "/version",
+            InspectionAndExport,
+            "Display Fabushi Pure-Rust Agent Engine version and protocol capabilities",
+            false,
+        );
 
         // --- Workflow, Cron, Kanban, Goals & Heartbeat ---
-        self.add("cron", &[], "/cron [list|add <expr> <prompt>|pause <id>|resume <id>|run <id>|delete <id>|history]", WorkflowAndAutomation, "Manage scheduled cron jobs", true);
-        self.add("jobs", &[], "/jobs", WorkflowAndAutomation, "List active cron jobs and background processes", false);
-        self.add("kanban", &[], "/kanban [board|add <title>|move <card_id> <col>|list]", WorkflowAndAutomation, "Manage Fabushi Kanban boards and task cards", true);
-        self.add("board", &[], "/board [board_id]", WorkflowAndAutomation, "Open or inspect the Kanban board", true);
-        self.add("goal", &[], "/goal <objective>", WorkflowAndAutomation, "Run an autonomous multi-step /goal verification loop", true);
-        self.add("heartbeat", &[], "/heartbeat [on|off|interval <secs>|status]", WorkflowAndAutomation, "Configure periodic proactive heartbeat ticks", true);
+        self.add(
+            "cron",
+            &[],
+            "/cron [list|add <expr> <prompt>|pause <id>|resume <id>|run <id>|delete <id>|history]",
+            WorkflowAndAutomation,
+            "Manage scheduled cron jobs",
+            true,
+        );
+        self.add(
+            "jobs",
+            &[],
+            "/jobs",
+            WorkflowAndAutomation,
+            "List active cron jobs and background processes",
+            false,
+        );
+        self.add(
+            "kanban",
+            &[],
+            "/kanban [board|add <title>|move <card_id> <col>|list]",
+            WorkflowAndAutomation,
+            "Manage Fabushi Kanban boards and task cards",
+            true,
+        );
+        self.add(
+            "board",
+            &[],
+            "/board [board_id]",
+            WorkflowAndAutomation,
+            "Open or inspect the Kanban board",
+            true,
+        );
+        self.add(
+            "goal",
+            &[],
+            "/goal <objective>",
+            WorkflowAndAutomation,
+            "Run an autonomous multi-step /goal verification loop",
+            true,
+        );
+        self.add(
+            "heartbeat",
+            &[],
+            "/heartbeat [on|off|interval <secs>|status]",
+            WorkflowAndAutomation,
+            "Configure periodic proactive heartbeat ticks",
+            true,
+        );
 
         // --- Safety, Permissions & Turn Control ---
-        self.add("approve", &[], "/approve [id|latest]", SafetyAndControl, "Approve a pending dangerous command or skill write", true);
-        self.add("deny", &[], "/deny [id|latest] [reason]", SafetyAndControl, "Deny a pending dangerous command", true);
-        self.add("yolo", &[], "/yolo [on|off]", SafetyAndControl, "Toggle auto-approval YOLO mode (dangerous commands bypass prompt)", true);
-        self.add("permissions", &["perms"], "/permissions [mode|list]", SafetyAndControl, "Inspect or configure tool approval mode and pending queue", true);
-        self.add("queue", &[], "/queue <message>", SafetyAndControl, "Queue a follow-up message behind an in-flight turn", true);
-        self.add("steer", &[], "/steer <instruction>", SafetyAndControl, "Steer an active turn with updated instructions", true);
-        self.add("interrupt", &[], "/interrupt", SafetyAndControl, "Interrupt the currently streaming agent turn", false);
-        self.add("stop", &["cancel"], "/stop", SafetyAndControl, "Stop the active turn and background goal loop", false);
+        self.add(
+            "approve",
+            &[],
+            "/approve [id|latest]",
+            SafetyAndControl,
+            "Approve a pending dangerous command or skill write",
+            true,
+        );
+        self.add(
+            "deny",
+            &[],
+            "/deny [id|latest] [reason]",
+            SafetyAndControl,
+            "Deny a pending dangerous command",
+            true,
+        );
+        self.add(
+            "yolo",
+            &[],
+            "/yolo [on|off]",
+            SafetyAndControl,
+            "Toggle auto-approval YOLO mode (dangerous commands bypass prompt)",
+            true,
+        );
+        self.add(
+            "permissions",
+            &["perms"],
+            "/permissions [mode|list]",
+            SafetyAndControl,
+            "Inspect or configure tool approval mode and pending queue",
+            true,
+        );
+        self.add(
+            "queue",
+            &[],
+            "/queue <message>",
+            SafetyAndControl,
+            "Queue a follow-up message behind an in-flight turn",
+            true,
+        );
+        self.add(
+            "steer",
+            &[],
+            "/steer <instruction>",
+            SafetyAndControl,
+            "Steer an active turn with updated instructions",
+            true,
+        );
+        self.add(
+            "interrupt",
+            &[],
+            "/interrupt",
+            SafetyAndControl,
+            "Interrupt the currently streaming agent turn",
+            false,
+        );
+        self.add(
+            "stop",
+            &["cancel"],
+            "/stop",
+            SafetyAndControl,
+            "Stop the active turn and background goal loop",
+            false,
+        );
 
         // --- Modes, Voice, Computer Use, Browser & Settings ---
-        self.add("voice", &[], "/voice [on|off|tts <text>]", ModesAndUi, "Toggle voice mode or synthesize speech preview", true);
-        self.add("talk", &[], "/talk", ModesAndUi, "Launch live AI Talk Mode voice conversation", false);
-        self.add("computer", &["cua"], "/computer", ModesAndUi, "Open Remote Computer Use workbench", false);
-        self.add("browser", &[], "/browser [url|snapshot|status]", ModesAndUi, "Control or toggle CDP browser automation", true);
-        self.add("verbose", &[], "/verbose [on|off]", ModesAndUi, "Toggle verbose tool output streaming", true);
-        self.add("reasoning", &["think"], "/reasoning [on|off|budget <tokens>]", ModesAndUi, "Toggle or adjust model thinking/reasoning visibility", true);
-        self.add("debug", &[], "/debug [on|off]", ModesAndUi, "Toggle runtime debug trace output", true);
-        self.add("config", &[], "/config [show|set <key> <val>]", ModesAndUi, "View or update Fabushi runtime configuration", true);
+        self.add(
+            "voice",
+            &[],
+            "/voice [on|off|tts <text>]",
+            ModesAndUi,
+            "Toggle voice mode or synthesize speech preview",
+            true,
+        );
+        self.add(
+            "talk",
+            &[],
+            "/talk",
+            ModesAndUi,
+            "Launch live AI Talk Mode voice conversation",
+            false,
+        );
+        self.add(
+            "computer",
+            &["cua"],
+            "/computer",
+            ModesAndUi,
+            "Open Remote Computer Use workbench",
+            false,
+        );
+        self.add(
+            "browser",
+            &[],
+            "/browser [url|snapshot|status]",
+            ModesAndUi,
+            "Control or toggle CDP browser automation",
+            true,
+        );
+        self.add(
+            "verbose",
+            &[],
+            "/verbose [on|off]",
+            ModesAndUi,
+            "Toggle verbose tool output streaming",
+            true,
+        );
+        self.add(
+            "reasoning",
+            &["think"],
+            "/reasoning [on|off|budget <tokens>]",
+            ModesAndUi,
+            "Toggle or adjust model thinking/reasoning visibility",
+            true,
+        );
+        self.add(
+            "debug",
+            &[],
+            "/debug [on|off]",
+            ModesAndUi,
+            "Toggle runtime debug trace output",
+            true,
+        );
+        self.add(
+            "config",
+            &[],
+            "/config [show|set <key> <val>]",
+            ModesAndUi,
+            "View or update Fabushi runtime configuration",
+            true,
+        );
     }
 
     pub fn list_descriptors(&self) -> &[CommandDescriptor] {
@@ -990,10 +1477,7 @@ impl SlashCommandRegistry {
 
     /// Returns ranked autocomplete candidates for a `/` prefix (e.g. `"/me"` or `"mem"`).
     pub fn autocomplete(&self, prefix: &str) -> Vec<CommandDescriptor> {
-        let q = prefix
-            .trim()
-            .trim_start_matches('/')
-            .to_ascii_lowercase();
+        let q = prefix.trim().trim_start_matches('/').to_ascii_lowercase();
         if q.is_empty() {
             return self.descriptors.clone();
         }
@@ -1007,9 +1491,7 @@ impl SlashCommandRegistry {
                 exact_prefix.push(desc.clone());
             } else if desc.aliases.iter().any(|a| a.starts_with(&q)) {
                 alias_prefix.push(desc.clone());
-            } else if desc.name.contains(&q)
-                || desc.description.to_ascii_lowercase().contains(&q)
-            {
+            } else if desc.name.contains(&q) || desc.description.to_ascii_lowercase().contains(&q) {
                 substring.push(desc.clone());
             }
         }
@@ -1068,7 +1550,10 @@ impl SlashCommandRegistry {
             "clear" => match host.clear_session_messages() {
                 Ok(n) => CommandExecutionOutcome::ok(
                     "clear",
-                    format!("Cleared {n} messages from active session `{}`.", host.active_session_id()),
+                    format!(
+                        "Cleared {n} messages from active session `{}`.",
+                        host.active_session_id()
+                    ),
                 )
                 .with_effect(CommandUiEffect::ClearChatDisplay)
                 .with_mutated(vec!["messages".into()]),
@@ -1256,7 +1741,10 @@ impl SlashCommandRegistry {
                         .into_iter()
                         .map(|t| {
                             let mark = if t.enabled { "ON " } else { "OFF" };
-                            format!("[{mark}] `{}` ({} tools) — {}", t.id, t.tool_count, t.description)
+                            format!(
+                                "[{mark}] `{}` ({} tools) — {}",
+                                t.id, t.tool_count, t.description
+                            )
                         })
                         .collect();
                     CommandExecutionOutcome::ok(
@@ -1354,7 +1842,11 @@ impl SlashCommandRegistry {
             }
 
             "memory" | "user" => {
-                let target = if canonical == "user" { "user" } else { "memory" };
+                let target = if canonical == "user" {
+                    "user"
+                } else {
+                    "memory"
+                };
                 let (action, rest_args): (&str, Vec<String>) = match first_arg {
                     None => ("view", Vec::new()),
                     Some("view") | Some("list") | Some("show") => ("view", Vec::new()),
@@ -1382,8 +1874,13 @@ impl SlashCommandRegistry {
                     ("set", Some(args_str))
                 };
                 match host.soul_action(action, text) {
-                    Ok(msg) => CommandExecutionOutcome::ok("soul", msg)
-                        .with_mutated(if action == "set" { vec!["soul".into()] } else { vec![] }),
+                    Ok(msg) => {
+                        CommandExecutionOutcome::ok("soul", msg).with_mutated(if action == "set" {
+                            vec!["soul".into()]
+                        } else {
+                            vec![]
+                        })
+                    }
                     Err(e) => CommandExecutionOutcome::err("soul", e),
                 }
             }
@@ -1418,7 +1915,9 @@ impl SlashCommandRegistry {
             }
 
             "history" => {
-                let limit = first_arg.and_then(|s| s.parse::<usize>().ok()).unwrap_or(20);
+                let limit = first_arg
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(20);
                 match host.session_history(limit) {
                     Ok(msg) => CommandExecutionOutcome::ok("history", msg),
                     Err(e) => CommandExecutionOutcome::err("history", e),
@@ -1426,7 +1925,9 @@ impl SlashCommandRegistry {
             }
 
             "sessions" => {
-                let limit = first_arg.and_then(|s| s.parse::<usize>().ok()).unwrap_or(20);
+                let limit = first_arg
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(20);
                 match host.list_sessions(limit) {
                     Ok(msg) => CommandExecutionOutcome::ok("sessions", msg),
                     Err(e) => CommandExecutionOutcome::err("sessions", e),
@@ -1481,8 +1982,9 @@ impl SlashCommandRegistry {
             },
 
             "diff" => match host.diff_workspace() {
-                Ok(msg) => CommandExecutionOutcome::ok("diff", msg)
-                    .with_effect(CommandUiEffect::ShowDiff),
+                Ok(msg) => {
+                    CommandExecutionOutcome::ok("diff", msg).with_effect(CommandUiEffect::ShowDiff)
+                }
                 Err(e) => CommandExecutionOutcome::err("diff", e),
             },
 
@@ -1572,10 +2074,7 @@ impl SlashCommandRegistry {
 
             "heartbeat" => {
                 let action = first_arg.unwrap_or("status");
-                let interval = parsed
-                    .argv
-                    .iter()
-                    .find_map(|a| a.parse::<u64>().ok());
+                let interval = parsed.argv.iter().find_map(|a| a.parse::<u64>().ok());
                 match host.heartbeat_action(action, interval) {
                     Ok(msg) => CommandExecutionOutcome::ok("heartbeat", msg)
                         .with_mutated(vec!["heartbeat".into()]),
@@ -1643,27 +2142,25 @@ impl SlashCommandRegistry {
                 }
             }
 
-            "talk" => CommandExecutionOutcome::ok(
-                "talk",
-                "Launching AI Talk Mode voice session...",
-            )
-            .with_effect(CommandUiEffect::OpenTalkMode)
-            .with_buttons(vec![vec![InlineActionButton {
-                text: "Launch Talk Mode".into(),
-                callback_data: "/talk".into(),
-                url: None,
-            }]]),
+            "talk" => {
+                CommandExecutionOutcome::ok("talk", "Launching AI Talk Mode voice session...")
+                    .with_effect(CommandUiEffect::OpenTalkMode)
+                    .with_buttons(vec![vec![InlineActionButton {
+                        text: "Launch Talk Mode".into(),
+                        callback_data: "/talk".into(),
+                        url: None,
+                    }]])
+            }
 
-            "computer" => CommandExecutionOutcome::ok(
-                "computer",
-                "Opening Remote Computer Use workbench...",
-            )
-            .with_effect(CommandUiEffect::OpenRemoteComputer)
-            .with_buttons(vec![vec![InlineActionButton {
-                text: "Remote Computer".into(),
-                callback_data: "/computer".into(),
-                url: None,
-            }]]),
+            "computer" => {
+                CommandExecutionOutcome::ok("computer", "Opening Remote Computer Use workbench...")
+                    .with_effect(CommandUiEffect::OpenRemoteComputer)
+                    .with_buttons(vec![vec![InlineActionButton {
+                        text: "Remote Computer".into(),
+                        callback_data: "/computer".into(),
+                        url: None,
+                    }]])
+            }
 
             "voice" | "browser" | "verbose" | "reasoning" | "debug" => {
                 match host.set_toggle(&canonical, first_arg) {
@@ -1687,7 +2184,10 @@ impl SlashCommandRegistry {
 
             unknown => CommandExecutionOutcome::err(
                 unknown,
-                format!("Unknown Fabushi slash command `/{unknown}`. Type `/help` to list all {} commands.", self.descriptors.len()),
+                format!(
+                    "Unknown Fabushi slash command `/{unknown}`. Type `/help` to list all {} commands.",
+                    self.descriptors.len()
+                ),
             ),
         }
     }

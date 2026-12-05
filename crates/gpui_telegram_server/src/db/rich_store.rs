@@ -5,16 +5,29 @@ use gpui_telegram_proto::cards::{PollAnswer, PollCard, PollOption};
 use gpui_telegram_proto::contracts::ReactionDetailDto;
 use gpui_telegram_proto::message::{MessageContent, ReactionCount};
 use gpui_telegram_proto::sync::{ReactionEvent, ReadHistoryEvent, UpdateEvent};
-use rusqlite::{params, OptionalExtension, Transaction};
+use rusqlite::{OptionalExtension, Transaction, params};
 
-pub(crate) fn next_pts_in_tx(tx: &Transaction<'_>, chat_id: ChatId, event: &UpdateEvent, now_ms: i64) -> Result<u64> {
+pub(crate) fn next_pts_in_tx(
+    tx: &Transaction<'_>,
+    chat_id: ChatId,
+    event: &UpdateEvent,
+    now_ms: i64,
+) -> Result<u64> {
     tx.execute(
         "INSERT INTO pts_sequences (chat_id, pts, account_generation, updated_at_ms) VALUES (?1, 0, 1, ?2) ON CONFLICT(chat_id) DO NOTHING",
         params![chat_id.0, now_ms],
     ).map_err(|e| TelegramError::Database(e.to_string()))?;
-    tx.execute("UPDATE pts_sequences SET pts = pts + 1, updated_at_ms = ?1 WHERE chat_id = ?2", params![now_ms, chat_id.0])
-        .map_err(|e| TelegramError::Database(e.to_string()))?;
-    let pts: i64 = tx.query_row("SELECT pts FROM pts_sequences WHERE chat_id = ?1", params![chat_id.0], |r| r.get(0))
+    tx.execute(
+        "UPDATE pts_sequences SET pts = pts + 1, updated_at_ms = ?1 WHERE chat_id = ?2",
+        params![now_ms, chat_id.0],
+    )
+    .map_err(|e| TelegramError::Database(e.to_string()))?;
+    let pts: i64 = tx
+        .query_row(
+            "SELECT pts FROM pts_sequences WHERE chat_id = ?1",
+            params![chat_id.0],
+            |r| r.get(0),
+        )
         .map_err(|e| TelegramError::Database(e.to_string()))?;
     let pts_u64 = pts as u64;
     let payload_json = serde_json::to_string(event).unwrap_or_else(|_| "{}".into());
@@ -22,8 +35,11 @@ pub(crate) fn next_pts_in_tx(tx: &Transaction<'_>, chat_id: ChatId, event: &Upda
         "INSERT INTO pts_updates (chat_id, pts, pts_count, date_ms, event_type, payload_json, account_generation) VALUES (?1, ?2, 1, ?3, ?4, ?5, 1)",
         params![chat_id.0, pts, now_ms, event_type_name(event), payload_json],
     ).map_err(|e| TelegramError::Database(e.to_string()))?;
-    tx.execute("UPDATE chats SET pts = ?1, updated_at_ms = ?2 WHERE chat_id = ?3", params![pts, now_ms, chat_id.0])
-        .map_err(|e| TelegramError::Database(e.to_string()))?;
+    tx.execute(
+        "UPDATE chats SET pts = ?1, updated_at_ms = ?2 WHERE chat_id = ?3",
+        params![pts, now_ms, chat_id.0],
+    )
+    .map_err(|e| TelegramError::Database(e.to_string()))?;
     Ok(pts_u64)
 }
 
@@ -34,13 +50,22 @@ fn event_type_name(ev: &UpdateEvent) -> &'static str {
         UpdateEvent::DeleteMessages(_) => "delete_messages",
         UpdateEvent::ReactionUpdated(_) | UpdateEvent::MessageReactions(_) => "reaction_updated",
         UpdateEvent::PollUpdated { .. } => "poll_updated",
-        UpdateEvent::ReadHistory(_) | UpdateEvent::ReadHistoryOut { .. } | UpdateEvent::ReadHistoryIn { .. } => "read_history",
+        UpdateEvent::ReadHistory(_)
+        | UpdateEvent::ReadHistoryOut { .. }
+        | UpdateEvent::ReadHistoryIn { .. } => "read_history",
         _ => "update",
     }
 }
 
 impl ServerDatabase {
-    pub fn toggle_reaction_atomic(&self, chat_id: ChatId, message_id: MsgId, user_id: UserId, emoji: &str, action: &str) -> Result<(u64, Vec<ReactionDetailDto>, Vec<ReactionCount>)> {
+    pub fn toggle_reaction_atomic(
+        &self,
+        chat_id: ChatId,
+        message_id: MsgId,
+        user_id: UserId,
+        emoji: &str,
+        action: &str,
+    ) -> Result<(u64, Vec<ReactionDetailDto>, Vec<ReactionCount>)> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_transaction(|tx| {
             let exists_msg: bool = tx.query_row(
@@ -76,34 +101,65 @@ impl ServerDatabase {
         })
     }
 
-    pub fn list_message_reactions(&self, chat_id: ChatId, message_id: MsgId, viewer: UserId) -> Result<Vec<ReactionDetailDto>> {
-        self.pool.with_reader(|conn| Self::query_reactions_conn(conn, chat_id, message_id, viewer))
+    pub fn list_message_reactions(
+        &self,
+        chat_id: ChatId,
+        message_id: MsgId,
+        viewer: UserId,
+    ) -> Result<Vec<ReactionDetailDto>> {
+        self.pool
+            .with_reader(|conn| Self::query_reactions_conn(conn, chat_id, message_id, viewer))
     }
 
-    fn query_reactions_tx(tx: &Transaction<'_>, chat_id: ChatId, message_id: MsgId, viewer: UserId) -> Result<Vec<ReactionDetailDto>> {
+    fn query_reactions_tx(
+        tx: &Transaction<'_>,
+        chat_id: ChatId,
+        message_id: MsgId,
+        viewer: UserId,
+    ) -> Result<Vec<ReactionDetailDto>> {
         Self::query_reactions_conn(tx, chat_id, message_id, viewer)
     }
 
-    fn query_reactions_conn(conn: &rusqlite::Connection, chat_id: ChatId, message_id: MsgId, viewer: UserId) -> Result<Vec<ReactionDetailDto>> {
+    fn query_reactions_conn(
+        conn: &rusqlite::Connection,
+        chat_id: ChatId,
+        message_id: MsgId,
+        viewer: UserId,
+    ) -> Result<Vec<ReactionDetailDto>> {
         let mut stmt = conn.prepare("SELECT emoji, user_id FROM message_reactions WHERE chat_id = ?1 AND message_id = ?2 ORDER BY created_at_ms ASC")
             .map_err(|e| TelegramError::Database(e.to_string()))?;
         let mut by_emoji: Vec<ReactionDetailDto> = Vec::new();
-        let rows = stmt.query_map(params![chat_id.0, message_id.0], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64)))
+        let rows = stmt
+            .query_map(params![chat_id.0, message_id.0], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64))
+            })
             .map_err(|e| TelegramError::Database(e.to_string()))?;
         for row in rows {
             let (em, uid) = row.map_err(|e| TelegramError::Database(e.to_string()))?;
             if let Some(entry) = by_emoji.iter_mut().find(|d| d.emoji == em) {
                 entry.count += 1;
                 entry.user_ids.push(uid);
-                if uid == viewer.0 { entry.chosen = true; }
+                if uid == viewer.0 {
+                    entry.chosen = true;
+                }
             } else {
-                by_emoji.push(ReactionDetailDto { emoji: em, count: 1, chosen: uid == viewer.0, user_ids: vec![uid] });
+                by_emoji.push(ReactionDetailDto {
+                    emoji: em,
+                    count: 1,
+                    chosen: uid == viewer.0,
+                    user_ids: vec![uid],
+                });
             }
         }
         Ok(by_emoji)
     }
 
-    pub fn vote_poll_atomic(&self, poll_id: i64, user_id: UserId, option_ids: &[u8]) -> Result<(ChatId, MsgId, u64, PollCard)> {
+    pub fn vote_poll_atomic(
+        &self,
+        poll_id: i64,
+        user_id: UserId,
+        option_ids: &[u8],
+    ) -> Result<(ChatId, MsgId, u64, PollCard)> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_transaction(|tx| {
             let row: Option<(i64, i64, String, i64, i64, i64, Option<i64>, Option<String>, i64, Option<i64>, Option<i64>, i64)> = tx.query_row(
@@ -152,12 +208,51 @@ impl ServerDatabase {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn build_poll_card_tx(tx: &Transaction<'_>, poll_id: i64, viewer: UserId, question: String, is_anonymous: bool, multiple: bool, is_quiz: bool, correct_option_id: Option<u8>, solution: Option<String>, is_closed: bool, close_period: Option<u32>, close_date: Option<i64>) -> Result<PollCard> {
-        Self::build_poll_card_conn(tx, poll_id, viewer, question, is_anonymous, multiple, is_quiz, correct_option_id, solution, is_closed, close_period, close_date)
+    pub(crate) fn build_poll_card_tx(
+        tx: &Transaction<'_>,
+        poll_id: i64,
+        viewer: UserId,
+        question: String,
+        is_anonymous: bool,
+        multiple: bool,
+        is_quiz: bool,
+        correct_option_id: Option<u8>,
+        solution: Option<String>,
+        is_closed: bool,
+        close_period: Option<u32>,
+        close_date: Option<i64>,
+    ) -> Result<PollCard> {
+        Self::build_poll_card_conn(
+            tx,
+            poll_id,
+            viewer,
+            question,
+            is_anonymous,
+            multiple,
+            is_quiz,
+            correct_option_id,
+            solution,
+            is_closed,
+            close_period,
+            close_date,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn build_poll_card_conn(conn: &rusqlite::Connection, poll_id: i64, viewer: UserId, question: String, is_anonymous: bool, multiple: bool, is_quiz: bool, correct_option_id: Option<u8>, solution: Option<String>, is_closed: bool, close_period: Option<u32>, close_date: Option<i64>) -> Result<PollCard> {
+    pub(crate) fn build_poll_card_conn(
+        conn: &rusqlite::Connection,
+        poll_id: i64,
+        viewer: UserId,
+        question: String,
+        is_anonymous: bool,
+        multiple: bool,
+        is_quiz: bool,
+        correct_option_id: Option<u8>,
+        solution: Option<String>,
+        is_closed: bool,
+        close_period: Option<u32>,
+        close_date: Option<i64>,
+    ) -> Result<PollCard> {
         let (hide_until_close, sol_entities_raw): (bool, String) = conn.query_row(
                 "SELECT COALESCE(hide_results_until_close, 0), COALESCE(solution_entities_json, '[]') FROM polls WHERE poll_id = ?1",
                 params![poll_id],
@@ -167,12 +262,24 @@ impl ServerDatabase {
         let mut stmt = conn.prepare(
             "SELECT po.option_id, po.text, po.vote_count, EXISTS(SELECT 1 FROM poll_votes pv WHERE pv.poll_id = po.poll_id AND pv.option_id = po.option_id AND pv.user_id = ?2) FROM poll_options po WHERE po.poll_id = ?1 ORDER BY po.option_id ASC"
         ).map_err(|e| TelegramError::Database(e.to_string()))?;
-        let rows = stmt.query_map(params![poll_id, viewer.0 as i64], |r| Ok(PollOption {
-            option_id: r.get::<_, i64>(0)? as u8, text: r.get(1)?,
-            vote_count: if hide_counts { 0 } else { r.get::<_, i64>(2)? as u32 },
-            is_chosen: r.get::<_, i64>(3)? != 0, percentage: 0.0,
-        })).map_err(|e| TelegramError::Database(e.to_string()))?;
-        let options = rows.collect::<std::result::Result<Vec<_>, _>>().map_err(|e| TelegramError::Database(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![poll_id, viewer.0 as i64], |r| {
+                Ok(PollOption {
+                    option_id: r.get::<_, i64>(0)? as u8,
+                    text: r.get(1)?,
+                    vote_count: if hide_counts {
+                        0
+                    } else {
+                        r.get::<_, i64>(2)? as u32
+                    },
+                    is_chosen: r.get::<_, i64>(3)? != 0,
+                    percentage: 0.0,
+                })
+            })
+            .map_err(|e| TelegramError::Database(e.to_string()))?;
+        let options = rows
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| TelegramError::Database(e.to_string()))?;
         let reveal = !is_quiz || options.iter().any(|o| o.is_chosen) || is_closed;
         let solution_entities = if reveal {
             serde_json::from_str(&sol_entities_raw).unwrap_or_default()
@@ -180,19 +287,34 @@ impl ServerDatabase {
             Vec::new()
         };
         let mut card = PollCard {
-            id: poll_id.to_string(), poll_id: poll_id as u64, question,
+            id: poll_id.to_string(),
+            poll_id: poll_id as u64,
+            question,
             answers: options.iter().map(PollAnswer::from).collect(),
-            options, total_voters: 0, total_votes: 0, is_closed, is_anonymous,
-            allows_multiple_answers: multiple, is_quiz,
+            options,
+            total_voters: 0,
+            total_votes: 0,
+            is_closed,
+            is_anonymous,
+            allows_multiple_answers: multiple,
+            is_quiz,
             correct_option_id: if reveal { correct_option_id } else { None },
             solution: if reveal { solution } else { None },
-            solution_entities, close_period, close_date,
+            solution_entities,
+            close_period,
+            close_date,
         };
         card.recalculate_percentages();
         Ok(card)
     }
 
-    pub fn mark_chat_read_atomic(&self, chat_id: ChatId, reader_id: UserId, max_id: MsgId, topic_id: i64) -> Result<(MsgId, MsgId, u32, u64, Vec<UserId>)> {
+    pub fn mark_chat_read_atomic(
+        &self,
+        chat_id: ChatId,
+        reader_id: UserId,
+        max_id: MsgId,
+        topic_id: i64,
+    ) -> Result<(MsgId, MsgId, u32, u64, Vec<UserId>)> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_transaction(|tx| {
             tx.execute(

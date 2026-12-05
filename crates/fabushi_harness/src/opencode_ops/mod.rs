@@ -16,8 +16,8 @@ pub mod workflows;
 pub mod lsp {
     pub use super::lsp_format::{
         DEFAULT_LSP_TIMEOUT, LspClient, LspDiagnostic, LspDiagnosticSeverity, LspManager,
-        LspServerSpec, MAX_DIAGNOSTIC_MESSAGE_CHARS, MAX_DIAGNOSTICS_PER_FILE,
-        builtin_lsp_servers, encode_lsp_frame, file_uri_to_path, find_executable_in_path,
+        LspServerSpec, MAX_DIAGNOSTIC_MESSAGE_CHARS, MAX_DIAGNOSTICS_PER_FILE, builtin_lsp_servers,
+        encode_lsp_frame, file_uri_to_path, find_executable_in_path,
         format_diagnostics_for_tool_result, path_to_file_uri, read_lsp_frame,
         scope_and_cap_diagnostics,
     };

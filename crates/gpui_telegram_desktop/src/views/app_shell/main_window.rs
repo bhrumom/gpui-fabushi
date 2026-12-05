@@ -186,25 +186,31 @@ impl Render for MainWindow {
                             .flex()
                             .items_center()
                             .gap(px(8.0))
-                            .child(div().font_weight(FontWeight::SEMIBOLD).text_sm().child(title_text))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_sm()
+                                    .child(title_text),
+                            )
                             .children(self.subtitle.as_ref().map(|s| {
                                 div().text_xs().text_color(rgb(0x82868A)).child(s.clone())
-                            }))
+                            })),
                     )
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(div().text_xs().text_color(rgb(0x6C7883)).child(if self.is_active { "Active" } else { "Inactive" }))
-                    )
+                        div().flex().items_center().gap(px(6.0)).child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0x6C7883))
+                                .child(if self.is_active { "Active" } else { "Inactive" }),
+                        ),
+                    ),
             )
             .child(
                 div()
                     .flex()
                     .flex_1()
                     .size_full()
-                    .child(div().p(px(16.0)).child("Fabushi App Stage"))
+                    .child(div().p(px(16.0)).child("Fabushi App Stage")),
             )
     }
 }

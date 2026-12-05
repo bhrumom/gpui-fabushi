@@ -1,9 +1,13 @@
 use crate::message::{InlineKeyboardButton, MessageContent, MessageEntity, ReplyMarkup};
-use crate::sync::{PtsUpdate, SyncGetDifferenceRequest, SyncGetDifferenceResponse, TypingEvent, UpdateEvent};
+use crate::sync::{
+    PtsUpdate, SyncGetDifferenceRequest, SyncGetDifferenceResponse, TypingEvent, UpdateEvent,
+};
 use gpui_telegram_core::types::{ChatId, MessageId, TopicId};
 use serde::{Deserialize, Serialize};
 
-fn is_false(v: &bool) -> bool { !*v }
+fn is_false(v: &bool) -> bool {
+    !*v
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SendMessageRequest {
@@ -76,7 +80,11 @@ pub struct EditMessageRequest {
 
 impl EditMessageRequest {
     pub fn new(chat_id: ChatId, message_id: MessageId, content: MessageContent) -> Self {
-        Self { chat_id, message_id, content, }
+        Self {
+            chat_id,
+            message_id,
+            content,
+        }
     }
 }
 
@@ -89,7 +97,11 @@ pub struct DeleteMessagesRequest {
 
 impl DeleteMessagesRequest {
     pub fn new(chat_id: ChatId, message_ids: Vec<MessageId>, for_everyone: bool) -> Self {
-        Self { chat_id, message_ids, for_everyone, }
+        Self {
+            chat_id,
+            message_ids,
+            for_everyone,
+        }
     }
 }
 
@@ -102,8 +114,18 @@ pub struct ReactionRequest {
 }
 
 impl ReactionRequest {
-    pub fn new(chat_id: ChatId, message_id: MessageId, emoji: impl Into<String>, add: bool) -> Self {
-        Self { chat_id, message_id, emoji: emoji.into(), add, }
+    pub fn new(
+        chat_id: ChatId,
+        message_id: MessageId,
+        emoji: impl Into<String>,
+        add: bool,
+    ) -> Self {
+        Self {
+            chat_id,
+            message_id,
+            emoji: emoji.into(),
+            add,
+        }
     }
 }
 
@@ -114,13 +136,17 @@ pub struct ReadHistoryRequest {
 }
 
 impl ReadHistoryRequest {
-    pub fn new(chat_id: ChatId, max_id: MessageId) -> Self { Self { chat_id, max_id } }
+    pub fn new(chat_id: ChatId, max_id: MessageId) -> Self {
+        Self { chat_id, max_id }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "payload")]
 pub enum WsClientFrame {
-    Ping { nonce: u64, },
+    Ping {
+        nonce: u64,
+    },
     Sync(SyncGetDifferenceRequest),
     SendMessage(SendMessageRequest),
     EditMessage(EditMessageRequest),
@@ -128,9 +154,18 @@ pub enum WsClientFrame {
     SendReaction(ReactionRequest),
     ReadHistory(ReadHistoryRequest),
     SendTyping(TypingEvent),
-    SubscribeChat { chat_id: i64, },
-    UnsubscribeChat { chat_id: i64, },
-    VotePoll { chat_id: ChatId, message_id: MessageId, poll_id: u64, option_ids: Vec<u8>, },
+    SubscribeChat {
+        chat_id: i64,
+    },
+    UnsubscribeChat {
+        chat_id: i64,
+    },
+    VotePoll {
+        chat_id: ChatId,
+        message_id: MessageId,
+        poll_id: u64,
+        option_ids: Vec<u8>,
+    },
     CallSignal {
         call_id: String,
         signal_type: String,
@@ -145,7 +180,10 @@ pub enum WsClientFrame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sdp_mline_index: Option<u32>,
     },
-    AckUpdates { chat_id: ChatId, pts: u64, },
+    AckUpdates {
+        chat_id: ChatId,
+        pts: u64,
+    },
     MiniAppWebMcpResult(crate::miniapp_contracts::MiniAppWebMcpResponse),
     MiniAppTakeoverState(crate::miniapp_contracts::MiniAppTakeoverEvent),
     CodingHostEvent(crate::coding_agent_contracts::CodingHostEvent),
@@ -154,7 +192,9 @@ pub enum WsClientFrame {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "payload")]
 pub enum WsServerFrame {
-    Pong { nonce: u64, },
+    Pong {
+        nonce: u64,
+    },
     Update(UpdateEvent),
     PtsPush(PtsUpdate),
     SyncDiff(SyncGetDifferenceResponse),

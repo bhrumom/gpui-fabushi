@@ -48,6 +48,10 @@ impl Render for WindowTopBarWrap {
             .w_full()
             .bg(rgb(0x17212B))
             .border_b_1()
-            .border_color(if self.has_shadow { rgb(0x242F3D) } else { rgba(0x00000000) })
+            .border_color(if self.has_shadow {
+                rgb(0x242F3D)
+            } else {
+                rgba(0x00000000)
+            })
     }
 }

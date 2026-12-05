@@ -1,18 +1,18 @@
+use gpui_telegram_client::ChatSummary;
 use gpui_telegram_client::net::hermes_client::{
     HermesApprovalDto, HermesCommandDescriptor, HermesCronJobDto, HermesHeartbeatConfigDto,
     HermesHonchoStateDto, HermesInlineButtonDto, HermesKanbanBoardDto, HermesKanbanCardDto,
     HermesMemoryEntryDto, HermesMemoryStateDto, HermesProviderConfigDto, HermesRichMessageDto,
-    HermesSessionDto, HermesSessionExportResponse, HermesSkillDto, HermesSoulDto,
-    HermesStatusDto, HermesTerminalProcessDto, HermesUsageSummaryDto,
+    HermesSessionDto, HermesSessionExportResponse, HermesSkillDto, HermesSoulDto, HermesStatusDto,
+    HermesTerminalProcessDto, HermesUsageSummaryDto,
 };
-use gpui_telegram_client::ChatSummary;
 use gpui_telegram_desktop::views::app_shell::shell_truth::{
     apply_authoritative_chat_list, decode_inline_keyboard_json, derive_initials,
     hermes_keyboard_to_stage, overlay_rich_message_metadata, select_authoritative_dialog,
 };
 use gpui_telegram_desktop::views::canonical_composer::extract_context_reference_badges;
 use gpui_telegram_desktop::views::global_tasks_workspace::{
-    default_28_hermes_toolsets, StudioInputTarget, TasksWorkspaceAction, TasksWorkspaceTab,
+    StudioInputTarget, TasksWorkspaceAction, TasksWorkspaceTab, default_28_hermes_toolsets,
 };
 use gpui_telegram_desktop::views::stage::cards::{
     DeliveryStatus, InlineButtonType, MessageContent, MessageDirection, MessageItemModel,
@@ -215,7 +215,10 @@ fn test_canonical_composer_slash_autocomplete_and_context_badges() {
         "/export",
     ] {
         assert!(
-            composer.hermes_commands.iter().any(|c| c.slash_name == required),
+            composer
+                .hermes_commands
+                .iter()
+                .any(|c| c.slash_name == required),
             "Missing Hermes command {required} in CanonicalComposer"
         );
     }
@@ -225,10 +228,12 @@ fn test_canonical_composer_slash_autocomplete_and_context_badges() {
     composer.ime_machine.cursor_index = composer.text().len();
     composer.sync_autocomplete();
     assert!(composer.hermes_ac_visible);
-    assert!(composer
-        .hermes_ac_matches
-        .iter()
-        .any(|c| c.slash_name == "/memory"));
+    assert!(
+        composer
+            .hermes_ac_matches
+            .iter()
+            .any(|c| c.slash_name == "/memory")
+    );
 
     // Keyboard navigation and completion
     assert!(composer.handle_hermes_autocomplete_nav("down", false));
@@ -486,7 +491,9 @@ fn test_global_tasks_workspace_6_hermes_studio_tabs_and_state_sync() {
     assert!(ws.apply_text_key_to_active_input("enter", None));
     assert_eq!(
         ws.take_action(),
-        Some(TasksWorkspaceAction::CreateTask("Audit WAL lock".to_string()))
+        Some(TasksWorkspaceAction::CreateTask(
+            "Audit WAL lock".to_string()
+        ))
     );
 }
 
@@ -510,7 +517,10 @@ fn test_desktop_bot_call_inline_routing_and_zero_legacy_persona_contract() {
         })
         .collect();
     app_shell_paths.sort();
-    assert!(!app_shell_paths.is_empty(), "Expected views/app_shell/shell_*.rs files");
+    assert!(
+        !app_shell_paths.is_empty(),
+        "Expected views/app_shell/shell_*.rs files"
+    );
     shell_paths.extend(app_shell_paths);
 
     let mut all_shell_src = String::new();
@@ -531,7 +541,10 @@ fn test_desktop_bot_call_inline_routing_and_zero_legacy_persona_contract() {
 
     let studio_paths = vec![root.join("views/global_tasks_workspace.rs")];
     for path in studio_paths {
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("studio");
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("studio");
         let src = std::fs::read_to_string(&path).unwrap();
         assert!(
             !src.contains("大乘 AI 助手"),
@@ -548,19 +561,25 @@ fn test_desktop_bot_call_inline_routing_and_zero_legacy_persona_contract() {
     assert!(calls_rtc_src.contains("pub fn is_chat_bot"));
     assert!(calls_rtc_src.contains("pub fn is_active_chat_bot"));
     assert!(calls_rtc_src.contains("pub fn current_peer_user_id"));
-    assert!(calls_rtc_src.contains("hermes_call_invite") || stage_actions_src.contains("hermes_call_invite"));
+    assert!(
+        calls_rtc_src.contains("hermes_call_invite")
+            || stage_actions_src.contains("hermes_call_invite")
+    );
 }
 
 #[test]
 fn test_rich_text_multiline_and_cjk_inline_wrapping_regression() {
     use gpui_telegram_desktop::views::stage::{
-        parse_rich_blocks, split_wrappable_inline_tokens, EntityKind, RichBlock, RichEntity,
+        EntityKind, RichBlock, RichEntity, parse_rich_blocks, split_wrappable_inline_tokens,
     };
 
     let sample = "你好！我是 1 (@1_bot).\n\n你可以做什么\n使用 `read file <path>` 查看文件";
     let blocks = parse_rich_blocks(sample, &[]);
 
-    assert!(blocks.len() >= 4, "expected line-per-block paragraphs, got {blocks:?}");
+    assert!(
+        blocks.len() >= 4,
+        "expected line-per-block paragraphs, got {blocks:?}"
+    );
     for block in &blocks {
         if let RichBlock::Paragraph(segs) = block {
             for seg in segs {
@@ -578,7 +597,9 @@ fn test_rich_text_multiline_and_cjk_inline_wrapping_regression() {
         other => panic!("expected Paragraph first block, got {other:?}"),
     };
     assert!(
-        first_line.iter().any(|s| s.flags.mention.as_deref() == Some("@1_bot")),
+        first_line
+            .iter()
+            .any(|s| s.flags.mention.as_deref() == Some("@1_bot")),
         "expected @1_bot mention in first paragraph line: {first_line:?}"
     );
     assert!(
@@ -597,7 +618,11 @@ fn test_rich_text_multiline_and_cjk_inline_wrapping_regression() {
     }];
     assert!(utf16_len > mention_utf16_offset);
     let explicit_blocks = parse_rich_blocks(explicit_sample, &explicit_entities);
-    assert_eq!(explicit_blocks.len(), 3, "expected 2 content lines + 1 blank spacer, got {explicit_blocks:?}");
+    assert_eq!(
+        explicit_blocks.len(),
+        3,
+        "expected 2 content lines + 1 blank spacer, got {explicit_blocks:?}"
+    );
     for block in &explicit_blocks {
         if let RichBlock::Paragraph(segs) = block {
             for seg in segs {
@@ -608,7 +633,11 @@ fn test_rich_text_multiline_and_cjk_inline_wrapping_regression() {
 
     // CJK wrapping keeps closing punctuation glued to preceding token and strips newlines
     let tokens = split_wrappable_inline_tokens("我可以帮你执行。\n(Session turns: 3)");
-    assert!(tokens.iter().all(|t| !t.contains('\n') && !t.contains('\r')));
+    assert!(
+        tokens
+            .iter()
+            .all(|t| !t.contains('\n') && !t.contains('\r'))
+    );
     assert!(
         tokens.iter().any(|t| t == "行。"),
         "closing punctuation should attach to preceding CJK character: {tokens:?}"
@@ -617,7 +646,9 @@ fn test_rich_text_multiline_and_cjk_inline_wrapping_regression() {
 
 #[test]
 fn test_markdown_heading_divider_list_blockquote_and_link_parsing() {
-    use gpui_telegram_desktop::views::stage::{parse_rich_blocks, plain_text_of_segments, RichBlock};
+    use gpui_telegram_desktop::views::stage::{
+        RichBlock, parse_rich_blocks, plain_text_of_segments,
+    };
 
     let sample = concat!(
         "### 2. 💻 本地电脑控制\n",
@@ -628,15 +659,24 @@ fn test_markdown_heading_divider_list_blockquote_and_link_parsing() {
     );
     let blocks = parse_rich_blocks(sample, &[]);
 
-    assert!(matches!(blocks.first(), Some(RichBlock::Heading { level: 3, .. })));
+    assert!(matches!(
+        blocks.first(),
+        Some(RichBlock::Heading { level: 3, .. })
+    ));
     if let RichBlock::Heading { segments, .. } = &blocks[0] {
         assert_eq!(plain_text_of_segments(segments), "2. 💻 本地电脑控制");
     }
 
     match &blocks[1] {
-        RichBlock::ListItem { bullet, segments, .. } => {
+        RichBlock::ListItem {
+            bullet, segments, ..
+        } => {
             assert_eq!(bullet, "•");
-            assert!(segments.iter().any(|s| s.flags.bold && s.text.contains("文件与目录操作")));
+            assert!(
+                segments
+                    .iter()
+                    .any(|s| s.flags.bold && s.text.contains("文件与目录操作"))
+            );
             assert!(segments.iter().any(|s| s.flags.code && s.text == "free -h"));
         }
         other => panic!("expected ListItem block, got {other:?}"),
@@ -646,7 +686,9 @@ fn test_markdown_heading_divider_list_blockquote_and_link_parsing() {
         RichBlock::Blockquote { lines, .. } => {
             assert_eq!(lines.len(), 1);
             assert!(
-                lines[0].iter().any(|s| s.flags.bold && s.text == "关于安装 Hermes"),
+                lines[0]
+                    .iter()
+                    .any(|s| s.flags.bold && s.text == "关于安装 Hermes"),
                 "expected bold segment inside blockquote without literal asterisks: {lines:?}"
             );
             assert!(!plain_text_of_segments(&lines[0]).contains("**"));
@@ -661,7 +703,8 @@ fn test_markdown_heading_divider_list_blockquote_and_link_parsing() {
             assert!(
                 segs.iter().any(|s| {
                     s.text == "NousResearch"
-                        && s.flags.link_url.as_deref() == Some("https://github.com/NousResearch/hermes-agent")
+                        && s.flags.link_url.as_deref()
+                            == Some("https://github.com/NousResearch/hermes-agent")
                 }),
                 "expected parsed markdown link segment: {segs:?}"
             );

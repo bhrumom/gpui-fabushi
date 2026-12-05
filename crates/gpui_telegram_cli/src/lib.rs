@@ -13,20 +13,22 @@ pub mod ui_eval;
 pub mod unified_commands;
 pub mod unified_parser;
 
-use crate::approval::{prompt_local_approval, resolve_remote_gate_decision, ApprovalDecisionPrompt};
-use crate::cli_parser::{parse_args, CliCommand, ExportFormat, GlobalOptions, OutputFormat};
-use crate::envelope::{format_json, ok_envelope, CliOutcome};
+use crate::approval::{
+    ApprovalDecisionPrompt, prompt_local_approval, resolve_remote_gate_decision,
+};
+use crate::cli_parser::{CliCommand, ExportFormat, GlobalOptions, OutputFormat, parse_args};
+use crate::envelope::{CliOutcome, format_json, ok_envelope};
 use crate::error::CliError;
 use crate::help::{format_actions_table, format_topic_help};
 use crate::http_client::{ActionHttpClient, ActionHttpOutcome};
-use crate::registry::{build_default_registry, default_cli_schema, resolve_action, PROGRAM_NAME};
+use crate::registry::{PROGRAM_NAME, build_default_registry, default_cli_schema, resolve_action};
 use crate::ui_eval::execute_ui_eval;
 use crate::unified_commands::execute_unified;
 use gpui_telegram_core::action_bus::{
     ActionContext, ActionError, ActionRegistry, CliExporter, CliSchemaExport, HermesToolExporter,
     McpExporter, OpenApiExporter,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 fn map_action_error(err: ActionError) -> CliError {
     match err {
@@ -61,7 +63,11 @@ pub async fn execute_command(
     command: CliCommand,
     registry: &ActionRegistry,
     schema: &CliSchemaExport,
-) -> Result<String, CliError> { execute_command_outcome(opts, command, registry, schema).await.map(|o| o.stdout) }
+) -> Result<String, CliError> {
+    execute_command_outcome(opts, command, registry, schema)
+        .await
+        .map(|o| o.stdout)
+}
 
 pub async fn execute_command_outcome(
     opts: GlobalOptions,
@@ -72,16 +78,24 @@ pub async fn execute_command_outcome(
     match command {
         CliCommand::Help { topic } => {
             let text = format_topic_help(schema, topic.as_deref()).ok_or_else(|| {
-                CliError::UnknownCommand(format!("Unknown help topic '{}'", topic.unwrap_or_default()))
+                CliError::UnknownCommand(format!(
+                    "Unknown help topic '{}'",
+                    topic.unwrap_or_default()
+                ))
             })?;
             Ok(CliOutcome::ok(text))
         }
         CliCommand::Version { envelope } => {
             if envelope && opts.output_format != Some(OutputFormat::Text) {
-                let payload = ok_envelope(json!({ "program": schema.program_name, "version": schema.version, }));
+                let payload = ok_envelope(
+                    json!({ "program": schema.program_name, "version": schema.version, }),
+                );
                 Ok(CliOutcome::ok(format_json(&payload, opts.pretty)?))
             } else {
-                Ok(CliOutcome::ok(format!("{} {}", schema.program_name, schema.version)))
+                Ok(CliOutcome::ok(format!(
+                    "{} {}",
+                    schema.program_name, schema.version
+                )))
             }
         }
         CliCommand::Unified(unified) => execute_unified(&opts, unified).await,
@@ -89,7 +103,11 @@ pub async fn execute_command_outcome(
         CliCommand::ExportSchema { format } => {
             let val = match format {
                 ExportFormat::Cli => {
-                    let exported = CliExporter::export_cli_schema(registry, PROGRAM_NAME, env!("CARGO_PKG_VERSION"),);
+                    let exported = CliExporter::export_cli_schema(
+                        registry,
+                        PROGRAM_NAME,
+                        env!("CARGO_PKG_VERSION"),
+                    );
                     serde_json::to_value(exported).map_err(|e| {
                         CliError::Execution(format!("Failed to serialize CLI schema: {e}"))
                     })?
@@ -120,9 +138,15 @@ pub async fn execute_command_outcome(
             let mut items: Vec<Value> = if use_remote {
                 let client = ActionHttpClient::new(&opts.server_url)?;
                 let body = client.list_actions().await?;
-                body.get("actions").and_then(|v| v.as_array()).cloned().unwrap_or_default()
+                body.get("actions")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default()
             } else {
-                schema.subcommands.iter().map(|sub| {
+                schema
+                    .subcommands
+                    .iter()
+                    .map(|sub| {
                         json!({
                             "name": sub.name,
                             "kebab_name": sub.kebab_name,
@@ -132,11 +156,14 @@ pub async fn execute_command_outcome(
                             "requires_approval": sub.requires_approval,
                             "read_only": sub.risk_level.is_read_only(),
                         })
-                    }).collect()
+                    })
+                    .collect()
             };
 
             if let Some(ref cat) = category {
-                items.retain(|item| { item.get("category").and_then(|v| v.as_str()) == Some(cat.as_str()) });
+                items.retain(|item| {
+                    item.get("category").and_then(|v| v.as_str()) == Some(cat.as_str())
+                });
             }
 
             let out_fmt = opts.output_format.unwrap_or(OutputFormat::Text);
@@ -148,7 +175,8 @@ pub async fn execute_command_outcome(
         }
         CliCommand::Schema { action, remote } => {
             let use_remote = remote || (!opts.local && opts.server_explicit);
-            let canonical_name = resolve_action(schema, &action).map(|sub| sub.name.clone())
+            let canonical_name = resolve_action(schema, &action)
+                .map(|sub| sub.name.clone())
                 .unwrap_or_else(|| action.replace('-', "_"));
 
             let s = if use_remote {
@@ -184,7 +212,9 @@ pub async fn execute_command_outcome(
                 )
             })?;
             let client = ActionHttpClient::new(&opts.server_url)?;
-            let resp = client.approve_gate(&gate_id, token, &decision, reason.as_deref()).await?;
+            let resp = client
+                .approve_gate(&gate_id, token, &decision, reason.as_deref())
+                .await?;
             Ok(CliOutcome::ok(format_json(&resp, opts.pretty)?))
         }
         CliCommand::ExecuteAction { action_name, input } => {
@@ -200,18 +230,31 @@ pub async fn execute_command_outcome(
                 };
 
                 let mut ctx = ActionContext::new().with_approval(approved);
-                if let Some(uid) = opts.user_id { ctx = ctx.with_user(uid); }
+                if let Some(uid) = opts.user_id {
+                    ctx = ctx.with_user(uid);
+                }
 
-                let result = registry.execute(&action_name, ctx, input).await.map_err(map_action_error)?;
+                let result = registry
+                    .execute(&action_name, ctx, input)
+                    .await
+                    .map_err(map_action_error)?;
                 return Ok(CliOutcome::ok(format_json(&result, opts.pretty)?));
             }
 
             let client = ActionHttpClient::new(&opts.server_url)?;
             let outcome = client
-                .post_action(&action_name, opts.token.as_deref(), opts.approval_token.as_deref(), &input).await?;
+                .post_action(
+                    &action_name,
+                    opts.token.as_deref(),
+                    opts.approval_token.as_deref(),
+                    &input,
+                )
+                .await?;
 
             match outcome {
-                ActionHttpOutcome::Executed(val) => Ok(CliOutcome::ok(format_json(&val, opts.pretty)?)),
+                ActionHttpOutcome::Executed(val) => {
+                    Ok(CliOutcome::ok(format_json(&val, opts.pretty)?))
+                }
                 ActionHttpOutcome::ApprovalRequired {
                     gate_id,
                     expires_at_ms,
@@ -236,15 +279,30 @@ pub async fn execute_command_outcome(
                     )? {
                         ApprovalDecisionPrompt::ApproveOnce => {
                             let token = opts.token.as_deref().ok_or_else(|| {
-                                CliError::Unauthorized("Bearer token is required to approve gate".into(),)
+                                CliError::Unauthorized(
+                                    "Bearer token is required to approve gate".into(),
+                                )
                             })?;
-                            let approve_body = client.approve_gate(&gate_id, token, "approve_once", None).await?;
-                            let approval_token = approve_body.get("approval_token").and_then(|v| v.as_str())
+                            let approve_body = client
+                                .approve_gate(&gate_id, token, "approve_once", None)
+                                .await?;
+                            let approval_token = approve_body
+                                .get("approval_token")
+                                .and_then(|v| v.as_str())
                                 .ok_or_else(|| {
-                                    CliError::Execution("Server approve response missing approval_token".into(),)
+                                    CliError::Execution(
+                                        "Server approve response missing approval_token".into(),
+                                    )
                                 })?;
 
-                            match client.post_action(&action_name, Some(token), Some(approval_token), &input).await?
+                            match client
+                                .post_action(
+                                    &action_name,
+                                    Some(token),
+                                    Some(approval_token),
+                                    &input,
+                                )
+                                .await?
                             {
                                 ActionHttpOutcome::Executed(val) => {
                                     Ok(CliOutcome::ok(format_json(&val, opts.pretty)?))
@@ -263,14 +321,21 @@ pub async fn execute_command_outcome(
                         }
                         ApprovalDecisionPrompt::Deny => {
                             if let Some(token) = opts.token.as_deref() {
-                                let _ = client.approve_gate(&gate_id, token, "deny", Some("user_declined")).await;
+                                let _ = client
+                                    .approve_gate(&gate_id, token, "deny", Some("user_declined"))
+                                    .await;
                             }
                             Err(CliError::Forbidden(format!(
                                 "Action '{action_name}' denied by user (gate_id={gate_id})"
                             )))
                         }
                         ApprovalDecisionPrompt::NonInteractiveFailClosed => {
-                            Err(CliError::ApprovalRequired { action: action_name, gate_id, expires_at_ms, message, })
+                            Err(CliError::ApprovalRequired {
+                                action: action_name,
+                                gate_id,
+                                expires_at_ms,
+                                message,
+                            })
                         }
                     }
                 }
@@ -299,14 +364,18 @@ mod tests {
             "-",
             "--chat-id",
             "-100987654321",
-        ].into_iter().map(String::from).collect();
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
 
         let parsed = parse_args(
             &args,
             &registry,
             &schema,
             Some(r#"{"chat_id": 1, "text": "from stdin", "silent": true}"#),
-        ).expect("parse negative chat_id and stdin json");
+        )
+        .expect("parse negative chat_id and stdin json");
 
         assert!(parsed.options.local);
         assert_eq!(parsed.options.user_id, Some(9));
@@ -326,8 +395,18 @@ mod tests {
         let registry = build_default_registry();
         let schema = default_cli_schema(&registry);
 
-        let unknown_flag: Vec<String> = vec!["send-message", "--chat-id", "10", "--text", "hi", "--nonexistent", "1"]
-        .into_iter().map(String::from).collect();
+        let unknown_flag: Vec<String> = vec![
+            "send-message",
+            "--chat-id",
+            "10",
+            "--text",
+            "hi",
+            "--nonexistent",
+            "1",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
         let err = parse_args(&unknown_flag, &registry, &schema, None).unwrap_err();
         assert_eq!(err.exit_code(), 2);
 
@@ -335,7 +414,10 @@ mod tests {
             "send-message",
             "--json",
             r#"{"chat_id": 10, "text": "hi", "extra_field": 99}"#,
-        ].into_iter().map(String::from).collect();
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
         let err2 = parse_args(&unknown_json_field, &registry, &schema, None).unwrap_err();
         assert_eq!(err2.exit_code(), 2);
     }
@@ -345,8 +427,10 @@ mod tests {
         let registry = build_default_registry();
         let schema = default_cli_schema(&registry);
 
-        let args1: Vec<String> = vec!["screen", "capture", "--m", "studio", "--out", "/tmp/a.png"].into_iter()
-            .map(String::from).collect();
+        let args1: Vec<String> = vec!["screen", "capture", "--m", "studio", "--out", "/tmp/a.png"]
+            .into_iter()
+            .map(String::from)
+            .collect();
         let p1 = parse_args(&args1, &registry, &schema, None).unwrap();
         assert!(matches!(
             p1.command,
@@ -356,7 +440,10 @@ mod tests {
             }) if m == "studio" && p == "/tmp/a.png"
         ));
 
-        let args2: Vec<String> = vec!["lterm", "has", "dev-shell"].into_iter().map(String::from).collect();
+        let args2: Vec<String> = vec!["lterm", "has", "dev-shell"]
+            .into_iter()
+            .map(String::from)
+            .collect();
         let p2 = parse_args(&args2, &registry, &schema, None).unwrap();
         assert!(matches!(
             p2.command,
@@ -370,7 +457,10 @@ mod tests {
             "claude",
             "--url",
             "https://mcp.ombhrum.com",
-        ].into_iter().map(String::from).collect();
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
         let p3 = parse_args(&args3, &registry, &schema, None).unwrap();
         assert!(matches!(
             p3.command,
@@ -386,40 +476,70 @@ mod tests {
         let schema = default_cli_schema(&registry);
 
         // 1. export-schema: default is Cli, --format fabushi & legacy --format hermes both map to ExportFormat::Fabushi
-        let def_schema = parse_args(&["export-schema".to_string()], &registry, &schema, None).unwrap();
-        assert_eq!(def_schema.command, CliCommand::ExportSchema { format: ExportFormat::Cli });
+        let def_schema =
+            parse_args(&["export-schema".to_string()], &registry, &schema, None).unwrap();
+        assert_eq!(
+            def_schema.command,
+            CliCommand::ExportSchema {
+                format: ExportFormat::Cli
+            }
+        );
         let fab_schema = parse_args(
-            &["export-schema".to_string(), "--format".to_string(), "fabushi".to_string()],
+            &[
+                "export-schema".to_string(),
+                "--format".to_string(),
+                "fabushi".to_string(),
+            ],
             &registry,
             &schema,
             None,
-        ).unwrap();
+        )
+        .unwrap();
         let hermes_schema = parse_args(
-            &["export-schema".to_string(), "--format".to_string(), "hermes".to_string()],
+            &[
+                "export-schema".to_string(),
+                "--format".to_string(),
+                "hermes".to_string(),
+            ],
             &registry,
             &schema,
             None,
-        ).unwrap();
-        assert_eq!(fab_schema.command, CliCommand::ExportSchema { format: ExportFormat::Fabushi });
+        )
+        .unwrap();
+        assert_eq!(
+            fab_schema.command,
+            CliCommand::ExportSchema {
+                format: ExportFormat::Fabushi
+            }
+        );
         assert_eq!(fab_schema.command, hermes_schema.command);
 
         // 2. Unified top-level `fabushi agent` merges bot bind-computer and harness agent ops
         let bind_agent = parse_args(
             &["agent", "bind-computer", "42", "--m", "studio"]
-                .into_iter().map(String::from).collect::<Vec<_>>(),
-            &registry,
-            &schema,
-            None,
-        ).unwrap();
-        assert!(matches!(bind_agent.command, CliCommand::Unified(UnifiedCommand::Bot { .. })));
-
-        let remote_agent_os = parse_args(
-            &["agent", "item-add", "--bot", "b1", "--title", "Audit"].into_iter().map(String::from)
+                .into_iter()
+                .map(String::from)
                 .collect::<Vec<_>>(),
             &registry,
             &schema,
             None,
-        ).unwrap();
+        )
+        .unwrap();
+        assert!(matches!(
+            bind_agent.command,
+            CliCommand::Unified(UnifiedCommand::Bot { .. })
+        ));
+
+        let remote_agent_os = parse_args(
+            &["agent", "item-add", "--bot", "b1", "--title", "Audit"]
+                .into_iter()
+                .map(String::from)
+                .collect::<Vec<_>>(),
+            &registry,
+            &schema,
+            None,
+        )
+        .unwrap();
         assert!(matches!(
             remote_agent_os.command,
             CliCommand::Unified(UnifiedCommand::Harness(ref h))
@@ -428,11 +548,15 @@ mod tests {
 
         // 3. Top-level `fabushi workspace`, `fabushi harness`, and headless UI eval commands
         let ws_wt = parse_args(
-            &["workspace", "list"].into_iter().map(String::from).collect::<Vec<_>>(),
+            &["workspace", "list"]
+                .into_iter()
+                .map(String::from)
+                .collect::<Vec<_>>(),
             &registry,
             &schema,
             None,
-        ).unwrap();
+        )
+        .unwrap();
         assert!(matches!(
             ws_wt.command,
             CliCommand::Unified(UnifiedCommand::Harness(ref h))
@@ -440,11 +564,15 @@ mod tests {
         ));
 
         let ws_ide = parse_args(
-            &["workspace", "ide", "usage"].into_iter().map(String::from).collect::<Vec<_>>(),
+            &["workspace", "ide", "usage"]
+                .into_iter()
+                .map(String::from)
+                .collect::<Vec<_>>(),
             &registry,
             &schema,
             None,
-        ).unwrap();
+        )
+        .unwrap();
         assert!(matches!(
             ws_ide.command,
             CliCommand::Unified(UnifiedCommand::Harness(ref h))
@@ -452,11 +580,15 @@ mod tests {
         ));
 
         let harness_status = parse_args(
-            &["harness", "status"].into_iter().map(String::from).collect::<Vec<_>>(),
+            &["harness", "status"]
+                .into_iter()
+                .map(String::from)
+                .collect::<Vec<_>>(),
             &registry,
             &schema,
             None,
-        ).unwrap();
+        )
+        .unwrap();
         assert!(matches!(
             harness_status.command,
             CliCommand::Unified(UnifiedCommand::Harness(ref h))
@@ -464,21 +596,38 @@ mod tests {
         ));
 
         let probe_top = parse_args(
-            &["ui-probe", "--scenario", "openbot-shell", "--json"].into_iter().map(String::from).collect::<Vec<_>>(),
-            &registry,
-            &schema,
-            None,
-        ).unwrap();
-        assert!(matches!(probe_top.command, CliCommand::UiEval(ref c) if c.subcommand == "ui-probe"));
-
-        let legacy_openbot_probe = parse_args(
-            &["openbot", "ui-probe", "--scenario", "openbot-shell", "--json"].into_iter().map(String::from)
+            &["ui-probe", "--scenario", "openbot-shell", "--json"]
+                .into_iter()
+                .map(String::from)
                 .collect::<Vec<_>>(),
             &registry,
             &schema,
             None,
-        ).unwrap();
-        assert!(matches!(legacy_openbot_probe.command, CliCommand::UiEval(ref c) if c.subcommand == "ui-probe"));
+        )
+        .unwrap();
+        assert!(
+            matches!(probe_top.command, CliCommand::UiEval(ref c) if c.subcommand == "ui-probe")
+        );
+
+        let legacy_openbot_probe = parse_args(
+            &[
+                "openbot",
+                "ui-probe",
+                "--scenario",
+                "openbot-shell",
+                "--json",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<_>>(),
+            &registry,
+            &schema,
+            None,
+        )
+        .unwrap();
+        assert!(
+            matches!(legacy_openbot_probe.command, CliCommand::UiEval(ref c) if c.subcommand == "ui-probe")
+        );
 
         // 4. Help text reflects unified Fabushi brand, FABUSHI_* env vars, ~/.fabushi, and compat aliases
         let top_help = format_topic_help(&schema, None).expect("top help");
@@ -491,7 +640,10 @@ mod tests {
         for topic in ["agent", "workspace", "export-schema", "ui-probe"] {
             let text = format_topic_help(&schema, Some(topic))
                 .unwrap_or_else(|| panic!("missing help topic '{topic}'"));
-            assert!(text.contains("Fabushi"), "topic '{topic}' missing Fabushi branding");
+            assert!(
+                text.contains("Fabushi"),
+                "topic '{topic}' missing Fabushi branding"
+            );
         }
     }
 }

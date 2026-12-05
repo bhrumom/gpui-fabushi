@@ -1,60 +1,63 @@
 //! Complete 1:1 Telegram Desktop Message Row & Bubble Renderer (`stage_bubble`).
 
-use gpui::*;
 use gpui::prelude::FluentBuilder;
+use gpui::*;
 use gpui_telegram_proto::miniapp_contracts::FabushiBotSummaryDto;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use crate::components::avatar::render_plush_bot_avatar;
-use crate::components::grok_bot_avatar::{render_grok_persona_avatar, GrokPersonaState};
-use crate::i18n::tr_str;
-use crate::theme::{tg_icon, IconName, TdesktopThemePalette};
-use crate::views::app_shell::provider_reauth::{
-    classify_provider_recovery, infer_subscription_kind, UnavailableBadgeTone,
-};
-use crate::views::openbot::conversation::compute_message_preview;
-use crate::views::openbot::steps_and_trace::{
-    format_turn_duration, render_radial_progress, AgentStepEntry, AgentStepKind, STEPS_MAX_HEIGHT,
-};
 use super::cards::bot_assist_card::{
-    render_bot_assist_card, BotAssistClickDraft, BotAssistLoginDraft, BotAssistLoginField,
-    DomainApprovalPromptState,
+    BotAssistClickDraft, BotAssistLoginDraft, BotAssistLoginField, DomainApprovalPromptState,
+    render_bot_assist_card,
 };
 use super::cards::models::{
     AgentPlanCardModel, AgentPlanStepStatus, DeliveryStatus, MessageContent, MessageDirection,
     MessageItemModel,
 };
 use super::cards_interactive::{
-    render_call_card, render_dice_card, render_html_widget_card, render_inline_bot_keyboard,
-    render_invoice_card, render_live_location_card, render_location_card, render_poll_card,
-    render_story_card, render_todo_card, render_venue_card, InteractiveCardAction,
+    InteractiveCardAction, render_call_card, render_dice_card, render_html_widget_card,
+    render_inline_bot_keyboard, render_invoice_card, render_live_location_card,
+    render_location_card, render_poll_card, render_story_card, render_todo_card, render_venue_card,
 };
 use super::cards_media::{
-    render_album_mosaic_card, render_animation_card, render_audio_card, render_media_bubble_card,
-    render_sticker_card, render_video_note_card, render_voice_waveform_card, MediaCardAction,
     DEFAULT_ALBUM_CARD_WIDTH, DEFAULT_ANIMATION_CARD_WIDTH, DEFAULT_MEDIA_CARD_WIDTH,
+    MediaCardAction, render_album_mosaic_card, render_animation_card, render_audio_card,
+    render_media_bubble_card, render_sticker_card, render_video_note_card,
+    render_voice_waveform_card,
 };
 use super::document_contact_cards::{
     render_contact_card, render_document_card, render_webpage_preview_card,
 };
-use super::entities::{parse_rich_blocks_cached, push_sanitized_no_breaks, RichBlock, StyledSegment};
+use super::entities::{
+    RichBlock, StyledSegment, parse_rich_blocks_cached, push_sanitized_no_breaks,
+};
 use super::entities_render::{
-    render_rich_message_body_with_selection, render_selectable_plain_text, RichTextAction,
+    RichTextAction, render_rich_message_body_with_selection, render_selectable_plain_text,
 };
 use super::history_element::{MSG_MAX_WIDTH, MSG_MIN_WIDTH, MSG_PHOTO_SIZE, MSG_PHOTO_SKIP};
 use super::openbot_stage_chrome::{
-    normalize_fabushi_plush_spec, openbot_stage_icon, OpenBotStageIcon,
+    OpenBotStageIcon, normalize_fabushi_plush_spec, openbot_stage_icon,
 };
-use super::reactions::button::{sort_reaction_pills, ReactionKey, ReactionPill};
+use super::reactions::button::{ReactionKey, ReactionPill, sort_reaction_pills};
 use super::rich_meta::{
-    format_view_count, resolve_image_source, ContactMeta, DocumentMeta, MessageRichMeta,
-    WebPageMeta,
+    ContactMeta, DocumentMeta, MessageRichMeta, WebPageMeta, format_view_count,
+    resolve_image_source,
 };
 use super::selectable_text::RichTextSelectionContext;
 use super::stage_context_menu::{
-    render_hover_reaction_overlay, ContextMenuAction, ReactionOverlayLayout, ReactionOverlayMode,
+    ContextMenuAction, ReactionOverlayLayout, ReactionOverlayMode, render_hover_reaction_overlay,
+};
+use crate::components::avatar::render_plush_bot_avatar;
+use crate::components::grok_bot_avatar::{GrokPersonaState, render_grok_persona_avatar};
+use crate::i18n::tr_str;
+use crate::theme::{IconName, TdesktopThemePalette, tg_icon};
+use crate::views::app_shell::provider_reauth::{
+    UnavailableBadgeTone, classify_provider_recovery, infer_subscription_kind,
+};
+use crate::views::openbot::conversation::compute_message_preview;
+use crate::views::openbot::steps_and_trace::{
+    AgentStepEntry, AgentStepKind, STEPS_MAX_HEIGHT, format_turn_duration, render_radial_progress,
 };
 
 /// Compact minimum bubble width in Apple Messages style so short messages like "好" / "OK"
@@ -209,10 +212,9 @@ pub fn compute_group_message_layout(
     };
     let (attached_prev, _) = crate::views::conversation_stage::compute_attachment(messages, idx);
     let is_outgoing = msg.direction == MessageDirection::Outgoing;
-    let author_label = crate::views::openbot::channel_view::resolve_channel_author_label(
-        Some(&msg.sender_name),
-    )
-    .to_string();
+    let author_label =
+        crate::views::openbot::channel_view::resolve_channel_author_label(Some(&msg.sender_name))
+            .to_string();
     let seed = if msg.sender_name.is_empty() {
         format!("sender-{}", msg.sender_id)
     } else {
@@ -363,9 +365,10 @@ fn measure_single_line_width_px(
     let mut style = window.text_style();
     style.font_weight = weight;
     let run = style.to_run(clean.len());
-    let shaped = window
-        .text_system()
-        .shape_line(SharedString::from(clean), px(font_px), &[run], None);
+    let shaped =
+        window
+            .text_system()
+            .shape_line(SharedString::from(clean), px(font_px), &[run], None);
     f32::from(shaped.width).ceil()
 }
 
@@ -425,9 +428,10 @@ fn measure_rich_line_width_px(
     if full.is_empty() || runs.is_empty() {
         return 0.0;
     }
-    let shaped = window
-        .text_system()
-        .shape_line(SharedString::from(full), px(font_px), &runs, None);
+    let shaped =
+        window
+            .text_system()
+            .shape_line(SharedString::from(full), px(font_px), &runs, None);
     f32::from(shaped.width).ceil()
 }
 
@@ -630,12 +634,18 @@ fn compute_definite_bubble_width_uncached(
     let is_zh = lang_id.starts_with("zh");
     if !is_apple {
         let meta_font = palette.scaled_px(10.5);
-        let is_edited = matches!(msg.content, MessageContent::Text { is_edited: true, .. })
-            || meta.and_then(|m| m.edit_date.as_ref()).is_some();
+        let is_edited = matches!(
+            msg.content,
+            MessageContent::Text {
+                is_edited: true,
+                ..
+            }
+        ) || meta.and_then(|m| m.edit_date.as_ref()).is_some();
         let views = meta.and_then(|m| m.views_count);
-        let mut meta_w = measure_single_line_width_px(&msg.timestamp, meta_font, FontWeight::NORMAL, window)
-            + horiz_pad
-            + 6.0;
+        let mut meta_w =
+            measure_single_line_width_px(&msg.timestamp, meta_font, FontWeight::NORMAL, window)
+                + horiz_pad
+                + 6.0;
         if is_outgoing {
             meta_w += palette.scaled_px(18.0);
         }
@@ -657,7 +667,8 @@ fn compute_definite_bubble_width_uncached(
 
         if group.show_sender_name && !is_outgoing {
             needed_w = needed_w.max(
-                measure_single_line_width_px(&msg.sender_name, 12.0, FontWeight::BOLD, window) + horiz_pad,
+                measure_single_line_width_px(&msg.sender_name, 12.0, FontWeight::BOLD, window)
+                    + horiz_pad,
             );
         }
     }
@@ -681,11 +692,19 @@ fn compute_definite_bubble_width_uncached(
         let reply_w = measure_single_line_width_px(
             &reply.sender_name,
             reply_font,
-            if is_apple { FontWeight::SEMIBOLD } else { FontWeight::BOLD },
+            if is_apple {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::BOLD
+            },
             window,
         )
-            .max(measure_single_line_width_px(&reply.snippet, reply_font, FontWeight::NORMAL, window))
-            + 20.0
+        .max(measure_single_line_width_px(
+            &reply.snippet,
+            reply_font,
+            FontWeight::NORMAL,
+            window,
+        )) + 20.0
             + horiz_pad;
         needed_w = needed_w.max(reply_w);
     }
@@ -734,7 +753,7 @@ fn compute_definite_bubble_width_uncached(
         for block in blocks.iter() {
             match block {
                 RichBlock::PreCode { .. } | RichBlock::Divider | RichBlock::Table { .. } => {
-                    return Some(eff_max_w)
+                    return Some(eff_max_w);
                 }
                 RichBlock::Paragraph(segs) => {
                     let line_w = measure_rich_line_width_px(
@@ -774,8 +793,13 @@ fn compute_definite_bubble_width_uncached(
                     ) + horiz_pad;
                     needed_w = needed_w.max(line_w);
                 }
-                RichBlock::ListItem { bullet, indent, segments } => {
-                    let b_w = measure_single_line_width_px(bullet, font_px, FontWeight::SEMIBOLD, window);
+                RichBlock::ListItem {
+                    bullet,
+                    indent,
+                    segments,
+                } => {
+                    let b_w =
+                        measure_single_line_width_px(bullet, font_px, FontWeight::SEMIBOLD, window);
                     let s_w = measure_rich_line_width_px(
                         segments,
                         font_px,
@@ -787,7 +811,11 @@ fn compute_definite_bubble_width_uncached(
                     let line_w = ((*indent as f32) * 12.0) + b_w + 6.0 + s_w + horiz_pad + 4.0;
                     needed_w = needed_w.max(line_w);
                 }
-                RichBlock::Blockquote { lines, collapsed_default, .. } => {
+                RichBlock::Blockquote {
+                    lines,
+                    collapsed_default,
+                    ..
+                } => {
                     let can_collapse = lines.len() > 4;
                     let extra = palette.scaled_px(22.0) + if can_collapse { 20.0 } else { 0.0 };
                     let visible = if *collapsed_default && can_collapse {
@@ -1071,7 +1099,11 @@ pub fn render_message_row_openbot<V: 'static>(
                                             .sender_avatar_spec
                                             .map(|(s, sh, c)| {
                                                 (
-                                                    if s.trim().is_empty() { sender_name.as_str() } else { s },
+                                                    if s.trim().is_empty() {
+                                                        sender_name.as_str()
+                                                    } else {
+                                                        s
+                                                    },
                                                     (!sh.trim().is_empty()).then_some(sh),
                                                     (!c.trim().is_empty()).then_some(c),
                                                 )
@@ -1127,15 +1159,25 @@ pub fn render_message_row_openbot<V: 'static>(
             .into_any_element();
     }
 
-    let bubble_layout =
-        compute_openbot_bubble_layout(msg, group, is_row_hovered, extra.error_expanded, palette, lang_id);
+    let bubble_layout = compute_openbot_bubble_layout(
+        msg,
+        group,
+        is_row_hovered,
+        extra.error_expanded,
+        palette,
+        lang_id,
+    );
     let is_apple_out = is_apple && is_outgoing;
     let eff_r = if is_apple {
         bubble_layout.radius_outer_px
     } else {
         palette.bubble_radius_px as f32
     };
-    let r_lg = if is_apple { eff_r } else { palette.scaled_px(eff_r) };
+    let r_lg = if is_apple {
+        eff_r
+    } else {
+        palette.scaled_px(eff_r)
+    };
     let r_sm = if is_apple {
         bubble_layout.radius_grouped_px
     } else {
@@ -1218,11 +1260,7 @@ pub fn render_message_row_openbot<V: 'static>(
         };
 
     let bubble_hex = if is_local_bot_card {
-        if is_selected {
-            0x1E293B
-        } else {
-            0x151922
-        }
+        if is_selected { 0x1E293B } else { 0x151922 }
     } else {
         match (is_outgoing, is_selected) {
             (true, true) => palette.msg_out_selected_bg,
@@ -1263,7 +1301,10 @@ pub fn render_message_row_openbot<V: 'static>(
     let beside_avail_w = (avail_w - beside_reserve).max(eff_min_w);
     let eff_max_w = if is_apple {
         if extra.is_direct_human {
-            (avail_w * 0.78).min(560.0).min(beside_avail_w).max(eff_min_w)
+            (avail_w * 0.78)
+                .min(560.0)
+                .min(beside_avail_w)
+                .max(eff_min_w)
         } else if is_outgoing {
             (avail_w * 0.72)
                 .min(640.0)
@@ -1277,7 +1318,10 @@ pub fn render_message_row_openbot<V: 'static>(
         }
     } else {
         let classic_avail = (stage_w - 24.0 - 32.0 - 56.0 - avatar_skip - sel_skip).max(eff_min_w);
-        palette.scaled_px(MSG_MAX_WIDTH).min(classic_avail).max(eff_min_w)
+        palette
+            .scaled_px(MSG_MAX_WIDTH)
+            .min(classic_avail)
+            .max(eff_min_w)
     };
     let media_widths = compute_media_definite_widths(
         &msg.content,
@@ -1362,14 +1406,23 @@ pub fn render_message_row_openbot<V: 'static>(
             is_apple_media_no_caption || structured_error.is_some() || is_frameless_ui_card,
             |el| el.px(px(0.0)).py(px(0.0)),
         )
-        .when(is_apple_fullbleed_media && !is_apple_media_no_caption, |el| {
-            el.px(px(0.0)).pt(px(0.0)).pb(px(palette.scaled_px(8.0)))
-        })
+        .when(
+            is_apple_fullbleed_media && !is_apple_media_no_caption,
+            |el| el.px(px(0.0)).pt(px(0.0)).pb(px(palette.scaled_px(8.0))),
+        )
         .when(
             !is_apple_fullbleed_media && structured_error.is_none() && !is_frameless_ui_card,
             |el| {
-                el.px(px(if is_apple { 12.0 } else { palette.scaled_px(11.0) }))
-                    .py(px(if is_apple { 8.0 } else { palette.scaled_px(7.0) }))
+                el.px(px(if is_apple {
+                    12.0
+                } else {
+                    palette.scaled_px(11.0)
+                }))
+                .py(px(if is_apple {
+                    8.0
+                } else {
+                    palette.scaled_px(7.0)
+                }))
             },
         )
         .rounded_tl(px(tl))
@@ -1399,33 +1452,53 @@ pub fn render_message_row_openbot<V: 'static>(
                 && highlight_alpha <= 0.01,
             |el| el.border_1().border_color(rgb(0x2A3140)),
         )
-        .when(is_selected, |el| el.border_1().border_color(rgb(palette.accent)))
-        .when(highlight_alpha > 0.01, |el| {
-            el.border_2().border_color(TdesktopThemePalette::rgba_with_alpha(palette.accent, highlight_alpha))
+        .when(is_selected, |el| {
+            el.border_1().border_color(rgb(palette.accent))
         })
-        .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-            if has_any_selection {
-                cx.stop_propagation();
-                act_dbl(this, BubbleUiAction::ToggleSelect(msg_id), cx);
-            } else if ev.click_count == 2 {
-                cx.stop_propagation();
-                act_dbl(this, BubbleUiAction::ToggleReaction(msg_id, "❤️".to_string()), cx);
-            } else if ev.click_count == 1 {
-                cx.stop_propagation();
-                act_dbl(
+        .when(highlight_alpha > 0.01, |el| {
+            el.border_2()
+                .border_color(TdesktopThemePalette::rgba_with_alpha(
+                    palette.accent,
+                    highlight_alpha,
+                ))
+        })
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                if has_any_selection {
+                    cx.stop_propagation();
+                    act_dbl(this, BubbleUiAction::ToggleSelect(msg_id), cx);
+                } else if ev.click_count == 2 {
+                    cx.stop_propagation();
+                    act_dbl(
+                        this,
+                        BubbleUiAction::ToggleReaction(msg_id, "❤️".to_string()),
+                        cx,
+                    );
+                } else if ev.click_count == 1 {
+                    cx.stop_propagation();
+                    act_dbl(
+                        this,
+                        BubbleUiAction::StartBubbleTextSelection(
+                            msg_id,
+                            ev.position,
+                            ev.modifiers.shift,
+                        ),
+                        cx,
+                    );
+                }
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                act_rclick(
                     this,
-                    BubbleUiAction::StartBubbleTextSelection(
-                        msg_id,
-                        ev.position,
-                        ev.modifiers.shift,
-                    ),
+                    BubbleUiAction::OpenContextMenu(msg_id, ev.position),
                     cx,
                 );
-            }
-        }))
-        .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-            act_rclick(this, BubbleUiAction::OpenContextMenu(msg_id, ev.position), cx);
-        }))
+            }),
+        )
         .on_hover(cx.listener(move |this, hovered, _, cx| {
             act_hover(this, BubbleUiAction::SetBubbleHover(msg_id, *hovered), cx);
         }));
@@ -1455,14 +1528,22 @@ pub fn render_message_row_openbot<V: 'static>(
         } else {
             palette.accent
         };
-        let fwd_weight = if is_apple { FontWeight::MEDIUM } else { FontWeight::SEMIBOLD };
+        let fwd_weight = if is_apple {
+            FontWeight::MEDIUM
+        } else {
+            FontWeight::SEMIBOLD
+        };
         bubble = bubble.child(
             div()
                 .mb(px(palette.scaled_px(3.0)))
                 .flex()
                 .items_center()
                 .gap(px(palette.scaled_px(4.0)))
-                .child(tg_icon(IconName::Forward, palette.scaled_px(12.0), fwd_color))
+                .child(tg_icon(
+                    IconName::Forward,
+                    palette.scaled_px(12.0),
+                    fwd_color,
+                ))
                 .child(
                     div()
                         .text_size(px(palette.scaled_px(11.5)))
@@ -1545,7 +1626,9 @@ pub fn render_message_row_openbot<V: 'static>(
                 .id(SharedString::from(format!("reply-hdr-{}", msg_id)))
                 .w_full()
                 .min_w(px(0.0))
-                .when(is_apple, |el| el.max_h(px(OPENBOT_REPLY_QUOTE_MAX_HEIGHT_PX)))
+                .when(is_apple, |el| {
+                    el.max_h(px(OPENBOT_REPLY_QUOTE_MAX_HEIGHT_PX))
+                })
                 .overflow_hidden()
                 .mb(px(5.0))
                 .pl(px(8.0))
@@ -1563,7 +1646,11 @@ pub fn render_message_row_openbot<V: 'static>(
                 .child(
                     div()
                         .text_size(px(if is_apple { 13.0 } else { 11.5 }))
-                        .font_weight(if is_apple { FontWeight::SEMIBOLD } else { FontWeight::BOLD })
+                        .font_weight(if is_apple {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::BOLD
+                        })
                         .text_color(rgb(reply_sender_fg))
                         .truncate()
                         .child(reply.sender_name.clone()),
@@ -1580,7 +1667,13 @@ pub fn render_message_row_openbot<V: 'static>(
 
     bubble = bubble.child(body_el);
     if !is_apple {
-        bubble = bubble.child(render_bottom_meta_strip(msg, meta, is_outgoing, palette, lang_id));
+        bubble = bubble.child(render_bottom_meta_strip(
+            msg,
+            meta,
+            is_outgoing,
+            palette,
+            lang_id,
+        ));
     }
     if let Some(m) = meta {
         if m.discussion_chat_id.is_some() || m.comments_count.is_some() {
@@ -1605,7 +1698,9 @@ pub fn render_message_row_openbot<V: 'static>(
             let hover_bg = TdesktopThemePalette::rgba_with_alpha(palette.accent, 0.08);
             bubble = bubble.child(
                 div()
-                    .id(SharedString::from(format!("bubble-comments-footer-{msg_id}")))
+                    .id(SharedString::from(format!(
+                        "bubble-comments-footer-{msg_id}"
+                    )))
                     .mt(px(6.0))
                     .pt(px(6.0))
                     .w_full()
@@ -1631,7 +1726,11 @@ pub fn render_message_row_openbot<V: 'static>(
                             .flex()
                             .items_center()
                             .gap(px(5.0))
-                            .child(crate::theme::tg_icon_rgba(IconName::FolderChat, 12.0, accent))
+                            .child(crate::theme::tg_icon_rgba(
+                                IconName::FolderChat,
+                                12.0,
+                                accent,
+                            ))
                             .child(
                                 div()
                                     .text_size(px(12.0))
@@ -1640,7 +1739,11 @@ pub fn render_message_row_openbot<V: 'static>(
                                     .child(label),
                             ),
                     )
-                    .child(crate::theme::tg_icon_rgba(IconName::ChevronRight, 11.0, accent)),
+                    .child(crate::theme::tg_icon_rgba(
+                        IconName::ChevronRight,
+                        11.0,
+                        accent,
+                    )),
             );
         }
     }
@@ -1649,7 +1752,10 @@ pub fn render_message_row_openbot<V: 'static>(
         let act_shield = on_action.clone();
         bubble = bubble.child(
             div()
-                .id(SharedString::from(format!("bubble-select-shield-{}", msg_id)))
+                .id(SharedString::from(format!(
+                    "bubble-select-shield-{}",
+                    msg_id
+                )))
                 .absolute()
                 .inset_0()
                 .size_full()
@@ -1736,7 +1842,11 @@ pub fn render_message_row_openbot<V: 'static>(
                                 let act_l = act_rx.clone();
                                 move |this, _, _, cx| {
                                     cx.stop_propagation();
-                                    act_l(this, BubbleUiAction::ToggleReaction(msg_id, em_l.clone()), cx);
+                                    act_l(
+                                        this,
+                                        BubbleUiAction::ToggleReaction(msg_id, em_l.clone()),
+                                        cx,
+                                    );
                                 }
                             }),
                         )
@@ -1744,7 +1854,11 @@ pub fn render_message_row_openbot<V: 'static>(
                             MouseButton::Right,
                             cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
-                                act_rx(this, BubbleUiAction::OpenReactionVoters(msg_id, Some(em.clone())), cx);
+                                act_rx(
+                                    this,
+                                    BubbleUiAction::OpenReactionVoters(msg_id, Some(em.clone())),
+                                    cx,
+                                );
                             }),
                         )
                         .text_size(px(14.0))
@@ -1789,8 +1903,12 @@ pub fn render_message_row_openbot<V: 'static>(
                         .px(px(8.0))
                         .rounded_full()
                         .bg(bg_color)
-                        .when(is_chosen, |el| el.border_1().border_color(rgb(palette.accent)))
-                        .when(is_paid && !is_chosen, |el| el.border_1().border_color(rgb(0xFFA500)))
+                        .when(is_chosen, |el| {
+                            el.border_1().border_color(rgb(palette.accent))
+                        })
+                        .when(is_paid && !is_chosen, |el| {
+                            el.border_1().border_color(rgb(0xFFA500))
+                        })
                         .flex()
                         .items_center()
                         .gap(px(4.0))
@@ -1802,7 +1920,11 @@ pub fn render_message_row_openbot<V: 'static>(
                                 let act_l = act_rx.clone();
                                 move |this, _, _, cx| {
                                     cx.stop_propagation();
-                                    act_l(this, BubbleUiAction::ToggleReaction(msg_id, em_l.clone()), cx);
+                                    act_l(
+                                        this,
+                                        BubbleUiAction::ToggleReaction(msg_id, em_l.clone()),
+                                        cx,
+                                    );
                                 }
                             }),
                         )
@@ -1810,7 +1932,11 @@ pub fn render_message_row_openbot<V: 'static>(
                             MouseButton::Right,
                             cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
-                                act_rx(this, BubbleUiAction::OpenReactionVoters(msg_id, Some(em.clone())), cx);
+                                act_rx(
+                                    this,
+                                    BubbleUiAction::OpenReactionVoters(msg_id, Some(em.clone())),
+                                    cx,
+                                );
                             }),
                         )
                         .text_size(px(12.0))
@@ -1829,9 +1955,17 @@ pub fn render_message_row_openbot<V: 'static>(
 
     if group.show_tail && !is_apple {
         let tail_el = if is_outgoing {
-            div().absolute().bottom(px(0.0)).right(px(-6.0)).child(tg_icon(IconName::BubbleTailOut, 12.0, bubble_hex))
+            div()
+                .absolute()
+                .bottom(px(0.0))
+                .right(px(-6.0))
+                .child(tg_icon(IconName::BubbleTailOut, 12.0, bubble_hex))
         } else {
-            div().absolute().bottom(px(0.0)).left(px(-6.0)).child(tg_icon(IconName::BubbleTailIn, 12.0, bubble_hex))
+            div()
+                .absolute()
+                .bottom(px(0.0))
+                .left(px(-6.0))
+                .child(tg_icon(IconName::BubbleTailIn, 12.0, bubble_hex))
         };
         bubble = bubble.child(tail_el);
     }
@@ -1875,17 +2009,20 @@ pub fn render_message_row_openbot<V: 'static>(
                 .when(is_outgoing, |el| el.left(px(-38.0)))
                 .when(!is_outgoing, |el| el.right(px(-38.0)))
                 .on_hover(cx.listener(move |this, hovered, _, cx| {
-                    act_gutter(this, BubbleUiAction::SetBubbleGutterHover(msg_id, *hovered), cx);
+                    act_gutter(
+                        this,
+                        BubbleUiAction::SetBubbleGutterHover(msg_id, *hovered),
+                        cx,
+                    );
                 })),
         );
     }
 
-    let show_hover_rx_overlay = reaction_overlay_mode
-        .filter(|m| {
-            !has_any_selection
-                && !msg.is_local_only()
-                && (!is_apple || !matches!(m, ReactionOverlayMode::CornerButton))
-        });
+    let show_hover_rx_overlay = reaction_overlay_mode.filter(|m| {
+        !has_any_selection
+            && !msg.is_local_only()
+            && (!is_apple || !matches!(m, ReactionOverlayMode::CornerButton))
+    });
     if let Some(overlay_mode) = show_hover_rx_overlay {
         let chosen_emojis: Vec<String> = msg
             .reactions
@@ -1907,10 +2044,18 @@ pub fn render_message_row_openbot<V: 'static>(
             lang_id,
             cx,
             move |this, hovered, cx| {
-                a_zone(this, BubbleUiAction::SetReactionBarHover(msg_id, hovered), cx);
+                a_zone(
+                    this,
+                    BubbleUiAction::SetReactionBarHover(msg_id, hovered),
+                    cx,
+                );
             },
             move |this, hovered, cx| {
-                a_bridge(this, BubbleUiAction::SetReactionBridgeHover(msg_id, hovered), cx);
+                a_bridge(
+                    this,
+                    BubbleUiAction::SetReactionBridgeHover(msg_id, hovered),
+                    cx,
+                );
             },
             move |this, cx| {
                 a_exp(this, BubbleUiAction::ToggleReactionPicker(msg_id), cx);
@@ -1931,11 +2076,11 @@ pub fn render_message_row_openbot<V: 'static>(
         .flex_shrink_0()
         .when(!is_apple, |el| {
             el.when_some(definite_w, |b, bw| b.w(px(bw)).min_w(px(bw)).max_w(px(bw)))
-                .when(definite_w.is_none(), |b| b.min_w(px(0.0)).max_w(px(eff_max_w)))
+                .when(definite_w.is_none(), |b| {
+                    b.min_w(px(0.0)).max_w(px(eff_max_w))
+                })
         })
-        .when(is_apple, |el| {
-            el.min_w(px(0.0)).max_w(px(avail_w))
-        })
+        .when(is_apple, |el| el.min_w(px(0.0)).max_w(px(avail_w)))
         .when(is_outgoing, |el| {
             el.items_end().when(!is_apple, |e| e.ml(px(56.0)))
         })
@@ -1944,7 +2089,11 @@ pub fn render_message_row_openbot<V: 'static>(
         })
         .when(!has_any_selection, |el| {
             el.on_hover(cx.listener(move |this, hovered, _, cx| {
-                act_stack_hover(this, BubbleUiAction::SetActionRowHover(msg_id, *hovered), cx);
+                act_stack_hover(
+                    this,
+                    BubbleUiAction::SetActionRowHover(msg_id, *hovered),
+                    cx,
+                );
             }))
         });
 
@@ -1954,9 +2103,9 @@ pub fn render_message_row_openbot<V: 'static>(
         && (extra.is_group_chat || (group.show_sender_name && !msg.sender_name.trim().is_empty()))
     {
         let sender_uid = msg.sender_id;
-        let sender_name = crate::views::openbot::channel_view::resolve_channel_author_label(
-            Some(&msg.sender_name),
-        )
+        let sender_name = crate::views::openbot::channel_view::resolve_channel_author_label(Some(
+            &msg.sender_name,
+        ))
         .to_string();
         let hue_name = extra
             .sender_hue_name
@@ -1967,7 +2116,10 @@ pub fn render_message_row_openbot<V: 'static>(
         let click_name = sender_name.clone();
         stack = stack.child(
             div()
-                .id(SharedString::from(format!("openbot-group-author-{}", msg_id)))
+                .id(SharedString::from(format!(
+                    "openbot-group-author-{}",
+                    msg_id
+                )))
                 .pl(px(4.0))
                 .mb(px(if !msg.reactions.is_empty() { 10.0 } else { 3.0 }))
                 .flex()
@@ -1975,7 +2127,10 @@ pub fn render_message_row_openbot<V: 'static>(
                 .gap(px(6.0))
                 .child(
                     div()
-                        .id(SharedString::from(format!("openbot-author-link-{}", msg_id)))
+                        .id(SharedString::from(format!(
+                            "openbot-author-link-{}",
+                            msg_id
+                        )))
                         .text_size(px(13.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(author_fg_hex))
@@ -2009,32 +2164,37 @@ pub fn render_message_row_openbot<V: 'static>(
     }
 
     if is_apple {
-        let show_beside_actions = !has_any_selection && (is_row_hovered || show_hover_rx_overlay.is_some());
+        let show_beside_actions =
+            !has_any_selection && (is_row_hovered || show_hover_rx_overlay.is_some());
         let beside_actions_el: Option<AnyElement> = if show_beside_actions {
             let a_more = on_action.clone();
             let hover_bg = ob.hover();
             let icon_c = ob.text_muted();
-            let make_btn = |id_suffix: &str, icon: OpenBotStageIcon, icon_px: f32, act: BubbleUiAction| {
-                let cb = on_action.clone();
-                div()
-                    .id(SharedString::from(format!("msg-act-{}-{}", id_suffix, msg_id)))
-                    .w(px(24.0))
-                    .h(px(24.0))
-                    .rounded(px(6.0))
-                    .hover(move |s| s.bg(hover_bg))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            cb(this, act.clone(), cx);
-                        }),
-                    )
-                    .child(openbot_stage_icon(icon, icon_px, icon_c))
-            };
+            let make_btn =
+                |id_suffix: &str, icon: OpenBotStageIcon, icon_px: f32, act: BubbleUiAction| {
+                    let cb = on_action.clone();
+                    div()
+                        .id(SharedString::from(format!(
+                            "msg-act-{}-{}",
+                            id_suffix, msg_id
+                        )))
+                        .w(px(24.0))
+                        .h(px(24.0))
+                        .rounded(px(6.0))
+                        .hover(move |s| s.bg(hover_bg))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                cb(this, act.clone(), cx);
+                            }),
+                        )
+                        .child(openbot_stage_icon(icon, icon_px, icon_c))
+                };
             let mut action_row = div()
                 .id(SharedString::from(format!("message-action-row-{}", msg_id)))
                 .flex()
@@ -2190,11 +2350,7 @@ pub fn render_message_row_openbot<V: 'static>(
             let a_steps = on_action.clone();
             let hover_bg = ob.hover();
             let is_zh = lang_id.starts_with("zh");
-            let sum_step_ms: u64 = extra
-                .turn_steps
-                .iter()
-                .filter_map(|s| s.duration_ms)
-                .sum();
+            let sum_step_ms: u64 = extra.turn_steps.iter().filter_map(|s| s.duration_ms).sum();
             let display_duration_ms = extra
                 .turn_duration_ms
                 .or_else(|| (sum_step_ms > 0).then_some(sum_step_ms));
@@ -2370,7 +2526,10 @@ pub fn render_message_row_openbot<V: 'static>(
             )
         })
         .when(highlight_alpha > 0.01, |el| {
-            el.bg(TdesktopThemePalette::rgba_with_alpha(palette.accent, highlight_alpha * 0.14))
+            el.bg(TdesktopThemePalette::rgba_with_alpha(
+                palette.accent,
+                highlight_alpha * 0.14,
+            ))
         });
 
     if has_any_selection {
@@ -2382,7 +2541,11 @@ pub fn render_message_row_openbot<V: 'static>(
                 .mb(px(8.0))
                 .rounded_full()
                 .border_2()
-                .border_color(rgb(if is_selected { palette.accent } else { palette.text_secondary }))
+                .border_color(rgb(if is_selected {
+                    palette.accent
+                } else {
+                    palette.text_secondary
+                }))
                 .when(is_selected, |el| {
                     el.bg(rgb(palette.accent))
                         .flex()
@@ -2394,9 +2557,19 @@ pub fn render_message_row_openbot<V: 'static>(
     }
 
     if !is_outgoing && group.reserve_avatar_column {
-        let av_src = meta.and_then(|m| m.avatar_url.as_deref()).and_then(|u| resolve_image_source(u, None));
-        let av_size = if is_apple { APPLE_AVATAR_SIZE } else { MSG_PHOTO_SIZE };
-        let av_skip = if is_apple { APPLE_AVATAR_SKIP } else { MSG_PHOTO_SKIP };
+        let av_src = meta
+            .and_then(|m| m.avatar_url.as_deref())
+            .and_then(|u| resolve_image_source(u, None));
+        let av_size = if is_apple {
+            APPLE_AVATAR_SIZE
+        } else {
+            MSG_PHOTO_SIZE
+        };
+        let av_skip = if is_apple {
+            APPLE_AVATAR_SKIP
+        } else {
+            MSG_PHOTO_SKIP
+        };
         let sender_uid = msg.sender_id;
         let sender_name = msg.sender_name.clone();
         let act_av_dm = on_action.clone();
@@ -2628,17 +2801,23 @@ pub fn render_message_row_openbot<V: 'static>(
                 )
             } else {
                 col.child(
-                    div().w_full().py(px(10.0)).flex_shrink_0().flex().justify_center().child(
-                        div()
-                            .px(px(12.0))
-                            .py(px(3.0))
-                            .rounded_full()
-                            .bg(palette.service_pill_rgba())
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.service_pill_fg))
-                            .child(label.to_string()),
-                    ),
+                    div()
+                        .w_full()
+                        .py(px(10.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .px(px(12.0))
+                                .py(px(3.0))
+                                .rounded_full()
+                                .bg(palette.service_pill_rgba())
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.service_pill_fg))
+                                .child(label.to_string()),
+                        ),
                 )
             }
         })
@@ -2648,14 +2827,20 @@ pub fn render_message_row_openbot<V: 'static>(
                     div()
                         .w_full()
                         .py(px(4.0))
-                        .when(is_apple, |el| el.bg(TdesktopThemePalette::rgba_with_alpha(palette.accent, 0.08)))
+                        .when(is_apple, |el| {
+                            el.bg(TdesktopThemePalette::rgba_with_alpha(palette.accent, 0.08))
+                        })
                         .when(!is_apple, |el| el.bg(palette.service_pill_rgba()))
                         .flex()
                         .justify_center()
                         .text_size(px(if is_apple { 13.0 } else { 11.5 }))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.accent))
-                        .child(crate::i18n::tr_key_or(lang_id, "lng_unread_bar", "Unread Messages")),
+                        .child(crate::i18n::tr_key_or(
+                            lang_id,
+                            "lng_unread_bar",
+                            "Unread Messages",
+                        )),
                 ),
             )
         })
@@ -2689,17 +2874,36 @@ fn render_bubble_inner_content_ext<V: 'static>(
 
     if let Some(doc) = meta.and_then(|m| m.document.as_ref()) {
         let a_dl = on_action.clone();
-        let mut col = div().flex().flex_col().w_full().min_w(px(0.0)).gap(px(6.0)).child(render_document_card(
-            msg_id, doc, palette, cx, move |this, mid, u, n, cx| {
-                a_dl(this, BubbleUiAction::DownloadDoc(mid, u, n), cx);
-            },
-        ));
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w(px(0.0))
+            .gap(px(6.0))
+            .child(render_document_card(
+                msg_id,
+                doc,
+                palette,
+                cx,
+                move |this, mid, u, n, cx| {
+                    a_dl(this, BubbleUiAction::DownloadDoc(mid, u, n), cx);
+                },
+            ));
         if let MessageContent::Text { text, .. } = &msg.content {
             if !text.is_empty() && text != &doc.file_name {
                 let a_rt = on_action.clone();
                 col = col.child(render_rich_message_body_with_selection(
-                    msg_id, text, explicit_entities, revealed_spoilers, expanded_quotes,
-                    copied_code_msg, palette, lang_id, is_outgoing, text_selection, cx,
+                    msg_id,
+                    text,
+                    explicit_entities,
+                    revealed_spoilers,
+                    expanded_quotes,
+                    copied_code_msg,
+                    palette,
+                    lang_id,
+                    is_outgoing,
+                    text_selection,
+                    cx,
                     move |this, r, cx| a_rt(this, BubbleUiAction::RichText(r), cx),
                 ));
             }
@@ -2709,9 +2913,16 @@ fn render_bubble_inner_content_ext<V: 'static>(
 
     if let Some(contact) = meta.and_then(|m| m.contact.as_ref()) {
         let a_c = on_action.clone();
-        return render_contact_card(msg_id, contact, palette, lang_id, cx, move |this, uid, cx| {
-            a_c(this, BubbleUiAction::OpenContact(uid), cx);
-        });
+        return render_contact_card(
+            msg_id,
+            contact,
+            palette,
+            lang_id,
+            cx,
+            move |this, uid, cx| {
+                a_c(this, BubbleUiAction::OpenContact(uid), cx);
+            },
+        );
     }
 
     match &msg.content {
@@ -2728,13 +2939,26 @@ fn render_bubble_inner_content_ext<V: 'static>(
                 .unwrap_or(text.as_str());
             let show_more_avail = preview.as_ref().is_some_and(|p| p.show_more_available);
             let is_collapsed = preview.as_ref().is_some_and(|p| p.collapsed);
-            let mut col = div().flex().flex_col().w_full().min_w(px(0.0)).gap(px(4.0)).child(
-                render_rich_message_body_with_selection(
-                    msg_id, display_text, explicit_entities, revealed_spoilers, expanded_quotes,
-                    copied_code_msg, palette, lang_id, is_outgoing, text_selection, cx,
+            let mut col = div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .min_w(px(0.0))
+                .gap(px(4.0))
+                .child(render_rich_message_body_with_selection(
+                    msg_id,
+                    display_text,
+                    explicit_entities,
+                    revealed_spoilers,
+                    expanded_quotes,
+                    copied_code_msg,
+                    palette,
+                    lang_id,
+                    is_outgoing,
+                    text_selection,
+                    cx,
                     move |this, r, cx| a_rt(this, BubbleUiAction::RichText(r), cx),
-                ),
-            );
+                ));
             if show_more_avail {
                 let ob = palette.openbot_palette();
                 let a_long = on_action.clone();
@@ -2804,7 +3028,11 @@ fn render_bubble_inner_content_ext<V: 'static>(
                     let a_url = on_action.clone();
                     let a_iv = on_action.clone();
                     col = col.child(render_webpage_preview_card(
-                        msg_id, wp, palette, lang_id, cx,
+                        msg_id,
+                        wp,
+                        palette,
+                        lang_id,
+                        cx,
                         move |this, u, cx| a_url(this, BubbleUiAction::OpenWebUrl(u), cx),
                         move |this, u, t, cx| a_iv(this, BubbleUiAction::OpenInstantView(u, t), cx),
                     ));
@@ -2813,18 +3041,42 @@ fn render_bubble_inner_content_ext<V: 'static>(
             col.into_any_element()
         }
         MessageContent::Media {
-            media_type, url, width, height, duration_secs, file_size_bytes, caption, is_streaming,
+            media_type,
+            url,
+            width,
+            height,
+            duration_secs,
+            file_size_bytes,
+            caption,
+            is_streaming,
         } => {
             let local_path = meta.and_then(|m| m.local_media_path.as_deref());
             let is_spoiler = meta.map_or(false, |m| m.is_spoiler_media);
             let invert_caption = meta.map_or(false, |m| m.invert_caption);
             let a_m = on_action.clone();
             render_media_bubble_card(
-                msg_id, *media_type, url, local_path, *width, *height, *duration_secs,
-                *file_size_bytes, caption.as_deref(), *is_streaming, is_spoiler, invert_caption,
+                msg_id,
+                *media_type,
+                url,
+                local_path,
+                *width,
+                *height,
+                *duration_secs,
+                *file_size_bytes,
+                caption.as_deref(),
+                *is_streaming,
+                is_spoiler,
+                invert_caption,
                 max_media_width,
-                revealed_spoilers, expanded_quotes, copied_code_msg, explicit_entities,
-                palette, lang_id, is_outgoing, text_selection, cx,
+                revealed_spoilers,
+                expanded_quotes,
+                copied_code_msg,
+                explicit_entities,
+                palette,
+                lang_id,
+                is_outgoing,
+                text_selection,
+                cx,
                 move |this, ma, cx| a_m(this, BubbleUiAction::Media(ma), cx),
             )
         }
@@ -2833,67 +3085,163 @@ fn render_bubble_inner_content_ext<V: 'static>(
             let invert_caption = meta.map_or(false, |m| m.invert_caption);
             let a_m = on_action.clone();
             render_album_mosaic_card(
-                msg_id, items, caption.as_deref(), is_spoiler, invert_caption,
+                msg_id,
+                items,
+                caption.as_deref(),
+                is_spoiler,
+                invert_caption,
                 max_media_width,
-                revealed_spoilers, expanded_quotes,
-                copied_code_msg, explicit_entities, palette, lang_id, is_outgoing, text_selection, cx,
+                revealed_spoilers,
+                expanded_quotes,
+                copied_code_msg,
+                explicit_entities,
+                palette,
+                lang_id,
+                is_outgoing,
+                text_selection,
+                cx,
                 move |this, ma, cx| a_m(this, BubbleUiAction::Media(ma), cx),
             )
         }
         MessageContent::Voice {
-            duration_secs, waveform_5bit, playback_position_secs, is_playing, playback_speed, ..
+            duration_secs,
+            waveform_5bit,
+            playback_position_secs,
+            is_playing,
+            playback_speed,
+            ..
         } => {
             let a_m = on_action.clone();
             render_voice_waveform_card(
-                msg_id, *duration_secs, waveform_5bit, *playback_position_secs, *is_playing,
-                *playback_speed, palette, is_outgoing, cx,
+                msg_id,
+                *duration_secs,
+                waveform_5bit,
+                *playback_position_secs,
+                *is_playing,
+                *playback_speed,
+                palette,
+                is_outgoing,
+                cx,
                 move |this, ma, cx| a_m(this, BubbleUiAction::Media(ma), cx),
             )
         }
         MessageContent::VideoNote {
-            url, duration_secs, diameter, playback_position_secs, is_playing, is_muted, ..
+            url,
+            duration_secs,
+            diameter,
+            playback_position_secs,
+            is_playing,
+            is_muted,
+            ..
         } => {
             let local_path = meta.and_then(|m| m.local_media_path.as_deref());
             let a_m = on_action.clone();
             render_video_note_card(
-                msg_id, url, local_path, *duration_secs, *diameter, *playback_position_secs,
-                *is_playing, *is_muted, palette, cx,
+                msg_id,
+                url,
+                local_path,
+                *duration_secs,
+                *diameter,
+                *playback_position_secs,
+                *is_playing,
+                *is_muted,
+                palette,
+                cx,
                 move |this, ma, cx| a_m(this, BubbleUiAction::Media(ma), cx),
             )
         }
         MessageContent::Poll {
-            question, poll_type, options, total_votes, is_closed, selected_option_id,
+            question,
+            poll_type,
+            options,
+            total_votes,
+            is_closed,
+            selected_option_id,
         } => {
             let a_i = on_action.clone();
             render_poll_card(
-                msg_id, question, *poll_type, options, *total_votes, *is_closed,
-                *selected_option_id, meta, is_outgoing, palette, lang_id, cx,
+                msg_id,
+                question,
+                *poll_type,
+                options,
+                *total_votes,
+                *is_closed,
+                *selected_option_id,
+                meta,
+                is_outgoing,
+                palette,
+                lang_id,
+                cx,
                 move |this, ia, cx| a_i(this, BubbleUiAction::Interactive(ia), cx),
             )
         }
-        MessageContent::Location { latitude, longitude, title, address } => {
-            render_location_card(*latitude, *longitude, title, address, palette)
-        }
-        MessageContent::Call { call_type, direction, duration_secs, status_text } => {
+        MessageContent::Location {
+            latitude,
+            longitude,
+            title,
+            address,
+        } => render_location_card(*latitude, *longitude, title, address, palette),
+        MessageContent::Call {
+            call_type,
+            direction,
+            duration_secs,
+            status_text,
+        } => {
             let a_i = on_action.clone();
-            render_call_card(msg_id, *call_type, *direction, *duration_secs, status_text, palette, cx, move |this, ia, cx| {
-                a_i(this, BubbleUiAction::Interactive(ia), cx);
-            })
-        }
-        MessageContent::Story { user_name, avatar_initials, caption, preview_color, expires_in } => {
-            let a_i = on_action.clone();
-            render_story_card(
-                msg_id, user_name, avatar_initials, caption, *preview_color, expires_in,
-                palette, cx, move |this, ia, cx| {
+            render_call_card(
+                msg_id,
+                *call_type,
+                *direction,
+                *duration_secs,
+                status_text,
+                palette,
+                cx,
+                move |this, ia, cx| {
                     a_i(this, BubbleUiAction::Interactive(ia), cx);
                 },
             )
         }
-        MessageContent::Invoice { title, description, amount_stars, currency, status, receipt_id } => {
+        MessageContent::Story {
+            user_name,
+            avatar_initials,
+            caption,
+            preview_color,
+            expires_in,
+        } => {
+            let a_i = on_action.clone();
+            render_story_card(
+                msg_id,
+                user_name,
+                avatar_initials,
+                caption,
+                *preview_color,
+                expires_in,
+                palette,
+                cx,
+                move |this, ia, cx| {
+                    a_i(this, BubbleUiAction::Interactive(ia), cx);
+                },
+            )
+        }
+        MessageContent::Invoice {
+            title,
+            description,
+            amount_stars,
+            currency,
+            status,
+            receipt_id,
+        } => {
             let a_i = on_action.clone();
             render_invoice_card(
-                msg_id, title, description, *amount_stars, currency, *status,
-                receipt_id.as_deref(), palette, cx,
+                msg_id,
+                title,
+                description,
+                *amount_stars,
+                currency,
+                *status,
+                receipt_id.as_deref(),
+                palette,
+                cx,
                 move |this, ia, cx| a_i(this, BubbleUiAction::Interactive(ia), cx),
             )
         }
@@ -2954,7 +3302,10 @@ fn render_bubble_inner_content_ext<V: 'static>(
             .text_size(px(12.0))
             .child(marker.summary_text(lang_id.starts_with("zh")))
             .into_any_element(),
-        MessageContent::Service { text, .. } => div().text_size(px(12.0)).child(text.clone()).into_any_element(),
+        MessageContent::Service { text, .. } => div()
+            .text_size(px(12.0))
+            .child(text.clone())
+            .into_any_element(),
         MessageContent::Document {
             file_id,
             file_name,
@@ -2967,13 +3318,13 @@ fn render_bubble_inner_content_ext<V: 'static>(
                 mime_type: mime_type.clone(),
                 file_size_bytes: *size_bytes,
                 download_url: file_id.clone(),
-                local_path: meta
-                    .and_then(|m| m.local_media_path.clone())
-                    .or_else(|| {
-                        super::rich_meta::lookup_local_media_path(file_id)
-                            .map(|p| p.display().to_string())
-                    }),
-                is_downloading: meta.and_then(|m| m.document.as_ref()).is_some_and(|d| d.is_downloading),
+                local_path: meta.and_then(|m| m.local_media_path.clone()).or_else(|| {
+                    super::rich_meta::lookup_local_media_path(file_id)
+                        .map(|p| p.display().to_string())
+                }),
+                is_downloading: meta
+                    .and_then(|m| m.document.as_ref())
+                    .is_some_and(|d| d.is_downloading),
                 download_progress: meta
                     .and_then(|m| m.document.as_ref())
                     .map(|d| d.download_progress)
@@ -2991,13 +3342,24 @@ fn render_bubble_inner_content_ext<V: 'static>(
                     &doc_meta,
                     palette,
                     cx,
-                    move |this, mid, u, n, cx| a_d(this, BubbleUiAction::DownloadDoc(mid, u, n), cx),
+                    move |this, mid, u, n, cx| {
+                        a_d(this, BubbleUiAction::DownloadDoc(mid, u, n), cx)
+                    },
                 ));
             if let Some(cap) = caption.as_deref().filter(|c| !c.trim().is_empty()) {
                 let a_rt = on_action.clone();
                 col = col.child(render_rich_message_body_with_selection(
-                    msg_id, cap, explicit_entities, revealed_spoilers, expanded_quotes,
-                    copied_code_msg, palette, lang_id, is_outgoing, text_selection, cx,
+                    msg_id,
+                    cap,
+                    explicit_entities,
+                    revealed_spoilers,
+                    expanded_quotes,
+                    copied_code_msg,
+                    palette,
+                    lang_id,
+                    is_outgoing,
+                    text_selection,
+                    cx,
                     move |this, r, cx| a_rt(this, BubbleUiAction::RichText(r), cx),
                 ));
             }
@@ -3039,7 +3401,15 @@ fn render_bubble_inner_content_ext<V: 'static>(
         } => {
             let local_path = meta.and_then(|m| m.local_media_path.as_deref());
             render_sticker_card(
-                msg_id, file_id, local_path, emoji, *width, *height, *is_animated, *is_video, palette,
+                msg_id,
+                file_id,
+                local_path,
+                emoji,
+                *width,
+                *height,
+                *is_animated,
+                *is_video,
+                palette,
             )
         }
         MessageContent::Animation {
@@ -3090,9 +3460,16 @@ fn render_bubble_inner_content_ext<V: 'static>(
                 user_id: *user_id,
             };
             let a_c = on_action.clone();
-            render_contact_card(msg_id, &contact_meta, palette, lang_id, cx, move |this, uid, cx| {
-                a_c(this, BubbleUiAction::OpenContact(uid), cx);
-            })
+            render_contact_card(
+                msg_id,
+                &contact_meta,
+                palette,
+                lang_id,
+                cx,
+                move |this, uid, cx| {
+                    a_c(this, BubbleUiAction::OpenContact(uid), cx);
+                },
+            )
         }
         MessageContent::LiveLocation {
             latitude,
@@ -3195,16 +3572,20 @@ pub fn render_agent_plan_card<V: 'static>(
     } else {
         0.0
     };
-    let active_step_label = plan
-        .active_step()
-        .map(|s| s.text.as_str());
+    let active_step_label = plan.active_step().map(|s| s.text.as_str());
     let fallback_title = plan
         .title
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
-        .unwrap_or_else(|| if is_zh { "任务".to_string() } else { "Tasks".to_string() });
+        .unwrap_or_else(|| {
+            if is_zh {
+                "任务".to_string()
+            } else {
+                "Tasks".to_string()
+            }
+        });
     let header_title = if plan.collapsed {
         active_step_label
             .map(ToString::to_string)
@@ -3406,9 +3787,18 @@ fn render_bottom_meta_strip(
     palette: &TdesktopThemePalette,
     lang_id: &str,
 ) -> AnyElement {
-    let fg = if is_outgoing { palette.msg_out_date_fg } else { palette.msg_in_date_fg };
-    let is_edited = matches!(msg.content, MessageContent::Text { is_edited: true, .. })
-        || meta.and_then(|m| m.edit_date.as_ref()).is_some();
+    let fg = if is_outgoing {
+        palette.msg_out_date_fg
+    } else {
+        palette.msg_in_date_fg
+    };
+    let is_edited = matches!(
+        msg.content,
+        MessageContent::Text {
+            is_edited: true,
+            ..
+        }
+    ) || meta.and_then(|m| m.edit_date.as_ref()).is_some();
     let views = meta.and_then(|m| m.views_count);
     let post_author = meta
         .and_then(|m| m.post_author.as_deref())
@@ -3444,9 +3834,20 @@ fn render_bottom_meta_strip(
         })
         .when(is_edited, |el| {
             let elabel = if is_zh { "已编辑" } else { "edited" };
-            el.child(div().text_size(meta_font).italic().text_color(rgb(fg)).child(elabel))
+            el.child(
+                div()
+                    .text_size(meta_font)
+                    .italic()
+                    .text_color(rgb(fg))
+                    .child(elabel),
+            )
         })
-        .child(div().text_size(meta_font).text_color(rgb(fg)).child(msg.timestamp.clone()))
+        .child(
+            div()
+                .text_size(meta_font)
+                .text_color(rgb(fg))
+                .child(msg.timestamp.clone()),
+        )
         .when(is_outgoing, |el| {
             let (icon, tint) = match msg.delivery_status {
                 DeliveryStatus::Sending => (IconName::ClockSending, fg),
@@ -3466,16 +3867,12 @@ fn extract_failed_provider_from_error(raw: &str) -> (Option<String>, Option<Stri
         let rest = raw[pos + "all providers exhausted:".len()..].trim();
         let first_entry = rest.split(" | ").next().unwrap_or(rest).trim();
         // Split `<provider_id>/<model>: <error>` — provider_id may contain `:` (e.g. `google_vertex:user@gmail.com`)
-        let target_spec = first_entry
-            .split(": ")
-            .next()
-            .unwrap_or(first_entry)
-            .trim();
+        let target_spec = first_entry.split(": ").next().unwrap_or(first_entry).trim();
         if let Some((pid, _model)) = target_spec.split_once('/') {
             let pid_clean = pid.trim();
             if !pid_clean.is_empty() && !pid_clean.contains(' ') {
-                let kind_hint = infer_subscription_kind(pid_clean, None)
-                    .map(|k| k.as_str().to_string());
+                let kind_hint =
+                    infer_subscription_kind(pid_clean, None).map(|k| k.as_str().to_string());
                 return (Some(pid_clean.to_string()), kind_hint);
             }
         }
@@ -3496,10 +3893,7 @@ fn extract_failed_provider_from_error(raw: &str) -> (Option<String>, Option<Stri
         || lower.contains("chatgpt.com/backend-api")
         || lower.contains("auth.openai.com")
     {
-        return (
-            Some("codex".to_string()),
-            Some("codex_chatgpt".to_string()),
-        );
+        return (Some("codex".to_string()), Some("codex_chatgpt".to_string()));
     }
     if lower.contains("claude_code")
         || lower.contains("claude code")
@@ -3528,10 +3922,16 @@ fn extract_failed_provider_from_error(raw: &str) -> (Option<String>, Option<Stri
 fn friendly_provider_label_for_error(pid: Option<&str>, kind: Option<&str>) -> String {
     if let Some(sub_kind) = infer_subscription_kind(pid.unwrap_or(""), kind) {
         return match sub_kind {
-            fabushi_harness::gateway::SubscriptionKind::CodexChatGpt => "Codex / ChatGPT".to_string(),
-            fabushi_harness::gateway::SubscriptionKind::GoogleVertex => "Google Vertex AI".to_string(),
+            fabushi_harness::gateway::SubscriptionKind::CodexChatGpt => {
+                "Codex / ChatGPT".to_string()
+            }
+            fabushi_harness::gateway::SubscriptionKind::GoogleVertex => {
+                "Google Vertex AI".to_string()
+            }
             fabushi_harness::gateway::SubscriptionKind::ClaudeCode => "Claude Code".to_string(),
-            fabushi_harness::gateway::SubscriptionKind::GitHubCopilot => "GitHub Copilot".to_string(),
+            fabushi_harness::gateway::SubscriptionKind::GitHubCopilot => {
+                "GitHub Copilot".to_string()
+            }
             fabushi_harness::gateway::SubscriptionKind::GeminiCodeAssist => "Gemini".to_string(),
             fabushi_harness::gateway::SubscriptionKind::Antigravity => "Antigravity".to_string(),
             fabushi_harness::gateway::SubscriptionKind::GrokSuperGrok => "SuperGrok".to_string(),
@@ -3580,7 +3980,9 @@ fn build_actionable_provider_reason(
             if supports_relogin {
                 format!("{provider_lbl} 登录授权已过期或失效，点击下方「重新登录」即可恢复使用")
             } else {
-                format!("{provider_lbl} 凭据已过期或失效，请点击「刷新激活」或前往「服务商设置」更新")
+                format!(
+                    "{provider_lbl} 凭据已过期或失效，请点击「刷新激活」或前往「服务商设置」更新"
+                )
             }
         }
         "unreachable" => {
@@ -3594,11 +3996,17 @@ fn build_actionable_provider_reason(
                 )
             }
         }
-        "auth_401" | "auth_403" | "oauth_invalid_client" | "missing_credentials" | "auth_failed" => {
+        "auth_401"
+        | "auth_403"
+        | "oauth_invalid_client"
+        | "missing_credentials"
+        | "auth_failed" => {
             if supports_relogin {
                 format!("{provider_lbl} 认证失败或凭据无效，点击下方「重新登录」或「刷新激活」恢复")
             } else {
-                format!("{provider_lbl} 认证失败（API Key 无效或权限不足），请前往「服务商设置」更新密钥")
+                format!(
+                    "{provider_lbl} 认证失败（API Key 无效或权限不足），请前往「服务商设置」更新密钥"
+                )
             }
         }
         "rate_limited" => {
@@ -3702,8 +4110,9 @@ pub fn extract_structured_error_payload(text: &str) -> Option<StructuredErrorCar
                 || trimmed.contains("function_declarations")
                 || trimmed.contains("invalid_request_error");
             if has_err_shape {
-                let reason = extract_json_reason(&val)
-                    .unwrap_or_else(|| "Model provider returned a structured error payload".to_string());
+                let reason = extract_json_reason(&val).unwrap_or_else(|| {
+                    "Model provider returned a structured error payload".to_string()
+                });
                 let short_reason: String = reason.chars().take(120).collect();
                 return Some(StructuredErrorCard {
                     summary_title: "执行失败".to_string(),
@@ -3734,7 +4143,8 @@ pub fn extract_structured_error_payload(text: &str) -> Option<StructuredErrorCar
             if line_count >= 4 && key_hits >= 2 {
                 return Some(StructuredErrorCard {
                     summary_title: "执行失败".to_string(),
-                    concise_reason: "Model provider returned an invalid request payload".to_string(),
+                    concise_reason: "Model provider returned an invalid request payload"
+                        .to_string(),
                     raw_payload: trimmed.to_string(),
                     is_json: true,
                     is_provider_error: false,
@@ -3806,10 +4216,7 @@ pub fn extract_structured_error_payload(text: &str) -> Option<StructuredErrorCar
             || lower.contains("provider rate limited")
             || lower.contains("provider upstream http");
 
-        if has_embedded_json
-            || has_http_trace
-            || is_provider_error
-            || trimmed.chars().count() > 180
+        if has_embedded_json || has_http_trace || is_provider_error || trimmed.chars().count() > 180
         {
             let title_line = trimmed
                 .lines()
@@ -3855,7 +4262,9 @@ pub fn extract_structured_error_payload(text: &str) -> Option<StructuredErrorCar
             let mut concise = String::new();
             if let (Some(j_start), Some(j_end)) = (trimmed.find('{'), trimmed.rfind('}')) {
                 if j_start < j_end {
-                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&trimmed[j_start..=j_end]) {
+                    if let Ok(val) =
+                        serde_json::from_str::<serde_json::Value>(&trimmed[j_start..=j_end])
+                    {
                         if let Some(r) = extract_json_reason(&val) {
                             concise = r;
                         }
@@ -3982,10 +4391,8 @@ fn render_structured_error_step_card<V: 'static>(
             .failed_provider_kind
             .clone()
             .or_else(|| recovery.subscription_kind.map(|k| k.as_str().to_string()));
-        let provider_label = friendly_provider_label_for_error(
-            pid_opt.as_deref(),
-            kind_hint.as_deref(),
-        );
+        let provider_label =
+            friendly_provider_label_for_error(pid_opt.as_deref(), kind_hint.as_deref());
         let on_reauth = on_action.clone();
         let on_refresh = on_action.clone();
         let on_settings = on_action.clone();
@@ -4048,11 +4455,7 @@ fn render_structured_error_step_card<V: 'static>(
                     .h(px(26.0))
                     .px(px(9.0))
                     .rounded(px(6.5))
-                    .bg(if show_relogin_cta {
-                        bg_control
-                    } else {
-                        cta_bg
-                    })
+                    .bg(if show_relogin_cta { bg_control } else { cta_bg })
                     .when(show_relogin_cta, |el| {
                         el.border_1()
                             .border_color(border_strong)
@@ -4117,7 +4520,10 @@ fn render_structured_error_step_card<V: 'static>(
     });
 
     div()
-        .id(SharedString::from(format!("agent-step-error-card-{}", msg_id)))
+        .id(SharedString::from(format!(
+            "agent-step-error-card-{}",
+            msg_id
+        )))
         .w_full()
         .min_w(px(0.0))
         .rounded(px(14.0))
@@ -4143,7 +4549,11 @@ fn render_structured_error_step_card<V: 'static>(
                         .flex()
                         .items_center()
                         .gap(px(4.0))
-                        .child(openbot_stage_icon(OpenBotStageIcon::AlertCircle, 12.0, badge_fg))
+                        .child(openbot_stage_icon(
+                            OpenBotStageIcon::AlertCircle,
+                            12.0,
+                            badge_fg,
+                        ))
                         .child(
                             div()
                                 .text_size(px(11.0))
@@ -4235,7 +4645,11 @@ fn render_structured_error_step_card<V: 'static>(
                                     a_copy(this, BubbleUiAction::CopyRawText(raw_copy.clone()), cx);
                                 }),
                             )
-                            .child(openbot_stage_icon(OpenBotStageIcon::Copy, 12.0, ob.text_muted()))
+                            .child(openbot_stage_icon(
+                                OpenBotStageIcon::Copy,
+                                12.0,
+                                ob.text_muted(),
+                            ))
                             .child(
                                 div()
                                     .text_size(px(11.5))
@@ -4248,7 +4662,10 @@ fn render_structured_error_step_card<V: 'static>(
         .when(expanded, |col| {
             col.child(
                 div()
-                    .id(SharedString::from(format!("agent-step-error-pre-{}", msg_id)))
+                    .id(SharedString::from(format!(
+                        "agent-step-error-pre-{}",
+                        msg_id
+                    )))
                     .w_full()
                     .max_h(px(OPENBOT_ERROR_PRE_MAX_HEIGHT_PX))
                     .overflow_y_scroll()
@@ -4276,7 +4693,10 @@ pub fn render_openbot_agent_step_list(
 ) -> AnyElement {
     let ob = palette.openbot_palette();
     let mut list = div()
-        .id(SharedString::from(format!("openbot-agent-steps-{}", scope_id)))
+        .id(SharedString::from(format!(
+            "openbot-agent-steps-{}",
+            scope_id
+        )))
         .mt(px(4.0))
         .w_full()
         .max_w(px(640.0))
@@ -4328,7 +4748,11 @@ pub fn render_openbot_agent_step_list(
                                 .text_size(px(12.0))
                                 .when(is_thinking, |el| el.italic())
                                 .when(is_strike, |el| el.line_through())
-                                .text_color(if step.failed { ob.danger() } else { ob.text_secondary() })
+                                .text_color(if step.failed {
+                                    ob.danger()
+                                } else {
+                                    ob.text_secondary()
+                                })
                                 .child(step.label.clone()),
                         )
                         .when_some(step.duration_ms.filter(|&ms| ms >= 100), |row, ms| {
@@ -4346,24 +4770,30 @@ pub fn render_openbot_agent_step_list(
                             )
                         }),
                 )
-                .when_some(step.stderr.as_ref().filter(|s| !s.trim().is_empty()), |col, stderr| {
-                    col.child(
-                        div()
-                            .id(SharedString::from(format!("agent-step-stderr-{}-{}", scope_id, step_idx)))
-                            .ml(px(18.0))
-                            .max_h(px(120.0))
-                            .overflow_y_scroll()
-                            .rounded(px(4.0))
-                            .bg(ob.bg_control())
-                            .border_1()
-                            .border_color(ob.border_hairline())
-                            .px(px(6.0))
-                            .py(px(4.0))
-                            .text_size(px(11.0))
-                            .text_color(ob.danger())
-                            .child(stderr.clone()),
-                    )
-                }),
+                .when_some(
+                    step.stderr.as_ref().filter(|s| !s.trim().is_empty()),
+                    |col, stderr| {
+                        col.child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "agent-step-stderr-{}-{}",
+                                    scope_id, step_idx
+                                )))
+                                .ml(px(18.0))
+                                .max_h(px(120.0))
+                                .overflow_y_scroll()
+                                .rounded(px(4.0))
+                                .bg(ob.bg_control())
+                                .border_1()
+                                .border_color(ob.border_hairline())
+                                .px(px(6.0))
+                                .py(px(4.0))
+                                .text_size(px(11.0))
+                                .text_color(ob.danger())
+                                .child(stderr.clone()),
+                        )
+                    },
+                ),
         );
     }
 
@@ -4398,7 +4828,8 @@ mod tests {
     #[std::prelude::v1::test]
     fn extracts_prefixed_hermes_provider_error_card() {
         let raw = "⚠️ **执行失败 (400)**：{\"error\":{\"message\":\"Bad request on tool schema\",\"status\":\"INVALID_ARGUMENT\"}}";
-        let card = extract_structured_error_payload(raw).expect("must detect prefixed provider error");
+        let card =
+            extract_structured_error_payload(raw).expect("must detect prefixed provider error");
         assert!(card.is_json);
         assert_eq!(card.summary_title, "执行失败 (400)");
         assert_eq!(card.concise_reason, "Bad request on tool schema");
@@ -4419,7 +4850,10 @@ mod tests {
         assert!(card1.is_provider_auth_error);
         assert_eq!(card1.failed_provider_id.as_deref(), Some("google_vertex"));
         assert_eq!(card1.failed_provider_kind.as_deref(), Some("google_vertex"));
-        assert_eq!(card1.unavailable_code.as_deref(), Some("oauth_invalid_grant"));
+        assert_eq!(
+            card1.unavailable_code.as_deref(),
+            Some("oauth_invalid_grant")
+        );
         assert!(
             card1.concise_reason.contains("重新登录"),
             "expected re-login hint, got: {}",
@@ -4427,8 +4861,9 @@ mod tests {
         );
 
         let vertex_net = "⚠️ **AI 服务请求失败**\n\nAll providers exhausted: google_vertex:bhrum21@gmail.com/gpt-6.2-sol: Provider authentication error: Google Vertex AI OAuth token refresh failed: HTTP error: error sending request for url (https://oauth2.googleapis.com/token)";
-        let card2 = extract_structured_error_payload(vertex_net)
-            .expect("All providers exhausted Vertex network failure must render as recoverable card");
+        let card2 = extract_structured_error_payload(vertex_net).expect(
+            "All providers exhausted Vertex network failure must render as recoverable card",
+        );
         assert!(card2.is_provider_error);
         assert_eq!(
             card2.failed_provider_id.as_deref(),
@@ -4526,7 +4961,8 @@ mod tests {
             show_tail: false,
             reserve_avatar_column: false,
         };
-        let layout_failed = compute_openbot_bubble_layout(&failed_msg, grp, false, false, &pal, "en");
+        let layout_failed =
+            compute_openbot_bubble_layout(&failed_msg, grp, false, false, &pal, "en");
         assert!(layout_failed.pending_error_retry);
 
         let mut sent_msg = failed_msg;
@@ -4595,4 +5031,3 @@ mod tests {
         );
     }
 }
-

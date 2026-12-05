@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 
 use gpui::*;
 use gpui_telegram_proto::miniapp_contracts::{
-    grok_shipped_hash, resolve_grok_persona_color, resolve_grok_persona_shape,
-    CLASSIC_INITIALS_AVATAR_SHAPE, GROK_AVATAR_SHAPES,
+    CLASSIC_INITIALS_AVATAR_SHAPE, GROK_AVATAR_SHAPES, grok_shipped_hash,
+    resolve_grok_persona_color, resolve_grok_persona_shape,
 };
 use parking_lot::Mutex;
 
@@ -652,7 +652,9 @@ pub fn trigger_grok_avatar_spin(source_id: &str) {
     let now = Instant::now();
     let mut map = impulse_registry().lock();
     prune_expired_impulses(&mut map, now);
-    map.entry(source_id.to_string()).or_default().spin_started_at = Some(now);
+    map.entry(source_id.to_string())
+        .or_default()
+        .spin_started_at = Some(now);
 }
 
 /// Triggers a 700ms `+8.0` ViewBox vertical bounce impulse on any live avatar sharing `source_id`.
@@ -841,7 +843,9 @@ fn normalize_artifact_commands(cmds: Vec<PathCmd>) -> Vec<PathCmd> {
         .collect()
 }
 
-fn build_original_silhouette_commands(shape: fabushi_ui_specs::contracts::EngineShapeId) -> Vec<PathCmd> {
+fn build_original_silhouette_commands(
+    shape: fabushi_ui_specs::contracts::EngineShapeId,
+) -> Vec<PathCmd> {
     let radii = crate::components::bloub_avatar::silhouettes::engine_shape_radii(shape);
     let c = GROK_AVATAR_CENTER;
     let scale = 108.0_f32;
@@ -878,13 +882,19 @@ fn normalized_shape_cache() -> &'static [Vec<PathCmd>; 8] {
             // pebble -> 小柠檬 (Sunny Lemon)
             normalize_artifact_commands(build_original_silhouette_commands(EngineShapeId::Galet)),
             // squircle -> 樱花 (Cherry Blossom)
-            normalize_artifact_commands(build_original_silhouette_commands(EngineShapeId::Squircle)),
+            normalize_artifact_commands(build_original_silhouette_commands(
+                EngineShapeId::Squircle,
+            )),
             // tablet -> 甜柿 (Sweet Persimmon)
             normalize_artifact_commands(build_original_silhouette_commands(EngineShapeId::Capsule)),
             // wedge -> 水蜜桃 (Sweet Peach)
-            normalize_artifact_commands(build_original_silhouette_commands(EngineShapeId::Triangle)),
+            normalize_artifact_commands(build_original_silhouette_commands(
+                EngineShapeId::Triangle,
+            )),
             // hex -> 苹果 (Crisp Apple)
-            normalize_artifact_commands(build_original_silhouette_commands(EngineShapeId::Hexagone)),
+            normalize_artifact_commands(build_original_silhouette_commands(
+                EngineShapeId::Hexagone,
+            )),
             // cloud -> 四叶花 (Clover Bloom)
             normalize_artifact_commands(build_original_silhouette_commands(EngineShapeId::Nuage)),
             // teardrop -> 无花果 (Sweet Fig)
@@ -902,11 +912,12 @@ fn shape_index_from_resolved(resolved: &str) -> usize {
 
 fn normalized_shape_commands(source_id: &str, shape: &str) -> &'static [PathCmd] {
     let trimmed = shape.trim();
-    let candidate = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(CLASSIC_INITIALS_AVATAR_SHAPE) {
-        None
-    } else {
-        Some(trimmed)
-    };
+    let candidate =
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(CLASSIC_INITIALS_AVATAR_SHAPE) {
+            None
+        } else {
+            Some(trimmed)
+        };
     let resolved = resolve_grok_persona_shape(source_id, candidate);
     let idx = if resolved == CLASSIC_INITIALS_AVATAR_SHAPE {
         0
@@ -1057,11 +1068,9 @@ fn emit_shape_commands(builder: &mut PathBuilder, cmds: &[PathCmd], xf: &ViewBox
         match cmd {
             PathCmd::MoveTo(x, y) => builder.move_to(xf.map(x, y)),
             PathCmd::LineTo(x, y) => builder.line_to(xf.map(x, y)),
-            PathCmd::CubicTo { c1, c2, to } => builder.cubic_bezier_to(
-                xf.map(to.0, to.1),
-                xf.map(c1.0, c1.1),
-                xf.map(c2.0, c2.1),
-            ),
+            PathCmd::CubicTo { c1, c2, to } => {
+                builder.cubic_bezier_to(xf.map(to.0, to.1), xf.map(c1.0, c1.1), xf.map(c2.0, c2.1))
+            }
             PathCmd::Close => builder.close(),
         }
     }
@@ -1111,10 +1120,26 @@ fn emit_pixel_circle(builder: &mut PathBuilder, center: Point<Pixels>, radius_px
     let cy = center.y;
 
     builder.move_to(point(cx, cy - r));
-    builder.cubic_bezier_to(point(cx + r, cy), point(cx + k, cy - r), point(cx + r, cy - k));
-    builder.cubic_bezier_to(point(cx, cy + r), point(cx + r, cy + k), point(cx + k, cy + r));
-    builder.cubic_bezier_to(point(cx - r, cy), point(cx - k, cy + r), point(cx - r, cy + k));
-    builder.cubic_bezier_to(point(cx, cy - r), point(cx - r, cy - k), point(cx - k, cy - r));
+    builder.cubic_bezier_to(
+        point(cx + r, cy),
+        point(cx + k, cy - r),
+        point(cx + r, cy - k),
+    );
+    builder.cubic_bezier_to(
+        point(cx, cy + r),
+        point(cx + r, cy + k),
+        point(cx + k, cy + r),
+    );
+    builder.cubic_bezier_to(
+        point(cx - r, cy),
+        point(cx - k, cy + r),
+        point(cx - r, cy + k),
+    );
+    builder.cubic_bezier_to(
+        point(cx, cy - r),
+        point(cx - r, cy - k),
+        point(cx - k, cy - r),
+    );
     builder.close();
 }
 
@@ -1147,8 +1172,7 @@ fn paint_grok_avatar(
         let now = Instant::now();
         let elapsed_ms = now.saturating_duration_since(engine_epoch()).as_secs_f64() * 1000.0;
         let (spin_deg, bounce, impulse_active) = sample_impulses(&props.source_id, now);
-        let is_actively_animating =
-            props.state != GrokPersonaState::Idle || impulse_active;
+        let is_actively_animating = props.state != GrokPersonaState::Idle || impulse_active;
 
         let amp = if !is_actively_animating {
             0.0
@@ -1159,7 +1183,8 @@ fn paint_grok_avatar(
         };
         let phase_offset = f64::from(id_hash % 3600);
         let bob = if amp > 0.0 && motion.period_ms > 0.0 {
-            let theta = ((elapsed_ms + phase_offset) / f64::from(motion.period_ms)) * std::f64::consts::TAU;
+            let theta =
+                ((elapsed_ms + phase_offset) / f64::from(motion.period_ms)) * std::f64::consts::TAU;
             (theta.sin() as f32) * amp
         } else {
             0.0
@@ -1401,7 +1426,10 @@ pub fn render_grok_persona_avatar(
     } else {
         32.0
     };
-    if shape.trim().eq_ignore_ascii_case(CLASSIC_INITIALS_AVATAR_SHAPE) {
+    if shape
+        .trim()
+        .eq_ignore_ascii_case(CLASSIC_INITIALS_AVATAR_SHAPE)
+    {
         let resolved = resolve_body_colors(source_id, color, surface_bg_rgb);
         let bg_rgb = resolved.swatch_rgb;
         let fg_rgb = if relative_luminance(bg_rgb) > 0.72 {

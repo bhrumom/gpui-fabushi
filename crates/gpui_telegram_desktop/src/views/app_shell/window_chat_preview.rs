@@ -50,6 +50,11 @@ impl Render for WindowChatPreview {
             .bg(rgb(0x17212B))
             .rounded(px(8.0))
             .shadow_lg()
-            .child(div().font_weight(FontWeight::BOLD).text_color(rgb(0xFFFFFF)).child(self.preview_title.clone()))
+            .child(
+                div()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(0xFFFFFF))
+                    .child(self.preview_title.clone()),
+            )
     }
 }

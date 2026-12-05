@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use thiserror::Error;
 
 /// Canonical message role used across Rosetta wire adapters.
@@ -202,8 +202,15 @@ pub fn sanitize_schema_for_gemini(schema: &Value) -> Value {
 
             for (k, v) in map {
                 match k.as_str() {
-                    "$schema" | "additionalProperties" | "default" | "title" | "examples"
-                    | "$defs" | "definitions" | "$id" | "const" => continue,
+                    "$schema"
+                    | "additionalProperties"
+                    | "default"
+                    | "title"
+                    | "examples"
+                    | "$defs"
+                    | "definitions"
+                    | "$id"
+                    | "const" => continue,
                     "type" => match v {
                         Value::Array(arr) => {
                             let mut chosen: Option<&str> = None;
@@ -277,14 +284,13 @@ pub fn build_gemini_generate_content_payload(req: &UnifiedRequest) -> Value {
     let mut pending_call_names: Vec<String> = Vec::new();
     let mut last_turn_is_tool_response = false;
 
-    let flush_missing_tool_responses = |contents: &mut Vec<Value>,
-                                        pending: &mut Vec<String>,
-                                        in_tool_turn: &mut bool| {
-        if pending.is_empty() {
-            *in_tool_turn = false;
-            return;
-        }
-        let missing_parts: Vec<Value> = pending
+    let flush_missing_tool_responses =
+        |contents: &mut Vec<Value>, pending: &mut Vec<String>, in_tool_turn: &mut bool| {
+            if pending.is_empty() {
+                *in_tool_turn = false;
+                return;
+            }
+            let missing_parts: Vec<Value> = pending
             .drain(..)
             .map(|missing_name| {
                 json!({
@@ -295,23 +301,23 @@ pub fn build_gemini_generate_content_payload(req: &UnifiedRequest) -> Value {
                 })
             })
             .collect();
-        if *in_tool_turn {
-            if let Some(parts) = contents
-                .last_mut()
-                .and_then(|turn| turn.get_mut("parts"))
-                .and_then(Value::as_array_mut)
-            {
-                parts.extend(missing_parts);
-                *in_tool_turn = false;
-                return;
+            if *in_tool_turn {
+                if let Some(parts) = contents
+                    .last_mut()
+                    .and_then(|turn| turn.get_mut("parts"))
+                    .and_then(Value::as_array_mut)
+                {
+                    parts.extend(missing_parts);
+                    *in_tool_turn = false;
+                    return;
+                }
             }
-        }
-        contents.push(json!({
-            "role": "user",
-            "parts": missing_parts,
-        }));
-        *in_tool_turn = false;
-    };
+            contents.push(json!({
+                "role": "user",
+                "parts": missing_parts,
+            }));
+            *in_tool_turn = false;
+        };
 
     for msg in &req.messages {
         match msg.role {
@@ -396,25 +402,19 @@ pub fn build_gemini_generate_content_payload(req: &UnifiedRequest) -> Value {
                 if pending_call_names.is_empty() && !last_turn_is_tool_response {
                     continue;
                 }
-                let explicit_name = msg
-                    .name
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
+                let explicit_name = msg.name.as_deref().map(str::trim).filter(|s| !s.is_empty());
                 let matched_idx = explicit_name
                     .and_then(|en| pending_call_names.iter().position(|p| p == en))
                     .or_else(|| (!pending_call_names.is_empty()).then_some(0));
                 let fn_name = if let Some(idx) = matched_idx {
                     let removed = pending_call_names.remove(idx);
-                    explicit_name
-                        .map(ToString::to_string)
-                        .unwrap_or_else(|| {
-                            if removed.trim().is_empty() {
-                                "tool_result".to_string()
-                            } else {
-                                removed
-                            }
-                        })
+                    explicit_name.map(ToString::to_string).unwrap_or_else(|| {
+                        if removed.trim().is_empty() {
+                            "tool_result".to_string()
+                        } else {
+                            removed
+                        }
+                    })
                 } else {
                     explicit_name.unwrap_or("tool_result").to_string()
                 };
@@ -544,7 +544,10 @@ fn parse_gemini_usage(val: &Value) -> Option<UnifiedUsage> {
     })
 }
 
-fn extract_gemini_parts(val: &Value, call_counter: usize) -> (String, String, Vec<UnifiedToolCall>, Option<String>) {
+fn extract_gemini_parts(
+    val: &Value,
+    call_counter: usize,
+) -> (String, String, Vec<UnifiedToolCall>, Option<String>) {
     let mut text = String::new();
     let mut thinking = String::new();
     let mut tool_calls = Vec::new();
@@ -580,7 +583,10 @@ fn extract_gemini_parts(val: &Value, call_counter: usize) -> (String, String, Ve
                     text.push_str(t);
                 }
             }
-            if let Some(fc) = part.get("functionCall").or_else(|| part.get("function_call")) {
+            if let Some(fc) = part
+                .get("functionCall")
+                .or_else(|| part.get("function_call"))
+            {
                 let name = fc
                     .get("name")
                     .and_then(Value::as_str)
@@ -657,14 +663,11 @@ pub fn parse_gemini_response_json(
     })
 }
 
-
 mod part_2;
-pub use part_2::*;
 use part_2::extract_text_from_content_value;
+pub use part_2::*;
 mod part_3;
-pub use part_3::*;
 use part_3::extract_images_from_content_value;
+pub use part_3::*;
 mod part_4;
 pub use part_4::*;
-mod part_5;
-pub use part_5::*;

@@ -45,15 +45,13 @@ impl WindowMainMenu {
     pub fn new() -> Self {
         Self {
             is_open: false,
-            accounts: vec![
-                AccountEntry {
-                    account_id: 1,
-                    name: "Primary User".to_string(),
-                    phone: "+1 555 0199".to_string(),
-                    unread_count: 0,
-                    is_active: true,
-                }
-            ],
+            accounts: vec![AccountEntry {
+                account_id: 1,
+                name: "Primary User".to_string(),
+                phone: "+1 555 0199".to_string(),
+                unread_count: 0,
+                is_active: true,
+            }],
             accounts_expanded: false,
             night_mode: true,
             app_version: "Fabushi Desktop 5.6.3 (GPUI Rust)".to_string(),
@@ -146,14 +144,21 @@ impl Render for WindowMainMenu {
                                 div()
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(0xFFFFFF))
-                                    .child(primary_account.as_ref().map(|a| a.name.clone()).unwrap_or_default())
+                                    .child(
+                                        primary_account
+                                            .as_ref()
+                                            .map(|a| a.name.clone())
+                                            .unwrap_or_default(),
+                                    ),
                             )
                             .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(0x82868A))
-                                    .child(primary_account.as_ref().map(|a| a.phone.clone()).unwrap_or_default())
-                            )
+                                div().text_xs().text_color(rgb(0x82868A)).child(
+                                    primary_account
+                                        .as_ref()
+                                        .map(|a| a.phone.clone())
+                                        .unwrap_or_default(),
+                                ),
+                            ),
                     )
                     .child(
                         // Navigation Menu Items
@@ -178,8 +183,8 @@ impl Render for WindowMainMenu {
                                     .flex()
                                     .justify_between()
                                     .child("Night Mode")
-                                    .child(if self.night_mode { "ON" } else { "OFF" })
-                            )
+                                    .child(if self.night_mode { "ON" } else { "OFF" }),
+                            ),
                     )
                     .child(
                         // Version footer
@@ -187,8 +192,8 @@ impl Render for WindowMainMenu {
                             .p(px(12.0))
                             .text_xs()
                             .text_color(rgb(0x6C7883))
-                            .child(self.app_version.clone())
-                    )
+                            .child(self.app_version.clone()),
+                    ),
             )
             .into_any_element()
     }

@@ -348,7 +348,12 @@ impl FabushiBotFusionRuntime {
     }
 
     pub fn get_agent(&self, id: &str) -> Option<FusionAgentRecord> {
-        self.state.read().agents.iter().find(|a| a.id == id).cloned()
+        self.state
+            .read()
+            .agents
+            .iter()
+            .find(|a| a.id == id)
+            .cloned()
     }
 
     pub fn create_agent_full(&self, req: CreateAgentRequest) -> Result<FusionAgentRecord, String> {
@@ -738,7 +743,11 @@ impl FabushiBotFusionRuntime {
         }
         let mut st = self.state.write();
         if let Some(q) = st.queues.get_mut(&input.agent_id) {
-            if let Some(item) = q.items.iter_mut().find(|it| it.delivery_id == input.delivery_id) {
+            if let Some(item) = q
+                .items
+                .iter_mut()
+                .find(|it| it.delivery_id == input.delivery_id)
+            {
                 item.steered = true;
             }
         }
@@ -751,7 +760,10 @@ impl FabushiBotFusionRuntime {
         })
     }
 
-    pub fn ask_side_question(&self, input: SideQuestionInput) -> Result<SideQuestionOutcome, String> {
+    pub fn ask_side_question(
+        &self,
+        input: SideQuestionInput,
+    ) -> Result<SideQuestionOutcome, String> {
         Ok(SideQuestionOutcome {
             answer: format!("Side question recorded: {}", input.question.trim()),
         })

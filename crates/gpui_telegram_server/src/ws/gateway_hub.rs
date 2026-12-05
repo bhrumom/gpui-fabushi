@@ -1,16 +1,20 @@
 use chrono::Utc;
-use gpui_telegram_core::types::{ ChatId, MessageFlags, MessageId, MsgId, PeerId, TopicId, UserId, UserStatus, };
+use gpui_telegram_core::types::{
+    ChatId, MessageFlags, MessageId, MsgId, PeerId, TopicId, UserId, UserStatus,
+};
 use gpui_telegram_proto::contracts::CallSignalRequest;
-use gpui_telegram_proto::message::{DeleteTombstone, MessageContent, MessageItem, ReactionCount, ReplyHeader};
+use gpui_telegram_proto::message::{
+    DeleteTombstone, MessageContent, MessageItem, ReactionCount, ReplyHeader,
+};
 use gpui_telegram_proto::sync::{
-    PtsUpdate, ReadHistoryEvent, ReactionEvent, SyncGetDifferenceResponse, UpdateEvent,
+    PtsUpdate, ReactionEvent, ReadHistoryEvent, SyncGetDifferenceResponse, UpdateEvent,
 };
 use gpui_telegram_proto::ws::{WsClientFrame, WsServerFrame};
 use gpui_telegram_webrtc::signaling::SignalingFrame;
 use parking_lot::RwLock;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 
@@ -35,7 +39,10 @@ impl ClientFrameSender {
     }
 
     fn is_closed(&self) -> bool {
-        match self { Self::Bounded(tx) => tx.is_closed(), Self::Unbounded(tx) => tx.is_closed(), }
+        match self {
+            Self::Bounded(tx) => tx.is_closed(),
+            Self::Unbounded(tx) => tx.is_closed(),
+        }
     }
 
     fn same_channel(&self, other: &Self) -> bool {
@@ -60,7 +67,9 @@ struct BusTaskGuard {
 impl Drop for BusTaskGuard {
     fn drop(&mut self) {
         let drained: Vec<_> = self.tasks.write().drain(..).collect();
-        for handle in drained { handle.abort(); }
+        for handle in drained {
+            handle.abort();
+        }
     }
 }
 
@@ -73,7 +82,11 @@ impl Drop for WsTaskGuard {
     fn drop(&mut self) {
         let _ = self.shutdown_tx.send(true);
         let drained: Vec<_> = self.tasks.write().drain().collect();
-        for (_conn_id, handles) in drained { for handle in handles { handle.abort(); } }
+        for (_conn_id, handles) in drained {
+            for handle in handles {
+                handle.abort();
+            }
+        }
     }
 }
 
@@ -134,12 +147,15 @@ struct WeakGatewayHub {
     next_pts: std::sync::Weak<AtomicU64>,
     pipeline: std::sync::Weak<RwLock<Option<Arc<crate::messaging::pipeline::MessagePipeline>>>>,
     db: std::sync::Weak<RwLock<Option<Arc<crate::db::ServerDatabase>>>>,
-    search_indexer: std::sync::Weak<RwLock<Option<Arc<crate::search::tantivy_indexer::TantivyIndexer>>>>,
+    search_indexer:
+        std::sync::Weak<RwLock<Option<Arc<crate::search::tantivy_indexer::TantivyIndexer>>>>,
     signaling_hub: std::sync::Weak<RwLock<Option<Arc<crate::webrtc::signaling_hub::SignalingHub>>>>,
     webmcp_broker: std::sync::Weak<RwLock<Option<Arc<crate::miniapp_webmcp::MiniAppWebMcpBroker>>>>,
-    coding_agent_broker: std::sync::Weak<RwLock<Option<Arc<crate::coding_agent_broker::CodingAgentBroker>>>>,
+    coding_agent_broker:
+        std::sync::Weak<RwLock<Option<Arc<crate::coding_agent_broker::CodingAgentBroker>>>>,
     event_bus: std::sync::Weak<RwLock<Option<Arc<dyn crate::bus::CrossNodeEventBus>>>>,
-    outbound_bus_tx: std::sync::Weak<RwLock<Option<mpsc::Sender<(String, crate::bus::ServerEvent)>>>>,
+    outbound_bus_tx:
+        std::sync::Weak<RwLock<Option<mpsc::Sender<(String, crate::bus::ServerEvent)>>>>,
     bus_tasks: std::sync::Weak<RwLock<Vec<tokio::task::AbortHandle>>>,
     bus_guard: std::sync::Weak<BusTaskGuard>,
     ws_tasks: std::sync::Weak<RwLock<HashMap<u64, Vec<tokio::task::AbortHandle>>>>,
@@ -183,19 +199,29 @@ impl WeakGatewayHub {
 
 impl std::fmt::Debug for GatewayHub {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("GatewayHub").field("subscribers_count", &self.subscribers.read().len())
-            .field("chat_subscribers_count", &self.chat_subscribers.read().len()).finish()
+        f.debug_struct("GatewayHub")
+            .field("subscribers_count", &self.subscribers.read().len())
+            .field(
+                "chat_subscribers_count",
+                &self.chat_subscribers.read().len(),
+            )
+            .finish()
     }
 }
 
 impl Default for GatewayHub {
     fn default() -> Self {
         let bus_tasks = Arc::new(RwLock::new(Vec::new()));
-        let bus_guard = Arc::new(BusTaskGuard { tasks: bus_tasks.clone(), });
+        let bus_guard = Arc::new(BusTaskGuard {
+            tasks: bus_tasks.clone(),
+        });
         let ws_tasks = Arc::new(RwLock::new(HashMap::new()));
         let (shutdown_tx_raw, _shutdown_rx) = tokio::sync::watch::channel(false);
         let shutdown_tx = Arc::new(shutdown_tx_raw);
-        let ws_guard = Arc::new(WsTaskGuard { tasks: ws_tasks.clone(), shutdown_tx: shutdown_tx.clone(), });
+        let ws_guard = Arc::new(WsTaskGuard {
+            tasks: ws_tasks.clone(),
+            shutdown_tx: shutdown_tx.clone(),
+        });
         Self {
             subscribers: Arc::new(RwLock::new(HashMap::new())),
             chat_subscribers: Arc::new(RwLock::new(HashMap::new())),
@@ -224,14 +250,18 @@ impl Default for GatewayHub {
 }
 
 impl GatewayHub {
-    pub fn new() -> Self { Self::default() }
-
+    pub fn new() -> Self {
+        Self::default()
+    }
 
     pub fn set_pipeline(
         &self,
         pipeline: Arc<crate::messaging::pipeline::MessagePipeline>,
         db: Arc<crate::db::ServerDatabase>,
-    ) { *self.pipeline.write() = Some(pipeline); *self.db.write() = Some(db); }
+    ) {
+        *self.pipeline.write() = Some(pipeline);
+        *self.db.write() = Some(db);
+    }
 
     pub fn set_search_indexer(&self, indexer: Arc<crate::search::tantivy_indexer::TantivyIndexer>) {
         *self.search_indexer.write() = Some(indexer);
@@ -249,12 +279,18 @@ impl GatewayHub {
         *self.webmcp_broker.write() = Some(broker);
     }
 
-    pub fn set_coding_agent_broker(&self, broker: Arc<crate::coding_agent_broker::CodingAgentBroker>) {
+    pub fn set_coding_agent_broker(
+        &self,
+        broker: Arc<crate::coding_agent_broker::CodingAgentBroker>,
+    ) {
         *self.coding_agent_broker.write() = Some(broker);
     }
 
     pub fn has_connected_user(&self, user_id: UserId) -> bool {
-        self.subscribers.read().get(&user_id).is_some_and(|entries| !entries.is_empty())
+        self.subscribers
+            .read()
+            .get(&user_id)
+            .is_some_and(|entries| !entries.is_empty())
     }
 
     pub fn set_session_revoked_handler(&self, handler: Arc<dyn Fn(u64, &str) + Send + Sync>) {
@@ -270,34 +306,49 @@ impl GatewayHub {
     }
 
     pub fn notify_user_online(&self, user_id: UserId) {
-        if let Some(handler) = self.on_user_online_handler.read().clone() { handler(user_id); }
+        if let Some(handler) = self.on_user_online_handler.read().clone() {
+            handler(user_id);
+        }
     }
 
     pub fn set_event_bus(&self, bus: Arc<dyn crate::bus::CrossNodeEventBus>) {
-        { let mut tasks = self.bus_tasks.write(); for handle in tasks.drain(..) { handle.abort(); } }
+        {
+            let mut tasks = self.bus_tasks.write();
+            for handle in tasks.drain(..) {
+                handle.abort();
+            }
+        }
         *self.outbound_bus_tx.write() = None;
         *self.event_bus.write() = Some(bus);
         self.ensure_bus_started();
     }
 
     /// Subscribe to the hub shutdown signal (`true` when shutting down).
-    pub fn subscribe_shutdown(&self) -> tokio::sync::watch::Receiver<bool> { self.shutdown_tx.subscribe() }
+    pub fn subscribe_shutdown(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
+    }
 
     /// Returns `true` if `shutdown()` has been initiated on this hub.
-    pub fn is_shutdown(&self) -> bool { *self.shutdown_tx.borrow() }
+    pub fn is_shutdown(&self) -> bool {
+        *self.shutdown_tx.borrow()
+    }
 
     fn register_ws_tasks(&self, handles: Vec<tokio::task::AbortHandle>) -> u64 {
         let conn_id = self.next_ws_conn_id.fetch_add(1, Ordering::Relaxed) + 1;
         self.ws_tasks.write().insert(conn_id, handles);
         if self.is_shutdown() {
             if let Some(removed) = self.ws_tasks.write().remove(&conn_id) {
-                for handle in removed { handle.abort(); }
+                for handle in removed {
+                    handle.abort();
+                }
             }
         }
         conn_id
     }
 
-    fn unregister_ws_tasks(&self, conn_id: u64) { self.ws_tasks.write().remove(&conn_id); }
+    fn unregister_ws_tasks(&self, conn_id: u64) {
+        self.ws_tasks.write().remove(&conn_id);
+    }
 
     /// Signals all active WebSocket connections to close, aborts background bus & WS helper tasks,
     /// and clears strong references to `TantivyIndexer`, `ServerDatabase`, `MessagePipeline`,
@@ -312,20 +363,28 @@ impl GatewayHub {
             // abort helper tasks (like sig_task) immediately, and give forward_task a brief
             // bounded grace period to flush the WebSocket Close frame cleanly.
             for (idx, handle) in handles.into_iter().enumerate() {
-                if idx == 0 { forward_handles_for_reap.push(handle); } else { handle.abort(); }
+                if idx == 0 {
+                    forward_handles_for_reap.push(handle);
+                } else {
+                    handle.abort();
+                }
             }
         }
         if !forward_handles_for_reap.is_empty() {
             if let Ok(rt) = tokio::runtime::Handle::try_current() {
                 rt.spawn(async move {
                     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                    for handle in forward_handles_for_reap { handle.abort(); }
+                    for handle in forward_handles_for_reap {
+                        handle.abort();
+                    }
                 });
             }
         }
 
         let bus_drained: Vec<_> = self.bus_tasks.write().drain(..).collect();
-        for handle in bus_drained { handle.abort(); }
+        for handle in bus_drained {
+            handle.abort();
+        }
 
         let old_outbound = self.outbound_bus_tx.write().take();
         drop(old_outbound);
@@ -395,13 +454,23 @@ impl GatewayHub {
     }
 
     pub fn ensure_bus_started(&self) {
-        if self.is_shutdown() { return; }
-        let Ok(rt) = tokio::runtime::Handle::try_current() else { return; };
-        let Some(bus) = self.event_bus.read().clone() else { return; };
+        if self.is_shutdown() {
+            return;
+        }
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let Some(bus) = self.event_bus.read().clone() else {
+            return;
+        };
 
         let mut tasks = self.bus_tasks.write();
-        if !tasks.is_empty() && self.outbound_bus_tx.read().is_some() { return; }
-        for handle in tasks.drain(..) { handle.abort(); }
+        if !tasks.is_empty() && self.outbound_bus_tx.read().is_some() {
+            return;
+        }
+        for handle in tasks.drain(..) {
+            handle.abort();
+        }
 
         let (out_tx, mut out_rx) =
             mpsc::channel::<(String, crate::bus::ServerEvent)>(BUS_OUTBOUND_QUEUE_CAP);
@@ -411,7 +480,9 @@ impl GatewayHub {
         let liveness_out = Arc::downgrade(&self.liveness);
         let out_handle = rt.spawn(async move {
             while let Some((channel, event)) = out_rx.recv().await {
-                if liveness_out.upgrade().is_none() { break; }
+                if liveness_out.upgrade().is_none() {
+                    break;
+                }
                 if let Err(e) = bus_out.publish(&channel, &event).await {
                     warn!("CrossNodeEventBus publish failed on {channel}: {e}");
                 }
@@ -425,19 +496,30 @@ impl GatewayHub {
             let local_node_id = bus.node_id().to_string();
             let mut sub_user = match bus.subscribe("user:*").await {
                 Ok(s) => s,
-                Err(e) => { warn!("GatewayHub failed to subscribe user:*: {e}"); return; }
+                Err(e) => {
+                    warn!("GatewayHub failed to subscribe user:*: {e}");
+                    return;
+                }
             };
             let mut sub_chat = match bus.subscribe("chat:*").await {
                 Ok(s) => s,
-                Err(e) => { warn!("GatewayHub failed to subscribe chat:*: {e}"); return; }
+                Err(e) => {
+                    warn!("GatewayHub failed to subscribe chat:*: {e}");
+                    return;
+                }
             };
             let mut sub_sys = match bus.subscribe("system:*").await {
                 Ok(s) => s,
-                Err(e) => { warn!("GatewayHub failed to subscribe system:*: {e}"); return; }
+                Err(e) => {
+                    warn!("GatewayHub failed to subscribe system:*: {e}");
+                    return;
+                }
             };
 
             loop {
-                if liveness_in.upgrade().is_none() { break; }
+                if liveness_in.upgrade().is_none() {
+                    break;
+                }
 
                 let evt_res = tokio::select! {
                     r = sub_user.recv() => r,
@@ -447,16 +529,25 @@ impl GatewayHub {
 
                 match evt_res {
                     Ok(evt) => {
-                        if evt.origin_node_id == local_node_id { continue; }
-                        let Some(hub) = hub_weak.upgrade() else { break; };
+                        if evt.origin_node_id == local_node_id {
+                            continue;
+                        }
+                        let Some(hub) = hub_weak.upgrade() else {
+                            break;
+                        };
                         hub.handle_remote_event(evt);
                     }
                     Err(crate::bus::EventBusError::ChannelLagged(n)) => {
                         warn!("GatewayHub cluster subscription lagged {n} events");
                         continue;
                     }
-                    Err(crate::bus::EventBusError::ChannelClosed) => { break; }
-                    Err(e) => { warn!("GatewayHub cluster subscription error: {e}"); continue; }
+                    Err(crate::bus::EventBusError::ChannelClosed) => {
+                        break;
+                    }
+                    Err(e) => {
+                        warn!("GatewayHub cluster subscription error: {e}");
+                        continue;
+                    }
                 }
             }
         });
@@ -468,17 +559,25 @@ impl GatewayHub {
             crate::bus::EventPayload::RawJson { event_type, data }
                 if event_type == "ws_server_frame" =>
             {
-                let Ok(frame) = serde_json::from_value::<WsServerFrame>(data) else { return; };
+                let Ok(frame) = serde_json::from_value::<WsServerFrame>(data) else {
+                    return;
+                };
                 if let Some(uid_str) = evt.channel.strip_prefix("user:") {
-                    if let Ok(uid) = uid_str.parse::<u64>() { self.broadcast_to_user_local(UserId(uid), frame); }
+                    if let Ok(uid) = uid_str.parse::<u64>() {
+                        self.broadcast_to_user_local(UserId(uid), frame);
+                    }
                 } else if let Some(cid_str) = evt.channel.strip_prefix("chat:") {
                     if let Ok(cid) = cid_str.parse::<i64>() {
                         let targets = self.filter_and_prune_chat_subscribers(cid);
-                        for uid in targets { self.broadcast_to_user_local(uid, frame.clone()); }
+                        for uid in targets {
+                            self.broadcast_to_user_local(uid, frame.clone());
+                        }
                     }
                 } else if evt.channel.starts_with("system:") {
                     let targets: Vec<UserId> = self.subscribers.read().keys().copied().collect();
-                    for uid in targets { self.broadcast_to_user_local(uid, frame.clone()); }
+                    for uid in targets {
+                        self.broadcast_to_user_local(uid, frame.clone());
+                    }
                 }
             }
             crate::bus::EventPayload::SessionRevoked {
@@ -486,14 +585,18 @@ impl GatewayHub {
                 session_id,
                 reason: _,
             } => {
-                if let Some(handler) = self.session_revoked_handler.read().clone() { handler(user_id, &session_id); }
+                if let Some(handler) = self.session_revoked_handler.read().clone() {
+                    handler(user_id, &session_id);
+                }
                 self.disconnect_session(UserId(user_id), &session_id);
             }
             _ => {}
         }
     }
 
-    pub fn event_bus(&self) -> Option<Arc<dyn crate::bus::CrossNodeEventBus>> { self.event_bus.read().clone() }
+    pub fn event_bus(&self) -> Option<Arc<dyn crate::bus::CrossNodeEventBus>> {
+        self.event_bus.read().clone()
+    }
 
     /// Register an active WebSocket connection sender for a user (legacy unbounded API for test harnesses)
     pub fn register(&self, user_id: UserId, sender: mpsc::UnboundedSender<WsServerFrame>) {
@@ -506,7 +609,9 @@ impl GatewayHub {
         user_id: UserId,
         session_id: Option<String>,
         sender: mpsc::UnboundedSender<WsServerFrame>,
-    ) { self.register_sender_inner(user_id, session_id, ClientFrameSender::Unbounded(sender)); }
+    ) {
+        self.register_sender_inner(user_id, session_id, ClientFrameSender::Unbounded(sender));
+    }
 
     /// Register a bounded WebSocket connection sender (`mpsc::channel(256)`) that evicts slow consumers
     /// instead of allowing unbounded RAM growth.
@@ -515,16 +620,26 @@ impl GatewayHub {
         user_id: UserId,
         session_id: Option<String>,
         sender: mpsc::Sender<WsServerFrame>,
-    ) { self.register_sender_inner(user_id, session_id, ClientFrameSender::Bounded(sender)); }
-
-    fn register_sender_inner(&self, user_id: UserId, session_id: Option<String>, sender: ClientFrameSender) {
-        if self.is_shutdown() { return; }
-        self.ensure_bus_started();
-        let mut subs = self.subscribers.write();
-        subs.entry(user_id).or_default().push(WsSubscriberEntry { session_id, sender, });
-        info!("Registered new WebSocket connection for {}", user_id);
+    ) {
+        self.register_sender_inner(user_id, session_id, ClientFrameSender::Bounded(sender));
     }
 
+    fn register_sender_inner(
+        &self,
+        user_id: UserId,
+        session_id: Option<String>,
+        sender: ClientFrameSender,
+    ) {
+        if self.is_shutdown() {
+            return;
+        }
+        self.ensure_bus_started();
+        let mut subs = self.subscribers.write();
+        subs.entry(user_id)
+            .or_default()
+            .push(WsSubscriberEntry { session_id, sender });
+        info!("Registered new WebSocket connection for {}", user_id);
+    }
 
     /// Unregister a specific bounded connection sender for a user
     pub fn unregister_bounded_sender(&self, user_id: UserId, sender: &mpsc::Sender<WsServerFrame>) {
@@ -536,13 +651,17 @@ impl GatewayHub {
         let mut subs = self.subscribers.write();
         if let Some(entries) = subs.get_mut(&user_id) {
             entries.retain(|e| !e.sender.is_closed() && !e.sender.same_channel(target));
-            if entries.is_empty() { subs.remove(&user_id); }
+            if entries.is_empty() {
+                subs.remove(&user_id);
+            }
         }
         info!("Unregistered WebSocket connection for {}", user_id);
     }
 
     /// Unregister all connections for a user
-    pub fn unregister(&self, user_id: UserId) { self.subscribers.write().remove(&user_id); }
+    pub fn unregister(&self, user_id: UserId) {
+        self.subscribers.write().remove(&user_id);
+    }
 
     /// Disconnect active sockets for a specific session
     pub fn disconnect_session(&self, user_id: UserId, session_id: &str) {
@@ -553,9 +672,15 @@ impl GatewayHub {
                 let mut i = 0;
                 while i < entries.len() {
                     let matches = entries[i].session_id.as_deref() == Some(session_id);
-                    if matches { removed.push(entries.swap_remove(i)); } else { i += 1; }
+                    if matches {
+                        removed.push(entries.swap_remove(i));
+                    } else {
+                        i += 1;
+                    }
                 }
-                if entries.is_empty() { subs.remove(&user_id); }
+                if entries.is_empty() {
+                    subs.remove(&user_id);
+                }
             }
         }
         for entry in removed {
@@ -583,25 +708,49 @@ impl GatewayHub {
 
     /// Get active connection count for a specific user
     pub fn user_connection_count(&self, user_id: UserId) -> usize {
-        self.subscribers.read().get(&user_id).map(|list| list.iter().filter(|e| !e.sender.is_closed()).count())
+        self.subscribers
+            .read()
+            .get(&user_id)
+            .map(|list| list.iter().filter(|e| !e.sender.is_closed()).count())
             .unwrap_or(0)
     }
 
     /// Returns true if `user_id` currently has an open socket for `session_id`.
     pub fn has_user_session(&self, user_id: UserId, session_id: &str) -> bool {
-        self.subscribers.read().get(&user_id).is_some_and(|entries| {
-                entries.iter().any(|e| !e.sender.is_closed() && e.session_id.as_deref() == Some(session_id))
+        self.subscribers
+            .read()
+            .get(&user_id)
+            .is_some_and(|entries| {
+                entries
+                    .iter()
+                    .any(|e| !e.sender.is_closed() && e.session_id.as_deref() == Some(session_id))
             })
     }
 
     /// Sends a frame strictly to a single active socket matching `session_id`.
-    pub fn send_to_user_session(&self, user_id: UserId, session_id: &str, frame: WsServerFrame) -> bool {
+    pub fn send_to_user_session(
+        &self,
+        user_id: UserId,
+        session_id: &str,
+        frame: WsServerFrame,
+    ) -> bool {
         let mut subs = self.subscribers.write();
-        let Some(entries) = subs.get_mut(&user_id) else { return false; };
+        let Some(entries) = subs.get_mut(&user_id) else {
+            return false;
+        };
         entries.retain(|e| !e.sender.is_closed());
-        if let Some(pos) = entries.iter().rposition(|e| e.session_id.as_deref() == Some(session_id))
-        { if entries[pos].sender.send(frame).is_ok() { return true; } entries.remove(pos); }
-        if entries.is_empty() { subs.remove(&user_id); }
+        if let Some(pos) = entries
+            .iter()
+            .rposition(|e| e.session_id.as_deref() == Some(session_id))
+        {
+            if entries[pos].sender.send(frame).is_ok() {
+                return true;
+            }
+            entries.remove(pos);
+        }
+        if entries.is_empty() {
+            subs.remove(&user_id);
+        }
         false
     }
 
@@ -616,18 +765,28 @@ impl GatewayHub {
         let mut subs = self.subscribers.write();
         let entries = subs.get_mut(&user_id)?;
         entries.retain(|e| !e.sender.is_closed());
-        if entries.is_empty() { subs.remove(&user_id); return None; }
+        if entries.is_empty() {
+            subs.remove(&user_id);
+            return None;
+        }
         if let Some(pref) = preferred_session_id {
-            if let Some(pos) = entries.iter().rposition(|e| e.session_id.as_deref() == Some(pref))
+            if let Some(pos) = entries
+                .iter()
+                .rposition(|e| e.session_id.as_deref() == Some(pref))
             {
                 let sid = entries[pos].session_id.clone();
-                if entries[pos].sender.send(frame.clone()).is_ok() { return Some(sid); }
+                if entries[pos].sender.send(frame.clone()).is_ok() {
+                    return Some(sid);
+                }
                 entries.remove(pos);
             }
         }
         while let Some(last) = entries.pop() {
             let sid = last.session_id.clone();
-            if last.sender.send(frame.clone()).is_ok() { entries.push(last); return Some(sid); }
+            if last.sender.send(frame.clone()).is_ok() {
+                entries.push(last);
+                return Some(sid);
+            }
         }
         subs.remove(&user_id);
         None
@@ -635,7 +794,11 @@ impl GatewayHub {
 
     /// Total count of all active WebSocket connections across all users
     pub fn total_connections(&self) -> usize {
-        self.subscribers.read().values().map(|list| list.iter().filter(|e| !e.sender.is_closed()).count()).sum()
+        self.subscribers
+            .read()
+            .values()
+            .map(|list| list.iter().filter(|e| !e.sender.is_closed()).count())
+            .sum()
     }
 
     /// Local-only broadcast frame to all active device sockets belonging to a user on this process
@@ -643,13 +806,17 @@ impl GatewayHub {
         let mut subs = self.subscribers.write();
         if let Some(entries) = subs.get_mut(&user_id) {
             entries.retain(|e| e.sender.send(frame.clone()).is_ok());
-            if entries.is_empty() { subs.remove(&user_id); }
+            if entries.is_empty() {
+                subs.remove(&user_id);
+            }
         }
     }
 
     fn publish_to_event_bus(&self, channel: String, frame: &WsServerFrame) {
         self.ensure_bus_started();
-        let Some(bus) = self.event_bus.read().clone() else { return; };
+        let Some(bus) = self.event_bus.read().clone() else {
+            return;
+        };
         let payload = crate::bus::EventPayload::RawJson {
             event_type: "ws_server_frame".to_string(),
             data: serde_json::to_value(frame).unwrap_or_default(),
@@ -658,7 +825,9 @@ impl GatewayHub {
         if let Some(tx) = self.outbound_bus_tx.read().clone() {
             let _ = tx.try_send((channel, event));
         } else if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            rt.spawn(async move { let _ = bus.publish(&channel, &event).await; });
+            rt.spawn(async move {
+                let _ = bus.publish(&channel, &event).await;
+            });
         }
     }
 
@@ -671,7 +840,9 @@ impl GatewayHub {
     /// Broadcast frame to all connected authenticated users (local sockets + CrossNodeEventBus).
     pub fn broadcast_to_all(&self, frame: WsServerFrame) {
         let targets: Vec<UserId> = self.subscribers.read().keys().copied().collect();
-        for uid in targets { self.broadcast_to_user_local(uid, frame.clone()); }
+        for uid in targets {
+            self.broadcast_to_user_local(uid, frame.clone());
+        }
         self.publish_to_event_bus("system:broadcast".to_string(), &frame);
     }
 
@@ -679,7 +850,9 @@ impl GatewayHub {
     pub fn broadcast_to_chat(&self, chat_id: i64, frame: WsServerFrame) {
         let targets = self.filter_and_prune_chat_subscribers(chat_id);
 
-        for target in targets { self.broadcast_to_user_local(target, frame.clone()); }
+        for target in targets {
+            self.broadcast_to_user_local(target, frame.clone());
+        }
 
         self.publish_to_event_bus(format!("chat:{}", chat_id), &frame);
     }
@@ -688,19 +861,29 @@ impl GatewayHub {
     /// sockets via `broadcast_to_user_local`) and publish to `CrossNodeEventBus` on `system:<topic>`.
     pub fn broadcast_all(&self, system_topic: &str, frame: WsServerFrame) {
         let targets: Vec<UserId> = self.subscribers.read().keys().copied().collect();
-        for target in targets { self.broadcast_to_user_local(target, frame.clone()); }
+        for target in targets {
+            self.broadcast_to_user_local(target, frame.clone());
+        }
         self.publish_to_event_bus(format!("system:{system_topic}"), &frame);
     }
 
     /// Subscribe user to chat events
     pub fn subscribe_chat(&self, chat_id: i64, user_id: UserId) {
         self.ensure_bus_started();
-        self.chat_subscribers.write().entry(chat_id).or_default().insert(user_id);
+        self.chat_subscribers
+            .write()
+            .entry(chat_id)
+            .or_default()
+            .insert(user_id);
     }
 
     /// Returns a set of user IDs that are subscribed to a chat
     pub fn get_chat_subscribers(&self, chat_id: i64) -> HashSet<UserId> {
-        self.chat_subscribers.read().get(&chat_id).cloned().unwrap_or_default()
+        self.chat_subscribers
+            .read()
+            .get(&chat_id)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Unsubscribe user from chat events
@@ -708,22 +891,36 @@ impl GatewayHub {
         let mut chats = self.chat_subscribers.write();
         if let Some(subs) = chats.get_mut(&chat_id) {
             subs.remove(&user_id);
-            if subs.is_empty() { chats.remove(&chat_id); }
+            if subs.is_empty() {
+                chats.remove(&chat_id);
+            }
         }
     }
 
     /// Current PTS sequence number
-    pub fn current_pts(&self) -> u64 { self.next_pts.load(Ordering::Acquire) }
+    pub fn current_pts(&self) -> u64 {
+        self.next_pts.load(Ordering::Acquire)
+    }
 
     /// Allocate the next PTS sequence number
-    pub fn next_pts(&self) -> u64 { self.next_pts.fetch_add(1, Ordering::SeqCst) + 1 }
+    pub fn next_pts(&self) -> u64 {
+        self.next_pts.fetch_add(1, Ordering::SeqCst) + 1
+    }
 
     fn filter_and_prune_chat_subscribers(&self, chat_id: i64) -> Vec<UserId> {
-        let subs: Vec<UserId> = self.chat_subscribers.read().get(&chat_id).map(|s| s.iter().copied().collect())
+        let subs: Vec<UserId> = self
+            .chat_subscribers
+            .read()
+            .get(&chat_id)
+            .map(|s| s.iter().copied().collect())
             .unwrap_or_default();
-        if subs.is_empty() { return subs; }
+        if subs.is_empty() {
+            return subs;
+        }
         let db_opt = self.db.read().clone();
-        let Some(db) = db_opt else { return subs; };
+        let Some(db) = db_opt else {
+            return subs;
+        };
         let mut active = Vec::with_capacity(subs.len());
         let mut stale = Vec::new();
         for uid in subs {
@@ -733,41 +930,71 @@ impl GatewayHub {
                 Err(_) => {}
             }
         }
-        for uid in stale { self.unsubscribe_chat(chat_id, uid); }
+        for uid in stale {
+            self.unsubscribe_chat(chat_id, uid);
+        }
         active
     }
 
     /// Collect all DB members + explicit subscribers of a chat and push frame to each.
-    pub fn broadcast_to_chat_and_members(&self, chat_id: ChatId, ensure_user: Option<UserId>, frame: WsServerFrame) {
+    pub fn broadcast_to_chat_and_members(
+        &self,
+        chat_id: ChatId,
+        ensure_user: Option<UserId>,
+        frame: WsServerFrame,
+    ) {
         let db_opt = self.db.read().clone();
         let mut targets = HashSet::new();
         if let Some(uid) = ensure_user {
-            if db_opt.as_ref().map_or(true, |db| Self::is_member_in_db(db, chat_id, uid).is_ok())
-            { targets.insert(uid); }
+            if db_opt
+                .as_ref()
+                .map_or(true, |db| Self::is_member_in_db(db, chat_id, uid).is_ok())
+            {
+                targets.insert(uid);
+            }
         }
         if let Some(ref db) = db_opt {
             if let Ok(members) = db.get_chat_members(chat_id) {
-                for uid in members { if Self::is_member_in_db(db, chat_id, uid).is_ok() { targets.insert(uid); } }
+                for uid in members {
+                    if Self::is_member_in_db(db, chat_id, uid).is_ok() {
+                        targets.insert(uid);
+                    }
+                }
             }
         }
         targets.extend(self.filter_and_prune_chat_subscribers(chat_id.0));
-        for uid in targets { self.broadcast_to_user(uid, frame.clone()); }
+        for uid in targets {
+            self.broadcast_to_user(uid, frame.clone());
+        }
     }
 
     fn resolve_db(
         &self,
         pipeline: Option<&Arc<crate::messaging::pipeline::MessagePipeline>>,
     ) -> Option<Arc<crate::db::ServerDatabase>> {
-        self.db.read().clone().or_else(|| pipeline.map(|p| p.db().clone()))
+        self.db
+            .read()
+            .clone()
+            .or_else(|| pipeline.map(|p| p.db().clone()))
     }
 
-    fn is_member_in_db(db: &crate::db::ServerDatabase, chat_id: ChatId, user_id: UserId) -> Result<bool, u16> {
+    fn is_member_in_db(
+        db: &crate::db::ServerDatabase,
+        chat_id: ChatId,
+        user_id: UserId,
+    ) -> Result<bool, u16> {
         match db.get_chat(chat_id) {
             Ok(Some(chat)) => {
-                if chat.creator_id == user_id { return Ok(true); }
+                if chat.creator_id == user_id {
+                    return Ok(true);
+                }
                 match db.get_chat_member(chat_id, user_id) {
                     Ok(Some(m)) => {
-                        if crate::db::ServerDatabase::is_inactive_member_role(&m.role) { Err(403) } else { Ok(true) }
+                        if crate::db::ServerDatabase::is_inactive_member_role(&m.role) {
+                            Err(403)
+                        } else {
+                            Ok(true)
+                        }
                     }
                     Ok(None) => Err(403),
                     Err(_) => Err(500),
@@ -805,17 +1032,23 @@ impl GatewayHub {
             }
         }
         let is_admin = is_creator
-            || member_opt.as_ref().is_some_and(|m| crate::db::ServerDatabase::is_admin_member_role(&m.role));
+            || member_opt
+                .as_ref()
+                .is_some_and(|m| crate::db::ServerDatabase::is_admin_member_role(&m.role));
 
         if let Err(msg) = crate::messaging::permissions::check_channel_post_allowed(
             &chat,
             user_id,
             member_opt.as_ref(),
             is_admin,
-        ) { return Err((403, msg.into(), None)); }
-        if let Err(msg) =
-            crate::messaging::permissions::check_forum_topic_post_allowed(db, chat_id, topic_id, is_admin)
-        { return Err((403, msg.into(), Some("topic_closed".into()))); }
+        ) {
+            return Err((403, msg.into(), None));
+        }
+        if let Err(msg) = crate::messaging::permissions::check_forum_topic_post_allowed(
+            db, chat_id, topic_id, is_admin,
+        ) {
+            return Err((403, msg.into(), Some("topic_closed".into())));
+        }
 
         let now_ms = Utc::now().timestamp_millis();
         let restrictions = crate::messaging::permissions::effective_member_restrictions(
@@ -825,7 +1058,9 @@ impl GatewayHub {
             is_admin,
             now_ms,
         );
-        if let Err(msg) = crate::messaging::permissions::check_content_restrictions(restrictions, content) {
+        if let Err(msg) =
+            crate::messaging::permissions::check_content_restrictions(restrictions, content)
+        {
             return Err((403, msg.into(), None));
         }
 
@@ -843,7 +1078,11 @@ impl GatewayHub {
                             ));
                         }
                         if chat.chat_type == 0
-                            && !db.get_user(peer_uid).ok().flatten().is_some_and(|u| u.is_bot)
+                            && !db
+                                .get_user(peer_uid)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|u| u.is_bot)
                         {
                             if !crate::routes::privacy::evaluate_privacy_rule(
                                 db,
@@ -857,17 +1096,19 @@ impl GatewayHub {
                                     Some("privacy_restricted".into()),
                                 ));
                             }
-                            if matches!(content, MessageContent::Voice(_) | MessageContent::VideoNote(_))
-                                && !crate::routes::privacy::evaluate_privacy_rule(
-                                    db,
-                                    peer_uid,
-                                    user_id,
-                                    crate::routes::privacy::PrivacyCategory::VoiceMessages,
-                                )
-                            {
+                            if matches!(
+                                content,
+                                MessageContent::Voice(_) | MessageContent::VideoNote(_)
+                            ) && !crate::routes::privacy::evaluate_privacy_rule(
+                                db,
+                                peer_uid,
+                                user_id,
+                                crate::routes::privacy::PrivacyCategory::VoiceMessages,
+                            ) {
                                 return Err((
                                     403,
-                                    "Recipient's privacy settings forbid voice/video messages".into(),
+                                    "Recipient's privacy settings forbid voice/video messages"
+                                        .into(),
                                     Some("privacy_restricted".into()),
                                 ));
                             }
@@ -893,7 +1134,11 @@ impl GatewayHub {
     }
 
     fn is_admin_in_db(db: &crate::db::ServerDatabase, chat_id: ChatId, user_id: UserId) -> bool {
-        if let Ok(Some(chat)) = db.get_chat(chat_id) { if chat.creator_id == user_id { return true; } }
+        if let Ok(Some(chat)) = db.get_chat(chat_id) {
+            if chat.creator_id == user_id {
+                return true;
+            }
+        }
         if let Ok(Some(member)) = db.get_chat_member(chat_id, user_id) {
             return crate::db::ServerDatabase::is_admin_member_role(&member.role);
         }
@@ -906,36 +1151,61 @@ impl GatewayHub {
         user_id: UserId,
         msg_sender_id: UserId,
     ) -> bool {
-        let Ok(Some(chat)) = db.get_chat(chat_id) else { return false; };
-        if chat.creator_id == user_id { return true; }
-        if msg_sender_id == chat.creator_id && chat.chat_type != 3 { return false; }
+        let Ok(Some(chat)) = db.get_chat(chat_id) else {
+            return false;
+        };
+        if chat.creator_id == user_id {
+            return true;
+        }
+        if msg_sender_id == chat.creator_id && chat.chat_type != 3 {
+            return false;
+        }
         if let Ok(Some(member)) = db.get_chat_member(chat_id, user_id) {
             return crate::db::ServerDatabase::is_admin_member_role(&member.role)
-                && (member.admin_rights & crate::messaging::permissions::ADMIN_RIGHTS_EDIT_MESSAGES)
+                && (member.admin_rights
+                    & crate::messaging::permissions::ADMIN_RIGHTS_EDIT_MESSAGES)
                     != 0;
         }
         false
     }
 
     pub fn broadcast_user_status(&self, user_id: UserId, is_online: bool) {
-        let Some(db) = self.db.read().clone() else { return; };
+        let Some(db) = self.db.read().clone() else {
+            return;
+        };
         let mut peers = HashSet::new();
         if let Ok(chats) = db.list_user_chats(user_id) {
             for chat in chats {
                 if let Ok(members) = db.get_chat_members(chat.chat_id) {
-                    for m in members { if m != user_id { peers.insert(m); } }
+                    for m in members {
+                        if m != user_id {
+                            peers.insert(m);
+                        }
+                    }
                 }
             }
         }
-        if peers.is_empty() { return; }
+        if peers.is_empty() {
+            return;
+        }
         let now = Utc::now();
         let exact_status = if is_online {
-            UserStatus::Online { expires_at: now + chrono::Duration::minutes(5), }
+            UserStatus::Online {
+                expires_at: now + chrono::Duration::minutes(5),
+            }
         } else {
-            UserStatus::Offline { was_online: Some(now), }
+            UserStatus::Offline {
+                was_online: Some(now),
+            }
         };
-        let exact_frame = WsServerFrame::Update(UpdateEvent::UserStatusChanged { user_id, status: exact_status });
-        let hidden_frame = WsServerFrame::Update(UpdateEvent::UserStatusChanged { user_id, status: UserStatus::Recently });
+        let exact_frame = WsServerFrame::Update(UpdateEvent::UserStatusChanged {
+            user_id,
+            status: exact_status,
+        });
+        let hidden_frame = WsServerFrame::Update(UpdateEvent::UserStatusChanged {
+            user_id,
+            status: UserStatus::Recently,
+        });
         for peer in peers {
             let can_see = crate::routes::privacy::evaluate_privacy_rule(
                 &db,
@@ -943,15 +1213,32 @@ impl GatewayHub {
                 peer,
                 crate::routes::privacy::PrivacyCategory::LastSeen,
             );
-            self.broadcast_to_user(peer, if can_see { exact_frame.clone() } else { hidden_frame.clone() });
+            self.broadcast_to_user(
+                peer,
+                if can_see {
+                    exact_frame.clone()
+                } else {
+                    hidden_frame.clone()
+                },
+            );
         }
     }
 
-    fn index_ws_message(&self, chat_id: ChatId, msg_id: i64, sender_id: UserId, date_ms: i64, content: &MessageContent) {
-        if matches!(content, MessageContent::Encrypted(_)) { return; }
+    fn index_ws_message(
+        &self,
+        chat_id: ChatId,
+        msg_id: i64,
+        sender_id: UserId,
+        date_ms: i64,
+        content: &MessageContent,
+    ) {
+        if matches!(content, MessageContent::Encrypted(_)) {
+            return;
+        }
         if let Some(ref indexer) = *self.search_indexer.read() {
             let text = crate::server::extract_message_content_text(content);
-            let media_type = crate::messaging::permissions::content_media_type(content).map(str::to_string);
+            let media_type =
+                crate::messaging::permissions::content_media_type(content).map(str::to_string);
             if !text.is_empty() || media_type.is_some() {
                 indexer.index_message_nonblocking(crate::search::schema::SearchDocument::new(
                     msg_id.to_string(),
@@ -972,7 +1259,9 @@ impl GatewayHub {
         user_id: UserId,
         frame: WsClientFrame,
         reply_tx: &mpsc::UnboundedSender<WsServerFrame>,
-    ) { self.handle_client_frame_with_session(user_id, None, frame, reply_tx); }
+    ) {
+        self.handle_client_frame_with_session(user_id, None, frame, reply_tx);
+    }
 
     /// Handle incoming client WebSocket frame with the socket's session_id context
     pub fn handle_client_frame_with_session(
@@ -994,7 +1283,9 @@ impl GatewayHub {
         reply_tx: &ClientFrameSender,
     ) {
         match frame {
-            WsClientFrame::Ping { nonce } => { let _ = reply_tx.send(WsServerFrame::Pong { nonce }); }
+            WsClientFrame::Ping { nonce } => {
+                let _ = reply_tx.send(WsServerFrame::Pong { nonce });
+            }
             WsClientFrame::Sync(req) => {
                 let maybe_pipeline = self.pipeline.read().clone();
                 let maybe_db = self.resolve_db(maybe_pipeline.as_ref());
@@ -1016,7 +1307,9 @@ impl GatewayHub {
                 if let Some(ref db) = maybe_db {
                     let diff_svc = crate::sync::diff::SyncDifferenceService::new(db.clone());
                     match diff_svc.get_difference_for_user(&req, user_id) {
-                        Ok(resp) => { let _ = reply_tx.send(WsServerFrame::SyncDiff(resp)); }
+                        Ok(resp) => {
+                            let _ = reply_tx.send(WsServerFrame::SyncDiff(resp));
+                        }
                         Err(e) => {
                             let _ = reply_tx.send(WsServerFrame::Error {
                                 code: 500,
@@ -1042,14 +1335,17 @@ impl GatewayHub {
                     if env.sender_user_id != user_id.0 {
                         let _ = reply_tx.send(WsServerFrame::Error {
                             code: 403,
-                            message: "EncryptedEnvelope sender_user_id must match authenticated user".into(),
+                            message:
+                                "EncryptedEnvelope sender_user_id must match authenticated user"
+                                    .into(),
                             details: None,
                         });
                         return;
                     }
                 }
                 if let MessageContent::HtmlWidget(ref w) = req.content {
-                    let clean_url: String = w.widget_url.chars().filter(|c| !c.is_control()).collect();
+                    let clean_url: String =
+                        w.widget_url.chars().filter(|c| !c.is_control()).collect();
                     let lower = clean_url.trim().to_ascii_lowercase();
                     if w.widget_id.trim().is_empty()
                         || lower.is_empty()
@@ -1060,7 +1356,8 @@ impl GatewayHub {
                     {
                         let _ = reply_tx.send(WsServerFrame::Error {
                             code: 400,
-                            message: "HtmlWidget requires valid widget_id and safe widget_url".into(),
+                            message: "HtmlWidget requires valid widget_id and safe widget_url"
+                                .into(),
                             details: None,
                         });
                         return;
@@ -1089,7 +1386,14 @@ impl GatewayHub {
                         req.topic_id,
                         &req.content,
                         req.scheduled_at_ms.is_none(),
-                    ) { let _ = reply_tx.send(WsServerFrame::Error { code, message, details }); return; }
+                    ) {
+                        let _ = reply_tx.send(WsServerFrame::Error {
+                            code,
+                            message,
+                            details,
+                        });
+                        return;
+                    }
                     if let Some(gid) = req.grouped_id {
                         if db.count_messages_in_album(req.chat_id, gid).unwrap_or(0) >= 10 {
                             let _ = reply_tx.send(WsServerFrame::Error {
@@ -1105,15 +1409,21 @@ impl GatewayHub {
                         if sched_ts <= now_ms || sched_ts > now_ms + 365 * 86_400_000 {
                             let _ = reply_tx.send(WsServerFrame::Error {
                                 code: 400,
-                                message: "scheduled_at_ms must be in the future (<= 365 days)".into(),
+                                message: "scheduled_at_ms must be in the future (<= 365 days)"
+                                    .into(),
                                 details: Some("invalid_schedule_time".into()),
                             });
                             return;
                         }
-                        if db.count_pending_scheduled_messages(req.chat_id).unwrap_or(0) >= 100 {
+                        if db
+                            .count_pending_scheduled_messages(req.chat_id)
+                            .unwrap_or(0)
+                            >= 100
+                        {
                             let _ = reply_tx.send(WsServerFrame::Error {
                                 code: 400,
-                                message: "Maximum 100 pending scheduled messages per chat reached".into(),
+                                message: "Maximum 100 pending scheduled messages per chat reached"
+                                    .into(),
                                 details: Some("schedule_limit_exceeded".into()),
                             });
                             return;
@@ -1122,15 +1432,22 @@ impl GatewayHub {
                             chat_id: req.chat_id,
                             sender_id: user_id,
                             topic_id: req.topic_id.map(|t| t.0),
-                            content_json: serde_json::to_string(&req.content).unwrap_or_else(|_| "{}".into()),
+                            content_json: serde_json::to_string(&req.content)
+                                .unwrap_or_else(|_| "{}".into()),
                             entities_json: "[]".into(),
                             reply_to_msg_id: req.reply_to.map(|m| m.0),
                             reply_to_chat_id: None,
                             quote_text: None,
                             quote_entities_json: None,
                             silent: req.silent,
-                            reply_markup_json: req.reply_markup.as_ref().and_then(|rm| serde_json::to_string(rm).ok()),
-                            inline_keyboard_json: req.inline_keyboard.as_ref().and_then(|k| serde_json::to_string(k).ok()),
+                            reply_markup_json: req
+                                .reply_markup
+                                .as_ref()
+                                .and_then(|rm| serde_json::to_string(rm).ok()),
+                            inline_keyboard_json: req
+                                .inline_keyboard
+                                .as_ref()
+                                .and_then(|k| serde_json::to_string(k).ok()),
                             grouped_id: req.grouped_id,
                             media_spoiler: req.media_spoiler,
                             invert_caption: req.invert_caption,
@@ -1168,7 +1485,11 @@ impl GatewayHub {
                         to_peer: PeerId::Chat(req.chat_id),
                         sender_id: user_id,
                         topic_id: req.topic_id,
-                        flags: MessageFlags { is_out: true, is_silent: req.silent,..Default::default() },
+                        flags: MessageFlags {
+                            is_out: true,
+                            is_silent: req.silent,
+                            ..Default::default()
+                        },
                         date: Utc::now(),
                         edit_date: None,
                         content: req.content.clone(),
@@ -1189,16 +1510,32 @@ impl GatewayHub {
                     match pipeline.process_incoming_message_strict(msg) {
                         Ok(pts_update) => {
                             let (msg_id, date_ms) = match &pts_update.event {
-                                UpdateEvent::NewMessage(item) => (item.id.0, item.date.timestamp_millis()),
+                                UpdateEvent::NewMessage(item) => {
+                                    (item.id.0, item.date.timestamp_millis())
+                                }
                                 _ => (0, pts_update.timestamp_ms),
                             };
                             if let Some(ref db) = maybe_db {
-                                let kb_json = req.inline_keyboard.as_ref().and_then(|k| serde_json::to_string(k).ok());
+                                let kb_json = req
+                                    .inline_keyboard
+                                    .as_ref()
+                                    .and_then(|k| serde_json::to_string(k).ok());
                                 if kb_json.is_some() {
-                                    let _ = db.save_message_extras(req.chat_id, MsgId(msg_id), kb_json.as_deref(), None);
+                                    let _ = db.save_message_extras(
+                                        req.chat_id,
+                                        MsgId(msg_id),
+                                        kb_json.as_deref(),
+                                        None,
+                                    );
                                 }
                             }
-                            self.index_ws_message(req.chat_id, msg_id, user_id, date_ms, &req.content);
+                            self.index_ws_message(
+                                req.chat_id,
+                                msg_id,
+                                user_id,
+                                date_ms,
+                                &req.content,
+                            );
                             let _ = reply_tx.send(WsServerFrame::Ack {
                                 correlation_id: 0,
                                 client_nonce: req.client_nonce,
@@ -1206,10 +1543,16 @@ impl GatewayHub {
                                 pts: pts_update.pts,
                             });
                             let pts_count = pts_update.pts_count;
-                            self.broadcast_to_chat_and_members(req.chat_id, Some(user_id), WsServerFrame::PtsPush(pts_update));
-                            if pts_count > 0 && !matches!(req.content, MessageContent::Encrypted(_)) {
+                            self.broadcast_to_chat_and_members(
+                                req.chat_id,
+                                Some(user_id),
+                                WsServerFrame::PtsPush(pts_update),
+                            );
+                            if pts_count > 0 && !matches!(req.content, MessageContent::Encrypted(_))
+                            {
                                 if let Some(handler) = self.message_sent_handler.read().clone() {
-                                    let preview = crate::server::extract_message_content_text(&req.content);
+                                    let preview =
+                                        crate::server::extract_message_content_text(&req.content);
                                     handler(
                                         req.chat_id,
                                         user_id,
@@ -1241,7 +1584,10 @@ impl GatewayHub {
                         to_peer: PeerId::Chat(req.chat_id),
                         sender_id: user_id,
                         topic_id: req.topic_id,
-                        flags: MessageFlags { is_out: true, ..Default::default() },
+                        flags: MessageFlags {
+                            is_out: true,
+                            ..Default::default()
+                        },
                         date: now,
                         edit_date: None,
                         content: req.content,
@@ -1264,7 +1610,13 @@ impl GatewayHub {
                         message_id: msg_id.0,
                         pts,
                     });
-                    let pts_update = PtsUpdate::new(req.chat_id, pts, 1, UpdateEvent::NewMessage(message), now.timestamp_millis());
+                    let pts_update = PtsUpdate::new(
+                        req.chat_id,
+                        pts,
+                        1,
+                        UpdateEvent::NewMessage(message),
+                        now.timestamp_millis(),
+                    );
                     self.broadcast_to_user(user_id, WsServerFrame::PtsPush(pts_update.clone()));
                     self.broadcast_to_chat(req.chat_id.0, WsServerFrame::PtsPush(pts_update));
                 }
@@ -1274,7 +1626,9 @@ impl GatewayHub {
                     if env.sender_user_id != user_id.0 {
                         let _ = reply_tx.send(WsServerFrame::Error {
                             code: 403,
-                            message: "EncryptedEnvelope sender_user_id must match authenticated user".into(),
+                            message:
+                                "EncryptedEnvelope sender_user_id must match authenticated user"
+                                    .into(),
                             details: None,
                         });
                         return;
@@ -1285,13 +1639,22 @@ impl GatewayHub {
                 let mut prev_content_snapshot: Option<(UserId, String)> = None;
                 if let Some(ref db) = maybe_db {
                     if let Err(code) = Self::is_member_in_db(db, req.chat_id, user_id) {
-                        let _ = reply_tx.send(WsServerFrame::Error { code, message: "Not authorized for chat".into(), details: None });
+                        let _ = reply_tx.send(WsServerFrame::Error {
+                            code,
+                            message: "Not authorized for chat".into(),
+                            details: None,
+                        });
                         return;
                     }
                     match db.get_message(req.chat_id, MsgId(req.message_id.0)) {
                         Ok(Some(rec)) if rec.deleted_at_ms.is_none() => {
                             if rec.sender_id != user_id
-                                && !Self::can_edit_other_message_in_db(db, req.chat_id, user_id, rec.sender_id)
+                                && !Self::can_edit_other_message_in_db(
+                                    db,
+                                    req.chat_id,
+                                    user_id,
+                                    rec.sender_id,
+                                )
                             {
                                 let _ = reply_tx.send(WsServerFrame::Error { code: 403, message: "Cannot edit another user's message without edit_messages permission".into(), details: None });
                                 return;
@@ -1299,43 +1662,92 @@ impl GatewayHub {
                             prev_content_snapshot = Some((rec.sender_id, rec.content_json));
                         }
                         Ok(_) => {
-                            let _ = reply_tx.send(WsServerFrame::Error { code: 404, message: "Message not found".into(), details: None });
+                            let _ = reply_tx.send(WsServerFrame::Error {
+                                code: 404,
+                                message: "Message not found".into(),
+                                details: None,
+                            });
                             return;
                         }
                         Err(e) => {
-                            let _ = reply_tx.send(WsServerFrame::Error { code: 500, message: e.to_string(), details: None });
+                            let _ = reply_tx.send(WsServerFrame::Error {
+                                code: 500,
+                                message: e.to_string(),
+                                details: None,
+                            });
                             return;
                         }
                     }
                 }
                 if let Some(pipeline) = maybe_pipeline {
-                    match pipeline.edit_message(req.chat_id, MsgId(req.message_id.0), req.content.clone()) {
+                    match pipeline.edit_message(
+                        req.chat_id,
+                        MsgId(req.message_id.0),
+                        req.content.clone(),
+                    ) {
                         Ok(pts_update) => {
-                            self.index_ws_message(req.chat_id, req.message_id.0, user_id, pts_update.timestamp_ms, &req.content);
-                            self.broadcast_to_chat_and_members(req.chat_id, Some(user_id), WsServerFrame::PtsPush(pts_update));
-                            if let (Some(db), Some((orig_sender, before_raw))) = (&maybe_db, prev_content_snapshot) {
-                                let before_v: serde_json::Value = serde_json::from_str(&before_raw).unwrap_or(serde_json::Value::Null);
-                                let after_v = serde_json::to_value(&req.content).unwrap_or(serde_json::Value::Null);
+                            self.index_ws_message(
+                                req.chat_id,
+                                req.message_id.0,
+                                user_id,
+                                pts_update.timestamp_ms,
+                                &req.content,
+                            );
+                            self.broadcast_to_chat_and_members(
+                                req.chat_id,
+                                Some(user_id),
+                                WsServerFrame::PtsPush(pts_update),
+                            );
+                            if let (Some(db), Some((orig_sender, before_raw))) =
+                                (&maybe_db, prev_content_snapshot)
+                            {
+                                let before_v: serde_json::Value = serde_json::from_str(&before_raw)
+                                    .unwrap_or(serde_json::Value::Null);
+                                let after_v = serde_json::to_value(&req.content)
+                                    .unwrap_or(serde_json::Value::Null);
                                 crate::messaging::permissions::record_admin_log_event(
-                                    db, self, req.chat_id, user_id, "message_edited",
-                                    Some(orig_sender), Some(MsgId(req.message_id.0)),
-                                    Some(&before_v), Some(&after_v),
+                                    db,
+                                    self,
+                                    req.chat_id,
+                                    user_id,
+                                    "message_edited",
+                                    Some(orig_sender),
+                                    Some(MsgId(req.message_id.0)),
+                                    Some(&before_v),
+                                    Some(&after_v),
                                 );
                             }
                         }
                         Err(e) => {
-                            let _ = reply_tx.send(WsServerFrame::Error { code: 500, message: e.to_string(), details: None });
+                            let _ = reply_tx.send(WsServerFrame::Error {
+                                code: 500,
+                                message: e.to_string(),
+                                details: None,
+                            });
                         }
                     }
                 } else {
                     let pts = self.next_pts();
                     let now = Utc::now();
                     let message = MessageItem {
-                        id: req.message_id, chat_id: req.chat_id, peer_id: PeerId::User(user_id),
-                        to_peer: PeerId::Chat(req.chat_id), sender_id: user_id, topic_id: None,
-                        flags: MessageFlags { is_out: true, is_edited: true, ..Default::default() },
-                        date: now, edit_date: Some(now), content: req.content, reply_to: None,
-                        forward_info: None, reactions: Vec::new(), client_nonce: None,
+                        id: req.message_id,
+                        chat_id: req.chat_id,
+                        peer_id: PeerId::User(user_id),
+                        to_peer: PeerId::Chat(req.chat_id),
+                        sender_id: user_id,
+                        topic_id: None,
+                        flags: MessageFlags {
+                            is_out: true,
+                            is_edited: true,
+                            ..Default::default()
+                        },
+                        date: now,
+                        edit_date: Some(now),
+                        content: req.content,
+                        reply_to: None,
+                        forward_info: None,
+                        reactions: Vec::new(),
+                        client_nonce: None,
                         inline_keyboard: None,
                         reply_markup: None,
                         grouped_id: None,
@@ -1345,7 +1757,13 @@ impl GatewayHub {
                         expires_at_ms: None,
                         effect_id: None,
                     };
-                    let pts_update = PtsUpdate::new(req.chat_id, pts, 1, UpdateEvent::EditMessage(message), now.timestamp_millis());
+                    let pts_update = PtsUpdate::new(
+                        req.chat_id,
+                        pts,
+                        1,
+                        UpdateEvent::EditMessage(message),
+                        now.timestamp_millis(),
+                    );
                     self.broadcast_to_user(user_id, WsServerFrame::PtsPush(pts_update.clone()));
                     self.broadcast_to_chat(req.chat_id.0, WsServerFrame::PtsPush(pts_update));
                 }
@@ -1356,21 +1774,41 @@ impl GatewayHub {
                 let mut delete_snapshots: Vec<(UserId, MsgId, String)> = Vec::new();
                 if let Some(ref db) = maybe_db {
                     if let Err(code) = Self::is_member_in_db(db, req.chat_id, user_id) {
-                        let _ = reply_tx.send(WsServerFrame::Error { code, message: "Not authorized for chat".into(), details: None });
+                        let _ = reply_tx.send(WsServerFrame::Error {
+                            code,
+                            message: "Not authorized for chat".into(),
+                            details: None,
+                        });
                         return;
                     }
                     if !req.for_everyone {
-                        let msg_ids: Vec<MsgId> = req.message_ids.iter().map(|m| MsgId(m.0)).collect();
-                        if let Err(e) = db.hide_messages_for_user(user_id, req.chat_id, &msg_ids, Utc::now().timestamp_millis()) {
-                            let _ = reply_tx.send(WsServerFrame::Error { code: 500, message: e.to_string(), details: None });
+                        let msg_ids: Vec<MsgId> =
+                            req.message_ids.iter().map(|m| MsgId(m.0)).collect();
+                        if let Err(e) = db.hide_messages_for_user(
+                            user_id,
+                            req.chat_id,
+                            &msg_ids,
+                            Utc::now().timestamp_millis(),
+                        ) {
+                            let _ = reply_tx.send(WsServerFrame::Error {
+                                code: 500,
+                                message: e.to_string(),
+                                details: None,
+                            });
                             return;
                         }
-                        let tombstone = DeleteTombstone::new(PeerId::Chat(req.chat_id), req.message_ids, false);
-                        self.broadcast_to_user(user_id, WsServerFrame::Update(UpdateEvent::DeleteMessages(tombstone)));
+                        let tombstone =
+                            DeleteTombstone::new(PeerId::Chat(req.chat_id), req.message_ids, false);
+                        self.broadcast_to_user(
+                            user_id,
+                            WsServerFrame::Update(UpdateEvent::DeleteMessages(tombstone)),
+                        );
                         return;
                     }
                     let chat_opt = db.get_chat(req.chat_id).ok().flatten();
-                    let is_private_chat = chat_opt.as_ref().is_some_and(|c| matches!(c.chat_type, 0 | 4 | 5));
+                    let is_private_chat = chat_opt
+                        .as_ref()
+                        .is_some_and(|c| matches!(c.chat_type, 0 | 4 | 5));
                     let is_creator = chat_opt.as_ref().is_some_and(|c| c.creator_id == user_id);
                     let can_delete_others_for_everyone = is_private_chat
                         || is_creator
@@ -1380,7 +1818,12 @@ impl GatewayHub {
                     for mid in &req.message_ids {
                         if let Ok(Some(rec)) = db.get_message(req.chat_id, MsgId(mid.0)) {
                             if rec.sender_id != user_id && !can_delete_others_for_everyone {
-                                let _ = reply_tx.send(WsServerFrame::Error { code: 403, message: "Cannot delete another user's message for everyone".into(), details: None });
+                                let _ = reply_tx.send(WsServerFrame::Error {
+                                    code: 403,
+                                    message: "Cannot delete another user's message for everyone"
+                                        .into(),
+                                    details: None,
+                                });
                                 return;
                             }
                             delete_snapshots.push((rec.sender_id, MsgId(mid.0), rec.content_json));
@@ -1388,31 +1831,52 @@ impl GatewayHub {
                     }
                 }
                 if let Some(pipeline) = maybe_pipeline {
-                    let prev_pins = maybe_db.as_ref().and_then(|db| db.list_pinned_messages(req.chat_id).ok())
+                    let prev_pins = maybe_db
+                        .as_ref()
+                        .and_then(|db| db.list_pinned_messages(req.chat_id).ok())
                         .unwrap_or_default();
-                    let removed_pinned = prev_pins.iter().any(|pid| req.message_ids.iter().any(|mid| mid.0 == *pid));
+                    let removed_pinned = prev_pins
+                        .iter()
+                        .any(|pid| req.message_ids.iter().any(|mid| mid.0 == *pid));
                     let msg_ids: Vec<MsgId> = req.message_ids.iter().map(|m| MsgId(m.0)).collect();
                     match pipeline.delete_messages(req.chat_id, msg_ids, req.for_everyone) {
                         Ok(pts_update) => {
                             if let Some(ref indexer) = *self.search_indexer.read() {
                                 for mid in &req.message_ids {
-                                    indexer.delete_chat_message_nonblocking(req.chat_id.0.to_string(), mid.0.to_string());
+                                    indexer.delete_chat_message_nonblocking(
+                                        req.chat_id.0.to_string(),
+                                        mid.0.to_string(),
+                                    );
                                 }
                                 indexer.commit_nonblocking();
                             }
-                            self.broadcast_to_chat_and_members(req.chat_id, Some(user_id), WsServerFrame::PtsPush(pts_update));
+                            self.broadcast_to_chat_and_members(
+                                req.chat_id,
+                                Some(user_id),
+                                WsServerFrame::PtsPush(pts_update),
+                            );
                             if let Some(ref db) = maybe_db {
                                 for (orig_sender, mid, before_raw) in delete_snapshots {
-                                    let before_v: serde_json::Value = serde_json::from_str(&before_raw).unwrap_or(serde_json::Value::Null);
+                                    let before_v: serde_json::Value =
+                                        serde_json::from_str(&before_raw)
+                                            .unwrap_or(serde_json::Value::Null);
                                     crate::messaging::permissions::record_admin_log_event(
-                                        db, self, req.chat_id, user_id, "message_deleted",
-                                        Some(orig_sender), Some(mid), Some(&before_v), None,
+                                        db,
+                                        self,
+                                        req.chat_id,
+                                        user_id,
+                                        "message_deleted",
+                                        Some(orig_sender),
+                                        Some(mid),
+                                        Some(&before_v),
+                                        None,
                                     );
                                 }
                             }
                             if removed_pinned {
                                 if let Some(ref db) = maybe_db {
-                                    let pinned_ids = db.list_pinned_messages(req.chat_id).unwrap_or_default();
+                                    let pinned_ids =
+                                        db.list_pinned_messages(req.chat_id).unwrap_or_default();
                                     self.broadcast_to_chat_and_members(
                                         req.chat_id,
                                         None,
@@ -1425,13 +1889,27 @@ impl GatewayHub {
                             }
                         }
                         Err(e) => {
-                            let _ = reply_tx.send(WsServerFrame::Error { code: 500, message: e.to_string(), details: None });
+                            let _ = reply_tx.send(WsServerFrame::Error {
+                                code: 500,
+                                message: e.to_string(),
+                                details: None,
+                            });
                         }
                     }
                 } else {
                     let pts = self.next_pts();
-                    let tombstone = DeleteTombstone::new(PeerId::Chat(req.chat_id), req.message_ids, req.for_everyone);
-                    let pts_update = PtsUpdate::new(req.chat_id, pts, 1, UpdateEvent::DeleteMessages(tombstone), Utc::now().timestamp_millis());
+                    let tombstone = DeleteTombstone::new(
+                        PeerId::Chat(req.chat_id),
+                        req.message_ids,
+                        req.for_everyone,
+                    );
+                    let pts_update = PtsUpdate::new(
+                        req.chat_id,
+                        pts,
+                        1,
+                        UpdateEvent::DeleteMessages(tombstone),
+                        Utc::now().timestamp_millis(),
+                    );
                     self.broadcast_to_user(user_id, WsServerFrame::PtsPush(pts_update.clone()));
                     self.broadcast_to_chat(req.chat_id.0, WsServerFrame::PtsPush(pts_update));
                 }
@@ -1439,25 +1917,58 @@ impl GatewayHub {
             WsClientFrame::SendReaction(req) => {
                 if let Some(db) = self.db.read().clone() {
                     if let Err(code) = Self::is_member_in_db(&db, req.chat_id, user_id) {
-                        let _ = reply_tx.send(WsServerFrame::Error { code, message: "Not authorized for chat".into(), details: None });
+                        let _ = reply_tx.send(WsServerFrame::Error {
+                            code,
+                            message: "Not authorized for chat".into(),
+                            details: None,
+                        });
                         return;
                     }
                     let action = if req.add { "add" } else { "remove" };
-                    match db.toggle_reaction_atomic(req.chat_id, MsgId(req.message_id.0), user_id, &req.emoji, action) {
+                    match db.toggle_reaction_atomic(
+                        req.chat_id,
+                        MsgId(req.message_id.0),
+                        user_id,
+                        &req.emoji,
+                        action,
+                    ) {
                         Ok((pts, _details, counts)) => {
-                            let ev = ReactionEvent::new(req.chat_id, req.message_id, user_id, counts);
-                            let pts_update = PtsUpdate::new(req.chat_id, pts, 1, UpdateEvent::ReactionUpdated(ev), Utc::now().timestamp_millis());
-                            self.broadcast_to_chat_and_members(req.chat_id, Some(user_id), WsServerFrame::PtsPush(pts_update));
+                            let ev =
+                                ReactionEvent::new(req.chat_id, req.message_id, user_id, counts);
+                            let pts_update = PtsUpdate::new(
+                                req.chat_id,
+                                pts,
+                                1,
+                                UpdateEvent::ReactionUpdated(ev),
+                                Utc::now().timestamp_millis(),
+                            );
+                            self.broadcast_to_chat_and_members(
+                                req.chat_id,
+                                Some(user_id),
+                                WsServerFrame::PtsPush(pts_update),
+                            );
                         }
                         Err(e) => {
-                            let _ = reply_tx.send(WsServerFrame::Error { code: 400, message: e.to_string(), details: None });
+                            let _ = reply_tx.send(WsServerFrame::Error {
+                                code: 400,
+                                message: e.to_string(),
+                                details: None,
+                            });
                         }
                     }
                 } else {
                     let pts = self.next_pts();
-                    let rx_count = ReactionCount::new(req.emoji, if req.add { 1 } else { 0 }, req.add);
-                    let ev = ReactionEvent::new(req.chat_id, req.message_id, user_id, vec![rx_count]);
-                    let pts_update = PtsUpdate::new(req.chat_id, pts, 1, UpdateEvent::ReactionUpdated(ev), Utc::now().timestamp_millis());
+                    let rx_count =
+                        ReactionCount::new(req.emoji, if req.add { 1 } else { 0 }, req.add);
+                    let ev =
+                        ReactionEvent::new(req.chat_id, req.message_id, user_id, vec![rx_count]);
+                    let pts_update = PtsUpdate::new(
+                        req.chat_id,
+                        pts,
+                        1,
+                        UpdateEvent::ReactionUpdated(ev),
+                        Utc::now().timestamp_millis(),
+                    );
                     self.broadcast_to_user(user_id, WsServerFrame::PtsPush(pts_update.clone()));
                     self.broadcast_to_chat(req.chat_id.0, WsServerFrame::PtsPush(pts_update));
                 }
@@ -1465,34 +1976,64 @@ impl GatewayHub {
             WsClientFrame::ReadHistory(req) => {
                 if let Some(db) = self.db.read().clone() {
                     if let Err(code) = Self::is_member_in_db(&db, req.chat_id, user_id) {
-                        let _ = reply_tx.send(WsServerFrame::Error { code, message: "Not authorized for chat".into(), details: None });
+                        let _ = reply_tx.send(WsServerFrame::Error {
+                            code,
+                            message: "Not authorized for chat".into(),
+                            details: None,
+                        });
                         return;
                     }
                     match db.mark_chat_read_atomic(req.chat_id, user_id, MsgId(req.max_id.0), 0) {
                         Ok((inbox_max, _outbox_max, unread, pts, senders)) => {
                             let now_ms = Utc::now().timestamp_millis();
-                            let reader_ev = ReadHistoryEvent::new(req.chat_id, MessageId(inbox_max.0), false, unread);
-                            let pts_update = PtsUpdate::new(req.chat_id, pts, 1, UpdateEvent::ReadHistory(reader_ev), now_ms);
+                            let reader_ev = ReadHistoryEvent::new(
+                                req.chat_id,
+                                MessageId(inbox_max.0),
+                                false,
+                                unread,
+                            );
+                            let pts_update = PtsUpdate::new(
+                                req.chat_id,
+                                pts,
+                                1,
+                                UpdateEvent::ReadHistory(reader_ev),
+                                now_ms,
+                            );
                             self.broadcast_to_user(user_id, WsServerFrame::PtsPush(pts_update));
                             let outbox_update = PtsUpdate::new(
                                 req.chat_id,
                                 pts,
                                 0,
-                                UpdateEvent::ReadHistoryOut { max_id: MessageId(inbox_max.0) },
+                                UpdateEvent::ReadHistoryOut {
+                                    max_id: MessageId(inbox_max.0),
+                                },
                                 now_ms,
                             );
                             for sender in senders {
-                                self.broadcast_to_user(sender, WsServerFrame::PtsPush(outbox_update.clone()));
+                                self.broadcast_to_user(
+                                    sender,
+                                    WsServerFrame::PtsPush(outbox_update.clone()),
+                                );
                             }
                         }
                         Err(e) => {
-                            let _ = reply_tx.send(WsServerFrame::Error { code: 500, message: e.to_string(), details: None });
+                            let _ = reply_tx.send(WsServerFrame::Error {
+                                code: 500,
+                                message: e.to_string(),
+                                details: None,
+                            });
                         }
                     }
                 } else {
                     let pts = self.next_pts();
                     let ev = ReadHistoryEvent::new(req.chat_id, req.max_id, false, 0);
-                    let pts_update = PtsUpdate::new(req.chat_id, pts, 1, UpdateEvent::ReadHistory(ev), Utc::now().timestamp_millis());
+                    let pts_update = PtsUpdate::new(
+                        req.chat_id,
+                        pts,
+                        1,
+                        UpdateEvent::ReadHistory(ev),
+                        Utc::now().timestamp_millis(),
+                    );
                     self.broadcast_to_user(user_id, WsServerFrame::PtsPush(pts_update.clone()));
                     self.broadcast_to_chat(req.chat_id.0, WsServerFrame::PtsPush(pts_update));
                 }
@@ -1502,7 +2043,16 @@ impl GatewayHub {
                 let chat_id = event.chat_id;
                 let maybe_pipeline = self.pipeline.read().clone();
                 if let Some(ref db) = self.resolve_db(maybe_pipeline.as_ref()) {
-                    if Self::check_send_permitted_in_db(db, chat_id, user_id, None, &MessageContent::plain_text(""), false).is_err() {
+                    if Self::check_send_permitted_in_db(
+                        db,
+                        chat_id,
+                        user_id,
+                        None,
+                        &MessageContent::plain_text(""),
+                        false,
+                    )
+                    .is_err()
+                    {
                         return;
                     }
                 }
@@ -1522,8 +2072,15 @@ impl GatewayHub {
                 }
                 self.subscribe_chat(chat_id, user_id);
             }
-            WsClientFrame::UnsubscribeChat { chat_id } => { self.unsubscribe_chat(chat_id, user_id); }
-            WsClientFrame::VotePoll { chat_id, message_id: _, poll_id, option_ids } => {
+            WsClientFrame::UnsubscribeChat { chat_id } => {
+                self.unsubscribe_chat(chat_id, user_id);
+            }
+            WsClientFrame::VotePoll {
+                chat_id,
+                message_id: _,
+                poll_id,
+                option_ids,
+            } => {
                 if let Some(db) = self.db.read().clone() {
                     let Ok(poll_id_i64) = i64::try_from(poll_id) else {
                         let _ = reply_tx.send(WsServerFrame::Error {
@@ -1561,17 +2118,34 @@ impl GatewayHub {
                         return;
                     }
                     if let Err(code) = Self::is_member_in_db(&db, poll_cid, user_id) {
-                        let _ = reply_tx.send(WsServerFrame::Error { code, message: "Not authorized for chat".into(), details: None });
+                        let _ = reply_tx.send(WsServerFrame::Error {
+                            code,
+                            message: "Not authorized for chat".into(),
+                            details: None,
+                        });
                         return;
                     }
                     match db.vote_poll_atomic(poll_id_i64, user_id, &option_ids) {
                         Ok((cid, mid, pts, poll)) => {
-                            let ev = UpdateEvent::PollUpdated { chat_id: cid, message_id: MessageId(mid.0), poll };
-                            let pts_update = PtsUpdate::new(cid, pts, 1, ev, Utc::now().timestamp_millis());
-                            self.broadcast_to_chat_and_members(cid, Some(user_id), WsServerFrame::PtsPush(pts_update));
+                            let ev = UpdateEvent::PollUpdated {
+                                chat_id: cid,
+                                message_id: MessageId(mid.0),
+                                poll,
+                            };
+                            let pts_update =
+                                PtsUpdate::new(cid, pts, 1, ev, Utc::now().timestamp_millis());
+                            self.broadcast_to_chat_and_members(
+                                cid,
+                                Some(user_id),
+                                WsServerFrame::PtsPush(pts_update),
+                            );
                         }
                         Err(e) => {
-                            let _ = reply_tx.send(WsServerFrame::Error { code: 400, message: e.to_string(), details: None });
+                            let _ = reply_tx.send(WsServerFrame::Error {
+                                code: 400,
+                                message: e.to_string(),
+                                details: None,
+                            });
                         }
                     }
                 }
@@ -1607,7 +2181,8 @@ impl GatewayHub {
                                 if tuid != expected_peer {
                                     let _ = reply_tx.send(WsServerFrame::Error {
                                         code: 403,
-                                        message: "Target user is not a participant of this call".into(),
+                                        message: "Target user is not a participant of this call"
+                                            .into(),
                                         details: None,
                                     });
                                     return;
@@ -1638,7 +2213,10 @@ impl GatewayHub {
                                     });
                                     return;
                                 }
-                                Ok(crate::db::social_store::CallSignalOutcome::Conflict { message, .. }) => {
+                                Ok(crate::db::social_store::CallSignalOutcome::Conflict {
+                                    message,
+                                    ..
+                                }) => {
                                     let _ = reply_tx.send(WsServerFrame::Error {
                                         code: 409,
                                         message: message.into(),
@@ -1674,12 +2252,18 @@ impl GatewayHub {
                                         {
                                             let _ = reply_tx.send(WsServerFrame::Error {
                                                 code: 403,
-                                                message: "Cannot initiate a call with a blocked user".into(),
+                                                message:
+                                                    "Cannot initiate a call with a blocked user"
+                                                        .into(),
                                                 details: Some("user_is_blocked".into()),
                                             });
                                             return;
                                         }
-                                        if !d.get_user(peer_uid).ok().flatten().is_some_and(|u| u.is_bot)
+                                        if !d
+                                            .get_user(peer_uid)
+                                            .ok()
+                                            .flatten()
+                                            .is_some_and(|u| u.is_bot)
                                             && !crate::routes::privacy::evaluate_privacy_rule(
                                                 d,
                                                 peer_uid,
@@ -1699,15 +2283,21 @@ impl GatewayHub {
                                     _ => {
                                         let _ = reply_tx.send(WsServerFrame::Error {
                                             code: 400,
-                                            message: "Invalid target_user_id for call invite".into(),
+                                            message: "Invalid target_user_id for call invite"
+                                                .into(),
                                             details: None,
                                         });
                                         return;
                                     }
                                 }
-                            } else if let Some(sess) = sh.as_ref().and_then(|s| s.get_session(&call_id)) {
+                            } else if let Some(sess) =
+                                sh.as_ref().and_then(|s| s.get_session(&call_id))
+                            {
                                 match sess.peer_of(user_id) {
-                                    Ok(peer) if target_user_id.is_none() || target_user_id == Some(peer.0) => {
+                                    Ok(peer)
+                                        if target_user_id.is_none()
+                                            || target_user_id == Some(peer.0) =>
+                                    {
                                         Some(peer)
                                     }
                                     _ => {
@@ -1741,7 +2331,9 @@ impl GatewayHub {
                     target_user_id.filter(|&tuid| tuid != user_id.0).map(UserId)
                 } else if let Some(sess) = sh.as_ref().and_then(|s| s.get_session(&call_id)) {
                     match sess.peer_of(user_id) {
-                        Ok(peer) if target_user_id.is_none() || target_user_id == Some(peer.0) => Some(peer),
+                        Ok(peer) if target_user_id.is_none() || target_user_id == Some(peer.0) => {
+                            Some(peer)
+                        }
                         _ => {
                             let _ = reply_tx.send(WsServerFrame::Error {
                                 code: 403,
@@ -1771,10 +2363,20 @@ impl GatewayHub {
                             to_user,
                             is_video: false,
                         }),
-                        "ringing" => Some(SignalingFrame::Ringing { call_id: call_id.clone() }),
-                        "accept" => Some(SignalingFrame::Accept { call_id: call_id.clone() }),
-                        "offer" => sdp.map(|s| SignalingFrame::Offer { call_id: call_id.clone(), sdp: s }),
-                        "answer" => sdp.map(|s| SignalingFrame::Answer { call_id: call_id.clone(), sdp: s }),
+                        "ringing" => Some(SignalingFrame::Ringing {
+                            call_id: call_id.clone(),
+                        }),
+                        "accept" => Some(SignalingFrame::Accept {
+                            call_id: call_id.clone(),
+                        }),
+                        "offer" => sdp.map(|s| SignalingFrame::Offer {
+                            call_id: call_id.clone(),
+                            sdp: s,
+                        }),
+                        "answer" => sdp.map(|s| SignalingFrame::Answer {
+                            call_id: call_id.clone(),
+                            sdp: s,
+                        }),
                         "ice_candidate" => candidate.map(|c| SignalingFrame::IceCandidate {
                             call_id: call_id.clone(),
                             candidate: c,
@@ -1789,7 +2391,9 @@ impl GatewayHub {
                     };
                     if let Some(frame) = sig_frame {
                         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                            handle.spawn(async move { let _ = sh_arc.dispatch_frame(user_id, frame).await; });
+                            handle.spawn(async move {
+                                let _ = sh_arc.dispatch_frame(user_id, frame).await;
+                            });
                         }
                     }
                 }
@@ -1803,7 +2407,12 @@ impl GatewayHub {
                 }
             }
             WsClientFrame::AckUpdates { chat_id: _, pts } => {
-                let _ = reply_tx.send(WsServerFrame::Ack { correlation_id: 0, client_nonce: 0, message_id: 0, pts, });
+                let _ = reply_tx.send(WsServerFrame::Ack {
+                    correlation_id: 0,
+                    client_nonce: 0,
+                    message_id: 0,
+                    pts,
+                });
             }
             WsClientFrame::MiniAppWebMcpResult(resp) => {
                 if let Some(broker) = self.webmcp_broker.read().clone() {
@@ -1832,7 +2441,15 @@ pub async fn handle_ws_socket(
     heartbeat_interval_secs: u64,
     inactivity_timeout_secs: u64,
 ) {
-    handle_ws_socket_with_session(socket, user_id, None, hub, heartbeat_interval_secs, inactivity_timeout_secs).await
+    handle_ws_socket_with_session(
+        socket,
+        user_id,
+        None,
+        hub,
+        heartbeat_interval_secs,
+        inactivity_timeout_secs,
+    )
+    .await
 }
 
 /// Upgraded WebSocket connection handler bound to a specific session_id
@@ -1853,7 +2470,8 @@ pub async fn handle_ws_socket_with_session(
         hub_weak,
         heartbeat_interval_secs,
         inactivity_timeout_secs,
-    ).await
+    )
+    .await
 }
 
 struct WsTaskCleanup {
@@ -1866,8 +2484,12 @@ struct WsTaskCleanup {
 impl Drop for WsTaskCleanup {
     fn drop(&mut self) {
         self.forward_abort.abort();
-        if let Some(ref sig) = self.sig_abort { sig.abort(); }
-        if let Some(hub) = self.hub_weak.upgrade() { hub.unregister_ws_tasks(self.conn_id); }
+        if let Some(ref sig) = self.sig_abort {
+            sig.abort();
+        }
+        if let Some(hub) = self.hub_weak.upgrade() {
+            hub.unregister_ws_tasks(self.conn_id);
+        }
     }
 }
 
@@ -1886,10 +2508,16 @@ pub async fn handle_ws_socket_with_session_weak(
     use futures::{SinkExt, StreamExt};
     use std::time::Duration;
 
-    let Some(hub) = hub_weak.upgrade() else { return; };
-    if hub.is_shutdown() { return; }
+    let Some(hub) = hub_weak.upgrade() else {
+        return;
+    };
+    if hub.is_shutdown() {
+        return;
+    }
     let mut shutdown_rx = hub.subscribe_shutdown();
-    if *shutdown_rx.borrow_and_update() { return; }
+    if *shutdown_rx.borrow_and_update() {
+        return;
+    }
 
     let (mut ws_sender, mut ws_receiver) = socket.split();
     let (tx_raw, mut rx) = mpsc::channel::<WsServerFrame>(WS_CLIENT_OUTBOUND_QUEUE_CAP);
@@ -1906,7 +2534,9 @@ pub async fn handle_ws_socket_with_session_weak(
         let mut sig_shutdown_rx = hub.subscribe_shutdown();
         Some(tokio::spawn(async move {
             loop {
-                if *sig_shutdown_rx.borrow_and_update() { break; }
+                if *sig_shutdown_rx.borrow_and_update() {
+                    break;
+                }
                 tokio::select! {
                     _ = sig_shutdown_rx.changed() => { break; }
                     maybe_sf = sig_rx.recv() => {
@@ -1966,9 +2596,15 @@ pub async fn handle_ws_socket_with_session_weak(
         let mut close_tx = Some(close_tx);
         loop {
             if *forward_shutdown_rx.borrow_and_update() {
-                let _ = tokio::time::timeout(Duration::from_millis(150), ws_sender.send(Message::Close(None)),).await;
-                let _ = tokio::time::timeout(Duration::from_millis(50), ws_sender.close(),).await;
-                if let Some(tx_done) = close_tx.take() { let _ = tx_done.send(()); }
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(150),
+                    ws_sender.send(Message::Close(None)),
+                )
+                .await;
+                let _ = tokio::time::timeout(Duration::from_millis(50), ws_sender.close()).await;
+                if let Some(tx_done) = close_tx.take() {
+                    let _ = tx_done.send(());
+                }
                 break;
             }
             tokio::select! {
@@ -2000,7 +2636,9 @@ pub async fn handle_ws_socket_with_session_weak(
 
     let mut tracked_handles = vec![forward_task.abort_handle()];
     let sig_abort = sig_task.as_ref().map(|t| t.abort_handle());
-    if let Some(ref sa) = sig_abort { tracked_handles.push(sa.clone()); }
+    if let Some(ref sa) = sig_abort {
+        tracked_handles.push(sa.clone());
+    }
     let conn_id = hub.register_ws_tasks(tracked_handles);
     let cleanup_guard = WsTaskCleanup {
         hub_weak: hub_weak.clone(),
@@ -2084,7 +2722,9 @@ pub async fn handle_ws_socket_with_session_weak(
                 let _ = db.update_user_last_seen(user_id, Utc::now().timestamp_millis());
             }
             hub.broadcast_user_status(user_id, false);
-            if let Some(sh) = hub.signaling_hub() { sh.unregister_client(user_id); }
+            if let Some(sh) = hub.signaling_hub() {
+                sh.unregister_client(user_id);
+            }
         }
     }
 }

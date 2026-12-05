@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,9 +138,27 @@ impl SecretRedactor {
         text = redact_pem_blocks(&text, &mut report);
 
         // 3. Bearer / Basic auth headers
-        text = redact_auth_scheme(&text, "Bearer ", "[REDACTED:BEARER_TOKEN]", "bearer_token", &mut report);
-        text = redact_auth_scheme(&text, "bearer ", "[REDACTED:BEARER_TOKEN]", "bearer_token", &mut report);
-        text = redact_auth_scheme(&text, "Basic ", "[REDACTED:BASIC_AUTH]", "basic_auth", &mut report);
+        text = redact_auth_scheme(
+            &text,
+            "Bearer ",
+            "[REDACTED:BEARER_TOKEN]",
+            "bearer_token",
+            &mut report,
+        );
+        text = redact_auth_scheme(
+            &text,
+            "bearer ",
+            "[REDACTED:BEARER_TOKEN]",
+            "bearer_token",
+            &mut report,
+        );
+        text = redact_auth_scheme(
+            &text,
+            "Basic ",
+            "[REDACTED:BASIC_AUTH]",
+            "basic_auth",
+            &mut report,
+        );
 
         // 4. Prefixed secret tokens (`sk-`, `ghp_`, `xoxb-`, `AIza`, `AKIA`)
         text = redact_prefixed_tokens(&text, &mut report);
@@ -154,7 +172,10 @@ impl SecretRedactor {
         (text, report)
     }
 
-    pub fn redact_session(&self, session: &TrajectorySession) -> (TrajectorySession, RedactionReport) {
+    pub fn redact_session(
+        &self,
+        session: &TrajectorySession,
+    ) -> (TrajectorySession, RedactionReport) {
         let mut total = RedactionReport::default();
         let mut cloned = session.clone();
 
@@ -333,11 +354,7 @@ fn redact_jwt_tokens(input: &str, report: &mut RedactionReport) -> String {
             let p2 = parts.next().unwrap_or("");
             let p3 = parts.next().unwrap_or("");
             let extra = parts.next();
-            if tok.len() >= 24
-                && extra.is_none()
-                && p1.len() >= 4
-                && p2.len() >= 4
-                && p3.len() >= 4
+            if tok.len() >= 24 && extra.is_none() && p1.len() >= 4 && p2.len() >= 4 && p3.len() >= 4
             {
                 out.push_str("[REDACTED:JWT]");
                 report.record("jwt");
@@ -417,11 +434,12 @@ fn redact_key_value_secrets(input: &str, report: &mut RedactionReport) -> String
 
                 let after_key_raw = &modified[pos + key.len()..];
                 // Allow closing quote right after key in JSON (e.g. `"auth_token": "secret"`).
-                let quote_after_key = if after_key_raw.starts_with('"') || after_key_raw.starts_with('\'') {
-                    1
-                } else {
-                    0
-                };
+                let quote_after_key =
+                    if after_key_raw.starts_with('"') || after_key_raw.starts_with('\'') {
+                        1
+                    } else {
+                        0
+                    };
                 let after_key = &after_key_raw[quote_after_key..];
                 let trimmed = after_key.trim_start();
                 let Some(sep) = trimmed.chars().next() else {
@@ -462,10 +480,8 @@ fn redact_key_value_secrets(input: &str, report: &mut RedactionReport) -> String
                     .unwrap_or(0);
                 let candidate = &actual_rest[..val_len];
                 let candidate_lower = candidate.to_ascii_lowercase();
-                let is_benign_literal = matches!(
-                    candidate_lower.as_str(),
-                    "true" | "false" | "null" | "none"
-                );
+                let is_benign_literal =
+                    matches!(candidate_lower.as_str(), "true" | "false" | "null" | "none");
                 if val_len >= 4 && !is_benign_literal && !candidate.starts_with("[REDACTED") {
                     let end_idx = val_start + quote_prefix.len() + val_len;
                     let mut rebuilt = String::new();
@@ -535,8 +551,13 @@ impl TrajectoryCompressor {
             .iter()
             .map(|tc| tc.name.len() + tc.arguments.len() + 12)
             .sum();
-        let total_chars =
-            msg.content.chars().count() + msg.reasoning.as_deref().map(|r| r.chars().count()).unwrap_or(0) + tool_chars;
+        let total_chars = msg.content.chars().count()
+            + msg
+                .reasoning
+                .as_deref()
+                .map(|r| r.chars().count())
+                .unwrap_or(0)
+            + tool_chars;
         ((total_chars as f64) / 3.5).ceil().max(1.0) as usize
     }
 
@@ -546,11 +567,8 @@ impl TrajectoryCompressor {
     ) -> (TrajectorySession, CompressionStats) {
         let mut out = session.clone();
         let original_messages = out.messages.len();
-        let estimated_tokens_before: usize = out
-            .messages
-            .iter()
-            .map(Self::estimate_message_tokens)
-            .sum();
+        let estimated_tokens_before: usize =
+            out.messages.iter().map(Self::estimate_message_tokens).sum();
 
         let mut messages = out.messages;
 
@@ -577,7 +595,9 @@ impl TrajectoryCompressor {
 
         if config.max_tokens > 0 && current_tokens(&messages) > config.max_tokens {
             let head_keep = config.head_preserve_turns.min(messages.len());
-            let tail_keep = config.tail_preserve_turns.min(messages.len().saturating_sub(head_keep));
+            let tail_keep = config
+                .tail_preserve_turns
+                .min(messages.len().saturating_sub(head_keep));
 
             while current_tokens(&messages) > config.max_tokens
                 && messages.len() > head_keep + tail_keep
@@ -778,32 +798,6 @@ impl TrajectoryExporter {
         })
     }
 
-    pub fn export_batch(
-        sessions: &[TrajectorySession],
-        format: TrajectoryFormat,
-        redact: bool,
-        compression: Option<&TrajectoryCompressionConfig>,
-    ) -> Result<String, String> {
-        if format == TrajectoryFormat::OpenAiJsonl {
-            let mut lines = Vec::with_capacity(sessions.len());
-            for s in sessions {
-                let item = Self::export_session(s, format, redact, compression)?;
-                lines.push(item.payload);
-            }
-            return Ok(lines.join("\n"));
-        }
-
-        let mut items = Vec::with_capacity(sessions.len());
-        for s in sessions {
-            let item = Self::export_session(s, format, redact, compression)?;
-            let parsed: Value = serde_json::from_str(&item.payload)
-                .map_err(|e| format!("Re-parse exported payload failed: {e}"))?;
-            items.push(parsed);
-        }
-        serde_json::to_string_pretty(&items)
-            .map_err(|e| format!("Serialize trajectory batch failed: {e}"))
-    }
-
     fn format_sharegpt(session: &TrajectorySession) -> Result<String, String> {
         let mut conversations = Vec::new();
         if !session.system_prompt.trim().is_empty() {
@@ -922,7 +916,10 @@ impl TrajectoryExporter {
                         "content": msg.content,
                         "is_error": msg.is_error,
                     });
-                    if msgs.last().and_then(|v| v.get("role")).and_then(Value::as_str)
+                    if msgs
+                        .last()
+                        .and_then(|v| v.get("role"))
+                        .and_then(Value::as_str)
                         == Some("user")
                     {
                         if let Some(arr) = msgs

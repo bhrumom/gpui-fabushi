@@ -2,7 +2,6 @@
 //! Upstream: `Telegram/SourceFiles/info/common_groups/info_common_groups_inner_widget.h`
 //! Upstream: `Telegram/SourceFiles/info/common_groups/info_common_groups_inner_widget.cpp`
 
-
 use gpui::*;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,7 +74,9 @@ impl InfoCommonGroupsInnerWidgetCommonGroups {
             let q = self.search_query.trim().to_lowercase();
             self.groups
                 .iter()
-                .filter(|g| g.title.to_lowercase().contains(&q) || g.username.to_lowercase().contains(&q))
+                .filter(|g| {
+                    g.title.to_lowercase().contains(&q) || g.username.to_lowercase().contains(&q)
+                })
                 .collect()
         }
     }

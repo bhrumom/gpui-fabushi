@@ -1,12 +1,12 @@
 //! Pure-Rust procedural coast backdrop scenes: beach, chase, explosion, palms & entrypoint.
 
 use super::backdrop_coast_a::{
-    coast_helicopter, coast_layout, coast_sky, coast_skyline, coast_speedboat, coast_sun,
-    coast_yacht, flame, headlights, palm, CoastLayout, PalmBase,
+    CoastLayout, PalmBase, coast_helicopter, coast_layout, coast_sky, coast_skyline,
+    coast_speedboat, coast_sun, coast_yacht, flame, headlights, palm,
 };
 use super::backdrop_core::{
-    cell, clamp01, disc, hash, js_round, line, sprite, wrap, ChatBackdropCells, ChatBackdropFrame,
-    COAST_CAR, FLAMES, FLAMINGO, POLICE_CAR, ROAD_HEIGHT,
+    COAST_CAR, ChatBackdropCells, ChatBackdropFrame, FLAMES, FLAMINGO, POLICE_CAR, ROAD_HEIGHT,
+    cell, clamp01, disc, hash, js_round, line, sprite, wrap,
 };
 
 fn coast_beach<C: ChatBackdropCells + ?Sized>(

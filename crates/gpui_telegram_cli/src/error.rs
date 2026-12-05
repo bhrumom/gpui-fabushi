@@ -1,5 +1,5 @@
 use crate::envelope::{err_envelope, now_timestamp};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 #[derive(Debug, thiserror::Error)]
 pub enum CliError {
@@ -16,7 +16,12 @@ pub enum CliError {
     Unauthorized(String),
 
     #[error("Approval required for '{action}' (gate_id={gate_id}): {message}")]
-    ApprovalRequired { action: String, gate_id: String, expires_at_ms: u64, message: String, },
+    ApprovalRequired {
+        action: String,
+        gate_id: String,
+        expires_at_ms: u64,
+        message: String,
+    },
 
     #[error("Action denied or forbidden: {0}")]
     Forbidden(String),
@@ -34,7 +39,11 @@ pub enum CliError {
     CheckError(String),
 
     #[error("{code}: {message}")]
-    OrcaError { code: String, message: String, exit_code: i32, },
+    OrcaError {
+        code: String,
+        message: String,
+        exit_code: i32,
+    },
 }
 
 impl CliError {
@@ -94,16 +103,27 @@ impl CliError {
             Self::ServerError { status, body } => {
                 let code = body
                     .get("error")
-                    .and_then(|v| v.get("code")).and_then(|v| v.as_str())
-                    .or_else(|| { body.get("error_detail").and_then(|v| v.get("code")).and_then(|v| v.as_str()) })
+                    .and_then(|v| v.get("code"))
+                    .and_then(|v| v.as_str())
+                    .or_else(|| {
+                        body.get("error_detail")
+                            .and_then(|v| v.get("code"))
+                            .and_then(|v| v.as_str())
+                    })
                     .or_else(|| body.get("error").and_then(|v| v.as_str()))
                     .or_else(|| body.get("code").and_then(|v| v.as_str()))
                     .unwrap_or("server_error");
                 let message = body
                     .get("error")
-                    .and_then(|v| v.get("message")).and_then(|v| v.as_str())
-                    .or_else(|| { body.get("error_detail").and_then(|v| v.get("message")).and_then(|v| v.as_str()) })
-                    .or_else(|| body.get("message").and_then(|v| v.as_str())).map(String::from)
+                    .and_then(|v| v.get("message"))
+                    .and_then(|v| v.as_str())
+                    .or_else(|| {
+                        body.get("error_detail")
+                            .and_then(|v| v.get("message"))
+                            .and_then(|v| v.as_str())
+                    })
+                    .or_else(|| body.get("message").and_then(|v| v.as_str()))
+                    .map(String::from)
                     .unwrap_or_else(|| format!("Server returned status {status}"));
                 json!({
                     "success": false,

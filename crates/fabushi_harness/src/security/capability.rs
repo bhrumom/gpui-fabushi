@@ -168,7 +168,9 @@ impl CapabilityToken {
 
         // 3. Admin privilege: strictly monotonic (`false` can never become `true`).
         let child_caller_is_admin = self.caller_is_admin
-            && req.requested_caller_is_admin.unwrap_or(self.caller_is_admin);
+            && req
+                .requested_caller_is_admin
+                .unwrap_or(self.caller_is_admin);
 
         // 4. Allowed chat IDs: inherit or narrow via intersection; never widen.
         let child_chat_ids = match (&self.allowed_chat_ids, &req.requested_chat_ids) {
@@ -227,10 +229,10 @@ fn normalize_lexical_path(path: &Path) -> PathBuf {
 }
 
 fn is_path_within_root(parent_root: &Path, candidate: &Path) -> bool {
-    let canon_parent = std::fs::canonicalize(parent_root)
-        .unwrap_or_else(|_| normalize_lexical_path(parent_root));
-    let canon_candidate = std::fs::canonicalize(candidate)
-        .unwrap_or_else(|_| normalize_lexical_path(candidate));
+    let canon_parent =
+        std::fs::canonicalize(parent_root).unwrap_or_else(|_| normalize_lexical_path(parent_root));
+    let canon_candidate =
+        std::fs::canonicalize(candidate).unwrap_or_else(|_| normalize_lexical_path(candidate));
     canon_candidate.starts_with(&canon_parent)
 }
 
@@ -270,7 +272,10 @@ mod tests {
         assert!(child.is_chat_allowed(100));
         assert!(!child.is_chat_allowed(200));
         assert!(!child.is_chat_allowed(999));
-        assert_eq!(child.workspace_root(), Path::new("/workspace/project/crates/app"));
+        assert_eq!(
+            child.workspace_root(),
+            Path::new("/workspace/project/crates/app")
+        );
         assert_eq!(child.parent_token_id(), Some(root.token_id()));
 
         // Grandchild decrements depth again and stops at zero.
@@ -282,25 +287,24 @@ mod tests {
             .expect("grandchild");
         assert_eq!(grand.max_depth(), 0);
         assert_eq!(
-            grand.derive_child(&SubagentCapabilityRequest::default()).unwrap_err(),
+            grand
+                .derive_child(&SubagentCapabilityRequest::default())
+                .unwrap_err(),
             CapabilityError::DepthExhausted
         );
     }
 
     #[test]
     fn workspace_escape_is_rejected() {
-        let root = CapabilityToken::new_root(
-            ["read"],
-            2,
-            true,
-            None,
-            "/workspace/project",
-        );
+        let root = CapabilityToken::new_root(["read"], 2, true, None, "/workspace/project");
         let escape = root.derive_child(&SubagentCapabilityRequest {
             requested_workspace_root: Some(PathBuf::from("../../etc")),
             ..Default::default()
         });
-        assert!(matches!(escape, Err(CapabilityError::WorkspaceEscalation { .. })));
+        assert!(matches!(
+            escape,
+            Err(CapabilityError::WorkspaceEscalation { .. })
+        ));
     }
 
     #[test]
@@ -327,7 +331,8 @@ mod tests {
         assert!(child_b.is_cancelled());
         assert!(grandchild_b.is_cancelled());
         assert_eq!(
-            root.derive_child(&SubagentCapabilityRequest::default()).unwrap_err(),
+            root.derive_child(&SubagentCapabilityRequest::default())
+                .unwrap_err(),
             CapabilityError::ParentCancelled
         );
     }

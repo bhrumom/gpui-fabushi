@@ -338,7 +338,11 @@ pub fn render_activity_capsule<V: 'static>(
 
     let is_dark = palette.mode.is_dark();
     let is_zh = lang_id.starts_with("zh");
-    let bg = if is_dark { rgb(0x1C1D22) } else { rgb(0xF3F4F6) };
+    let bg = if is_dark {
+        rgb(0x1C1D22)
+    } else {
+        rgb(0xF3F4F6)
+    };
     let border = TdesktopThemePalette::rgba_with_alpha(palette.border_fg, 0.55);
     let accent = rgb(palette.accent);
     let danger = rgb(if is_dark { 0xF87171 } else { 0xDC2626 });
@@ -392,17 +396,13 @@ pub fn render_activity_capsule<V: 'static>(
                         .items_center()
                         .gap(px(8.0))
                         .min_w(px(0.0))
-                        .child(
-                            div()
-                                .w(px(7.0))
-                                .h(px(7.0))
-                                .rounded_full()
-                                .bg(if state.is_stopping() {
-                                    rgb(0xF59E0B)
-                                } else {
-                                    accent
-                                }),
-                        )
+                        .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(
+                            if state.is_stopping() {
+                                rgb(0xF59E0B)
+                            } else {
+                                accent
+                            },
+                        ))
                         .child(
                             div()
                                 .text_size(px(12.0))
@@ -445,7 +445,11 @@ pub fn render_activity_capsule<V: 'static>(
                                     ))
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        on_bg_act(this, ActivityCapsuleAction::BackgroundDetach, cx);
+                                        on_bg_act(
+                                            this,
+                                            ActivityCapsuleAction::BackgroundDetach,
+                                            cx,
+                                        );
                                     }))
                                     .text_size(px(10.5))
                                     .font_weight(FontWeight::MEDIUM)
@@ -492,16 +496,16 @@ pub fn render_activity_capsule<V: 'static>(
     capsule.into_any_element()
 }
 
-fn render_code_mode_summary(
-    flattened: &FlattenedExecute,
-    palette: &TdesktopThemePalette,
-) -> Div {
+fn render_code_mode_summary(flattened: &FlattenedExecute, palette: &TdesktopThemePalette) -> Div {
     let muted = rgb(palette.text_secondary);
     let text_primary = rgb(palette.text_primary);
     let border = TdesktopThemePalette::rgba_with_alpha(palette.border_fg, 0.35);
 
     match flattened {
-        FlattenedExecute::Flattened { rows, runtime_error } => {
+        FlattenedExecute::Flattened {
+            rows,
+            runtime_error,
+        } => {
             let mut list = div()
                 .w_full()
                 .pt(px(4.0))

@@ -1,10 +1,10 @@
 use axum::{
-    body::{to_bytes, Body},
-    http::{header, Method, Request, StatusCode},
     Router,
+    body::{Body, to_bytes},
+    http::{Method, Request, StatusCode, header},
 };
-use gpui_telegram_server::{build_router_with_state, server::AppState, ServerConfig};
-use serde_json::{json, Value};
+use gpui_telegram_server::{ServerConfig, build_router_with_state, server::AppState};
+use serde_json::{Value, json};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -27,7 +27,11 @@ impl Drop for TempDirGuard {
 
 fn open_durable(dir: &TempDirGuard) -> (Arc<AppState>, Router) {
     let cfg = ServerConfig {
-        database_url: dir.0.join("hermes_server.db").to_string_lossy().into_owned(),
+        database_url: dir
+            .0
+            .join("hermes_server.db")
+            .to_string_lossy()
+            .into_owned(),
         media_storage_path: dir.0.join("cas").to_string_lossy().into_owned(),
         ..Default::default()
     };
@@ -203,10 +207,12 @@ async fn test_custom_ai_bot_creation_single_reply_slash_commands_and_call_invite
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert!(!bot_soul["persona_name"]
-        .as_str()
-        .unwrap_or("")
-        .contains("大乘 AI 助手"));
+    assert!(
+        !bot_soul["persona_name"]
+            .as_str()
+            .unwrap_or("")
+            .contains("大乘 AI 助手")
+    );
 
     // 2. Sending "你好" triggers single authoritative bot reply (welcome + "你好" + 1 reply = 3 msgs)
     let (st, _) = api(
@@ -241,7 +247,12 @@ async fn test_custom_ai_bot_creation_single_reply_slash_commands_and_call_invite
     assert_eq!(reply["sender_id"], bot_uid);
     assert_eq!(reply["sender_name"], "Kestrel Quant");
     assert!(!reply["text"].as_str().unwrap_or("").is_empty());
-    assert!(!reply["text"].as_str().unwrap_or("").contains("大乘 AI 助手"));
+    assert!(
+        !reply["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("大乘 AI 助手")
+    );
 
     // Follow-up message with voice hint triggers inline Talk Mode keyboard & preserves history
     let (st, _) = api(
@@ -345,10 +356,12 @@ async fn test_custom_ai_bot_creation_single_reply_slash_commands_and_call_invite
     assert_eq!(call_by_uid["mode"], "ai_talk");
     assert_eq!(call_by_uid["is_bot"], true);
     assert_eq!(call_by_uid["state"], "active");
-    assert!(!call_by_uid["talk_session_id"]
-        .as_str()
-        .unwrap_or("")
-        .is_empty());
+    assert!(
+        !call_by_uid["talk_session_id"]
+            .as_str()
+            .unwrap_or("")
+            .is_empty()
+    );
 
     let (st, call_by_chat_id) = api(
         &app,
@@ -392,7 +405,14 @@ async fn test_hermes_gateway_http_routes_openai_compat_and_acp_rpc() {
     assert!(status_json["toolsets_count"].as_u64().unwrap() >= 28);
     assert!(status_json["tools_count"].as_u64().unwrap() >= 40);
 
-    let (st, cmds_json) = api(&app, Method::GET, "/api/v1/hermes/commands", Some(&tok), None).await;
+    let (st, cmds_json) = api(
+        &app,
+        Method::GET,
+        "/api/v1/hermes/commands",
+        Some(&tok),
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     assert!(cmds_json["commands"].as_array().unwrap().len() >= 50);
 
@@ -532,14 +552,18 @@ async fn test_hermes_gateway_http_routes_openai_compat_and_acp_rpc() {
         Method::POST,
         "/api/v1/hermes/memory/action",
         Some(&tok),
-        Some(json!({ "action": "add", "scope": "memory", "content": "Zero stale target artifacts" })),
+        Some(
+            json!({ "action": "add", "scope": "memory", "content": "Zero stale target artifacts" }),
+        ),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert!(mem_after["memory_markdown"]
-        .as_str()
-        .unwrap()
-        .contains("Zero stale target artifacts"));
+    assert!(
+        mem_after["memory_markdown"]
+            .as_str()
+            .unwrap()
+            .contains("Zero stale target artifacts")
+    );
 
     let (st, soul_put) = api(
         &app,
@@ -629,7 +653,14 @@ async fn test_hermes_gateway_http_routes_openai_compat_and_acp_rpc() {
     assert_eq!(st, StatusCode::OK);
 
     // Toolsets + Approvals + Cron + Heartbeat + Kanban + Providers + Usage + Rollback + Terminal + Talk
-    let (st, ts) = api(&app, Method::GET, "/api/v1/hermes/toolsets", Some(&tok), None).await;
+    let (st, ts) = api(
+        &app,
+        Method::GET,
+        "/api/v1/hermes/toolsets",
+        Some(&tok),
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     assert!(ts["toolsets"].as_array().unwrap().len() >= 28);
     // Non-admin user cannot mutate global toolsets without admin privileges (C2-02)
@@ -648,8 +679,11 @@ async fn test_hermes_gateway_http_routes_openai_compat_and_acp_rpc() {
         .db
         .pool()
         .with_writer(|conn| {
-            conn.execute("UPDATE users SET is_support = 1 WHERE user_id = ?1", [uid_i64])
-                .map_err(|e| gpui_telegram_core::error::TelegramError::Database(e.to_string()))?;
+            conn.execute(
+                "UPDATE users SET is_support = 1 WHERE user_id = ?1",
+                [uid_i64],
+            )
+            .map_err(|e| gpui_telegram_core::error::TelegramError::Database(e.to_string()))?;
             Ok(())
         })
         .unwrap();
@@ -676,7 +710,14 @@ async fn test_hermes_gateway_http_routes_openai_compat_and_acp_rpc() {
             },
         )
         .unwrap();
-    let (st, aprs) = api(&app, Method::GET, "/api/v1/hermes/approvals", Some(&tok), None).await;
+    let (st, aprs) = api(
+        &app,
+        Method::GET,
+        "/api/v1/hermes/approvals",
+        Some(&tok),
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     assert!(!aprs["approvals"].as_array().unwrap().is_empty());
     let (st, dec) = api(
@@ -775,7 +816,14 @@ async fn test_hermes_gateway_http_routes_openai_compat_and_acp_rpc() {
     .await;
     assert_eq!(st, StatusCode::OK);
 
-    let (st, _) = api(&app, Method::GET, "/api/v1/hermes/providers", Some(&tok), None).await;
+    let (st, _) = api(
+        &app,
+        Method::GET,
+        "/api/v1/hermes/providers",
+        Some(&tok),
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     let (st, _) = api(&app, Method::GET, "/api/v1/hermes/usage", Some(&tok), None).await;
     assert_eq!(st, StatusCode::OK);
@@ -827,10 +875,12 @@ async fn test_hermes_gateway_http_routes_openai_compat_and_acp_rpc() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(oai["object"], "chat.completion");
-    assert!(!oai["choices"][0]["message"]["content"]
-        .as_str()
-        .unwrap_or("")
-        .is_empty());
+    assert!(
+        !oai["choices"][0]["message"]["content"]
+            .as_str()
+            .unwrap_or("")
+            .is_empty()
+    );
 
     let (st, oai_sse) = api_raw(
         &app,
@@ -916,12 +966,28 @@ async fn test_numeric_named_bot_reply_uses_display_name_without_debug_banner() {
         .filter_map(|m| m["text"].as_str())
         .skip(1) // skip initial welcome message
         .collect();
-    assert_eq!(bot_replies.len(), 3, "expected 3 bot replies, got {bot_replies:?}");
+    assert_eq!(
+        bot_replies.len(),
+        3,
+        "expected 3 bot replies, got {bot_replies:?}"
+    );
     for reply in bot_replies {
-        assert!(!reply.contains(&bot_uid_str), "reply leaked numeric user id: {reply}");
-        assert!(!reply.contains("You are 1 (@1_bot)"), "reply leaked English system prompt: {reply}");
-        assert!(!reply.contains("Received:"), "reply leaked debug echo: {reply}");
-        assert!(!reply.contains("Configure an upstream API key"), "reply leaked API key tip: {reply}");
+        assert!(
+            !reply.contains(&bot_uid_str),
+            "reply leaked numeric user id: {reply}"
+        );
+        assert!(
+            !reply.contains("You are 1 (@1_bot)"),
+            "reply leaked English system prompt: {reply}"
+        );
+        assert!(
+            !reply.contains("Received:"),
+            "reply leaked debug echo: {reply}"
+        );
+        assert!(
+            !reply.contains("Configure an upstream API key"),
+            "reply leaked API key tip: {reply}"
+        );
     }
 }
 
@@ -1016,9 +1082,18 @@ async fn test_webmcp_call_tool_failure_surfaces_registered_tools_and_webview_ope
     .await;
     assert!(!unreg_headless.success);
     let err1 = unreg_headless.error.as_deref().unwrap_or("");
-    assert!(err1.contains("未注册的 WebMCP 工具: fabushi_send_dharma"), "got {err1}");
-    assert!(err1.contains("全球法布施"), "missing app title in error: {err1}");
-    assert!(err1.contains("get_state"), "missing headless tools in error: {err1}");
+    assert!(
+        err1.contains("未注册的 WebMCP 工具: fabushi_send_dharma"),
+        "got {err1}"
+    );
+    assert!(
+        err1.contains("全球法布施"),
+        "missing app title in error: {err1}"
+    );
+    assert!(
+        err1.contains("get_state"),
+        "missing headless tools in error: {err1}"
+    );
 
     // Case 2: Live WS client returning !ok with registered_tools + boot_error
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -1083,8 +1158,14 @@ async fn test_webmcp_call_tool_failure_surfaces_registered_tools_and_webview_ope
     .await;
     assert!(!live_err_with_tools.success);
     let err2 = live_err_with_tools.error.as_deref().unwrap_or("");
-    assert!(err2.contains("当前已注册工具: [get_state, page_inspect]"), "got {err2}");
-    assert!(err2.contains("HTTP 404 (/api/v1/fabushi-miniapp/app.wasm)"), "got {err2}");
+    assert!(
+        err2.contains("当前已注册工具: [get_state, page_inspect]"),
+        "got {err2}"
+    );
+    assert!(
+        err2.contains("HTTP 404 (/api/v1/fabushi-miniapp/app.wasm)"),
+        "got {err2}"
+    );
 
     // Case 3: Live WS client returning !ok with empty tools -> Mini App open/refresh guidance
     let live_err_empty_tools = HermesToolExecutor::execute(
@@ -1095,7 +1176,10 @@ async fn test_webmcp_call_tool_failure_surfaces_registered_tools_and_webview_ope
     .await;
     assert!(!live_err_empty_tools.success);
     let err3 = live_err_empty_tools.error.as_deref().unwrap_or("");
-    assert!(err3.contains("请先在桌面端打开或刷新「全球法布施」小程序窗口后重试"), "got {err3}");
+    assert!(
+        err3.contains("请先在桌面端打开或刷新「全球法布施」小程序窗口后重试"),
+        "got {err3}"
+    );
 
     let _ = responder.await;
 }
@@ -1112,7 +1196,14 @@ async fn test_hermes_usage_endpoint_real_billing_user_isolation_and_date_windows
     let (bob_id, bob_tok) = reg(&app, "bob_bill").await;
 
     // 1. Fresh user starts at exact zero with empty by_provider (zero fake data).
-    let (st, bob_empty) = api(&app, Method::GET, "/api/v1/hermes/usage?days=7", Some(&bob_tok), None).await;
+    let (st, bob_empty) = api(
+        &app,
+        Method::GET,
+        "/api/v1/hermes/usage?days=7",
+        Some(&bob_tok),
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(bob_empty["total_tokens"], 0);
     assert_eq!(bob_empty["estimated_cost_usd"], 0.0);
@@ -1174,7 +1265,14 @@ async fn test_hermes_usage_endpoint_real_billing_user_isolation_and_date_windows
         .unwrap();
 
     // 3. Bob querying ?days=7 sees ONLY Bob's 7-day Claude event (isolated from Alice & >7d event).
-    let (st, bob_7d) = api(&app, Method::GET, "/api/v1/hermes/usage?days=7", Some(&bob_tok), None).await;
+    let (st, bob_7d) = api(
+        &app,
+        Method::GET,
+        "/api/v1/hermes/usage?days=7",
+        Some(&bob_tok),
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(bob_7d["prompt_tokens"], 10_000);
     assert_eq!(bob_7d["completion_tokens"], 2_000);
@@ -1192,7 +1290,14 @@ async fn test_hermes_usage_endpoint_real_billing_user_isolation_and_date_windows
     assert_eq!(daily_costs[0].as_f64().unwrap(), 0.0);
 
     // 4. Bob querying ?days=30 sees both Bob's Claude and OpenAI events, still isolated from Alice.
-    let (st, bob_30d) = api(&app, Method::GET, "/api/v1/hermes/usage?days=30", Some(&bob_tok), None).await;
+    let (st, bob_30d) = api(
+        &app,
+        Method::GET,
+        "/api/v1/hermes/usage?days=30",
+        Some(&bob_tok),
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(bob_30d["total_tokens"], 37_000);
     let cost_30d = bob_30d["estimated_cost_usd"].as_f64().unwrap();

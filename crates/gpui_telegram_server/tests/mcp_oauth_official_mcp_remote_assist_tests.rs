@@ -1,10 +1,10 @@
 use axum::{
-    body::{to_bytes, Body},
-    http::{header, Method, Request, StatusCode},
     Router,
+    body::{Body, to_bytes},
+    http::{Method, Request, StatusCode, header},
 };
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use gpui_telegram_proto::computer_contracts::{
     ComputerNodeDto, ComputerRunPolicy, RegisterLocalComputerRequest, RemoteComputerCommandResult,
 };
@@ -13,7 +13,7 @@ use gpui_telegram_server::{
     build_router_with_state, config::ServerConfig, db::ServerDatabase, server::AppState,
 };
 use gpui_telegram_webrtc::signaling::SignalingFrame;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -126,22 +126,32 @@ impl TestServerHarness {
                 Method::POST,
                 "/api/v1/computers/local/register",
                 Some(user_token),
-                Some(serde_json::to_value(RegisterLocalComputerRequest {
-                    device_id: device_id.to_string(),
-                    display_name: display_name.to_string(),
-                    ip_address: "100.64.0.10".to_string(),
-                    os_name: "macOS 15".to_string(),
-                    resolution: "2560x1440".to_string(),
-                }).unwrap()),
+                Some(
+                    serde_json::to_value(RegisterLocalComputerRequest {
+                        device_id: device_id.to_string(),
+                        display_name: display_name.to_string(),
+                        ip_address: "100.64.0.10".to_string(),
+                        os_name: "macOS 15".to_string(),
+                        resolution: "2560x1440".to_string(),
+                    })
+                    .unwrap(),
+                ),
             )
             .await;
-        assert!(st.is_success(), "register_local_node failed: {st} {node_val}");
-        let node: ComputerNodeDto = serde_json::from_value(node_val).expect("parse ComputerNodeDto");
+        assert!(
+            st.is_success(),
+            "register_local_node failed: {st} {node_val}"
+        );
+        let node: ComputerNodeDto =
+            serde_json::from_value(node_val).expect("parse ComputerNodeDto");
 
         let (pst, _, pval) = self
             .json_req(
                 Method::PATCH,
-                &format!("/api/v1/computers/{}/policy", urlencoding_component(&node.node_id)),
+                &format!(
+                    "/api/v1/computers/{}/policy",
+                    urlencoding_component(&node.node_id)
+                ),
                 Some(user_token),
                 Some(json!({ "run_policy": policy })),
             )
@@ -219,11 +229,18 @@ async fn run_full_oauth_pkce_flow(
         urlencoding_component(resource),
     );
     let (auth_st, auth_hdrs, auth_bytes) = h
-        .req(Request::builder().method(Method::GET).uri(&auth_url).body(Body::empty()).unwrap())
+        .req(
+            Request::builder()
+                .method(Method::GET)
+                .uri(&auth_url)
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await;
     assert_eq!(auth_st, StatusCode::OK);
     let html_login = String::from_utf8_lossy(&auth_bytes);
-    let oauth_cookie = extract_cookie_pair(&auth_hdrs, "fbmcp_oauth_sess").expect("fbmcp_oauth_sess");
+    let oauth_cookie =
+        extract_cookie_pair(&auth_hdrs, "fbmcp_oauth_sess").expect("fbmcp_oauth_sess");
     let tx_id = extract_hidden_input(&html_login, "tx_id").expect("tx_id");
     let csrf_login = extract_hidden_input(&html_login, "csrf_token").expect("csrf_token");
 
@@ -272,7 +289,11 @@ async fn run_full_oauth_pkce_flow(
                 .unwrap(),
         )
         .await;
-    assert_eq!(app_st, StatusCode::FOUND, "expected 302 redirect from approve");
+    assert_eq!(
+        app_st,
+        StatusCode::FOUND,
+        "expected 302 redirect from approve"
+    );
     let loc = app_hdrs.get(header::LOCATION).unwrap().to_str().unwrap();
     let parsed_loc = Url::parse(loc).expect("parse redirect location");
     let qparams: HashMap<String, String> = parsed_loc.query_pairs().into_owned().collect();
@@ -304,7 +325,13 @@ async fn run_full_oauth_pkce_flow(
     assert!(access_token.starts_with("fbmcp_at_"));
     assert!(refresh_token.starts_with("fbmcp_rt_"));
 
-    (access_token, refresh_token, client_id, verifier.to_string(), code)
+    (
+        access_token,
+        refresh_token,
+        client_id,
+        verifier.to_string(),
+        code,
+    )
 }
 
 #[tokio::test]
@@ -331,7 +358,9 @@ async fn mcp_oauth_discovery_and_401_rfc9728_challenge() {
         .to_str()
         .unwrap();
     assert!(
-        www.contains(r#"resource_metadata="https://mcp.ombhrum.com/.well-known/oauth-protected-resource""#),
+        www.contains(
+            r#"resource_metadata="https://mcp.ombhrum.com/.well-known/oauth-protected-resource""#
+        ),
         "unexpected WWW-Authenticate: {www}"
     );
     for required in [
@@ -350,7 +379,10 @@ async fn mcp_oauth_discovery_and_401_rfc9728_challenge() {
         "miniapp:control",
         "tasks:manage",
     ] {
-        assert!(www.contains(required), "missing default scope `{required}` in www={www}");
+        assert!(
+            www.contains(required),
+            "missing default scope `{required}` in www={www}"
+        );
     }
 
     // 2. RFC 9728 Protected Resource Metadata (both root and /mcp suffix)
@@ -391,7 +423,10 @@ async fn mcp_oauth_discovery_and_401_rfc9728_challenge() {
             "miniapp:control",
             "tasks:manage",
         ] {
-            assert!(scopes.iter().any(|v| v.as_str() == Some(required)), "missing scope {required}");
+            assert!(
+                scopes.iter().any(|v| v.as_str() == Some(required)),
+                "missing scope {required}"
+            );
         }
     }
 
@@ -401,19 +436,22 @@ async fn mcp_oauth_discovery_and_401_rfc9728_challenge() {
         "/.well-known/openid-configuration",
     ] {
         let (st_as, _, meta) = h
-            .json_req_headers(
-                Method::GET,
-                path,
-                None,
-                &[("host", "127.0.0.1:8443")],
-                None,
-            )
+            .json_req_headers(Method::GET, path, None, &[("host", "127.0.0.1:8443")], None)
             .await;
         assert_eq!(st_as, StatusCode::OK);
-        assert_eq!(meta["authorization_endpoint"], "http://127.0.0.1:8443/oauth/authorize");
+        assert_eq!(
+            meta["authorization_endpoint"],
+            "http://127.0.0.1:8443/oauth/authorize"
+        );
         assert_eq!(meta["token_endpoint"], "http://127.0.0.1:8443/oauth/token");
-        assert_eq!(meta["registration_endpoint"], "http://127.0.0.1:8443/oauth/register");
-        assert_eq!(meta["revocation_endpoint"], "http://127.0.0.1:8443/oauth/revoke");
+        assert_eq!(
+            meta["registration_endpoint"],
+            "http://127.0.0.1:8443/oauth/register"
+        );
+        assert_eq!(
+            meta["revocation_endpoint"],
+            "http://127.0.0.1:8443/oauth/revoke"
+        );
         assert_eq!(meta["code_challenge_methods_supported"][0], "S256");
         assert_eq!(meta["client_id_metadata_document_supported"], true);
     }
@@ -444,7 +482,11 @@ async fn mcp_oauth_dynamic_registration_ssrf_and_redirect_allowlist() {
                 })),
             )
             .await;
-        assert_eq!(st, StatusCode::CREATED, "expected valid URI {valid_uri}, got {val}");
+        assert_eq!(
+            st,
+            StatusCode::CREATED,
+            "expected valid URI {valid_uri}, got {val}"
+        );
         assert!(val["client_id"].as_str().unwrap().starts_with("fbmcp_cli_"));
     }
 
@@ -468,7 +510,11 @@ async fn mcp_oauth_dynamic_registration_ssrf_and_redirect_allowlist() {
                 })),
             )
             .await;
-        assert_eq!(st, StatusCode::BAD_REQUEST, "expected rejection for {invalid_uri}, got {val}");
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "expected rejection for {invalid_uri}, got {val}"
+        );
     }
 }
 
@@ -477,7 +523,12 @@ async fn mcp_oauth_pkce_s256_password_qr_login_and_replay_protection() {
     let h = TestServerHarness::new();
     let (uid, user_tok) = h.register_user("alice_mcp", "SecretPass123!");
     let _node = h
-        .register_local_node(&user_tok, "mac-alice", "Alice MacBook", ComputerRunPolicy::AlwaysAllowAuthorized)
+        .register_local_node(
+            &user_tok,
+            "mac-alice",
+            "Alice MacBook",
+            ComputerRunPolicy::AlwaysAllowAuthorized,
+        )
         .await;
 
     // 1. Register client and test open redirect mismatch rejection
@@ -510,7 +561,11 @@ async fn mcp_oauth_pkce_s256_password_qr_login_and_replay_protection() {
                 .unwrap(),
         )
         .await;
-    assert_eq!(mismatch_st, StatusCode::BAD_REQUEST, "unregistered redirect_uri must fail");
+    assert_eq!(
+        mismatch_st,
+        StatusCode::BAD_REQUEST,
+        "unregistered redirect_uri must fail"
+    );
 
     // 2. Full valid PKCE S256 login + consent flow + capture issued code
     let (at, rt, reg_cid, used_verifier, used_code) = run_full_oauth_pkce_flow(
@@ -563,7 +618,11 @@ async fn mcp_oauth_pkce_s256_password_qr_login_and_replay_protection() {
             Some(json!({ "jsonrpc": "2.0", "id": 99, "method": "ping" })),
         )
         .await;
-    assert_eq!(post_rep_mcp, StatusCode::UNAUTHORIZED, "code replay must revoke issued access token");
+    assert_eq!(
+        post_rep_mcp,
+        StatusCode::UNAUTHORIZED,
+        "code replay must revoke issued access token"
+    );
 
     // 4. Wrong PKCE code_verifier & wrong RFC 8707 resource rejection
     let (auth_st, auth_hdrs, auth_bytes) = h
@@ -621,7 +680,9 @@ async fn mcp_oauth_pkce_s256_password_qr_login_and_replay_protection() {
         .req(
             Request::builder()
                 .method(Method::GET)
-                .uri(&format!("/oauth/authorize/qr-poll?tx_id={tx_id}&pair_token={pair_token}"))
+                .uri(&format!(
+                    "/oauth/authorize/qr-poll?tx_id={tx_id}&pair_token={pair_token}"
+                ))
                 .header(header::COOKIE, &cookie)
                 .body(Body::empty())
                 .unwrap(),
@@ -796,7 +857,10 @@ async fn mcp_oauth_pkce_s256_password_qr_login_and_replay_protection() {
         .append_pair("code", &code3)
         .append_pair("redirect_uri", "http://127.0.0.1:49999/cb")
         .append_pair("client_id", cid)
-        .append_pair("code_verifier", "wrong_verifier_0123456789_0123456789_0123456789_abc")
+        .append_pair(
+            "code_verifier",
+            "wrong_verifier_0123456789_0123456789_0123456789_abc",
+        )
         .append_pair("resource", "http://127.0.0.1:8443/mcp")
         .finish();
     let (wv_st, _, wv_raw) = h
@@ -893,7 +957,11 @@ async fn mcp_oauth_refresh_rotation_reuse_family_revocation_and_grants_api() {
             Some(json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" })),
         )
         .await;
-    assert_eq!(rev_st, StatusCode::UNAUTHORIZED, "family revocation must kill active rotated access_token");
+    assert_eq!(
+        rev_st,
+        StatusCode::UNAUTHORIZED,
+        "family revocation must kill active rotated access_token"
+    );
 
     let rot2_form = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("grant_type", "refresh_token")
@@ -1000,7 +1068,10 @@ async fn official_mcp_protocol_tools_image_scope_device_allowlist_and_audit() {
     let _ = h
         .json_req(
             Method::PATCH,
-            &format!("/api/v1/computers/{}/policy", urlencoding_component(&node_allowed.node_id)),
+            &format!(
+                "/api/v1/computers/{}/policy",
+                urlencoding_component(&node_allowed.node_id)
+            ),
             Some(&user_tok),
             Some(json!({
                 "add_controller": {
@@ -1087,8 +1158,16 @@ async fn official_mcp_protocol_tools_image_scope_device_allowlist_and_audit() {
             .await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(init_val["result"]["protocolVersion"], ver);
-        assert_eq!(hdrs.get("MCP-Protocol-Version").unwrap().to_str().unwrap(), ver);
-        last_sid = hdrs.get("Mcp-Session-Id").unwrap().to_str().unwrap().to_string();
+        assert_eq!(
+            hdrs.get("MCP-Protocol-Version").unwrap().to_str().unwrap(),
+            ver
+        );
+        last_sid = hdrs
+            .get("Mcp-Session-Id")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
     }
 
     // notifications/initialized & ping & tools/list
@@ -1097,7 +1176,10 @@ async fn official_mcp_protocol_tools_image_scope_device_allowlist_and_audit() {
             Method::POST,
             "/mcp",
             Some(&at_full),
-            &[("Mcp-Session-Id", &last_sid), ("MCP-Protocol-Version", "2025-11-25")],
+            &[
+                ("Mcp-Session-Id", &last_sid),
+                ("MCP-Protocol-Version", "2025-11-25"),
+            ],
             Some(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })),
         )
         .await;
@@ -1132,7 +1214,9 @@ async fn official_mcp_protocol_tools_image_scope_device_allowlist_and_audit() {
         )
         .await;
     assert_eq!(ld_st, StatusCode::OK);
-    let devs = ld_val["result"]["structuredContent"]["devices"].as_array().unwrap();
+    let devs = ld_val["result"]["structuredContent"]["devices"]
+        .as_array()
+        .unwrap();
     assert_eq!(devs.len(), 1);
     assert_eq!(devs[0]["node_id"], node_allowed.node_id);
 
@@ -1154,7 +1238,11 @@ async fn official_mcp_protocol_tools_image_scope_device_allowlist_and_audit() {
             })),
         )
         .await;
-    assert_eq!(fb_st, StatusCode::FORBIDDEN, "expected 403 for disallowed device: {fb_val}");
+    assert_eq!(
+        fb_st,
+        StatusCode::FORBIDDEN,
+        "expected 403 for disallowed device: {fb_val}"
+    );
 
     // 4. capture_screen returns MCP ImageContent
     let (cs_st, _, cs_val) = h
@@ -1182,10 +1270,26 @@ async fn official_mcp_protocol_tools_image_scope_device_allowlist_and_audit() {
 
     // 5. terminal_exec, mouse_action, file_list, clipboard_set execute cleanly
     for (rpc_id, name, args) in [
-        (6, "terminal_exec", json!({ "node_id": node_allowed.node_id, "command": "pwd" })),
-        (7, "mouse_action", json!({ "node_id": node_allowed.node_id, "action": "click", "x": 100, "y": 200 })),
-        (8, "file_list", json!({ "node_id": node_allowed.node_id, "path": "/tmp" })),
-        (9, "clipboard_set", json!({ "node_id": node_allowed.node_id, "text": "hello-clip" })),
+        (
+            6,
+            "terminal_exec",
+            json!({ "node_id": node_allowed.node_id, "command": "pwd" }),
+        ),
+        (
+            7,
+            "mouse_action",
+            json!({ "node_id": node_allowed.node_id, "action": "click", "x": 100, "y": 200 }),
+        ),
+        (
+            8,
+            "file_list",
+            json!({ "node_id": node_allowed.node_id, "path": "/tmp" }),
+        ),
+        (
+            9,
+            "clipboard_set",
+            json!({ "node_id": node_allowed.node_id, "text": "hello-clip" }),
+        ),
     ] {
         let (tst, _, tval) = h
             .json_req_headers(
@@ -1202,7 +1306,10 @@ async fn official_mcp_protocol_tools_image_scope_device_allowlist_and_audit() {
             )
             .await;
         assert_eq!(tst, StatusCode::OK, "tool {name} failed: {tval}");
-        assert_eq!(tval["result"]["structuredContent"]["ok"], true, "tool {name} result={tval}");
+        assert_eq!(
+            tval["result"]["structuredContent"]["ok"], true,
+            "tool {name} result={tval}"
+        );
     }
 
     // 6. Full-app tools: send_message, list_dialogs, get_chat_history, search_messages, create_task, list_tasks, list_bots, miniapp_list, assist_get_info
@@ -1243,7 +1350,12 @@ async fn official_mcp_protocol_tools_image_scope_device_allowlist_and_audit() {
         )
         .await;
     assert_eq!(ch_st, StatusCode::OK);
-    assert!(!ch_val["result"]["structuredContent"]["messages"].as_array().unwrap().is_empty());
+    assert!(
+        !ch_val["result"]["structuredContent"]["messages"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
 
     let (sr_st, _, sr_val) = h
         .json_req_headers(
@@ -1260,7 +1372,12 @@ async fn official_mcp_protocol_tools_image_scope_device_allowlist_and_audit() {
         )
         .await;
     assert_eq!(sr_st, StatusCode::OK);
-    assert!(!sr_val["result"]["structuredContent"]["hits"].as_array().unwrap().is_empty());
+    assert!(
+        !sr_val["result"]["structuredContent"]["hits"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
 
     let (ct_st, _, ct_val) = h
         .json_req_headers(
@@ -1277,9 +1394,19 @@ async fn official_mcp_protocol_tools_image_scope_device_allowlist_and_audit() {
         )
         .await;
     assert_eq!(ct_st, StatusCode::OK);
-    assert!(ct_val["result"]["structuredContent"]["task_id"].as_str().is_some());
+    assert!(
+        ct_val["result"]["structuredContent"]["task_id"]
+            .as_str()
+            .is_some()
+    );
 
-    for (id, tname) in [(14, "list_dialogs"), (15, "list_tasks"), (16, "list_bots"), (17, "miniapp_list"), (18, "assist_get_info")] {
+    for (id, tname) in [
+        (14, "list_dialogs"),
+        (15, "list_tasks"),
+        (16, "list_bots"),
+        (17, "miniapp_list"),
+        (18, "assist_get_info"),
+    ] {
         let (st, _, val) = h
             .json_req_headers(
                 Method::POST,
@@ -1298,15 +1425,9 @@ async fn official_mcp_protocol_tools_image_scope_device_allowlist_and_audit() {
     }
 
     // 7. Token B with ONLY `devices:read` -> 403 insufficient_scope on `terminal_exec`
-    let (at_readonly, _, _, _, _) = run_full_oauth_pkce_flow(
-        &h,
-        "carol_mcp",
-        "CarolPass123!",
-        "devices:read",
-        "all",
-        &[],
-    )
-    .await;
+    let (at_readonly, _, _, _, _) =
+        run_full_oauth_pkce_flow(&h, "carol_mcp", "CarolPass123!", "devices:read", "all", &[])
+            .await;
     let (sc_st, sc_hdrs, _) = h
         .json_req(
             Method::POST,
@@ -1324,8 +1445,15 @@ async fn official_mcp_protocol_tools_image_scope_device_allowlist_and_audit() {
         )
         .await;
     assert_eq!(sc_st, StatusCode::FORBIDDEN);
-    let sc_www = sc_hdrs.get(header::WWW_AUTHENTICATE).unwrap().to_str().unwrap();
-    assert!(sc_www.contains(r#"error="insufficient_scope""#), "www={sc_www}");
+    let sc_www = sc_hdrs
+        .get(header::WWW_AUTHENTICATE)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(
+        sc_www.contains(r#"error="insufficient_scope""#),
+        "www={sc_www}"
+    );
     assert!(
         sc_www.contains(r#"scope="devices:read terminal:exec""#),
         "step-up challenge should preserve existing scopes alongside required scope: www={sc_www}"
@@ -1386,7 +1514,12 @@ async fn official_mcp_protocol_tools_image_scope_device_allowlist_and_audit() {
     drop(sse_resp);
 
     let (rs_st, _, rs_val) = h
-        .json_req(Method::GET, "/api/v1/remote/sessions", Some(&user_tok), None)
+        .json_req(
+            Method::GET,
+            "/api/v1/remote/sessions",
+            Some(&user_tok),
+            None,
+        )
         .await;
     assert_eq!(rs_st, StatusCode::OK);
     assert!(!rs_val["sessions"].as_array().unwrap().is_empty());
@@ -1451,7 +1584,12 @@ async fn official_mcp_disconnect_all_kill_switch_aborts_inflight_and_subsequent_
         )
         .await;
     assert_eq!(init_st, StatusCode::OK);
-    let sid = init_hdrs.get("Mcp-Session-Id").unwrap().to_str().unwrap().to_string();
+    let sid = init_hdrs
+        .get("Mcp-Session-Id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
 
     // Launch in-flight `terminal_exec` that waits because AskEveryTime has no responder
     let h_clone = Arc::clone(&h);
@@ -1498,7 +1636,11 @@ async fn official_mcp_disconnect_all_kill_switch_aborts_inflight_and_subsequent_
             .await
             .expect("in-flight MCP call did not abort immediately")
             .expect("join inflight");
-    assert_eq!(aborted_st, StatusCode::GONE, "expected 410 Gone on abort: {aborted_val}");
+    assert_eq!(
+        aborted_st,
+        StatusCode::GONE,
+        "expected 410 Gone on abort: {aborted_val}"
+    );
 
     // Subsequent call with SAME Mcp-Session-Id MUST be rejected immediately
     let (sub_st, _, _) = h
@@ -1534,7 +1676,12 @@ async fn official_mcp_disconnect_all_kill_switch_aborts_inflight_and_subsequent_
     assert_eq!(hdrless_st, StatusCode::GONE);
 
     let (rs_st, _, rs_val) = h
-        .json_req(Method::GET, "/api/v1/remote/sessions", Some(&user_tok), None)
+        .json_req(
+            Method::GET,
+            "/api/v1/remote/sessions",
+            Some(&user_tok),
+            None,
+        )
         .await;
     assert_eq!(rs_st, StatusCode::OK);
     assert!(rs_val["sessions"].as_array().unwrap().is_empty());
@@ -1546,7 +1693,12 @@ async fn remote_assist_codes_validation_rate_limit_and_same_account_webrtc() {
     let (host_uid, host_tok) = h.register_user("eve_assist", "EvePass123!");
     let (_helper_uid, helper_tok) = h.register_user("frank_helper", "FrankPass123!");
     let _host_node = h
-        .register_local_node(&host_tok, "mac-eve", "Eve Studio", ComputerRunPolicy::AskEveryTime)
+        .register_local_node(
+            &host_tok,
+            "mac-eve",
+            "Eve Studio",
+            ComputerRunPolicy::AskEveryTime,
+        )
         .await;
 
     // 1. Allocate permanent 9-digit assist_id + temporary code
@@ -1582,7 +1734,13 @@ async fn remote_assist_codes_validation_rate_limit_and_same_account_webrtc() {
     assert_ne!(temp_code_1, temp_code_2);
 
     // 3. set-code validation (8-16 alphanumeric w/ letters & digits)
-    for bad_code in ["abc1", "abcdefgh", "12345678", "Abc1234!", "TooLongPassword12345"] {
+    for bad_code in [
+        "abc1",
+        "abcdefgh",
+        "12345678",
+        "Abc1234!",
+        "TooLongPassword12345",
+    ] {
         let (bad_st, _, _) = h
             .json_req_headers(
                 Method::POST,
@@ -1592,7 +1750,11 @@ async fn remote_assist_codes_validation_rate_limit_and_same_account_webrtc() {
                 Some(json!({ "code": bad_code })),
             )
             .await;
-        assert_eq!(bad_st, StatusCode::BAD_REQUEST, "expected rejection for `{bad_code}`");
+        assert_eq!(
+            bad_st,
+            StatusCode::BAD_REQUEST,
+            "expected rejection for `{bad_code}`"
+        );
     }
 
     let custom_code = "Fabu2026Go";
@@ -1671,7 +1833,12 @@ async fn remote_assist_codes_validation_rate_limit_and_same_account_webrtc() {
     assert!(relay_tok.starts_with("fbrelay_"));
 
     let (rs_st, _, rs_val) = h
-        .json_req(Method::GET, "/api/v1/remote/sessions", Some(&host_tok), None)
+        .json_req(
+            Method::GET,
+            "/api/v1/remote/sessions",
+            Some(&host_tok),
+            None,
+        )
         .await;
     assert_eq!(rs_st, StatusCode::OK);
     assert!(
@@ -1699,7 +1866,11 @@ async fn remote_assist_codes_validation_rate_limit_and_same_account_webrtc() {
         if attempt < 5 {
             assert_eq!(f_st, StatusCode::UNAUTHORIZED, "attempt {attempt}: {f_val}");
         } else {
-            assert_eq!(f_st, StatusCode::TOO_MANY_REQUESTS, "attempt 5 should lock: {f_val}");
+            assert_eq!(
+                f_st,
+                StatusCode::TOO_MANY_REQUESTS,
+                "attempt 5 should lock: {f_val}"
+            );
         }
     }
     let (locked_st, _, _) = h
@@ -1731,7 +1902,10 @@ async fn remote_assist_codes_validation_rate_limit_and_same_account_webrtc() {
             },
         )
         .await;
-    assert!(legacy_res.is_err(), "legacy dispatch_frame must still forbid same-user calls");
+    assert!(
+        legacy_res.is_err(),
+        "legacy dispatch_frame must still forbid same-user calls"
+    );
 
     let (tx_mac, mut rx_mac) = mpsc::channel(16);
     let (tx_phone, mut rx_phone) = mpsc::channel(16);
@@ -1808,12 +1982,30 @@ async fn remote_assist_codes_validation_rate_limit_and_same_account_webrtc() {
             .await;
         assert_eq!(sst, StatusCode::OK, "device signal failed: {sval}");
     }
-    assert!(matches!(rx_mac.recv().await, Some(SignalingFrame::Ringing { .. })));
-    assert!(matches!(rx_mac.recv().await, Some(SignalingFrame::Accept { .. })));
-    assert!(matches!(rx_phone.recv().await, Some(SignalingFrame::Offer { .. })));
-    assert!(matches!(rx_mac.recv().await, Some(SignalingFrame::Answer { .. })));
-    assert!(matches!(rx_mac.recv().await, Some(SignalingFrame::IceCandidate { .. })));
-    assert!(matches!(rx_mac.recv().await, Some(SignalingFrame::Hangup { .. })));
+    assert!(matches!(
+        rx_mac.recv().await,
+        Some(SignalingFrame::Ringing { .. })
+    ));
+    assert!(matches!(
+        rx_mac.recv().await,
+        Some(SignalingFrame::Accept { .. })
+    ));
+    assert!(matches!(
+        rx_phone.recv().await,
+        Some(SignalingFrame::Offer { .. })
+    ));
+    assert!(matches!(
+        rx_mac.recv().await,
+        Some(SignalingFrame::Answer { .. })
+    ));
+    assert!(matches!(
+        rx_mac.recv().await,
+        Some(SignalingFrame::IceCandidate { .. })
+    ));
+    assert!(matches!(
+        rx_mac.recv().await,
+        Some(SignalingFrame::Hangup { .. })
+    ));
 
     let _ = PowerActionKind::Lock;
     let _ = ServerDatabase::open_in_memory();

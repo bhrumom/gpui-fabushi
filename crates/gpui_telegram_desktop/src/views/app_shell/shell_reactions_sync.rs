@@ -78,7 +78,10 @@ impl AppShell {
             let cur_pts = self.client.sync_coordinator.last_pts(cid_typed);
             if cur_pts == 0 || cur_pts + 1 == pts {
                 self.client.sync_coordinator.set_pts(cid_typed, pts);
-                let drained = self.client.sync_coordinator.drain_contiguous_buffer(cid_typed);
+                let drained = self
+                    .client
+                    .sync_coordinator
+                    .drain_contiguous_buffer(cid_typed);
                 for buffered in drained {
                     self.apply_update_event_with_pts(
                         cid_typed,
@@ -141,13 +144,17 @@ impl AppShell {
                             let stage_snapshot: Option<Vec<ReactionCount>> = {
                                 let st = self.stage.read(cx);
                                 let from_active = (st.active_chat_id == Some(cid))
-                                    .then(|| st.messages.iter().find(|m| m.id == server_mid || m.id == mid))
+                                    .then(|| {
+                                        st.messages
+                                            .iter()
+                                            .find(|m| m.id == server_mid || m.id == mid)
+                                    })
                                     .flatten();
                                 from_active
                                     .or_else(|| {
-                                        st.chat_histories
-                                            .get(&cid)
-                                            .and_then(|h| h.iter().find(|m| m.id == server_mid || m.id == mid))
+                                        st.chat_histories.get(&cid).and_then(|h| {
+                                            h.iter().find(|m| m.id == server_mid || m.id == mid)
+                                        })
                                     })
                                     .map(|m| reaction_items_to_proto(&m.reactions))
                             };
@@ -243,8 +250,8 @@ impl AppShell {
                 Ok(resp) => {
                     let resp_pts = resp.pts;
                     let has_authoritative = resp.has_authoritative_reactions();
-                    let authoritative_reactions: Option<Vec<ReactionItem>> =
-                        has_authoritative.then(|| {
+                    let authoritative_reactions: Option<Vec<ReactionItem>> = has_authoritative
+                        .then(|| {
                             resp.reactions
                                 .into_iter()
                                 .map(|r| ReactionItem {
@@ -307,17 +314,16 @@ impl AppShell {
                                 } else {
                                     mid
                                 };
-                                let matches_failed = st
-                                    .messages
-                                    .iter()
-                                    .find(|m| m.id == target_id)
-                                    .map(|m| {
-                                        m.reactions
-                                            .iter()
-                                            .any(|r| r.emoji == emoji_for_task && r.user_reacted)
-                                            == is_added
-                                    })
-                                    .unwrap_or(false);
+                                let matches_failed =
+                                    st.messages
+                                        .iter()
+                                        .find(|m| m.id == target_id)
+                                        .map(|m| {
+                                            m.reactions.iter().any(|r| {
+                                                r.emoji == emoji_for_task && r.user_reacted
+                                            }) == is_added
+                                        })
+                                        .unwrap_or(false);
                                 if matches_failed {
                                     st.toggle_reaction(target_id, &emoji_for_task);
                                     rolled_back_snapshot = st

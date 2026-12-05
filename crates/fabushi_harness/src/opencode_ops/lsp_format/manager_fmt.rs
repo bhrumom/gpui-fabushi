@@ -6,8 +6,10 @@ pub fn scope_and_cap_diagnostics(
     target_file: Option<&Path>,
     max_diagnostics: usize,
 ) -> Vec<LspDiagnostic> {
-    let canonical_ws = fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
-    let canonical_target = target_file.map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+    let canonical_ws =
+        fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let canonical_target =
+        target_file.map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
 
     let mut filtered: Vec<LspDiagnostic> = diagnostics
         .into_iter()
@@ -135,7 +137,8 @@ impl LspManager {
             return Vec::new();
         };
 
-        let canonical_ws = fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+        let canonical_ws =
+            fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
         let key = (spec.id.clone(), canonical_ws.clone());
 
         let mut guard = self.clients.lock().await;
@@ -217,7 +220,9 @@ pub struct FormatterSpec {
 impl FormatterSpec {
     pub fn matches_extension(&self, ext: &str) -> bool {
         let lower = ext.trim_start_matches('.').to_ascii_lowercase();
-        self.extensions.iter().any(|e| e.eq_ignore_ascii_case(&lower))
+        self.extensions
+            .iter()
+            .any(|e| e.eq_ignore_ascii_case(&lower))
     }
 
     pub fn is_available(&self) -> bool {

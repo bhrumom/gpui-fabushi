@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -7,13 +7,13 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use bot_browser::backend::{
-    origin_deny_code_str, BrowserSessionBackend, CdpBrowserBackend, KeyEventKind, KeyInputEvent,
-    PointerButton, PointerEventKind, PointerInputEvent,
+    BrowserSessionBackend, CdpBrowserBackend, KeyEventKind, KeyInputEvent, PointerButton,
+    PointerEventKind, PointerInputEvent, origin_deny_code_str,
 };
 use bot_browser::cdp::{CdpBridge, LoginFormSelectors, WsCdpTransport};
 use bot_browser::observer::{
-    adaptive_post_action_probe, capture_pre_action_baseline, PostActionProbe, PreActionBaseline,
-    FABUSHI_OBSERVER_BOOT_JS,
+    FABUSHI_OBSERVER_BOOT_JS, PostActionProbe, PreActionBaseline, adaptive_post_action_probe,
+    capture_pre_action_baseline,
 };
 use bot_browser::orchestrator::{
     BotBrowserOrchestrator, ClickAssistResult, VaultFillResult, VaultListResult,
@@ -25,14 +25,15 @@ use bot_browser::types::{
     ReusePolicy, SemanticLocator, TakeoverReason,
 };
 use browser_policy::{
-    evaluate_origin_policy, is_local_or_loopback_host, is_public_http_url, is_public_ip,
-    validate_single_segment_filename, OriginDecision,
+    OriginDecision, evaluate_origin_policy, is_local_or_loopback_host, is_public_http_url,
+    is_public_ip, validate_single_segment_filename,
 };
-use gpui_telegram_media::{encode_wav_i16, waveform_from_pcm_i16, ThumbnailGenerator};
+use gpui_telegram_media::{ThumbnailGenerator, encode_wav_i16, waveform_from_pcm_i16};
 
+use super::HermesEvent;
 use super::browser_session::{
-    looks_like_secret_value, redact_snapshot_for_observation, redact_url_for_trace, AiTurnGuard,
-    BrowserAutomationSession, OriginApprovalDecision, SessionBackendSource, StepGateInfo,
+    AiTurnGuard, BrowserAutomationSession, OriginApprovalDecision, SessionBackendSource,
+    StepGateInfo, looks_like_secret_value, redact_snapshot_for_observation, redact_url_for_trace,
 };
 use super::browser_subagent::{
     BrowserSubagentCallContext, BrowserSubagentRequest, BrowserSubagentStatus,
@@ -42,7 +43,6 @@ use super::toolsets::{
     HermesInlineButton, HermesToolArtifact, HermesToolContext, HermesToolResult, HermesUiAction,
 };
 use super::trajectory::SecretRedactor;
-use super::HermesEvent;
 
 pub async fn execute_web_media_tool(
     name: &str,
@@ -123,7 +123,12 @@ pub struct WebSearchResult {
 }
 
 async fn tool_web_search(args: Value, _ctx: &HermesToolContext) -> HermesToolResult {
-    let Some(query) = args.get("query").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(query) = args
+        .get("query")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
         return HermesToolResult::err("web_search", "Missing required 'query' parameter");
     };
     let provider = args
@@ -145,7 +150,10 @@ async fn tool_web_search(args: Value, _ctx: &HermesToolContext) -> HermesToolRes
 
     if let Some(ep) = endpoint_override {
         if let Err(err) = resolve_and_validate_public_http_url(ep).await {
-            return HermesToolResult::err("web_search", format!("Blocked unsafe endpoint_url: {err}"));
+            return HermesToolResult::err(
+                "web_search",
+                format!("Blocked unsafe endpoint_url: {err}"),
+            );
         }
     }
 
@@ -206,7 +214,10 @@ async fn search_tavily(
         .await
         .map_err(|e| format!("Tavily request failed: {e}"))?;
     if resp.status().is_redirection() {
-        return Err(format!("Tavily endpoint attempted unexpected redirect ({})", resp.status()));
+        return Err(format!(
+            "Tavily endpoint attempted unexpected redirect ({})",
+            resp.status()
+        ));
     }
     if !resp.status().is_success() {
         return Err(format!("Tavily returned HTTP {}", resp.status()));
@@ -219,9 +230,21 @@ async fn search_tavily(
     if let Some(arr) = body.get("results").and_then(|v| v.as_array()) {
         for item in arr.iter().take(limit) {
             results.push(WebSearchResult {
-                title: item.get("title").and_then(|v| v.as_str()).unwrap_or("").into(),
-                url: item.get("url").and_then(|v| v.as_str()).unwrap_or("").into(),
-                snippet: item.get("content").and_then(|v| v.as_str()).unwrap_or("").into(),
+                title: item
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .into(),
+                url: item
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .into(),
+                snippet: item
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .into(),
                 source: "tavily".into(),
             });
         }
@@ -249,7 +272,10 @@ async fn search_brave(
         .await
         .map_err(|e| format!("Brave Search request failed: {e}"))?;
     if resp.status().is_redirection() {
-        return Err(format!("Brave Search endpoint attempted unexpected redirect ({})", resp.status()));
+        return Err(format!(
+            "Brave Search endpoint attempted unexpected redirect ({})",
+            resp.status()
+        ));
     }
     if !resp.status().is_success() {
         return Err(format!("Brave Search returned HTTP {}", resp.status()));
@@ -266,9 +292,21 @@ async fn search_brave(
     {
         for item in arr.iter().take(limit) {
             results.push(WebSearchResult {
-                title: item.get("title").and_then(|v| v.as_str()).unwrap_or("").into(),
-                url: item.get("url").and_then(|v| v.as_str()).unwrap_or("").into(),
-                snippet: item.get("description").and_then(|v| v.as_str()).unwrap_or("").into(),
+                title: item
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .into(),
+                url: item
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .into(),
+                snippet: item
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .into(),
                 source: "brave".into(),
             });
         }
@@ -297,7 +335,10 @@ async fn search_perplexity(
         .await
         .map_err(|e| format!("Perplexity request failed: {e}"))?;
     if resp.status().is_redirection() {
-        return Err(format!("Perplexity endpoint attempted unexpected redirect ({})", resp.status()));
+        return Err(format!(
+            "Perplexity endpoint attempted unexpected redirect ({})",
+            resp.status()
+        ));
     }
     if !resp.status().is_success() {
         return Err(format!("Perplexity returned HTTP {}", resp.status()));
@@ -356,7 +397,10 @@ async fn search_searxng(
         .await
         .map_err(|e| format!("SearXNG request failed: {e}"))?;
     if resp.status().is_redirection() {
-        return Err(format!("SearXNG endpoint attempted unexpected redirect ({})", resp.status()));
+        return Err(format!(
+            "SearXNG endpoint attempted unexpected redirect ({})",
+            resp.status()
+        ));
     }
     if !resp.status().is_success() {
         return Err(format!("SearXNG returned HTTP {}", resp.status()));
@@ -369,9 +413,21 @@ async fn search_searxng(
     if let Some(arr) = body.get("results").and_then(|v| v.as_array()) {
         for item in arr.iter().take(limit) {
             results.push(WebSearchResult {
-                title: item.get("title").and_then(|v| v.as_str()).unwrap_or("").into(),
-                url: item.get("url").and_then(|v| v.as_str()).unwrap_or("").into(),
-                snippet: item.get("content").and_then(|v| v.as_str()).unwrap_or("").into(),
+                title: item
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .into(),
+                url: item
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .into(),
+                snippet: item
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .into(),
                 source: "searxng".into(),
             });
         }
@@ -386,7 +442,10 @@ async fn search_duckduckgo(
 ) -> Result<Vec<WebSearchResult>, String> {
     let base = endpoint_override.unwrap_or("https://api.duckduckgo.com/");
     let sep = if base.contains('?') { '&' } else { '?' };
-    let url = format!("{base}{sep}q={}&format=json&no_html=1&skip_disambig=1", percent_encode(query));
+    let url = format!(
+        "{base}{sep}q={}&format=json&no_html=1&skip_disambig=1",
+        percent_encode(query)
+    );
     let client = build_pinned_no_redirect_client_for_url(&url).await?;
     let resp = client
         .get(&url)
@@ -394,7 +453,10 @@ async fn search_duckduckgo(
         .await
         .map_err(|e| format!("DuckDuckGo request failed: {e}"))?;
     if resp.status().is_redirection() {
-        return Err(format!("DuckDuckGo endpoint attempted unexpected redirect ({})", resp.status()));
+        return Err(format!(
+            "DuckDuckGo endpoint attempted unexpected redirect ({})",
+            resp.status()
+        ));
     }
     if !resp.status().is_success() {
         return Err(format!("DuckDuckGo returned HTTP {}", resp.status()));
@@ -404,9 +466,18 @@ async fn search_duckduckgo(
         .await
         .map_err(|e| format!("DuckDuckGo JSON parse failed: {e}"))?;
     let mut results = Vec::new();
-    let abstract_text = body.get("AbstractText").and_then(|v| v.as_str()).unwrap_or("");
-    let abstract_url = body.get("AbstractURL").and_then(|v| v.as_str()).unwrap_or("");
-    let heading = body.get("Heading").and_then(|v| v.as_str()).unwrap_or(query);
+    let abstract_text = body
+        .get("AbstractText")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let abstract_url = body
+        .get("AbstractURL")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let heading = body
+        .get("Heading")
+        .and_then(|v| v.as_str())
+        .unwrap_or(query);
     if !abstract_text.is_empty() {
         results.push(WebSearchResult {
             title: heading.into(),
@@ -462,8 +533,8 @@ pub(crate) fn validate_public_http_url_static(
             "Blocked non-public, private, loopback, or metadata URL '{trimmed}'"
         ));
     }
-    let parsed = reqwest::Url::parse(trimmed)
-        .map_err(|e| format!("Invalid URL '{trimmed}': {e}"))?;
+    let parsed =
+        reqwest::Url::parse(trimmed).map_err(|e| format!("Invalid URL '{trimmed}': {e}"))?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err("Only http:// and https:// URLs are supported".to_string());
     }
@@ -509,7 +580,9 @@ pub(crate) async fn resolve_and_validate_public_http_url(
         .map_err(|e| format!("DNS resolution failed for host '{host}': {e}"))?
         .collect();
     if resolved.is_empty() {
-        return Err(format!("DNS resolution returned no addresses for host '{host}'"));
+        return Err(format!(
+            "DNS resolution returned no addresses for host '{host}'"
+        ));
     }
     for addr in &resolved {
         if !is_public_ip(addr.ip()) {
@@ -523,7 +596,8 @@ pub(crate) async fn resolve_and_validate_public_http_url(
 }
 
 fn shared_safe_no_redirect_http_client() -> Result<reqwest::Client, String> {
-    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> = std::sync::OnceLock::new();
+    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
+        std::sync::OnceLock::new();
     CLIENT
         .get_or_init(|| {
             reqwest::Client::builder()
@@ -712,7 +786,9 @@ async fn tool_web_extract(args: Value, _ctx: &HermesToolContext) -> HermesToolRe
     HermesToolResult::ok(
         "web_extract",
         output,
-        Some(json!({"url": final_url, "title": extracted.title, "link_count": extracted.links.len(), "injection_flagged": scan.flagged, })),
+        Some(
+            json!({"url": final_url, "title": extracted.title, "link_count": extracted.links.len(), "injection_flagged": scan.flagged, }),
+        ),
     )
 }
 
@@ -756,7 +832,11 @@ pub fn html_to_markdown(html: &str, include_links: bool) -> ExtractedWebPage {
                     ("h4", false) => out.push_str("\n#### "),
                     ("h5", false) => out.push_str("\n##### "),
                     ("h6", false) => out.push_str("\n###### "),
-                    ("h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "p" | "div" | "section" | "article" | "blockquote", true) => {
+                    (
+                        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "p" | "div" | "section"
+                        | "article" | "blockquote",
+                        true,
+                    ) => {
                         out.push('\n');
                     }
                     ("p" | "div" | "br" | "tr", false) => out.push('\n'),
@@ -796,7 +876,10 @@ pub fn html_to_markdown(html: &str, include_links: bool) -> ExtractedWebPage {
             }
         }
 
-        let next_tag = cleaned[i..].find('<').map(|p| i + p).unwrap_or(cleaned.len());
+        let next_tag = cleaned[i..]
+            .find('<')
+            .map(|p| i + p)
+            .unwrap_or(cleaned.len());
         let chunk = decode_html_entities(&cleaned[i..next_tag]);
         if link_href.is_some() {
             link_text.push_str(&chunk);
@@ -805,7 +888,9 @@ pub fn html_to_markdown(html: &str, include_links: bool) -> ExtractedWebPage {
         } else {
             let collapsed = collapse_inline_whitespace(&chunk);
             if !collapsed.is_empty() {
-                if !out.ends_with(['\n', ' ', '`', '*']) && !collapsed.starts_with([' ', '.', ',', ':', ';', '!', '?']) {
+                if !out.ends_with(['\n', ' ', '`', '*'])
+                    && !collapsed.starts_with([' ', '.', ',', ':', ';', '!', '?'])
+                {
                     out.push(' ');
                 }
                 out.push_str(&collapsed);
@@ -1411,7 +1496,11 @@ fn format_snapshot_inner(
         } else if !el.in_viewport && el.rect.is_some() {
             out.push_str(" [offscreen]");
         }
-        let kind = el.role.as_deref().filter(|s| !s.is_empty()).unwrap_or(&el.tag);
+        let kind = el
+            .role
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&el.tag);
         out.push(' ');
         out.push_str(kind);
         let primary_label = el
@@ -1494,7 +1583,10 @@ fn format_snapshot_inner(
         } else {
             let snippet: String = trimmed_text.chars().take(max_text_chars).collect();
             out.push_str(&snippet);
-            out.push_str(&format!("\n... (+{} chars truncated)", char_count - max_text_chars));
+            out.push_str(&format!(
+                "\n... (+{} chars truncated)",
+                char_count - max_text_chars
+            ));
         }
     }
     out
@@ -1510,13 +1602,25 @@ fn format_snapshot_compact_for_llm(
     max_text_chars: usize,
     skip_transient_and_errors: bool,
 ) -> String {
-    format_snapshot_inner(snapshot, max_elements, max_text_chars, skip_transient_and_errors)
+    format_snapshot_inner(
+        snapshot,
+        max_elements,
+        max_text_chars,
+        skip_transient_and_errors,
+    )
 }
 
 fn snapshot_to_tool_result(snapshot: &BrowserSnapshot) -> HermesToolResult {
     match serde_json::to_value(snapshot) {
-        Ok(val) => HermesToolResult::ok("browser_snapshot", format_snapshot_for_llm(snapshot), Some(val)),
-        Err(e) => HermesToolResult::err("browser_snapshot", format!("Failed serializing result: {e}")),
+        Ok(val) => HermesToolResult::ok(
+            "browser_snapshot",
+            format_snapshot_for_llm(snapshot),
+            Some(val),
+        ),
+        Err(e) => HermesToolResult::err(
+            "browser_snapshot",
+            format!("Failed serializing result: {e}"),
+        ),
     }
 }
 
@@ -1590,14 +1694,20 @@ async fn observe_after_browser_action(
         .as_ref()
         .is_some_and(|p| p.overlay_count != baseline.overlay_count);
     let text_changed = probe.as_ref().is_some_and(|p| {
-        !baseline.text_hash.is_empty() && !p.text_hash.is_empty() && p.text_hash != baseline.text_hash
+        !baseline.text_hash.is_empty()
+            && !p.text_hash.is_empty()
+            && p.text_hash != baseline.text_hash
     });
     let has_new_events = probe.as_ref().is_some_and(|p| !p.events.is_empty());
     let has_inline_errors = probe.as_ref().is_some_and(|p| !p.inline_errors.is_empty());
 
     let want_snapshot = cfg.include_snapshot
         || (cfg.auto_snapshot_on_change
-            && (has_new_events || has_inline_errors || url_changed || overlay_changed || text_changed));
+            && (has_new_events
+                || has_inline_errors
+                || url_changed
+                || overlay_changed
+                || text_changed));
 
     let mut snapshot_opt: Option<BrowserSnapshot> = if want_snapshot {
         match tokio::time::timeout(
@@ -1656,12 +1766,22 @@ async fn observe_after_browser_action(
         .as_ref()
         .map(|s| s.url.clone())
         .filter(|u| !u.is_empty())
-        .or_else(|| probe.as_ref().map(|p| p.url.clone()).filter(|u| !u.is_empty()));
+        .or_else(|| {
+            probe
+                .as_ref()
+                .map(|p| p.url.clone())
+                .filter(|u| !u.is_empty())
+        });
     let observed_title = snapshot_opt
         .as_ref()
         .map(|s| s.title.clone())
         .filter(|t| !t.is_empty())
-        .or_else(|| probe.as_ref().map(|p| p.title.clone()).filter(|t| !t.is_empty()));
+        .or_else(|| {
+            probe
+                .as_ref()
+                .map(|p| p.title.clone())
+                .filter(|t| !t.is_empty())
+        });
 
     let mut out = String::with_capacity(1024);
     out.push_str(action_summary);
@@ -1733,7 +1853,10 @@ async fn observe_after_browser_action(
             }
         }
         if p.pending_requests > 0 {
-            out.push_str(&format!("Pending network requests: {}\n", p.pending_requests));
+            out.push_str(&format!(
+                "Pending network requests: {}\n",
+                p.pending_requests
+            ));
         }
     }
 
@@ -1924,7 +2047,9 @@ async fn enforce_origin_policy_and_approval(
             if let Some(ref facts) = ctx.browser_host_facts {
                 facts.record_blocked_origin(url, origin_opt, code_str, &reason);
             }
-            Err(format!("Origin policy denied navigation ({code_str}): {reason}"))
+            Err(format!(
+                "Origin policy denied navigation ({code_str}): {reason}"
+            ))
         }
         OriginDecision::NeedsApproval {
             origin,
@@ -2134,9 +2259,9 @@ async fn post_action_host_enforce_and_record(
                     } => format!(
                         "SENSITIVE_ACTION: Mandatory human takeover on {origin}: {description}"
                     ),
-                    TakeoverReason::DomainApproval { origin, host, .. } => format!(
-                        "DOMAIN_APPROVAL: Approval required for {host} ({origin})"
-                    ),
+                    TakeoverReason::DomainApproval { origin, host, .. } => {
+                        format!("DOMAIN_APPROVAL: Approval required for {host} ({origin})")
+                    }
                 };
 
                 if let Some(ref facts) = ctx.browser_host_facts {
@@ -2215,7 +2340,11 @@ async fn post_action_host_enforce_and_record(
                                 Some(&resumed_title),
                             );
                         } else {
-                            facts.update_current_page(&resumed_url, Some(orig.clone()), &resumed_title);
+                            facts.update_current_page(
+                                &resumed_url,
+                                Some(orig.clone()),
+                                &resumed_title,
+                            );
                         }
                     } else {
                         facts.update_current_page(&resumed_url, None, &resumed_title);
@@ -2270,10 +2399,11 @@ async fn tool_browser_navigate(args: Value, ctx: &HermesToolContext) -> HermesTo
 
     if matches!(nav_action.as_str(), "back" | "forward" | "reload") {
         if ctx.browser_sessions.is_some() {
-            let acquired = match resolve_and_lock_session("browser_navigate", &args, ctx, None).await {
-                Ok(a) => a,
-                Err(err_res) => return err_res,
-            };
+            let acquired =
+                match resolve_and_lock_session("browser_navigate", &args, ctx, None).await {
+                    Ok(a) => a,
+                    Err(err_res) => return err_res,
+                };
             let sess = acquired.session();
             let gate_info = match sess.prepare_step("browser_navigate", None, None).await {
                 Ok(g) => g,
@@ -2293,7 +2423,9 @@ async fn tool_browser_navigate(args: Value, ctx: &HermesToolContext) -> HermesTo
                 Ok(()) => {
                     let fb = observe_after_browser_action(
                         &backend,
-                        &format!("Performed browser_navigate action '{nav_action}' ({elapsed_ms}ms)"),
+                        &format!(
+                            "Performed browser_navigate action '{nav_action}' ({elapsed_ms}ms)"
+                        ),
                         &baseline,
                         PostActionConfig {
                             initial_wait_ms: 80,
@@ -2382,7 +2514,12 @@ async fn tool_browser_navigate(args: Value, ctx: &HermesToolContext) -> HermesTo
         };
     }
 
-    let Some(url) = args.get("url").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(url) = args
+        .get("url")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
         return HermesToolResult::err("browser_navigate", "Missing required 'url'");
     };
     let origin = match validate_browser_navigation_url(url, ctx).await {
@@ -2391,10 +2528,11 @@ async fn tool_browser_navigate(args: Value, ctx: &HermesToolContext) -> HermesTo
     };
 
     if ctx.browser_sessions.is_some() {
-        let acquired = match resolve_and_lock_session("browser_navigate", &args, ctx, Some(&origin)).await {
-            Ok(a) => a,
-            Err(err_res) => return err_res,
-        };
+        let acquired =
+            match resolve_and_lock_session("browser_navigate", &args, ctx, Some(&origin)).await {
+                Ok(a) => a,
+                Err(err_res) => return err_res,
+            };
         let sess = acquired.session();
         let gate_info = match sess
             .prepare_step("browser_navigate", None, Some(url.to_string()))
@@ -2404,7 +2542,8 @@ async fn tool_browser_navigate(args: Value, ctx: &HermesToolContext) -> HermesTo
             Err(e) => return HermesToolResult::err("browser_navigate", e.to_string()),
         };
 
-        if let Err(err) = enforce_origin_policy_and_approval("browser_navigate", url, ctx, sess).await
+        if let Err(err) =
+            enforce_origin_policy_and_approval("browser_navigate", url, ctx, sess).await
         {
             sess.emit_step_failed(gate_info.step_index, "browser_navigate", 0, &err);
             return HermesToolResult::err("browser_navigate", err);
@@ -2419,12 +2558,7 @@ async fn tool_browser_navigate(args: Value, ctx: &HermesToolContext) -> HermesTo
                 )
                 .await
             {
-                sess.emit_step_failed(
-                    gate_info.step_index,
-                    "browser_navigate",
-                    0,
-                    e.to_string(),
-                );
+                sess.emit_step_failed(gate_info.step_index, "browser_navigate", 0, e.to_string());
                 return HermesToolResult::err("browser_navigate", e.to_string());
             }
         }
@@ -2453,7 +2587,11 @@ async fn tool_browser_navigate(args: Value, ctx: &HermesToolContext) -> HermesTo
                 let backend = sess.backend();
                 let fb = observe_after_browser_action(
                     &backend,
-                    &format!("Navigated session '{}' to {}", sess.session_id(), redacted_url),
+                    &format!(
+                        "Navigated session '{}' to {}",
+                        sess.session_id(),
+                        redacted_url
+                    ),
                     &PreActionBaseline::default(),
                     PostActionConfig {
                         initial_wait_ms: 60,
@@ -2552,7 +2690,9 @@ async fn tool_browser_navigate(args: Value, ctx: &HermesToolContext) -> HermesTo
         Ok(raw) => HermesToolResult::ok(
             "browser_navigate",
             format!("Navigated browser page to {redacted_url}"),
-            Some(json!({ "session_id": session_id, "url": redacted_url, "origin": origin.as_str(), "cdp": raw })),
+            Some(
+                json!({ "session_id": session_id, "url": redacted_url, "origin": origin.as_str(), "cdp": raw }),
+            ),
         ),
         Err(e) => HermesToolResult::err("browser_navigate", e.to_string()),
     }
@@ -2573,7 +2713,10 @@ async fn tool_browser_snapshot(args: Value, ctx: &HermesToolContext) -> HermesTo
         };
         let sess = acquired.session();
         let loc = selector.map(SemanticLocator::by_css);
-        let gate_info = match sess.prepare_step("browser_snapshot", loc.clone(), None).await {
+        let gate_info = match sess
+            .prepare_step("browser_snapshot", loc.clone(), None)
+            .await
+        {
             Ok(g) => g,
             Err(e) => return HermesToolResult::err("browser_snapshot", e.to_string()),
         };
@@ -2676,7 +2819,10 @@ async fn tool_browser_click(args: Value, ctx: &HermesToolContext) -> HermesToolR
         };
         let sess = acquired.session();
         let opt_loc = (!locator.is_empty()).then(|| locator.clone());
-        let gate_info = match sess.prepare_step("browser_click", opt_loc.clone(), None).await {
+        let gate_info = match sess
+            .prepare_step("browser_click", opt_loc.clone(), None)
+            .await
+        {
             Ok(g) => g,
             Err(e) => return HermesToolResult::err("browser_click", e.to_string()),
         };
@@ -2692,8 +2838,7 @@ async fn tool_browser_click(args: Value, ctx: &HermesToolContext) -> HermesToolR
                     .browser_click(sess.session_id(), effective_selector, x, y)
                     .await
                     .and_then(|r| {
-                        serde_json::to_value(&r)
-                            .map_err(|e| BotBrowserError::Cdp(e.to_string()))
+                        serde_json::to_value(&r).map_err(|e| BotBrowserError::Cdp(e.to_string()))
                     }),
                 _ => unreachable!(),
             }
@@ -2758,10 +2903,7 @@ async fn tool_browser_click(args: Value, ctx: &HermesToolContext) -> HermesToolR
                 let target_desc = opt_loc
                     .as_ref()
                     .map(|l| l.display_label())
-                    .or_else(|| {
-                        x.zip(y)
-                            .map(|(px, py)| format!("({:.0},{:.0})", px, py))
-                    })
+                    .or_else(|| x.zip(y).map(|(px, py)| format!("({:.0},{:.0})", px, py)))
                     .unwrap_or_else(|| "target".to_string());
                 let fb = observe_after_browser_action(
                     &backend,
@@ -2841,7 +2983,10 @@ async fn tool_browser_click(args: Value, ctx: &HermesToolContext) -> HermesToolR
 
     let session_id = resolve_session_id(&args, ctx);
     if let Some(orch) = ctx.bot_browser.as_ref() {
-        return match orch.browser_click(&session_id, effective_selector, x, y).await {
+        return match orch
+            .browser_click(&session_id, effective_selector, x, y)
+            .await
+        {
             Ok(res) => serialize_tool_json("browser_click", &res),
             Err(e) => HermesToolResult::err("browser_click", e.to_string()),
         };
@@ -2871,7 +3016,10 @@ async fn tool_browser_click(args: Value, ctx: &HermesToolContext) -> HermesToolR
             Err(e) => HermesToolResult::err("browser_click", e.to_string()),
         };
     }
-    HermesToolResult::err("browser_click", "Provide a ref_id / semantic locator / 'selector' or ('x', 'y')")
+    HermesToolResult::err(
+        "browser_click",
+        "Provide a ref_id / semantic locator / 'selector' or ('x', 'y')",
+    )
 }
 
 async fn tool_browser_hover(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
@@ -2890,7 +3038,10 @@ async fn tool_browser_hover(args: Value, ctx: &HermesToolContext) -> HermesToolR
         };
         let sess = acquired.session();
         let opt_loc = (!locator.is_empty()).then(|| locator.clone());
-        let gate_info = match sess.prepare_step("browser_hover", opt_loc.clone(), None).await {
+        let gate_info = match sess
+            .prepare_step("browser_hover", opt_loc.clone(), None)
+            .await
+        {
             Ok(g) => g,
             Err(e) => return HermesToolResult::err("browser_hover", e.to_string()),
         };
@@ -3032,7 +3183,10 @@ async fn tool_browser_type(args: Value, ctx: &HermesToolContext) -> HermesToolRe
         .filter(|s| !s.is_empty());
     let locator = parse_semantic_locator(&args, false);
     let effective_selector = selector.or(locator.css_selector.as_deref());
-    let submit = args.get("submit").and_then(|v| v.as_bool()).unwrap_or(false);
+    let submit = args
+        .get("submit")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let include_snapshot = args
         .get("include_snapshot")
         .and_then(|v| v.as_bool())
@@ -3051,7 +3205,10 @@ async fn tool_browser_type(args: Value, ctx: &HermesToolContext) -> HermesToolRe
         };
         let sess = acquired.session();
         let opt_loc = (!locator.is_empty()).then(|| locator.clone());
-        let gate_info = match sess.prepare_step("browser_type", opt_loc.clone(), None).await {
+        let gate_info = match sess
+            .prepare_step("browser_type", opt_loc.clone(), None)
+            .await
+        {
             Ok(g) => g,
             Err(e) => return HermesToolResult::err("browser_type", e.to_string()),
         };
@@ -3079,8 +3236,7 @@ async fn tool_browser_type(args: Value, ctx: &HermesToolContext) -> HermesToolRe
                     .browser_type(sess.session_id(), effective_selector, text, submit)
                     .await
                     .and_then(|r| {
-                        serde_json::to_value(&r)
-                            .map_err(|e| BotBrowserError::Cdp(e.to_string()))
+                        serde_json::to_value(&r).map_err(|e| BotBrowserError::Cdp(e.to_string()))
                     }),
                 _ => unreachable!(),
             }
@@ -3090,8 +3246,7 @@ async fn tool_browser_type(args: Value, ctx: &HermesToolContext) -> HermesToolRe
                     if submit {
                         let _ = backend.press_key("Enter").await;
                     }
-                    serde_json::to_value(&outcome)
-                        .map_err(|e| BotBrowserError::Cdp(e.to_string()))
+                    serde_json::to_value(&outcome).map_err(|e| BotBrowserError::Cdp(e.to_string()))
                 }
                 Err(e) => Err(e),
             }
@@ -3293,7 +3448,8 @@ async fn tool_browser_screenshot(args: Value, ctx: &HermesToolContext) -> Hermes
         .unwrap_or(false);
 
     let (png_bytes, gate_info_opt, session_opt) = if ctx.browser_sessions.is_some() {
-        let acquired = match resolve_and_lock_session("browser_screenshot", &args, ctx, None).await {
+        let acquired = match resolve_and_lock_session("browser_screenshot", &args, ctx, None).await
+        {
             Ok(a) => a,
             Err(err_res) => return err_res,
         };
@@ -3518,8 +3674,9 @@ async fn tool_browser_press_key(args: Value, ctx: &HermesToolContext) -> HermesT
         let elapsed_ms = start.elapsed().as_millis() as u64;
         return match res {
             Ok(outcome) => {
-                let base_val = serde_json::to_value(&outcome)
-                    .unwrap_or_else(|_| json!({ "ok": true, "operation": "press_key", "key": key }));
+                let base_val = serde_json::to_value(&outcome).unwrap_or_else(
+                    |_| json!({ "ok": true, "operation": "press_key", "key": key }),
+                );
                 let is_submit_key = key.eq_ignore_ascii_case("enter")
                     || key.eq_ignore_ascii_case("return")
                     || key.eq_ignore_ascii_case("escape");
@@ -3609,7 +3766,10 @@ async fn tool_browser_press_key(args: Value, ctx: &HermesToolContext) -> HermesT
 
 async fn tool_browser_scroll(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
     let delta_x = args.get("delta_x").and_then(|v| v.as_f64()).unwrap_or(0.0);
-    let delta_y = args.get("delta_y").and_then(|v| v.as_f64()).unwrap_or(400.0);
+    let delta_y = args
+        .get("delta_y")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(400.0);
     let include_snapshot = args
         .get("include_snapshot")
         .and_then(|v| v.as_bool())
@@ -3795,7 +3955,8 @@ async fn tool_browser_wait_for(args: Value, ctx: &HermesToolContext) -> HermesTo
                     .await
                 {
                     Ok(obs) => {
-                        let cond_ok = sel_present.is_none_or(|_| obs.selector_present == Some(true))
+                        let cond_ok = sel_present
+                            .is_none_or(|_| obs.selector_present == Some(true))
                             && selector_gone.is_none_or(|_| obs.selector_gone == Some(true))
                             && text_contains.is_none_or(|_| obs.text_contains == Some(true))
                             && text_absent.is_none_or(|_| obs.text_absent == Some(true))
@@ -4005,10 +4166,7 @@ async fn tool_browser_wait_for(args: Value, ctx: &HermesToolContext) -> HermesTo
                     .unwrap_or_else(|_| json!({ "ok": true, "operation": "wait_for" }));
                 let fb = observe_after_browser_action(
                     &backend,
-                    &format!(
-                        "Located {} ({elapsed_ms}ms)",
-                        locator.display_label()
-                    ),
+                    &format!("Located {} ({elapsed_ms}ms)", locator.display_label()),
                     &baseline,
                     PostActionConfig {
                         initial_wait_ms: 0,
@@ -4128,7 +4286,10 @@ async fn tool_browser_select_option(args: Value, ctx: &HermesToolContext) -> Her
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .or(option_unified);
-    let index = args.get("index").and_then(|v| v.as_u64()).map(|n| n as usize);
+    let index = args
+        .get("index")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize);
     let include_snapshot = args
         .get("include_snapshot")
         .and_then(|v| v.as_bool())
@@ -4183,8 +4344,9 @@ async fn tool_browser_select_option(args: Value, ctx: &HermesToolContext) -> Her
                     .or_else(|| value.map(ToString::to_string))
                     .or_else(|| index.map(|i| format!("#{i}")))
                     .unwrap_or_default();
-                let base_val = serde_json::to_value(&outcome)
-                    .unwrap_or_else(|_| json!({ "ok": true, "operation": "select_option", "selected": chosen }));
+                let base_val = serde_json::to_value(&outcome).unwrap_or_else(
+                    |_| json!({ "ok": true, "operation": "select_option", "selected": chosen }),
+                );
                 let fb = observe_after_browser_action(
                     &backend,
                     &format!(
@@ -4422,7 +4584,10 @@ async fn tool_browser_batch(args: Value, ctx: &HermesToolContext) -> HermesToolR
                     .or_else(|| step.get("value"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                let submit = step.get("submit").and_then(|v| v.as_bool()).unwrap_or(false);
+                let submit = step
+                    .get("submit")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 last_action_was_click_like = submit;
                 let loc = parse_semantic_locator(step, false);
                 let raw_sel = step.get("selector").and_then(|v| v.as_str());
@@ -4451,7 +4616,10 @@ async fn tool_browser_batch(args: Value, ctx: &HermesToolContext) -> HermesToolR
                         Err(e) => Err(e.to_string()),
                     }
                 } else {
-                    Err("type step requires a locator (ref_id / selector / aria_label / name_attr)".to_string())
+                    Err(
+                        "type step requires a locator (ref_id / selector / aria_label / name_attr)"
+                            .to_string(),
+                    )
                 }
             }
             "select" | "select_option" => {
@@ -4475,7 +4643,10 @@ async fn tool_browser_batch(args: Value, ctx: &HermesToolContext) -> HermesToolR
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .or(opt_u);
-                let index = step.get("index").and_then(|v| v.as_u64()).map(|n| n as usize);
+                let index = step
+                    .get("index")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize);
                 if is_sensitive_locator(&loc, raw_sel) {
                     Err("Refusing to manipulate sensitive field in browser_batch.".to_string())
                 } else if loc.is_empty() {
@@ -4499,7 +4670,9 @@ async fn tool_browser_batch(args: Value, ctx: &HermesToolContext) -> HermesToolR
                             }
                             Ok(format!(
                                 "selected {}",
-                                outcome.extracted_text.unwrap_or_else(|| "option".to_string())
+                                outcome
+                                    .extracted_text
+                                    .unwrap_or_else(|| "option".to_string())
                             ))
                         }
                         Err(e) => Err(e.to_string()),
@@ -4551,7 +4724,10 @@ async fn tool_browser_batch(args: Value, ctx: &HermesToolContext) -> HermesToolR
             "scroll" => {
                 last_action_was_click_like = false;
                 let dx = step.get("delta_x").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                let dy = step.get("delta_y").and_then(|v| v.as_f64()).unwrap_or(400.0);
+                let dy = step
+                    .get("delta_y")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(400.0);
                 step_desc = format!("scroll ({dx:.0},{dy:.0})");
                 backend
                     .scroll(dx, dy)
@@ -4749,7 +4925,11 @@ async fn tool_browser_batch(args: Value, ctx: &HermesToolContext) -> HermesToolR
     }
 
     let structured = json!({"ok": stopped_reason.is_none() || completed > 0, "completed": completed, "total": actions.len(), "duration_ms": total_ms, "stopped_reason": stopped_reason, "steps": step_logs, "transient_events": all_events, "url": final_url, "title": final_title, });
-    let res = HermesToolResult::ok("browser_batch", out.trim_end().to_string(), Some(structured));
+    let res = HermesToolResult::ok(
+        "browser_batch",
+        out.trim_end().to_string(),
+        Some(structured),
+    );
     if let Some(ref gate_info) = gate_opt {
         attach_resumed_context(res, gate_info)
     } else {
@@ -4774,15 +4954,27 @@ fn validate_browser_evaluate_script(script: &str) -> Result<(), String> {
         ("localstorage", "localStorage access is blocked"),
         ("sessionstorage", "sessionStorage access is blocked"),
         ("indexeddb", "indexedDB access is blocked"),
-        ("169.254.169.254", "cloud metadata endpoint access is blocked"),
-        ("metadata.google.internal", "cloud metadata endpoint access is blocked"),
-        ("navigator.credentials", "WebAuthn/credentials API access is blocked"),
+        (
+            "169.254.169.254",
+            "cloud metadata endpoint access is blocked",
+        ),
+        (
+            "metadata.google.internal",
+            "cloud metadata endpoint access is blocked",
+        ),
+        (
+            "navigator.credentials",
+            "WebAuthn/credentials API access is blocked",
+        ),
         ("type=\"password\"", "password field inspection is blocked"),
         ("type='password'", "password field inspection is blocked"),
         ("type==\"password\"", "password field inspection is blocked"),
         ("type==='password'", "password field inspection is blocked"),
         ("type=='password'", "password field inspection is blocked"),
-        ("type===\"password\"", "password field inspection is blocked"),
+        (
+            "type===\"password\"",
+            "password field inspection is blocked",
+        ),
     ];
     for (needle, reason) in BLOCKED_SUBSTRINGS {
         if compact.contains(needle) || lower.contains(needle) {
@@ -4790,7 +4982,10 @@ fn validate_browser_evaluate_script(script: &str) -> Result<(), String> {
         }
     }
     if lower.contains("password") && (lower.contains(".value") || lower.contains("getattribute")) {
-        return Err("Blocked browser_evaluate expression: reading password field values is prohibited".to_string());
+        return Err(
+            "Blocked browser_evaluate expression: reading password field values is prohibited"
+                .to_string(),
+        );
     }
     Ok(())
 }
@@ -4876,8 +5071,11 @@ async fn tool_browser_evaluate(args: Value, ctx: &HermesToolContext) -> HermesTo
     };
 
     let start = Instant::now();
-    let eval_res =
-        tokio::time::timeout(std::time::Duration::from_secs(6), backend.eval_js(&wrapped_js)).await;
+    let eval_res = tokio::time::timeout(
+        std::time::Duration::from_secs(6),
+        backend.eval_js(&wrapped_js),
+    )
+    .await;
     let elapsed_ms = start.elapsed().as_millis() as u64;
 
     let raw_val = match eval_res {
@@ -4896,7 +5094,12 @@ async fn tool_browser_evaluate(args: Value, ctx: &HermesToolContext) -> HermesTo
         Err(_) => {
             let msg = "browser_evaluate timed out after 6s".to_string();
             if let (Some((_, sess)), Some(gate_info)) = (&sess_opt, &gate_opt) {
-                sess.emit_step_failed(gate_info.step_index, "browser_evaluate", elapsed_ms, msg.clone());
+                sess.emit_step_failed(
+                    gate_info.step_index,
+                    "browser_evaluate",
+                    elapsed_ms,
+                    msg.clone(),
+                );
             }
             return HermesToolResult::err("browser_evaluate", msg);
         }
@@ -4995,10 +5198,11 @@ async fn tool_browser_extract_text(args: Value, ctx: &HermesToolContext) -> Herm
         .to_string();
 
     if ctx.browser_sessions.is_some() {
-        let acquired = match resolve_and_lock_session("browser_extract_text", &args, ctx, None).await {
-            Ok(a) => a,
-            Err(err_res) => return err_res,
-        };
+        let acquired =
+            match resolve_and_lock_session("browser_extract_text", &args, ctx, None).await {
+                Ok(a) => a,
+                Err(err_res) => return err_res,
+            };
         let sess = acquired.session();
         let gate_info = match sess
             .prepare_step("browser_extract_text", Some(locator.clone()), None)
@@ -5087,10 +5291,11 @@ async fn tool_browser_request_takeover(args: Value, ctx: &HermesToolContext) -> 
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
 
-    let acquired = match resolve_and_lock_session("browser_request_takeover", &args, ctx, None).await {
-        Ok(a) => a,
-        Err(err_res) => return err_res,
-    };
+    let acquired =
+        match resolve_and_lock_session("browser_request_takeover", &args, ctx, None).await {
+            Ok(a) => a,
+            Err(err_res) => return err_res,
+        };
     let sess = acquired.session();
     let gate_info = match sess
         .prepare_step("browser_request_takeover", None, None)
@@ -5501,12 +5706,18 @@ async fn tool_read_reference_file(args: Value, ctx: &HermesToolContext) -> Herme
     match fs::read(&verified_path) {
         Ok(bytes) => {
             let truncated = bytes.len() > max_bytes;
-            let slice = if truncated { &bytes[..max_bytes] } else { &bytes };
+            let slice = if truncated {
+                &bytes[..max_bytes]
+            } else {
+                &bytes
+            };
             let text = String::from_utf8_lossy(slice).into_owned();
             HermesToolResult::ok(
                 "read_reference_file",
                 text,
-                Some(json!({"filename": clean_name, "bytes_read": slice.len(), "total_bytes": bytes.len(), "truncated": truncated, })),
+                Some(
+                    json!({"filename": clean_name, "bytes_read": slice.len(), "total_bytes": bytes.len(), "truncated": truncated, }),
+                ),
             )
         }
         Err(e) => HermesToolResult::err(
@@ -5563,10 +5774,7 @@ async fn tool_browser_subagent(args: Value, ctx: &HermesToolContext) -> HermesTo
                 .render_system_block(ctx.current_tool_call_id.as_deref());
             let summary_body = format!(
                 "subagent_session_id: {}\nstatus: {:?}\niterations_used: {}\nsummary:\n{}",
-                resp.subagent_session_id,
-                resp.status,
-                resp.iterations_used,
-                resp.untrusted_summary
+                resp.subagent_session_id, resp.status, resp.iterations_used, resp.untrusted_summary
             );
             let structured = serde_json::to_value(&resp).ok();
             let mut res = if resp.status == BrowserSubagentStatus::Failed {
@@ -5654,7 +5862,9 @@ async fn tool_browser_health(args: Value, ctx: &HermesToolContext) -> HermesTool
     let Some(sess) = registry.get_session(&target_sid) else {
         return HermesToolResult::err(
             "browser_health",
-            format!("Browser session '{target_sid}' not found; navigate first or inspect active sessions."),
+            format!(
+                "Browser session '{target_sid}' not found; navigate first or inspect active sessions."
+            ),
         );
     };
 
@@ -5870,32 +6080,33 @@ async fn tool_vault_list(args: Value, ctx: &HermesToolContext) -> HermesToolResu
             Err(e) => return HermesToolResult::err("vault_list", e.to_string()),
         };
         let start = Instant::now();
-        let res = match sess.source() {
-            SessionBackendSource::Orchestrator { orchestrator, .. } => {
-                orchestrator.tool_vault_list(sess.session_id()).await
-            }
-            SessionBackendSource::Registered(backend) => {
-                if let Some(orch) = resolve_orchestrator_for_session(ctx, sess) {
-                    match backend.current_url().await {
-                        Ok(url) => match NormalizedOrigin::parse(&url) {
-                            Ok(origin) => orch.vault().list_for_origin(origin.as_str()).map(
-                                |credentials| VaultListResult {
-                                    origin: origin.as_str().to_string(),
-                                    credentials,
-                                },
-                            ),
+        let res =
+            match sess.source() {
+                SessionBackendSource::Orchestrator { orchestrator, .. } => {
+                    orchestrator.tool_vault_list(sess.session_id()).await
+                }
+                SessionBackendSource::Registered(backend) => {
+                    if let Some(orch) = resolve_orchestrator_for_session(ctx, sess) {
+                        match backend.current_url().await {
+                            Ok(url) => match NormalizedOrigin::parse(&url) {
+                                Ok(origin) => orch.vault().list_for_origin(origin.as_str()).map(
+                                    |credentials| VaultListResult {
+                                        origin: origin.as_str().to_string(),
+                                        credentials,
+                                    },
+                                ),
+                                Err(e) => Err(e),
+                            },
                             Err(e) => Err(e),
-                        },
-                        Err(e) => Err(e),
-                    }
-                } else {
-                    Err(BotBrowserError::Cdp(
+                        }
+                    } else {
+                        Err(BotBrowserError::Cdp(
                         "Built-in CEF BotBrowserOrchestrator is not attached to HermesToolContext"
                             .to_string(),
                     ))
+                    }
                 }
-            }
-        };
+            };
         let elapsed_ms = start.elapsed().as_millis() as u64;
         return match res {
             Ok(list_res) => {
@@ -5949,7 +6160,8 @@ async fn tool_vault_request_card(args: Value, ctx: &HermesToolContext) -> Hermes
         .unwrap_or(true);
 
     if ctx.browser_sessions.is_some() {
-        let acquired = match resolve_and_lock_session("vault_request_card", &args, ctx, None).await {
+        let acquired = match resolve_and_lock_session("vault_request_card", &args, ctx, None).await
+        {
             Ok(a) => a,
             Err(err_res) => return err_res,
         };
@@ -6058,7 +6270,8 @@ async fn tool_vault_request_card(args: Value, ctx: &HermesToolContext) -> Hermes
                         let latest_cred = resolve_orchestrator_for_session(ctx, sess)
                             .and_then(|orch| orch.vault().list_for_origin(origin.as_str()).ok())
                             .and_then(|mut list| list.drain(..).next());
-                        let (status, credential_id, account_hint) = if let Some(meta) = latest_cred {
+                        let (status, credential_id, account_hint) = if let Some(meta) = latest_cred
+                        {
                             (
                                 if outcome.resumed {
                                     "saved".to_string()
@@ -6168,35 +6381,37 @@ async fn tool_vault_fill(args: Value, ctx: &HermesToolContext) -> HermesToolResu
             Err(e) => return HermesToolResult::err("vault_fill", e.to_string()),
         };
         let start = Instant::now();
-        let fill_outcome: Result<(VaultFillResult, Option<String>), BotBrowserError> =
-            match sess.source() {
-                SessionBackendSource::Orchestrator { orchestrator, .. } => {
-                    match orchestrator
-                        .tool_vault_fill(
-                            sess.session_id(),
-                            &task_id,
-                            ctx.chat_id,
-                            credential_id,
-                            selectors.clone(),
-                        )
-                        .await
-                    {
-                        Ok(res) => {
-                            let page_url = sess.backend().current_url().await.ok();
-                            Ok((res, page_url))
-                        }
-                        Err(e) => Err(e),
+        let fill_outcome: Result<(VaultFillResult, Option<String>), BotBrowserError> = match sess
+            .source()
+        {
+            SessionBackendSource::Orchestrator { orchestrator, .. } => {
+                match orchestrator
+                    .tool_vault_fill(
+                        sess.session_id(),
+                        &task_id,
+                        ctx.chat_id,
+                        credential_id,
+                        selectors.clone(),
+                    )
+                    .await
+                {
+                    Ok(res) => {
+                        let page_url = sess.backend().current_url().await.ok();
+                        Ok((res, page_url))
                     }
+                    Err(e) => Err(e),
                 }
-                SessionBackendSource::Registered(backend) => {
-                    let Some(orch) = resolve_orchestrator_for_session(ctx, sess) else {
-                        let elapsed_ms = start.elapsed().as_millis() as u64;
-                        let err_msg = "Built-in CEF BotBrowserOrchestrator is not attached to HermesToolContext";
-                        sess.emit_step_failed(gate_info.step_index, "vault_fill", elapsed_ms, err_msg);
-                        return HermesToolResult::err("vault_fill", err_msg);
-                    };
+            }
+            SessionBackendSource::Registered(backend) => {
+                let Some(orch) = resolve_orchestrator_for_session(ctx, sess) else {
+                    let elapsed_ms = start.elapsed().as_millis() as u64;
+                    let err_msg =
+                        "Built-in CEF BotBrowserOrchestrator is not attached to HermesToolContext";
+                    sess.emit_step_failed(gate_info.step_index, "vault_fill", elapsed_ms, err_msg);
+                    return HermesToolResult::err("vault_fill", err_msg);
+                };
 
-                    async {
+                async {
                         let meta = orch.vault().get_meta(credential_id)?;
                         let current_url = backend.current_url().await?;
                         let page_origin = NormalizedOrigin::parse(&current_url)?;
@@ -6279,8 +6494,8 @@ async fn tool_vault_fill(args: Value, ctx: &HermesToolContext) -> HermesToolResu
                         ))
                     }
                     .await
-                }
-            };
+            }
+        };
 
         let elapsed_ms = start.elapsed().as_millis() as u64;
         return match fill_outcome {
@@ -6786,7 +7001,8 @@ async fn tool_human_assist_click(args: Value, ctx: &HermesToolContext) -> Hermes
     let task_id = resolve_task_id(&args, ctx);
 
     if ctx.browser_sessions.is_some() {
-        let acquired = match resolve_and_lock_session("human_assist_click", &args, ctx, None).await {
+        let acquired = match resolve_and_lock_session("human_assist_click", &args, ctx, None).await
+        {
             Ok(a) => a,
             Err(err_res) => return err_res,
         };
@@ -6969,7 +7185,10 @@ async fn tool_human_assist_click(args: Value, ctx: &HermesToolContext) -> Hermes
 // ----------------------------------------------------------------------------
 
 /// Synthesizes deterministic PCM/RIFF WAVE speech cadence audio in pure Rust.
-pub fn synthesize_speech_wav(text: &str, sample_rate: u32) -> Result<(Vec<u8>, u64, Vec<u8>), String> {
+pub fn synthesize_speech_wav(
+    text: &str,
+    sample_rate: u32,
+) -> Result<(Vec<u8>, u64, Vec<u8>), String> {
     let sr = sample_rate.clamp(8000, 48000);
     let chars: Vec<char> = text.chars().collect();
     let syllable_ms = 75usize;
@@ -6980,7 +7199,8 @@ pub fn synthesize_speech_wav(text: &str, sample_rate: u32) -> Result<(Vec<u8>, u
 
     for idx in 0..syl_count {
         let ch = chars.get(idx).copied().unwrap_or(' ');
-        let is_pause = ch.is_whitespace() || matches!(ch, ',' | '.' | '!' | '?' | ';' | '，' | '。');
+        let is_pause =
+            ch.is_whitespace() || matches!(ch, ',' | '.' | '!' | '?' | ';' | '，' | '。');
         let code = ch as u32;
         let base_freq = 160.0 + ((code % 19) as f64) * 14.0;
         let formant2 = base_freq * 2.25;
@@ -7206,7 +7426,12 @@ async fn execute_openai_image_gen_request(
 }
 
 async fn tool_text_to_speech(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
-    let Some(text) = args.get("text").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(text) = args
+        .get("text")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
         return HermesToolResult::err("text_to_speech", "Missing required 'text' parameter");
     };
     let provider = args
@@ -7267,7 +7492,12 @@ async fn tool_text_to_speech(args: Value, ctx: &HermesToolContext) -> HermesTool
             );
         }
         match execute_openai_tts_request(&ctx.http_client, endpoint, api_key, voice, text).await {
-            Ok(bytes) => (bytes, "custom_tts".to_string(), "audio/wav".to_string(), "wav"),
+            Ok(bytes) => (
+                bytes,
+                "custom_tts".to_string(),
+                "audio/wav".to_string(),
+                "wav",
+            ),
             Err(err) => {
                 return media_provider_unavailable(
                     "text_to_speech",
@@ -7338,7 +7568,12 @@ async fn tool_text_to_speech(args: Value, ctx: &HermesToolContext) -> HermesTool
             );
         }
         match resp.bytes().await {
-            Ok(bytes) => (bytes.to_vec(), "elevenlabs".to_string(), "audio/mpeg".to_string(), "mp3"),
+            Ok(bytes) => (
+                bytes.to_vec(),
+                "elevenlabs".to_string(),
+                "audio/mpeg".to_string(),
+                "mp3",
+            ),
             Err(e) => {
                 return media_provider_unavailable(
                     "text_to_speech",
@@ -7368,13 +7603,18 @@ async fn tool_text_to_speech(args: Value, ctx: &HermesToolContext) -> HermesTool
                 Ok(p) => p,
                 Err(e) => return HermesToolResult::err("text_to_speech", e),
             },
-            Err(_) => return HermesToolResult::err("text_to_speech", "SecurityEngine lock poisoned"),
+            Err(_) => {
+                return HermesToolResult::err("text_to_speech", "SecurityEngine lock poisoned");
+            }
         };
         if let Some(parent) = resolved.parent() {
             let _ = fs::create_dir_all(parent);
         }
         if let Err(e) = fs::write(&resolved, &bytes) {
-            return HermesToolResult::err("text_to_speech", format!("Failed writing TTS audio: {e}"));
+            return HermesToolResult::err(
+                "text_to_speech",
+                format!("Failed writing TTS audio: {e}"),
+            );
         }
         saved_path = Some(resolved.display().to_string());
     }
@@ -7387,7 +7627,11 @@ async fn tool_text_to_speech(args: Value, ctx: &HermesToolContext) -> HermesTool
         format!(
             "Synthesized {} bytes ({}) via {}",
             bytes.len(),
-            if is_riff_wave { "RIFF/WAVE" } else { mime.as_str() },
+            if is_riff_wave {
+                "RIFF/WAVE"
+            } else {
+                mime.as_str()
+            },
             used_provider,
         ),
         Some(json!({
@@ -7425,7 +7669,12 @@ async fn tool_speech_to_text(args: Value, ctx: &HermesToolContext) -> HermesTool
     let audio_bytes = if let Some(b64) = args.get("audio_base64").and_then(|v| v.as_str()) {
         match base64_decode(b64) {
             Ok(b) => b,
-            Err(e) => return HermesToolResult::err("speech_to_text", format!("Invalid audio_base64: {e}")),
+            Err(e) => {
+                return HermesToolResult::err(
+                    "speech_to_text",
+                    format!("Invalid audio_base64: {e}"),
+                );
+            }
         }
     } else if let Some(raw_path) = args.get("audio_path").and_then(|v| v.as_str()) {
         let resolved = match ctx.security.read() {
@@ -7433,11 +7682,18 @@ async fn tool_speech_to_text(args: Value, ctx: &HermesToolContext) -> HermesTool
                 Ok(p) => p,
                 Err(e) => return HermesToolResult::err("speech_to_text", e),
             },
-            Err(_) => return HermesToolResult::err("speech_to_text", "SecurityEngine lock poisoned"),
+            Err(_) => {
+                return HermesToolResult::err("speech_to_text", "SecurityEngine lock poisoned");
+            }
         };
         match fs::read(&resolved) {
             Ok(b) => b,
-            Err(e) => return HermesToolResult::err("speech_to_text", format!("Failed reading audio: {e}")),
+            Err(e) => {
+                return HermesToolResult::err(
+                    "speech_to_text",
+                    format!("Failed reading audio: {e}"),
+                );
+            }
         }
     } else {
         return HermesToolResult::err("speech_to_text", "Provide 'audio_path' or 'audio_base64'");
@@ -7474,7 +7730,10 @@ async fn tool_speech_to_text(args: Value, ctx: &HermesToolContext) -> HermesTool
         }
         (ep.as_str(), "custom_stt")
     } else if matches!(provider.as_str(), "openai" | "whisper" | "auto") {
-        ("https://api.openai.com/v1/audio/transcriptions", "openai_whisper")
+        (
+            "https://api.openai.com/v1/audio/transcriptions",
+            "openai_whisper",
+        )
     } else {
         return media_provider_unavailable(
             "speech_to_text",
@@ -7516,10 +7775,18 @@ async fn tool_speech_to_text(args: Value, ctx: &HermesToolContext) -> HermesTool
 }
 
 async fn tool_vision_analyze(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
-    let Some(prompt) = args.get("prompt").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(prompt) = args
+        .get("prompt")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
         return HermesToolResult::err("vision_analyze", "Missing required 'prompt'");
     };
-    let detail = args.get("detail").and_then(|v| v.as_str()).unwrap_or("auto");
+    let detail = args
+        .get("detail")
+        .and_then(|v| v.as_str())
+        .unwrap_or("auto");
     let requested_model = args
         .get("model")
         .and_then(|v| v.as_str())
@@ -7527,7 +7794,9 @@ async fn tool_vision_analyze(args: Value, ctx: &HermesToolContext) -> HermesTool
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
 
-    let (image_ref_url, meta_extra) = if let Some(image_url) = args.get("image_url").and_then(|v| v.as_str()) {
+    let (image_ref_url, meta_extra) = if let Some(image_url) =
+        args.get("image_url").and_then(|v| v.as_str())
+    {
         let trimmed = image_url.trim();
         if trimmed.is_empty() {
             return HermesToolResult::err("vision_analyze", "'image_url' cannot be empty");
@@ -7545,7 +7814,12 @@ async fn tool_vision_analyze(args: Value, ctx: &HermesToolContext) -> HermesTool
         let bytes = if let Some(b64) = args.get("image_base64").and_then(|v| v.as_str()) {
             match base64_decode(b64) {
                 Ok(b) => b,
-                Err(e) => return HermesToolResult::err("vision_analyze", format!("Invalid image_base64: {e}")),
+                Err(e) => {
+                    return HermesToolResult::err(
+                        "vision_analyze",
+                        format!("Invalid image_base64: {e}"),
+                    );
+                }
             }
         } else if let Some(raw_path) = args.get("image_path").and_then(|v| v.as_str()) {
             let resolved = match ctx.security.read() {
@@ -7553,11 +7827,18 @@ async fn tool_vision_analyze(args: Value, ctx: &HermesToolContext) -> HermesTool
                     Ok(p) => p,
                     Err(e) => return HermesToolResult::err("vision_analyze", e),
                 },
-                Err(_) => return HermesToolResult::err("vision_analyze", "SecurityEngine lock poisoned"),
+                Err(_) => {
+                    return HermesToolResult::err("vision_analyze", "SecurityEngine lock poisoned");
+                }
             };
             match fs::read(&resolved) {
                 Ok(b) => b,
-                Err(e) => return HermesToolResult::err("vision_analyze", format!("Failed reading image: {e}")),
+                Err(e) => {
+                    return HermesToolResult::err(
+                        "vision_analyze",
+                        format!("Failed reading image: {e}"),
+                    );
+                }
             }
         } else {
             return HermesToolResult::err(
@@ -7613,7 +7894,10 @@ async fn tool_vision_analyze(args: Value, ctx: &HermesToolContext) -> HermesTool
         }
         (ep.as_str(), "custom_vision")
     } else {
-        ("https://api.openai.com/v1/chat/completions", "openai_vision")
+        (
+            "https://api.openai.com/v1/chat/completions",
+            "openai_vision",
+        )
     };
 
     let Some(ref key) = api_key else {
@@ -7675,10 +7959,18 @@ fn probe_basic_image_header(bytes: &[u8]) -> (u32, u32, String, bool) {
 }
 
 async fn tool_image_generate(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
-    let Some(prompt) = args.get("prompt").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(prompt) = args
+        .get("prompt")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
         return HermesToolResult::err("image_generate", "Missing required 'prompt'");
     };
-    let size = args.get("size").and_then(|v| v.as_str()).unwrap_or("1024x1024");
+    let size = args
+        .get("size")
+        .and_then(|v| v.as_str())
+        .unwrap_or("1024x1024");
     let provider = args
         .get("provider")
         .and_then(|v| v.as_str())
@@ -7696,9 +7988,10 @@ async fn tool_image_generate(args: Value, ctx: &HermesToolContext) -> HermesTool
         );
     }
 
-    let custom_endpoint = fabushi_harness::brand::BrandEnvResolver::resolve("IMAGE_GEN_ENDPOINT_URL")
-        .map(|v| v.value.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let custom_endpoint =
+        fabushi_harness::brand::BrandEnvResolver::resolve("IMAGE_GEN_ENDPOINT_URL")
+            .map(|v| v.value.trim().to_string())
+            .filter(|s| !s.is_empty());
     let api_key = fabushi_harness::brand::BrandEnvResolver::resolve("IMAGE_GEN_API_KEY")
         .map(|v| v.value)
         .or_else(|| std::env::var("OPENAI_API_KEY").ok())
@@ -7752,11 +8045,17 @@ async fn tool_image_generate(args: Value, ctx: &HermesToolContext) -> HermesTool
                     );
                 }
             };
-            let saved =
-                maybe_write_asset(args.get("output_path").and_then(|v| v.as_str()), &bytes, ctx);
+            let saved = maybe_write_asset(
+                args.get("output_path").and_then(|v| v.as_str()),
+                &bytes,
+                ctx,
+            );
             HermesToolResult::ok(
                 "image_generate",
-                format!("Generated image ({} bytes) via {provider_label}", bytes.len()),
+                format!(
+                    "Generated image ({} bytes) via {provider_label}",
+                    bytes.len()
+                ),
                 Some(json!({
                     "provider": provider_label,
                     "format": "png",
@@ -7784,7 +8083,12 @@ async fn tool_image_generate(args: Value, ctx: &HermesToolContext) -> HermesTool
 }
 
 async fn tool_video_generate(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
-    let Some(prompt) = args.get("prompt").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(prompt) = args
+        .get("prompt")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
         return HermesToolResult::err("video_generate", "Missing required 'prompt'");
     };
     let duration_secs = args
@@ -7883,9 +8187,13 @@ async fn tool_video_generate(args: Value, ctx: &HermesToolContext) -> HermesTool
         }
     };
     let saved = if let Some(b64) = body.get("video_base64").and_then(Value::as_str) {
-        base64_decode(b64)
-            .ok()
-            .and_then(|bytes| maybe_write_asset(args.get("output_path").and_then(|v| v.as_str()), &bytes, ctx))
+        base64_decode(b64).ok().and_then(|bytes| {
+            maybe_write_asset(
+                args.get("output_path").and_then(|v| v.as_str()),
+                &bytes,
+                ctx,
+            )
+        })
     } else {
         None
     };
@@ -7932,4 +8240,3 @@ pub fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
         .decode(clean.as_bytes())
         .map_err(|e| format!("Invalid base64: {e}"))
 }
-

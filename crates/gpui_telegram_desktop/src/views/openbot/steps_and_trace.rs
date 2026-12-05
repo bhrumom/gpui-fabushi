@@ -6,14 +6,13 @@ use std::collections::{BTreeSet, HashSet};
 use std::f32::consts::{FRAC_PI_2, TAU};
 
 use chrono::DateTime;
-use crate::i18n::tr_str;
-use gpui::prelude::FluentBuilder;
-use gpui::*;
 use fabushi_ui_specs::contracts::conversation::{
     ConversationMemoryChange, ConversationMemoryChangeAction, ConversationSubagent,
     ConversationSubagentStatus, ConversationSubagentStepKind, ConversationTraceStepKind,
     ConversationTurnTrace,
 };
+use gpui::prelude::FluentBuilder;
+use gpui::*;
 use serde::{Deserialize, Serialize};
 
 use crate::theme::openbot_palette::OpenBotPalette;
@@ -477,7 +476,11 @@ pub fn render_agent_steps(state: &AgentStepsState, palette: &OpenBotPalette) -> 
                 .flex()
                 .items_start()
                 .gap(px(7.0))
-                .child(div().pt(px(2.0)).child(tg_icon_rgba(icon, 13.0, icon_color)))
+                .child(
+                    div()
+                        .pt(px(2.0))
+                        .child(tg_icon_rgba(icon, 13.0, icon_color)),
+                )
                 .child(step_body),
         );
     }
@@ -552,7 +555,9 @@ pub fn render_agent_steps(state: &AgentStepsState, palette: &OpenBotPalette) -> 
                     )
                 }),
         )
-        .when(state.expanded && !state.steps.is_empty(), |el| el.child(list_viewport))
+        .when(state.expanded && !state.steps.is_empty(), |el| {
+            el.child(list_viewport)
+        })
 }
 
 /// The 4 canonical Gantt span kinds in `TraceWaterfallDialog`.
@@ -781,7 +786,11 @@ pub fn format_trace_duration(ms: u64, is_zh: bool) -> String {
         let whole = ms % 1_000 == 0;
         if whole {
             let s = ms / 1_000;
-            return if is_zh { format!("{s}秒") } else { format!("{s}s") };
+            return if is_zh {
+                format!("{s}秒")
+            } else {
+                format!("{s}s")
+            };
         }
         return if is_zh {
             format!("{secs:.1}秒")
@@ -920,7 +929,11 @@ impl TraceWaterfallState {
                 ConversationTraceStepKind::Message => {
                     llm_calls += 1;
                     (
-                        if step.recipient_agent_ids.as_ref().is_some_and(|r| !r.is_empty()) {
+                        if step
+                            .recipient_agent_ids
+                            .as_ref()
+                            .is_some_and(|r| !r.is_empty())
+                        {
                             TraceSpanKind::Handoff
                         } else {
                             TraceSpanKind::Model
@@ -999,8 +1012,14 @@ impl TraceWaterfallState {
         let total_tokens = spans.iter().filter_map(|s| s.tokens).sum();
         let cached_input_tokens = spans.iter().filter_map(|s| s.cached_input).sum();
         let total_cost_usd = spans.iter().filter_map(|s| s.cost_usd).sum();
-        let llm_calls = spans.iter().filter(|s| s.kind == TraceSpanKind::Model).count();
-        let tool_calls = spans.iter().filter(|s| s.kind == TraceSpanKind::Tool).count();
+        let llm_calls = spans
+            .iter()
+            .filter(|s| s.kind == TraceSpanKind::Model)
+            .count();
+        let tool_calls = spans
+            .iter()
+            .filter(|s| s.kind == TraceSpanKind::Tool)
+            .count();
         let error_count = spans.iter().filter(|s| s.failed).count();
         Self {
             open: true,
@@ -1028,7 +1047,10 @@ impl TraceWaterfallState {
         if self.llm_calls > 0 {
             self.llm_calls
         } else {
-            self.spans.iter().filter(|s| s.kind == TraceSpanKind::Model).count()
+            self.spans
+                .iter()
+                .filter(|s| s.kind == TraceSpanKind::Model)
+                .count()
         }
     }
 
@@ -1036,7 +1058,10 @@ impl TraceWaterfallState {
         if self.tool_calls > 0 {
             self.tool_calls
         } else {
-            self.spans.iter().filter(|s| s.kind == TraceSpanKind::Tool).count()
+            self.spans
+                .iter()
+                .filter(|s| s.kind == TraceSpanKind::Tool)
+                .count()
         }
     }
 
@@ -1155,14 +1180,7 @@ impl TraceWaterfallState {
     }
 }
 
-fn paint_filled_rect(
-    window: &mut Window,
-    x0: f32,
-    y0: f32,
-    x1: f32,
-    y1: f32,
-    color: Hsla,
-) {
+fn paint_filled_rect(window: &mut Window, x0: f32, y0: f32, x1: f32, y1: f32, color: Hsla) {
     if x1 <= x0 || y1 <= y0 {
         return;
     }
@@ -1179,22 +1197,295 @@ fn paint_filled_rect(
 
 /// Renders the Gantt `TraceWaterfallDialog` with 5 hue bands, 5 time-axis ticks, collapsible span
 /// list, search filter bar, token/cost metrics, `1/2/5/10x` replay controls, and GPUI `canvas(...)` bars.
-pub fn render_trace_waterfall_dialog(
-    state: &TraceWaterfallState,
-    palette: &OpenBotPalette,
-) -> Div {
-    div().p(px(16.0)).rounded(px(12.0)).bg(palette.bg_surface()).border_1().border_color(palette.border())
-        .child(div().text_size(px(13.0)).text_color(palette.text_primary()).child(format!("Trace ({} spans)", state.spans.len())))
+pub fn render_trace_waterfall_dialog(state: &TraceWaterfallState, palette: &OpenBotPalette) -> Div {
+    let surface = pal_rgba(palette, "--openbot-bg-surface", 0x212121);
+    let raised = pal_rgba(palette, "--openbot-bg-surface-raised", 0x242424);
+    let border = pal_rgba(palette, "--openbot-border-strong", 0x333335);
+    let ring = pal_rgba(palette, "--openbot-dialog-ring", 0x3A3A3D);
+    let text_primary = pal_rgba(palette, "--openbot-text-primary", 0xFFFFFF);
+    let text_secondary = pal_rgba(palette, "--openbot-text-secondary", 0xDCDCDC);
+    let text_muted = pal_rgba(palette, "--openbot-text-muted", 0x979797);
+    let accent = pal_rgba(palette, "--openbot-accent", 0x007CF7);
+    let on_accent = pal_rgba(palette, "--openbot-text-on-accent", 0xFFFFFF);
+    let danger = pal_rgba(palette, "--openbot-danger", 0xFD2F3B);
+
+    let visible = state.filtered_spans();
+    let ticks = state.time_ticks_ms();
+    let axis_max_ms = ticks
+        .last()
+        .copied()
+        .unwrap_or_else(|| state.total_duration_ms())
+        .max(state.total_duration_ms())
+        .max(1);
+
+    let mut speed_row = div().flex().items_center().gap(px(4.0));
+    for speed in TRACE_REPLAY_SPEEDS {
+        let active = state.replay_speed == speed;
+        speed_row = speed_row.child(
+            div()
+                .h(px(24.0))
+                .px(px(8.0))
+                .rounded(px(6.0))
+                .bg(if active { accent } else { raised })
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if active { on_accent } else { text_secondary })
+                .child(format!("{speed}x")),
+        );
+    }
+
+    let mut tick_header = div()
+        .flex_1()
+        .flex()
+        .items_center()
+        .justify_between()
+        .px(px(6.0));
+    for t_ms in &ticks {
+        tick_header = tick_header.child(
+            div()
+                .text_size(px(10.0))
+                .text_color(text_muted)
+                .child(format!("{t_ms}ms")),
+        );
+    }
+
+    let mut span_rows = div().flex().flex_col().gap(px(4.0));
+    for span in &visible {
+        let hue_rgb = TRACE_HUE_BANDS[span.hue_band % TRACE_HUE_BANDS.len()];
+        let bar_color: Hsla = if span.failed {
+            danger.into()
+        } else {
+            rgb(hue_rgb).into()
+        };
+        let grid_color: Hsla = border.into();
+        let cursor_color: Hsla = accent.into();
+        let start_frac = (span.start_ms as f32 / axis_max_ms as f32).clamp(0.0, 1.0);
+        let end_frac = (span.end_ms as f32 / axis_max_ms as f32).clamp(start_frac, 1.0);
+        let cursor_frac = (state.replay_cursor_ms as f32 / axis_max_ms as f32).clamp(0.0, 1.0);
+        let is_selected = state.selected_span_id.as_deref() == Some(span.id.as_str());
+        let indent_px = (span.depth as f32) * 14.0;
+
+        span_rows = span_rows.child(
+            div()
+                .h(px(28.0))
+                .px(px(8.0))
+                .rounded(px(8.0))
+                .bg(if is_selected {
+                    raised
+                } else {
+                    rgba(0x00000000)
+                })
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .w(px(210.0))
+                        .pl(px(indent_px))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .min_w(px(0.0))
+                        .child(tg_icon_rgba(
+                            span.icon.icon_name(),
+                            12.0,
+                            if span.failed { danger } else { rgb(hue_rgb) },
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(text_primary)
+                                .truncate()
+                                .child(span.label.clone()),
+                        ),
+                )
+                .child(
+                    div().flex_1().h(px(18.0)).child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, _, window, _cx| {
+                                let bx = f32::from(bounds.origin.x);
+                                let by = f32::from(bounds.origin.y);
+                                let bw = f32::from(bounds.size.width).max(1.0);
+                                let bh = f32::from(bounds.size.height).max(1.0);
+                                for tick_i in 0..TRACE_TICK_COUNT {
+                                    let tx =
+                                        bx + (tick_i as f32 / (TRACE_TICK_COUNT - 1) as f32) * bw;
+                                    paint_filled_rect(
+                                        window,
+                                        tx,
+                                        by,
+                                        tx + 1.0,
+                                        by + bh,
+                                        grid_color,
+                                    );
+                                }
+                                let x0 = bx + start_frac * bw;
+                                let x1 = (bx + end_frac * bw).max(x0 + 3.0).min(bx + bw);
+                                paint_filled_rect(
+                                    window,
+                                    x0,
+                                    by + 3.0,
+                                    x1,
+                                    by + bh - 3.0,
+                                    bar_color,
+                                );
+                                let cx_px = bx + cursor_frac * bw;
+                                paint_filled_rect(
+                                    window,
+                                    cx_px,
+                                    by,
+                                    cx_px + 1.5,
+                                    by + bh,
+                                    cursor_color,
+                                );
+                            },
+                        )
+                        .size_full(),
+                    ),
+                )
+                .child(
+                    div()
+                        .w(px(54.0))
+                        .flex_shrink_0()
+                        .text_size(px(11.0))
+                        .text_color(text_muted)
+                        .child(format!("{}ms", span.duration_ms())),
+                ),
+        );
+    }
+
+    div()
+        .w(px(720.0))
+        .max_h(px(520.0))
+        .rounded(px(20.0))
+        .bg(surface)
+        .border_1()
+        .border_color(ring)
+        .p(px(16.0))
+        .occlude()
+        .flex()
+        .flex_col()
+        .gap(px(12.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_size(px(15.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(text_primary)
+                                .child(state.title.clone()),
+                        )
+                        .child(
+                            div()
+                                .px(px(8.0))
+                                .py(px(2.0))
+                                .rounded_full()
+                                .bg(raised)
+                                .text_size(px(11.0))
+                                .text_color(text_muted)
+                                .child(format!(
+                                    "{} tok · {} cached · ${:.4}",
+                                    state.total_tokens,
+                                    state.cached_input_tokens,
+                                    state.total_cost_usd
+                                )),
+                        ),
+                )
+                .child(speed_row),
+        )
+        .child(
+            div()
+                .cursor_text()
+                .h(px(30.0))
+                .px(px(10.0))
+                .rounded(px(8.0))
+                .bg(raised)
+                .border_1()
+                .border_color(border)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(tg_icon_rgba(IconName::Search, 13.0, text_muted))
+                        .child(crate::components::ui::render_single_line_input_text(
+                            crate::components::ui::SingleLineInputProps {
+                                text: &state.search_query,
+                                preedit: None,
+                                placeholder: "Filter spans (Cmd+F)…",
+                                focused: !state.search_query.is_empty(),
+                                masked: false,
+                                selected_all: false,
+                                font_size_px: 12.0,
+                                text_color: text_primary,
+                                placeholder_color: text_muted,
+                                caret_color: text_primary,
+                                preedit_color: text_primary,
+                                preedit_underline_color: text_muted,
+                                selection_bg: border,
+                                anchor_key: crate::components::ui::ImeAnchorKey::OpenBotInput,
+                            },
+                        )),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(text_muted)
+                        .child(format!("{}/{} spans", visible.len(), state.spans.len())),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .px(px(8.0))
+                .child(
+                    div()
+                        .w(px(210.0))
+                        .text_size(px(11.0))
+                        .text_color(text_muted)
+                        .child("Span"),
+                )
+                .child(tick_header)
+                .child(
+                    div()
+                        .w(px(54.0))
+                        .text_size(px(11.0))
+                        .text_color(text_muted)
+                        .child("Time"),
+                ),
+        )
+        .child(
+            div()
+                .id("openbot-trace-waterfall-rows")
+                .flex_1()
+                .min_h(px(0.0))
+                .overflow_y_scroll()
+                .child(span_rows),
+        )
 }
 
-fn paint_rounded_pill(
-    window: &mut Window,
-    x0: f32,
-    y0: f32,
-    x1: f32,
-    y1: f32,
-    color: Hsla,
-) {
+fn paint_rounded_pill(window: &mut Window, x0: f32, y0: f32, x1: f32, y1: f32, color: Hsla) {
     paint_filled_rect(window, x0, y0, x1, y1, color);
 }
 
@@ -1213,9 +1504,916 @@ pub fn render_interactive_trace_waterfall_modal<V: 'static>(
     cx: &mut Context<V>,
     on_action: impl Fn(&mut V, TraceModalAction, &mut Context<V>) + Clone + 'static,
 ) -> AnyElement {
-    let _ = (search_focused, cx, on_action);
-    div().id("trace-waterfall-modal").p(px(18.0)).rounded(px(14.0)).bg(palette.bg_surface()).border_1().border_color(palette.border())
-        .child(div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).text_color(palette.text_primary()).child(format!("{} ({})", tr_str(lang_id, "执行追踪", "Execution Trace"), state.spans.len())))
+    let is_zh = lang_id.starts_with("zh");
+    let is_dark = matches!(
+        palette.scheme,
+        crate::theme::openbot_palette::OpenBotColorScheme::Dark
+    );
+    let surface = pal_rgba(palette, "--openbot-bg-surface", 0x1C1C1E);
+    let raised = pal_rgba(palette, "--openbot-bg-surface-raised", 0x262629);
+    let hover_bg = pal_rgba(palette, "--openbot-hover", 0x2C2C30);
+    let border = pal_rgba(palette, "--openbot-border-strong", 0x333336);
+    let hairline = pal_rgba(palette, "--openbot-border-hairline", 0x2A2A2D);
+    let ring = pal_rgba(palette, "--openbot-dialog-ring", 0x3A3A3D);
+    let text_primary = pal_rgba(palette, "--openbot-text-primary", 0xFFFFFF);
+    let text_secondary = pal_rgba(palette, "--openbot-text-secondary", 0xD4D4D8);
+    let text_muted = pal_rgba(palette, "--openbot-text-muted", 0x8E8E93);
+    let accent = pal_rgba(palette, "--openbot-accent", 0x007CF7);
+    let danger = pal_rgba(palette, "--openbot-danger", 0xFD2F3B);
+    let danger_soft = pal_rgba(palette, "--openbot-danger-soft", 0x3A171B);
+
+    let model_bar_rgba = if is_dark {
+        rgb(0xC9C9CE)
+    } else {
+        rgb(0x3F3F46)
+    };
+    let tool_bar_rgba = if is_dark {
+        rgb(0x6C6C72)
+    } else {
+        rgb(0x8E8E93)
+    };
+    let waiting_bar_rgba = rgb(0xF59E0B);
+    let handoff_bar_rgba = rgb(0xB980F0);
+    let track_bg_rgba = if is_dark {
+        rgb(0x2B2B2E)
+    } else {
+        rgb(0xE5E5EA)
+    };
+    let slowest_bg = if is_dark {
+        rgba(0xF59E0B2B)
+    } else {
+        rgba(0xF59E0B24)
+    };
+    let slowest_fg = rgb(0xF59E0B);
+
+    let visible = state.filtered_spans();
+    let ticks = state.time_ticks_ms();
+    let total_dur_ms = state.total_duration_ms();
+    let axis_max_ms = ticks
+        .last()
+        .copied()
+        .unwrap_or(total_dur_ms)
+        .max(total_dur_ms)
+        .max(1);
+    let slowest_id = state.slowest_span_id().map(str::to_string);
+    let llm_calls = state.effective_llm_calls();
+    let tool_calls = state.effective_tool_calls();
+    let error_count = state.effective_error_count();
+    let replay_active = state.playing || state.replay_cursor_ms > 0;
+    let cursor_frac = (state.replay_cursor_ms as f32 / axis_max_ms as f32).clamp(0.0, 1.0);
+
+    // 1. Header bar
+    let act_close_backdrop = on_action.clone();
+    let act_close_btn = on_action.clone();
+    let act_focus_search = on_action.clone();
+    let act_clear_search = on_action.clone();
+
+    let header = div()
+        .w_full()
+        .px(px(18.0))
+        .py(px(12.0))
+        .border_b_1()
+        .border_color(hairline)
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .child(
+            div()
+                .text_size(px(14.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(text_primary)
+                .child(if is_zh { "追踪" } else { "Trace" }),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .id("trace-modal-search-box")
+                        .w(px(210.0))
+                        .h(px(28.0))
+                        .px(px(9.0))
+                        .rounded(px(8.0))
+                        .bg(raised)
+                        .border_1()
+                        .border_color(if search_focused { accent } else { border })
+                        .cursor_text()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                act_focus_search(this, TraceModalAction::FocusSearch(true), cx);
+                            }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(tg_icon_rgba(IconName::Search, 12.0, text_muted))
+                                .child(crate::components::ui::render_single_line_input_text(
+                                    crate::components::ui::SingleLineInputProps {
+                                        text: &state.search_query,
+                                        preedit: None,
+                                        placeholder: if is_zh {
+                                            "搜索步骤"
+                                        } else {
+                                            "Search steps"
+                                        },
+                                        focused: search_focused,
+                                        masked: false,
+                                        selected_all: false,
+                                        font_size_px: 12.0,
+                                        text_color: text_primary,
+                                        placeholder_color: text_muted,
+                                        caret_color: text_primary,
+                                        preedit_color: text_primary,
+                                        preedit_underline_color: text_muted,
+                                        selection_bg: border,
+                                        anchor_key:
+                                            crate::components::ui::ImeAnchorKey::OpenBotInput,
+                                    },
+                                )),
+                        )
+                        .child(if !state.search_query.is_empty() {
+                            div()
+                                .id("trace-modal-search-clear")
+                                .cursor_pointer()
+                                .text_size(px(11.0))
+                                .text_color(text_muted)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        act_clear_search(this, TraceModalAction::ClearSearch, cx);
+                                    }),
+                                )
+                                .child("✕")
+                                .into_any_element()
+                        } else {
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(text_muted)
+                                .child("⌘F")
+                                .into_any_element()
+                        }),
+                )
+                .child(
+                    div()
+                        .id("trace-modal-close-btn")
+                        .w(px(26.0))
+                        .h(px(26.0))
+                        .rounded(px(6.0))
+                        .hover(move |s| s.bg(hover_bg))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                act_close_btn(this, TraceModalAction::Close, cx);
+                            }),
+                        )
+                        .child(tg_icon_rgba(IconName::Close, 12.5, text_muted)),
+                ),
+        );
+
+    // 2. 7-column metrics summary bar
+    let metrics_items: [(&str, String, bool); 7] = [
+        (
+            if is_zh { "耗时" } else { "Duration" },
+            format_trace_duration(total_dur_ms, is_zh),
+            false,
+        ),
+        (
+            if is_zh { "费用" } else { "Cost" },
+            format_trace_cost_usd(state.total_cost_usd, is_zh),
+            false,
+        ),
+        (
+            "Token",
+            if state.total_tokens > 0 {
+                format_compact_tokens(state.total_tokens, is_zh)
+            } else {
+                "—".to_string()
+            },
+            false,
+        ),
+        (
+            if is_zh {
+                "缓存输入"
+            } else {
+                "Cached Input"
+            },
+            if state.cached_input_tokens > 0 {
+                format_compact_tokens(state.cached_input_tokens, is_zh)
+            } else {
+                "—".to_string()
+            },
+            false,
+        ),
+        (
+            if is_zh { "LLM 调用" } else { "LLM Calls" },
+            llm_calls.to_string(),
+            false,
+        ),
+        (
+            if is_zh { "工具调用" } else { "Tool Calls" },
+            tool_calls.to_string(),
+            false,
+        ),
+        (
+            if is_zh { "错误" } else { "Errors" },
+            error_count.to_string(),
+            error_count > 0,
+        ),
+    ];
+
+    let mut metrics_bar = div()
+        .w_full()
+        .px(px(18.0))
+        .py(px(10.0))
+        .border_b_1()
+        .border_color(hairline)
+        .flex()
+        .items_center()
+        .gap(px(8.0));
+    for (label, value, is_err) in metrics_items {
+        metrics_bar = metrics_bar.child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(text_muted)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if is_err { danger } else { text_primary })
+                        .child(value),
+                ),
+        );
+    }
+
+    // 3. Timeline header row
+    let mut tick_row = div()
+        .flex_1()
+        .min_w(px(0.0))
+        .flex()
+        .items_center()
+        .justify_between()
+        .pr(px(10.0));
+    for t_ms in &ticks {
+        tick_row = tick_row.child(
+            div()
+                .text_size(px(11.0))
+                .text_color(text_muted)
+                .child(format_trace_duration(*t_ms, is_zh)),
+        );
+    }
+
+    let timeline_header = div()
+        .w_full()
+        .h(px(30.0))
+        .px(px(16.0))
+        .border_b_1()
+        .border_color(hairline)
+        .flex()
+        .items_center()
+        .gap(px(12.0))
+        .child(
+            div()
+                .w(px(228.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .text_size(px(11.5))
+                .text_color(text_muted)
+                .child(if is_zh { "步骤" } else { "Steps" }),
+        )
+        .child(tick_row);
+
+    // 4. Root agent summary row with composite mini-Gantt bar
+    let root_segments: Vec<(f32, f32, Hsla)> = state
+        .spans
+        .iter()
+        .map(|s| {
+            let sf = (s.start_ms as f32 / axis_max_ms as f32).clamp(0.0, 1.0);
+            let ef = (s.end_ms as f32 / axis_max_ms as f32).clamp(sf, 1.0);
+            let col: Hsla = if s.failed {
+                danger.into()
+            } else {
+                match s.kind {
+                    TraceSpanKind::Model => model_bar_rgba.into(),
+                    TraceSpanKind::Tool => tool_bar_rgba.into(),
+                    TraceSpanKind::Waiting => waiting_bar_rgba.into(),
+                    TraceSpanKind::Handoff => handoff_bar_rgba.into(),
+                }
+            };
+            (sf, ef, col)
+        })
+        .collect();
+    let root_track_hsla: Hsla = track_bg_rgba.into();
+    let root_cursor_hsla: Hsla = accent.into();
+    let root_summary_right = {
+        let dur_lbl = format_trace_duration(total_dur_ms, is_zh);
+        if state.total_cost_usd > 0.00001 {
+            format!(
+                "{dur_lbl} · {}",
+                format_trace_cost_usd(state.total_cost_usd, is_zh)
+            )
+        } else {
+            dur_lbl
+        }
+    };
+    let act_toggle_root = on_action.clone();
+    let root_row = div()
+        .id("trace-modal-root-agent-row")
+        .w_full()
+        .h(px(34.0))
+        .px(px(16.0))
+        .bg(raised)
+        .border_b_1()
+        .border_color(hairline)
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .gap(px(12.0))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                act_toggle_root(this, TraceModalAction::ToggleRoot, cx);
+            }),
+        )
+        .child(
+            div()
+                .w(px(228.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .min_w(px(0.0))
+                .child(tg_icon_rgba(
+                    if state.root_collapsed {
+                        IconName::ChevronRight
+                    } else {
+                        IconName::ChevronDown
+                    },
+                    11.0,
+                    text_muted,
+                ))
+                .child(tg_icon_rgba(IconName::BotRobot, 13.0, text_secondary))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(text_primary)
+                        .child(if state.agent_name.trim().is_empty() {
+                            state.title.clone()
+                        } else {
+                            state.agent_name.clone()
+                        }),
+                ),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div().flex_1().h(px(14.0)).child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, _, window, _cx| {
+                                let bx = f32::from(bounds.origin.x);
+                                let by = f32::from(bounds.origin.y);
+                                let bw = f32::from(bounds.size.width).max(1.0);
+                                let bh = f32::from(bounds.size.height).max(1.0);
+                                paint_rounded_pill(
+                                    window,
+                                    bx,
+                                    by + 2.0,
+                                    bx + bw,
+                                    by + bh - 2.0,
+                                    root_track_hsla,
+                                );
+                                for (sf, ef, col) in &root_segments {
+                                    let x0 = bx + sf * bw;
+                                    let x1 = (bx + ef * bw).max(x0 + 2.5).min(bx + bw);
+                                    paint_rounded_pill(
+                                        window,
+                                        x0,
+                                        by + 2.0,
+                                        x1,
+                                        by + bh - 2.0,
+                                        *col,
+                                    );
+                                }
+                                if replay_active {
+                                    let cx_px = bx + cursor_frac * bw;
+                                    paint_filled_rect(
+                                        window,
+                                        cx_px,
+                                        by,
+                                        cx_px + 1.5,
+                                        by + bh,
+                                        root_cursor_hsla,
+                                    );
+                                }
+                            },
+                        )
+                        .size_full(),
+                    ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(11.0))
+                        .text_color(text_muted)
+                        .child(root_summary_right),
+                ),
+        );
+
+    // 5. Scrollable child span rows
+    let mut span_rows = div().w_full().flex().flex_col();
+    if visible.is_empty() {
+        span_rows = span_rows.child(
+            div()
+                .w_full()
+                .py(px(28.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(12.5))
+                .text_color(text_muted)
+                .child(if !state.search_query.trim().is_empty() {
+                    if is_zh {
+                        "未找到匹配步骤"
+                    } else {
+                        "No matching steps"
+                    }
+                } else if state.root_collapsed {
+                    if is_zh {
+                        "已折叠步骤，点击上方助手行展开"
+                    } else {
+                        "Steps collapsed — click agent row to expand"
+                    }
+                } else {
+                    if is_zh {
+                        "暂无执行轨迹步骤"
+                    } else {
+                        "No trace steps recorded"
+                    }
+                }),
+        );
+    }
+
+    for (row_idx, span) in visible.iter().enumerate() {
+        let is_selected = state.selected_span_id.as_deref() == Some(span.id.as_str());
+        let is_slowest = slowest_id.as_deref() == Some(span.id.as_str());
+        let is_expanded = state.expanded_error_span_ids.contains(&span.id);
+        let has_detail = span.detail.as_deref().is_some_and(|d| !d.trim().is_empty());
+        let bar_rgba = if span.failed {
+            danger
+        } else {
+            match span.kind {
+                TraceSpanKind::Model => model_bar_rgba,
+                TraceSpanKind::Tool => tool_bar_rgba,
+                TraceSpanKind::Waiting => waiting_bar_rgba,
+                TraceSpanKind::Handoff => handoff_bar_rgba,
+            }
+        };
+        let dimmed = replay_active && span.start_ms > state.replay_cursor_ms;
+        let bar_hsla: Hsla = if dimmed {
+            Rgba {
+                r: bar_rgba.r,
+                g: bar_rgba.g,
+                b: bar_rgba.b,
+                a: 0.30,
+            }
+            .into()
+        } else {
+            bar_rgba.into()
+        };
+        let grid_hsla: Hsla = Rgba {
+            r: hairline.r,
+            g: hairline.g,
+            b: hairline.b,
+            a: 0.55,
+        }
+        .into();
+        let cursor_hsla: Hsla = accent.into();
+        let start_frac = (span.start_ms as f32 / axis_max_ms as f32).clamp(0.0, 1.0);
+        let end_frac = (span.end_ms as f32 / axis_max_ms as f32).clamp(start_frac, 1.0);
+        let dur_lbl = format_trace_duration(span.duration_ms(), is_zh);
+        let span_id_click = span.id.clone();
+        let act_row = on_action.clone();
+        let indent_px = 14.0 + (span.depth as f32) * 14.0;
+
+        span_rows = span_rows.child(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .border_b_1()
+                .border_color(Rgba {
+                    r: hairline.r,
+                    g: hairline.g,
+                    b: hairline.b,
+                    a: 0.45,
+                })
+                .child(
+                    div()
+                        .id(SharedString::from(format!("trace-modal-span-{row_idx}")))
+                        .w_full()
+                        .h(px(32.0))
+                        .px(px(16.0))
+                        .bg(if is_selected {
+                            raised
+                        } else {
+                            rgba(0x00000000)
+                        })
+                        .hover(move |s| s.bg(hover_bg))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(12.0))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                act_row(
+                                    this,
+                                    TraceModalAction::SelectOrToggleSpan(span_id_click.clone()),
+                                    cx,
+                                );
+                            }),
+                        )
+                        .child(
+                            div()
+                                .w(px(228.0))
+                                .pl(px(indent_px))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(7.0))
+                                .min_w(px(0.0))
+                                .child(tg_icon_rgba(
+                                    span.icon.icon_name(),
+                                    12.5,
+                                    if span.failed { danger } else { text_muted },
+                                ))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .truncate()
+                                        .text_size(px(12.0))
+                                        .text_color(if span.failed {
+                                            danger
+                                        } else if dimmed {
+                                            text_muted
+                                        } else {
+                                            text_primary
+                                        })
+                                        .child(span.label.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .h(px(22.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div().flex_1().h(px(20.0)).child(
+                                        canvas(
+                                            |_, _, _| {},
+                                            move |bounds, _, window, _cx| {
+                                                let bx = f32::from(bounds.origin.x);
+                                                let by = f32::from(bounds.origin.y);
+                                                let bw = f32::from(bounds.size.width).max(1.0);
+                                                let bh = f32::from(bounds.size.height).max(1.0);
+                                                for tick_i in 0..TRACE_TICK_COUNT {
+                                                    let tx = bx
+                                                        + (tick_i as f32
+                                                            / (TRACE_TICK_COUNT - 1) as f32)
+                                                            * bw;
+                                                    paint_filled_rect(
+                                                        window,
+                                                        tx,
+                                                        by,
+                                                        tx + 1.0,
+                                                        by + bh,
+                                                        grid_hsla,
+                                                    );
+                                                }
+                                                let x0 = bx + start_frac * bw;
+                                                let x1 =
+                                                    (bx + end_frac * bw).max(x0 + 3.0).min(bx + bw);
+                                                paint_rounded_pill(
+                                                    window,
+                                                    x0,
+                                                    by + 5.0,
+                                                    x1,
+                                                    by + bh - 5.0,
+                                                    bar_hsla,
+                                                );
+                                                if replay_active {
+                                                    let cx_px = bx + cursor_frac * bw;
+                                                    paint_filled_rect(
+                                                        window,
+                                                        cx_px,
+                                                        by,
+                                                        cx_px + 1.5,
+                                                        by + bh,
+                                                        cursor_hsla,
+                                                    );
+                                                }
+                                            },
+                                        )
+                                        .size_full(),
+                                    ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(if span.failed {
+                                                    danger
+                                                } else {
+                                                    text_muted
+                                                })
+                                                .child(dur_lbl),
+                                        )
+                                        .when(is_slowest, |el| {
+                                            el.child(
+                                                div()
+                                                    .px(px(6.0))
+                                                    .py(px(1.0))
+                                                    .rounded_full()
+                                                    .bg(slowest_bg)
+                                                    .text_size(px(10.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(slowest_fg)
+                                                    .child(if is_zh {
+                                                        "最慢"
+                                                    } else {
+                                                        "Slowest"
+                                                    }),
+                                            )
+                                        }),
+                                ),
+                        ),
+                )
+                .when(is_expanded && (span.failed || has_detail), |el| {
+                    let detail_text = span.detail.clone().unwrap_or_else(|| {
+                        if is_zh {
+                            "命令执行失败".to_string()
+                        } else {
+                            "Step exited with error".to_string()
+                        }
+                    });
+                    el.child(
+                        div()
+                            .mx(px(18.0))
+                            .mb(px(8.0))
+                            .px(px(10.0))
+                            .py(px(7.0))
+                            .rounded(px(8.0))
+                            .bg(if span.failed { danger_soft } else { raised })
+                            .border_1()
+                            .border_color(if span.failed { danger } else { border })
+                            .text_size(px(11.5))
+                            .line_height(relative(1.4))
+                            .text_color(if span.failed { danger } else { text_secondary })
+                            .child(detail_text),
+                    )
+                }),
+        );
+    }
+
+    // 6. Footer controls + legend
+    let act_play = on_action.clone();
+    let act_reset = on_action.clone();
+    let act_speed = on_action.clone();
+
+    let legend_dot = |color: Rgba, label: &'static str| {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .child(div().w(px(10.0)).h(px(4.5)).rounded_full().bg(color))
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(text_muted)
+                    .child(label),
+            )
+    };
+
+    let footer = div()
+        .w_full()
+        .px(px(16.0))
+        .py(px(10.0))
+        .border_t_1()
+        .border_color(hairline)
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .id("trace-modal-play-btn")
+                        .w(px(26.0))
+                        .h(px(26.0))
+                        .rounded(px(6.0))
+                        .hover(move |s| s.bg(hover_bg))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(12.5))
+                        .text_color(text_primary)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                act_play(this, TraceModalAction::TogglePlay, cx);
+                            }),
+                        )
+                        .child(if state.playing { "⏸" } else { "▶" }),
+                )
+                .child(
+                    div()
+                        .id("trace-modal-reset-btn")
+                        .w(px(26.0))
+                        .h(px(26.0))
+                        .rounded(px(6.0))
+                        .hover(move |s| s.bg(hover_bg))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(13.0))
+                        .text_color(text_secondary)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                act_reset(this, TraceModalAction::ResetReplay, cx);
+                            }),
+                        )
+                        .child("↻"),
+                )
+                .child(
+                    div()
+                        .id("trace-modal-speed-btn")
+                        .h(px(24.0))
+                        .px(px(8.0))
+                        .rounded(px(6.0))
+                        .bg(raised)
+                        .border_1()
+                        .border_color(border)
+                        .hover(move |s| s.bg(hover_bg))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .text_size(px(11.5))
+                        .text_color(text_secondary)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                act_speed(this, TraceModalAction::CycleSpeed, cx);
+                            }),
+                        )
+                        .child(format!("{}x ↕", state.replay_speed)),
+                )
+                .when(replay_active, |el| {
+                    el.child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(text_muted)
+                            .child(format_trace_duration(state.replay_cursor_ms, is_zh)),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(12.0))
+                .child(legend_dot(
+                    model_bar_rgba,
+                    if is_zh { "模型调用" } else { "Model" },
+                ))
+                .child(legend_dot(
+                    tool_bar_rgba,
+                    if is_zh { "工具调用" } else { "Tool" },
+                ))
+                .child(legend_dot(
+                    waiting_bar_rgba,
+                    if is_zh { "等待中" } else { "Waiting" },
+                ))
+                .child(legend_dot(
+                    handoff_bar_rgba,
+                    if is_zh { "交接" } else { "Handoff" },
+                ))
+                .child(legend_dot(danger, if is_zh { "失败" } else { "Failed" })),
+        );
+
+    // Full-screen modal backdrop + centered dialog card
+    div()
+        .id("openbot-trace-waterfall-backdrop")
+        .absolute()
+        .inset_0()
+        .bg(rgba(0x00000088))
+        .flex()
+        .items_center()
+        .justify_center()
+        .p(px(24.0))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                act_close_backdrop(this, TraceModalAction::Close, cx);
+            }),
+        )
+        .child(
+            div()
+                .id("openbot-trace-waterfall-modal-card")
+                .w(px(780.0))
+                .max_w(relative(0.94))
+                .h(px(560.0))
+                .max_h(relative(0.88))
+                .rounded(px(16.0))
+                .bg(surface)
+                .border_1()
+                .border_color(ring)
+                .shadow_lg()
+                .occlude()
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|_this, _, _, cx| {
+                        cx.stop_propagation();
+                    }),
+                )
+                .child(header)
+                .child(metrics_bar)
+                .child(timeline_header)
+                .child(root_row)
+                .child(
+                    div()
+                        .id("openbot-interactive-trace-rows")
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .overflow_y_scroll()
+                        .child(span_rows),
+                )
+                .child(footer),
+        )
         .into_any_element()
 }
 
@@ -1320,7 +2518,13 @@ impl SubagentItem {
             .get("progress")
             .and_then(serde_json::Value::as_f64)
             .map(|p| (p as f32).clamp(0.0, 1.0))
-            .unwrap_or_else(|| if status.eq_ignore_ascii_case("running") { 0.45 } else { 1.0 });
+            .unwrap_or_else(|| {
+                if status.eq_ignore_ascii_case("running") {
+                    0.45
+                } else {
+                    1.0
+                }
+            });
         let elapsed_ms = val
             .get("elapsedMs")
             .or_else(|| val.get("elapsed_ms"))
@@ -1434,56 +2638,52 @@ pub fn render_radial_progress(
     let clamped = progress.clamp(0.0, 1.0);
     let track_hsla: Hsla = track_color.into();
     let fill_hsla: Hsla = fill_color.into();
-    div()
-        .w(px(size_px))
-        .h(px(size_px))
-        .flex_shrink_0()
-        .child(
-            canvas(
-                |_, _, _| {},
-                move |bounds, _, window, _cx| {
-                    let bw = f32::from(bounds.size.width);
-                    let bh = f32::from(bounds.size.height);
-                    let cx = f32::from(bounds.origin.x) + bw * 0.5;
-                    let cy = f32::from(bounds.origin.y) + bh * 0.5;
-                    let radius = (bw.min(bh) * 0.5 - 2.0).max(2.0);
-                    let segs = 32usize;
+    div().w(px(size_px)).h(px(size_px)).flex_shrink_0().child(
+        canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _cx| {
+                let bw = f32::from(bounds.size.width);
+                let bh = f32::from(bounds.size.height);
+                let cx = f32::from(bounds.origin.x) + bw * 0.5;
+                let cy = f32::from(bounds.origin.y) + bh * 0.5;
+                let radius = (bw.min(bh) * 0.5 - 2.0).max(2.0);
+                let segs = 32usize;
 
-                    let mut track = PathBuilder::stroke(px(2.0));
-                    for i in 0..=segs {
-                        let ang = (i as f32 / segs as f32) * TAU;
+                let mut track = PathBuilder::stroke(px(2.0));
+                for i in 0..=segs {
+                    let ang = (i as f32 / segs as f32) * TAU;
+                    let pt = point(px(cx + ang.cos() * radius), px(cy + ang.sin() * radius));
+                    if i == 0 {
+                        track.move_to(pt);
+                    } else {
+                        track.line_to(pt);
+                    }
+                }
+                if let Ok(path) = track.build() {
+                    window.paint_path(path, track_hsla);
+                }
+
+                if clamped > 0.001 {
+                    let sweep_segs = ((segs as f32) * clamped).ceil().max(2.0) as usize;
+                    let mut arc = PathBuilder::stroke(px(2.25));
+                    for i in 0..=sweep_segs {
+                        let frac = (i as f32 / sweep_segs as f32) * clamped;
+                        let ang = -FRAC_PI_2 + frac * TAU;
                         let pt = point(px(cx + ang.cos() * radius), px(cy + ang.sin() * radius));
                         if i == 0 {
-                            track.move_to(pt);
+                            arc.move_to(pt);
                         } else {
-                            track.line_to(pt);
+                            arc.line_to(pt);
                         }
                     }
-                    if let Ok(path) = track.build() {
-                        window.paint_path(path, track_hsla);
+                    if let Ok(path) = arc.build() {
+                        window.paint_path(path, fill_hsla);
                     }
-
-                    if clamped > 0.001 {
-                        let sweep_segs = ((segs as f32) * clamped).ceil().max(2.0) as usize;
-                        let mut arc = PathBuilder::stroke(px(2.25));
-                        for i in 0..=sweep_segs {
-                            let frac = (i as f32 / sweep_segs as f32) * clamped;
-                            let ang = -FRAC_PI_2 + frac * TAU;
-                            let pt = point(px(cx + ang.cos() * radius), px(cy + ang.sin() * radius));
-                            if i == 0 {
-                                arc.move_to(pt);
-                            } else {
-                                arc.line_to(pt);
-                            }
-                        }
-                        if let Ok(path) = arc.build() {
-                            window.paint_path(path, fill_hsla);
-                        }
-                    }
-                },
-            )
-            .size_full(),
+                }
+            },
         )
+        .size_full(),
+    )
 }
 
 /// Renders the sticky FLIP `SubagentDock` with running/finished counts, live step glyphs,
@@ -1533,7 +2733,12 @@ pub fn render_subagent_dock(state: &SubagentDockState, palette: &OpenBotPalette)
                         .items_center()
                         .gap(px(8.0))
                         .min_w(px(0.0))
-                        .child(render_radial_progress(item.progress, 18.0, border, ring_color))
+                        .child(render_radial_progress(
+                            item.progress,
+                            18.0,
+                            border,
+                            ring_color,
+                        ))
                         .child(tg_icon_rgba(
                             subagent_step_glyph_icon(item.step_glyph),
                             13.0,
@@ -1620,5 +2825,7 @@ pub fn render_subagent_dock(state: &SubagentDockState, palette: &OpenBotPalette)
                     text_muted,
                 )),
         )
-        .when(state.expanded && !state.items.is_empty(), |el| el.child(list))
+        .when(state.expanded && !state.items.is_empty(), |el| {
+            el.child(list)
+        })
 }

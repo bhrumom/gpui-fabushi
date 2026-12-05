@@ -1,10 +1,9 @@
 use crate::db::{ServerDatabase, SqliteResultExt};
 use gpui_telegram_core::error::Result;
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{OptionalExtension, params};
 use serde_json::Value;
 
 impl ServerDatabase {
-
     pub fn upsert_acp_task_for_user(
         &self,
         owner_user_id: u64,
@@ -23,26 +22,36 @@ impl ServerDatabase {
         })
     }
 
-
     pub fn get_acp_task_with_owner(&self, task_id: &str) -> Result<Option<(u64, Value)>> {
         self.pool.with_reader(|conn| {
-            let row: Option<(i64, String)> = conn.query_row(
+            let row: Option<(i64, String)> = conn
+                .query_row(
                     "SELECT owner_user_id, payload_json FROM acp_tasks WHERE task_id = ?1",
                     params![task_id],
                     |r| Ok((r.get(0)?, r.get(1)?)),
-                ).optional().map_db()?;
-            Ok(row.and_then(|(owner, s)| { serde_json::from_str(&s).ok().map(|v| (owner.max(0) as u64, v)) }))
+                )
+                .optional()
+                .map_db()?;
+            Ok(row.and_then(|(owner, s)| {
+                serde_json::from_str(&s)
+                    .ok()
+                    .map(|v| (owner.max(0) as u64, v))
+            }))
         })
     }
 
     pub fn load_acp_tasks(&self) -> Result<Vec<(String, Value)>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn.prepare("SELECT task_id, payload_json FROM acp_tasks ORDER BY updated_at_ms ASC").map_db()?;
-            let rows = stmt.query_map([], |r| {
-                let id: String = r.get(0)?;
-                let raw: String = r.get(1)?;
-                Ok((id, serde_json::from_str(&raw).unwrap_or(Value::Null)))
-            }).map_db()?;
+            let mut stmt = conn
+                .prepare("SELECT task_id, payload_json FROM acp_tasks ORDER BY updated_at_ms ASC")
+                .map_db()?;
+            let rows = stmt
+                .query_map([], |r| {
+                    let id: String = r.get(0)?;
+                    let raw: String = r.get(1)?;
+                    Ok((id, serde_json::from_str(&raw).unwrap_or(Value::Null)))
+                })
+                .map_db()?;
             rows.collect::<std::result::Result<Vec<_>, _>>().map_db()
         })
     }
@@ -61,7 +70,13 @@ impl ServerDatabase {
         })
     }
 
-    pub fn upsert_approval_gate(&self, gate_id: &str, task_id: &str, decision: Option<&str>, payload: &Value) -> Result<()> {
+    pub fn upsert_approval_gate(
+        &self,
+        gate_id: &str,
+        task_id: &str,
+        decision: Option<&str>,
+        payload: &Value,
+    ) -> Result<()> {
         self.upsert_approval_gate_for_user(0, gate_id, task_id, decision, payload)
     }
 
@@ -96,16 +111,23 @@ impl ServerDatabase {
         })
     }
 
-    pub fn get_approval_gate(&self, gate_id: &str) -> Result<Option<gpui_telegram_agent::tasks::ApprovalGate>> {
+    pub fn get_approval_gate(
+        &self,
+        gate_id: &str,
+    ) -> Result<Option<gpui_telegram_agent::tasks::ApprovalGate>> {
         self.pool.with_reader(|conn| {
-            let raw: Option<String> = conn.query_row(
+            let raw: Option<String> = conn
+                .query_row(
                     "SELECT payload_json FROM acp_approval_gates WHERE gate_id = ?1",
                     params![gate_id],
                     |r| r.get(0),
-                ).optional().map_db()?;
+                )
+                .optional()
+                .map_db()?;
             match raw {
                 Some(s) => {
-                    let gate = serde_json::from_str::<gpui_telegram_agent::tasks::ApprovalGate>(&s)?;
+                    let gate =
+                        serde_json::from_str::<gpui_telegram_agent::tasks::ApprovalGate>(&s)?;
                     Ok(Some(gate))
                 }
                 None => Ok(None),
@@ -141,7 +163,6 @@ impl ServerDatabase {
             Ok(conn.changes() == 1)
         })
     }
-
 
     pub fn upsert_mcp_server_for_user(
         &self,
@@ -198,22 +219,37 @@ impl ServerDatabase {
 
     pub fn delete_mcp_server(&self, server_id: &str) -> Result<bool> {
         self.pool.with_conn(|conn| {
-            let n = conn.execute("DELETE FROM mcp_servers_db WHERE server_id = ?1", params![server_id]).map_db()?;
+            let n = conn
+                .execute(
+                    "DELETE FROM mcp_servers_db WHERE server_id = ?1",
+                    params![server_id],
+                )
+                .map_db()?;
             Ok(n > 0)
         })
     }
 
     pub fn delete_mcp_server_for_user(&self, owner_user_id: u64, server_id: &str) -> Result<bool> {
         self.pool.with_conn(|conn| {
-            let n = conn.execute(
+            let n = conn
+                .execute(
                     "DELETE FROM mcp_servers_db WHERE owner_user_id = ?1 AND server_id = ?2",
                     params![owner_user_id as i64, server_id],
-                ).map_db()?;
+                )
+                .map_db()?;
             Ok(n > 0)
         })
     }
 
-    pub fn upsert_computer_lease(&self, lease_id: &str, owner_user_id: u64, session_id: Option<&str>, status: &str, actions: &Value, created_at_ms: i64) -> Result<()> {
+    pub fn upsert_computer_lease(
+        &self,
+        lease_id: &str,
+        owner_user_id: u64,
+        session_id: Option<&str>,
+        status: &str,
+        actions: &Value,
+        created_at_ms: i64,
+    ) -> Result<()> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let actions_json = serde_json::to_string(actions).unwrap_or_else(|_| "[]".into());
         self.pool.with_conn(|conn| {
@@ -225,8 +261,14 @@ impl ServerDatabase {
         })
     }
 
-
-    pub fn upsert_talk_session(&self, session_id: &str, user_id: u64, status: &str, transcript: &Value, created_at_ms: i64) -> Result<()> {
+    pub fn upsert_talk_session(
+        &self,
+        session_id: &str,
+        user_id: u64,
+        status: &str,
+        transcript: &Value,
+        created_at_ms: i64,
+    ) -> Result<()> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let transcript_json = serde_json::to_string(transcript).unwrap_or_else(|_| "[]".into());
         self.pool.with_conn(|conn| {
@@ -238,14 +280,16 @@ impl ServerDatabase {
         })
     }
 
-
     pub fn get_talk_session_owner(&self, session_id: &str) -> Result<Option<u64>> {
         self.pool.with_reader(|conn| {
             conn.query_row(
                 "SELECT user_id FROM talk_sessions_db WHERE session_id = ?1",
                 params![session_id],
                 |r| r.get::<_, i64>(0),
-            ).optional().map(|opt| opt.map(|uid| uid.max(0) as u64)).map_db()
+            )
+            .optional()
+            .map(|opt| opt.map(|uid| uid.max(0) as u64))
+            .map_db()
         })
     }
 }

@@ -108,7 +108,10 @@ impl TrayWinWin {
     pub fn tray_icon_tool_tip(&mut self) -> Result<()> {
         if self.controlled_count > 0 {
             self.tooltip = if self.language_id.starts_with("zh") {
-                format!("Fabushi - 本机正在被 {} 台远程会话控制", self.controlled_count)
+                format!(
+                    "Fabushi - 本机正在被 {} 台远程会话控制",
+                    self.controlled_count
+                )
             } else {
                 format!(
                     "Fabushi - Controlled by {} active session(s)",
@@ -252,7 +255,9 @@ impl TrayWinWin {
     pub fn action_notify() -> std::sync::Arc<tokio::sync::Notify> {
         static NOTIFY: std::sync::OnceLock<std::sync::Arc<tokio::sync::Notify>> =
             std::sync::OnceLock::new();
-        std::sync::Arc::clone(NOTIFY.get_or_init(|| std::sync::Arc::new(tokio::sync::Notify::new())))
+        std::sync::Arc::clone(
+            NOTIFY.get_or_init(|| std::sync::Arc::new(tokio::sync::Notify::new())),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -331,14 +336,10 @@ impl Render for TrayWinWin {
                     .text_size(px(10.0))
                     .child("TG"),
             )
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .child(format!(
-                        "WinTray: Unread={}, Ctrl={}, Clicks={}",
-                        self.unread_counter, self.controlled_count, self.icon_clicks_count
-                    )),
-            )
+            .child(div().text_size(px(11.0)).child(format!(
+                "WinTray: Unread={}, Ctrl={}, Clicks={}",
+                self.unread_counter, self.controlled_count, self.icon_clicks_count
+            )))
     }
 }
 

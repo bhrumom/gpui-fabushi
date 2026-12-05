@@ -206,9 +206,7 @@ impl MainDomain {
     pub fn remove_redundant_accounts(&mut self) {
         self.accounts.retain(|a| {
             a.account.session_exists()
-                || a.account
-                    .session()
-                    .map_or(false, |s| s.windows_count() > 0)
+                || a.account.session().map_or(false, |s| s.windows_count() > 0)
         });
         if let Some(active) = self.active_index {
             if !self.accounts.iter().any(|a| a.index == active) {

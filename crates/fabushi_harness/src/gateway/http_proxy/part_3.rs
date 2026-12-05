@@ -1,7 +1,9 @@
 use super::*;
 
 #[cfg(target_os = "macos")]
-pub(super) fn read_os_origin_routes_cached(target: &reqwest::Url) -> Option<Vec<ProxyRouteCandidate>> {
+pub(super) fn read_os_origin_routes_cached(
+    target: &reqwest::Url,
+) -> Option<Vec<ProxyRouteCandidate>> {
     if std::env::var_os("GPUI_OFFLINE_TEST").is_some() {
         return None;
     }
@@ -13,11 +15,7 @@ pub(super) fn read_os_origin_routes_cached(target: &reqwest::Url) -> Option<Vec<
             }
         }
     }
-    let probe_url = format!(
-        "{}://{}/",
-        target.scheme(),
-        target.host_str()?,
-    );
+    let probe_url = format!("{}://{}/", target.scheme(), target.host_str()?,);
     let fresh = macos_cfnetwork::resolve_candidates_for_url(&probe_url)?;
     if let Ok(mut guard) = OS_ORIGIN_ROUTES_CACHE.lock() {
         if guard.len() > 128 {
@@ -29,11 +27,16 @@ pub(super) fn read_os_origin_routes_cached(target: &reqwest::Url) -> Option<Vec<
 }
 
 #[cfg(not(target_os = "macos"))]
-pub(super) fn read_os_origin_routes_cached(_target: &reqwest::Url) -> Option<Vec<ProxyRouteCandidate>> {
+pub(super) fn read_os_origin_routes_cached(
+    _target: &reqwest::Url,
+) -> Option<Vec<ProxyRouteCandidate>> {
     None
 }
 
-pub(super) fn merge_proxy_configs(base: SystemProxyConfig, overlay: SystemProxyConfig) -> SystemProxyConfig {
+pub(super) fn merge_proxy_configs(
+    base: SystemProxyConfig,
+    overlay: SystemProxyConfig,
+) -> SystemProxyConfig {
     let mut no_proxy = base.no_proxy;
     for entry in overlay.no_proxy {
         if !no_proxy.iter().any(|e| e.eq_ignore_ascii_case(&entry)) {
@@ -347,7 +350,9 @@ pub fn resolve_proxy_route_candidates(target: &reqwest::Url) -> Vec<ProxyRouteCa
     if let Some(os_routes) = read_os_origin_routes_cached(target) {
         for cand in os_routes {
             match cand {
-                ProxyRouteCandidate::Proxy(u) => push_unique(&mut out, ProxyRouteCandidate::Proxy(u)),
+                ProxyRouteCandidate::Proxy(u) => {
+                    push_unique(&mut out, ProxyRouteCandidate::Proxy(u))
+                }
                 ProxyRouteCandidate::Direct => {
                     os_explicit_direct = true;
                 }
@@ -589,7 +594,9 @@ pub(super) fn load_custom_ca_certificates_from_env() -> Vec<reqwest::Certificate
     certs
 }
 
-pub(super) fn apply_common_transport_tuning(mut builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+pub(super) fn apply_common_transport_tuning(
+    mut builder: reqwest::ClientBuilder,
+) -> reqwest::ClientBuilder {
     builder = builder
         .pool_idle_timeout(Duration::from_secs(30))
         .tcp_keepalive(Duration::from_secs(15))
@@ -671,4 +678,3 @@ pub fn build_proxy_aware_http_client(
         timeout,
     )
 }
-

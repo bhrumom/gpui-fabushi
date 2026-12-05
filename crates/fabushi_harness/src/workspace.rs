@@ -202,11 +202,10 @@ impl WorkspaceManager {
         auto_cleanup_on_drop: bool,
     ) -> Result<WorkspaceLease, WorkspaceError> {
         let canonical_in = canonical_existing_dir(repo_root)?;
-        let actual_root = git_repo_root(&canonical_in).ok_or_else(|| {
-            WorkspaceError::NotAGitRepository {
+        let actual_root =
+            git_repo_root(&canonical_in).ok_or_else(|| WorkspaceError::NotAGitRepository {
                 path: canonical_in.clone(),
-            }
-        })?;
+            })?;
 
         DualRepoLock::with_lock(&actual_root, worktrees_root, || {
             // Ensure repository has an initial commit so worktree creation succeeds cleanly.
@@ -316,11 +315,10 @@ impl WorkspaceManager {
         force: bool,
     ) -> Result<(), WorkspaceError> {
         let canonical_in = canonical_existing_dir(repo_root)?;
-        let actual_root = git_repo_root(&canonical_in).ok_or_else(|| {
-            WorkspaceError::NotAGitRepository {
+        let actual_root =
+            git_repo_root(&canonical_in).ok_or_else(|| WorkspaceError::NotAGitRepository {
                 path: canonical_in.clone(),
-            }
-        })?;
+            })?;
         DualRepoLock::with_lock(&actual_root, worktrees_root, || {
             let path_str = worktree_path.to_string_lossy().into_owned();
             if worktree_path.exists() {
@@ -342,11 +340,10 @@ impl WorkspaceManager {
     /// Lists all active worktrees registered on `repo_root`.
     pub fn list_worktrees(repo_root: &Path) -> Result<Vec<WorktreeEntry>, WorkspaceError> {
         let canonical_in = canonical_existing_dir(repo_root)?;
-        let actual_root = git_repo_root(&canonical_in).ok_or_else(|| {
-            WorkspaceError::NotAGitRepository {
+        let actual_root =
+            git_repo_root(&canonical_in).ok_or_else(|| WorkspaceError::NotAGitRepository {
                 path: canonical_in.clone(),
-            }
-        })?;
+            })?;
         list_worktrees_unlocked(&actual_root)
     }
 
@@ -357,11 +354,10 @@ impl WorkspaceManager {
         worktrees_root: &Path,
     ) -> Result<OrphanCleanupReport, WorkspaceError> {
         let canonical_in = canonical_existing_dir(repo_root)?;
-        let actual_root = git_repo_root(&canonical_in).ok_or_else(|| {
-            WorkspaceError::NotAGitRepository {
+        let actual_root =
+            git_repo_root(&canonical_in).ok_or_else(|| WorkspaceError::NotAGitRepository {
                 path: canonical_in.clone(),
-            }
-        })?;
+            })?;
         DualRepoLock::with_lock(&actual_root, worktrees_root, || {
             let pruned_metadata = run_git_raw(&actual_root, &["worktree", "prune"])?
                 .status
@@ -428,10 +424,11 @@ impl DualRepoLock {
                 lock_path: lock_path.clone(),
                 reason: e.to_string(),
             })?;
-        file.lock_exclusive().map_err(|e| WorkspaceError::LockFailed {
-            lock_path: lock_path.clone(),
-            reason: e.to_string(),
-        })?;
+        file.lock_exclusive()
+            .map_err(|e| WorkspaceError::LockFailed {
+                lock_path: lock_path.clone(),
+                reason: e.to_string(),
+            })?;
         let _file_guard = DualRepoLock { file };
         f()
     }
@@ -505,9 +502,7 @@ fn list_worktrees_unlocked(repo_root: &Path) -> Result<Vec<WorktreeEntry>, Works
             if let Some(head) = line.strip_prefix("HEAD ") {
                 entry.head = Some(head.to_string());
             } else if let Some(branch_ref) = line.strip_prefix("branch ") {
-                let short = branch_ref
-                    .strip_prefix("refs/heads/")
-                    .unwrap_or(branch_ref);
+                let short = branch_ref.strip_prefix("refs/heads/").unwrap_or(branch_ref);
                 entry.branch = Some(short.to_string());
             } else if line == "bare" {
                 entry.is_bare = true;
@@ -589,8 +584,7 @@ mod tests {
     fn init_temp_git_repo() -> tempfile::TempDir {
         let dir = tempfile::tempdir().expect("temp repo");
         run_git_ok(dir.path(), &["init"]).expect("git init");
-        run_git_ok(dir.path(), &["config", "user.email", "test@fabushi.local"])
-            .expect("git email");
+        run_git_ok(dir.path(), &["config", "user.email", "test@fabushi.local"]).expect("git email");
         run_git_ok(dir.path(), &["config", "user.name", "Fabushi Test"]).expect("git name");
         std::fs::write(dir.path().join("README.md"), "# Fabushi\n").expect("write readme");
         run_git_ok(dir.path(), &["add", "README.md"]).expect("git add");
@@ -603,7 +597,10 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let ro = WorkspaceManager::acquire_read_only_inherit(dir.path()).expect("ro lease");
         assert!(ro.is_read_only());
-        assert_eq!(ro.working_dir(), std::fs::canonicalize(dir.path()).expect("canon"));
+        assert_eq!(
+            ro.working_dir(),
+            std::fs::canonicalize(dir.path()).expect("canon")
+        );
         ro.release(true).expect("release ro");
         assert!(dir.path().exists());
 
@@ -611,7 +608,10 @@ mod tests {
         let sandbox_path = sandbox.working_dir().to_path_buf();
         assert!(sandbox_path.is_dir());
         drop(sandbox);
-        assert!(!sandbox_path.exists(), "temp sandbox must auto-cleanup on drop");
+        assert!(
+            !sandbox_path.exists(),
+            "temp sandbox must auto-cleanup on drop"
+        );
     }
 
     #[test]

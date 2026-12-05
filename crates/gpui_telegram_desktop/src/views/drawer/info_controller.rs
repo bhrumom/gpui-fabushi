@@ -28,7 +28,10 @@ impl InfoKey {
     }
 
     pub fn peer(peer_id: u64) -> Self {
-        Self { peer_id, topic_id: 0 }
+        Self {
+            peer_id,
+            topic_id: 0,
+        }
     }
 
     pub fn is_topic(&self) -> bool {

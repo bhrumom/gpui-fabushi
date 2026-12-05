@@ -1,8 +1,10 @@
 use crate::db::{ServerDatabase, SqliteResultExt};
 use gpui_telegram_core::error::{Result, TelegramError};
 use gpui_telegram_core::types::{ChatId, UserId};
-use gpui_telegram_proto::contracts::{CallRecordDto, GifResultDto, StickerItemDto, StickerSetDto, StoryDto};
-use rusqlite::{params, OptionalExtension};
+use gpui_telegram_proto::contracts::{
+    CallRecordDto, GifResultDto, StickerItemDto, StickerSetDto, StoryDto,
+};
+use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -10,7 +12,10 @@ pub enum CallSignalOutcome {
     Applied(CallRecordDto),
     NotFound,
     Forbidden(&'static str),
-    Conflict { code: &'static str, message: &'static str, },
+    Conflict {
+        code: &'static str,
+        message: &'static str,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,7 +36,12 @@ pub struct MediaMetadataDto {
 }
 
 impl ServerDatabase {
-    pub fn save_media_file(&self, m: &MediaMetadataDto, uploader_id: UserId, chat_id: Option<ChatId>) -> Result<()> {
+    pub fn save_media_file(
+        &self,
+        m: &MediaMetadataDto,
+        uploader_id: UserId,
+        chat_id: Option<ChatId>,
+    ) -> Result<()> {
         self.pool.with_conn(|conn| {
             let wf = m.waveform.as_ref().map(|v| serde_json::to_string(v).unwrap_or_else(|_| "[]".into()));
             conn.execute(
@@ -49,7 +59,10 @@ impl ServerDatabase {
         })
     }
 
-    pub fn get_media_file(&self, media_id: &str) -> Result<Option<(MediaMetadataDto, UserId, Option<ChatId>)>> {
+    pub fn get_media_file(
+        &self,
+        media_id: &str,
+    ) -> Result<Option<(MediaMetadataDto, UserId, Option<ChatId>)>> {
         self.pool.with_reader(|conn| {
             conn.query_row(
                 "SELECT media_id, uploader_id, chat_id, filename, mime_type, size_bytes, sha256, width, height, duration_seconds, waveform_json, thumbnail_data_url, is_voice, is_video_note, created_at_ms FROM media_files WHERE media_id = ?1",
@@ -74,10 +87,18 @@ impl ServerDatabase {
     }
 
     pub fn user_can_access_media(&self, user_id: UserId, media_id: &str) -> Result<bool> {
-        let Some((_, uploader, chat_opt)) = self.get_media_file(media_id)? else { return Ok(true); };
-        if uploader == user_id { return Ok(true); }
+        let Some((_, uploader, chat_opt)) = self.get_media_file(media_id)? else {
+            return Ok(true);
+        };
+        if uploader == user_id {
+            return Ok(true);
+        }
         let is_chat_media = chat_opt.is_some();
-        if let Some(cid) = chat_opt { if self.is_user_in_chat(cid, user_id)? { return Ok(true); } }
+        if let Some(cid) = chat_opt {
+            if self.is_user_in_chat(cid, user_id)? {
+                return Ok(true);
+            }
+        }
         self.pool.with_reader(|conn| {
             // Upstream community rule: only non-chat uploads can be exposed via public posts.
             if !is_chat_media
@@ -129,7 +150,6 @@ impl ServerDatabase {
         })
     }
 
-
     pub fn list_sticker_sets(&self, user_id: UserId) -> Result<Vec<StickerSetDto>> {
         self.pool.with_reader(|conn| {
             let mut stmt = conn.prepare(
@@ -154,7 +174,12 @@ impl ServerDatabase {
         })
     }
 
-    pub fn install_sticker_set(&self, user_id: UserId, set_id: &str, install: bool) -> Result<bool> {
+    pub fn install_sticker_set(
+        &self,
+        user_id: UserId,
+        set_id: &str,
+        install: bool,
+    ) -> Result<bool> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_conn(|conn| {
             let exists: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sticker_sets WHERE set_id = ?1)", params![set_id], |r| r.get(0)).map_db()?;
@@ -238,7 +263,9 @@ impl ServerDatabase {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let gif_id = format!("gif_{}", uuid::Uuid::new_v4().simple());
         let url = format!("/api/v1/media/{file_id}");
-        let preview_id = preview_file_id.filter(|s| !s.trim().is_empty()).unwrap_or(file_id);
+        let preview_id = preview_file_id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(file_id);
         let preview_url = format!("/api/v1/media/{preview_id}");
         self.pool.with_conn(|conn| {
             conn.execute(
@@ -283,7 +310,16 @@ impl ServerDatabase {
         })
     }
 
-    pub fn create_story(&self, user_id: UserId, media_id: Option<&str>, media_url: Option<&str>, media_type: &str, caption: Option<&str>, privacy: &str, ttl_secs: i64) -> Result<StoryDto> {
+    pub fn create_story(
+        &self,
+        user_id: UserId,
+        media_id: Option<&str>,
+        media_url: Option<&str>,
+        media_type: &str,
+        caption: Option<&str>,
+        privacy: &str,
+        ttl_secs: i64,
+    ) -> Result<StoryDto> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let expires_at_ms = now_ms + ttl_secs.clamp(60, 172_800) * 1000;
         let story_id = uuid::Uuid::new_v4().to_string();
@@ -334,7 +370,12 @@ impl ServerDatabase {
         })
     }
 
-    pub fn view_story(&self, story_id: &str, viewer: UserId, reaction: Option<&str>) -> Result<u32> {
+    pub fn view_story(
+        &self,
+        story_id: &str,
+        viewer: UserId,
+        reaction: Option<&str>,
+    ) -> Result<u32> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_transaction(|tx| {
             let story_row: Option<(i64, String)> = tx.query_row(
@@ -383,17 +424,25 @@ impl ServerDatabase {
         viewer: UserId,
         privacy_raw: &str,
     ) -> Result<bool> {
-        if viewer == author { return Ok(true); }
+        if viewer == author {
+            return Ok(true);
+        }
         let blocked: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM blocked_users WHERE (owner_user_id = ?1 AND blocked_user_id = ?2) OR (owner_user_id = ?2 AND blocked_user_id = ?1))",
                 params![author.0 as i64, viewer.0 as i64],
                 |r| r.get(0),
             ).map_db()?;
-        if blocked { return Ok(false); }
+        if blocked {
+            return Ok(false);
+        }
 
         let policy = StoryPrivacyPolicy::parse(privacy_raw);
-        if policy.deny_user_ids.contains(&viewer.0) { return Ok(false); }
-        if policy.allow_user_ids.contains(&viewer.0) { return Ok(true); }
+        if policy.deny_user_ids.contains(&viewer.0) {
+            return Ok(false);
+        }
+        if policy.allow_user_ids.contains(&viewer.0) {
+            return Ok(true);
+        }
         match policy.mode {
             StoryPrivacyMode::Everyone => Ok(true),
             StoryPrivacyMode::Contacts => {
@@ -412,7 +461,12 @@ impl ServerDatabase {
 
     pub fn delete_story(&self, story_id: &str, owner: UserId) -> Result<bool> {
         self.pool.with_conn(|conn| {
-            let n = conn.execute("DELETE FROM stories WHERE story_id = ?1 AND user_id = ?2", params![story_id, owner.0 as i64]).map_db()?;
+            let n = conn
+                .execute(
+                    "DELETE FROM stories WHERE story_id = ?1 AND user_id = ?2",
+                    params![story_id, owner.0 as i64],
+                )
+                .map_db()?;
             Ok(n > 0)
         })
     }
@@ -441,7 +495,14 @@ impl ServerDatabase {
         })
     }
 
-    pub fn update_call_state_and_rating(&self, call_id: &str, state: Option<&str>, ended_at_ms: Option<i64>, rating: Option<u8>, feedback: Option<&str>) -> Result<Option<CallRecordDto>> {
+    pub fn update_call_state_and_rating(
+        &self,
+        call_id: &str,
+        state: Option<&str>,
+        ended_at_ms: Option<i64>,
+        rating: Option<u8>,
+        feedback: Option<&str>,
+    ) -> Result<Option<CallRecordDto>> {
         self.pool.with_transaction(|tx| {
             if let Some(st) = state {
                 tx.execute("UPDATE calls SET state = ?1 WHERE call_id = ?2", params![st, call_id]).map_err(|e| TelegramError::Database(e.to_string()))?;
@@ -466,7 +527,13 @@ impl ServerDatabase {
         })
     }
 
-    pub fn apply_call_signal(&self, call_id: &str, actor_user_id: u64, signal_type: &str, ended_at_ms: i64) -> Result<CallSignalOutcome> {
+    pub fn apply_call_signal(
+        &self,
+        call_id: &str,
+        actor_user_id: u64,
+        signal_type: &str,
+        ended_at_ms: i64,
+    ) -> Result<CallSignalOutcome> {
         self.pool.with_transaction(|tx| {
             let row: Option<CallRecordDto> = tx.query_row(
                 "SELECT call_id, caller_id, callee_id, is_video, state, duration_secs, rating, started_at_ms, ended_at_ms FROM calls WHERE call_id = ?1",
@@ -593,14 +660,24 @@ impl StoryPrivacyPolicy {
         if trimmed.starts_with('{') {
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
                 if let Some(obj) = val.as_object() {
-                    let mode = obj.get("mode").and_then(|v| v.as_str()).map(Self::parse_mode)
+                    let mode = obj
+                        .get("mode")
+                        .and_then(|v| v.as_str())
+                        .map(Self::parse_mode)
                         .unwrap_or(StoryPrivacyMode::Nobody);
                     let mut allow_user_ids = Vec::new();
-                    for key in ["allow_user_ids", "allowed_user_ids", "selected_user_ids", "close_friend_ids"] {
+                    for key in [
+                        "allow_user_ids",
+                        "allowed_user_ids",
+                        "selected_user_ids",
+                        "close_friend_ids",
+                    ] {
                         if let Some(arr) = obj.get(key).and_then(|v| v.as_array()) {
                             for item in arr {
                                 if let Some(id) = item.as_u64() {
-                                    if !allow_user_ids.contains(&id) { allow_user_ids.push(id); }
+                                    if !allow_user_ids.contains(&id) {
+                                        allow_user_ids.push(id);
+                                    }
                                 }
                             }
                         }
@@ -610,17 +687,30 @@ impl StoryPrivacyPolicy {
                         if let Some(arr) = obj.get(key).and_then(|v| v.as_array()) {
                             for item in arr {
                                 if let Some(id) = item.as_u64() {
-                                    if !deny_user_ids.contains(&id) { deny_user_ids.push(id); }
+                                    if !deny_user_ids.contains(&id) {
+                                        deny_user_ids.push(id);
+                                    }
                                 }
                             }
                         }
                     }
-                    return Self { mode, allow_user_ids, deny_user_ids, };
+                    return Self {
+                        mode,
+                        allow_user_ids,
+                        deny_user_ids,
+                    };
                 }
             }
-            return Self { mode: StoryPrivacyMode::Nobody, allow_user_ids: Vec::new(), deny_user_ids: Vec::new(), };
+            return Self {
+                mode: StoryPrivacyMode::Nobody,
+                allow_user_ids: Vec::new(),
+                deny_user_ids: Vec::new(),
+            };
         }
-        Self { mode: Self::parse_mode(trimmed), allow_user_ids: Vec::new(), deny_user_ids: Vec::new(), }
+        Self {
+            mode: Self::parse_mode(trimmed),
+            allow_user_ids: Vec::new(),
+            deny_user_ids: Vec::new(),
+        }
     }
 }
-

@@ -83,17 +83,31 @@ fn hash_str(hasher: &mut Sha256, s: &str) {
 }
 
 fn hash_opt_str(hasher: &mut Sha256, s: Option<&str>) {
-    match s { None => hasher.update([0u8]), Some(v) => { hasher.update([1u8]); hash_str(hasher, v); } }
+    match s {
+        None => hasher.update([0u8]),
+        Some(v) => {
+            hasher.update([1u8]);
+            hash_str(hasher, v);
+        }
+    }
 }
 
 fn hash_opt_u64(hasher: &mut Sha256, v: Option<u64>) {
-    match v { None => hasher.update([0u8]), Some(n) => { hasher.update([1u8]); hasher.update(n.to_le_bytes()); } }
+    match v {
+        None => hasher.update([0u8]),
+        Some(n) => {
+            hasher.update([1u8]);
+            hasher.update(n.to_le_bytes());
+        }
+    }
 }
 
 fn finalize_hex(hasher: Sha256) -> String {
     let digest = hasher.finalize();
     let mut s = String::with_capacity(digest.len() * 2);
-    for b in digest { s.push_str(&format!("{:02x}", b)); }
+    for b in digest {
+        s.push_str(&format!("{:02x}", b));
+    }
     s
 }
 
@@ -158,13 +172,19 @@ impl SemanticWorkspaceTree {
         // Active modal node
         match &self.active_modal_node {
             None => hasher.update([0u8]),
-            Some(m) => { hasher.update([1u8]); hash_str(&mut hasher, &m.modal_id); hash_str(&mut hasher, &m.title); }
+            Some(m) => {
+                hasher.update([1u8]);
+                hash_str(&mut hasher, &m.modal_id);
+                hash_str(&mut hasher, &m.title);
+            }
         }
 
         finalize_hex(hasher)
     }
 
-    pub fn recompute_state_hash(&mut self) { self.state_hash = self.compute_full_state_hash(); }
+    pub fn recompute_state_hash(&mut self) {
+        self.state_hash = self.compute_full_state_hash();
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -196,4 +216,3 @@ pub struct SemanticActionReceipt {
     pub mutation_summary: serde_json::Value,
     pub resulting_state_hash: String,
 }
-

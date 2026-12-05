@@ -10,16 +10,17 @@ use atproto_core::crypto::{KeyCurve, SigningKey};
 use atproto_core::lexicon::app_bsky::actor::{Preferences, SavedFeed, SavedFeedsPrefV2};
 use atproto_core::lexicon::app_bsky::draft::{Draft, DraftPost};
 use atproto_core::lexicon::app_bsky::embed::{EmbedImage, EmbedImages, RecordEmbed};
-use atproto_core::lexicon::app_bsky::feed::{Interaction, PostRecord, ReplyRef, SendInteractionsInput};
+use atproto_core::lexicon::app_bsky::feed::{
+    Interaction, PostRecord, ReplyRef, SendInteractionsInput,
+};
 use atproto_core::lexicon::com_atproto::repo::{
-    ApplyWriteOp, ApplyWritesInput, CreateRecordInput, DeleteRecordInput, PutRecordInput,
-    StrongRef,
+    ApplyWriteOp, ApplyWritesInput, CreateRecordInput, DeleteRecordInput, PutRecordInput, StrongRef,
 };
 use atproto_core::lexicon::com_atproto::server::{
     CreateAccountInput, CreateAppPasswordInput, CreateSessionInput, RevokeAppPasswordInput,
 };
 use atproto_core::lexicon::com_atproto::sync::{
-    decode_firehose_frame, FirehoseFrame, JetstreamEvent, JetstreamEventKind,
+    FirehoseFrame, JetstreamEvent, JetstreamEventKind, decode_firehose_frame,
 };
 use atproto_core::lexicon::fabushi_bot::{
     BotActorKind, BotAutonomyMode as BskyBotAutonomyMode, BotDeclaration,
@@ -30,37 +31,37 @@ use atproto_core::syntax::{
     ServiceEndpoint, VerificationMethod,
 };
 use atproto_pds::{
+    DEFAULT_BLOB_UPLOAD_LIMIT, DEFAULT_OUTBOX_MAX_BUFFER_SIZE, PdsConfig, PdsService,
     http::{repo_routes, server_routes, sync_routes},
-    PdsConfig, PdsService, DEFAULT_BLOB_UPLOAD_LIMIT, DEFAULT_OUTBOX_MAX_BUFFER_SIZE,
 };
 use atproto_relay::{
-    http::public_routes as relay_public_routes, HostRateLimits, RelayConfig, RelayService,
     DEFAULT_JETSTREAM_MAX_BUFFER_SIZE, DEFAULT_OUTBOX_MAX_BUFFER_SIZE as RELAY_OUTBOX_SIZE,
-    DEFAULT_PLC_URL,
+    DEFAULT_PLC_URL, HostRateLimits, RelayConfig, RelayService,
+    http::public_routes as relay_public_routes,
 };
 use axum::extract::{RawQuery, Request, State};
-use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use bsky_appview::{
-    http::{actor_graph_routes, feed_routes, notif_misc_routes},
     AppViewConfig, AppViewService,
+    http::{actor_graph_routes, feed_routes, notif_misc_routes},
 };
 use bsky_feedgen::{FeedGenConfig, FeedGenService};
 use bsky_ozone::{
-    OzoneConfig, OzoneService, DEFAULT_BACKFILL_WINDOW_SEQ, DEFAULT_OUTBOX_BUFFER_SIZE,
+    DEFAULT_BACKFILL_WINDOW_SEQ, DEFAULT_OUTBOX_BUFFER_SIZE, OzoneConfig, OzoneService,
 };
 use gpui_telegram_client::config::{ClientConfig, DEFAULT_SERVER_URL};
 use gpui_telegram_client::net::api_atproto::{
-    count_bsky_graphemes, extract_bsky_facets, resolve_atproto_base_url, AcceptLabelerSpec,
-    AtProtoApiError, AtProtoAuth, AtProtoClient, AtProtoRequestOptions, AtProtoSessionState,
-    JetstreamSubscribeOptions, SearchPostsParams, DEFAULT_ATPROTO_BASE_URL,
+    AcceptLabelerSpec, AtProtoApiError, AtProtoAuth, AtProtoClient, AtProtoRequestOptions,
+    AtProtoSessionState, DEFAULT_ATPROTO_BASE_URL, JetstreamSubscribeOptions, SearchPostsParams,
+    count_bsky_graphemes, extract_bsky_facets, resolve_atproto_base_url,
 };
 use gpui_telegram_client::net::{AuthResponse, HttpClient};
 use gpui_telegram_client::{
-    CommunityRuntimeMode, CreateBskyPostOptions, TelegramClient, HEADER_COMMUNITY_ACTOR_ID,
+    CommunityRuntimeMode, CreateBskyPostOptions, HEADER_COMMUNITY_ACTOR_ID, TelegramClient,
 };
 use gpui_telegram_core::error::TelegramError;
 use gpui_telegram_proto::community_contracts::{
@@ -69,8 +70,8 @@ use gpui_telegram_proto::community_contracts::{
 };
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex as AsyncMutex;
@@ -149,7 +150,8 @@ struct EmbeddedAtprotoStack {
     last_js_id: Arc<parking_lot::Mutex<i64>>,
     /// Maps legacy token / actor_id -> PDS access JWT for 3-mode Act-As-Bot bridge testing.
     bridge_human_tokens: Arc<parking_lot::RwLock<HashMap<String, (Did, String)>>>,
-    bridge_bot_actors: Arc<parking_lot::RwLock<HashMap<String, (String /*owner_tok*/, Did, String /*pds_jwt*/)>>>,
+    bridge_bot_actors:
+        Arc<parking_lot::RwLock<HashMap<String, (String /*owner_tok*/, Did, String /*pds_jwt*/)>>>,
     bridge_bot_tokens: Arc<parking_lot::RwLock<HashMap<String, (Did, String /*pds_jwt*/)>>>,
     _temp_dir: tempfile::TempDir,
 }
@@ -476,115 +478,240 @@ async fn bridge_and_flush_middleware(
 impl EmbeddedAtprotoStack {
     fn build_router(stack: Arc<Self>) -> Router {
         let pds_router = Router::new()
-            .route("/xrpc/com.atproto.server.describeServer", get(server_routes::describe_server))
-            .route("/xrpc/com.atproto.server.createAccount", post(server_routes::create_account))
-            .route("/xrpc/com.atproto.server.createSession", post(server_routes::create_session))
-            .route("/xrpc/com.atproto.server.refreshSession", post(server_routes::refresh_session))
-            .route("/xrpc/com.atproto.server.getSession", get(server_routes::get_session))
-            .route("/xrpc/com.atproto.server.deleteSession", post(server_routes::delete_session))
-            .route("/xrpc/com.atproto.server.createAppPassword", post(server_routes::create_app_password))
-            .route("/xrpc/com.atproto.server.listAppPasswords", get(server_routes::list_app_passwords))
-            .route("/xrpc/com.atproto.server.revokeAppPassword", post(server_routes::revoke_app_password))
-            .route("/xrpc/com.atproto.server.getServiceAuth", get(server_routes::get_service_auth))
-            .route("/xrpc/com.atproto.repo.describeRepo", get(repo_routes::describe_repo))
-            .route("/xrpc/com.atproto.repo.createRecord", post(repo_routes::create_record))
-            .route("/xrpc/com.atproto.repo.putRecord", post(repo_routes::put_record))
-            .route("/xrpc/com.atproto.repo.deleteRecord", post(repo_routes::delete_record))
-            .route("/xrpc/com.atproto.repo.applyWrites", post(repo_routes::apply_writes))
-            .route("/xrpc/com.atproto.repo.getRecord", get(repo_routes::get_record))
-            .route("/xrpc/com.atproto.repo.listRecords", get(repo_routes::list_records))
-            .route("/xrpc/com.atproto.repo.uploadBlob", post(repo_routes::upload_blob))
+            .route(
+                "/xrpc/com.atproto.server.describeServer",
+                get(server_routes::describe_server),
+            )
+            .route(
+                "/xrpc/com.atproto.server.createAccount",
+                post(server_routes::create_account),
+            )
+            .route(
+                "/xrpc/com.atproto.server.createSession",
+                post(server_routes::create_session),
+            )
+            .route(
+                "/xrpc/com.atproto.server.refreshSession",
+                post(server_routes::refresh_session),
+            )
+            .route(
+                "/xrpc/com.atproto.server.getSession",
+                get(server_routes::get_session),
+            )
+            .route(
+                "/xrpc/com.atproto.server.deleteSession",
+                post(server_routes::delete_session),
+            )
+            .route(
+                "/xrpc/com.atproto.server.createAppPassword",
+                post(server_routes::create_app_password),
+            )
+            .route(
+                "/xrpc/com.atproto.server.listAppPasswords",
+                get(server_routes::list_app_passwords),
+            )
+            .route(
+                "/xrpc/com.atproto.server.revokeAppPassword",
+                post(server_routes::revoke_app_password),
+            )
+            .route(
+                "/xrpc/com.atproto.server.getServiceAuth",
+                get(server_routes::get_service_auth),
+            )
+            .route(
+                "/xrpc/com.atproto.repo.describeRepo",
+                get(repo_routes::describe_repo),
+            )
+            .route(
+                "/xrpc/com.atproto.repo.createRecord",
+                post(repo_routes::create_record),
+            )
+            .route(
+                "/xrpc/com.atproto.repo.putRecord",
+                post(repo_routes::put_record),
+            )
+            .route(
+                "/xrpc/com.atproto.repo.deleteRecord",
+                post(repo_routes::delete_record),
+            )
+            .route(
+                "/xrpc/com.atproto.repo.applyWrites",
+                post(repo_routes::apply_writes),
+            )
+            .route(
+                "/xrpc/com.atproto.repo.getRecord",
+                get(repo_routes::get_record),
+            )
+            .route(
+                "/xrpc/com.atproto.repo.listRecords",
+                get(repo_routes::list_records),
+            )
+            .route(
+                "/xrpc/com.atproto.repo.uploadBlob",
+                post(repo_routes::upload_blob),
+            )
             .route("/xrpc/com.atproto.sync.getRepo", get(sync_routes::get_repo))
             .route("/xrpc/com.atproto.sync.getBlob", get(sync_routes::get_blob))
-            .route("/xrpc/com.atproto.sync.getLatestCommit", get(sync_routes::get_latest_commit))
-            .route("/xrpc/com.atproto.sync.getRepoStatus", get(sync_routes::get_repo_status))
-            .route("/xrpc/com.atproto.sync.listRepos", get(sync_routes::list_repos))
-            .route("/xrpc/app.bsky.actor.getPreferences", get(repo_routes::get_preferences))
-            .route("/xrpc/app.bsky.actor.putPreferences", post(repo_routes::put_preferences))
+            .route(
+                "/xrpc/com.atproto.sync.getLatestCommit",
+                get(sync_routes::get_latest_commit),
+            )
+            .route(
+                "/xrpc/com.atproto.sync.getRepoStatus",
+                get(sync_routes::get_repo_status),
+            )
+            .route(
+                "/xrpc/com.atproto.sync.listRepos",
+                get(sync_routes::list_repos),
+            )
+            .route(
+                "/xrpc/app.bsky.actor.getPreferences",
+                get(repo_routes::get_preferences),
+            )
+            .route(
+                "/xrpc/app.bsky.actor.putPreferences",
+                post(repo_routes::put_preferences),
+            )
             .with_state(stack.pds.clone());
 
         let appview_router = Router::new()
-            .route("/xrpc/app.bsky.feed.getTimeline", get(feed_routes::get_timeline))
-            .route("/xrpc/app.bsky.feed.getAuthorFeed", get(feed_routes::get_author_feed))
-            .route("/xrpc/app.bsky.feed.getPostThread", get(feed_routes::get_post_thread))
+            .route(
+                "/xrpc/app.bsky.feed.getTimeline",
+                get(feed_routes::get_timeline),
+            )
+            .route(
+                "/xrpc/app.bsky.feed.getAuthorFeed",
+                get(feed_routes::get_author_feed),
+            )
+            .route(
+                "/xrpc/app.bsky.feed.getPostThread",
+                get(feed_routes::get_post_thread),
+            )
             .route("/xrpc/app.bsky.feed.getPosts", get(feed_routes::get_posts))
             .route("/xrpc/app.bsky.feed.getLikes", get(feed_routes::get_likes))
-            .route("/xrpc/app.bsky.feed.getRepostedBy", get(feed_routes::get_reposted_by))
-            .route("/xrpc/app.bsky.feed.getQuotes", get(feed_routes::get_quotes))
-            .route("/xrpc/app.bsky.feed.searchPosts", get(feed_routes::search_posts))
+            .route(
+                "/xrpc/app.bsky.feed.getRepostedBy",
+                get(feed_routes::get_reposted_by),
+            )
+            .route(
+                "/xrpc/app.bsky.feed.getQuotes",
+                get(feed_routes::get_quotes),
+            )
+            .route(
+                "/xrpc/app.bsky.feed.searchPosts",
+                get(feed_routes::search_posts),
+            )
             .route("/xrpc/app.bsky.feed.getFeed", get(feed_routes::get_feed))
-            .route("/xrpc/app.bsky.feed.sendInteractions", post(feed_routes::send_interactions))
-            .route("/xrpc/app.bsky.actor.getProfile", get(actor_graph_routes::get_profile))
-            .route("/xrpc/app.bsky.actor.getProfiles", get(actor_graph_routes::get_profiles))
-            .route("/xrpc/app.bsky.actor.searchActors", get(actor_graph_routes::search_actors))
-            .route("/xrpc/app.fabushi.bot.getDeclaration", get(actor_graph_routes::get_bot_declaration))
-            .route("/xrpc/app.bsky.unspecced.getTrends", get(notif_misc_routes::get_trends))
-            .route("/xrpc/app.bsky.bookmark.createBookmark", post(notif_misc_routes::create_bookmark))
-            .route("/xrpc/app.bsky.bookmark.deleteBookmark", post(notif_misc_routes::delete_bookmark))
-            .route("/xrpc/app.bsky.bookmark.getBookmarks", get(notif_misc_routes::get_bookmarks))
-            .route("/xrpc/app.bsky.draft.createDraft", post(notif_misc_routes::create_draft))
-            .route("/xrpc/app.bsky.draft.getDrafts", get(notif_misc_routes::get_drafts))
-            .route("/xrpc/app.bsky.draft.deleteDraft", post(notif_misc_routes::delete_draft))
+            .route(
+                "/xrpc/app.bsky.feed.sendInteractions",
+                post(feed_routes::send_interactions),
+            )
+            .route(
+                "/xrpc/app.bsky.actor.getProfile",
+                get(actor_graph_routes::get_profile),
+            )
+            .route(
+                "/xrpc/app.bsky.actor.getProfiles",
+                get(actor_graph_routes::get_profiles),
+            )
+            .route(
+                "/xrpc/app.bsky.actor.searchActors",
+                get(actor_graph_routes::search_actors),
+            )
+            .route(
+                "/xrpc/app.fabushi.bot.getDeclaration",
+                get(actor_graph_routes::get_bot_declaration),
+            )
+            .route(
+                "/xrpc/app.bsky.unspecced.getTrends",
+                get(notif_misc_routes::get_trends),
+            )
+            .route(
+                "/xrpc/app.bsky.bookmark.createBookmark",
+                post(notif_misc_routes::create_bookmark),
+            )
+            .route(
+                "/xrpc/app.bsky.bookmark.deleteBookmark",
+                post(notif_misc_routes::delete_bookmark),
+            )
+            .route(
+                "/xrpc/app.bsky.bookmark.getBookmarks",
+                get(notif_misc_routes::get_bookmarks),
+            )
+            .route(
+                "/xrpc/app.bsky.draft.createDraft",
+                post(notif_misc_routes::create_draft),
+            )
+            .route(
+                "/xrpc/app.bsky.draft.getDrafts",
+                get(notif_misc_routes::get_drafts),
+            )
+            .route(
+                "/xrpc/app.bsky.draft.deleteDraft",
+                post(notif_misc_routes::delete_draft),
+            )
             .with_state(stack.appview.clone());
 
-        let feedgen_router = Router::new()
-            .route(
-                "/xrpc/app.bsky.feed.describeFeedGenerator",
-                get({
-                    let fg = stack.feedgen.clone();
-                    move || {
-                        let fg = fg.clone();
-                        async move { Json(fg.describe_feed_generator()) }
-                    }
-                }),
-            );
+        let feedgen_router = Router::new().route(
+            "/xrpc/app.bsky.feed.describeFeedGenerator",
+            get({
+                let fg = stack.feedgen.clone();
+                move || {
+                    let fg = fg.clone();
+                    async move { Json(fg.describe_feed_generator()) }
+                }
+            }),
+        );
 
-        let ozone_router = Router::new()
-            .route(
-                "/xrpc/com.atproto.label.queryLabels",
-                get({
-                    let oz = stack.ozone.clone();
-                    move |RawQuery(raw_q): RawQuery| {
-                        let oz = oz.clone();
-                        async move {
-                            let mut uri_patterns = Vec::new();
-                            let mut sources = Vec::new();
-                            let mut limit = 50usize;
-                            if let Some(q) = raw_q {
-                                for pair in q.split('&') {
-                                    if let Some((k, v)) = pair.split_once('=') {
-                                        let decoded = v
-                                            .replace("%3A", ":")
-                                            .replace("%2F", "/")
-                                            .replace("%2A", "*")
-                                            .replace("%3a", ":")
-                                            .replace("%2f", "/")
-                                            .replace("%2a", "*");
-                                        match k {
-                                            "uriPatterns" => uri_patterns.push(decoded),
-                                            "sources" => {
-                                                if let Ok(d) = Did::parse(&decoded) {
-                                                    sources.push(d);
-                                                }
+        let ozone_router = Router::new().route(
+            "/xrpc/com.atproto.label.queryLabels",
+            get({
+                let oz = stack.ozone.clone();
+                move |RawQuery(raw_q): RawQuery| {
+                    let oz = oz.clone();
+                    async move {
+                        let mut uri_patterns = Vec::new();
+                        let mut sources = Vec::new();
+                        let mut limit = 50usize;
+                        if let Some(q) = raw_q {
+                            for pair in q.split('&') {
+                                if let Some((k, v)) = pair.split_once('=') {
+                                    let decoded = v
+                                        .replace("%3A", ":")
+                                        .replace("%2F", "/")
+                                        .replace("%2A", "*")
+                                        .replace("%3a", ":")
+                                        .replace("%2f", "/")
+                                        .replace("%2a", "*");
+                                    match k {
+                                        "uriPatterns" => uri_patterns.push(decoded),
+                                        "sources" => {
+                                            if let Ok(d) = Did::parse(&decoded) {
+                                                sources.push(d);
                                             }
-                                            "limit" => {
-                                                if let Ok(l) = decoded.parse::<usize>() {
-                                                    limit = l;
-                                                }
-                                            }
-                                            _ => {}
                                         }
+                                        "limit" => {
+                                            if let Ok(l) = decoded.parse::<usize>() {
+                                                limit = l;
+                                            }
+                                        }
+                                        _ => {}
                                     }
                                 }
                             }
-                            match oz.query_labels(&uri_patterns, &sources, limit, None) {
-                                Ok(out) => Json(out).into_response(),
-                                Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": "InvalidRequest", "message": e.to_string()}))).into_response(),
-                            }
+                        }
+                        match oz.query_labels(&uri_patterns, &sources, limit, None) {
+                            Ok(out) => Json(out).into_response(),
+                            Err(e) => (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({"error": "InvalidRequest", "message": e.to_string()})),
+                            )
+                                .into_response(),
                         }
                     }
-                }),
-            );
+                }
+            }),
+        );
 
         let relay_router = Router::new()
             .route("/subscribe", any(relay_public_routes::jetstream_subscribe))
@@ -596,7 +723,10 @@ impl EmbeddedAtprotoStack {
             .merge(feedgen_router)
             .merge(ozone_router)
             .merge(relay_router)
-            .layer(middleware::from_fn_with_state(stack, bridge_and_flush_middleware))
+            .layer(middleware::from_fn_with_state(
+                stack,
+                bridge_and_flush_middleware,
+            ))
     }
 }
 
@@ -751,7 +881,12 @@ async fn bsky_f20_xrpc_session_refresh_and_app_password() {
         .await
         .expect("listAppPasswords after revoke")
         .data;
-    assert!(!after_revoke.passwords.iter().any(|p| p.name == app_pass_name));
+    assert!(
+        !after_revoke
+            .passwords
+            .iter()
+            .any(|p| p.name == app_pass_name)
+    );
 
     sdk.delete_session(&refreshed.refresh_jwt)
         .await
@@ -821,11 +956,19 @@ async fn bsky_f20_pds_repo_crud_blob_and_raw_overlay() {
         .as_ref()
         .map(|c| c.rev.as_str().to_string())
         .or_else(|| sdk.last_repo_rev());
-    assert!(rev_after_create.is_some(), "repo rev must be tracked after createRecord");
+    assert!(
+        rev_after_create.is_some(),
+        "repo rev must be tracked after createRecord"
+    );
 
     let rkey = RecordKey::parse(created.data.uri.rkey().expect("rkey").as_str()).expect("rk");
     let fetched = sdk
-        .get_record(&AtIdentifier::Did(acct.did.clone()), &post_nsid, &rkey, None)
+        .get_record(
+            &AtIdentifier::Did(acct.did.clone()),
+            &post_nsid,
+            &rkey,
+            None,
+        )
         .await
         .expect("getRecord")
         .data;
@@ -890,7 +1033,13 @@ async fn bsky_f20_pds_repo_crud_blob_and_raw_overlay() {
     assert!(applied.commit.is_some());
 
     let listed = sdk
-        .list_records(&AtIdentifier::Did(acct.did.clone()), &post_nsid, Some(20), None, None)
+        .list_records(
+            &AtIdentifier::Did(acct.did.clone()),
+            &post_nsid,
+            Some(20),
+            None,
+            None,
+        )
         .await
         .expect("listRecords")
         .data;
@@ -991,7 +1140,11 @@ async fn bsky_f20_pds_repo_crud_blob_and_raw_overlay() {
 trait FeedHasUriExt {
     fn feed_has_uri(&self, uri: &AtUri) -> bool;
 }
-impl FeedHasUriExt for gpui_telegram_client::net::api_atproto::XrpcResponse<gpui_telegram_client::net::api_atproto::GetAuthorFeedOutput> {
+impl FeedHasUriExt
+    for gpui_telegram_client::net::api_atproto::XrpcResponse<
+        gpui_telegram_client::net::api_atproto::GetAuthorFeedOutput,
+    >
+{
     fn feed_has_uri(&self, uri: &AtUri) -> bool {
         self.data.feed.iter().any(|item| &item.post.uri == uri)
     }
@@ -1091,7 +1244,12 @@ async fn bsky_f20_appview_feed_thread_profile_and_ozone_client() {
         .data;
 
     // Negotiate atproto-accept-labelers header and inspect profile/feed/thread/prefs/trends/labels.
-    let server_did = sdk.describe_server().await.expect("describeServer").data.did;
+    let server_did = sdk
+        .describe_server()
+        .await
+        .expect("describeServer")
+        .data
+        .did;
     let labeler_opts = AtProtoRequestOptions {
         atproto_proxy: None,
         accept_labelers: Some(vec![AcceptLabelerSpec::new(server_did.clone(), true)]),
@@ -1112,14 +1270,26 @@ async fn bsky_f20_appview_feed_thread_profile_and_ozone_client() {
     assert!(timeline.feed.iter().any(|f| f.post.uri == root.uri));
 
     let author_feed = sdk
-        .get_author_feed(acct.did.as_str(), Some(20), None, None, None, None, Some(&labeler_opts))
+        .get_author_feed(
+            acct.did.as_str(),
+            Some(20),
+            None,
+            None,
+            None,
+            None,
+            Some(&labeler_opts),
+        )
         .await
         .expect("getAuthorFeed")
         .data;
     assert!(author_feed.feed.iter().any(|f| f.post.uri == root.uri));
 
     let posts = sdk
-        .get_posts(&[root.uri.clone(), reply.uri.clone()], None, Some(&labeler_opts))
+        .get_posts(
+            &[root.uri.clone(), reply.uri.clone()],
+            None,
+            Some(&labeler_opts),
+        )
         .await
         .expect("getPosts")
         .data;
@@ -1155,7 +1325,11 @@ async fn bsky_f20_appview_feed_thread_profile_and_ozone_client() {
     )
     .await
     .expect("putPreferences");
-    let prefs_out = sdk.get_preferences(None).await.expect("getPreferences").data;
+    let prefs_out = sdk
+        .get_preferences(None)
+        .await
+        .expect("getPreferences")
+        .data;
     assert!(!prefs_out.preferences.is_empty());
 
     let searched = sdk
@@ -1271,7 +1445,10 @@ async fn bsky_f20_appview_feed_thread_profile_and_ozone_client() {
         }
     }
     let _ = js_stream.close().await;
-    assert!(saw_live_commit, "Jetstream WS stream must deliver live post commit");
+    assert!(
+        saw_live_commit,
+        "Jetstream WS stream must deliver live post commit"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1347,18 +1524,22 @@ async fn bsky_f20_act_as_bot_and_service_auth_bridge() {
     // Register 3-mode auth mappings in our in-process bridge.
     let legacy_human_tok = "human_legacy_bearer_tok_1";
     let direct_bot_tok = "bot_secret_token_7001";
-    stack
-        .bridge_human_tokens
-        .write()
-        .insert(legacy_human_tok.to_string(), (human_acct.did.clone(), human_acct.access_jwt.clone()));
+    stack.bridge_human_tokens.write().insert(
+        legacy_human_tok.to_string(),
+        (human_acct.did.clone(), human_acct.access_jwt.clone()),
+    );
     stack.bridge_bot_actors.write().insert(
         "b:7001".to_string(),
-        (legacy_human_tok.to_string(), bot_acct.did.clone(), bot_acct.access_jwt.clone()),
+        (
+            legacy_human_tok.to_string(),
+            bot_acct.did.clone(),
+            bot_acct.access_jwt.clone(),
+        ),
     );
-    stack
-        .bridge_bot_tokens
-        .write()
-        .insert(direct_bot_tok.to_string(), (bot_acct.did.clone(), bot_acct.access_jwt.clone()));
+    stack.bridge_bot_tokens.write().insert(
+        direct_bot_tok.to_string(),
+        (bot_acct.did.clone(), bot_acct.access_jwt.clone()),
+    );
 
     // Wire TelegramClient / CommunityClientFacade with Human legacy session.
     let dir = tempfile::tempdir().expect("dir");
@@ -1367,13 +1548,20 @@ async fn bsky_f20_act_as_bot_and_service_auth_bridge() {
     let community = client.community();
 
     // Mode 1: HumanBearer
-    let human_sess = community.bsky_get_session().await.expect("Mode 1 HumanBearer getSession");
+    let human_sess = community
+        .bsky_get_session()
+        .await
+        .expect("Mode 1 HumanBearer getSession");
     assert_eq!(human_sess.did, human_acct.did);
 
     // Mode 2: ActAsOwnedActor (`bsky_create_post_as` does NOT mutate shared active_actor_id!)
     let active_before = community.active_actor_id();
     let bot_post = community
-        .bsky_create_post_as("b:7001", "Hello from first-class AI Bot!", CreateBskyPostOptions::default())
+        .bsky_create_post_as(
+            "b:7001",
+            "Hello from first-class AI Bot!",
+            CreateBskyPostOptions::default(),
+        )
         .await
         .expect("Mode 2 ActAsOwnedActor create_post_as");
     assert_eq!(bot_post.author.did, bot_acct.did);
@@ -1422,13 +1610,18 @@ async fn bsky_f20_act_as_bot_and_service_auth_bridge() {
         .await
         .expect("getServiceAuth for bot");
     let jwt_parts: Vec<&str> = svc_auth.token.split('.').collect();
-    assert_eq!(jwt_parts.len(), 3, "Service auth token must be a compact JWS");
+    assert_eq!(
+        jwt_parts.len(),
+        3,
+        "Service auth token must be a compact JWS"
+    );
     let header_bytes = base64::Engine::decode(
         &base64::engine::general_purpose::URL_SAFE_NO_PAD,
         jwt_parts[0],
     )
     .expect("decode JWT header");
-    let header_json: serde_json::Value = serde_json::from_slice(&header_bytes).expect("header json");
+    let header_json: serde_json::Value =
+        serde_json::from_slice(&header_bytes).expect("header json");
     assert_eq!(header_json["alg"].as_str(), Some("ES256K"));
 
     // Verify hydrated bot declaration via AppView.
@@ -1438,7 +1631,10 @@ async fn bsky_f20_act_as_bot_and_service_auth_bridge() {
         .expect("get_bot_declaration");
     assert_eq!(decl_out.declaration.did, bot_acct.did);
     assert_eq!(decl_out.declaration.declaration.owner_did, human_acct.did);
-    assert_eq!(decl_out.declaration.declaration.actor_kind, BotActorKind::Bot);
+    assert_eq!(
+        decl_out.declaration.declaration.actor_kind,
+        BotActorKind::Bot
+    );
 
     drop_client(client).await;
     srv_handle.abort();
@@ -1475,15 +1671,24 @@ async fn bsky_f20_offline_sqlite_fallback_and_connect_base_url() {
         let community = client.community();
         assert_eq!(community.atproto_service_url(), closed_url);
         community.set_atproto_service_url(Some("https://connect.ombhrum.com".to_string()));
-        assert_eq!(community.atproto_service_url(), "https://connect.ombhrum.com");
+        assert_eq!(
+            community.atproto_service_url(),
+            "https://connect.ombhrum.com"
+        );
         community.set_atproto_service_url(None);
         assert_eq!(community.atproto_service_url(), closed_url);
 
         let root = community
-            .bsky_create_post("Offline Bluesky root post #offline", CreateBskyPostOptions::default())
+            .bsky_create_post(
+                "Offline Bluesky root post #offline",
+                CreateBskyPostOptions::default(),
+            )
             .await
             .expect("offline create_post must fall back cleanly");
-        assert_eq!(community.runtime_mode(), CommunityRuntimeMode::LocalFallback);
+        assert_eq!(
+            community.runtime_mode(),
+            CommunityRuntimeMode::LocalFallback
+        );
         created_uri = root.uri.clone();
 
         let _reply = community
@@ -1568,7 +1773,10 @@ async fn bsky_f20_offline_sqlite_fallback_and_connect_base_url() {
     match thread.thread {
         atproto_core::lexicon::app_bsky::feed::ThreadViewNode::ThreadViewPost(tvp) => {
             assert_eq!(tvp.post.like_count, Some(1));
-            assert_eq!(tvp.post.viewer.as_ref().and_then(|v| v.bookmarked), Some(true));
+            assert_eq!(
+                tvp.post.viewer.as_ref().and_then(|v| v.bookmarked),
+                Some(true)
+            );
             assert_eq!(tvp.replies.unwrap_or_default().len(), 1);
         }
         other => panic!("Expected ThreadViewPost, got {other:?}"),
@@ -1651,12 +1859,23 @@ async fn bsky_f20_negative_auth_401_domain_404_never_fallback() {
 
     // Direct SDK checks: should_fallback_to_local() MUST be false for 401, 403, and domain 404.
     let sdk = community.atproto_client();
-    let e401 = sdk.get_timeline(None, None, None, None, None).await.unwrap_err();
+    let e401 = sdk
+        .get_timeline(None, None, None, None, None)
+        .await
+        .unwrap_err();
     assert!(!e401.should_fallback_to_local());
     assert_eq!(e401.http_status(), Some(401));
 
     let e403 = sdk
-        .get_author_feed("did:plc:ewvi7nxzyoun6zhxrhs64oiz", None, None, None, None, None, None)
+        .get_author_feed(
+            "did:plc:ewvi7nxzyoun6zhxrhs64oiz",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
         .await
         .unwrap_err();
     assert!(!e403.should_fallback_to_local());
@@ -1688,11 +1907,15 @@ async fn bsky_f20_negative_auth_401_domain_404_never_fallback() {
     assert_eq!(community.runtime_mode(), CommunityRuntimeMode::Online);
 
     assert!(matches!(
-        community.bsky_get_post_thread(&sample_uri, None, None).await,
+        community
+            .bsky_get_post_thread(&sample_uri, None, None)
+            .await,
         Err(TelegramError::NotFound(_))
     ));
     assert!(matches!(
-        community.bsky_get_profile("did:plc:ewvi7nxzyoun6zhxrhs64oiz").await,
+        community
+            .bsky_get_profile("did:plc:ewvi7nxzyoun6zhxrhs64oiz")
+            .await,
         Err(TelegramError::NotFound(_))
     ));
     assert_eq!(community.runtime_mode(), CommunityRuntimeMode::Online);
@@ -1766,7 +1989,10 @@ async fn bsky_f20_negative_account_switch_isolation_and_bot_403() {
         .expect("set labelers");
 
     let alice_post = community
-        .bsky_create_post("Alice private offline Bluesky post", CreateBskyPostOptions::default())
+        .bsky_create_post(
+            "Alice private offline Bluesky post",
+            CreateBskyPostOptions::default(),
+        )
         .await
         .expect("alice offline post");
     community
@@ -1820,12 +2046,24 @@ async fn bsky_f20_negative_account_switch_isolation_and_bot_403() {
         "Account switch Alice -> Bob must atomically wipe all 12 bsky_* SQLite tables"
     );
 
-    let bob_tl = community.bsky_get_timeline(None, Some(20), None).await.expect("bob timeline");
+    let bob_tl = community
+        .bsky_get_timeline(None, Some(20), None)
+        .await
+        .expect("bob timeline");
     assert!(bob_tl.feed.is_empty(), "Bob must see 0 Alice posts");
-    let bob_drafts = community.bsky_get_drafts(Some(20), None).await.expect("bob drafts");
+    let bob_drafts = community
+        .bsky_get_drafts(Some(20), None)
+        .await
+        .expect("bob drafts");
     assert!(bob_drafts.drafts.is_empty(), "Bob must see 0 Alice drafts");
-    let bob_bms = community.bsky_get_bookmarks(Some(20), None).await.expect("bob bookmarks");
-    assert!(bob_bms.bookmarks.is_empty(), "Bob must see 0 Alice bookmarks");
+    let bob_bms = community
+        .bsky_get_bookmarks(Some(20), None)
+        .await
+        .expect("bob bookmarks");
+    assert!(
+        bob_bms.bookmarks.is_empty(),
+        "Bob must see 0 Alice bookmarks"
+    );
 
     // Logout on Bob's owned DB -> guest writes MUST be rejected with PermissionDenied!
     client.clear_session();
@@ -1834,7 +2072,10 @@ async fn bsky_f20_negative_account_switch_isolation_and_bot_403() {
         .bsky_create_post("Unauthorized guest write", CreateBskyPostOptions::default())
         .await
         .unwrap_err();
-    assert!(matches!(guest_write_err, TelegramError::PermissionDenied(_)));
+    assert!(matches!(
+        guest_write_err,
+        TelegramError::PermissionDenied(_)
+    ));
 
     drop_client(client).await;
     srv.abort();
@@ -1967,7 +2208,11 @@ async fn bsky_f20_negative_expired_jwt_and_malformed_xrpc_error() {
         .get_timeline(None, Some(10), None, None, None)
         .await
         .unwrap_err();
-    assert_eq!(refresh_hits.load(Ordering::SeqCst), 1, "Must NEVER loop refreshSession");
+    assert_eq!(
+        refresh_hits.load(Ordering::SeqCst),
+        1,
+        "Must NEVER loop refreshSession"
+    );
     assert!(!err_loop.should_fallback_to_local());
     assert_eq!(err_loop.http_status(), Some(401));
 
@@ -2066,7 +2311,13 @@ async fn bsky_f20_negative_crlf_header_and_path_traversal_rejection() {
         act_as_actor_id: None,
     };
     let err_proxy = sdk
-        .get_timeline(None, Some(5), None, Some(&AtProtoAuth::Anonymous), Some(&bad_proxy_opts))
+        .get_timeline(
+            None,
+            Some(5),
+            None,
+            Some(&AtProtoAuth::Anonymous),
+            Some(&bad_proxy_opts),
+        )
         .await
         .unwrap_err();
     assert!(matches!(err_proxy, AtProtoApiError::InvalidInput(_)));
@@ -2081,7 +2332,13 @@ async fn bsky_f20_negative_crlf_header_and_path_traversal_rejection() {
         act_as_actor_id: None,
     };
     let err_lbl = sdk
-        .get_timeline(None, Some(5), None, Some(&AtProtoAuth::Anonymous), Some(&bad_labeler_opts))
+        .get_timeline(
+            None,
+            Some(5),
+            None,
+            Some(&AtProtoAuth::Anonymous),
+            Some(&bad_labeler_opts),
+        )
         .await
         .unwrap_err();
     assert!(matches!(err_lbl, AtProtoApiError::InvalidInput(_)));
@@ -2110,8 +2367,11 @@ async fn bsky_f20_negative_default_server_url_compat_and_offline_loop_guard() {
         ClientConfig::normalize_url("34.46.77.133:8080"),
         "http://34.46.77.133:8080"
     );
-    let empty_cli_cfg =
-        ClientConfig::resolve_with_args(&["gpui_telegram".to_string(), "--server-url".to_string(), "".to_string()]);
+    let empty_cli_cfg = ClientConfig::resolve_with_args(&[
+        "gpui_telegram".to_string(),
+        "--server-url".to_string(),
+        "".to_string(),
+    ]);
     assert!(!empty_cli_cfg.server_url.is_empty());
 
     // 2. Offline LocalCommunityRuntime enforces 5-hop BotLoopGuard across restart until human reset!
@@ -2219,6 +2479,9 @@ async fn bsky_f20_negative_default_server_url_compat_and_offline_loop_guard() {
         )
         .await
         .expect("human summon resets hop guard");
-    assert!(after_human.triggered, "Explicit human summon must reset BotLoopGuard");
+    assert!(
+        after_human.triggered,
+        "Explicit human summon must reset BotLoopGuard"
+    );
     drop_client(client2).await;
 }

@@ -2,8 +2,8 @@
 //! (`OC-F18`), 60-second rotating-refresh-token retention cache, and E2EE `user_vault`
 //! (`category = "ai_oauth"`) HKDF-SHA256 + ChaCha20-Poly1305 envelope helpers.
 
-use base64::engine::general_purpose::STANDARD as B64_STD;
 use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64_STD;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use chrono::Utc;
@@ -48,7 +48,10 @@ impl std::fmt::Debug for RefreshableCredential {
             .field("credential_id", &self.credential_id)
             .field("provider_scope", &self.provider_scope)
             .field("access_token", &"[REDACTED]")
-            .field("refresh_token", &self.refresh_token.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "[REDACTED]"),
+            )
             .field("expires_at_ms", &self.expires_at_ms)
             .field("version", &self.version)
             .finish()
@@ -82,7 +85,10 @@ impl std::fmt::Debug for RefreshedTokens {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RefreshedTokens")
             .field("access_token", &"[REDACTED]")
-            .field("refresh_token", &self.refresh_token.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "[REDACTED]"),
+            )
             .field("expires_at_ms", &self.expires_at_ms)
             .finish()
     }
@@ -293,11 +299,6 @@ impl CredentialRefreshCoordinator {
         self
     }
 
-    pub fn with_lock_timeout_ms(mut self, lock_timeout_ms: u64) -> Self {
-        self.lock_timeout_ms = lock_timeout_ms.max(10);
-        self
-    }
-
     pub fn rotating_cache(&self) -> &RotatingRefreshCache {
         &self.rotating_cache
     }
@@ -345,8 +346,8 @@ impl CredentialRefreshCoordinator {
         RefreshFut: Future<Output = Result<RefreshedTokens, RefreshError>>,
         CommitFn: FnMut(RefreshedTokens) -> Result<RefreshableCredential, RefreshError>,
     {
-        let initial = read_current()?
-            .ok_or_else(|| RefreshError::NotFound(credential_id.to_string()))?;
+        let initial =
+            read_current()?.ok_or_else(|| RefreshError::NotFound(credential_id.to_string()))?;
         if !initial.is_stale(now_ms, self.lead_time_ms) {
             return Ok(RefreshOutcome::Fresh(initial));
         }
@@ -384,8 +385,8 @@ impl CredentialRefreshCoordinator {
         .map_err(|e| RefreshError::LockIo(format!("lock task join error: {e}")))??;
 
         // Double-checked stale read after acquiring both locks
-        let snapshot = read_current()?
-            .ok_or_else(|| RefreshError::NotFound(credential_id.to_string()))?;
+        let snapshot =
+            read_current()?.ok_or_else(|| RefreshError::NotFound(credential_id.to_string()))?;
         if !snapshot.is_stale(now_ms, self.lead_time_ms) || snapshot.version > initial.version {
             return Ok(RefreshOutcome::AlreadyRefreshed(snapshot));
         }
@@ -412,8 +413,8 @@ impl CredentialRefreshCoordinator {
         };
 
         // changed_meanwhile guard: verify stored row was not mutated while HTTP call ran
-        let before_commit = read_current()?
-            .ok_or_else(|| RefreshError::NotFound(credential_id.to_string()))?;
+        let before_commit =
+            read_current()?.ok_or_else(|| RefreshError::NotFound(credential_id.to_string()))?;
         if before_commit.version != snapshot.version
             || before_commit.refresh_token != snapshot.refresh_token
         {
@@ -421,12 +422,8 @@ impl CredentialRefreshCoordinator {
         }
 
         if let Some(ref old_rt) = snapshot.refresh_token {
-            self.rotating_cache.insert(
-                &snapshot.provider_scope,
-                old_rt,
-                refreshed.clone(),
-                now_ms,
-            );
+            self.rotating_cache
+                .insert(&snapshot.provider_scope, old_rt, refreshed.clone(), now_ms);
         }
 
         let committed = commit_updated(refreshed)?;
@@ -488,9 +485,8 @@ fn derive_ai_oauth_subkey(
     item_key: &str,
 ) -> Result<Zeroizing<[u8; 32]>, VaultCryptoError> {
     let hk = Hkdf::<Sha256>::new(Some(USER_VAULT_ITEM_HKDF_SALT), root_key);
-    let info = format!(
-        "gpui-user-vault:subkey:v1|{user_id}|{USER_VAULT_CATEGORY_AI_OAUTH}|{item_key}"
-    );
+    let info =
+        format!("gpui-user-vault:subkey:v1|{user_id}|{USER_VAULT_CATEGORY_AI_OAUTH}|{item_key}");
     let mut subkey = Zeroizing::new([0u8; 32]);
     hk.expand(info.as_bytes(), &mut *subkey)
         .map_err(|e| VaultCryptoError::Crypto(format!("HKDF-SHA256 expand failed: {e}")))?;

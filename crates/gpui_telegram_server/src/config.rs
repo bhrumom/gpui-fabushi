@@ -44,47 +44,80 @@ pub struct ServerConfig {
     pub max_upload_bytes: usize,
 }
 
-fn default_agent_model() -> String { "deepseek-flash".into() }
+fn default_agent_model() -> String {
+    "deepseek-flash".into()
+}
 
-fn default_public_base_url() -> String { DEFAULT_PUBLIC_BASE_URL.into() }
+fn default_public_base_url() -> String {
+    DEFAULT_PUBLIC_BASE_URL.into()
+}
 
-fn default_webauthn_rp_id() -> String { DEFAULT_WEBAUTHN_RP_ID.into() }
+fn default_webauthn_rp_id() -> String {
+    DEFAULT_WEBAUTHN_RP_ID.into()
+}
 
-fn default_webauthn_origin() -> String { DEFAULT_WEBAUTHN_ORIGIN.into() }
+fn default_webauthn_origin() -> String {
+    DEFAULT_WEBAUTHN_ORIGIN.into()
+}
 
-fn default_log_format() -> String { "pretty".into() }
+fn default_log_format() -> String {
+    "pretty".into()
+}
 
-fn default_rate_limit_rps() -> u32 { 100 }
+fn default_rate_limit_rps() -> u32 {
+    100
+}
 
-fn default_rate_limit_burst() -> u32 { 200 }
+fn default_rate_limit_burst() -> u32 {
+    200
+}
 
-fn default_max_upload_bytes() -> usize { DEFAULT_MAX_UPLOAD_BYTES }
+fn default_max_upload_bytes() -> usize {
+    DEFAULT_MAX_UPLOAD_BYTES
+}
 
 fn parse_env_bool(raw: &str) -> bool {
-    matches!(raw.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
 }
 
 fn legacy_hide_debug_code_active() -> bool {
-    std::env::var("GPUI_HIDE_DEBUG_CODE").ok().map(|v| {
+    std::env::var("GPUI_HIDE_DEBUG_CODE")
+        .ok()
+        .map(|v| {
             let t = v.trim();
             !t.is_empty() && !t.eq_ignore_ascii_case("0") && !t.eq_ignore_ascii_case("false")
-        }).unwrap_or(false)
+        })
+        .unwrap_or(false)
 }
 
 fn parse_csv_env(multi_key: &str, single_key: &str) -> Vec<String> {
     if let Ok(raw) = std::env::var(multi_key) {
-        let items: Vec<String> = raw.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
-        if !items.is_empty() { return items; }
+        let items: Vec<String> = raw
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !items.is_empty() {
+            return items;
+        }
     }
     if let Ok(raw) = std::env::var(single_key) {
         let trimmed = raw.trim();
-        if !trimmed.is_empty() { return vec![trimmed.to_string()]; }
+        if !trimmed.is_empty() {
+            return vec![trimmed.to_string()];
+        }
     }
     Vec::new()
 }
 
 fn derive_rp_id_from_base_url(base_url: &str) -> String {
-    url::Url::parse(base_url).ok().and_then(|u| u.host_str().map(str::to_string)).filter(|h| !h.is_empty())
+    url::Url::parse(base_url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .filter(|h| !h.is_empty())
         .unwrap_or_else(|| DEFAULT_WEBAUTHN_RP_ID.to_string())
 }
 
@@ -142,20 +175,38 @@ impl ServerConfig {
             "/opt/dacheng-ai/.env",
         ];
         for path in candidates {
-            let Ok(raw) = std::fs::read_to_string(path) else { continue; };
+            let Ok(raw) = std::fs::read_to_string(path) else {
+                continue;
+            };
             for line in raw.lines() {
                 let mut trimmed = line.trim();
-                if trimmed.is_empty() || trimmed.starts_with('#') { continue; }
-                if let Some(rest) = trimmed.strip_prefix("export ") { trimmed = rest.trim_start(); }
-                let Some((k, v)) = trimmed.split_once('=') else { continue; };
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                if let Some(rest) = trimmed.strip_prefix("export ") {
+                    trimmed = rest.trim_start();
+                }
+                let Some((k, v)) = trimmed.split_once('=') else {
+                    continue;
+                };
                 let key = k.trim();
-                if key.is_empty() { continue; }
+                if key.is_empty() {
+                    continue;
+                }
                 let mut val = v.trim();
                 if (val.starts_with('"') && val.ends_with('"') && val.len() >= 2)
                     || (val.starts_with('\'') && val.ends_with('\'') && val.len() >= 2)
-                { val = &val[1..val.len() - 1]; }
-                let already_set = std::env::var(key).map(|existing| !existing.trim().is_empty()).unwrap_or(false);
-                if !already_set { unsafe { std::env::set_var(key, val); } }
+                {
+                    val = &val[1..val.len() - 1];
+                }
+                let already_set = std::env::var(key)
+                    .map(|existing| !existing.trim().is_empty())
+                    .unwrap_or(false);
+                if !already_set {
+                    unsafe {
+                        std::env::set_var(key, val);
+                    }
+                }
             }
         }
     }
@@ -166,75 +217,117 @@ impl ServerConfig {
     pub fn from_env() -> Self {
         let mut config = Self::default();
         // Default bind host in daemon mode is 0.0.0.0 unless HOST explicitly overrides it
-        config.host = std::env::var("HOST").ok().map(|h| h.trim().to_string()).filter(|h| !h.is_empty())
+        config.host = std::env::var("HOST")
+            .ok()
+            .map(|h| h.trim().to_string())
+            .filter(|h| !h.is_empty())
             .unwrap_or_else(|| "0.0.0.0".into());
 
         if let Ok(port_str) = std::env::var("PORT") {
-            if let Ok(port) = port_str.trim().parse::<u16>() { config.port = port; }
+            if let Ok(port) = port_str.trim().parse::<u16>() {
+                config.port = port;
+            }
         }
-        let db_url = std::env::var("DATABASE_URL").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+        let db_url = std::env::var("DATABASE_URL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "sqlite://data/gpui_telegram.db".into());
         config.database_url = db_url;
 
         if let Ok(media_path) = std::env::var("MEDIA_STORAGE_PATH") {
             let media_trimmed = media_path.trim();
-            if !media_trimmed.is_empty() { config.media_storage_path = media_trimmed.to_string(); }
+            if !media_trimmed.is_empty() {
+                config.media_storage_path = media_trimmed.to_string();
+            }
         }
         if let Ok(model) = std::env::var("DEFAULT_AGENT_MODEL") {
             let model_trimmed = model.trim();
-            if !model_trimmed.is_empty() { config.default_agent_model = model_trimmed.to_string(); }
+            if !model_trimmed.is_empty() {
+                config.default_agent_model = model_trimmed.to_string();
+            }
         }
         if let Ok(base) = std::env::var("PUBLIC_BASE_URL") {
             let trimmed = base.trim().trim_end_matches('/');
-            if !trimmed.is_empty() { config.public_base_url = trimmed.to_string(); }
+            if !trimmed.is_empty() {
+                config.public_base_url = trimmed.to_string();
+            }
         }
-        config.webauthn_rp_id = std::env::var("WEBAUTHN_RP_ID").ok().map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty()).unwrap_or_else(|| derive_rp_id_from_base_url(&config.public_base_url));
-        config.webauthn_origin = std::env::var("WEBAUTHN_ORIGIN").ok()
-            .map(|s| s.trim().trim_end_matches('/').to_string()).filter(|s| !s.is_empty())
+        config.webauthn_rp_id = std::env::var("WEBAUTHN_RP_ID")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| derive_rp_id_from_base_url(&config.public_base_url));
+        config.webauthn_origin = std::env::var("WEBAUTHN_ORIGIN")
+            .ok()
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty())
             .unwrap_or_else(|| derive_origin_from_base_url(&config.public_base_url));
 
         if let Ok(expose) = std::env::var("GPUI_EXPOSE_DEBUG_OTP") {
             config.expose_debug_otp = parse_env_bool(&expose);
         }
-        if legacy_hide_debug_code_active() { config.expose_debug_otp = false; }
+        if legacy_hide_debug_code_active() {
+            config.expose_debug_otp = false;
+        }
         if let Ok(allow) = std::env::var("SSRF_ALLOW_PRIVATE_NETS") {
             config.ssrf_allow_private_nets = parse_env_bool(&allow);
         }
         config.stun_urls = parse_csv_env("STUN_URLS", "STUN_URL");
         config.turn_urls = parse_csv_env("TURN_URLS", "TURN_URL");
-        config.turn_secret = std::env::var("TURN_SECRET").ok().map(|s| s.trim().to_string())
+        config.turn_secret = std::env::var("TURN_SECRET")
+            .ok()
+            .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
         if let Ok(fmt) = std::env::var("LOG_FORMAT") {
             let trimmed = fmt.trim();
-            if !trimmed.is_empty() { config.log_format = trimmed.to_ascii_lowercase(); }
+            if !trimmed.is_empty() {
+                config.log_format = trimmed.to_ascii_lowercase();
+            }
         }
         if let Ok(rps) = std::env::var("RATE_LIMIT_RPS") {
-            if let Ok(v) = rps.trim().parse::<u32>() { config.rate_limit_rps = v; }
+            if let Ok(v) = rps.trim().parse::<u32>() {
+                config.rate_limit_rps = v;
+            }
         }
         if let Ok(burst) = std::env::var("RATE_LIMIT_BURST") {
-            if let Ok(v) = burst.trim().parse::<u32>() { config.rate_limit_burst = v; }
+            if let Ok(v) = burst.trim().parse::<u32>() {
+                config.rate_limit_burst = v;
+            }
         }
         if let Ok(max_bytes) = std::env::var("MAX_UPLOAD_BYTES") {
-            if let Ok(v) = max_bytes.trim().parse::<usize>() { if v > 0 { config.max_upload_bytes = v; } }
+            if let Ok(v) = max_bytes.trim().parse::<usize>() {
+                if v > 0 {
+                    config.max_upload_bytes = v;
+                }
+            }
         }
         config
     }
 
     pub fn normalized_public_base_url(&self) -> &str {
         let trimmed = self.public_base_url.trim().trim_end_matches('/');
-        if trimmed.is_empty() { DEFAULT_PUBLIC_BASE_URL } else { trimmed }
+        if trimmed.is_empty() {
+            DEFAULT_PUBLIC_BASE_URL
+        } else {
+            trimmed
+        }
     }
 
     pub fn should_expose_debug_otp(&self) -> bool {
-        if legacy_hide_debug_code_active() { return false; }
+        if legacy_hide_debug_code_active() {
+            return false;
+        }
         self.expose_debug_otp
     }
 
     pub fn turn_enabled(&self) -> bool {
         !self.turn_urls.is_empty()
-            && self.turn_secret.as_deref().is_some_and(|s| !s.trim().is_empty())
+            && self
+                .turn_secret
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
     }
 
     /// Returns true only when `database_url` explicitly opts into in-memory SQLite
@@ -260,4 +353,3 @@ impl ServerConfig {
         }
     }
 }
-

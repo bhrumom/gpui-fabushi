@@ -18,15 +18,17 @@ impl RedisEventBusStub {
         }
     }
 
-
-    pub fn redis_url(&self) -> &str { &self.redis_url }
+    pub fn redis_url(&self) -> &str {
+        &self.redis_url
+    }
 }
 
 #[async_trait]
 impl CrossNodeEventBus for RedisEventBusStub {
     async fn publish(&self, channel: &str, event: &ServerEvent) -> Result<(), EventBusError> {
         // Enforce genuine wire serialization to test Redis JSON wire contract
-        let json_bytes = serde_json::to_vec(event).map_err(|e| EventBusError::Serialization(e.to_string()))?;
+        let json_bytes =
+            serde_json::to_vec(event).map_err(|e| EventBusError::Serialization(e.to_string()))?;
 
         let deserialized: ServerEvent = serde_json::from_slice(&json_bytes)
             .map_err(|e| EventBusError::Serialization(e.to_string()))?;
@@ -38,5 +40,7 @@ impl CrossNodeEventBus for RedisEventBusStub {
         self.broker.subscribe(channel).await
     }
 
-    fn node_id(&self) -> &str { &self.node_id }
+    fn node_id(&self) -> &str {
+        &self.node_id
+    }
 }

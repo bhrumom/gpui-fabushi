@@ -1,28 +1,29 @@
-use crate::db::miniapp_store::{ percent_decode_component, BotRegistryRecord, MiniAppRecord, BOTFATHER_USER_ID, };
+use crate::db::miniapp_store::{
+    BOTFATHER_USER_ID, BotRegistryRecord, MiniAppRecord, percent_decode_component,
+};
 use crate::db::schema::{ChatRecord, UserRecord};
 use crate::messaging::pipeline::MessagePipeline;
 use crate::routes::bots_miniapps::{bot_record_to_entry, miniapp_record_to_entry};
 use crate::routes::broadcast_chat_pts;
 use crate::search::PublicCatalogSearchService;
-use crate::server::{extract_message_content_text, AppState};
+use crate::server::{AppState, extract_message_content_text};
+use crate::ws::bot_event_hub::{
+    CallbackResolveError, DEFAULT_BOT_LOOP_MAX_HOPS, InlineQueryAnswerPayload, InlineResolveError,
+    PendingCallbackQuery,
+};
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Json, Response};
 use gpui_telegram_core::types::{ChatId, MsgId, PeerId, TopicId, UserId};
-use gpui_telegram_proto::creations::{CreationKind, CREATOR_STUDIO_BOT_USER_ID};
+use gpui_telegram_proto::creations::{CREATOR_STUDIO_BOT_USER_ID, CreationKind};
 use gpui_telegram_proto::message::{
-    ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton,
-    KeyboardButtonPollType, KeyboardButtonRequestPeer, MessageContent, MessageEntity,
-    MessageEntityType, MessageItem, ReplyHeader, ReplyKeyboardMarkup, ReplyKeyboardRemove,
-    ReplyMarkup, WebAppInfo,
+    ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, KeyboardButtonPollType,
+    KeyboardButtonRequestPeer, MessageContent, MessageEntity, MessageEntityType, MessageItem,
+    ReplyHeader, ReplyKeyboardMarkup, ReplyKeyboardRemove, ReplyMarkup, WebAppInfo,
 };
-use gpui_telegram_proto::miniapp_contracts::{validate_bot_command, BotCommandSpec};
-use crate::ws::bot_event_hub::{
-    CallbackResolveError, InlineQueryAnswerPayload, InlineResolveError, PendingCallbackQuery,
-    DEFAULT_BOT_LOOP_MAX_HOPS,
-};
-use serde_json::{json, Map, Value};
+use gpui_telegram_proto::miniapp_contracts::{BotCommandSpec, validate_bot_command};
+use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -32,18 +33,28 @@ use std::time::Duration;
 // ============================================================================
 
 pub(crate) fn bot_ok(result: Value) -> Response {
-    (StatusCode::OK, Json(json!({ "ok": true, "result": result }))).into_response()
+    (
+        StatusCode::OK,
+        Json(json!({ "ok": true, "result": result })),
+    )
+        .into_response()
 }
 
 pub(crate) fn bot_err(status: StatusCode, error_code: i64, description: &str) -> Response {
-    (status, Json(json!({ "ok": false, "error_code": error_code, "description": description }))).into_response()
+    (
+        status,
+        Json(json!({ "ok": false, "error_code": error_code, "description": description })),
+    )
+        .into_response()
 }
 
 pub(crate) fn extract_bot_auth_header(headers: &HeaderMap) -> Option<&str> {
     let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?.trim();
     if raw.len() > 4 && raw[..4].eq_ignore_ascii_case("bot ") {
         let tok = raw[4..].trim();
-        if !tok.is_empty() { return Some(tok); }
+        if !tok.is_empty() {
+            return Some(tok);
+        }
     }
     None
 }
@@ -63,7 +74,9 @@ pub(crate) fn tg_user_json(user: &UserRecord) -> Value {
     if let Some(un) = user.username.as_deref().filter(|s| !s.trim().is_empty()) {
         obj.insert("username".to_string(), json!(un));
     }
-    if !user.is_bot { obj.insert("language_code".to_string(), json!("zh-hans")); }
+    if !user.is_bot {
+        obj.insert("language_code".to_string(), json!("zh-hans"));
+    }
     Value::Object(obj)
 }
 
@@ -95,7 +108,12 @@ pub(crate) fn tg_private_chat_json(user: &UserRecord) -> Value {
 }
 
 pub(crate) fn tg_group_chat_json(chat: &ChatRecord) -> Value {
-    let chat_type = match chat.chat_type { 1 => "group", 2 => "supergroup", 3 => "channel", _ => "group", };
+    let chat_type = match chat.chat_type {
+        1 => "group",
+        2 => "supergroup",
+        3 => "channel",
+        _ => "group",
+    };
     let mut obj = Map::new();
     obj.insert("id".to_string(), json!(chat.chat_id.0));
     obj.insert("type".to_string(), json!(chat_type));
@@ -107,7 +125,10 @@ pub(crate) fn tg_group_chat_json(chat: &ChatRecord) -> Value {
 }
 
 pub(crate) fn tg_poll_json(poll: &gpui_telegram_proto::cards::PollCard) -> Value {
-    let opts: Vec<Value> = poll.options.iter().map(|o| json!({ "text": o.text, "voter_count": o.vote_count }))
+    let opts: Vec<Value> = poll
+        .options
+        .iter()
+        .map(|o| json!({ "text": o.text, "voter_count": o.vote_count }))
         .collect();
     let mut obj = Map::new();
     obj.insert("id".into(), json!(poll.id));
@@ -120,21 +141,37 @@ pub(crate) fn tg_poll_json(poll: &gpui_telegram_proto::cards::PollCard) -> Value
         "type".into(),
         json!(if poll.is_quiz { "quiz" } else { "regular" }),
     );
-    obj.insert("allows_multiple_answers".into(), json!(poll.allows_multiple_answers));
-    if let Some(corr) = poll.correct_option_id { obj.insert("correct_option_id".into(), json!(corr)); }
-    if let Some(ref sol) = poll.solution { obj.insert("explanation".into(), json!(sol)); }
-    if let Some(cp) = poll.close_period { obj.insert("open_period".into(), json!(cp)); }
-    if let Some(cd) = poll.close_date { obj.insert("close_date".into(), json!(cd)); }
+    obj.insert(
+        "allows_multiple_answers".into(),
+        json!(poll.allows_multiple_answers),
+    );
+    if let Some(corr) = poll.correct_option_id {
+        obj.insert("correct_option_id".into(), json!(corr));
+    }
+    if let Some(ref sol) = poll.solution {
+        obj.insert("explanation".into(), json!(sol));
+    }
+    if let Some(cp) = poll.close_period {
+        obj.insert("open_period".into(), json!(cp));
+    }
+    if let Some(cd) = poll.close_date {
+        obj.insert("close_date".into(), json!(cd));
+    }
     Value::Object(obj)
 }
 
 pub(crate) fn tg_inline_keyboard_reply_markup(kb: &[Vec<InlineKeyboardButton>]) -> Value {
-    let rows: Vec<Value> = kb.iter().map(|row| {
+    let rows: Vec<Value> = kb
+        .iter()
+        .map(|row| {
             Value::Array(
-                row.iter().map(|b| {
+                row.iter()
+                    .map(|b| {
                         let mut m = Map::new();
                         m.insert("text".to_string(), json!(b.text));
-                        if let Some(url) = b.url.as_deref() { m.insert("url".to_string(), json!(url)); }
+                        if let Some(url) = b.url.as_deref() {
+                            m.insert("url".to_string(), json!(url));
+                        }
                         if let Some(wurl) = b.effective_web_app_url() {
                             m.insert("web_app".to_string(), json!({ "url": wurl }));
                         }
@@ -147,8 +184,12 @@ pub(crate) fn tg_inline_keyboard_reply_markup(kb: &[Vec<InlineKeyboardButton>]) 
                         if let Some(ct) = b.copy_text.as_deref() {
                             m.insert("copy_text".to_string(), json!({ "text": ct }));
                         }
-                        if let Some(ref login) = b.login_url { m.insert("login_url".to_string(), json!(login)); }
-                        if b.pay { m.insert("pay".to_string(), json!(true)); }
+                        if let Some(ref login) = b.login_url {
+                            m.insert("login_url".to_string(), json!(login));
+                        }
+                        if b.pay {
+                            m.insert("pay".to_string(), json!(true));
+                        }
                         if let Some(cb) = b.callback_data.as_deref() {
                             if let Some(sq) = cb.strip_prefix("switch_inline:") {
                                 if !m.contains_key("switch_inline_query") {
@@ -159,9 +200,11 @@ pub(crate) fn tg_inline_keyboard_reply_markup(kb: &[Vec<InlineKeyboardButton>]) 
                             }
                         }
                         Value::Object(m)
-                    }).collect(),
+                    })
+                    .collect(),
             )
-        }).collect();
+        })
+        .collect();
     json!({ "inline_keyboard": rows })
 }
 
@@ -181,7 +224,9 @@ fn build_tg_message_json(
     obj.insert("date".to_string(), json!(date_secs));
     obj.insert("text".to_string(), json!(text));
     if !entities.is_empty() {
-        let ents: Vec<Value> = entities.iter().filter_map(|e| {
+        let ents: Vec<Value> = entities
+            .iter()
+            .filter_map(|e| {
                 let kind = match &e.entity_type {
                     MessageEntityType::Bold => Some("bold"),
                     MessageEntityType::Italic => Some("italic"),
@@ -197,7 +242,9 @@ fn build_tg_message_json(
                     MessageEntityType::BotCommand => Some("bot_command"),
                     MessageEntityType::CustomEmoji { .. } => Some("custom_emoji"),
                     MessageEntityType::Blockquote { collapsed: false } => Some("blockquote"),
-                    MessageEntityType::Blockquote { collapsed: true } => Some("expandable_blockquote"),
+                    MessageEntityType::Blockquote { collapsed: true } => {
+                        Some("expandable_blockquote")
+                    }
                     MessageEntityType::MentionName { .. } => Some("text_mention"),
                     MessageEntityType::Email => Some("email"),
                     MessageEntityType::Phone => Some("phone_number"),
@@ -213,28 +260,43 @@ fn build_tg_message_json(
                 em.insert("length".to_string(), json!(e.length));
                 em.insert("type".to_string(), json!(kind));
                 match &e.entity_type {
-                    MessageEntityType::TextUrl { url } => { em.insert("url".to_string(), json!(url)); }
-                    MessageEntityType::Pre { language: Some(lang) } => {
+                    MessageEntityType::TextUrl { url } => {
+                        em.insert("url".to_string(), json!(url));
+                    }
+                    MessageEntityType::Pre {
+                        language: Some(lang),
+                    } => {
                         em.insert("language".to_string(), json!(lang));
                     }
                     MessageEntityType::CustomEmoji { document_id } => {
-                        em.insert("custom_emoji_id".to_string(), json!(document_id.to_string()));
+                        em.insert(
+                            "custom_emoji_id".to_string(),
+                            json!(document_id.to_string()),
+                        );
                     }
                     MessageEntityType::MentionName { user_id } => {
                         em.insert("user".to_string(), json!({ "id": user_id }));
                     }
                     MessageEntityType::FormattedDate { timestamp, format } => {
                         em.insert("unix_time".to_string(), json!(timestamp));
-                        if let Some(fmt) = format { em.insert("date_time_format".to_string(), json!(fmt)); }
+                        if let Some(fmt) = format {
+                            em.insert("date_time_format".to_string(), json!(fmt));
+                        }
                     }
                     _ => {}
                 }
                 Some(Value::Object(em))
-            }).collect();
-        if !ents.is_empty() { obj.insert("entities".to_string(), Value::Array(ents)); }
+            })
+            .collect();
+        if !ents.is_empty() {
+            obj.insert("entities".to_string(), Value::Array(ents));
+        }
     }
     if let Some(kb) = kb_opt.filter(|k| !k.is_empty()) {
-        obj.insert("reply_markup".to_string(), tg_inline_keyboard_reply_markup(kb));
+        obj.insert(
+            "reply_markup".to_string(),
+            tg_inline_keyboard_reply_markup(kb),
+        );
     }
     Value::Object(obj)
 }
@@ -244,29 +306,49 @@ pub(crate) fn reply_markup_to_tg_json(rm: &ReplyMarkup) -> Value {
         ReplyMarkup::InlineKeyboard(ikb) => tg_inline_keyboard_reply_markup(&ikb.inline_keyboard),
         ReplyMarkup::ReplyKeyboard(rk) => {
             let mut m = Map::new();
-            let rows: Vec<Value> = rk.keyboard.iter().map(|row| {
+            let rows: Vec<Value> = rk
+                .keyboard
+                .iter()
+                .map(|row| {
                     Value::Array(
-                        row.iter().map(|b| {
+                        row.iter()
+                            .map(|b| {
                                 let mut bm = Map::new();
                                 bm.insert("text".into(), json!(b.text));
-                                if b.request_contact { bm.insert("request_contact".into(), json!(true)); }
-                                if b.request_location { bm.insert("request_location".into(), json!(true)); }
+                                if b.request_contact {
+                                    bm.insert("request_contact".into(), json!(true));
+                                }
+                                if b.request_location {
+                                    bm.insert("request_location".into(), json!(true));
+                                }
                                 if let Some(ref poll) = b.request_poll {
                                     bm.insert("request_poll".into(), json!(poll));
                                 }
                                 if let Some(ref peer) = b.request_peer {
                                     bm.insert("request_peer".into(), json!(peer));
                                 }
-                                if let Some(ref wa) = b.web_app { bm.insert("web_app".into(), json!(wa)); }
+                                if let Some(ref wa) = b.web_app {
+                                    bm.insert("web_app".into(), json!(wa));
+                                }
                                 Value::Object(bm)
-                            }).collect(),
+                            })
+                            .collect(),
                     )
-                }).collect();
+                })
+                .collect();
             m.insert("keyboard".into(), Value::Array(rows));
-            if rk.resize { m.insert("resize_keyboard".into(), json!(true)); }
-            if rk.one_time { m.insert("one_time_keyboard".into(), json!(true)); }
-            if rk.persistent { m.insert("is_persistent".into(), json!(true)); }
-            if rk.selective { m.insert("selective".into(), json!(true)); }
+            if rk.resize {
+                m.insert("resize_keyboard".into(), json!(true));
+            }
+            if rk.one_time {
+                m.insert("one_time_keyboard".into(), json!(true));
+            }
+            if rk.persistent {
+                m.insert("is_persistent".into(), json!(true));
+            }
+            if rk.selective {
+                m.insert("selective".into(), json!(true));
+            }
             if let Some(ref ph) = rk.input_field_placeholder {
                 m.insert("input_field_placeholder".into(), json!(ph));
             }
@@ -275,7 +357,9 @@ pub(crate) fn reply_markup_to_tg_json(rm: &ReplyMarkup) -> Value {
         ReplyMarkup::ReplyKeyboardRemove(rem) => {
             let mut m = Map::new();
             m.insert("remove_keyboard".into(), json!(rem.remove_keyboard));
-            if rem.selective { m.insert("selective".into(), json!(true)); }
+            if rem.selective {
+                m.insert("selective".into(), json!(true));
+            }
             Value::Object(m)
         }
         ReplyMarkup::ForceReply(fr) => {
@@ -284,7 +368,9 @@ pub(crate) fn reply_markup_to_tg_json(rm: &ReplyMarkup) -> Value {
             if let Some(ref ph) = fr.input_field_placeholder {
                 m.insert("input_field_placeholder".into(), json!(ph));
             }
-            if fr.selective { m.insert("selective".into(), json!(true)); }
+            if fr.selective {
+                m.insert("selective".into(), json!(true));
+            }
             Value::Object(m)
         }
     }
@@ -307,159 +393,247 @@ pub(crate) fn build_tg_message_json_from_content(
     obj.insert("from".into(), from_val);
     obj.insert("chat".into(), chat_val);
     obj.insert("date".into(), json!(date_secs));
-    if let Some(tid) = topic_id.filter(|&t| t > 0) { obj.insert("message_thread_id".into(), json!(tid)); }
-    if let Some(gid) = media_group_id { obj.insert("media_group_id".into(), json!(gid.to_string())); }
+    if let Some(tid) = topic_id.filter(|&t| t > 0) {
+        obj.insert("message_thread_id".into(), json!(tid));
+    }
+    if let Some(gid) = media_group_id {
+        obj.insert("media_group_id".into(), json!(gid.to_string()));
+    }
     match content {
         MessageContent::Text { text, entities } => {
-            let base = build_tg_message_json(msg_id, Value::Null, Value::Null, date_secs, text, None, entities);
+            let base = build_tg_message_json(
+                msg_id,
+                Value::Null,
+                Value::Null,
+                date_secs,
+                text,
+                None,
+                entities,
+            );
             if let Some(bobj) = base.as_object() {
-                if let Some(t) = bobj.get("text") { obj.insert("text".into(), t.clone()); }
-                if let Some(e) = bobj.get("entities") { obj.insert("entities".into(), e.clone()); }
+                if let Some(t) = bobj.get("text") {
+                    obj.insert("text".into(), t.clone());
+                }
+                if let Some(e) = bobj.get("entities") {
+                    obj.insert("entities".into(), e.clone());
+                }
             }
         }
-        MessageContent::Photo { file_id, caption, width, height } => {
+        MessageContent::Photo {
+            file_id,
+            caption,
+            width,
+            height,
+        } => {
             let uid: String = file_id.chars().take(16).collect();
-            obj.insert("photo".into(), json!([{
-                "file_id": file_id,
-                "file_unique_id": uid,
-                "width": width,
-                "height": height,
-            }]));
+            obj.insert(
+                "photo".into(),
+                json!([{
+                    "file_id": file_id,
+                    "file_unique_id": uid,
+                    "width": width,
+                    "height": height,
+                }]),
+            );
             if let Some(cap) = caption.as_deref().filter(|s| !s.is_empty()) {
                 obj.insert("caption".into(), json!(cap));
             }
         }
-        MessageContent::Video { file_id, duration, width, height, caption } => {
+        MessageContent::Video {
+            file_id,
+            duration,
+            width,
+            height,
+            caption,
+        } => {
             let uid: String = file_id.chars().take(16).collect();
-            obj.insert("video".into(), json!({
-                "file_id": file_id,
-                "file_unique_id": uid,
-                "width": width,
-                "height": height,
-                "duration": duration,
-            }));
+            obj.insert(
+                "video".into(),
+                json!({
+                    "file_id": file_id,
+                    "file_unique_id": uid,
+                    "width": width,
+                    "height": height,
+                    "duration": duration,
+                }),
+            );
             if let Some(cap) = caption.as_deref().filter(|s| !s.is_empty()) {
                 obj.insert("caption".into(), json!(cap));
             }
         }
-        MessageContent::Document { file_id, file_name, mime_type, size_bytes } => {
+        MessageContent::Document {
+            file_id,
+            file_name,
+            mime_type,
+            size_bytes,
+        } => {
             let uid: String = file_id.chars().take(16).collect();
-            obj.insert("document".into(), json!({
-                "file_id": file_id,
-                "file_unique_id": uid,
-                "file_name": file_name,
-                "mime_type": mime_type,
-                "file_size": size_bytes,
-            }));
+            obj.insert(
+                "document".into(),
+                json!({
+                    "file_id": file_id,
+                    "file_unique_id": uid,
+                    "file_name": file_name,
+                    "mime_type": mime_type,
+                    "file_size": size_bytes,
+                }),
+            );
         }
-        MessageContent::Audio { file_id, duration, title, performer } => {
+        MessageContent::Audio {
+            file_id,
+            duration,
+            title,
+            performer,
+        } => {
             let uid: String = file_id.chars().take(16).collect();
-            obj.insert("audio".into(), json!({
-                "file_id": file_id,
-                "file_unique_id": uid,
-                "duration": duration,
-                "title": title,
-                "performer": performer,
-            }));
+            obj.insert(
+                "audio".into(),
+                json!({
+                    "file_id": file_id,
+                    "file_unique_id": uid,
+                    "duration": duration,
+                    "title": title,
+                    "performer": performer,
+                }),
+            );
         }
         MessageContent::Voice(v) => {
             let uid: String = v.file_id.chars().take(16).collect();
-            obj.insert("voice".into(), json!({
-                "file_id": v.file_id,
-                "file_unique_id": uid,
-                "duration": v.duration_seconds,
-                "mime_type": v.mime_type,
-                "file_size": v.size_bytes,
-            }));
+            obj.insert(
+                "voice".into(),
+                json!({
+                    "file_id": v.file_id,
+                    "file_unique_id": uid,
+                    "duration": v.duration_seconds,
+                    "mime_type": v.mime_type,
+                    "file_size": v.size_bytes,
+                }),
+            );
         }
         MessageContent::VideoNote(v) => {
             let uid: String = v.file_id.chars().take(16).collect();
-            obj.insert("video_note".into(), json!({
-                "file_id": v.file_id,
-                "file_unique_id": uid,
-                "length": v.diameter,
-                "duration": v.duration_seconds,
-                "file_size": v.size_bytes,
-            }));
+            obj.insert(
+                "video_note".into(),
+                json!({
+                    "file_id": v.file_id,
+                    "file_unique_id": uid,
+                    "length": v.diameter,
+                    "duration": v.duration_seconds,
+                    "file_size": v.size_bytes,
+                }),
+            );
         }
         MessageContent::Sticker(s) => {
             let uid: String = s.file_id.chars().take(16).collect();
-            obj.insert("sticker".into(), json!({
-                "file_id": s.file_id,
-                "file_unique_id": uid,
-                "width": s.width,
-                "height": s.height,
-                "is_animated": s.is_animated,
-                "is_video": s.is_video,
-                "emoji": s.emoji,
-                "file_size": s.size_bytes,
-            }));
+            obj.insert(
+                "sticker".into(),
+                json!({
+                    "file_id": s.file_id,
+                    "file_unique_id": uid,
+                    "width": s.width,
+                    "height": s.height,
+                    "is_animated": s.is_animated,
+                    "is_video": s.is_video,
+                    "emoji": s.emoji,
+                    "file_size": s.size_bytes,
+                }),
+            );
         }
         MessageContent::Animation(a) => {
             let uid: String = a.file_id.chars().take(16).collect();
-            obj.insert("animation".into(), json!({
-                "file_id": a.file_id,
-                "file_unique_id": uid,
-                "width": a.width,
-                "height": a.height,
-                "duration": a.duration_seconds,
-                "file_name": a.file_name,
-                "mime_type": a.mime_type,
-                "file_size": a.size_bytes,
-            }));
+            obj.insert(
+                "animation".into(),
+                json!({
+                    "file_id": a.file_id,
+                    "file_unique_id": uid,
+                    "width": a.width,
+                    "height": a.height,
+                    "duration": a.duration_seconds,
+                    "file_name": a.file_name,
+                    "mime_type": a.mime_type,
+                    "file_size": a.size_bytes,
+                }),
+            );
             if let Some(cap) = a.caption.as_deref().filter(|s| !s.is_empty()) {
                 obj.insert("caption".into(), json!(cap));
             }
         }
         MessageContent::Location(l) => {
-            obj.insert("location".into(), json!({
-                "latitude": l.latitude,
-                "longitude": l.longitude,
-                "horizontal_accuracy": l.horizontal_accuracy,
-            }));
+            obj.insert(
+                "location".into(),
+                json!({
+                    "latitude": l.latitude,
+                    "longitude": l.longitude,
+                    "horizontal_accuracy": l.horizontal_accuracy,
+                }),
+            );
         }
         MessageContent::LiveLocation(l) => {
-            obj.insert("location".into(), json!({
-                "latitude": l.latitude,
-                "longitude": l.longitude,
-                "horizontal_accuracy": l.horizontal_accuracy,
-                "live_period": l.live_period_seconds,
-                "heading": l.heading,
-                "proximity_alert_radius": l.proximity_alert_radius,
-            }));
+            obj.insert(
+                "location".into(),
+                json!({
+                    "latitude": l.latitude,
+                    "longitude": l.longitude,
+                    "horizontal_accuracy": l.horizontal_accuracy,
+                    "live_period": l.live_period_seconds,
+                    "heading": l.heading,
+                    "proximity_alert_radius": l.proximity_alert_radius,
+                }),
+            );
         }
         MessageContent::Venue(v) => {
-            obj.insert("location".into(), json!({ "latitude": v.latitude, "longitude": v.longitude }));
-            obj.insert("venue".into(), json!({
-                "location": { "latitude": v.latitude, "longitude": v.longitude },
-                "title": v.title,
-                "address": v.address,
-                "foursquare_id": v.foursquare_id,
-                "foursquare_type": v.foursquare_type,
-            }));
+            obj.insert(
+                "location".into(),
+                json!({ "latitude": v.latitude, "longitude": v.longitude }),
+            );
+            obj.insert(
+                "venue".into(),
+                json!({
+                    "location": { "latitude": v.latitude, "longitude": v.longitude },
+                    "title": v.title,
+                    "address": v.address,
+                    "foursquare_id": v.foursquare_id,
+                    "foursquare_type": v.foursquare_type,
+                }),
+            );
         }
         MessageContent::Contact(c) => {
-            obj.insert("contact".into(), json!({
-                "phone_number": c.phone_number,
-                "first_name": c.first_name,
-                "last_name": c.last_name,
-                "user_id": c.user_id,
-                "vcard": c.vcard,
-            }));
+            obj.insert(
+                "contact".into(),
+                json!({
+                    "phone_number": c.phone_number,
+                    "first_name": c.first_name,
+                    "last_name": c.last_name,
+                    "user_id": c.user_id,
+                    "vcard": c.vcard,
+                }),
+            );
         }
-        MessageContent::Poll(p) => { obj.insert("poll".into(), tg_poll_json(p)); }
-        MessageContent::Dice(d) => { obj.insert("dice".into(), json!({ "emoji": d.emoji, "value": d.value })); }
+        MessageContent::Poll(p) => {
+            obj.insert("poll".into(), tg_poll_json(p));
+        }
+        MessageContent::Dice(d) => {
+            obj.insert("dice".into(), json!({ "emoji": d.emoji, "value": d.value }));
+        }
         MessageContent::Todo(t) => {
-            let tasks: Vec<Value> = t.items.iter()
-                .map(|i| json!({ "id": i.id, "text": i.title, "completed": i.completed })).collect();
-            obj.insert("checklist".into(), json!({
-                "id": t.id,
-                "title": t.title,
-                "tasks": tasks,
-                "completed_count": t.completed_count,
-            }));
+            let tasks: Vec<Value> = t
+                .items
+                .iter()
+                .map(|i| json!({ "id": i.id, "text": i.title, "completed": i.completed }))
+                .collect();
+            obj.insert(
+                "checklist".into(),
+                json!({
+                    "id": t.id,
+                    "title": t.title,
+                    "tasks": tasks,
+                    "completed_count": t.completed_count,
+                }),
+            );
         }
-        _ => { obj.insert("text".into(), json!(extract_message_content_text(content))); }
+        _ => {
+            obj.insert("text".into(), json!(extract_message_content_text(content)));
+        }
     }
     if let Some(rm) = reply_markup_opt {
         obj.insert("reply_markup".into(), reply_markup_to_tg_json(rm));
@@ -471,14 +645,24 @@ pub(crate) fn build_tg_message_json_from_content(
 
 fn extract_bot_command_entities(text: &str) -> Vec<MessageEntity> {
     let trimmed = text.trim_start();
-    if !trimmed.starts_with('/') { return Vec::new(); }
-    let token_end = trimmed.find(|c: char| c.is_whitespace()).unwrap_or(trimmed.len());
+    if !trimmed.starts_with('/') {
+        return Vec::new();
+    }
+    let token_end = trimmed
+        .find(|c: char| c.is_whitespace())
+        .unwrap_or(trimmed.len());
     let cmd_tok = &trimmed[..token_end];
-    if cmd_tok.len() <= 1 { return Vec::new(); }
+    if cmd_tok.len() <= 1 {
+        return Vec::new();
+    }
     let leading_ws = text.len() - trimmed.len();
     let offset = text[..leading_ws].encode_utf16().count() as u32;
     let length = cmd_tok.encode_utf16().count() as u32;
-    vec![MessageEntity::new(offset, length, MessageEntityType::BotCommand)]
+    vec![MessageEntity::new(
+        offset,
+        length,
+        MessageEntityType::BotCommand,
+    )]
 }
 
 // ============================================================================
@@ -490,24 +674,43 @@ pub(crate) fn enqueue_update_and_maybe_webhook(
     bot: &BotRegistryRecord,
     partial_update: Value,
 ) {
-    let payload_str = match serde_json::to_string(&partial_update) { Ok(s) => s, Err(_) => return, };
-    let Ok(saved) = state.db.enqueue_bot_api_update(bot.bot_user_id, &payload_str) else { return; };
-    let mut full_update = match partial_update { Value::Object(map) => map, _ => Map::new(), };
+    let payload_str = match serde_json::to_string(&partial_update) {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let Ok(saved) = state
+        .db
+        .enqueue_bot_api_update(bot.bot_user_id, &payload_str)
+    else {
+        return;
+    };
+    let mut full_update = match partial_update {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    };
     full_update.insert("update_id".to_string(), json!(saved.update_id));
     let delivery_body = Value::Object(full_update);
 
     // Always wake blocking getUpdates long-polls AND push to active /api/v1/bots/ws sockets.
-    state.bot_event_hub.publish_update(bot.bot_user_id, delivery_body.clone());
+    state
+        .bot_event_hub
+        .publish_update(bot.bot_user_id, delivery_body.clone());
 
     let webhook_url = bot.webhook_url.trim().to_string();
-    if webhook_url.is_empty() { return; }
+    if webhook_url.is_empty() {
+        return;
+    }
 
     // Filter against configured webhook allowed_updates when non-empty.
     if let Ok(allowed) = serde_json::from_str::<Vec<String>>(&bot.webhook_allowed_updates_json) {
         if !allowed.is_empty() {
-            let matches = delivery_body.as_object()
-                .is_some_and(|obj| obj.keys().any(|k| k != "update_id" && allowed.iter().any(|a| a == k)));
-            if !matches { return; }
+            let matches = delivery_body.as_object().is_some_and(|obj| {
+                obj.keys()
+                    .any(|k| k != "update_id" && allowed.iter().any(|a| a == k))
+            });
+            if !matches {
+                return;
+            }
         }
     }
 
@@ -520,24 +723,27 @@ pub(crate) fn enqueue_update_and_maybe_webhook(
     tokio::spawn(async move {
         const BACKOFFS_SECS: [u64; 3] = [1, 3, 9];
         for (attempt, &delay_secs) in BACKOFFS_SECS.iter().enumerate() {
-            let validated = match crate::security::ssrf::validate_outbound_url(&webhook_url, allow_private).await {
-                Ok(v) => v,
-                Err(reason) => {
-                    tracing::warn!(
-                        webhook_url = %webhook_url,
-                        reason = %reason,
-                        "Blocked Bot API webhook delivery by SSRF guard"
-                    );
-                    if let Some(st) = weak_state.upgrade() {
-                        let _ = st.db.record_bot_webhook_error(
-                            bot_user_id,
-                            chrono::Utc::now().timestamp(),
-                            &format!("SSRF blocked: {reason}"),
+            let validated =
+                match crate::security::ssrf::validate_outbound_url(&webhook_url, allow_private)
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(reason) => {
+                        tracing::warn!(
+                            webhook_url = %webhook_url,
+                            reason = %reason,
+                            "Blocked Bot API webhook delivery by SSRF guard"
                         );
+                        if let Some(st) = weak_state.upgrade() {
+                            let _ = st.db.record_bot_webhook_error(
+                                bot_user_id,
+                                chrono::Utc::now().timestamp(),
+                                &format!("SSRF blocked: {reason}"),
+                            );
+                        }
+                        return;
                     }
-                    return;
-                }
-            };
+                };
             let client = match crate::security::ssrf::build_ssrf_safe_http_client(
                 &validated,
                 Duration::from_secs(3),
@@ -561,20 +767,36 @@ pub(crate) fn enqueue_update_and_maybe_webhook(
             }
             match req.send().await {
                 Ok(resp) if resp.status().is_success() => {
-                    if let Some(st) = weak_state.upgrade() { let _ = st.db.clear_bot_webhook_error(bot_user_id); }
+                    if let Some(st) = weak_state.upgrade() {
+                        let _ = st.db.clear_bot_webhook_error(bot_user_id);
+                    }
                     return;
                 }
                 Ok(resp) if resp.status().is_client_error() => {
-                    let msg = format!("Wrong response from the webhook: {}", resp.status().as_u16());
+                    let msg = format!(
+                        "Wrong response from the webhook: {}",
+                        resp.status().as_u16()
+                    );
                     if let Some(st) = weak_state.upgrade() {
-                        let _ = st.db.record_bot_webhook_error(bot_user_id, chrono::Utc::now().timestamp(), &msg);
+                        let _ = st.db.record_bot_webhook_error(
+                            bot_user_id,
+                            chrono::Utc::now().timestamp(),
+                            &msg,
+                        );
                     }
                     return;
                 }
                 Ok(resp) => {
-                    let msg = format!("Wrong response from the webhook: {}", resp.status().as_u16());
+                    let msg = format!(
+                        "Wrong response from the webhook: {}",
+                        resp.status().as_u16()
+                    );
                     if let Some(st) = weak_state.upgrade() {
-                        let _ = st.db.record_bot_webhook_error(bot_user_id, chrono::Utc::now().timestamp(), &msg);
+                        let _ = st.db.record_bot_webhook_error(
+                            bot_user_id,
+                            chrono::Utc::now().timestamp(),
+                            &msg,
+                        );
                     }
                 }
                 Err(e) => {
@@ -599,9 +821,18 @@ pub(crate) fn enqueue_update_and_maybe_webhook(
 
 /// Enqueues a `community_mention` or `community_comment` update into `bot_api_updates` (`getUpdates`)
 /// and triggers a non-blocking webhook POST with `X-Telegram-Bot-Api-Secret-Token` if configured.
-pub fn enqueue_community_bot_update(state: &Arc<AppState>, target_bot_user_id: i64, kind: &str, payload: Value) {
-    if target_bot_user_id <= 0 || target_bot_user_id == BOTFATHER_USER_ID as i64 { return; }
-    let Ok(Some(bot)) = state.db.get_bot_by_user_id(target_bot_user_id) else { return; };
+pub fn enqueue_community_bot_update(
+    state: &Arc<AppState>,
+    target_bot_user_id: i64,
+    kind: &str,
+    payload: Value,
+) {
+    if target_bot_user_id <= 0 || target_bot_user_id == BOTFATHER_USER_ID as i64 {
+        return;
+    }
+    let Ok(Some(bot)) = state.db.get_bot_by_user_id(target_bot_user_id) else {
+        return;
+    };
     enqueue_update_and_maybe_webhook(state, &bot, json!({ kind: payload }));
 }
 
@@ -612,12 +843,13 @@ fn text_mentions_bot_at_boundary(text: &str, bot_username: &str) -> bool {
     let mut start = 0usize;
     while let Some(rel) = lower[start..].find(&target) {
         let idx = start + rel;
-        let prev_ok = idx == 0
-            || !bytes[idx - 1].is_ascii_alphanumeric() && bytes[idx - 1] != b'_';
+        let prev_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric() && bytes[idx - 1] != b'_';
         let after = idx + target.len();
-        let next_ok = after >= bytes.len()
-            || (!bytes[after].is_ascii_alphanumeric() && bytes[after] != b'_');
-        if prev_ok && next_ok { return true; }
+        let next_ok =
+            after >= bytes.len() || (!bytes[after].is_ascii_alphanumeric() && bytes[after] != b'_');
+        if prev_ok && next_ok {
+            return true;
+        }
         start = idx + 1;
     }
     false
@@ -625,11 +857,21 @@ fn text_mentions_bot_at_boundary(text: &str, bot_username: &str) -> bool {
 
 fn command_matches_bot_privacy(text: &str, bot_username: &str) -> bool {
     let trimmed = text.trim_start();
-    if !trimmed.starts_with('/') { return false; }
-    let tok_end = trimmed.find(|c: char| c.is_whitespace()).unwrap_or(trimmed.len());
+    if !trimmed.starts_with('/') {
+        return false;
+    }
+    let tok_end = trimmed
+        .find(|c: char| c.is_whitespace())
+        .unwrap_or(trimmed.len());
     let cmd_tok = &trimmed[1..tok_end];
-    if cmd_tok.is_empty() { return false; }
-    if let Some((_, target)) = cmd_tok.split_once('@') { target.eq_ignore_ascii_case(bot_username) } else { true }
+    if cmd_tok.is_empty() {
+        return false;
+    }
+    if let Some((_, target)) = cmd_tok.split_once('@') {
+        target.eq_ignore_ascii_case(bot_username)
+    } else {
+        true
+    }
 }
 
 /// Enqueues a `message` or `channel_post` update respecting Bot Privacy Mode (`can_read_all_group_messages`).
@@ -645,41 +887,66 @@ pub fn record_incoming_user_message_for_bot(
     date_ms: i64,
     is_service_event: bool,
 ) {
-    let Ok(Some(chat)) = state.db.get_chat(chat_id) else { return; };
-    let Ok(Some(sender)) = state.db.get_user(sender_id) else { return; };
-    if !sender.is_bot { state.bot_event_hub.reset_chat_hops(chat_id); } else { return; }
+    let Ok(Some(chat)) = state.db.get_chat(chat_id) else {
+        return;
+    };
+    let Ok(Some(sender)) = state.db.get_user(sender_id) else {
+        return;
+    };
+    if !sender.is_bot {
+        state.bot_event_hub.reset_chat_hops(chat_id);
+    } else {
+        return;
+    }
     let members = state.db.get_chat_members(chat_id).unwrap_or_default();
     let is_dm = matches!(chat.chat_type, 0 | 4);
     let is_channel = chat.chat_type == 3;
     let entities = extract_bot_command_entities(text);
     let entities_val = if !entities.is_empty() {
         Some(
-            entities.iter().map(|e| { json!({ "offset": e.offset, "length": e.length, "type": "bot_command" }) })
+            entities
+                .iter()
+                .map(|e| json!({ "offset": e.offset, "length": e.length, "type": "bot_command" }))
                 .collect::<Vec<_>>(),
         )
     } else {
         None
     };
 
-    let replied_msg = reply_to_msg_id.and_then(|rid| state.db.get_message(chat_id, rid).ok().flatten());
+    let replied_msg =
+        reply_to_msg_id.and_then(|rid| state.db.get_message(chat_id, rid).ok().flatten());
 
     for member_id in members {
         if member_id == sender_id
             || member_id.0 == BOTFATHER_USER_ID
             || member_id.0 == CREATOR_STUDIO_BOT_USER_ID as u64
-        { continue; }
-        let Ok(Some(bot)) = state.db.get_bot_by_user_id(member_id.0 as i64) else { continue; };
+        {
+            continue;
+        }
+        let Ok(Some(bot)) = state.db.get_bot_by_user_id(member_id.0 as i64) else {
+            continue;
+        };
 
         if is_dm {
-            let _ = state.db.mark_user_started_bot_chat(sender_id.0 as i64, bot.bot_user_id);
+            let _ = state
+                .db
+                .mark_user_started_bot_chat(sender_id.0 as i64, bot.bot_user_id);
         } else if !is_channel && !bot.can_read_all_group_messages && !is_service_event {
             let is_mentioned = text_mentions_bot_at_boundary(text, &bot.username);
             let is_cmd_for_bot = command_matches_bot_privacy(text, &bot.username);
-            let is_reply_to_bot = replied_msg.as_ref().is_some_and(|r| r.sender_id == UserId(bot.bot_user_id as u64));
-            if !is_mentioned && !is_cmd_for_bot && !is_reply_to_bot { continue; }
+            let is_reply_to_bot = replied_msg
+                .as_ref()
+                .is_some_and(|r| r.sender_id == UserId(bot.bot_user_id as u64));
+            if !is_mentioned && !is_cmd_for_bot && !is_reply_to_bot {
+                continue;
+            }
         }
 
-        let chat_val = if is_dm { tg_private_chat_json(&sender) } else { tg_group_chat_json(&chat) };
+        let chat_val = if is_dm {
+            tg_private_chat_json(&sender)
+        } else {
+            tg_group_chat_json(&chat)
+        };
         let mut msg_obj = Map::new();
         msg_obj.insert("message_id".to_string(), json!(msg_id.0));
         msg_obj.insert("from".to_string(), tg_user_json(&sender));
@@ -690,9 +957,16 @@ pub fn record_incoming_user_message_for_bot(
             msg_obj.insert("message_thread_id".to_string(), json!(tid.0));
         }
         if let Some(ref rmsg) = replied_msg {
-            let rtext = MessagePipeline::record_to_item(rmsg).ok().map(|i| extract_message_content_text(&i.content))
+            let rtext = MessagePipeline::record_to_item(rmsg)
+                .ok()
+                .map(|i| extract_message_content_text(&i.content))
                 .unwrap_or_default();
-            let rfrom = state.db.get_user(rmsg.sender_id).ok().flatten().map(|u| tg_user_json(&u))
+            let rfrom = state
+                .db
+                .get_user(rmsg.sender_id)
+                .ok()
+                .flatten()
+                .map(|u| tg_user_json(&u))
                 .unwrap_or_else(|| json!({ "id": rmsg.sender_id.0 }));
             msg_obj.insert(
                 "reply_to_message".to_string(),
@@ -705,8 +979,14 @@ pub fn record_incoming_user_message_for_bot(
                 }),
             );
         }
-        if let Some(ref ents) = entities_val { msg_obj.insert("entities".to_string(), json!(ents)); }
-        let field_key = if is_channel { "channel_post" } else { "message" };
+        if let Some(ref ents) = entities_val {
+            msg_obj.insert("entities".to_string(), json!(ents));
+        }
+        let field_key = if is_channel {
+            "channel_post"
+        } else {
+            "message"
+        };
         enqueue_update_and_maybe_webhook(state, &bot, json!({ field_key: Value::Object(msg_obj) }));
     }
 }
@@ -720,27 +1000,49 @@ pub fn record_incoming_callback_query_for_bot(
     msg_id: MsgId,
     callback_data: &str,
 ) -> Option<String> {
-    if bot_user_id.0 == BOTFATHER_USER_ID || bot_user_id.0 == CREATOR_STUDIO_BOT_USER_ID as u64 { return None; }
-    let bot = state.db.get_bot_by_user_id(bot_user_id.0 as i64).ok().flatten()?;
+    if bot_user_id.0 == BOTFATHER_USER_ID || bot_user_id.0 == CREATOR_STUDIO_BOT_USER_ID as u64 {
+        return None;
+    }
+    let bot = state
+        .db
+        .get_bot_by_user_id(bot_user_id.0 as i64)
+        .ok()
+        .flatten()?;
     let sender = state.db.get_user(sender_id).ok().flatten()?;
     let chat = state.db.get_chat(chat_id).ok().flatten()?;
     let is_dm = matches!(chat.chat_type, 0 | 4);
-    if is_dm { let _ = state.db.mark_user_started_bot_chat(sender_id.0 as i64, bot.bot_user_id); }
+    if is_dm {
+        let _ = state
+            .db
+            .mark_user_started_bot_chat(sender_id.0 as i64, bot.bot_user_id);
+    }
     let qid = format!("cbq_{}", &uuid::Uuid::new_v4().simple().to_string()[..16]);
-    state.bot_event_hub.register_callback_query(PendingCallbackQuery {
-        query_id: qid.clone(),
-        bot_user_id: bot.bot_user_id,
-        chat_id,
-        message_id: msg_id,
-        from_user_id: sender_id,
-        created_at_ms: chrono::Utc::now().timestamp_millis(),
-        answered: false,
-    });
-    let chat_val = if is_dm { tg_private_chat_json(&sender) } else { tg_group_chat_json(&chat) };
+    state
+        .bot_event_hub
+        .register_callback_query(PendingCallbackQuery {
+            query_id: qid.clone(),
+            bot_user_id: bot.bot_user_id,
+            chat_id,
+            message_id: msg_id,
+            from_user_id: sender_id,
+            created_at_ms: chrono::Utc::now().timestamp_millis(),
+            answered: false,
+        });
+    let chat_val = if is_dm {
+        tg_private_chat_json(&sender)
+    } else {
+        tg_group_chat_json(&chat)
+    };
     let existing_msg = state.db.get_message(chat_id, msg_id).ok().flatten();
-    let msg_text = existing_msg.as_ref().and_then(|r| MessagePipeline::record_to_item(r).ok())
-        .map(|item| extract_message_content_text(&item.content)).unwrap_or_default();
-    let msg_date = existing_msg.as_ref().map(|r| r.date_ms / 1000).unwrap_or_else(|| chrono::Utc::now().timestamp());
+    let msg_text = existing_msg
+        .as_ref()
+        .and_then(|r| MessagePipeline::record_to_item(r).ok())
+        .map(|item| extract_message_content_text(&item.content))
+        .unwrap_or_default();
+    let msg_date = existing_msg
+        .as_ref()
+        .map(|r| r.date_ms / 1000)
+        .unwrap_or_else(|| chrono::Utc::now().timestamp());
     let msg_val = json!({
         "message_id": msg_id.0,
         "from": tg_bot_user_json(&bot),
@@ -770,25 +1072,43 @@ pub fn record_edited_message_for_bots(
     new_text: &str,
     edit_date_ms: i64,
 ) {
-    let Ok(Some(chat)) = state.db.get_chat(chat_id) else { return; };
-    let Ok(Some(sender)) = state.db.get_user(sender_id) else { return; };
+    let Ok(Some(chat)) = state.db.get_chat(chat_id) else {
+        return;
+    };
+    let Ok(Some(sender)) = state.db.get_user(sender_id) else {
+        return;
+    };
     let is_dm = matches!(chat.chat_type, 0 | 4);
     let is_channel = chat.chat_type == 3;
     let members = state.db.get_chat_members(chat_id).unwrap_or_default();
-    let field_key = if is_channel { "edited_channel_post" } else { "edited_message" };
+    let field_key = if is_channel {
+        "edited_channel_post"
+    } else {
+        "edited_message"
+    };
     for member_id in members {
         if member_id == sender_id
             || member_id.0 == BOTFATHER_USER_ID
             || member_id.0 == CREATOR_STUDIO_BOT_USER_ID as u64
-        { continue; }
-        let Ok(Some(bot)) = state.db.get_bot_by_user_id(member_id.0 as i64) else { continue; };
+        {
+            continue;
+        }
+        let Ok(Some(bot)) = state.db.get_bot_by_user_id(member_id.0 as i64) else {
+            continue;
+        };
         if !is_dm
             && !is_channel
             && !bot.can_read_all_group_messages
             && !text_mentions_bot_at_boundary(new_text, &bot.username)
             && !command_matches_bot_privacy(new_text, &bot.username)
-        { continue; }
-        let chat_val = if is_dm { tg_private_chat_json(&sender) } else { tg_group_chat_json(&chat) };
+        {
+            continue;
+        }
+        let chat_val = if is_dm {
+            tg_private_chat_json(&sender)
+        } else {
+            tg_group_chat_json(&chat)
+        };
         enqueue_update_and_maybe_webhook(
             state,
             &bot,
@@ -818,9 +1138,15 @@ pub fn record_chosen_inline_result_for_bot(
     if bot_user_id <= 0
         || bot_user_id == BOTFATHER_USER_ID as i64
         || bot_user_id == CREATOR_STUDIO_BOT_USER_ID as i64
-    { return; }
-    let Ok(Some(bot)) = state.db.get_bot_by_user_id(bot_user_id) else { return; };
-    let Ok(Some(from_user)) = state.db.get_user(from_uid) else { return; };
+    {
+        return;
+    }
+    let Ok(Some(bot)) = state.db.get_bot_by_user_id(bot_user_id) else {
+        return;
+    };
+    let Ok(Some(from_user)) = state.db.get_user(from_uid) else {
+        return;
+    };
     let mut payload = Map::new();
     payload.insert("result_id".into(), json!(result_id));
     payload.insert("from".into(), tg_user_json(&from_user));
@@ -828,7 +1154,11 @@ pub fn record_chosen_inline_result_for_bot(
     if let Some(imid) = inline_message_id.filter(|s| !s.trim().is_empty()) {
         payload.insert("inline_message_id".into(), json!(imid));
     }
-    enqueue_update_and_maybe_webhook(state, &bot, json!({ "chosen_inline_result": Value::Object(payload) }),);
+    enqueue_update_and_maybe_webhook(
+        state,
+        &bot,
+        json!({ "chosen_inline_result": Value::Object(payload) }),
+    );
 }
 
 /// Emits `my_chat_member` (if target is a bot) and `chat_member` (to admin bots in the chat).
@@ -840,9 +1170,15 @@ pub fn record_chat_member_change_for_bots(
     old_role: &str,
     new_role: &str,
 ) {
-    let Ok(Some(chat)) = state.db.get_chat(chat_id) else { return; };
-    let Ok(Some(actor)) = state.db.get_user(actor_id) else { return; };
-    let Ok(Some(target)) = state.db.get_user(target_uid) else { return; };
+    let Ok(Some(chat)) = state.db.get_chat(chat_id) else {
+        return;
+    };
+    let Ok(Some(actor)) = state.db.get_user(actor_id) else {
+        return;
+    };
+    let Ok(Some(target)) = state.db.get_user(target_uid) else {
+        return;
+    };
     let now_secs = chrono::Utc::now().timestamp();
     let old_status = super::telegram_bot_api_admin::role_to_tg_status(old_role);
     let new_status = super::telegram_bot_api_admin::role_to_tg_status(new_role);
@@ -882,8 +1218,14 @@ pub fn record_chat_member_change_for_bots(
             if d.user_id == target_uid
                 || d.user_id.0 == BOTFATHER_USER_ID
                 || d.user_id.0 == CREATOR_STUDIO_BOT_USER_ID as u64
-            { continue; }
-            if !crate::db::ServerDatabase::is_admin_member_role(&d.role) && chat.creator_id != d.user_id { continue; }
+            {
+                continue;
+            }
+            if !crate::db::ServerDatabase::is_admin_member_role(&d.role)
+                && chat.creator_id != d.user_id
+            {
+                continue;
+            }
             if let Ok(Some(admin_bot)) = state.db.get_bot_by_user_id(d.user_id.0 as i64) {
                 enqueue_update_and_maybe_webhook(
                     state,
@@ -903,22 +1245,35 @@ pub fn record_chat_join_request_for_bots(
     invite_link: Option<&str>,
     bio: Option<&str>,
 ) {
-    let Ok(Some(chat)) = state.db.get_chat(chat_id) else { return; };
-    let Ok(Some(requester)) = state.db.get_user(requester_uid) else { return; };
+    let Ok(Some(chat)) = state.db.get_chat(chat_id) else {
+        return;
+    };
+    let Ok(Some(requester)) = state.db.get_user(requester_uid) else {
+        return;
+    };
     let mut jr = Map::new();
     jr.insert("chat".into(), tg_group_chat_json(&chat));
     jr.insert("from".into(), tg_user_json(&requester));
     jr.insert("user_chat_id".into(), json!(requester.user_id.0));
     jr.insert("date".into(), json!(chrono::Utc::now().timestamp()));
-    if let Some(b) = bio.filter(|s| !s.trim().is_empty()) { jr.insert("bio".into(), json!(b)); }
+    if let Some(b) = bio.filter(|s| !s.trim().is_empty()) {
+        jr.insert("bio".into(), json!(b));
+    }
     if let Some(link) = invite_link.filter(|s| !s.trim().is_empty()) {
         jr.insert("invite_link".into(), json!({ "invite_link": link }));
     }
     let payload = json!({ "chat_join_request": Value::Object(jr) });
     if let Ok(details) = state.db.get_chat_member_details(chat_id) {
         for d in details {
-            if d.user_id.0 == BOTFATHER_USER_ID || d.user_id.0 == CREATOR_STUDIO_BOT_USER_ID as u64 { continue; }
-            if !crate::db::ServerDatabase::is_admin_member_role(&d.role) && chat.creator_id != d.user_id { continue; }
+            if d.user_id.0 == BOTFATHER_USER_ID || d.user_id.0 == CREATOR_STUDIO_BOT_USER_ID as u64
+            {
+                continue;
+            }
+            if !crate::db::ServerDatabase::is_admin_member_role(&d.role)
+                && chat.creator_id != d.user_id
+            {
+                continue;
+            }
             if let Ok(Some(admin_bot)) = state.db.get_bot_by_user_id(d.user_id.0 as i64) {
                 enqueue_update_and_maybe_webhook(state, &admin_bot, payload.clone());
             }
@@ -935,15 +1290,21 @@ pub fn record_message_reaction_for_bots(
     old_emojis: &[String],
     new_emojis: &[String],
 ) {
-    let Ok(Some(chat)) = state.db.get_chat(chat_id) else { return; };
-    let Ok(Some(actor)) = state.db.get_user(actor_uid) else { return; };
+    let Ok(Some(chat)) = state.db.get_chat(chat_id) else {
+        return;
+    };
+    let Ok(Some(actor)) = state.db.get_user(actor_uid) else {
+        return;
+    };
     let chat_val = if matches!(chat.chat_type, 0 | 4) {
         tg_private_chat_json(&actor)
     } else {
         tg_group_chat_json(&chat)
     };
     let to_tg = |list: &[String]| -> Vec<Value> {
-        list.iter().map(|e| json!({ "type": "emoji", "emoji": e })).collect()
+        list.iter()
+            .map(|e| json!({ "type": "emoji", "emoji": e }))
+            .collect()
     };
     let payload = json!({
         "message_reaction": {
@@ -959,7 +1320,9 @@ pub fn record_message_reaction_for_bots(
         if member_id == actor_uid
             || member_id.0 == BOTFATHER_USER_ID
             || member_id.0 == CREATOR_STUDIO_BOT_USER_ID as u64
-        { continue; }
+        {
+            continue;
+        }
         if let Ok(Some(bot)) = state.db.get_bot_by_user_id(member_id.0 as i64) {
             enqueue_update_and_maybe_webhook(state, &bot, payload.clone());
         }
@@ -974,7 +1337,9 @@ pub fn record_poll_update_for_bots(
 ) {
     if poll_creator_uid.0 == BOTFATHER_USER_ID
         || poll_creator_uid.0 == CREATOR_STUDIO_BOT_USER_ID as u64
-    { return; }
+    {
+        return;
+    }
     if let Ok(Some(bot)) = state.db.get_bot_by_user_id(poll_creator_uid.0 as i64) {
         enqueue_update_and_maybe_webhook(state, &bot, json!({ "poll": tg_poll_json(poll) }));
     }
@@ -990,9 +1355,15 @@ pub fn record_poll_answer_for_bot(
 ) {
     if poll_creator_uid.0 == BOTFATHER_USER_ID
         || poll_creator_uid.0 == CREATOR_STUDIO_BOT_USER_ID as u64
-    { return; }
-    let Ok(Some(bot)) = state.db.get_bot_by_user_id(poll_creator_uid.0 as i64) else { return; };
-    let Ok(Some(voter)) = state.db.get_user(voter_uid) else { return; };
+    {
+        return;
+    }
+    let Ok(Some(bot)) = state.db.get_bot_by_user_id(poll_creator_uid.0 as i64) else {
+        return;
+    };
+    let Ok(Some(voter)) = state.db.get_user(voter_uid) else {
+        return;
+    };
     enqueue_update_and_maybe_webhook(
         state,
         &bot,
@@ -1016,10 +1387,15 @@ pub fn enqueue_write_access_allowed_update(
     from_attachment_menu: bool,
     from_request: bool,
 ) {
-    let Some(sender) = state.db.get_user(user_id).ok().flatten() else { return; };
+    let Some(sender) = state.db.get_user(user_id).ok().flatten() else {
+        return;
+    };
     let mut waa = Map::new();
     waa.insert("from_request".to_string(), json!(from_request));
-    waa.insert("from_attachment_menu".to_string(), json!(from_attachment_menu),);
+    waa.insert(
+        "from_attachment_menu".to_string(),
+        json!(from_attachment_menu),
+    );
     if let Some(name) = web_app_name.filter(|s| !s.trim().is_empty()) {
         waa.insert("web_app_name".to_string(), json!(name.trim()));
     }
@@ -1044,7 +1420,9 @@ pub fn enqueue_web_app_data_update(
     msg_id: MsgId,
     data: &str,
 ) {
-    let Some(sender) = state.db.get_user(user_id).ok().flatten() else { return; };
+    let Some(sender) = state.db.get_user(user_id).ok().flatten() else {
+        return;
+    };
     let update = json!({
         "message": {
             "message_id": msg_id.0,
@@ -1061,7 +1439,11 @@ pub fn enqueue_web_app_data_update(
 // Request Parameter & Keyboard Parsers
 // ============================================================================
 
-pub(crate) struct UploadedBotFile { pub filename: String, pub mime_type: String, pub bytes: Vec<u8>, }
+pub(crate) struct UploadedBotFile {
+    pub filename: String,
+    pub mime_type: String,
+    pub bytes: Vec<u8>,
+}
 
 pub(crate) struct ParsedBotApiParams {
     pub params: Map<String, Value>,
@@ -1077,7 +1459,9 @@ pub(crate) struct ParsedBotApiParams {
 
 impl ParsedBotApiParams {
     fn strict_optional_str(&self, key: &str) -> Result<Option<&str>, String> {
-        if let Some(raw) = self.raw_strings.get(key) { return Ok(Some(raw.as_str())); }
+        if let Some(raw) = self.raw_strings.get(key) {
+            return Ok(Some(raw.as_str()));
+        }
         match self.params.get(key) {
             None | Some(Value::Null) => Ok(None),
             Some(Value::String(s)) => Ok(Some(s.as_str())),
@@ -1111,12 +1495,19 @@ impl ParsedBotApiParams {
     }
 }
 
-fn parse_bot_api_params(query: &HashMap<String, String>, headers: &HeaderMap, body: &[u8]) -> ParsedBotApiParams {
+fn parse_bot_api_params(
+    query: &HashMap<String, String>,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> ParsedBotApiParams {
     let mut params = Map::new();
     let mut raw_strings = HashMap::new();
     let mut files = HashMap::new();
     let mut json_parse_error = None;
-    let content_type_raw = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let content_type_raw = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
     let content_type = content_type_raw.to_ascii_lowercase();
 
     if content_type.starts_with("multipart/form-data") && !body.is_empty() {
@@ -1134,12 +1525,20 @@ fn parse_bot_api_params(query: &HashMap<String, String>, headers: &HeaderMap, bo
                 || trimmed.starts_with('['));
         if looks_json {
             match serde_json::from_slice::<Value>(body) {
-                Ok(Value::Object(obj)) => { for (k, v) in obj { params.insert(k, v); } }
-                _ => { json_parse_error = Some("Bad Request: invalid JSON body".to_string()); }
+                Ok(Value::Object(obj)) => {
+                    for (k, v) in obj {
+                        params.insert(k, v);
+                    }
+                }
+                _ => {
+                    json_parse_error = Some("Bad Request: invalid JSON body".to_string());
+                }
             }
         } else if !trimmed.is_empty() {
             for pair in trimmed.split('&') {
-                if pair.is_empty() { continue; }
+                if pair.is_empty() {
+                    continue;
+                }
                 let (rk, rv) = pair.split_once('=').unwrap_or((pair, ""));
                 let k = percent_decode_component(&rk.replace('+', " "));
                 let v_str = percent_decode_component(&rv.replace('+', " "));
@@ -1158,18 +1557,35 @@ fn parse_bot_api_params(query: &HashMap<String, String>, headers: &HeaderMap, bo
         }
     }
 
-    ParsedBotApiParams { params, raw_strings, files, json_parse_error, }
+    ParsedBotApiParams {
+        params,
+        raw_strings,
+        files,
+        json_parse_error,
+    }
 }
 
 pub(crate) fn parse_scalar_or_json(raw: &str) -> Value {
     let trimmed = raw.trim();
-    if trimmed == "true" { return Value::Bool(true); }
-    if trimmed == "false" { return Value::Bool(false); }
-    if trimmed == "null" { return Value::Null; }
+    if trimmed == "true" {
+        return Value::Bool(true);
+    }
+    if trimmed == "false" {
+        return Value::Bool(false);
+    }
+    if trimmed == "null" {
+        return Value::Null;
+    }
     if (trimmed.starts_with('{') && trimmed.ends_with('}'))
         || (trimmed.starts_with('[') && trimmed.ends_with(']'))
-    { if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) { return parsed; } }
-    if let Ok(n) = trimmed.parse::<i64>() { return Value::Number(n.into()); }
+    {
+        if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+            return parsed;
+        }
+    }
+    if let Ok(n) = trimmed.parse::<i64>() {
+        return Value::Number(n.into());
+    }
     Value::String(raw.to_string())
 }
 
@@ -1179,7 +1595,14 @@ pub(crate) fn param_str<'a>(params: &'a Map<String, Value>, key: &str) -> Option
 
 pub(crate) fn param_id_string(params: &Map<String, Value>, key: &str) -> Option<String> {
     match params.get(key)? {
-        Value::String(s) => { let t = s.trim(); if t.is_empty() { None } else { Some(t.to_string()) } }
+        Value::String(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        }
         Value::Number(n) => Some(n.to_string()),
         _ => None,
     }
@@ -1187,22 +1610,34 @@ pub(crate) fn param_id_string(params: &Map<String, Value>, key: &str) -> Option<
 
 pub(crate) fn param_i64(params: &Map<String, Value>, key: &str) -> Option<i64> {
     let v = params.get(key)?;
-    if let Some(n) = v.as_i64() { return Some(n); }
-    if let Some(s) = v.as_str() { return s.trim().parse::<i64>().ok(); }
+    if let Some(n) = v.as_i64() {
+        return Some(n);
+    }
+    if let Some(s) = v.as_str() {
+        return s.trim().parse::<i64>().ok();
+    }
     None
 }
 
 pub(crate) fn param_f64(params: &Map<String, Value>, key: &str) -> Option<f64> {
     let v = params.get(key)?;
-    if let Some(n) = v.as_f64() { return Some(n); }
-    if let Some(s) = v.as_str() { return s.trim().parse::<f64>().ok(); }
+    if let Some(n) = v.as_f64() {
+        return Some(n);
+    }
+    if let Some(s) = v.as_str() {
+        return s.trim().parse::<f64>().ok();
+    }
     None
 }
 
 pub(crate) fn param_bool(params: &Map<String, Value>, key: &str) -> Option<bool> {
     let v = params.get(key)?;
-    if let Some(b) = v.as_bool() { return Some(b); }
-    if let Some(n) = v.as_i64() { return Some(n != 0); }
+    if let Some(b) = v.as_bool() {
+        return Some(b);
+    }
+    if let Some(n) = v.as_i64() {
+        return Some(n != 0);
+    }
     if let Some(s) = v.as_str() {
         match s.trim().to_ascii_lowercase().as_str() {
             "true" | "1" | "yes" => return Some(true),
@@ -1214,41 +1649,75 @@ pub(crate) fn param_bool(params: &Map<String, Value>, key: &str) -> Option<bool>
 }
 
 fn parse_inline_keyboard_markup(val: Option<&Value>) -> Vec<Vec<InlineKeyboardButton>> {
-    let Some(markup) = val else { return Vec::new(); };
+    let Some(markup) = val else {
+        return Vec::new();
+    };
     let parsed_val: Value;
     let obj = if let Some(s) = markup.as_str() {
         match serde_json::from_str::<Value>(s) {
-            Ok(v) => { parsed_val = v; &parsed_val }
+            Ok(v) => {
+                parsed_val = v;
+                &parsed_val
+            }
             Err(_) => return Vec::new(),
         }
     } else {
         markup
     };
-    let Some(rows) = obj.get("inline_keyboard").and_then(|v| v.as_array()) else { return Vec::new(); };
-    rows.iter().filter_map(|row| row.as_array()).map(|row| {
-            row.iter().filter_map(|btn| {
+    let Some(rows) = obj.get("inline_keyboard").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    rows.iter()
+        .filter_map(|row| row.as_array())
+        .map(|row| {
+            row.iter()
+                .filter_map(|btn| {
                     let text = btn.get("text").and_then(|v| v.as_str())?.trim().to_string();
-                    if text.is_empty() { return None; }
-                    let url = btn.get("url").and_then(|v| v.as_str()).map(|s| s.trim().to_string())
+                    if text.is_empty() {
+                        return None;
+                    }
+                    let url = btn
+                        .get("url")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_string())
                         .filter(|s| !s.is_empty());
-                    let web_app_url = btn.get("web_app").and_then(|w| w.get("url")).and_then(|v| v.as_str())
-                        .or_else(|| btn.get("web_app_url").and_then(|v| v.as_str())).map(|s| s.trim().to_string())
+                    let web_app_url = btn
+                        .get("web_app")
+                        .and_then(|w| w.get("url"))
+                        .and_then(|v| v.as_str())
+                        .or_else(|| btn.get("web_app_url").and_then(|v| v.as_str()))
+                        .map(|s| s.trim().to_string())
                         .filter(|s| !s.is_empty());
-                    let callback_data = btn.get("callback_data").and_then(|v| v.as_str()).map(|s| s.to_string())
+                    let callback_data = btn
+                        .get("callback_data")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
                         .or_else(|| {
-                            btn.get("switch_inline_query").and_then(|v| v.as_str())
+                            btn.get("switch_inline_query")
+                                .and_then(|v| v.as_str())
                                 .map(|q| format!("switch_inline:{}", q))
                         });
-                    let switch_inline_query = btn.get("switch_inline_query").and_then(|v| v.as_str())
+                    let switch_inline_query = btn
+                        .get("switch_inline_query")
+                        .and_then(|v| v.as_str())
                         .map(String::from);
-                    let switch_inline_query_current_chat = btn.get("switch_inline_query_current_chat")
-                        .and_then(|v| v.as_str()).map(String::from);
-                    let copy_text = btn.get("copy_text")
-                        .and_then(|v| { v.as_str().or_else(|| v.get("text").and_then(|t| t.as_str())) })
+                    let switch_inline_query_current_chat = btn
+                        .get("switch_inline_query_current_chat")
+                        .and_then(|v| v.as_str())
                         .map(String::from);
-                    let login_url = btn.get("login_url").and_then(|v| serde_json::from_value(v.clone()).ok());
+                    let copy_text = btn
+                        .get("copy_text")
+                        .and_then(|v| {
+                            v.as_str()
+                                .or_else(|| v.get("text").and_then(|t| t.as_str()))
+                        })
+                        .map(String::from);
+                    let login_url = btn
+                        .get("login_url")
+                        .and_then(|v| serde_json::from_value(v.clone()).ok());
                     let pay = btn.get("pay").and_then(|v| v.as_bool()).unwrap_or(false);
-                    let web_app = web_app_url.as_ref()
+                    let web_app = web_app_url
+                        .as_ref()
                         .map(|u| gpui_telegram_proto::message::WebAppInfo { url: u.clone() });
                     Some(InlineKeyboardButton {
                         text,
@@ -1262,16 +1731,26 @@ fn parse_inline_keyboard_markup(val: Option<&Value>) -> Vec<Vec<InlineKeyboardBu
                         login_url,
                         pay,
                     })
-                }).collect::<Vec<_>>()
-        }).filter(|r| !r.is_empty()).collect()
+                })
+                .collect::<Vec<_>>()
+        })
+        .filter(|r| !r.is_empty())
+        .collect()
 }
 
-pub(crate) fn parse_reply_markup(val: Option<&Value>,) -> (Vec<Vec<InlineKeyboardButton>>, Option<ReplyMarkup>) {
-    let Some(markup) = val.filter(|v| !v.is_null()) else { return (Vec::new(), None); };
+pub(crate) fn parse_reply_markup(
+    val: Option<&Value>,
+) -> (Vec<Vec<InlineKeyboardButton>>, Option<ReplyMarkup>) {
+    let Some(markup) = val.filter(|v| !v.is_null()) else {
+        return (Vec::new(), None);
+    };
     let parsed_val: Value;
     let obj = if let Some(s) = markup.as_str() {
         match serde_json::from_str::<Value>(s) {
-            Ok(v) => { parsed_val = v; &parsed_val }
+            Ok(v) => {
+                parsed_val = v;
+                &parsed_val
+            }
             Err(_) => return (Vec::new(), None),
         }
     } else {
@@ -1281,44 +1760,81 @@ pub(crate) fn parse_reply_markup(val: Option<&Value>,) -> (Vec<Vec<InlineKeyboar
     if obj.get("inline_keyboard").is_some() {
         let rows = parse_inline_keyboard_markup(Some(obj));
         if !rows.is_empty() {
-            return (rows.clone(), Some(ReplyMarkup::InlineKeyboard(InlineKeyboardMarkup { inline_keyboard: rows, })));
+            return (
+                rows.clone(),
+                Some(ReplyMarkup::InlineKeyboard(InlineKeyboardMarkup {
+                    inline_keyboard: rows,
+                })),
+            );
         }
         return (Vec::new(), None);
     }
 
     if let Some(kb_rows) = obj.get("keyboard").and_then(|v| v.as_array()) {
-        let keyboard: Vec<Vec<KeyboardButton>> = kb_rows.iter().filter_map(|row| row.as_array()).map(|row| {
-                row.iter().filter_map(|btn| {
+        let keyboard: Vec<Vec<KeyboardButton>> = kb_rows
+            .iter()
+            .filter_map(|row| row.as_array())
+            .map(|row| {
+                row.iter()
+                    .filter_map(|btn| {
                         if let Some(s) = btn.as_str() {
                             let t = s.trim();
                             return (!t.is_empty()).then(|| KeyboardButton {
-                                text: t.to_string(),..Default::default()
+                                text: t.to_string(),
+                                ..Default::default()
                             });
                         }
                         let text = btn.get("text").and_then(|v| v.as_str())?.trim().to_string();
-                        if text.is_empty() { return None; }
-                        let request_contact = btn.get("request_contact").and_then(|v| v.as_bool()).unwrap_or(false);
-                        let request_location = btn.get("request_location").and_then(|v| v.as_bool()).unwrap_or(false);
-                        let request_poll = btn.get("request_poll")
-                            .and_then(|v| serde_json::from_value::<KeyboardButtonPollType>(v.clone()).ok());
+                        if text.is_empty() {
+                            return None;
+                        }
+                        let request_contact = btn
+                            .get("request_contact")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let request_location = btn
+                            .get("request_location")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let request_poll = btn.get("request_poll").and_then(|v| {
+                            serde_json::from_value::<KeyboardButtonPollType>(v.clone()).ok()
+                        });
                         let request_peer = btn
                             .get("request_peer")
-                            .or_else(|| btn.get("request_users")).or_else(|| btn.get("request_chat")).and_then(|v| {
-                                serde_json::from_value::<KeyboardButtonRequestPeer>(v.clone()).ok().or_else(|| {
-                                    Some(KeyboardButtonRequestPeer {
-                                        request_id: v.get("request_id").and_then(|x| x.as_i64()).unwrap_or(1) as i32,
-                                        peer_type: if btn.get("request_chat").is_some() {
-                                            "chat".into()
-                                        } else {
-                                            "user".into()
-                                        },
-                                        user_is_bot: v.get("user_is_bot").and_then(|x| x.as_bool()),
-                                        max_quantity: v.get("max_quantity").and_then(|x| x.as_u64()).map(|x| x as u32),
+                            .or_else(|| btn.get("request_users"))
+                            .or_else(|| btn.get("request_chat"))
+                            .and_then(|v| {
+                                serde_json::from_value::<KeyboardButtonRequestPeer>(v.clone())
+                                    .ok()
+                                    .or_else(|| {
+                                        Some(KeyboardButtonRequestPeer {
+                                            request_id: v
+                                                .get("request_id")
+                                                .and_then(|x| x.as_i64())
+                                                .unwrap_or(1)
+                                                as i32,
+                                            peer_type: if btn.get("request_chat").is_some() {
+                                                "chat".into()
+                                            } else {
+                                                "user".into()
+                                            },
+                                            user_is_bot: v
+                                                .get("user_is_bot")
+                                                .and_then(|x| x.as_bool()),
+                                            max_quantity: v
+                                                .get("max_quantity")
+                                                .and_then(|x| x.as_u64())
+                                                .map(|x| x as u32),
+                                        })
                                     })
-                                })
                             });
-                        let web_app = btn.get("web_app").and_then(|w| w.get("url")).and_then(|u| u.as_str())
-                            .map(|u| WebAppInfo { url: u.trim().to_string() });
+                        let web_app = btn
+                            .get("web_app")
+                            .and_then(|w| w.get("url"))
+                            .and_then(|u| u.as_str())
+                            .map(|u| WebAppInfo {
+                                url: u.trim().to_string(),
+                            });
                         Some(KeyboardButton {
                             text,
                             request_contact,
@@ -1327,21 +1843,37 @@ pub(crate) fn parse_reply_markup(val: Option<&Value>,) -> (Vec<Vec<InlineKeyboar
                             request_peer,
                             web_app,
                         })
-                    }).collect::<Vec<_>>()
-            }).filter(|r| !r.is_empty()).collect();
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .filter(|r| !r.is_empty())
+            .collect();
         if !keyboard.is_empty() {
             let rm = ReplyMarkup::ReplyKeyboard(ReplyKeyboardMarkup {
                 keyboard,
-                resize: obj.get("resize_keyboard").or_else(|| obj.get("resize")).and_then(|v| v.as_bool())
+                resize: obj
+                    .get("resize_keyboard")
+                    .or_else(|| obj.get("resize"))
+                    .and_then(|v| v.as_bool())
                     .unwrap_or(false),
-                one_time: obj.get("one_time_keyboard").or_else(|| obj.get("one_time")).and_then(|v| v.as_bool())
+                one_time: obj
+                    .get("one_time_keyboard")
+                    .or_else(|| obj.get("one_time"))
+                    .and_then(|v| v.as_bool())
                     .unwrap_or(false),
-                persistent: obj.get("is_persistent").or_else(|| obj.get("persistent")).and_then(|v| v.as_bool())
+                persistent: obj
+                    .get("is_persistent")
+                    .or_else(|| obj.get("persistent"))
+                    .and_then(|v| v.as_bool())
                     .unwrap_or(false),
-                selective: obj.get("selective").and_then(|v| v.as_bool()).unwrap_or(false),
+                selective: obj
+                    .get("selective")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
                 input_field_placeholder: obj
                     .get("input_field_placeholder")
-                    .and_then(|v| v.as_str()).map(String::from),
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
             });
             return (Vec::new(), Some(rm));
         }
@@ -1352,7 +1884,10 @@ pub(crate) fn parse_reply_markup(val: Option<&Value>,) -> (Vec<Vec<InlineKeyboar
             Vec::new(),
             Some(ReplyMarkup::ReplyKeyboardRemove(ReplyKeyboardRemove {
                 remove_keyboard: true,
-                selective: obj.get("selective").and_then(|v| v.as_bool()).unwrap_or(false),
+                selective: obj
+                    .get("selective")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
             })),
         );
     }
@@ -1364,15 +1899,22 @@ pub(crate) fn parse_reply_markup(val: Option<&Value>,) -> (Vec<Vec<InlineKeyboar
                 force_reply: true,
                 input_field_placeholder: obj
                     .get("input_field_placeholder")
-                    .and_then(|v| v.as_str()).map(String::from),
-                selective: obj.get("selective").and_then(|v| v.as_bool()).unwrap_or(false),
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                selective: obj
+                    .get("selective")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
             })),
         );
     }
 
     // Fallback: tagged proto ReplyMarkup JSON directly
     if let Ok(rm) = serde_json::from_value::<ReplyMarkup>(obj.clone()) {
-        let kb = match &rm { ReplyMarkup::InlineKeyboard(ikb) => ikb.inline_keyboard.clone(), _ => Vec::new(), };
+        let kb = match &rm {
+            ReplyMarkup::InlineKeyboard(ikb) => ikb.inline_keyboard.clone(),
+            _ => Vec::new(),
+        };
         return (kb, Some(rm));
     }
 
@@ -1384,8 +1926,13 @@ pub(crate) fn parse_reply_markup(val: Option<&Value>,) -> (Vec<Vec<InlineKeyboar
 // ============================================================================
 
 pub(crate) enum BotTargetChat {
-    PrivateUser { user: UserRecord, existing_chat: Option<ChatRecord>, },
-    GroupChat { chat: ChatRecord, },
+    PrivateUser {
+        user: UserRecord,
+        existing_chat: Option<ChatRecord>,
+    },
+    GroupChat {
+        chat: ChatRecord,
+    },
 }
 
 pub(crate) fn resolve_bot_target_chat(
@@ -1394,22 +1941,44 @@ pub(crate) fn resolve_bot_target_chat(
     chat_id_val: Option<&Value>,
 ) -> std::result::Result<BotTargetChat, Response> {
     let Some(raw) = chat_id_val else {
-        return Err(bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: chat_id is empty"));
+        return Err(bot_err(
+            StatusCode::BAD_REQUEST,
+            400,
+            "Bad Request: chat_id is empty",
+        ));
     };
 
-    let numeric_id = raw.as_i64().or_else(|| raw.as_str().and_then(|s| s.trim().parse::<i64>().ok()));
+    let numeric_id = raw
+        .as_i64()
+        .or_else(|| raw.as_str().and_then(|s| s.trim().parse::<i64>().ok()));
 
     if let Some(id) = numeric_id {
-        if id <= 0 { return Err(bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: chat not found",)); }
+        if id <= 0 {
+            return Err(bot_err(
+                StatusCode::BAD_REQUEST,
+                400,
+                "Bad Request: chat not found",
+            ));
+        }
         // 1. User ID (Telegram Bot API passes human user_id as private chat_id)
         if let Ok(Some(user)) = state.db.get_user(UserId(id as u64)) {
             if user.is_bot {
-                return Err(bot_err(StatusCode::FORBIDDEN, 403, "Forbidden: bots can't send messages to bots"));
+                return Err(bot_err(
+                    StatusCode::FORBIDDEN,
+                    403,
+                    "Forbidden: bots can't send messages to bots",
+                ));
             }
-            let existing_cid = state.db.find_companion_chat_id_for_user(bot.bot_user_id, user.user_id.0 as i64).ok()
+            let existing_cid = state
+                .db
+                .find_companion_chat_id_for_user(bot.bot_user_id, user.user_id.0 as i64)
+                .ok()
                 .flatten();
             let existing_chat = existing_cid.and_then(|cid| state.db.get_chat(cid).ok().flatten());
-            return Ok(BotTargetChat::PrivateUser { user, existing_chat, });
+            return Ok(BotTargetChat::PrivateUser {
+                user,
+                existing_chat,
+            });
         }
 
         // 2. Internal ChatId (companion DM or group/supergroup/channel)
@@ -1418,24 +1987,44 @@ pub(crate) fn resolve_bot_target_chat(
                 let members = state.db.get_chat_members(chat.chat_id).unwrap_or_default();
                 let bot_uid = UserId(bot.bot_user_id as u64);
                 if !members.contains(&bot_uid) {
-                    return Err(bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: chat not found"));
+                    return Err(bot_err(
+                        StatusCode::BAD_REQUEST,
+                        400,
+                        "Bad Request: chat not found",
+                    ));
                 }
-                let peer_user = members.into_iter().find(|uid| *uid != bot_uid)
-                    .and_then(|uid| state.db.get_user(uid).ok().flatten()).filter(|u| !u.is_bot);
+                let peer_user = members
+                    .into_iter()
+                    .find(|uid| *uid != bot_uid)
+                    .and_then(|uid| state.db.get_user(uid).ok().flatten())
+                    .filter(|u| !u.is_bot);
                 if let Some(user) = peer_user {
-                    return Ok(BotTargetChat::PrivateUser { user, existing_chat: Some(chat), });
+                    return Ok(BotTargetChat::PrivateUser {
+                        user,
+                        existing_chat: Some(chat),
+                    });
                 }
             } else {
-                let is_member = state.db.is_user_in_chat(chat.chat_id, UserId(bot.bot_user_id as u64))
+                let is_member = state
+                    .db
+                    .is_user_in_chat(chat.chat_id, UserId(bot.bot_user_id as u64))
                     .unwrap_or(false);
                 if !is_member {
-                    return Err(bot_err(StatusCode::FORBIDDEN, 403, "Forbidden: bot is not a member of the chat"));
+                    return Err(bot_err(
+                        StatusCode::FORBIDDEN,
+                        403,
+                        "Forbidden: bot is not a member of the chat",
+                    ));
                 }
                 return Ok(BotTargetChat::GroupChat { chat });
             }
         }
 
-        return Err(bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: chat not found"));
+        return Err(bot_err(
+            StatusCode::BAD_REQUEST,
+            400,
+            "Bad Request: chat not found",
+        ));
     }
 
     if let Some(username_raw) = raw.as_str() {
@@ -1443,26 +2032,46 @@ pub(crate) fn resolve_bot_target_chat(
         if !clean.is_empty() {
             if let Ok(Some(user)) = state.db.get_user_by_username(clean) {
                 if user.is_bot {
-                    return Err(bot_err(StatusCode::FORBIDDEN, 403, "Forbidden: bots can't send messages to bots"));
+                    return Err(bot_err(
+                        StatusCode::FORBIDDEN,
+                        403,
+                        "Forbidden: bots can't send messages to bots",
+                    ));
                 }
-                let existing_cid = state.db.find_companion_chat_id_for_user(bot.bot_user_id, user.user_id.0 as i64)
-                    .ok().flatten();
+                let existing_cid = state
+                    .db
+                    .find_companion_chat_id_for_user(bot.bot_user_id, user.user_id.0 as i64)
+                    .ok()
+                    .flatten();
                 let existing_chat =
                     existing_cid.and_then(|cid| state.db.get_chat(cid).ok().flatten());
-                return Ok(BotTargetChat::PrivateUser { user, existing_chat, });
+                return Ok(BotTargetChat::PrivateUser {
+                    user,
+                    existing_chat,
+                });
             }
             if let Ok(Some(chat)) = state.db.get_chat_by_username(clean) {
-                let is_member = state.db.is_user_in_chat(chat.chat_id, UserId(bot.bot_user_id as u64))
+                let is_member = state
+                    .db
+                    .is_user_in_chat(chat.chat_id, UserId(bot.bot_user_id as u64))
                     .unwrap_or(false);
                 if !is_member {
-                    return Err(bot_err(StatusCode::FORBIDDEN, 403, "Forbidden: bot is not a member of the chat"));
+                    return Err(bot_err(
+                        StatusCode::FORBIDDEN,
+                        403,
+                        "Forbidden: bot is not a member of the chat",
+                    ));
                 }
                 return Ok(BotTargetChat::GroupChat { chat });
             }
         }
     }
 
-    Err(bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: chat not found"))
+    Err(bot_err(
+        StatusCode::BAD_REQUEST,
+        400,
+        "Bad Request: chat not found",
+    ))
 }
 
 pub(crate) fn resolve_sendable_bot_target(
@@ -1473,8 +2082,14 @@ pub(crate) fn resolve_sendable_bot_target(
 ) -> std::result::Result<(ChatId, Value), Response> {
     let target = resolve_bot_target_chat(state, bot, chat_id_val)?;
     match target {
-        BotTargetChat::PrivateUser { user, existing_chat } => {
-            let blocked = state.db.is_user_blocked(user.user_id, UserId(bot.bot_user_id as u64)).unwrap_or(false);
+        BotTargetChat::PrivateUser {
+            user,
+            existing_chat,
+        } => {
+            let blocked = state
+                .db
+                .is_user_blocked(user.user_id, UserId(bot.bot_user_id as u64))
+                .unwrap_or(false);
             if blocked {
                 return Err(bot_err(
                     StatusCode::FORBIDDEN,
@@ -1482,8 +2097,13 @@ pub(crate) fn resolve_sendable_bot_target(
                     "Forbidden: bot was blocked by the user",
                 ));
             }
-            let perm = state.db.get_user_bot_permission(user.user_id.0 as i64, bot.bot_user_id).ok();
-            let allowed = perm.as_ref().is_some_and(|p| p.allows_write_to_pm || p.has_started_chat);
+            let perm = state
+                .db
+                .get_user_bot_permission(user.user_id.0 as i64, bot.bot_user_id)
+                .ok();
+            let allowed = perm
+                .as_ref()
+                .is_some_and(|p| p.allows_write_to_pm || p.has_started_chat);
             if !allowed {
                 return Err(bot_err(
                     StatusCode::FORBIDDEN,
@@ -1493,27 +2113,43 @@ pub(crate) fn resolve_sendable_bot_target(
             }
             let cid = match existing_chat {
                 Some(c) => c.chat_id,
-                None => state.db.ensure_companion_bot_chat_record(user.user_id, UserId(bot.bot_user_id as u64))
+                None => state
+                    .db
+                    .ensure_companion_bot_chat_record(user.user_id, UserId(bot.bot_user_id as u64))
                     .map(|(cid, _)| cid)
                     .map_err(|e| bot_err(StatusCode::INTERNAL_SERVER_ERROR, 500, &e.to_string()))?,
             };
             state.gateway_hub.subscribe_chat(cid.0, user.user_id);
-            state.gateway_hub.subscribe_chat(cid.0, UserId(bot.bot_user_id as u64));
+            state
+                .gateway_hub
+                .subscribe_chat(cid.0, UserId(bot.bot_user_id as u64));
             Ok((cid, tg_private_chat_json(&user)))
         }
         BotTargetChat::GroupChat { chat } => {
             if enforce_anti_loop {
                 let bot_uid = UserId(bot.bot_user_id as u64);
-                let member_opt = state.db.get_chat_member(chat.chat_id, bot_uid).ok().flatten();
+                let member_opt = state
+                    .db
+                    .get_chat_member(chat.chat_id, bot_uid)
+                    .ok()
+                    .flatten();
                 let is_creator = chat.creator_id == bot_uid;
                 let is_admin = is_creator
-                    || member_opt.as_ref().is_some_and(|m| crate::db::ServerDatabase::is_admin_member_role(&m.role));
+                    || member_opt
+                        .as_ref()
+                        .is_some_and(|m| crate::db::ServerDatabase::is_admin_member_role(&m.role));
                 if let Err(msg) = crate::messaging::permissions::check_channel_post_allowed(
                     &chat,
                     bot_uid,
                     member_opt.as_ref(),
                     is_admin,
-                ) { return Err(bot_err(StatusCode::FORBIDDEN, 403, &format!("Forbidden: {msg}"))); }
+                ) {
+                    return Err(bot_err(
+                        StatusCode::FORBIDDEN,
+                        403,
+                        &format!("Forbidden: {msg}"),
+                    ));
+                }
                 let now_ms = chrono::Utc::now().timestamp_millis();
                 let restrictions = crate::messaging::permissions::effective_member_restrictions(
                     &state.db,
@@ -1538,10 +2174,16 @@ pub(crate) fn resolve_sendable_bot_target(
                 let members = state.db.get_chat_members(chat.chat_id).unwrap_or_default();
                 let has_other_bot = members.iter().any(|uid| {
                     uid.0 as i64 != bot.bot_user_id
-                        && state.db.get_user(*uid).ok().flatten().is_some_and(|u| u.is_bot)
+                        && state
+                            .db
+                            .get_user(*uid)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|u| u.is_bot)
                 });
                 if has_other_bot {
-                    if let Err(_hops) = state.bot_event_hub
+                    if let Err(_hops) = state
+                        .bot_event_hub
                         .record_bot_group_hop(chat.chat_id, DEFAULT_BOT_LOOP_MAX_HOPS)
                     {
                         return Err(bot_err(
@@ -1566,25 +2208,40 @@ pub(crate) fn enforce_bot_group_send_acl(
     content: &MessageContent,
     topic_id: Option<TopicId>,
 ) -> std::result::Result<(), Response> {
-    let Ok(Some(chat)) = state.db.get_chat(chat_id) else { return Ok(()); };
-    if !matches!(chat.chat_type, 1 | 2 | 3) { return Ok(()); }
+    let Ok(Some(chat)) = state.db.get_chat(chat_id) else {
+        return Ok(());
+    };
+    if !matches!(chat.chat_type, 1 | 2 | 3) {
+        return Ok(());
+    }
     let bot_uid = UserId(bot.bot_user_id as u64);
     let member_opt = state.db.get_chat_member(chat_id, bot_uid).ok().flatten();
     let is_creator = chat.creator_id == bot_uid;
     let is_admin = is_creator
-        || member_opt.as_ref().is_some_and(|m| crate::db::ServerDatabase::is_admin_member_role(&m.role));
+        || member_opt
+            .as_ref()
+            .is_some_and(|m| crate::db::ServerDatabase::is_admin_member_role(&m.role));
     if let Err(msg) = crate::messaging::permissions::check_channel_post_allowed(
         &chat,
         bot_uid,
         member_opt.as_ref(),
         is_admin,
-    ) { return Err(bot_err(StatusCode::FORBIDDEN, 403, &format!("Forbidden: {msg}"))); }
+    ) {
+        return Err(bot_err(
+            StatusCode::FORBIDDEN,
+            403,
+            &format!("Forbidden: {msg}"),
+        ));
+    }
     if let Err(msg) = crate::messaging::permissions::check_forum_topic_post_allowed(
-        &state.db,
-        chat_id,
-        topic_id,
-        is_admin,
-    ) { return Err(bot_err(StatusCode::FORBIDDEN, 403, &format!("Forbidden: {msg}"))); }
+        &state.db, chat_id, topic_id, is_admin,
+    ) {
+        return Err(bot_err(
+            StatusCode::FORBIDDEN,
+            403,
+            &format!("Forbidden: {msg}"),
+        ));
+    }
     let now_ms = chrono::Utc::now().timestamp_millis();
     let restrictions = crate::messaging::permissions::effective_member_restrictions(
         &state.db,
@@ -1593,8 +2250,15 @@ pub(crate) fn enforce_bot_group_send_acl(
         is_admin,
         now_ms,
     );
-    if let Err(msg) = crate::messaging::permissions::check_content_restrictions(restrictions, content)
-    { return Err(bot_err(StatusCode::FORBIDDEN, 403, &format!("Forbidden: {msg}"))); }
+    if let Err(msg) =
+        crate::messaging::permissions::check_content_restrictions(restrictions, content)
+    {
+        return Err(bot_err(
+            StatusCode::FORBIDDEN,
+            403,
+            &format!("Forbidden: {msg}"),
+        ));
+    }
     Ok(())
 }
 
@@ -1652,13 +2316,17 @@ async fn dispatch_bot_api_call(
     body: &Bytes,
 ) -> Response {
     let token = raw_token.trim();
-    if token.is_empty() { return bot_err(StatusCode::UNAUTHORIZED, 401, "Unauthorized"); }
+    if token.is_empty() {
+        return bot_err(StatusCode::UNAUTHORIZED, 401, "Unauthorized");
+    }
     let Some(bot) = state.db.get_bot_by_token(token).ok().flatten() else {
         return bot_err(StatusCode::UNAUTHORIZED, 401, "Unauthorized");
     };
 
     let parsed = parse_bot_api_params(query, headers, body);
-    if let Some(err_msg) = parsed.json_parse_error { return bot_err(StatusCode::BAD_REQUEST, 400, &err_msg); }
+    if let Some(err_msg) = parsed.json_parse_error {
+        return bot_err(StatusCode::BAD_REQUEST, 400, &err_msg);
+    }
     let params = &parsed.params;
     let method_lc = method.trim().to_ascii_lowercase();
 
@@ -1696,54 +2364,127 @@ async fn dispatch_bot_api_call(
         "getfile" => super::telegram_bot_api_media::handle_get_file(state, &bot, params),
         "sendphoto" => super::telegram_bot_api_media::handle_send_photo(state, &bot, &parsed).await,
         "sendvideo" => super::telegram_bot_api_media::handle_send_video(state, &bot, &parsed).await,
-        "senddocument" => super::telegram_bot_api_media::handle_send_document(state, &bot, &parsed).await,
+        "senddocument" => {
+            super::telegram_bot_api_media::handle_send_document(state, &bot, &parsed).await
+        }
         "sendaudio" => super::telegram_bot_api_media::handle_send_audio(state, &bot, &parsed).await,
         "sendvoice" => super::telegram_bot_api_media::handle_send_voice(state, &bot, &parsed).await,
-        "sendvideonote" => super::telegram_bot_api_media::handle_send_video_note(state, &bot, &parsed).await,
-        "sendsticker" => super::telegram_bot_api_media::handle_send_sticker(state, &bot, &parsed).await,
-        "sendanimation" => super::telegram_bot_api_media::handle_send_animation(state, &bot, &parsed).await,
-        "sendmediagroup" => super::telegram_bot_api_media::handle_send_media_group(state, &bot, &parsed).await,
+        "sendvideonote" => {
+            super::telegram_bot_api_media::handle_send_video_note(state, &bot, &parsed).await
+        }
+        "sendsticker" => {
+            super::telegram_bot_api_media::handle_send_sticker(state, &bot, &parsed).await
+        }
+        "sendanimation" => {
+            super::telegram_bot_api_media::handle_send_animation(state, &bot, &parsed).await
+        }
+        "sendmediagroup" => {
+            super::telegram_bot_api_media::handle_send_media_group(state, &bot, &parsed).await
+        }
         "sendlocation" => super::telegram_bot_api_media::handle_send_location(state, &bot, params),
         "sendvenue" => super::telegram_bot_api_media::handle_send_venue(state, &bot, params),
         "sendcontact" => super::telegram_bot_api_media::handle_send_contact(state, &bot, params),
         "sendpoll" => super::telegram_bot_api_media::handle_send_poll(state, &bot, params),
         "stoppoll" => super::telegram_bot_api_media::handle_stop_poll(state, &bot, params),
         "senddice" => super::telegram_bot_api_media::handle_send_dice(state, &bot, params),
-        "sendchecklist" => super::telegram_bot_api_media::handle_send_checklist(state, &bot, params),
-        "sendchataction" => super::telegram_bot_api_media::handle_send_chat_action(state, &bot, params),
-        "sendmessagedraft" => super::telegram_bot_api_media::handle_send_message_draft(state, &bot, params),
-        "forwardmessage" => super::telegram_bot_api_media::handle_forward_message(state, &bot, params),
+        "sendchecklist" => {
+            super::telegram_bot_api_media::handle_send_checklist(state, &bot, params)
+        }
+        "sendchataction" => {
+            super::telegram_bot_api_media::handle_send_chat_action(state, &bot, params)
+        }
+        "sendmessagedraft" => {
+            super::telegram_bot_api_media::handle_send_message_draft(state, &bot, params)
+        }
+        "forwardmessage" => {
+            super::telegram_bot_api_media::handle_forward_message(state, &bot, params)
+        }
         "copymessage" => super::telegram_bot_api_media::handle_copy_message(state, &bot, params),
-        "editmessagecaption" => super::telegram_bot_api_media::handle_edit_message_caption(state, &bot, params),
-        "editmessagemedia" => super::telegram_bot_api_media::handle_edit_message_media(state, &bot, &parsed).await,
-        "editmessagereplymarkup" => super::telegram_bot_api_media::handle_edit_message_reply_markup(state, &bot, params),
-        "setmessagereaction" => super::telegram_bot_api_media::handle_set_message_reaction(state, &bot, params),
+        "editmessagecaption" => {
+            super::telegram_bot_api_media::handle_edit_message_caption(state, &bot, params)
+        }
+        "editmessagemedia" => {
+            super::telegram_bot_api_media::handle_edit_message_media(state, &bot, &parsed).await
+        }
+        "editmessagereplymarkup" => {
+            super::telegram_bot_api_media::handle_edit_message_reply_markup(state, &bot, params)
+        }
+        "setmessagereaction" => {
+            super::telegram_bot_api_media::handle_set_message_reaction(state, &bot, params)
+        }
         // Chat, Moderation, Invites, Join Requests & Forum Topics
         "getchat" => super::telegram_bot_api_admin::handle_get_chat(state, &bot, params),
-        "getchatmember" => super::telegram_bot_api_admin::handle_get_chat_member(state, &bot, params),
-        "getchatmembercount" | "getchatmemberscount" => super::telegram_bot_api_admin::handle_get_chat_member_count(state, &bot, params),
-        "getchatadministrators" => super::telegram_bot_api_admin::handle_get_chat_administrators(state, &bot, params),
-        "banchatmember" => super::telegram_bot_api_admin::handle_ban_chat_member(state, &bot, params),
-        "unbanchatmember" => super::telegram_bot_api_admin::handle_unban_chat_member(state, &bot, params),
-        "restrictchatmember" => super::telegram_bot_api_admin::handle_restrict_chat_member(state, &bot, params),
-        "promotechatmember" => super::telegram_bot_api_admin::handle_promote_chat_member(state, &bot, params),
-        "setchatadministratorcustomtitle" => super::telegram_bot_api_admin::handle_set_chat_administrator_custom_title(state, &bot, params),
-        "setchatpermissions" => super::telegram_bot_api_admin::handle_set_chat_permissions(state, &bot, params),
-        "leavechat" => super::telegram_bot_api_admin::handle_leave_chat(state, &bot, params),
-        "exportchatinvitelink" => super::telegram_bot_api_admin::handle_export_chat_invite_link(state, &bot, params),
-        "createchatinvitelink" => super::telegram_bot_api_admin::handle_create_chat_invite_link(state, &bot, params),
-        "revokechatinvitelink" => super::telegram_bot_api_admin::handle_revoke_chat_invite_link(state, &bot, params),
-        "approvechatjoinrequest" => super::telegram_bot_api_admin::handle_approve_chat_join_request(state, &bot, params),
-        "declinechatjoinrequest" => super::telegram_bot_api_admin::handle_decline_chat_join_request(state, &bot, params),
-        "createforumtopic" => super::telegram_bot_api_admin::handle_create_forum_topic(state, &bot, params),
-        "editforumtopic" => super::telegram_bot_api_admin::handle_edit_forum_topic(state, &bot, params),
-        "closeforumtopic" => super::telegram_bot_api_admin::handle_set_forum_topic_closed(state, &bot, params, true),
-        "reopenforumtopic" => super::telegram_bot_api_admin::handle_set_forum_topic_closed(state, &bot, params, false),
-        "deleteforumtopic" => super::telegram_bot_api_admin::handle_delete_forum_topic(state, &bot, params),
-        m if m.starts_with("community.") => {
-            crate::routes::community::bot_api::dispatch_community_bot_api(state, &bot, m, method, params).await
+        "getchatmember" => {
+            super::telegram_bot_api_admin::handle_get_chat_member(state, &bot, params)
         }
-        _ => bot_err(StatusCode::NOT_FOUND, 404, &format!("Not Found: unknown method '{}'", method)),
+        "getchatmembercount" | "getchatmemberscount" => {
+            super::telegram_bot_api_admin::handle_get_chat_member_count(state, &bot, params)
+        }
+        "getchatadministrators" => {
+            super::telegram_bot_api_admin::handle_get_chat_administrators(state, &bot, params)
+        }
+        "banchatmember" => {
+            super::telegram_bot_api_admin::handle_ban_chat_member(state, &bot, params)
+        }
+        "unbanchatmember" => {
+            super::telegram_bot_api_admin::handle_unban_chat_member(state, &bot, params)
+        }
+        "restrictchatmember" => {
+            super::telegram_bot_api_admin::handle_restrict_chat_member(state, &bot, params)
+        }
+        "promotechatmember" => {
+            super::telegram_bot_api_admin::handle_promote_chat_member(state, &bot, params)
+        }
+        "setchatadministratorcustomtitle" => {
+            super::telegram_bot_api_admin::handle_set_chat_administrator_custom_title(
+                state, &bot, params,
+            )
+        }
+        "setchatpermissions" => {
+            super::telegram_bot_api_admin::handle_set_chat_permissions(state, &bot, params)
+        }
+        "leavechat" => super::telegram_bot_api_admin::handle_leave_chat(state, &bot, params),
+        "exportchatinvitelink" => {
+            super::telegram_bot_api_admin::handle_export_chat_invite_link(state, &bot, params)
+        }
+        "createchatinvitelink" => {
+            super::telegram_bot_api_admin::handle_create_chat_invite_link(state, &bot, params)
+        }
+        "revokechatinvitelink" => {
+            super::telegram_bot_api_admin::handle_revoke_chat_invite_link(state, &bot, params)
+        }
+        "approvechatjoinrequest" => {
+            super::telegram_bot_api_admin::handle_approve_chat_join_request(state, &bot, params)
+        }
+        "declinechatjoinrequest" => {
+            super::telegram_bot_api_admin::handle_decline_chat_join_request(state, &bot, params)
+        }
+        "createforumtopic" => {
+            super::telegram_bot_api_admin::handle_create_forum_topic(state, &bot, params)
+        }
+        "editforumtopic" => {
+            super::telegram_bot_api_admin::handle_edit_forum_topic(state, &bot, params)
+        }
+        "closeforumtopic" => {
+            super::telegram_bot_api_admin::handle_set_forum_topic_closed(state, &bot, params, true)
+        }
+        "reopenforumtopic" => {
+            super::telegram_bot_api_admin::handle_set_forum_topic_closed(state, &bot, params, false)
+        }
+        "deleteforumtopic" => {
+            super::telegram_bot_api_admin::handle_delete_forum_topic(state, &bot, params)
+        }
+        m if m.starts_with("community.") => {
+            crate::routes::community::bot_api::dispatch_community_bot_api(
+                state, &bot, m, method, params,
+            )
+            .await
+        }
+        _ => bot_err(
+            StatusCode::NOT_FOUND,
+            404,
+            &format!("Not Found: unknown method '{}'", method),
+        ),
     }
 }
 
@@ -1751,21 +2492,39 @@ async fn dispatch_bot_api_call(
 // Method Implementations
 // ============================================================================
 
-fn handle_get_me(bot: &BotRegistryRecord) -> Response { bot_ok(tg_bot_user_json(bot)) }
+fn handle_get_me(bot: &BotRegistryRecord) -> Response {
+    bot_ok(tg_bot_user_json(bot))
+}
 
 fn parse_allowed_updates_param(val: Option<&Value>) -> Option<HashSet<String>> {
     let v = val?;
     let arr: Vec<String> = match v {
-        Value::Array(a) => a.iter().filter_map(|x| x.as_str().map(|s| s.trim().to_string())).filter(|s| !s.is_empty())
+        Value::Array(a) => a
+            .iter()
+            .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+            .filter(|s| !s.is_empty())
             .collect(),
-        Value::String(s) => serde_json::from_str::<Vec<String>>(s).ok().unwrap_or_default().into_iter()
-            .map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect(),
+        Value::String(s) => serde_json::from_str::<Vec<String>>(s)
+            .ok()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|x| x.trim().to_string())
+            .filter(|x| !x.is_empty())
+            .collect(),
         _ => Vec::new(),
     };
-    if arr.is_empty() { None } else { Some(arr.into_iter().collect()) }
+    if arr.is_empty() {
+        None
+    } else {
+        Some(arr.into_iter().collect())
+    }
 }
 
-async fn handle_get_updates(state: &Arc<AppState>, bot: &BotRegistryRecord, params: &Map<String, Value>) -> Response {
+async fn handle_get_updates(
+    state: &Arc<AppState>,
+    bot: &BotRegistryRecord,
+    params: &Map<String, Value>,
+) -> Response {
     if !bot.webhook_url.trim().is_empty() {
         return bot_err(
             StatusCode::CONFLICT,
@@ -1793,17 +2552,23 @@ async fn handle_get_updates(state: &Arc<AppState>, bot: &BotRegistryRecord, para
             offset,
             limit,
             allowed_updates.as_ref(),
-        ) { Ok(r) => r, Err(e) => return bot_err(StatusCode::INTERNAL_SERVER_ERROR, 500, &e.to_string()), };
+        ) {
+            Ok(r) => r,
+            Err(e) => return bot_err(StatusCode::INTERNAL_SERVER_ERROR, 500, &e.to_string()),
+        };
 
         if !records.is_empty() || timeout_secs == 0 || tokio::time::Instant::now() >= deadline {
-            let updates: Vec<Value> = records.into_iter().map(|r| {
+            let updates: Vec<Value> = records
+                .into_iter()
+                .map(|r| {
                     let mut map = match serde_json::from_str::<Value>(&r.payload_json) {
                         Ok(Value::Object(m)) => m,
                         _ => Map::new(),
                     };
                     map.insert("update_id".to_string(), json!(r.update_id));
                     Value::Object(map)
-                }).collect();
+                })
+                .collect();
             return bot_ok(Value::Array(updates));
         }
 
@@ -1825,15 +2590,28 @@ async fn handle_get_updates(state: &Arc<AppState>, bot: &BotRegistryRecord, para
     }
 }
 
-async fn handle_set_webhook(state: &AppState, bot: &BotRegistryRecord, params: &Map<String, Value>) -> Response {
+async fn handle_set_webhook(
+    state: &AppState,
+    bot: &BotRegistryRecord,
+    params: &Map<String, Value>,
+) -> Response {
     let url = param_str(params, "url").unwrap_or("").trim();
     if !url.is_empty() {
-        if let Err(msg) = crate::security::ssrf::validate_outbound_url(url, state.config.ssrf_allow_private_nets)
-        .await
-        { return bot_err(StatusCode::BAD_REQUEST, 400, &format!("Bad Request: bad webhook: {msg}"),); }
+        if let Err(msg) =
+            crate::security::ssrf::validate_outbound_url(url, state.config.ssrf_allow_private_nets)
+                .await
+        {
+            return bot_err(
+                StatusCode::BAD_REQUEST,
+                400,
+                &format!("Bad Request: bad webhook: {msg}"),
+            );
+        }
     }
     let secret = param_str(params, "secret_token").unwrap_or("");
-    let max_connections = param_i64(params, "max_connections").unwrap_or(40).clamp(1, 100);
+    let max_connections = param_i64(params, "max_connections")
+        .unwrap_or(40)
+        .clamp(1, 100);
     let allowed_updates_json = match parse_allowed_updates_param(params.get("allowed_updates")) {
         Some(set) => {
             let mut v: Vec<String> = set.into_iter().collect();
@@ -1845,22 +2623,41 @@ async fn handle_set_webhook(state: &AppState, bot: &BotRegistryRecord, params: &
     if param_bool(params, "drop_pending_updates").unwrap_or(false) {
         let _ = state.db.clear_bot_api_updates(bot.bot_user_id);
     }
-    match state.db.update_bot_webhook_full(bot.bot_user_id, url, secret, &allowed_updates_json, max_connections) {
+    match state.db.update_bot_webhook_full(
+        bot.bot_user_id,
+        url,
+        secret,
+        &allowed_updates_json,
+        max_connections,
+    ) {
         Ok(_) => {
             // Wake any blocking getUpdates callers so they promptly observe the 409 conflict.
-            state.bot_event_hub.channel_for(bot.bot_user_id).notify.notify_waiters();
+            state
+                .bot_event_hub
+                .channel_for(bot.bot_user_id)
+                .notify
+                .notify_waiters();
             bot_ok(json!(true))
         }
         Err(e) => bot_err(StatusCode::BAD_REQUEST, 400, &e.to_string()),
     }
 }
 
-fn handle_delete_webhook(state: &AppState, bot: &BotRegistryRecord, params: &Map<String, Value>) -> Response {
+fn handle_delete_webhook(
+    state: &AppState,
+    bot: &BotRegistryRecord,
+    params: &Map<String, Value>,
+) -> Response {
     if param_bool(params, "drop_pending_updates").unwrap_or(false) {
         let _ = state.db.clear_bot_api_updates(bot.bot_user_id);
     }
-    match state.db.update_bot_webhook_full(bot.bot_user_id, "", "", "[]", 40)
-    { Ok(_) => bot_ok(json!(true)), Err(e) => bot_err(StatusCode::INTERNAL_SERVER_ERROR, 500, &e.to_string()), }
+    match state
+        .db
+        .update_bot_webhook_full(bot.bot_user_id, "", "", "[]", 40)
+    {
+        Ok(_) => bot_ok(json!(true)),
+        Err(e) => bot_err(StatusCode::INTERNAL_SERVER_ERROR, 500, &e.to_string()),
+    }
 }
 
 fn handle_get_webhook_info(state: &AppState, bot: &BotRegistryRecord) -> Response {
@@ -1869,20 +2666,38 @@ fn handle_get_webhook_info(state: &AppState, bot: &BotRegistryRecord) -> Respons
     info.insert("url".into(), json!(bot.webhook_url));
     info.insert("has_custom_certificate".into(), json!(false));
     info.insert("pending_update_count".into(), json!(pending));
-    info.insert("max_connections".into(), json!(bot.webhook_max_connections.clamp(1, 100)));
+    info.insert(
+        "max_connections".into(),
+        json!(bot.webhook_max_connections.clamp(1, 100)),
+    );
     if let Ok(allowed) = serde_json::from_str::<Vec<String>>(&bot.webhook_allowed_updates_json) {
-        if !allowed.is_empty() { info.insert("allowed_updates".into(), json!(allowed)); }
+        if !allowed.is_empty() {
+            info.insert("allowed_updates".into(), json!(allowed));
+        }
     }
     if !bot.webhook_last_error_message.trim().is_empty() {
         info.insert("last_error_date".into(), json!(bot.webhook_last_error_date));
-        info.insert("last_error_message".into(), json!(bot.webhook_last_error_message),);
+        info.insert(
+            "last_error_message".into(),
+            json!(bot.webhook_last_error_message),
+        );
     }
     bot_ok(Value::Object(info))
 }
 
-fn handle_send_message(state: &Arc<AppState>, bot: &BotRegistryRecord, params: &Map<String, Value>) -> Response {
+fn handle_send_message(
+    state: &Arc<AppState>,
+    bot: &BotRegistryRecord,
+    params: &Map<String, Value>,
+) -> Response {
     let text_raw = param_str(params, "text").unwrap_or("").trim();
-    if text_raw.is_empty() { return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: message text is empty",); }
+    if text_raw.is_empty() {
+        return bot_err(
+            StatusCode::BAD_REQUEST,
+            400,
+            "Bad Request: message text is empty",
+        );
+    }
 
     let (target_cid, response_chat_val) =
         match resolve_sendable_bot_target(state, bot, params.get("chat_id"), true) {
@@ -1891,14 +2706,21 @@ fn handle_send_message(state: &Arc<AppState>, bot: &BotRegistryRecord, params: &
         };
 
     let reply_to_id = param_i64(params, "reply_to_message_id").or_else(|| {
-        params.get("reply_parameters").and_then(|rp| rp.get("message_id")).and_then(|v| v.as_i64())
+        params
+            .get("reply_parameters")
+            .and_then(|rp| rp.get("message_id"))
+            .and_then(|v| v.as_i64())
     });
-    let topic_id = param_i64(params, "message_thread_id").filter(|&t| t > 0).map(TopicId);
+    let topic_id = param_i64(params, "message_thread_id")
+        .filter(|&t| t > 0)
+        .map(TopicId);
     let (kb_rows, reply_markup) = parse_reply_markup(params.get("reply_markup"));
     let entities = parse_message_entities_from_params(params, text_raw);
 
     let content = MessageContent::text_with_entities(text_raw, entities.clone());
-    if let Err(resp) = enforce_bot_group_send_acl(state, bot, target_cid, &content, topic_id) { return resp; }
+    if let Err(resp) = enforce_bot_group_send_acl(state, bot, target_cid, &content, topic_id) {
+        return resp;
+    }
     let mut msg = MessageItem::new(
         MsgId(0),
         target_cid,
@@ -1909,8 +2731,12 @@ fn handle_send_message(state: &Arc<AppState>, bot: &BotRegistryRecord, params: &
     msg.flags.is_out = false;
     msg.flags.is_silent = param_bool(params, "disable_notification").unwrap_or(false);
     msg.topic_id = topic_id;
-    if let Some(rid) = reply_to_id.filter(|&id| id > 0) { msg.reply_to = Some(ReplyHeader::new(MsgId(rid))); }
-    if !kb_rows.is_empty() { msg.inline_keyboard = Some(kb_rows.clone()); }
+    if let Some(rid) = reply_to_id.filter(|&id| id > 0) {
+        msg.reply_to = Some(ReplyHeader::new(MsgId(rid)));
+    }
+    if !kb_rows.is_empty() {
+        msg.inline_keyboard = Some(kb_rows.clone());
+    }
     msg.reply_markup = reply_markup.clone();
 
     let pts_update = match state.message_pipeline.process_incoming_message(msg) {
@@ -1918,22 +2744,31 @@ fn handle_send_message(state: &Arc<AppState>, bot: &BotRegistryRecord, params: &
         Err(e) => return bot_err(StatusCode::INTERNAL_SERVER_ERROR, 500, &e.to_string()),
     };
     let (saved_id, date_secs) = match &pts_update.event {
-        gpui_telegram_proto::sync::UpdateEvent::NewMessage(saved) => { (saved.id, saved.date.timestamp()) }
+        gpui_telegram_proto::sync::UpdateEvent::NewMessage(saved) => {
+            (saved.id, saved.date.timestamp())
+        }
         _ => (MsgId(0), chrono::Utc::now().timestamp()),
     };
     if saved_id.0 > 0 {
         if !kb_rows.is_empty() {
             if let Ok(kb_json) = serde_json::to_string(&kb_rows) {
-                let _ = state.db.save_message_extras(target_cid, saved_id, Some(&kb_json), None);
+                let _ = state
+                    .db
+                    .save_message_extras(target_cid, saved_id, Some(&kb_json), None);
             }
         }
         if let Some(ref rm) = reply_markup {
             if let Ok(rm_json) = serde_json::to_string(rm) {
-                let _ = state.db.save_message_reply_markup(target_cid, saved_id, Some(&rm_json), None);
+                let _ =
+                    state
+                        .db
+                        .save_message_reply_markup(target_cid, saved_id, Some(&rm_json), None);
             }
         }
     }
-    state.bot_event_hub.clear_bot_drafts(bot.bot_user_id, target_cid);
+    state
+        .bot_event_hub
+        .clear_bot_drafts(bot.bot_user_id, target_cid);
     broadcast_chat_pts(state, target_cid, pts_update);
 
     let msg_json = build_tg_message_json_from_content(
@@ -1943,24 +2778,40 @@ fn handle_send_message(state: &Arc<AppState>, bot: &BotRegistryRecord, params: &
         date_secs,
         &content,
         reply_markup.as_ref(),
-        if kb_rows.is_empty() { None } else { Some(&kb_rows) },
+        if kb_rows.is_empty() {
+            None
+        } else {
+            Some(&kb_rows)
+        },
         topic_id.map(|t| t.0),
         None,
     );
     bot_ok(msg_json)
 }
 
-fn parse_message_entities_from_params(params: &Map<String, Value>, text: &str) -> Vec<MessageEntity> {
+fn parse_message_entities_from_params(
+    params: &Map<String, Value>,
+    text: &str,
+) -> Vec<MessageEntity> {
     parse_entities_for_key(params, "entities", text)
 }
 
-pub(crate) fn parse_entities_for_key(params: &Map<String, Value>, key: &str, text: &str) -> Vec<MessageEntity> {
-    let Some(arr) = params.get(key).and_then(|v| v.as_array()) else { return Vec::new(); };
-    arr.iter().filter_map(|v| {
+pub(crate) fn parse_entities_for_key(
+    params: &Map<String, Value>,
+    key: &str,
+    text: &str,
+) -> Vec<MessageEntity> {
+    let Some(arr) = params.get(key).and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|v| {
             let raw_offset = v.get("offset").and_then(|o| o.as_i64())?;
             let raw_length = v.get("length").and_then(|l| l.as_i64())?;
-            let (offset, length) =
-                gpui_telegram_proto::message::validate_signed_utf16_range(text, raw_offset, raw_length).ok()?;
+            let (offset, length) = gpui_telegram_proto::message::validate_signed_utf16_range(
+                text, raw_offset, raw_length,
+            )
+            .ok()?;
             let kind = v.get("type").and_then(|t| t.as_str())?;
             let entity_type = match kind {
                 "bold" => MessageEntityType::Bold,
@@ -1974,14 +2825,22 @@ pub(crate) fn parse_entities_for_key(params: &Map<String, Value>, key: &str, tex
                 },
                 "url" => MessageEntityType::Url,
                 "text_link" => MessageEntityType::TextUrl {
-                    url: v.get("url").and_then(|u| u.as_str()).unwrap_or("").to_string(),
+                    url: v
+                        .get("url")
+                        .and_then(|u| u.as_str())
+                        .unwrap_or("")
+                        .to_string(),
                 },
                 "mention" => MessageEntityType::Mention,
                 "hashtag" => MessageEntityType::Hashtag,
                 "bot_command" => MessageEntityType::BotCommand,
                 "custom_emoji" => MessageEntityType::CustomEmoji {
-                    document_id: v.get("custom_emoji_id")
-                        .and_then(|c| { c.as_u64().or_else(|| c.as_str().and_then(|s| s.parse::<u64>().ok())) })
+                    document_id: v
+                        .get("custom_emoji_id")
+                        .and_then(|c| {
+                            c.as_u64()
+                                .or_else(|| c.as_str().and_then(|s| s.parse::<u64>().ok()))
+                        })
                         .unwrap_or(0),
                 },
                 "blockquote" => MessageEntityType::Blockquote { collapsed: false },
@@ -1989,8 +2848,10 @@ pub(crate) fn parse_entities_for_key(params: &Map<String, Value>, key: &str, tex
                 "text_mention" => MessageEntityType::MentionName {
                     user_id: v
                         .get("user")
-                        .and_then(|u| u.get("id")).and_then(|id| id.as_i64())
-                        .or_else(|| v.get("user_id").and_then(|id| id.as_i64())).unwrap_or(0),
+                        .and_then(|u| u.get("id"))
+                        .and_then(|id| id.as_i64())
+                        .or_else(|| v.get("user_id").and_then(|id| id.as_i64()))
+                        .unwrap_or(0),
                 },
                 "email" => MessageEntityType::Email,
                 "phone_number" => MessageEntityType::Phone,
@@ -1998,7 +2859,10 @@ pub(crate) fn parse_entities_for_key(params: &Map<String, Value>, key: &str, tex
                 "bank_card" => MessageEntityType::BankCard,
                 "date_time" => MessageEntityType::FormattedDate {
                     timestamp: v.get("unix_time").and_then(|t| t.as_i64()).unwrap_or(0),
-                    format: v.get("date_time_format").and_then(|f| f.as_str()).map(String::from),
+                    format: v
+                        .get("date_time_format")
+                        .and_then(|f| f.as_str())
+                        .map(String::from),
                 },
                 "diff_insert" => MessageEntityType::DiffInsert,
                 "diff_delete" => MessageEntityType::DiffDelete,
@@ -2006,14 +2870,29 @@ pub(crate) fn parse_entities_for_key(params: &Map<String, Value>, key: &str, tex
                 _ => return None,
             };
             Some(MessageEntity::new(offset, length, entity_type))
-        }).collect()
+        })
+        .collect()
 }
 
-fn handle_edit_message_text(state: &AppState, bot: &BotRegistryRecord, params: &Map<String, Value>) -> Response {
+fn handle_edit_message_text(
+    state: &AppState,
+    bot: &BotRegistryRecord,
+    params: &Map<String, Value>,
+) -> Response {
     let text_raw = param_str(params, "text").unwrap_or("").trim();
-    if text_raw.is_empty() { return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: message text is empty",); }
+    if text_raw.is_empty() {
+        return bot_err(
+            StatusCode::BAD_REQUEST,
+            400,
+            "Bad Request: message text is empty",
+        );
+    }
     let Some(msg_id_raw) = param_i64(params, "message_id").filter(|&id| id > 0) else {
-        return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: message_id is required");
+        return bot_err(
+            StatusCode::BAD_REQUEST,
+            400,
+            "Bad Request: message_id is required",
+        );
     };
 
     let target = match resolve_bot_target_chat(state, bot, params.get("chat_id")) {
@@ -2026,19 +2905,32 @@ fn handle_edit_message_text(state: &AppState, bot: &BotRegistryRecord, params: &
             existing_chat: Some(chat),
         } => (chat.chat_id, tg_private_chat_json(&user)),
         BotTargetChat::PrivateUser {
-            existing_chat: None,..
+            existing_chat: None,
+            ..
         } => {
-            return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: message to edit not found")
+            return bot_err(
+                StatusCode::BAD_REQUEST,
+                400,
+                "Bad Request: message to edit not found",
+            );
         }
         BotTargetChat::GroupChat { chat } => (chat.chat_id, tg_group_chat_json(&chat)),
     };
 
     let msg_id = MsgId(msg_id_raw);
     let Ok(Some(existing)) = state.db.get_message(cid, msg_id) else {
-        return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: message to edit not found");
+        return bot_err(
+            StatusCode::BAD_REQUEST,
+            400,
+            "Bad Request: message to edit not found",
+        );
     };
     if existing.sender_id.0 != bot.bot_user_id as u64 {
-        return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: message can't be edited");
+        return bot_err(
+            StatusCode::BAD_REQUEST,
+            400,
+            "Bad Request: message can't be edited",
+        );
     }
 
     let entities = parse_message_entities_from_params(params, text_raw);
@@ -2046,22 +2938,39 @@ fn handle_edit_message_text(state: &AppState, bot: &BotRegistryRecord, params: &
         cid,
         msg_id,
         MessageContent::text_with_entities(text_raw, entities.clone()),
-    ) { Ok(u) => u, Err(e) => return bot_err(StatusCode::BAD_REQUEST, 400, &e.to_string()), };
+    ) {
+        Ok(u) => u,
+        Err(e) => return bot_err(StatusCode::BAD_REQUEST, 400, &e.to_string()),
+    };
 
     let (kb_rows, rm_opt) = if params.contains_key("reply_markup") {
         let (rows, rm) = parse_reply_markup(params.get("reply_markup"));
         let json_str = serde_json::to_string(&rows).unwrap_or_else(|_| "[]".to_string());
         let rm_json = rm.as_ref().and_then(|r| serde_json::to_string(r).ok());
-        let _ = state.db.update_message_reply_markup(cid, msg_id, rm_json.as_deref(), Some(&json_str));
+        let _ =
+            state
+                .db
+                .update_message_reply_markup(cid, msg_id, rm_json.as_deref(), Some(&json_str));
         (if rows.is_empty() { None } else { Some(rows) }, rm)
     } else {
-        let kb = state.db.get_message_extras(cid, msg_id).ok().and_then(|(ikb, _, _)| ikb)
+        let kb = state
+            .db
+            .get_message_extras(cid, msg_id)
+            .ok()
+            .and_then(|(ikb, _, _)| ikb)
             .and_then(|s| serde_json::from_str::<Vec<Vec<InlineKeyboardButton>>>(&s).ok());
-        let rm = existing.reply_markup_json.as_deref().and_then(|s| serde_json::from_str::<ReplyMarkup>(s).ok());
+        let rm = existing
+            .reply_markup_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<ReplyMarkup>(s).ok());
         (kb, rm)
     };
-    if let gpui_telegram_proto::sync::UpdateEvent::EditMessage(ref mut edited_msg) = pts_update.event
-    { edited_msg.inline_keyboard = kb_rows.clone(); edited_msg.reply_markup = rm_opt.clone(); }
+    if let gpui_telegram_proto::sync::UpdateEvent::EditMessage(ref mut edited_msg) =
+        pts_update.event
+    {
+        edited_msg.inline_keyboard = kb_rows.clone();
+        edited_msg.reply_markup = rm_opt.clone();
+    }
     broadcast_chat_pts(state, cid, pts_update);
 
     let msg_json = build_tg_message_json_from_content(
@@ -2078,26 +2987,53 @@ fn handle_edit_message_text(state: &AppState, bot: &BotRegistryRecord, params: &
     bot_ok(msg_json)
 }
 
-fn handle_delete_message(state: &AppState, bot: &BotRegistryRecord, params: &Map<String, Value>) -> Response {
+fn handle_delete_message(
+    state: &AppState,
+    bot: &BotRegistryRecord,
+    params: &Map<String, Value>,
+) -> Response {
     let Some(msg_id_raw) = param_i64(params, "message_id").filter(|&id| id > 0) else {
-        return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: message_id is required");
+        return bot_err(
+            StatusCode::BAD_REQUEST,
+            400,
+            "Bad Request: message_id is required",
+        );
     };
     let target = match resolve_bot_target_chat(state, bot, params.get("chat_id")) {
         Ok(t) => t,
         Err(resp) => return resp,
     };
     let (cid, group_chat_opt) = match target {
-        BotTargetChat::PrivateUser { existing_chat: Some(c),.. } => (c.chat_id, None),
         BotTargetChat::PrivateUser {
-            existing_chat: None,..
+            existing_chat: Some(c),
+            ..
+        } => (c.chat_id, None),
+        BotTargetChat::PrivateUser {
+            existing_chat: None,
+            ..
         } => {
-            return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: message to delete not found")
+            return bot_err(
+                StatusCode::BAD_REQUEST,
+                400,
+                "Bad Request: message to delete not found",
+            );
         }
         BotTargetChat::GroupChat { chat } => (chat.chat_id, Some(chat)),
     };
     let msg_id = MsgId(msg_id_raw);
-    let Some(msg) = state.db.get_message(cid, msg_id).ok().flatten().filter(|m| m.deleted_at_ms.is_none())
-    else { return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: message to delete not found",); };
+    let Some(msg) = state
+        .db
+        .get_message(cid, msg_id)
+        .ok()
+        .flatten()
+        .filter(|m| m.deleted_at_ms.is_none())
+    else {
+        return bot_err(
+            StatusCode::BAD_REQUEST,
+            400,
+            "Bad Request: message to delete not found",
+        );
+    };
     let bot_uid = UserId(bot.bot_user_id as u64);
     if let Some(ref chat) = group_chat_opt {
         if msg.sender_id != bot_uid {
@@ -2115,17 +3051,25 @@ fn handle_delete_message(state: &AppState, bot: &BotRegistryRecord, params: &Map
                 false
             };
             if !has_delete_right {
-                return bot_err(StatusCode::FORBIDDEN, 403, "Forbidden: bot lacks delete_messages permission");
+                return bot_err(
+                    StatusCode::FORBIDDEN,
+                    403,
+                    "Forbidden: bot lacks delete_messages permission",
+                );
             }
         }
     }
     let before_json: Value = serde_json::from_str(&msg.content_json).unwrap_or(Value::Null);
     let prev_pins = state.db.list_pinned_messages(cid).unwrap_or_default();
     let removed_pinned = prev_pins.contains(&msg_id.0);
-    match state.message_pipeline.delete_messages(cid, vec![msg_id], true)
+    match state
+        .message_pipeline
+        .delete_messages(cid, vec![msg_id], true)
     {
         Ok(pts) => {
-            state.search_indexer.delete_chat_message_nonblocking(cid.0.to_string(), msg_id.0.to_string());
+            state
+                .search_indexer
+                .delete_chat_message_nonblocking(cid.0.to_string(), msg_id.0.to_string());
             state.search_indexer.commit_nonblocking();
             broadcast_chat_pts(state, cid, pts);
             crate::messaging::permissions::record_admin_log_event(
@@ -2164,8 +3108,14 @@ fn resolve_bot_pin_target_chat(
 ) -> std::result::Result<Option<ChatId>, Response> {
     let target = resolve_bot_target_chat(state, bot, chat_id_val)?;
     match target {
-        BotTargetChat::PrivateUser { user, existing_chat } => {
-            if state.db.is_user_blocked(user.user_id, UserId(bot.bot_user_id as u64)).unwrap_or(false)
+        BotTargetChat::PrivateUser {
+            user,
+            existing_chat,
+        } => {
+            if state
+                .db
+                .is_user_blocked(user.user_id, UserId(bot.bot_user_id as u64))
+                .unwrap_or(false)
             {
                 return Err(bot_err(
                     StatusCode::FORBIDDEN,
@@ -2215,40 +3165,88 @@ fn emit_bot_pinned_messages_changed(state: &AppState, cid: ChatId, ids: &[i64]) 
             chat_id: cid,
             pinned_ids: ids.iter().copied().map(MsgId).collect(),
         },
-    ) { broadcast_chat_pts(state, cid, pts_update); }
+    ) {
+        broadcast_chat_pts(state, cid, pts_update);
+    }
 }
 
-fn handle_pin_chat_message(state: &AppState, bot: &BotRegistryRecord, params: &Map<String, Value>) -> Response {
+fn handle_pin_chat_message(
+    state: &AppState,
+    bot: &BotRegistryRecord,
+    params: &Map<String, Value>,
+) -> Response {
     let Some(message_id) = param_i64(params, "message_id").filter(|&id| id > 0) else {
-        return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: message_id is required");
+        return bot_err(
+            StatusCode::BAD_REQUEST,
+            400,
+            "Bad Request: message_id is required",
+        );
     };
     let Some(cid) = (match resolve_bot_pin_target_chat(state, bot, params.get("chat_id"), true) {
         Ok(c) => c,
         Err(resp) => return resp,
     }) else {
-        return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: message to pin not found");
+        return bot_err(
+            StatusCode::BAD_REQUEST,
+            400,
+            "Bad Request: message to pin not found",
+        );
     };
-    if !state.db.get_message(cid, MsgId(message_id)).ok().flatten().is_some_and(|m| m.deleted_at_ms.is_none())
-    { return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: message to pin not found",); }
-    match state.db.pin_message(cid, MsgId(message_id), UserId(bot.bot_user_id as u64))
+    if !state
+        .db
+        .get_message(cid, MsgId(message_id))
+        .ok()
+        .flatten()
+        .is_some_and(|m| m.deleted_at_ms.is_none())
     {
-        Ok(ids) => { emit_bot_pinned_messages_changed(state, cid, &ids); bot_ok(json!(true)) }
+        return bot_err(
+            StatusCode::BAD_REQUEST,
+            400,
+            "Bad Request: message to pin not found",
+        );
+    }
+    match state
+        .db
+        .pin_message(cid, MsgId(message_id), UserId(bot.bot_user_id as u64))
+    {
+        Ok(ids) => {
+            emit_bot_pinned_messages_changed(state, cid, &ids);
+            bot_ok(json!(true))
+        }
         Err(e) => bot_err(StatusCode::INTERNAL_SERVER_ERROR, 500, &e.to_string()),
     }
 }
 
-fn handle_unpin_chat_message(state: &AppState, bot: &BotRegistryRecord, params: &Map<String, Value>) -> Response {
+fn handle_unpin_chat_message(
+    state: &AppState,
+    bot: &BotRegistryRecord,
+    params: &Map<String, Value>,
+) -> Response {
     let msg_id_opt = param_i64(params, "message_id").filter(|&id| id > 0);
-    let Some(cid) = (match resolve_bot_pin_target_chat(
-        state,
-        bot,
-        params.get("chat_id"),
-        msg_id_opt.is_some(),
-    ) { Ok(c) => c, Err(resp) => return resp, }) else { return bot_ok(json!(true)); };
+    let Some(cid) =
+        (match resolve_bot_pin_target_chat(state, bot, params.get("chat_id"), msg_id_opt.is_some())
+        {
+            Ok(c) => c,
+            Err(resp) => return resp,
+        })
+    else {
+        return bot_ok(json!(true));
+    };
 
     let target_mid = if let Some(mid) = msg_id_opt {
-        if state.db.get_message(cid, MsgId(mid)).ok().flatten().is_none()
-        { return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: message to unpin not found",); }
+        if state
+            .db
+            .get_message(cid, MsgId(mid))
+            .ok()
+            .flatten()
+            .is_none()
+        {
+            return bot_err(
+                StatusCode::BAD_REQUEST,
+                400,
+                "Bad Request: message to unpin not found",
+            );
+        }
         Some(MsgId(mid))
     } else {
         match state.db.list_pinned_messages(cid) {
@@ -2261,7 +3259,10 @@ fn handle_unpin_chat_message(state: &AppState, bot: &BotRegistryRecord, params: 
     };
 
     match state.db.unpin_message(cid, target_mid) {
-        Ok(ids) => { emit_bot_pinned_messages_changed(state, cid, &ids); bot_ok(json!(true)) }
+        Ok(ids) => {
+            emit_bot_pinned_messages_changed(state, cid, &ids);
+            bot_ok(json!(true))
+        }
         Err(e) => bot_err(StatusCode::INTERNAL_SERVER_ERROR, 500, &e.to_string()),
     }
 }
@@ -2278,16 +3279,32 @@ fn handle_unpin_all_chat_messages(
         return bot_ok(json!(true));
     };
     match state.db.unpin_message(cid, None) {
-        Ok(_) => { emit_bot_pinned_messages_changed(state, cid, &[]); bot_ok(json!(true)) }
+        Ok(_) => {
+            emit_bot_pinned_messages_changed(state, cid, &[]);
+            bot_ok(json!(true))
+        }
         Err(e) => bot_err(StatusCode::INTERNAL_SERVER_ERROR, 500, &e.to_string()),
     }
 }
 
-fn handle_answer_callback_query(state: &AppState, bot: &BotRegistryRecord, params: &Map<String, Value>) -> Response {
+fn handle_answer_callback_query(
+    state: &AppState,
+    bot: &BotRegistryRecord,
+    params: &Map<String, Value>,
+) -> Response {
     let qid = param_str(params, "callback_query_id").unwrap_or("").trim();
-    if qid.is_empty() { return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: callback_query_id is empty",); }
+    if qid.is_empty() {
+        return bot_err(
+            StatusCode::BAD_REQUEST,
+            400,
+            "Bad Request: callback_query_id is empty",
+        );
+    }
 
-    let pending = match state.bot_event_hub.resolve_callback_query(qid, bot.bot_user_id) {
+    let pending = match state
+        .bot_event_hub
+        .resolve_callback_query(qid, bot.bot_user_id)
+    {
         Ok(p) => p,
         Err(CallbackResolveError::NotFound) => {
             return bot_err(
@@ -2297,14 +3314,25 @@ fn handle_answer_callback_query(state: &AppState, bot: &BotRegistryRecord, param
             );
         }
         Err(CallbackResolveError::WrongBot) => {
-            return bot_err(StatusCode::FORBIDDEN, 403, "Forbidden: callback query belongs to another bot");
+            return bot_err(
+                StatusCode::FORBIDDEN,
+                403,
+                "Forbidden: callback query belongs to another bot",
+            );
         }
-        Err(CallbackResolveError::AlreadyAnswered) => { return bot_ok(json!(true)); }
+        Err(CallbackResolveError::AlreadyAnswered) => {
+            return bot_ok(json!(true));
+        }
     };
 
-    let text = param_str(params, "text").map(|s| s.chars().take(200).collect::<String>()).filter(|s| !s.is_empty());
+    let text = param_str(params, "text")
+        .map(|s| s.chars().take(200).collect::<String>())
+        .filter(|s| !s.is_empty());
     let show_alert = param_bool(params, "show_alert").unwrap_or(false);
-    let url = param_str(params, "url").map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+    let url = param_str(params, "url")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
     if let Some(ref u) = url {
         let lower = u.to_ascii_lowercase();
         if u.chars().any(char::is_control)
@@ -2312,7 +3340,13 @@ fn handle_answer_callback_query(state: &AppState, bot: &BotRegistryRecord, param
             || lower.starts_with("data:")
             || lower.starts_with("file:")
             || lower.starts_with("vbscript:")
-        { return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: unsupported callback url scheme",); }
+        {
+            return bot_err(
+                StatusCode::BAD_REQUEST,
+                400,
+                "Bad Request: unsupported callback url scheme",
+            );
+        }
     }
 
     state.gateway_hub.broadcast_to_user(
@@ -2331,46 +3365,89 @@ fn handle_answer_callback_query(state: &AppState, bot: &BotRegistryRecord, param
     bot_ok(json!(true))
 }
 
-fn handle_answer_inline_query(state: &AppState, bot: &BotRegistryRecord, parsed: &ParsedBotApiParams) -> Response {
+fn handle_answer_inline_query(
+    state: &AppState,
+    bot: &BotRegistryRecord,
+    parsed: &ParsedBotApiParams,
+) -> Response {
     let params = &parsed.params;
     let qid_opt = if let Some(raw) = parsed.raw_strings.get("inline_query_id") {
         let t = raw.trim();
-        if t.is_empty() { None } else { Some(t.to_string()) }
+        if t.is_empty() {
+            None
+        } else {
+            Some(t.to_string())
+        }
     } else {
         param_id_string(params, "inline_query_id")
     };
     let Some(qid) = qid_opt else {
-        return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: inline_query_id is empty");
+        return bot_err(
+            StatusCode::BAD_REQUEST,
+            400,
+            "Bad Request: inline_query_id is empty",
+        );
     };
 
     let results_arr = match params.get("results") {
         Some(Value::Array(arr)) => arr.clone(),
         Some(Value::String(s)) => match serde_json::from_str::<Value>(s) {
             Ok(Value::Array(arr)) => arr,
-            _ => { return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: results must be a JSON array",); }
+            _ => {
+                return bot_err(
+                    StatusCode::BAD_REQUEST,
+                    400,
+                    "Bad Request: results must be a JSON array",
+                );
+            }
         },
-        _ => { return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: results must be a JSON array",); }
+        _ => {
+            return bot_err(
+                StatusCode::BAD_REQUEST,
+                400,
+                "Bad Request: results must be a JSON array",
+            );
+        }
     };
 
     if results_arr.len() > 50 {
-        return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: RESULTS_TOO_MUCH (max 50 results)",);
+        return bot_err(
+            StatusCode::BAD_REQUEST,
+            400,
+            "Bad Request: RESULTS_TOO_MUCH (max 50 results)",
+        );
     }
 
     let mut seen_ids = HashSet::with_capacity(results_arr.len());
     for (idx, item) in results_arr.iter().enumerate() {
         let Some(obj) = item.as_object() else {
-            return bot_err(StatusCode::BAD_REQUEST, 400, &format!("Bad Request: results[{idx}] must be an object"),);
+            return bot_err(
+                StatusCode::BAD_REQUEST,
+                400,
+                &format!("Bad Request: results[{idx}] must be an object"),
+            );
         };
         let (raw_id_len, id_str) = match obj.get("id") {
             Some(Value::String(s)) => {
                 let t = s.trim();
-                if t.is_empty() { (s.len(), None) } else { (s.len(), Some(t.to_string())) }
+                if t.is_empty() {
+                    (s.len(), None)
+                } else {
+                    (s.len(), Some(t.to_string()))
+                }
             }
-            Some(Value::Number(n)) => { let s = n.to_string(); (s.len(), Some(s)) }
+            Some(Value::Number(n)) => {
+                let s = n.to_string();
+                (s.len(), Some(s))
+            }
             _ => (0, None),
         };
         let Some(rid) = id_str else {
-            return bot_err(StatusCode::BAD_REQUEST, 400, &format!("Bad Request: results[{idx}].id is required"),);
+            return bot_err(
+                StatusCode::BAD_REQUEST,
+                400,
+                &format!("Bad Request: results[{idx}].id is required"),
+            );
         };
         if raw_id_len > 64 {
             return bot_err(
@@ -2380,11 +3457,22 @@ fn handle_answer_inline_query(state: &AppState, bot: &BotRegistryRecord, parsed:
             );
         }
         if !seen_ids.insert(rid) {
-            return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: RESULT_ID_DUPLICATE");
+            return bot_err(
+                StatusCode::BAD_REQUEST,
+                400,
+                "Bad Request: RESULT_ID_DUPLICATE",
+            );
         }
-        let has_type = obj.get("type").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty());
+        let has_type = obj
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
         if !has_type {
-            return bot_err(StatusCode::BAD_REQUEST, 400, &format!("Bad Request: results[{idx}].type is required"),);
+            return bot_err(
+                StatusCode::BAD_REQUEST,
+                400,
+                &format!("Bad Request: results[{idx}].type is required"),
+            );
         }
     }
 
@@ -2400,7 +3488,9 @@ fn handle_answer_inline_query(state: &AppState, bot: &BotRegistryRecord, parsed:
             }
         }
     } else if let Some(v) = params.get("cache_time").filter(|v| !v.is_null()) {
-        let parsed_ct = v.as_i64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()));
+        let parsed_ct = v
+            .as_i64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()));
         match parsed_ct {
             Some(ct) if ct >= 0 => ct,
             _ => {
@@ -2417,20 +3507,42 @@ fn handle_answer_inline_query(state: &AppState, bot: &BotRegistryRecord, parsed:
 
     let is_personal = match parsed.strict_optional_bool("is_personal") {
         Ok(b) => b.unwrap_or(false),
-        Err(()) => { return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: is_personal must be a boolean",); }
+        Err(()) => {
+            return bot_err(
+                StatusCode::BAD_REQUEST,
+                400,
+                "Bad Request: is_personal must be a boolean",
+            );
+        }
     };
 
     let next_offset: Option<String> = if let Some(raw) = parsed.raw_strings.get("next_offset") {
         if raw.len() > 64 {
-            return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: next_offset must be a string up to 64 bytes");
+            return bot_err(
+                StatusCode::BAD_REQUEST,
+                400,
+                "Bad Request: next_offset must be a string up to 64 bytes",
+            );
         }
-        if raw.is_empty() { None } else { Some(raw.clone()) }
+        if raw.is_empty() {
+            None
+        } else {
+            Some(raw.clone())
+        }
     } else if let Some(v) = params.get("next_offset").filter(|v| !v.is_null()) {
         match v {
-            Value::String(s) if s.len() <= 64 => { if s.is_empty() { None } else { Some(s.clone()) } }
+            Value::String(s) if s.len() <= 64 => {
+                if s.is_empty() {
+                    None
+                } else {
+                    Some(s.clone())
+                }
+            }
             Value::Number(n) => {
                 let s = n.to_string();
-                if s.len() <= 64 { Some(s) } else {
+                if s.len() <= 64 {
+                    Some(s)
+                } else {
                     return bot_err(
                         StatusCode::BAD_REQUEST,
                         400,
@@ -2454,7 +3566,7 @@ fn handle_answer_inline_query(state: &AppState, bot: &BotRegistryRecord, parsed:
         if raw.trim().is_empty() {
             None
         } else {
-            Some(serde_json::from_str::<Value>(raw).unwrap_or_else(|_| Value::String(raw.clone())),)
+            Some(serde_json::from_str::<Value>(raw).unwrap_or_else(|_| Value::String(raw.clone())))
         }
     } else {
         params.get("button").filter(|v| !v.is_null()).cloned()
@@ -2463,21 +3575,35 @@ fn handle_answer_inline_query(state: &AppState, bot: &BotRegistryRecord, parsed:
     if let Some(btn_raw) = btn_opt {
         let btn_parsed = match &btn_raw {
             Value::Object(_) => Some(btn_raw),
-            Value::String(s) => serde_json::from_str::<Value>(s).ok().filter(Value::is_object),
+            Value::String(s) => serde_json::from_str::<Value>(s)
+                .ok()
+                .filter(Value::is_object),
             _ => None,
         };
-        let valid_btn = btn_parsed.as_ref().and_then(Value::as_object).and_then(|o| o.get("text"))
-            .and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty());
+        let valid_btn = btn_parsed
+            .as_ref()
+            .and_then(Value::as_object)
+            .and_then(|o| o.get("text"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
         if !valid_btn {
-            return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: button must be an object with non-empty text");
+            return bot_err(
+                StatusCode::BAD_REQUEST,
+                400,
+                "Bad Request: button must be an object with non-empty text",
+            );
         }
         validated_btn = btn_parsed;
     }
 
-    let switch_pm_text = param_str(params, "switch_pm_text").map(str::trim).filter(|s| !s.is_empty())
+    let switch_pm_text = param_str(params, "switch_pm_text")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(String::from);
     let switch_pm_parameter = param_str(params, "switch_pm_parameter")
-        .map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
 
     let payload = InlineQueryAnswerPayload {
         results: results_arr,
@@ -2489,7 +3615,9 @@ fn handle_answer_inline_query(state: &AppState, bot: &BotRegistryRecord, parsed:
         button: validated_btn,
     };
 
-    match state.bot_event_hub.resolve_inline_query(&qid, bot.bot_user_id, payload)
+    match state
+        .bot_event_hub
+        .resolve_inline_query(&qid, bot.bot_user_id, payload)
     {
         Ok(()) => bot_ok(json!(true)),
         Err(InlineResolveError::NotFound | InlineResolveError::WrongBot) => bot_err(
@@ -2509,8 +3637,11 @@ fn handle_recommend_content(state: &AppState, parsed: &ParsedBotApiParams) -> Re
         Ok(v) => v,
         Err(msg) => return bot_err(StatusCode::BAD_REQUEST, 400, &msg),
     };
-    let query_opt = raw_query.filter(|s| !s.trim().is_empty()).or_else(|| raw_q.filter(|s| !s.trim().is_empty()))
-        .or(raw_query).or(raw_q);
+    let query_opt = raw_query
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| raw_q.filter(|s| !s.trim().is_empty()))
+        .or(raw_query)
+        .or(raw_q);
 
     let genre_opt = match parsed.strict_optional_str("genre") {
         Ok(v) => v.map(str::trim).filter(|s| !s.is_empty()),
@@ -2519,7 +3650,9 @@ fn handle_recommend_content(state: &AppState, parsed: &ParsedBotApiParams) -> Re
 
     let kind_raw = match parsed.strict_optional_str("kind") {
         Ok(v) => v.map(str::trim),
-        Err(_) => { return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: invalid kind",); }
+        Err(_) => {
+            return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: invalid kind");
+        }
     };
     let kind_opt = match kind_raw {
         None | Some("") => None,
@@ -2527,7 +3660,13 @@ fn handle_recommend_content(state: &AppState, parsed: &ParsedBotApiParams) -> Re
         Some(raw) if raw.eq_ignore_ascii_case("apps") => Some(CreationKind::App),
         Some(raw) => match CreationKind::parse(raw) {
             Some(k) => Some(k),
-            None => { return bot_err(StatusCode::BAD_REQUEST, 400, &format!("Bad Request: invalid kind '{raw}'"),); }
+            None => {
+                return bot_err(
+                    StatusCode::BAD_REQUEST,
+                    400,
+                    &format!("Bad Request: invalid kind '{raw}'"),
+                );
+            }
         },
     };
 
@@ -2549,7 +3688,9 @@ fn handle_recommend_content(state: &AppState, parsed: &ParsedBotApiParams) -> Re
             }
         }
     } else if let Some(raw_lim) = parsed.params.get("limit").filter(|v| !v.is_null()) {
-        let parsed_lim = raw_lim.as_i64().or_else(|| raw_lim.as_str().and_then(|s| s.trim().parse::<i64>().ok()));
+        let parsed_lim = raw_lim
+            .as_i64()
+            .or_else(|| raw_lim.as_str().and_then(|s| s.trim().parse::<i64>().ok()));
         match parsed_lim {
             Some(n) if n <= 0 => 0usize,
             Some(n) => (n as usize).min(50),
@@ -2565,7 +3706,9 @@ fn handle_recommend_content(state: &AppState, parsed: &ParsedBotApiParams) -> Re
         10usize
     };
 
-    if limit == 0 { return bot_ok(json!([])); }
+    if limit == 0 {
+        return bot_ok(json!([]));
+    }
 
     // Layer 4 Zero-Leak Guarantee: query EXCLUSIVELY PublicCatalogSearchService.
     let catalog = PublicCatalogSearchService::new(Arc::clone(&state.db));
@@ -2577,18 +3720,40 @@ fn handle_recommend_content(state: &AppState, parsed: &ParsedBotApiParams) -> Re
             }
             bot_ok(serde_json::to_value(&resp.items).unwrap_or_else(|_| json!([])))
         }
-        Err(_) => bot_err(StatusCode::INTERNAL_SERVER_ERROR, 500, "Internal server error"),
+        Err(_) => bot_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            500,
+            "Internal server error",
+        ),
     }
 }
 
-fn handle_answer_web_app_query(state: &AppState, bot: &BotRegistryRecord, params: &Map<String, Value>) -> Response {
+fn handle_answer_web_app_query(
+    state: &AppState,
+    bot: &BotRegistryRecord,
+    params: &Map<String, Value>,
+) -> Response {
     let qid = param_str(params, "web_app_query_id").unwrap_or("").trim();
-    if qid.is_empty() { return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: web_app_query_id is empty",); }
+    if qid.is_empty() {
+        return bot_err(
+            StatusCode::BAD_REQUEST,
+            400,
+            "Bad Request: web_app_query_id is empty",
+        );
+    }
     let Some(sess) = state.db.get_mini_app_session(qid).ok().flatten() else {
-        return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: QUERY_ID_INVALID");
+        return bot_err(
+            StatusCode::BAD_REQUEST,
+            400,
+            "Bad Request: QUERY_ID_INVALID",
+        );
     };
     if sess.bot_user_id != bot.bot_user_id {
-        return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: QUERY_ID_INVALID");
+        return bot_err(
+            StatusCode::BAD_REQUEST,
+            400,
+            "Bad Request: QUERY_ID_INVALID",
+        );
     }
 
     let result_obj = match params.get("result") {
@@ -2597,14 +3762,27 @@ fn handle_answer_web_app_query(state: &AppState, bot: &BotRegistryRecord, params
         _ => None,
     };
     let Some(res_val) = result_obj else {
-        return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: result must be a JSON InlineQueryResult object");
+        return bot_err(
+            StatusCode::BAD_REQUEST,
+            400,
+            "Bad Request: result must be a JSON InlineQueryResult object",
+        );
     };
 
-    let msg_text = res_val.get("input_message_content").and_then(|imc| imc.get("message_text"))
-        .and_then(|v| v.as_str()).or_else(|| res_val.get("description").and_then(|v| v.as_str()))
-        .or_else(|| res_val.get("title").and_then(|v| v.as_str())).unwrap_or("").trim();
+    let msg_text = res_val
+        .get("input_message_content")
+        .and_then(|imc| imc.get("message_text"))
+        .and_then(|v| v.as_str())
+        .or_else(|| res_val.get("description").and_then(|v| v.as_str()))
+        .or_else(|| res_val.get("title").and_then(|v| v.as_str()))
+        .unwrap_or("")
+        .trim();
     if msg_text.is_empty() {
-        return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: result message_text cannot be empty");
+        return bot_err(
+            StatusCode::BAD_REQUEST,
+            400,
+            "Bad Request: result message_text cannot be empty",
+        );
     }
 
     let kb_rows = parse_inline_keyboard_markup(res_val.get("reply_markup"));
@@ -2614,10 +3792,17 @@ fn handle_answer_web_app_query(state: &AppState, bot: &BotRegistryRecord, params
         match state.db.ensure_companion_bot_chat_record(
             UserId(sess.user_id as u64),
             UserId(bot.bot_user_id as u64),
-        ) { Ok((cid, _)) => cid, Err(e) => return bot_err(StatusCode::INTERNAL_SERVER_ERROR, 500, &e.to_string()), }
+        ) {
+            Ok((cid, _)) => cid,
+            Err(e) => return bot_err(StatusCode::INTERNAL_SERVER_ERROR, 500, &e.to_string()),
+        }
     };
-    state.gateway_hub.subscribe_chat(target_cid.0, UserId(sess.user_id as u64));
-    state.gateway_hub.subscribe_chat(target_cid.0, UserId(bot.bot_user_id as u64));
+    state
+        .gateway_hub
+        .subscribe_chat(target_cid.0, UserId(sess.user_id as u64));
+    state
+        .gateway_hub
+        .subscribe_chat(target_cid.0, UserId(bot.bot_user_id as u64));
 
     let mut msg = MessageItem::new(
         MsgId(0),
@@ -2627,7 +3812,9 @@ fn handle_answer_web_app_query(state: &AppState, bot: &BotRegistryRecord, params
         MessageContent::plain_text(msg_text),
     );
     msg.flags.is_out = false;
-    if !kb_rows.is_empty() { msg.inline_keyboard = Some(kb_rows.clone()); }
+    if !kb_rows.is_empty() {
+        msg.inline_keyboard = Some(kb_rows.clone());
+    }
     let pts_update = match state.message_pipeline.process_incoming_message(msg) {
         Ok(u) => u,
         Err(e) => return bot_err(StatusCode::INTERNAL_SERVER_ERROR, 500, &e.to_string()),
@@ -2638,22 +3825,34 @@ fn handle_answer_web_app_query(state: &AppState, bot: &BotRegistryRecord, params
     };
     if !kb_rows.is_empty() && saved_id.0 > 0 {
         if let Ok(kb_json) = serde_json::to_string(&kb_rows) {
-            let _ = state.db.save_message_extras(target_cid, saved_id, Some(&kb_json), None);
+            let _ = state
+                .db
+                .save_message_extras(target_cid, saved_id, Some(&kb_json), None);
         }
     }
     broadcast_chat_pts(state, target_cid, pts_update);
 
-    bot_ok(json!({ "inline_message_id": format!("webapp:{}:{}:{}", target_cid.0, saved_id.0, qid) }))
+    bot_ok(
+        json!({ "inline_message_id": format!("webapp:{}:{}:{}", target_cid.0, saved_id.0, qid) }),
+    )
 }
 
-fn handle_set_my_commands(state: &AppState, bot: &BotRegistryRecord, params: &Map<String, Value>) -> Response {
+fn handle_set_my_commands(
+    state: &AppState,
+    bot: &BotRegistryRecord,
+    params: &Map<String, Value>,
+) -> Response {
     let raw_cmds = match params.get("commands") {
         Some(Value::String(s)) => serde_json::from_str::<Value>(s).ok(),
         Some(v) => Some(v.clone()),
         None => None,
     };
     let Some(Value::Array(arr)) = raw_cmds else {
-        return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: commands must be a JSON array");
+        return bot_err(
+            StatusCode::BAD_REQUEST,
+            400,
+            "Bad Request: commands must be a JSON array",
+        );
     };
     let mut specs = Vec::with_capacity(arr.len());
     for item in arr {
@@ -2669,11 +3868,23 @@ fn handle_set_my_commands(state: &AppState, bot: &BotRegistryRecord, params: &Ma
             Ok(c) => c,
             Err(e) => return bot_err(StatusCode::BAD_REQUEST, 400, &format!("Bad Request: {e}")),
         };
-        let description = item.get("description").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        let description = item
+            .get("description")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
         if description.is_empty() {
-            return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: command description cannot be empty");
+            return bot_err(
+                StatusCode::BAD_REQUEST,
+                400,
+                "Bad Request: command description cannot be empty",
+            );
         }
-        specs.push(BotCommandSpec { command: clean_cmd, description, });
+        specs.push(BotCommandSpec {
+            command: clean_cmd,
+            description,
+        });
     }
     let json_str = serde_json::to_string(&specs).unwrap_or_else(|_| "[]".into());
     match state.db.update_bot_commands(bot.bot_user_id, &json_str) {
@@ -2694,7 +3905,11 @@ fn handle_delete_my_commands(state: &AppState, bot: &BotRegistryRecord) -> Respo
     }
 }
 
-fn handle_set_chat_menu_button(state: &AppState, bot: &BotRegistryRecord, params: &Map<String, Value>) -> Response {
+fn handle_set_chat_menu_button(
+    state: &AppState,
+    bot: &BotRegistryRecord,
+    params: &Map<String, Value>,
+) -> Response {
     let mb_val = match params.get("menu_button") {
         Some(Value::String(s)) => serde_json::from_str::<Value>(s).ok(),
         Some(v) if v.is_object() => Some(v.clone()),
@@ -2702,19 +3917,46 @@ fn handle_set_chat_menu_button(state: &AppState, bot: &BotRegistryRecord, params
     };
     let Some(mb) = mb_val else {
         // When menu_button is omitted in Telegram Bot API, reset to default
-        return match state.db.update_bot_menu_button_typed(bot.bot_user_id, "default", "", "")
-        { Ok(_) => bot_ok(json!(true)), Err(e) => bot_err(StatusCode::INTERNAL_SERVER_ERROR, 500, &e.to_string()), };
+        return match state
+            .db
+            .update_bot_menu_button_typed(bot.bot_user_id, "default", "", "")
+        {
+            Ok(_) => bot_ok(json!(true)),
+            Err(e) => bot_err(StatusCode::INTERNAL_SERVER_ERROR, 500, &e.to_string()),
+        };
     };
 
-    let mb_type = mb.get("type").and_then(|v| v.as_str()).unwrap_or("default").trim().to_ascii_lowercase();
+    let mb_type = mb
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("default")
+        .trim()
+        .to_ascii_lowercase();
     match mb_type.as_str() {
-        "default" => match state.db.update_bot_menu_button_typed(bot.bot_user_id, "default", "", "")
-        { Ok(_) => bot_ok(json!(true)), Err(e) => bot_err(StatusCode::INTERNAL_SERVER_ERROR, 500, &e.to_string()), },
-        "commands" => match state.db.update_bot_menu_button_typed(bot.bot_user_id, "commands", "", "")
-        { Ok(_) => bot_ok(json!(true)), Err(e) => bot_err(StatusCode::INTERNAL_SERVER_ERROR, 500, &e.to_string()), },
+        "default" => match state
+            .db
+            .update_bot_menu_button_typed(bot.bot_user_id, "default", "", "")
+        {
+            Ok(_) => bot_ok(json!(true)),
+            Err(e) => bot_err(StatusCode::INTERNAL_SERVER_ERROR, 500, &e.to_string()),
+        },
+        "commands" => {
+            match state
+                .db
+                .update_bot_menu_button_typed(bot.bot_user_id, "commands", "", "")
+            {
+                Ok(_) => bot_ok(json!(true)),
+                Err(e) => bot_err(StatusCode::INTERNAL_SERVER_ERROR, 500, &e.to_string()),
+            }
+        }
         "web_app" => {
             let text = mb.get("text").and_then(|v| v.as_str()).unwrap_or("").trim();
-            let url = mb.get("web_app").and_then(|w| w.get("url")).and_then(|v| v.as_str()).unwrap_or("").trim();
+            let url = mb
+                .get("web_app")
+                .and_then(|w| w.get("url"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
             if text.is_empty() || url.is_empty() {
                 return bot_err(
                     StatusCode::BAD_REQUEST,
@@ -2729,23 +3971,39 @@ fn handle_set_chat_menu_button(state: &AppState, bot: &BotRegistryRecord, params
                 && !lower_url.starts_with("file:")
                 && !lower_url.starts_with("vbscript:")
                 && ((url.starts_with('/') && !url.starts_with("//"))
-                    || url::Url::parse(url).ok().is_some_and(|u| matches!(u.scheme(), "http" | "https")));
+                    || url::Url::parse(url)
+                        .ok()
+                        .is_some_and(|u| matches!(u.scheme(), "http" | "https")));
             if !is_safe_url {
-                return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: unsafe web_app menu button url scheme");
+                return bot_err(
+                    StatusCode::BAD_REQUEST,
+                    400,
+                    "Bad Request: unsafe web_app menu button url scheme",
+                );
             }
-            match state.db.update_bot_menu_button_typed(bot.bot_user_id, "web_app", text, url)
+            match state
+                .db
+                .update_bot_menu_button_typed(bot.bot_user_id, "web_app", text, url)
             {
                 Ok(_) => bot_ok(json!(true)),
                 Err(e) => bot_err(StatusCode::INTERNAL_SERVER_ERROR, 500, &e.to_string()),
             }
         }
-        _ => bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: invalid menu_button type"),
+        _ => bot_err(
+            StatusCode::BAD_REQUEST,
+            400,
+            "Bad Request: invalid menu_button type",
+        ),
     }
 }
 
 fn handle_get_chat_menu_button(bot: &BotRegistryRecord) -> Response {
     let mb_type = if bot.menu_button_type.trim().is_empty() {
-        if !bot.menu_button_url.trim().is_empty() { "web_app" } else { "default" }
+        if !bot.menu_button_url.trim().is_empty() {
+            "web_app"
+        } else {
+            "default"
+        }
     } else {
         bot.menu_button_type.trim()
     };
@@ -2760,25 +4018,51 @@ fn handle_get_chat_menu_button(bot: &BotRegistryRecord) -> Response {
     }
 }
 
-fn handle_set_my_description(state: &AppState, bot: &BotRegistryRecord, params: &Map<String, Value>) -> Response {
+fn handle_set_my_description(
+    state: &AppState,
+    bot: &BotRegistryRecord,
+    params: &Map<String, Value>,
+) -> Response {
     let desc = param_str(params, "description").unwrap_or("").trim();
-    let lang = param_str(params, "language_code").unwrap_or("").trim().to_ascii_lowercase();
+    let lang = param_str(params, "language_code")
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
     if !lang.is_empty() {
-        return match state.db.upsert_bot_localized_info(bot.bot_user_id, &lang, None, Some(desc), None)
-        { Ok(_) => bot_ok(json!(true)), Err(e) => bot_err(StatusCode::BAD_REQUEST, 400, &e.to_string()), };
+        return match state.db.upsert_bot_localized_info(
+            bot.bot_user_id,
+            &lang,
+            None,
+            Some(desc),
+            None,
+        ) {
+            Ok(_) => bot_ok(json!(true)),
+            Err(e) => bot_err(StatusCode::BAD_REQUEST, 400, &e.to_string()),
+        };
     }
-    let _ = state.db.upsert_bot_localized_info(bot.bot_user_id, "", None, Some(desc), None);
+    let _ = state
+        .db
+        .upsert_bot_localized_info(bot.bot_user_id, "", None, Some(desc), None);
     match state.db.update_bot_description(bot.bot_user_id, desc) {
         Ok(_) => bot_ok(json!(true)),
         Err(e) => bot_err(StatusCode::BAD_REQUEST, 400, &e.to_string()),
     }
 }
 
-fn handle_get_my_description(state: &AppState, bot: &BotRegistryRecord, params: &Map<String, Value>) -> Response {
-    let lang = param_str(params, "language_code").unwrap_or("").trim().to_ascii_lowercase();
+fn handle_get_my_description(
+    state: &AppState,
+    bot: &BotRegistryRecord,
+    params: &Map<String, Value>,
+) -> Response {
+    let lang = param_str(params, "language_code")
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
     if !lang.is_empty() {
         if let Ok(Some(loc)) = state.db.get_bot_localized_info(bot.bot_user_id, &lang) {
-            if let Some(d) = loc.description { return bot_ok(json!({ "description": d })); }
+            if let Some(d) = loc.description {
+                return bot_ok(json!({ "description": d }));
+            }
         }
     }
     bot_ok(json!({ "description": bot.description }))
@@ -2790,12 +4074,25 @@ fn handle_set_my_short_description(
     params: &Map<String, Value>,
 ) -> Response {
     let short = param_str(params, "short_description").unwrap_or("").trim();
-    let lang = param_str(params, "language_code").unwrap_or("").trim().to_ascii_lowercase();
+    let lang = param_str(params, "language_code")
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
     if !lang.is_empty() {
-        return match state.db.upsert_bot_localized_info(bot.bot_user_id, &lang, None, None, Some(short))
-        { Ok(_) => bot_ok(json!(true)), Err(e) => bot_err(StatusCode::BAD_REQUEST, 400, &e.to_string()), };
+        return match state.db.upsert_bot_localized_info(
+            bot.bot_user_id,
+            &lang,
+            None,
+            None,
+            Some(short),
+        ) {
+            Ok(_) => bot_ok(json!(true)),
+            Err(e) => bot_err(StatusCode::BAD_REQUEST, 400, &e.to_string()),
+        };
     }
-    let _ = state.db.upsert_bot_localized_info(bot.bot_user_id, "", None, None, Some(short));
+    let _ = state
+        .db
+        .upsert_bot_localized_info(bot.bot_user_id, "", None, None, Some(short));
     match state.db.update_bot_about(bot.bot_user_id, short) {
         Ok(_) => bot_ok(json!(true)),
         Err(e) => bot_err(StatusCode::BAD_REQUEST, 400, &e.to_string()),
@@ -2807,42 +4104,86 @@ fn handle_get_my_short_description(
     bot: &BotRegistryRecord,
     params: &Map<String, Value>,
 ) -> Response {
-    let lang = param_str(params, "language_code").unwrap_or("").trim().to_ascii_lowercase();
+    let lang = param_str(params, "language_code")
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
     if !lang.is_empty() {
         if let Ok(Some(loc)) = state.db.get_bot_localized_info(bot.bot_user_id, &lang) {
-            if let Some(sd) = loc.short_description { return bot_ok(json!({ "short_description": sd })); }
+            if let Some(sd) = loc.short_description {
+                return bot_ok(json!({ "short_description": sd }));
+            }
         }
     }
     bot_ok(json!({ "short_description": bot.about }))
 }
 
-fn handle_set_my_name(state: &AppState, bot: &BotRegistryRecord, params: &Map<String, Value>) -> Response {
+fn handle_set_my_name(
+    state: &AppState,
+    bot: &BotRegistryRecord,
+    params: &Map<String, Value>,
+) -> Response {
     let name = param_str(params, "name").unwrap_or("").trim();
-    if name.is_empty() { return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: name cannot be empty",); }
-    let lang = param_str(params, "language_code").unwrap_or("").trim().to_ascii_lowercase();
-    if !lang.is_empty() {
-        return match state.db.upsert_bot_localized_info(bot.bot_user_id, &lang, Some(name), None, None)
-        { Ok(_) => bot_ok(json!(true)), Err(e) => bot_err(StatusCode::BAD_REQUEST, 400, &e.to_string()), };
+    if name.is_empty() {
+        return bot_err(
+            StatusCode::BAD_REQUEST,
+            400,
+            "Bad Request: name cannot be empty",
+        );
     }
-    let _ = state.db.upsert_bot_localized_info(bot.bot_user_id, "", Some(name), None, None);
+    let lang = param_str(params, "language_code")
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if !lang.is_empty() {
+        return match state.db.upsert_bot_localized_info(
+            bot.bot_user_id,
+            &lang,
+            Some(name),
+            None,
+            None,
+        ) {
+            Ok(_) => bot_ok(json!(true)),
+            Err(e) => bot_err(StatusCode::BAD_REQUEST, 400, &e.to_string()),
+        };
+    }
+    let _ = state
+        .db
+        .upsert_bot_localized_info(bot.bot_user_id, "", Some(name), None, None);
     match state.db.update_bot_name(bot.bot_user_id, name) {
         Ok(_) => bot_ok(json!(true)),
         Err(e) => bot_err(StatusCode::BAD_REQUEST, 400, &e.to_string()),
     }
 }
 
-fn handle_get_my_name(state: &AppState, bot: &BotRegistryRecord, params: &Map<String, Value>) -> Response {
-    let lang = param_str(params, "language_code").unwrap_or("").trim().to_ascii_lowercase();
+fn handle_get_my_name(
+    state: &AppState,
+    bot: &BotRegistryRecord,
+    params: &Map<String, Value>,
+) -> Response {
+    let lang = param_str(params, "language_code")
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
     if !lang.is_empty() {
         if let Ok(Some(loc)) = state.db.get_bot_localized_info(bot.bot_user_id, &lang) {
-            if let Some(n) = loc.name { return bot_ok(json!({ "name": n })); }
+            if let Some(n) = loc.name {
+                return bot_ok(json!({ "name": n }));
+            }
         }
     }
     bot_ok(json!({ "name": bot.display_name }))
 }
 
-fn handle_set_my_privacy_policy(state: &AppState, bot: &BotRegistryRecord, params: &Map<String, Value>) -> Response {
-    let url = param_str(params, "privacy_policy_url").or_else(|| param_str(params, "url")).unwrap_or("").trim();
+fn handle_set_my_privacy_policy(
+    state: &AppState,
+    bot: &BotRegistryRecord,
+    params: &Map<String, Value>,
+) -> Response {
+    let url = param_str(params, "privacy_policy_url")
+        .or_else(|| param_str(params, "url"))
+        .unwrap_or("")
+        .trim();
     match state.db.update_bot_privacy_policy(bot.bot_user_id, url) {
         Ok(_) => bot_ok(json!(true)),
         Err(e) => bot_err(StatusCode::BAD_REQUEST, 400, &e.to_string()),
@@ -2853,11 +4194,19 @@ fn handle_get_my_privacy_policy(bot: &BotRegistryRecord) -> Response {
     bot_ok(json!({ "privacy_policy_url": bot.privacy_policy_url }))
 }
 
-fn handle_publish_mini_app(state: &AppState, bot: &BotRegistryRecord, params: &Map<String, Value>) -> Response {
+fn handle_publish_mini_app(
+    state: &AppState,
+    bot: &BotRegistryRecord,
+    params: &Map<String, Value>,
+) -> Response {
     let short_name = param_str(params, "short_name").unwrap_or("").trim();
     let title = param_str(params, "title").unwrap_or("").trim();
     if short_name.len() < 3 || title.is_empty() {
-        return bot_err(StatusCode::BAD_REQUEST, 400, "Bad Request: short_name (>=3 chars) and title are required",);
+        return bot_err(
+            StatusCode::BAD_REQUEST,
+            400,
+            "Bad Request: short_name (>=3 chars) and title are required",
+        );
     }
     let description = param_str(params, "description").unwrap_or("").trim();
     let category = param_str(params, "category").unwrap_or("developer").trim();
@@ -2867,11 +4216,15 @@ fn handle_publish_mini_app(state: &AppState, bot: &BotRegistryRecord, params: &M
     let is_main_app = param_bool(params, "is_main_app");
     let header_color = super::bots_miniapps::sanitize_css_color(
         param_str(params, "header_color").unwrap_or("").trim(),
-    ).unwrap_or_default();
+    )
+    .unwrap_or_default();
     let background_color = super::bots_miniapps::sanitize_css_color(
         param_str(params, "background_color").unwrap_or("").trim(),
-    ).unwrap_or_default();
-    let ui_schema_json = params.get("ui_schema").map(|v| serde_json::to_string(v).unwrap_or_else(|_| "{}".into()))
+    )
+    .unwrap_or_default();
+    let ui_schema_json = params
+        .get("ui_schema")
+        .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "{}".into()))
         .unwrap_or_else(|| "{}".to_string());
 
     let app = match state.db.create_or_upsert_mini_app_with_options(
@@ -2882,7 +4235,11 @@ fn handle_publish_mini_app(state: &AppState, bot: &BotRegistryRecord, params: &M
         description,
         category,
         icon_emoji,
-        if raw_web_url.is_empty() { None } else { Some(raw_web_url) },
+        if raw_web_url.is_empty() {
+            None
+        } else {
+            Some(raw_web_url)
+        },
         &ui_schema_json,
         true,
         param_bool(params, "is_attach_enabled").unwrap_or(false) || bot.allow_attach_menu,
@@ -2891,13 +4248,20 @@ fn handle_publish_mini_app(state: &AppState, bot: &BotRegistryRecord, params: &M
         &background_color,
         is_main_app,
         false,
-    ) { Ok(a) => a, Err(e) => return bot_err(StatusCode::BAD_REQUEST, 400, &e.to_string()), };
+    ) {
+        Ok(a) => a,
+        Err(e) => return bot_err(StatusCode::BAD_REQUEST, 400, &e.to_string()),
+    };
 
     if let Some(html) = html_bundle.filter(|h| !h.trim().is_empty()) {
         if let Err(e) = state.db.upsert_mini_app_hosted_bundle(&app.app_id, html) {
             return bot_err(StatusCode::INTERNAL_SERVER_ERROR, 500, &e.to_string());
         }
-    } else if crate::routes::bots_miniapps::is_external_miniapp_url(raw_web_url, &bot.username, &app.short_name) {
+    } else if crate::routes::bots_miniapps::is_external_miniapp_url(
+        raw_web_url,
+        &bot.username,
+        &app.short_name,
+    ) {
         let _ = state.db.delete_mini_app_hosted_bundle(&app.app_id);
     }
 
@@ -2912,7 +4276,14 @@ fn handle_publish_mini_app(state: &AppState, bot: &BotRegistryRecord, params: &M
 
 /// GET /js/telegram-web-app.js
 pub async fn serve_telegram_web_app_js() -> Response {
-    (StatusCode::OK, [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")], TELEGRAM_WEB_APP_JS)
+    (
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
+        TELEGRAM_WEB_APP_JS,
+    )
         .into_response()
 }
 

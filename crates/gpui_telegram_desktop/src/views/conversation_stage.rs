@@ -24,50 +24,54 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const STAGE_TOAST_BANNER_DURATION_MS: u64 = 2_000;
 
-use gpui::*;
 use gpui::prelude::FluentBuilder;
+use gpui::*;
 
 use crate::components::avatar::ChannelAgentBrief;
 use crate::components::tool_permission_dock::{
-    render_tool_permission_dock_inline, PendingToolApproval, ToolApprovalDecision,
-    ToolPermissionDock,
+    PendingToolApproval, ToolApprovalDecision, ToolPermissionDock,
+    render_tool_permission_dock_inline,
 };
-use crate::theme::{
-    solid_bubble_takes_dark_text, solid_bubble_text_rgb, TdesktopThemePalette,
-};
+use crate::theme::{TdesktopThemePalette, solid_bubble_takes_dark_text, solid_bubble_text_rgb};
 use crate::views::openbot::steps_and_trace::{
-    render_interactive_trace_waterfall_modal, AgentStepEntry, AgentStepKind, TraceModalAction,
-    TraceSpanIcon, TraceSpanItem, TraceSpanKind, TraceWaterfallState, TRACE_HUE_BANDS,
+    AgentStepEntry, AgentStepKind, TRACE_HUE_BANDS, TraceModalAction, TraceSpanIcon, TraceSpanItem,
+    TraceSpanKind, TraceWaterfallState, render_interactive_trace_waterfall_modal,
 };
+use crate::views::stage::activity_capsule::{
+    ActivityCapsuleAction, ActivityCapsuleState, ActivityClockEntity, render_activity_capsule,
+};
+pub use crate::views::stage::cards::*;
 use crate::views::stage::history_drag_area::HistoryDragArea;
 use crate::views::stage::history_view_highlight_manager::{
     ChatPaintHighlight, HistoryViewHighlightManager,
 };
 use crate::views::stage::openbot_stage_chrome::{
-    activity_str_to_openbot_mood, normalize_fabushi_plush_spec, openbot_stage_icon,
-    OpenBotStageIcon,
+    OpenBotStageIcon, activity_str_to_openbot_mood, normalize_fabushi_plush_spec,
+    openbot_stage_icon,
 };
 use crate::views::stage::pinned_bar::PinnedTracker;
 use crate::views::stage::rich_meta::MessageRichMeta;
 use crate::views::stage::selectable_text::{
-    hit_test_message_runs, word_range_at, MeasuredTextRun, MessageTextCursor,
-    MessageTextSelection, PendingRichTextClick, RichTextSelectionContext,
-    SelectableTextMouseDown, TextSelectionDragObserver,
+    MeasuredTextRun, MessageTextCursor, MessageTextSelection, PendingRichTextClick,
+    RichTextSelectionContext, SelectableTextMouseDown, TextSelectionDragObserver,
+    hit_test_message_runs, word_range_at,
 };
-use crate::views::stage::stage_bubble::{
-    render_message_row_openbot, render_openbot_agent_step_list, BotAssistRenderContext,
-    BubbleGroupLayout, OpenBotBubbleExtra,
+use crate::views::stage::session_hud::{
+    AgentMode, SessionHudAction, SessionHudState, render_session_hud,
 };
-use crate::views::stage::stage_context_menu::ReactionOverlayMode;
 use crate::views::stage::stage_bars::{
-    compute_chat_search_bar_layout, compute_muse_side_chats_popover_top_y,
+    ChatSearchBarLayout, MuseStageHeaderProps, OpenBotHeaderProps, OpenBotModelPickerPopoverProps,
+    TopBarUiAction, compute_chat_search_bar_layout, compute_muse_side_chats_popover_top_y,
     render_muse_apple_stage_header, render_openbot_conversation_header,
     render_openbot_model_picker_popover, render_openbot_pinned_messages_popover,
     render_pinned_banner_46px, render_scroll_to_bottom_fab, render_side_chats_popover,
     render_stage_more_menu_overlay, render_stage_search_bar, render_stage_top_bar_with_group_ext,
-    ChatSearchBarLayout, MuseStageHeaderProps, OpenBotHeaderProps,
-    OpenBotModelPickerPopoverProps, TopBarUiAction,
 };
+use crate::views::stage::stage_bubble::{
+    BotAssistRenderContext, BubbleGroupLayout, OpenBotBubbleExtra, render_message_row_openbot,
+    render_openbot_agent_step_list,
+};
+use crate::views::stage::stage_context_menu::ReactionOverlayMode;
 use crate::views::stage::wallpaper::{
     render_empty_history_placeholder, render_empty_no_chat_pill, render_loading_history_skeleton,
     render_openbot_agent_empty_state, render_openbot_channel_empty_state,
@@ -79,18 +83,11 @@ use opencode_core::{
     LineReveal, LineRevealConfig, LiveActivity, RunEvent, RunSignals, SessionRunState,
     snap_stream_slice,
 };
-use crate::views::stage::activity_capsule::{
-    ActivityCapsuleAction, ActivityCapsuleState, ActivityClockEntity, render_activity_capsule,
-};
-use crate::views::stage::session_hud::{
-    AgentMode, SessionHudAction, SessionHudState, render_session_hud,
-};
-pub use crate::views::stage::cards::*;
 
 pub use crate::views::stage::cards::text_card::{
-    render_bubble_tail, BubbleRounding, BUBBLE_RADIUS_LARGE, BUBBLE_RADIUS_SMALL,
-    K_ATTACH_MESSAGE_TO_PREVIOUS_SECONDS_DELTA, MSG_MAX_WIDTH, MSG_MIN_WIDTH,
-    RichSpanKind, RichTextSpan, parse_markdown_spans,
+    BUBBLE_RADIUS_LARGE, BUBBLE_RADIUS_SMALL, BubbleRounding,
+    K_ATTACH_MESSAGE_TO_PREVIOUS_SECONDS_DELTA, MSG_MAX_WIDTH, MSG_MIN_WIDTH, RichSpanKind,
+    RichTextSpan, parse_markdown_spans, render_bubble_tail,
 };
 
 /// Narrow viewport breakpoint (`768px`) across which reading anchors are preserved verbatim.
@@ -115,7 +112,11 @@ pub fn parse_timestamp_seconds(ts: &str) -> Option<i64> {
             return Some(h * 3600 + m * 60);
         }
     } else if parts.len() == 3 {
-        if let (Ok(h), Ok(m), Ok(s)) = (parts[0].parse::<i64>(), parts[1].parse::<i64>(), parts[2].parse::<i64>()) {
+        if let (Ok(h), Ok(m), Ok(s)) = (
+            parts[0].parse::<i64>(),
+            parts[1].parse::<i64>(),
+            parts[2].parse::<i64>(),
+        ) {
             return Some(h * 3600 + m * 60 + s);
         }
     }
@@ -240,14 +241,17 @@ impl RowHeightCache {
                         (rows.len() as f32) * 38.0 + 4.0
                     }
                 });
-                (26.0 + reply_h + (lines * 20.0) + reaction_h + bot_kb_h + margin).clamp(42.0, 600.0)
+                (26.0 + reply_h + (lines * 20.0) + reaction_h + bot_kb_h + margin)
+                    .clamp(42.0, 600.0)
             }
             MessageContent::Media { caption, .. } => {
                 let caption_lines = caption.as_ref().map_or(0, |c| c.split('\n').count()) as f32;
                 (240.0 + caption_lines * 18.0 + margin).min(600.0)
             }
             MessageContent::Voice { .. } => 56.0 + margin,
-            MessageContent::VideoNote { diameter, .. } => (*diameter as f32).clamp(180.0, 260.0) + margin,
+            MessageContent::VideoNote { diameter, .. } => {
+                (*diameter as f32).clamp(180.0, 260.0) + margin
+            }
             MessageContent::Album { .. } => 260.0 + margin,
             MessageContent::Location { .. } => 180.0 + margin,
             MessageContent::Poll { options, .. } => {
@@ -426,20 +430,25 @@ impl RowHeightCache {
         let bottom_bound = scroll_top + viewport_height + overscan_px;
 
         let start_idx = match self.prefix_sums.binary_search_by(|&val| {
-            val.partial_cmp(&top_bound).unwrap_or(std::cmp::Ordering::Equal)
+            val.partial_cmp(&top_bound)
+                .unwrap_or(std::cmp::Ordering::Equal)
         }) {
             Ok(ix) => ix,
             Err(ix) => ix.min(total_items.saturating_sub(1)),
         };
 
         let end_idx = match self.prefix_sums.binary_search_by(|&val| {
-            val.partial_cmp(&bottom_bound).unwrap_or(std::cmp::Ordering::Equal)
+            val.partial_cmp(&bottom_bound)
+                .unwrap_or(std::cmp::Ordering::Equal)
         }) {
             Ok(ix) => ix,
             Err(ix) => ix.min(total_items.saturating_sub(1)),
         };
 
-        (start_idx, end_idx.max(start_idx).min(total_items.saturating_sub(1)))
+        (
+            start_idx,
+            end_idx.max(start_idx).min(total_items.saturating_sub(1)),
+        )
     }
 }
 
@@ -651,9 +660,27 @@ impl InChatDateFilter {
     pub fn label(self, is_zh: bool) -> &'static str {
         match self {
             Self::Any => "",
-            Self::Today => if is_zh { "今天" } else { "Today" },
-            Self::Last7Days => if is_zh { "近7天" } else { "7d" },
-            Self::Last30Days => if is_zh { "近30天" } else { "30d" },
+            Self::Today => {
+                if is_zh {
+                    "今天"
+                } else {
+                    "Today"
+                }
+            }
+            Self::Last7Days => {
+                if is_zh {
+                    "近7天"
+                } else {
+                    "7d"
+                }
+            }
+            Self::Last30Days => {
+                if is_zh {
+                    "近30天"
+                } else {
+                    "30d"
+                }
+            }
         }
     }
 
@@ -815,7 +842,8 @@ pub struct ConversationStage {
     pub pending_open_url_external: bool,
     pub pending_open_html_widget: Option<(u64, String, Option<u64>)>,
     pub pending_media_viewer: Option<(Vec<(String, bool, Option<String>)>, usize)>,
-    pub pending_media_viewer_items: Option<(Vec<crate::views::media_viewer::MediaViewerItem>, usize)>,
+    pub pending_media_viewer_items:
+        Option<(Vec<crate::views::media_viewer::MediaViewerItem>, usize)>,
     pub pending_iv_url: Option<(String, String)>,
     pub pending_bot_action: Option<String>,
     pub pending_bot_action_msg_id: Option<u64>,
@@ -1215,7 +1243,8 @@ impl ConversationStage {
             external_header_hosted: false,
             pinned_popover_open: false,
             model_picker_open: false,
-            model_picker: crate::components::openbot_model_picker::OpenBotModelPickerState::default(),
+            model_picker: crate::components::openbot_model_picker::OpenBotModelPickerState::default(
+            ),
             context_usage: None,
             context_usage_by_chat: HashMap::new(),
             context_popover_open: false,
@@ -1255,7 +1284,8 @@ impl ConversationStage {
             chat_bg_tint_hex: None,
             explicit_bubble_accent_hex: None,
             active_side_panel_width_px: 0.0,
-            channel_activity: crate::components::bloub_avatar::ChannelActivityIndicatorState::default(),
+            channel_activity:
+                crate::components::bloub_avatar::ChannelActivityIndicatorState::default(),
             is_channel_isolated: false,
             is_archived_chat: false,
             provider_connected: true,
@@ -1337,8 +1367,11 @@ impl ConversationStage {
     pub fn set_reduced_motion(&mut self, reduced: bool) {
         self.reduced_motion = reduced;
         let cfg = *self.line_reveal.config();
-        self.line_reveal
-            .set_config(LineRevealConfig::new(cfg.refresh_hz, cfg.end_drain_ms, reduced));
+        self.line_reveal.set_config(LineRevealConfig::new(
+            cfg.refresh_hz,
+            cfg.end_drain_ms,
+            reduced,
+        ));
     }
 
     /// Feeds an incremental streaming delta through [`LineReveal`] and returns the
@@ -1517,7 +1550,8 @@ impl ConversationStage {
     pub fn apply_session_run_event(&mut self, event: RunEvent, now_ms: u64) -> bool {
         let changed = self.activity_capsule.apply_run_event(event, now_ms);
         self.session_run_state = self.activity_capsule.run_state.clone();
-        self.session_hud.sync_run_state(self.session_run_state.clone());
+        self.session_hud
+            .sync_run_state(self.session_run_state.clone());
         changed
     }
 
@@ -1533,7 +1567,8 @@ impl ConversationStage {
         }
         let detached = self.activity_capsule.try_background_detach();
         self.session_run_state = self.activity_capsule.run_state.clone();
-        self.session_hud.sync_run_state(self.session_run_state.clone());
+        self.session_hud
+            .sync_run_state(self.session_run_state.clone());
         detached
     }
 
@@ -1576,7 +1611,11 @@ impl ConversationStage {
 
     pub fn is_chat_no_forwards(&self, chat_id: u64) -> bool {
         (self.active_chat_id == Some(chat_id) && self.no_forwards)
-            || self.chat_no_forwards.get(&chat_id).copied().unwrap_or(false)
+            || self
+                .chat_no_forwards
+                .get(&chat_id)
+                .copied()
+                .unwrap_or(false)
     }
 
     /// Closes the topic-switcher popover and resets its hover/pin tracking state cleanly.
@@ -1851,7 +1890,11 @@ impl ConversationStage {
 
     /// Deletes all side-thread tabs positioned to the right of `thread_id`.
     pub fn remove_thread_tabs_to_right(&mut self, thread_id: &str) -> usize {
-        let Some(pos) = self.thread_tabs.iter().position(|(tid, _)| tid == thread_id) else {
+        let Some(pos) = self
+            .thread_tabs
+            .iter()
+            .position(|(tid, _)| tid == thread_id)
+        else {
             return 0;
         };
         let keep_len = pos + 1;
@@ -2040,36 +2083,27 @@ impl ConversationStage {
                         "Running tool…".to_string()
                     }
                 }),
-            "writing" => self
-                .bot_activity_detail
-                .clone()
-                .unwrap_or_else(|| {
-                    if is_zh {
-                        "正在回复…".to_string()
-                    } else {
-                        "Writing…".to_string()
-                    }
-                }),
-            "sleeping" | "waiting" => self
-                .bot_activity_detail
-                .clone()
-                .unwrap_or_else(|| {
-                    if is_zh {
-                        "后台等待自动唤醒…".to_string()
-                    } else {
-                        "Sleeping · waiting for wakeup…".to_string()
-                    }
-                }),
-            _ => self
-                .bot_activity_detail
-                .clone()
-                .unwrap_or_else(|| {
-                    if is_zh {
-                        "正在思考…".to_string()
-                    } else {
-                        "Thinking…".to_string()
-                    }
-                }),
+            "writing" => self.bot_activity_detail.clone().unwrap_or_else(|| {
+                if is_zh {
+                    "正在回复…".to_string()
+                } else {
+                    "Writing…".to_string()
+                }
+            }),
+            "sleeping" | "waiting" => self.bot_activity_detail.clone().unwrap_or_else(|| {
+                if is_zh {
+                    "后台等待自动唤醒…".to_string()
+                } else {
+                    "Sleeping · waiting for wakeup…".to_string()
+                }
+            }),
+            _ => self.bot_activity_detail.clone().unwrap_or_else(|| {
+                if is_zh {
+                    "正在思考…".to_string()
+                } else {
+                    "Thinking…".to_string()
+                }
+            }),
         }
     }
 
@@ -2160,7 +2194,8 @@ impl ConversationStage {
     /// Clears all Settings/bot model picker state on logout or account switch.
     pub fn clear_model_picker_state(&mut self) {
         self.model_picker_open = false;
-        self.model_picker = crate::components::openbot_model_picker::OpenBotModelPickerState::default();
+        self.model_picker =
+            crate::components::openbot_model_picker::OpenBotModelPickerState::default();
         self.active_model_label.clear();
         self.active_thinking_effort.clear();
         self.available_models.clear();
@@ -2443,20 +2478,21 @@ impl ConversationStage {
         timestamp: &str,
         mut plan: AgentPlanCardModel,
     ) {
-        let preserve_collapsed = |list: &mut Vec<MessageItemModel>, new_plan: &mut AgentPlanCardModel| -> bool {
-            if let Some(existing) = list.iter_mut().find(|m| m.id == msg_id) {
-                if let MessageContent::AgentPlanCard(ref old_plan) = existing.content {
-                    new_plan.collapsed = old_plan.collapsed;
-                    if !old_plan.plan_id.is_empty() {
-                        new_plan.plan_id = old_plan.plan_id.clone();
+        let preserve_collapsed =
+            |list: &mut Vec<MessageItemModel>, new_plan: &mut AgentPlanCardModel| -> bool {
+                if let Some(existing) = list.iter_mut().find(|m| m.id == msg_id) {
+                    if let MessageContent::AgentPlanCard(ref old_plan) = existing.content {
+                        new_plan.collapsed = old_plan.collapsed;
+                        if !old_plan.plan_id.is_empty() {
+                            new_plan.plan_id = old_plan.plan_id.clone();
+                        }
                     }
+                    existing.content = MessageContent::AgentPlanCard(new_plan.clone());
+                    true
+                } else {
+                    false
                 }
-                existing.content = MessageContent::AgentPlanCard(new_plan.clone());
-                true
-            } else {
-                false
-            }
-        };
+            };
         let make_model = |p: AgentPlanCardModel| MessageItemModel {
             id: msg_id,
             sender_id,
@@ -2574,9 +2610,9 @@ impl ConversationStage {
                     self.row_height_cache.rebuild_prefix_sums(&self.messages);
                 }
                 let screens_from_bottom = self.current_screens_from_bottom();
-                let effect = self
-                    .follow_machine
-                    .step(FollowEvent::ContentAppended { screens_from_bottom });
+                let effect = self.follow_machine.step(FollowEvent::ContentAppended {
+                    screens_from_bottom,
+                });
                 if matches!(effect, FollowEffect::ScrollToBottom) && self.is_anchored_to_bottom {
                     self.scroll_to_bottom();
                 }
@@ -2652,10 +2688,7 @@ impl ConversationStage {
         chat_id: u64,
         snap: &gpui_telegram_agent::ContextCompactionSnapshot,
     ) {
-        let entry = self
-            .context_usage_by_chat
-            .entry(chat_id)
-            .or_default();
+        let entry = self.context_usage_by_chat.entry(chat_id).or_default();
         entry.apply_compaction_snapshot(snap);
         if self.active_chat_id == Some(chat_id) {
             self.context_usage = Some(entry.clone());
@@ -2789,8 +2822,14 @@ impl ConversationStage {
     }
 
     /// Returns all `(chat_id, MessageItemModel)` `ConnectorAction` cards matching `app_id`.
-    pub fn find_connector_card_messages_for_app(&self, app_id: &str) -> Vec<(u64, MessageItemModel)> {
-        let stripped = app_id.trim().strip_prefix("connector:").unwrap_or(app_id.trim());
+    pub fn find_connector_card_messages_for_app(
+        &self,
+        app_id: &str,
+    ) -> Vec<(u64, MessageItemModel)> {
+        let stripped = app_id
+            .trim()
+            .strip_prefix("connector:")
+            .unwrap_or(app_id.trim());
         let matches_app = |m: &MessageItemModel| {
             matches!(
                 &m.content,
@@ -2844,7 +2883,11 @@ impl ConversationStage {
 
     /// Finds the `card_id` of an active (non-terminal: `AwaitingUser` or `TimedOutResumable`)
     /// `BrowserLivePreview` card in `chat_id` for `session_id` created in the current process, if any.
-    pub fn find_active_browser_live_card_id(&self, chat_id: u64, session_id: &str) -> Option<String> {
+    pub fn find_active_browser_live_card_id(
+        &self,
+        chat_id: u64,
+        session_id: &str,
+    ) -> Option<String> {
         self.find_pending_browser_live_card_id_inner(chat_id, session_id, false)
     }
 
@@ -3031,7 +3074,11 @@ impl ConversationStage {
     /// Removes a provisional inline compaction marker by `compaction_id` (e.g. when a manual
     /// compaction request is declined because the conversation is already short).
     /// Returns the removed local message IDs so callers can remove them from persistence.
-    pub fn remove_context_compaction_marker(&mut self, chat_id: u64, compaction_id: &str) -> Vec<u64> {
+    pub fn remove_context_compaction_marker(
+        &mut self,
+        chat_id: u64,
+        compaction_id: &str,
+    ) -> Vec<u64> {
         let matches_id = |m: &MessageItemModel| {
             matches!(
                 &m.content,
@@ -3078,10 +3125,8 @@ impl ConversationStage {
                     .await;
                 let keep_going = weak
                     .update(app, |this, cx| {
-                        let any_compacting = this
-                            .context_usage
-                            .as_ref()
-                            .is_some_and(|u| u.compacting);
+                        let any_compacting =
+                            this.context_usage.as_ref().is_some_and(|u| u.compacting);
                         if this.compaction_tick_gen != tick_gen || !any_compacting {
                             return false;
                         }
@@ -3289,12 +3334,12 @@ impl ConversationStage {
                     }
                     MessageContent::Media { caption, .. }
                     | MessageContent::Album { caption, .. }
-                    | MessageContent::Animation { caption, .. } => caption
-                        .clone()
-                        .unwrap_or_else(|| "Media".to_string()),
-                    MessageContent::Document { file_name, caption, .. } => {
-                        caption.clone().unwrap_or_else(|| format!("📄 {file_name}"))
+                    | MessageContent::Animation { caption, .. } => {
+                        caption.clone().unwrap_or_else(|| "Media".to_string())
                     }
+                    MessageContent::Document {
+                        file_name, caption, ..
+                    } => caption.clone().unwrap_or_else(|| format!("📄 {file_name}")),
                     MessageContent::Poll { question, .. } => question.clone(),
                     MessageContent::Todo(todo) => format!("☑️ {}", todo.title),
                     MessageContent::WebPage { title, url, .. } => {
@@ -3420,7 +3465,9 @@ impl ConversationStage {
         let mut row_palette = self.palette;
         if row_palette.is_apple_style() {
             if let Some(ref accent_hex) = self.explicit_bubble_accent_hex {
-                if let Some(rgb_u32) = crate::components::avatar::parse_fabushi_hex_color(accent_hex) {
+                if let Some(rgb_u32) =
+                    crate::components::avatar::parse_fabushi_hex_color(accent_hex)
+                {
                     row_palette.msg_out_bg = rgb_u32;
                     row_palette.msg_out_bg_top = rgb_u32;
                     row_palette.msg_out_bg_bottom = rgb_u32;
@@ -3588,7 +3635,14 @@ impl ConversationStage {
         }
     }
 
-    pub fn set_chat(&mut self, chat_id: u64, title: &str, subtitle: &str, initials: &str, color: u32) {
+    pub fn set_chat(
+        &mut self,
+        chat_id: u64,
+        title: &str,
+        subtitle: &str,
+        initials: &str,
+        color: u32,
+    ) {
         if let Some(prev_id) = self.active_chat_id {
             if !self.draft_side_chat {
                 if let Some(prev_tid) = self.active_thread_id.clone() {
@@ -3599,10 +3653,13 @@ impl ConversationStage {
                 }
             }
             if !self.thread_tabs.is_empty() {
-                self.chat_thread_tabs.insert(prev_id, self.thread_tabs.clone());
+                self.chat_thread_tabs
+                    .insert(prev_id, self.thread_tabs.clone());
             }
-            self.chat_pinned_messages.insert(prev_id, self.pinned_message.clone());
-            self.chat_scroll_positions.insert(prev_id, (self.scroll_handle.offset(), self.is_at_bottom()));
+            self.chat_pinned_messages
+                .insert(prev_id, self.pinned_message.clone());
+            self.chat_scroll_positions
+                .insert(prev_id, (self.scroll_handle.offset(), self.is_at_bottom()));
         }
         if self.active_chat_id != Some(chat_id) {
             self.dismiss_toast_banner();
@@ -3717,13 +3774,21 @@ impl ConversationStage {
         self.pending_in_chat_search = None;
         self.search_remote_hits.clear();
         self.active_comments_thread = None;
-        self.no_forwards = self.chat_no_forwards.get(&chat_id).copied().unwrap_or(false);
+        self.no_forwards = self
+            .chat_no_forwards
+            .get(&chat_id)
+            .copied()
+            .unwrap_or(false);
         self.scheduled_queue_open = false;
         self.scheduled_messages.clear();
         self.active_saved_tag_filter = None;
 
         // 1. Cleanly load history without cross-chat bleeding
-        self.messages = self.chat_histories.get(&chat_id).cloned().unwrap_or_default();
+        self.messages = self
+            .chat_histories
+            .get(&chat_id)
+            .cloned()
+            .unwrap_or_default();
         if !self.messages.is_empty() || self.loaded_history_chats.contains(&chat_id) {
             self.is_loading_history = false;
         }
@@ -3758,11 +3823,18 @@ impl ConversationStage {
             })
             .or_else(|| self.chat_pinned_messages.get(&chat_id).cloned().flatten())
             .or_else(|| {
-                self.messages.iter().rev().find(|m| m.is_pinned).and_then(|m| match &m.content {
-                    MessageContent::Text { text, .. } => Some(text.lines().next().unwrap_or(text).to_string()),
-                    MessageContent::Media { caption, .. } | MessageContent::Album { caption, .. } => caption.clone(),
-                    _ => None,
-                })
+                self.messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.is_pinned)
+                    .and_then(|m| match &m.content {
+                        MessageContent::Text { text, .. } => {
+                            Some(text.lines().next().unwrap_or(text).to_string())
+                        }
+                        MessageContent::Media { caption, .. }
+                        | MessageContent::Album { caption, .. } => caption.clone(),
+                        _ => None,
+                    })
             });
 
         // 3. Restore scroll position or scroll to bottom
@@ -3801,9 +3873,7 @@ impl ConversationStage {
 
     /// Returns `true` if there is a non-empty partial text selection active in any message.
     pub fn has_text_selection(&self) -> bool {
-        self.text_selection
-            .as_ref()
-            .is_some_and(|s| !s.is_empty())
+        self.text_selection.as_ref().is_some_and(|s| !s.is_empty())
     }
 
     /// Returns the currently selected partial text across any message, if non-empty.
@@ -3821,8 +3891,8 @@ impl ConversationStage {
 
     /// Clears any active partial message text selection and returns `true` if anything changed.
     pub fn clear_text_selection(&mut self) -> bool {
-        let had = self.text_selection.take().is_some()
-            || self.pending_rich_text_click.take().is_some();
+        let had =
+            self.text_selection.take().is_some() || self.pending_rich_text_click.take().is_some();
         self.text_selection_dragging_flag.set(false);
         had
     }
@@ -4132,8 +4202,11 @@ impl ConversationStage {
         let total_msgs = self.messages.len();
         let selected_set: HashSet<u64> = self.selected_message_ids.iter().copied().collect();
         let has_any_selection = self.select_mode_active || !selected_set.is_empty();
-        let mut message_rows =
-            Vec::with_capacity(if total_msgs == 0 { 0 } else { end_idx - start_idx + 1 });
+        let mut message_rows = Vec::with_capacity(if total_msgs == 0 {
+            0
+        } else {
+            end_idx - start_idx + 1
+        });
         if total_msgs == 0 {
             return message_rows;
         }
@@ -4148,9 +4221,8 @@ impl ConversationStage {
             .map(|m| m.id);
 
         let row_palette = self.resolved_message_row_palette();
-        let is_direct_human = !is_group_chat
-            && !self.is_bot_chat
-            && self.active_fabushi_bot.is_none();
+        let is_direct_human =
+            !is_group_chat && !self.is_bot_chat && self.active_fabushi_bot.is_none();
 
         let tag_filter_ids = self.active_saved_tag_message_ids();
         for idx in start_idx..=end_idx.min(total_msgs.saturating_sub(1)) {
@@ -4186,7 +4258,13 @@ impl ConversationStage {
             };
             let hl_alpha = highlight_paint
                 .as_ref()
-                .and_then(|(hid, p)| if *hid == msg.id { Some(p.opacity) } else { None })
+                .and_then(|(hid, p)| {
+                    if *hid == msg.id {
+                        Some(p.opacity)
+                    } else {
+                        None
+                    }
+                })
                 .unwrap_or(0.0);
 
             let (is_within_viewport, reaction_overlay_layout) =
@@ -4294,7 +4372,8 @@ impl ConversationStage {
                     MessageContent::Text { text, .. } => {
                         text.lines().next().unwrap_or(text).trim().to_string()
                     }
-                    MessageContent::Media { caption, .. } | MessageContent::Album { caption, .. } => {
+                    MessageContent::Media { caption, .. }
+                    | MessageContent::Album { caption, .. } => {
                         caption.clone().unwrap_or_else(|| "Media".to_string())
                     }
                     _ => msg.sender_name.clone(),
@@ -4467,7 +4546,10 @@ impl ConversationStage {
                     .px(px(10.0))
                     .py(px(2.0))
                     .rounded_full()
-                    .bg(TdesktopThemePalette::rgba_with_alpha(self.palette.stage_bg, 0.86))
+                    .bg(TdesktopThemePalette::rgba_with_alpha(
+                        self.palette.stage_bg,
+                        0.86,
+                    ))
                     .text_size(px(11.0))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(self.palette.text_secondary))
@@ -4492,9 +4574,7 @@ pub(crate) fn compute_low_power_pulse_opacity(
         return 1.0;
     }
     crate::components::bloub_avatar::live_avatar::schedule_throttled_window_frame(
-        window,
-        cx,
-        target_fps,
+        window, cx, target_fps,
     );
     let p = period_ms.max(1);
     let phase = ((now_ms % p) as f32) / (p as f32);
@@ -4539,16 +4619,26 @@ impl Render for ConversationStage {
         } else {
             let max_scroll_top = (self.row_height_cache.total_height + 60.0 - viewport_h).max(0.0);
             let effective_scroll_top = raw_scroll_top.min(max_scroll_top);
-            self.row_height_cache
-                .visible_range(effective_scroll_top, viewport_h, overscan_px, total_msgs)
+            self.row_height_cache.visible_range(
+                effective_scroll_top,
+                viewport_h,
+                overscan_px,
+                total_msgs,
+            )
         };
         let top_spacer_height = if start_idx > 0 && !self.row_height_cache.prefix_sums.is_empty() {
-            self.row_height_cache.prefix_sums[(start_idx - 1).min(self.row_height_cache.prefix_sums.len() - 1)]
+            self.row_height_cache.prefix_sums
+                [(start_idx - 1).min(self.row_height_cache.prefix_sums.len() - 1)]
         } else {
             0.0
         };
-        let bottom_spacer_height = if end_idx < total_msgs.saturating_sub(1) && !self.row_height_cache.prefix_sums.is_empty() {
-            (self.row_height_cache.total_height - self.row_height_cache.prefix_sums[end_idx.min(self.row_height_cache.prefix_sums.len() - 1)]).max(0.0)
+        let bottom_spacer_height = if end_idx < total_msgs.saturating_sub(1)
+            && !self.row_height_cache.prefix_sums.is_empty()
+        {
+            (self.row_height_cache.total_height
+                - self.row_height_cache.prefix_sums
+                    [end_idx.min(self.row_height_cache.prefix_sums.len() - 1)])
+            .max(0.0)
         } else {
             0.0
         };
@@ -4564,9 +4654,13 @@ impl Render for ConversationStage {
         if (stage_w - self.last_viewport_width_px).abs() >= 1.0 {
             let _ = self.handle_viewport_resize(stage_w);
         }
-        if !self.active_model_label.is_empty() && self.session_hud.model_label != self.active_model_label {
-            self.session_hud
-                .set_model(self.active_provider_name.clone(), self.active_model_label.clone());
+        if !self.active_model_label.is_empty()
+            && self.session_hud.model_label != self.active_model_label
+        {
+            self.session_hud.set_model(
+                self.active_provider_name.clone(),
+                self.active_model_label.clone(),
+            );
         }
         if let Some(ctx_usage) = &self.context_usage {
             self.session_hud
@@ -4635,8 +4729,14 @@ impl Render for ConversationStage {
             self.sticky_date_label(start_idx)
                 .map(|lbl| self.render_sticky_date_pill(lbl))
         };
-        let toast_pill = self.toast_banner.clone().map(|toast| self.render_toast_banner_pill(toast, cx));
-        let drag_overlay = self.drag_area.is_active().then(|| self.render_drag_area_overlay());
+        let toast_pill = self
+            .toast_banner
+            .clone()
+            .map(|toast| self.render_toast_banner_pill(toast, cx));
+        let drag_overlay = self
+            .drag_area
+            .is_active()
+            .then(|| self.render_drag_area_overlay());
         let show_jump_to_latest_pill =
             has_active_chat && total_msgs > 0 && self.show_jump_to_latest_pill();
         let show_scroll_fab = has_active_chat
@@ -4694,27 +4794,34 @@ impl Render for ConversationStage {
             .drag_over::<gpui::ExternalPaths>(move |style, _paths: &gpui::ExternalPaths, _, _| {
                 style.border_2().border_color(rgb(accent_hex))
             })
-            .on_drop::<gpui::ExternalPaths>(cx.listener(|this, paths: &gpui::ExternalPaths, _, cx| {
-                let dropped: Vec<PathBuf> = paths.paths().to_vec();
-                if !dropped.is_empty() {
-                    let strings: Vec<String> = dropped.iter().map(|p| p.display().to_string()).collect();
-                    let (_zone, _) = this.drag_area.drop_files(strings, false);
-                    this.pending_dropped_paths = Some(dropped);
-                    let toast_msg = crate::i18n::tr_str(
-                        &this.lang_id,
-                        "已添加拖入文件为附件",
-                        "Dropped files ready to attach",
-                    )
-                    .to_string();
-                    this.show_toast_banner(toast_msg, cx);
-                }
-            }))
+            .on_drop::<gpui::ExternalPaths>(cx.listener(
+                |this, paths: &gpui::ExternalPaths, _, cx| {
+                    let dropped: Vec<PathBuf> = paths.paths().to_vec();
+                    if !dropped.is_empty() {
+                        let strings: Vec<String> =
+                            dropped.iter().map(|p| p.display().to_string()).collect();
+                        let (_zone, _) = this.drag_area.drop_files(strings, false);
+                        this.pending_dropped_paths = Some(dropped);
+                        let toast_msg = crate::i18n::tr_str(
+                            &this.lang_id,
+                            "已添加拖入文件为附件",
+                            "Dropped files ready to attach",
+                        )
+                        .to_string();
+                        this.show_toast_banner(toast_msg, cx);
+                    }
+                },
+            ))
             .relative()
             .flex_1()
             .min_h(px(0.0))
             .w_full()
             .overflow_hidden()
-            .bg(rgb(if is_apple { self.palette.stage_bg } else { self.palette.history_bg }))
+            .bg(rgb(if is_apple {
+                self.palette.stage_bg
+            } else {
+                self.palette.history_bg
+            }))
             .flex()
             .flex_col()
             .child(selection_drag_observer)
@@ -4989,27 +5096,25 @@ impl Render for ConversationStage {
         } else {
             1.0
         };
-        let bot_activity_shimmer_opacity = if thinking_presentation
-            == StageThinkingPresentation::BotActivity
-            && is_apple
-        {
-            let elapsed_secs = self
-                .bot_activity_started_at_ms
-                .map(|s| stage_now.saturating_sub(s) / 1000)
-                .unwrap_or(0);
-            let has_live_steps = !self.live_agent_steps.is_empty();
-            let act_layout = compute_agent_activity_layout(
-                true,
-                elapsed_secs,
-                !has_live_steps,
-                self.reduced_motion,
-            );
-            act_layout
-                .shimmer_active
-                .then(|| compute_low_power_pulse_opacity(stage_now, 2250, 0.48, 6, window, cx))
-        } else {
-            None
-        };
+        let bot_activity_shimmer_opacity =
+            if thinking_presentation == StageThinkingPresentation::BotActivity && is_apple {
+                let elapsed_secs = self
+                    .bot_activity_started_at_ms
+                    .map(|s| stage_now.saturating_sub(s) / 1000)
+                    .unwrap_or(0);
+                let has_live_steps = !self.live_agent_steps.is_empty();
+                let act_layout = compute_agent_activity_layout(
+                    true,
+                    elapsed_secs,
+                    !has_live_steps,
+                    self.reduced_motion,
+                );
+                act_layout
+                    .shimmer_active
+                    .then(|| compute_low_power_pulse_opacity(stage_now, 2250, 0.48, 6, window, cx))
+            } else {
+                None
+            };
 
         let transcript = div()
             .relative()
@@ -5765,7 +5870,10 @@ impl Render for ConversationStage {
                 .gap(px(6.0))
                 .overflow_x_hidden()
                 .border_b_1()
-                .border_color(TdesktopThemePalette::rgba_with_alpha(self.palette.border_fg, 0.45))
+                .border_color(TdesktopThemePalette::rgba_with_alpha(
+                    self.palette.border_fg,
+                    0.45,
+                ))
                 .bg(rgb(self.palette.topbar_bg));
             let all_active = active_tag.is_none();
             strip = strip.child(
@@ -5782,7 +5890,11 @@ impl Render for ConversationStage {
                     })
                     .text_size(px(12.0))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(if all_active { 0xFFFFFF } else { self.palette.text_primary }))
+                    .text_color(rgb(if all_active {
+                        0xFFFFFF
+                    } else {
+                        self.palette.text_primary
+                    }))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.active_saved_tag_filter = None;
                         cx.notify();
@@ -5810,7 +5922,11 @@ impl Render for ConversationStage {
                         })
                         .text_size(px(12.0))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(if is_sel { 0xFFFFFF } else { self.palette.text_primary }))
+                        .text_color(rgb(if is_sel {
+                            0xFFFFFF
+                        } else {
+                            self.palette.text_primary
+                        }))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if this.active_saved_tag_filter.as_deref() == Some(emoji.as_str()) {
                                 this.active_saved_tag_filter = None;
@@ -5829,7 +5945,11 @@ impl Render for ConversationStage {
             let is_zh = self.lang_id.starts_with("zh");
             let count = self.scheduled_messages.len();
             let toggle_lbl = if self.scheduled_queue_open {
-                if is_zh { format!("收起定时消息队列 ({count})") } else { format!("Hide Scheduled Queue ({count})") }
+                if is_zh {
+                    format!("收起定时消息队列 ({count})")
+                } else {
+                    format!("Hide Scheduled Queue ({count})")
+                }
             } else if is_zh {
                 format!("🕐 {count} 条定时消息待发送 — 点击管理")
             } else {
@@ -5841,9 +5961,15 @@ impl Render for ConversationStage {
                     .w_full()
                     .px(px(12.0))
                     .py(px(6.0))
-                    .bg(TdesktopThemePalette::rgba_with_alpha(self.palette.accent, 0.12))
+                    .bg(TdesktopThemePalette::rgba_with_alpha(
+                        self.palette.accent,
+                        0.12,
+                    ))
                     .border_b_1()
-                    .border_color(TdesktopThemePalette::rgba_with_alpha(self.palette.accent, 0.3))
+                    .border_color(TdesktopThemePalette::rgba_with_alpha(
+                        self.palette.accent,
+                        0.3,
+                    ))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -5885,16 +6011,28 @@ impl Render for ConversationStage {
                     div()
                         .text_size(px(12.0))
                         .text_color(rgb(self.palette.text_secondary))
-                        .child(if is_zh { "当前会话暂无定时消息" } else { "No scheduled messages in this chat." }),
+                        .child(if is_zh {
+                            "当前会话暂无定时消息"
+                        } else {
+                            "No scheduled messages in this chat."
+                        }),
                 );
             } else {
                 for item in &self.scheduled_messages {
                     let sid = item.scheduled_id;
                     let when_label = if item.send_when_online {
-                        if is_zh { "对方上线时发送".to_string() } else { "When Online".to_string() }
+                        if is_zh {
+                            "对方上线时发送".to_string()
+                        } else {
+                            "When Online".to_string()
+                        }
                     } else {
                         chrono::DateTime::<chrono::Utc>::from_timestamp_millis(item.scheduled_at_ms)
-                            .map(|dt| dt.with_timezone(&chrono::Local).format("%m-%d %H:%M").to_string())
+                            .map(|dt| {
+                                dt.with_timezone(&chrono::Local)
+                                    .format("%m-%d %H:%M")
+                                    .to_string()
+                            })
                             .unwrap_or_else(|| format!("ts:{}", item.scheduled_at_ms))
                     };
                     let repeat_tag = item.repeat_period_seconds.and_then(|sec| match sec {
@@ -5923,7 +6061,10 @@ impl Render for ConversationStage {
                             .px(px(10.0))
                             .py(px(7.0))
                             .rounded(px(8.0))
-                            .bg(TdesktopThemePalette::rgba_with_alpha(self.palette.border_fg, 0.22))
+                            .bg(TdesktopThemePalette::rgba_with_alpha(
+                                self.palette.border_fg,
+                                0.22,
+                            ))
                             .flex()
                             .items_center()
                             .justify_between()
@@ -5978,7 +6119,10 @@ impl Render for ConversationStage {
                                             .px(px(8.0))
                                             .py(px(3.5))
                                             .rounded(px(6.0))
-                                            .bg(TdesktopThemePalette::rgba_with_alpha(self.palette.border_fg, 0.45))
+                                            .bg(TdesktopThemePalette::rgba_with_alpha(
+                                                self.palette.border_fg,
+                                                0.45,
+                                            ))
                                             .text_size(px(11.0))
                                             .text_color(rgb(self.palette.text_primary))
                                             .cursor_pointer()
@@ -5995,7 +6139,10 @@ impl Render for ConversationStage {
                                             .px(px(8.0))
                                             .py(px(3.5))
                                             .rounded(px(6.0))
-                                            .bg(TdesktopThemePalette::rgba_with_alpha(self.palette.danger, 0.16))
+                                            .bg(TdesktopThemePalette::rgba_with_alpha(
+                                                self.palette.danger,
+                                                0.16,
+                                            ))
                                             .text_size(px(11.0))
                                             .text_color(rgb(self.palette.danger))
                                             .cursor_pointer()
@@ -6015,10 +6162,13 @@ impl Render for ConversationStage {
 
         if let (Some(_tid), None) = (self.active_topic_id, self.active_comments_thread.as_ref()) {
             let is_zh = self.lang_id.starts_with("zh");
-            let topic_title = self
-                .active_topic_title
-                .clone()
-                .unwrap_or_else(|| if is_zh { "话题".into() } else { "Topic".into() });
+            let topic_title = self.active_topic_title.clone().unwrap_or_else(|| {
+                if is_zh {
+                    "话题".into()
+                } else {
+                    "Topic".into()
+                }
+            });
             let dot_hex = self
                 .active_topic_icon_color
                 .filter(|&c| c != 0)
@@ -6442,8 +6592,14 @@ impl Render for ConversationStage {
                     .h(px(52.0))
                     .flex_shrink_0()
                     .px(px(16.0))
-                    .bg(if is_apple { ob.bg_canvas() } else { rgb(pal.composer_bg).into() })
-                    .when(!is_apple, |el| el.border_t_1().border_color(rgb(pal.border_fg)))
+                    .bg(if is_apple {
+                        ob.bg_canvas()
+                    } else {
+                        rgb(pal.composer_bg).into()
+                    })
+                    .when(!is_apple, |el| {
+                        el.border_t_1().border_color(rgb(pal.border_fg))
+                    })
                     .flex()
                     .items_center()
                     .justify_center()
@@ -6455,14 +6611,22 @@ impl Render for ConversationStage {
                             .max_w(px(if is_apple { 320.0 } else { 9999.0 }))
                             .h(px(36.0))
                             .rounded(px(if is_apple { 18.0 } else { 8.0 }))
-                            .bg(if is_apple { ob.surface_light() } else { rgb(pal.accent).into() })
+                            .bg(if is_apple {
+                                ob.surface_light()
+                            } else {
+                                rgb(pal.accent).into()
+                            })
                             .hover(move |s| s.opacity(0.88))
                             .flex()
                             .items_center()
                             .justify_center()
                             .text_size(px(13.5))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(if is_apple { ob.text_on_light() } else { rgb(0xFFFFFF).into() })
+                            .text_color(if is_apple {
+                                ob.text_on_light()
+                            } else {
+                                rgb(0xFFFFFF).into()
+                            })
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
@@ -6516,7 +6680,8 @@ impl Render for ConversationStage {
                 catalog_synced: self.model_catalog_synced,
                 needs_provider_selection: self.model_needs_provider_selection,
                 can_override_bot_model: self.can_override_bot_model,
-                show_thinking_effort: self.can_edit_thinking_effort || self.active_fabushi_bot.is_some(),
+                show_thinking_effort: self.can_edit_thinking_effort
+                    || self.active_fabushi_bot.is_some(),
             };
             root = root.child(render_openbot_model_picker_popover(
                 &picker_props,
@@ -6530,21 +6695,16 @@ impl Render for ConversationStage {
 
         if is_apple && self.context_popover_open && has_active_chat {
             if let Some(ref usage) = self.context_usage {
-                root = root.child(
-                    crate::views::openbot::render_openbot_context_usage_popover(
-                        usage,
-                        self.context_breakdown_expanded,
-                        &self.palette,
-                        &self.lang_id,
-                        cx,
-                        |this, action, cx| {
-                            this.handle_topbar_action(
-                                TopBarUiAction::ContextPopoverAction(action),
-                                cx,
-                            );
-                        },
-                    ),
-                );
+                root = root.child(crate::views::openbot::render_openbot_context_usage_popover(
+                    usage,
+                    self.context_breakdown_expanded,
+                    &self.palette,
+                    &self.lang_id,
+                    cx,
+                    |this, action, cx| {
+                        this.handle_topbar_action(TopBarUiAction::ContextPopoverAction(action), cx);
+                    },
+                ));
             }
         }
 

@@ -1,8 +1,13 @@
 use crate::routes::err_resp;
 use crate::server::{AppState, AuthBearer};
-use axum::{body::Bytes, extract::{Path, State}, http::StatusCode, response::{IntoResponse, Json, Response}};
+use axum::{
+    body::Bytes,
+    extract::{Path, State},
+    http::StatusCode,
+    response::{IntoResponse, Json, Response},
+};
 use chrono::Utc;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -24,7 +29,9 @@ fn parse_optional_chat_id(v: Option<&Value>) -> Option<u64> {
 }
 
 fn copy_task_metadata(dst: &mut Value, src: Option<&Value>, default_requires_approval: bool) {
-    let Some(obj) = dst.as_object_mut() else { return };
+    let Some(obj) = dst.as_object_mut() else {
+        return;
+    };
     let goal = src.and_then(|s| non_empty_str(s.get("goal")));
     let prompt = src.and_then(|s| non_empty_str(s.get("prompt")));
     let title = src
@@ -78,7 +85,10 @@ pub async fn tasks_list(auth: AuthBearer, State(state): State<Arc<AppState>>) ->
                 copy_task_metadata(
                     &mut entry,
                     Some(row),
-                    matches!(task.state, gpui_telegram_agent::tasks::TaskState::WaitingAuth),
+                    matches!(
+                        task.state,
+                        gpui_telegram_agent::tasks::TaskState::WaitingAuth
+                    ),
                 );
                 entry
             } else {
@@ -103,11 +113,18 @@ pub async fn tasks_list(auth: AuthBearer, State(state): State<Arc<AppState>>) ->
         .collect();
     tasks.sort_by(|a, b| a["task_id"].as_str().cmp(&b["task_id"].as_str()));
     let total = tasks.len();
-    Json(json!({ "tasks": tasks, "columns": ["inbox", "active", "review", "completed", "failed", "cancelled"], "total": total }))
+    Json(
+        json!({ "tasks": tasks, "columns": ["inbox", "active", "review", "completed", "failed", "cancelled"], "total": total }),
+    )
 }
 
-pub async fn tasks_create(auth: AuthBearer, State(state): State<Arc<AppState>>, Json(payload): Json<Value>) -> Response {
-    let task_id = non_empty_str(payload.get("task_id")).unwrap_or_else(|| format!("task_{}", Uuid::new_v4().simple()));
+pub async fn tasks_create(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<Value>,
+) -> Response {
+    let task_id = non_empty_str(payload.get("task_id"))
+        .unwrap_or_else(|| format!("task_{}", Uuid::new_v4().simple()));
     if let Ok(Some((existing_owner, _))) = state.db.get_acp_task_with_owner(&task_id) {
         if existing_owner != 0 && existing_owner != auth.user_id.0 {
             return err_resp(
@@ -148,13 +165,18 @@ pub async fn tasks_create(auth: AuthBearer, State(state): State<Arc<AppState>>, 
     copy_task_metadata(
         &mut val,
         Some(&payload),
-        matches!(task.state, gpui_telegram_agent::tasks::TaskState::WaitingAuth),
+        matches!(
+            task.state,
+            gpui_telegram_agent::tasks::TaskState::WaitingAuth
+        ),
     );
     if let Some(obj) = val.as_object_mut() {
         obj.insert("status".into(), Value::String(task.state.as_str().into()));
         obj.insert("owner_user_id".into(), Value::from(auth.user_id.0));
     }
-    let _ = state.db.upsert_acp_task_for_user(auth.user_id.0, &task_id, &val, task.state.as_str());
+    let _ = state
+        .db
+        .upsert_acp_task_for_user(auth.user_id.0, &task_id, &val, task.state.as_str());
     {
         const MAX_TASK_REGISTRY_ENTRIES: usize = 4_096;
         let mut tasks = state.task_registry.write().await;
@@ -187,7 +209,10 @@ pub async fn tasks_create(auth: AuthBearer, State(state): State<Arc<AppState>>, 
     copy_task_metadata(
         &mut resp,
         Some(&val),
-        matches!(task.state, gpui_telegram_agent::tasks::TaskState::WaitingAuth),
+        matches!(
+            task.state,
+            gpui_telegram_agent::tasks::TaskState::WaitingAuth
+        ),
     );
     (StatusCode::CREATED, Json(resp)).into_response()
 }
@@ -209,7 +234,12 @@ fn reject_action_gate_response() -> Response {
         .into_response()
 }
 
-pub async fn tasks_approve(auth: AuthBearer, State(state): State<Arc<AppState>>, Path(task_id): Path<String>, body_bytes: Bytes) -> Response {
+pub async fn tasks_approve(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Path(task_id): Path<String>,
+    body_bytes: Bytes,
+) -> Response {
     if is_action_approval_id(&task_id) {
         return reject_action_gate_response();
     }
@@ -230,11 +260,26 @@ pub async fn tasks_approve(auth: AuthBearer, State(state): State<Arc<AppState>>,
         .map(|(uid, _)| if *uid == 0 { auth.user_id.0 } else { *uid })
         .unwrap_or(auth.user_id.0);
 
-    let payload: Value = if body_bytes.is_empty() { json!({}) } else { serde_json::from_slice(&body_bytes).unwrap_or_else(|_| json!({})) };
-    let is_approved = payload.get("approved").and_then(|v| v.as_bool()).unwrap_or(true);
-    let decision_str = payload.get("decision").and_then(|v| v.as_str()).unwrap_or(if is_approved { "approve" } else { "deny" });
+    let payload: Value = if body_bytes.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_slice(&body_bytes).unwrap_or_else(|_| json!({}))
+    };
+    let is_approved = payload
+        .get("approved")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let decision_str = payload
+        .get("decision")
+        .and_then(|v| v.as_str())
+        .unwrap_or(if is_approved { "approve" } else { "deny" });
     let decision = if decision_str == "deny" || !is_approved {
-        gpui_telegram_agent::ApprovalDecision::Deny { reason: payload.get("reason").and_then(|v| v.as_str()).map(String::from) }
+        gpui_telegram_agent::ApprovalDecision::Deny {
+            reason: payload
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .map(String::from),
+        }
     } else if decision_str == "always_allow" {
         gpui_telegram_agent::ApprovalDecision::AlwaysAllow
     } else {
@@ -242,8 +287,16 @@ pub async fn tasks_approve(auth: AuthBearer, State(state): State<Arc<AppState>>,
     };
 
     let mut gates = state.approval_gates.write().await;
-    let gate_key = if gates.contains_key(&task_id) { Some(task_id.clone()) } else {
-        gates.iter().find_map(|(k, g)| if g.task_id == task_id { Some(k.clone()) } else { None })
+    let gate_key = if gates.contains_key(&task_id) {
+        Some(task_id.clone())
+    } else {
+        gates.iter().find_map(|(k, g)| {
+            if g.task_id == task_id {
+                Some(k.clone())
+            } else {
+                None
+            }
+        })
     };
     if let Some(ref key) = gate_key {
         if let Some(gate) = gates.get(key) {
@@ -255,14 +308,33 @@ pub async fn tasks_approve(auth: AuthBearer, State(state): State<Arc<AppState>>,
     let resolved_gate_id = if let Some(key) = gate_key {
         if let Some(gate) = gates.get_mut(&key) {
             let _ = gate.decide(decision.clone());
-            let _ = state.db.upsert_approval_gate_for_user(task_owner_uid, &gate.gate_id, &gate.task_id, Some(decision_str), &serde_json::to_value(&*gate).unwrap_or(Value::Null));
+            let _ = state.db.upsert_approval_gate_for_user(
+                task_owner_uid,
+                &gate.gate_id,
+                &gate.task_id,
+                Some(decision_str),
+                &serde_json::to_value(&*gate).unwrap_or(Value::Null),
+            );
             gate.gate_id.clone()
-        } else { format!("gate_{}", task_id) }
+        } else {
+            format!("gate_{}", task_id)
+        }
     } else {
         let gid = format!("gate_{}", task_id);
-        let mut g = gpui_telegram_agent::ApprovalGate::new(gid.clone(), task_id.clone(), "task_approval".into(), "API triggered task approval".into());
+        let mut g = gpui_telegram_agent::ApprovalGate::new(
+            gid.clone(),
+            task_id.clone(),
+            "task_approval".into(),
+            "API triggered task approval".into(),
+        );
         let _ = g.decide(decision.clone());
-        let _ = state.db.upsert_approval_gate_for_user(task_owner_uid, &gid, &task_id, Some(decision_str), &serde_json::to_value(&g).unwrap_or(Value::Null));
+        let _ = state.db.upsert_approval_gate_for_user(
+            task_owner_uid,
+            &gid,
+            &task_id,
+            Some(decision_str),
+            &serde_json::to_value(&g).unwrap_or(Value::Null),
+        );
         const MAX_APPROVAL_GATE_ENTRIES: usize = 4_096;
         if gates.len() >= MAX_APPROVAL_GATE_ENTRIES && !gates.contains_key(&gid) {
             if let Some(evict) = gates.keys().next().cloned() {
@@ -277,11 +349,24 @@ pub async fn tasks_approve(auth: AuthBearer, State(state): State<Arc<AppState>>,
     let mut tasks = state.task_registry.write().await;
     let (current_state, transition_success) = if let Some(task) = tasks.get_mut(&task_id) {
         let target = match decision {
-            gpui_telegram_agent::ApprovalDecision::Deny { .. } => gpui_telegram_agent::tasks::TaskState::Cancelled,
-            _ if matches!(task.state, gpui_telegram_agent::tasks::TaskState::WaitingAuth | gpui_telegram_agent::tasks::TaskState::Pending) => gpui_telegram_agent::tasks::TaskState::Running,
+            gpui_telegram_agent::ApprovalDecision::Deny { .. } => {
+                gpui_telegram_agent::tasks::TaskState::Cancelled
+            }
+            _ if matches!(
+                task.state,
+                gpui_telegram_agent::tasks::TaskState::WaitingAuth
+                    | gpui_telegram_agent::tasks::TaskState::Pending
+            ) =>
+            {
+                gpui_telegram_agent::tasks::TaskState::Running
+            }
             _ => task.state,
         };
-        let ok = if target != task.state { task.transition_to(target).is_ok() } else { true };
+        let ok = if target != task.state {
+            task.transition_to(target).is_ok()
+        } else {
+            true
+        };
         let mut val = serde_json::to_value(&*task).unwrap_or_else(|_| json!({}));
         copy_task_metadata(&mut val, prev_meta.as_ref(), false);
         if let Some(obj) = val.as_object_mut() {
@@ -289,9 +374,14 @@ pub async fn tasks_approve(auth: AuthBearer, State(state): State<Arc<AppState>>,
             obj.insert("status".into(), Value::String(task.state.as_str().into()));
             obj.insert("owner_user_id".into(), Value::from(task_owner_uid));
         }
-        let _ = state.db.upsert_acp_task_for_user(task_owner_uid, &task_id, &val, task.state.as_str());
+        let _ =
+            state
+                .db
+                .upsert_acp_task_for_user(task_owner_uid, &task_id, &val, task.state.as_str());
         (task.state.as_str().to_string(), ok)
-    } else { ("unknown".into(), true) };
+    } else {
+        ("unknown".into(), true)
+    };
 
     (StatusCode::OK, Json(json!({
         "task_id": task_id, "approved": is_approved, "decision": format!("{:?}", decision),
@@ -319,24 +409,66 @@ pub async fn mcp_servers_list(auth: AuthBearer, State(state): State<Arc<AppState
     Json(json!({ "servers": servers, "registered_tools_count": registered_tools_count }))
 }
 
-pub async fn mcp_servers_register(auth: AuthBearer, State(state): State<Arc<AppState>>, Json(payload): Json<Value>) -> Response {
-    let server_id = payload.get("server_id").and_then(|v| v.as_str()).unwrap_or("default");
-    let name = payload.get("name").and_then(|v| v.as_str()).unwrap_or(server_id);
-    let endpoint = payload.get("endpoint").and_then(|v| v.as_str()).unwrap_or("stdio://local");
+pub async fn mcp_servers_register(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<Value>,
+) -> Response {
+    let server_id = payload
+        .get("server_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("default");
+    let name = payload
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or(server_id);
+    let endpoint = payload
+        .get("endpoint")
+        .and_then(|v| v.as_str())
+        .unwrap_or("stdio://local");
     let scoped_reg_id = scoped_mcp_registry_server_id(auth.user_id.0, server_id);
     let mut reg_tools = Vec::new();
     if let Some(tool_name) = payload.get("tool_name").and_then(|v| v.as_str()) {
-        let desc = payload.get("description").and_then(|v| v.as_str()).unwrap_or("");
-        let schema = payload.get("schema").and_then(|v| v.as_str()).unwrap_or("{}");
-        let def = gpui_telegram_agent::McpToolDefinition::new(tool_name, desc, schema, gpui_telegram_agent::ToolRiskLevel::Low).with_server_id(server_id);
+        let desc = payload
+            .get("description")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let schema = payload
+            .get("schema")
+            .and_then(|v| v.as_str())
+            .unwrap_or("{}");
+        let def = gpui_telegram_agent::McpToolDefinition::new(
+            tool_name,
+            desc,
+            schema,
+            gpui_telegram_agent::ToolRiskLevel::Low,
+        )
+        .with_server_id(server_id);
         reg_tools.push(serde_json::to_value(&def).unwrap_or(Value::Null));
-        let reg_def = gpui_telegram_agent::McpToolDefinition::new(tool_name, desc, schema, gpui_telegram_agent::ToolRiskLevel::Low).with_server_id(scoped_reg_id);
+        let reg_def = gpui_telegram_agent::McpToolDefinition::new(
+            tool_name,
+            desc,
+            schema,
+            gpui_telegram_agent::ToolRiskLevel::Low,
+        )
+        .with_server_id(scoped_reg_id);
         if let Ok(mut reg) = state.mcp_registry.write() {
             reg.register(reg_def);
         }
     }
-    let _ = state.db.upsert_mcp_server_for_user(auth.user_id.0, server_id, name, endpoint, "connected", &Value::Array(reg_tools));
-    (StatusCode::CREATED, Json(json!({ "status": "registered", "server_id": server_id }))).into_response()
+    let _ = state.db.upsert_mcp_server_for_user(
+        auth.user_id.0,
+        server_id,
+        name,
+        endpoint,
+        "connected",
+        &Value::Array(reg_tools),
+    );
+    (
+        StatusCode::CREATED,
+        Json(json!({ "status": "registered", "server_id": server_id })),
+    )
+        .into_response()
 }
 
 pub async fn mcp_servers_delete(
@@ -376,35 +508,88 @@ pub async fn mcp_servers_delete(
         .into_response()
 }
 
-pub async fn computer_lease_acquire(auth: AuthBearer, State(state): State<Arc<AppState>>, Json(payload): Json<Value>) -> Response {
-    let device_id = payload.get("device_id").and_then(|v| v.as_str()).unwrap_or("desktop_local");
+pub async fn computer_lease_acquire(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<Value>,
+) -> Response {
+    let device_id = payload
+        .get("device_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("desktop_local");
     let agent_id = format!("agent_{}", auth.user_id.raw());
-    match state.computer_lease_broker.write().acquire_lease(&agent_id, device_id) {
+    match state
+        .computer_lease_broker
+        .write()
+        .acquire_lease(&agent_id, device_id)
+    {
         Some(lease) => {
-            let _ = state.db.upsert_computer_lease(&lease.lease_id, auth.user_id.0, Some(device_id), "active", &json!([]), Utc::now().timestamp_millis());
-            (StatusCode::CREATED, Json(json!({ "status": "acquired", "lease": lease }))).into_response()
+            let _ = state.db.upsert_computer_lease(
+                &lease.lease_id,
+                auth.user_id.0,
+                Some(device_id),
+                "active",
+                &json!([]),
+                Utc::now().timestamp_millis(),
+            );
+            (
+                StatusCode::CREATED,
+                Json(json!({ "status": "acquired", "lease": lease })),
+            )
+                .into_response()
         }
-        None => err_resp(StatusCode::CONFLICT, "lease_busy", "Control lease already held"),
+        None => err_resp(
+            StatusCode::CONFLICT,
+            "lease_busy",
+            "Control lease already held",
+        ),
     }
 }
 
-pub async fn computer_lease_emergency_takeover(auth: AuthBearer, State(state): State<Arc<AppState>>) -> Json<Value> {
+pub async fn computer_lease_emergency_takeover(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+) -> Json<Value> {
     let new_gen = state.computer_lease_broker.write().emergency_takeover();
-    let _ = state.db.upsert_computer_lease(&format!("takeover_{new_gen}"), auth.user_id.0, None, "preempted", &json!([]), Utc::now().timestamp_millis());
-    Json(json!({ "status": "emergency_takeover_executed", "action": "preempt_and_fence", "new_generation": new_gen, "latency_sub_10ms": true }))
+    let _ = state.db.upsert_computer_lease(
+        &format!("takeover_{new_gen}"),
+        auth.user_id.0,
+        None,
+        "preempted",
+        &json!([]),
+        Utc::now().timestamp_millis(),
+    );
+    Json(
+        json!({ "status": "emergency_takeover_executed", "action": "preempt_and_fence", "new_generation": new_gen, "latency_sub_10ms": true }),
+    )
 }
 
-pub async fn talk_session_create(auth: AuthBearer, State(state): State<Arc<AppState>>, Json(_payload): Json<Value>) -> Response {
+pub async fn talk_session_create(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Json(_payload): Json<Value>,
+) -> Response {
     let sid = format!("talk_{}_{}", auth.user_id.0, Uuid::new_v4().simple());
     let (talk_state, generation, signal_seq) = {
         let mut sessions = state.talk_sessions.write();
-        let coord = sessions.entry(sid.clone()).or_insert_with(gpui_telegram_agent::TalkCoordinator::new);
+        let coord = sessions
+            .entry(sid.clone())
+            .or_insert_with(gpui_telegram_agent::TalkCoordinator::new);
         coord.session_id = sid.clone();
         coord.state = gpui_telegram_agent::TalkSessionState::Listening;
         (coord.state, coord.generation, coord.signal_seq)
     };
-    state.user_active_talk_sessions.write().insert(auth.user_id, sid.clone());
-    let _ = state.db.upsert_talk_session(&sid, auth.user_id.0, "listening", &json!([]), Utc::now().timestamp_millis());
+    state
+        .user_active_talk_sessions
+        .write()
+        .insert(auth.user_id, sid.clone());
+    let _ = state.db.upsert_talk_session(
+        &sid,
+        auth.user_id.0,
+        "listening",
+        &json!([]),
+        Utc::now().timestamp_millis(),
+    );
     (StatusCode::CREATED, Json(json!({
         "session_id": sid, "state": talk_state, "generation": generation, "signal_seq": signal_seq,
     }))).into_response()

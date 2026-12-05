@@ -7,16 +7,12 @@ use std::path::Path;
 use std::sync::Arc;
 
 use gpui::{App, AppContext, AsyncApp, Context, Entity, WeakEntity};
-use gpui_telegram_client::{
-    ClientDomainEvent, TelegramBotSyncInput, TelegramHumanSyncInput,
-};
+use gpui_telegram_client::{ClientDomainEvent, TelegramBotSyncInput, TelegramHumanSyncInput};
 use gpui_telegram_proto::contracts::CreateChatRequest;
 
 use crate::i18n::tr_str;
 use crate::views::boxes::modal_types::ModalDialogKind;
-use crate::views::community::{
-    ActiveCommunityInput, CommunityWorkspace, CommunityWorkspaceAction,
-};
+use crate::views::community::{ActiveCommunityInput, CommunityWorkspace, CommunityWorkspaceAction};
 use crate::views::content_hub::ContentHubInputTarget;
 use crate::views::nav_rail::NavDestination;
 use crate::views::shell::{ActiveWorkspacePanel, AppShell};
@@ -117,7 +113,8 @@ impl AppShell {
                     last_input_gen = cur_gen;
                     let preedit_matches = cur_input != ActiveCommunityInput::None
                         && shell.community_ime_preedit_input_gen == Some(cur_gen);
-                    let community_unoccluded = shell.active_panel == ActiveWorkspacePanel::Community
+                    let community_unoccluded = shell.active_panel
+                        == ActiveWorkspacePanel::Community
                         && !shell.has_community_visual_occlusion_overlay(cx);
                     if cur_input != ActiveCommunityInput::None {
                         if community_unoccluded {
@@ -278,10 +275,8 @@ impl AppShell {
                 display_name: dname,
                 bio: (!fb.description.trim().is_empty()).then(|| fb.description.clone()),
                 avatar_media_id: None,
-                avatar_shape: (!fb.avatar_shape.trim().is_empty())
-                    .then(|| fb.avatar_shape.clone()),
-                avatar_color: (!fb.avatar_color.trim().is_empty())
-                    .then(|| fb.avatar_color.clone()),
+                avatar_shape: (!fb.avatar_shape.trim().is_empty()).then(|| fb.avatar_shape.clone()),
+                avatar_color: (!fb.avatar_color.trim().is_empty()).then(|| fb.avatar_color.clone()),
                 bot_model: (!fb.preferred_model.trim().is_empty())
                     .then(|| fb.preferred_model.clone()),
                 bot_capabilities: if fb.coding_agent.is_some() {
@@ -291,7 +286,9 @@ impl AppShell {
                 },
                 bot_persona: (!fb.title.trim().is_empty())
                     .then(|| fb.title.clone())
-                    .or_else(|| (!fb.description.trim().is_empty()).then(|| fb.description.clone())),
+                    .or_else(|| {
+                        (!fb.description.trim().is_empty()).then(|| fb.description.clone())
+                    }),
             });
         }
         for mb in &self.miniapps.my_bots {
@@ -315,15 +312,12 @@ impl AppShell {
                 display_name: dname,
                 bio,
                 avatar_media_id: None,
-                avatar_shape: (!mb.avatar_shape.trim().is_empty())
-                    .then(|| mb.avatar_shape.clone()),
-                avatar_color: (!mb.avatar_color.trim().is_empty())
-                    .then(|| mb.avatar_color.clone()),
+                avatar_shape: (!mb.avatar_shape.trim().is_empty()).then(|| mb.avatar_shape.clone()),
+                avatar_color: (!mb.avatar_color.trim().is_empty()).then(|| mb.avatar_color.clone()),
                 bot_model: (!mb.preferred_model.trim().is_empty())
                     .then(|| mb.preferred_model.clone()),
                 bot_capabilities: mb.commands.iter().map(|c| c.command.clone()).collect(),
-                bot_persona: (!mb.ai_persona.trim().is_empty())
-                    .then(|| mb.ai_persona.clone()),
+                bot_persona: (!mb.ai_persona.trim().is_empty()).then(|| mb.ai_persona.clone()),
             });
         }
 
@@ -478,11 +472,7 @@ impl AppShell {
     }
 
     /// Bridges a `ClientDomainEvent::CommunityEvent` directly into `AppShell`.
-    pub fn handle_community_domain_event(
-        &mut self,
-        ev: ClientDomainEvent,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn handle_community_domain_event(&mut self, ev: ClientDomainEvent, cx: &mut Context<Self>) {
         if let ClientDomainEvent::CommunityEvent {
             event_kind,
             community_id,

@@ -231,7 +231,10 @@ impl MemoryManager {
         if let Some(dir) = &self.base_dir {
             std::fs::create_dir_all(dir)?;
             let target_path = dir.join(file_name);
-            let tmp_path = dir.join(format!(".{file_name}.{}.tmp", uuid::Uuid::new_v4().simple()));
+            let tmp_path = dir.join(format!(
+                ".{file_name}.{}.tmp",
+                uuid::Uuid::new_v4().simple()
+            ));
             std::fs::write(&tmp_path, content)?;
             std::fs::rename(&tmp_path, &target_path)?;
         }
@@ -272,7 +275,11 @@ impl MemoryManager {
         Ok(cleaned)
     }
 
-    fn build_read_result(target: MemoryTarget, raw: String, entries: Vec<String>) -> MemoryReadResult {
+    fn build_read_result(
+        target: MemoryTarget,
+        raw: String,
+        entries: Vec<String>,
+    ) -> MemoryReadResult {
         let char_limit = target.char_limit();
         let char_count = raw.chars().count();
         let remaining_chars = char_limit.saturating_sub(char_count);
@@ -496,13 +503,6 @@ impl MemoryManager {
         self.capture_session_snapshot(session_id)
     }
 
-    pub fn clear_session_snapshot(&self, session_id: &str) {
-        self.snapshots.write().remove(session_id);
-        if let Some(store) = &self.store {
-            let _ = store.kv_delete("memory_snapshot", &self.scoped_kv_key(session_id));
-        }
-    }
-
     // =========================================================================
     // SOUL.md Persona Persistence
     // =========================================================================
@@ -540,57 +540,18 @@ impl MemoryManager {
         if raw.trim().is_empty() {
             return Ok(MemoryQuarantineQueue::new());
         }
-        serde_json::from_str::<MemoryQuarantineQueue>(&raw)
-            .map_err(|e| TelegramError::Serialization(format!("Invalid memory quarantine JSON: {e}")))
+        serde_json::from_str::<MemoryQuarantineQueue>(&raw).map_err(|e| {
+            TelegramError::Serialization(format!("Invalid memory quarantine JSON: {e}"))
+        })
     }
 
     pub fn save_quarantine_queue(&self, queue: &MemoryQuarantineQueue) -> Result<()> {
         let serialized = serde_json::to_string_pretty(queue)?;
-        self.write_blob(MEMORY_QUARANTINE_FILE, "memory_quarantine_json", &serialized)
-    }
-
-    /// Quarantines a memory proposal originating from a multi-party group/team chat so untrusted
-    /// participants cannot directly mutate the bot's long-term `MEMORY.md` or `USER.md`.
-    pub fn propose_group_memory(
-        &self,
-        source_chat_id: i64,
-        proposed_by: impl Into<String>,
-        target: MemoryTarget,
-        content: impl Into<String>,
-    ) -> Result<QuarantinedMemoryProposal> {
-        let mut queue = self.load_quarantine_queue()?;
-        let proposal = queue.propose_from_group(source_chat_id, proposed_by, target, content)?;
-        self.save_quarantine_queue(&queue)?;
-        Ok(proposal)
-    }
-
-    pub fn list_pending_quarantine(&self) -> Result<Vec<QuarantinedMemoryProposal>> {
-        Ok(self.load_quarantine_queue()?.list_pending())
-    }
-
-    /// Approves a quarantined proposal and atomically promotes it into `MEMORY.md` or `USER.md`.
-    pub fn approve_quarantined_memory(
-        &self,
-        proposal_id: &str,
-        reviewer: impl Into<String>,
-    ) -> Result<(QuarantinedMemoryProposal, MemoryMutationResult)> {
-        let mut queue = self.load_quarantine_queue()?;
-        let res = queue.approve_and_promote(proposal_id, reviewer, self)?;
-        self.save_quarantine_queue(&queue)?;
-        Ok(res)
-    }
-
-    /// Rejects a quarantined proposal without touching `MEMORY.md` or `USER.md`.
-    pub fn reject_quarantined_memory(
-        &self,
-        proposal_id: &str,
-        reviewer: impl Into<String>,
-        reason: Option<String>,
-    ) -> Result<QuarantinedMemoryProposal> {
-        let mut queue = self.load_quarantine_queue()?;
-        let res = queue.reject(proposal_id, reviewer, reason)?;
-        self.save_quarantine_queue(&queue)?;
-        Ok(res)
+        self.write_blob(
+            MEMORY_QUARANTINE_FILE,
+            "memory_quarantine_json",
+            &serialized,
+        )
     }
 
     pub fn list_memory_rollups(&self) -> Result<Vec<MemoryRollupEntry>> {
@@ -600,67 +561,6 @@ impl MemoryManager {
         }
         serde_json::from_str::<Vec<MemoryRollupEntry>>(&raw)
             .map_err(|e| TelegramError::Serialization(format!("Invalid memory rollup JSON: {e}")))
-    }
-
-    /// Consolidates current memory entries into a bounded hierarchical rollup entry
-    /// (Daily / Weekly / Monthly "Dreaming" summary) persisted alongside `MEMORY.md`.
-    pub fn consolidate_memory_rollup(
-        &self,
-        horizon: MemoryRollupHorizon,
-        period_key: impl Into<String>,
-        target: MemoryTarget,
-    ) -> Result<MemoryRollupEntry> {
-        let period = period_key.into().trim().to_string();
-        if period.is_empty() {
-            return Err(TelegramError::Validation(
-                "Memory rollup period_key cannot be empty".into(),
-            ));
-        }
-        let read = self.read(target)?;
-        let mut deduped = Vec::new();
-        let mut seen = BTreeSet::new();
-        for entry in read.entries {
-            let norm = entry.trim().to_string();
-            if !norm.is_empty() && seen.insert(norm.to_lowercase()) {
-                deduped.push(norm);
-            }
-        }
-
-        let summary_raw = if deduped.is_empty() {
-            format!("[{}:{}] No entries recorded.", horizon.as_str(), period)
-        } else {
-            let bullets: Vec<String> = deduped.iter().map(|e| format!("- {e}")).collect();
-            format!(
-                "[{}:{} | {} | {} item(s)]\n{}",
-                horizon.as_str(),
-                period,
-                target.file_name(),
-                deduped.len(),
-                bullets.join("\n")
-            )
-        };
-        let summary = truncate_chars_bounded(&summary_raw, MAX_ROLLUP_SUMMARY_CHARS);
-
-        let entry = MemoryRollupEntry {
-            rollup_id: format!("rlp_{}", uuid::Uuid::new_v4().simple()),
-            horizon,
-            period_key: period.clone(),
-            summary,
-            source_entry_count: deduped.len(),
-            source_entries: deduped,
-            consolidated_at_ms: now_ms(),
-        };
-
-        let mut rollups = self.list_memory_rollups()?;
-        rollups.retain(|r| !(r.horizon == horizon && r.period_key == period));
-        rollups.push(entry.clone());
-        if rollups.len() > MAX_ROLLUP_ENTRIES {
-            let drain_count = rollups.len() - MAX_ROLLUP_ENTRIES;
-            rollups.drain(0..drain_count);
-        }
-        let serialized = serde_json::to_string_pretty(&rollups)?;
-        self.write_blob(MEMORY_ROLLUP_FILE, "memory_rollup_json", &serialized)?;
-        Ok(entry)
     }
 }
 
@@ -759,10 +659,6 @@ impl MemoryQuarantineQueue {
             .filter(|p| p.status == QuarantineStatus::Pending)
             .cloned()
             .collect()
-    }
-
-    pub fn list_all(&self) -> &[QuarantinedMemoryProposal] {
-        &self.proposals
     }
 
     pub fn get(&self, proposal_id: &str) -> Option<&QuarantinedMemoryProposal> {
@@ -902,7 +798,11 @@ impl Default for SoulProfile {
 }
 
 impl SoulProfile {
-    pub fn new(name: impl Into<String>, role: impl Into<String>, persona: impl Into<String>) -> Self {
+    pub fn new(
+        name: impl Into<String>,
+        role: impl Into<String>,
+        persona: impl Into<String>,
+    ) -> Self {
         let mut profile = Self {
             name: name.into(),
             role: role.into(),
@@ -964,9 +864,15 @@ impl SoulProfile {
                 let lower = h2.trim().to_ascii_lowercase();
                 section = if lower.contains("role") || lower.contains("identity") {
                     Section::Role
-                } else if lower.contains("tone") || lower.contains("style") || lower.contains("voice") {
+                } else if lower.contains("tone")
+                    || lower.contains("style")
+                    || lower.contains("voice")
+                {
                     Section::Tone
-                } else if lower.contains("directive") || lower.contains("rule") || lower.contains("guideline") {
+                } else if lower.contains("directive")
+                    || lower.contains("rule")
+                    || lower.contains("guideline")
+                {
                     Section::Directives
                 } else if lower.contains("trait") || lower.contains("value") {
                     Section::Traits
@@ -1278,7 +1184,10 @@ impl HonchoDialectics {
             ObservationCategory::Fact => &mut profile.facts,
             ObservationCategory::Skill => &mut profile.skills,
         };
-        if !target_vec.iter().any(|item| item.eq_ignore_ascii_case(cleaned)) {
+        if !target_vec
+            .iter()
+            .any(|item| item.eq_ignore_ascii_case(cleaned))
+        {
             target_vec.push(cleaned.to_string());
         }
 
@@ -1438,7 +1347,14 @@ impl HonchoDialectics {
         } else {
             let bullets = matched_observations
                 .iter()
-                .map(|o| format!("[{} | {:.0}%] {}", o.category.as_str(), o.confidence * 100.0, o.content))
+                .map(|o| {
+                    format!(
+                        "[{} | {:.0}%] {}",
+                        o.category.as_str(),
+                        o.confidence * 100.0,
+                        o.content
+                    )
+                })
                 .collect::<Vec<_>>()
                 .join("; ");
             format!("Dialectic insights for '{user_id}': {bullets}")
@@ -1523,7 +1439,10 @@ impl MemoryProvider for LocalFileMemoryProvider {
     fn recall(&self, _user_id: &str, query: &str, limit: usize) -> Result<Vec<MemorySearchItem>> {
         let q = query.trim().to_lowercase();
         let mut results = Vec::new();
-        for (target, label) in [(MemoryTarget::Memory, "memory"), (MemoryTarget::User, "user")] {
+        for (target, label) in [
+            (MemoryTarget::Memory, "memory"),
+            (MemoryTarget::User, "user"),
+        ] {
             let read = self.manager.read(target)?;
             for entry in read.entries {
                 if q.is_empty() || entry.to_lowercase().contains(&q) {
@@ -1686,20 +1605,6 @@ impl MemoryProviderRegistry {
         Self::default()
     }
 
-    pub fn with_builtin(
-        memory: MemoryManager,
-        store: Option<HermesStateStore>,
-        honcho: HonchoDialectics,
-    ) -> Self {
-        let registry = Self::new();
-        registry.register(Arc::new(LocalFileMemoryProvider::new(memory)));
-        if let Some(s) = store {
-            registry.register(Arc::new(SqliteMemoryProvider::new(s)));
-        }
-        registry.register(Arc::new(HonchoMemoryProvider::new(honcho)));
-        registry
-    }
-
     pub fn register(&self, provider: Arc<dyn MemoryProvider>) {
         let name = provider.name().to_string();
         self.providers.write().insert(name.clone(), provider);
@@ -1711,29 +1616,5 @@ impl MemoryProviderRegistry {
 
     pub fn list_providers(&self) -> Vec<String> {
         self.active_order.read().clone()
-    }
-
-    pub fn recall_all(&self, user_id: &str, query: &str, limit: usize) -> Result<Vec<MemorySearchItem>> {
-        let order = self.active_order.read().clone();
-        let providers = self.providers.read();
-        let mut combined = Vec::new();
-        let mut seen = BTreeSet::new();
-        for name in order {
-            if let Some(provider) = providers.get(&name) {
-                for item in provider.recall(user_id, query, limit)? {
-                    let dedup_key = format!("{}:{}", item.category, item.content);
-                    if seen.insert(dedup_key) {
-                        combined.push(item);
-                    }
-                }
-            }
-        }
-        combined.sort_by(|a, b| {
-            b.relevance
-                .partial_cmp(&a.relevance)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        combined.truncate(limit);
-        Ok(combined)
     }
 }

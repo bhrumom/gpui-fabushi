@@ -128,33 +128,16 @@ impl OpenCodeHttpRuntime {
 /// routers never registers duplicate paths in Axum.
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
-        // --- /api/v1/hermes/* OpenCode Session & Worktree Endpoints ---
-        .route("/api/v1/hermes/sessions/import", post(session_import_post))
-        .route("/api/v1/hermes/sessions/{id}/fork", post(session_fork_post))
-        .route("/api/v1/hermes/sessions/{id}/diff", post(session_diff_post))
-        .route("/api/v1/hermes/sessions/{id}/revert", post(session_revert_post))
-        .route("/api/v1/hermes/sessions/{id}/unrevert", post(session_unrevert_post))
-        .route("/api/v1/hermes/sessions/{id}/take-back", post(session_take_back_post))
-        .route(
-            "/api/v1/hermes/sessions/{id}/share",
-            post(session_share_post).delete(session_share_delete),
-        )
-        .route("/api/v1/hermes/shares/{token}", get(shared_session_public_get))
-        .route("/api/v1/hermes/sessions/{id}/mode", post(session_mode_post))
-        .route(
-            "/api/v1/hermes/sessions/{id}/permission-reply",
-            post(session_permission_reply_post),
-        )
-        .route("/api/v1/hermes/sessions/{id}/btw", post(session_btw_post))
-        .route("/api/v1/hermes/sessions/{id}/goal", post(session_goal_post))
+        // Dedicated legacy `/api/v1/hermes/worktrees*` endpoints backed by `opencode_runtime.worktrees`
+        // (distinct from canonical `/api/v1/fabushi/worktrees` on `orca_ide`).
+        // All other `/api/v1/hermes/sessions/*` and `/api/v1/hermes/shares/{token}` paths rewrite
+        // automatically onto `/api/v1/fabushi/*` via `attach_legacy_prefix_rewrite_fallback`.
         .route(
             "/api/v1/hermes/worktrees",
             get(worktrees_list_get).post(worktrees_create_post),
         )
         .route("/api/v1/hermes/worktrees/{id}", delete(worktree_delete))
-        // --- /api/v1/fabushi/* Canonical Mirrors ---
-        // (Canonical `/api/v1/fabushi/worktrees[/{id}]` routes are registered in
-        // `fabushi_harness::canonical_router()` to avoid duplicate Axum routes.)
+        // --- Canonical `/api/v1/fabushi/*` Session Endpoints ---
         .route("/api/v1/fabushi/sessions/import", post(session_import_post))
         .route("/api/v1/fabushi/sessions/{id}/fork", post(session_fork_post))
         .route("/api/v1/fabushi/sessions/{id}/diff", post(session_diff_post))

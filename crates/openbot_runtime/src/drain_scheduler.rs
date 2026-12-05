@@ -192,7 +192,6 @@ pub struct SendChatMessageInput {
     pub attachments: Vec<AttachmentSummary>,
     pub client_message_id: Option<String>,
     pub sender_member: Option<ConversationMessageSender>,
-    pub simulate_primary_rate_limit: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -846,7 +845,6 @@ impl DrainScheduler {
             thread_id: thread_id.clone(),
             prompt: combined_prompt.clone(),
             handoff_prompt: None,
-            simulate_primary_rate_limit: false,
         });
         self.state.lock().active_lanes.remove(&lane_key);
 
@@ -1018,7 +1016,9 @@ impl DrainScheduler {
             .map(|b| b.used_tokens)
             .unwrap_or(history_tokens);
 
-        let pre_handoff = (input.simulate_primary_rate_limit || agent.usage_limit_return.is_some())
+        let pre_handoff = agent
+            .usage_limit_return
+            .is_some()
             .then(|| build_handoff_packet(&snapshot.messages, None, trimmed));
 
         let outcome = self.providers.execute_turn_with_failover(&StartTurnRequest {
@@ -1026,7 +1026,6 @@ impl DrainScheduler {
             thread_id: thread_id.clone(),
             prompt: trimmed.to_string(),
             handoff_prompt: pre_handoff.clone(),
-            simulate_primary_rate_limit: input.simulate_primary_rate_limit,
         })?;
 
         let user_msg_id = input
@@ -1711,10 +1710,10 @@ impl DrainScheduler {
         }
 
         let source_thread_id = self.resolve_thread_id(&agent, input.source_task_id.as_deref())?;
-        let source_busy = input.simulate_source_busy
-            || self
-                .active_turn_id_for_agent(&agent.id, input.source_task_id.as_deref())?
-                .is_some()
+        let _ = input.simulate_source_busy;
+        let source_busy = self
+            .active_turn_id_for_agent(&agent.id, input.source_task_id.as_deref())?
+            .is_some()
             || self
                 .mailbox
                 .lane_active(&agent.id, input.source_task_id.as_deref());

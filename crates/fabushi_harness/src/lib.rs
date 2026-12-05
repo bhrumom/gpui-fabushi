@@ -9,9 +9,14 @@
 
 pub mod atomic_io;
 pub mod brand;
+pub mod brand_preamble;
+pub mod drivers;
 pub mod engine;
+pub mod gateway;
+pub mod group_coord;
 pub mod mcp;
 pub mod memory;
+pub mod opencode_ops;
 pub mod scheduler;
 pub mod security;
 pub mod skills;

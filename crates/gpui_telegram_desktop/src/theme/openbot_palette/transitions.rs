@@ -26,74 +26,54 @@ use super::tokens::OpenBotColorScheme;
 /// View-transition CSS type tag (`theme-sweep.ts:L3`).
 pub const SWEEP_TYPE: &str = "theme-sweep";
 /// Duration of `sweepTheme` in milliseconds (`theme-sweep.ts:L4`).
-pub const SWEEP_MS: u32 = 1200;
-/// Duration of server-switch `beam` in milliseconds (`theme-sweep.ts:L710`).
-pub const BEAM_MS: u32 = 1400;
-/// Hard deadline of `beam` in milliseconds (`BEAM_MS * 2`, `theme-sweep.ts:L711`).
+
+pub use fabushi_ui_specs::theme::transitions::{BEAM_MS, SWEEP_MS, ThemeTransitionKind};
+
+/// Hard deadline of `beam` in milliseconds (`BEAM_MS * 2`).
 pub const BEAM_DEADLINE_MS: u32 = 2800;
 
-/// Leading Gaussian band reach (`theme-sweep.ts:L5`).
+/// Leading Gaussian band reach.
 pub const AHEAD: f32 = 0.14;
-/// Trailing Gaussian band reach (`theme-sweep.ts:L6`).
+/// Trailing Gaussian band reach.
 pub const BEHIND: f32 = 0.32;
-/// Mask reveal lag behind wave crest (`theme-sweep.ts:L7`).
+/// Mask reveal lag behind wave crest.
 pub const REVEAL_LAG: f32 = 0.03;
-/// Mask reveal ramp width (`theme-sweep.ts:L8`).
+/// Mask reveal ramp width.
 pub const REVEAL: f32 = 0.14;
-/// Terminal normalized sweep radius `(1 + BEHIND * 2) / 0.86` (`theme-sweep.ts:L9`).
+/// Terminal normalized sweep radius `(1 + BEHIND * 2) / 0.86`.
 pub const END_RADIUS: f32 = 1.906_976_7;
 
-/// Ripple crest scale (`theme-sweep.ts:L11`).
+/// Ripple crest scale.
 pub const CREST: f32 = 0.09;
-/// Ripple forward push in px (`theme-sweep.ts:L12`).
+/// Ripple forward push in px.
 pub const PUSH: f32 = 22.0;
-/// Ripple trailing trough pull in px (`theme-sweep.ts:L13`).
+/// Ripple trailing trough pull in px.
 pub const PULL: f32 = 8.0;
-/// Lateral edge displacement gain (`theme-sweep.ts:L14`).
+/// Lateral edge displacement gain.
 pub const EDGE_GAIN: f32 = 2.2;
-/// Peak Gaussian blur stdDeviation in px (`theme-sweep.ts:L15`).
+/// Peak Gaussian blur stdDeviation in px.
 pub const BLUR: f32 = 9.0;
-/// Chromatic channel spread (`0.08` -> `[1.08, 1.0, 0.92]`, `theme-sweep.ts:L16, L284-L286`).
+/// Chromatic channel spread (`0.08` -> `[1.08, 1.0, 0.92]`).
 pub const CHANNEL_SPREAD: f32 = 0.08;
 /// Exact R/G/B chromatic displacement multipliers (`[1 + 0.08, 1.0, 1 - 0.08]`).
 pub const CHROMATIC_FACTORS: [f32; 3] = [1.08, 1.0, 0.92];
-/// Ripple ahead span in crest units (`theme-sweep.ts:L17`).
+/// Ripple ahead span in crest units.
 pub const RIPPLE_AHEAD: f32 = 4.0;
-/// Ripple behind span in crest units (`theme-sweep.ts:L18`).
+/// Ripple behind span in crest units.
 pub const RIPPLE_BEHIND: f32 = 6.0;
 
-/// Radial `beam` band spread (`theme-sweep.ts:L712`).
+/// Radial `beam` band spread.
 pub const BEAM_SPREAD: f32 = 0.55;
-/// Peak `beam` wash alpha (`theme-sweep.ts:L713`).
+/// Peak `beam` wash alpha.
 pub const BEAM_ALPHA: f32 = 0.7;
-/// Radial ring crest width (`theme-sweep.ts:L471`).
+/// Radial ring crest width.
 pub const RING_CREST: f32 = 0.12;
-/// Radial ring chromatic push in px (`theme-sweep.ts:L472`).
+/// Radial ring chromatic push in px.
 pub const RING_PUSH: f32 = 44.0;
 
 const ANIM_DEDUP_MS: u64 = 8;
 
-/// Kind of OpenBot theme/server transition (`"sweep_theme" | "beam" | "instant"`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum ThemeTransitionKind {
-    #[default]
-    SweepTheme,
-    Beam,
-    Instant,
-}
-
-impl ThemeTransitionKind {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::SweepTheme => "sweep_theme",
-            Self::Beam => "beam",
-            Self::Instant => "instant",
-        }
-    }
-}
-
-/// Deterministic descriptor for an OpenBot theme sweep or server-switch beam transition.
+/// Deterministic descriptor for a Fabushi theme sweep or server-switch beam transition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThemeTransitionSpec {
     pub kind: ThemeTransitionKind,

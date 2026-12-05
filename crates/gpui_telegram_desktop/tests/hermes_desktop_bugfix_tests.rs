@@ -529,18 +529,7 @@ fn test_desktop_bot_call_inline_routing_and_zero_legacy_persona_contract() {
         all_shell_src.push_str(&src);
     }
 
-    let mut studio_paths = vec![root.join("views/hermes_studio_panels.rs")];
-    let mut studio_subpaths: Vec<_> = std::fs::read_dir(root.join("views/hermes_studio_panels"))
-        .expect("Failed to read views/hermes_studio_panels")
-        .filter_map(|e| e.ok().map(|entry| entry.path()))
-        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("rs"))
-        .collect();
-    studio_subpaths.sort();
-    assert!(
-        !studio_subpaths.is_empty(),
-        "Expected views/hermes_studio_panels/*.rs files"
-    );
-    studio_paths.extend(studio_subpaths);
+    let studio_paths = vec![root.join("views/global_tasks_workspace.rs")];
     for path in studio_paths {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("studio");
         let src = std::fs::read_to_string(&path).unwrap();

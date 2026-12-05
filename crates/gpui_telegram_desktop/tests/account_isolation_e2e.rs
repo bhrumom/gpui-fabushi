@@ -24,7 +24,6 @@ use gpui_telegram_desktop::views::apple_sidebar::{
     AppleSidebarSection, DEFAULT_PINNED_SECTIONS, load_page_rail_pins, save_page_rail_pins,
 };
 use gpui_telegram_desktop::views::browser::{BrowserWorkspace, BrowserWorkspaceConfig};
-use gpui_telegram_desktop::views::openbot::workflow_interactive::WorkflowUiAction;
 use gpui_telegram_desktop::views::shell::AppShell;
 use gpui_telegram_proto::ws::frames::WsServerFrame;
 use openbot_contracts::workflows::WorkflowGraph;
@@ -274,8 +273,6 @@ fn run_headless_appshell_account_isolation_body(cx: &mut App) {
         let ws = s.open_openbot_workspace(cx);
         ws.update(cx, |w, _| {
             w.open_workflows_page();
-            w.dispatch_workflow_action(WorkflowUiAction::CreateNewWorkflow);
-            w.dispatch_workflow_action(WorkflowUiAction::ApplyTemplate("weeklyReport"));
         });
 
         // Account A custom preferences + passcode lock + custom sidebar pins + inspector/stage drafts
@@ -300,16 +297,6 @@ fn run_headless_appshell_account_isolation_body(cx: &mut App) {
         let s = shell.read(cx);
         assert_eq!(s.active_account_scope.as_ref(), Some(&scope_a));
         assert_eq!(s.preferences_dir, s.storage_layout().account_dir(&scope_a));
-        assert_eq!(
-            s.openbot_workspace
-                .as_ref()
-                .unwrap()
-                .read(cx)
-                .workflow_canvas
-                .library
-                .len(),
-            1
-        );
     }
 
     // 2. Click "Add Account" -> tears down all in-memory state while preserving Account A on disk
@@ -347,17 +334,6 @@ fn run_headless_appshell_account_isolation_body(cx: &mut App) {
         assert!(s.sidebar.read(cx).dialogs.is_empty());
         assert!(s.stage.read(cx).messages.is_empty());
         assert_eq!(
-            s.openbot_workspace
-                .as_ref()
-                .unwrap()
-                .read(cx)
-                .workflow_canvas
-                .library
-                .len(),
-            0,
-            "Account B must NOT see Account A's OpenBot workflows"
-        );
-        assert_eq!(
             s.apple_sidebar.read(cx).pinned_sections,
             DEFAULT_PINNED_SECTIONS.to_vec(),
             "Account B must NOT inherit Account A's page rail pins"
@@ -394,17 +370,6 @@ fn run_headless_appshell_account_isolation_body(cx: &mut App) {
         assert_eq!(s.client.local_store.get_cached_dialog_summaries().len(), 1);
         assert_eq!(s.sidebar.read(cx).dialogs.len(), 1);
         assert_eq!(s.stage.read(cx).active_chat_id, Some(5001));
-        assert_eq!(
-            s.openbot_workspace
-                .as_ref()
-                .unwrap()
-                .read(cx)
-                .workflow_canvas
-                .library
-                .len(),
-            1,
-            "Account A's OpenBot workflow must survive A -> B -> A switching"
-        );
         assert_eq!(
             s.apple_sidebar.read(cx).pinned_sections,
             vec![AppleSidebarSection::Workflows]

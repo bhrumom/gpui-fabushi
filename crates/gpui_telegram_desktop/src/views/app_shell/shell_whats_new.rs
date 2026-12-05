@@ -18,7 +18,6 @@ use crate::app::whats_new::{
     PendingUpdateHandoff, WhatsNewGroupType, WhatsNewNotes, WhatsNewRelease,
     WhatsNewStartupDecision, DEFAULT_CHANGELOG_URL, OPEN_FIX_LIMIT,
 };
-use crate::components::bloub_avatar::{render_app_logo_tinted, AppLogoState, AppLogoVariant};
 use crate::theme::assets::{tg_icon_rgba, IconName};
 use crate::views::app_shell::provider_reauth::open_external_url_in_system_browser;
 use crate::views::shell::AppShell;
@@ -465,7 +464,6 @@ impl AppShell {
         } else {
             (0x1C1C1E, 0xF5F5F6)
         };
-        let logo_state = AppLogoState::new(AppLogoVariant::Production);
 
         let releases: &[WhatsNewRelease] = match &wn.notes {
             WhatsNewNotes::Ready(rels) => rels.as_slice(),
@@ -832,13 +830,17 @@ impl AppShell {
                     .child(
                         div()
                             .mb(px(12.0))
-                            .child(render_app_logo_tinted(
-                                &logo_state,
-                                0.0,
-                                56.0,
-                                logo_bg_rgb,
-                                logo_eye_rgb,
-                            )),
+                            .w(px(56.0))
+                            .h(px(56.0))
+                            .rounded(px(14.0))
+                            .bg(rgb(logo_bg_rgb))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(24.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(logo_eye_rgb))
+                            .child("F"),
                     )
                     .child(
                         div()

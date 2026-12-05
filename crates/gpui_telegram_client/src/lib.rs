@@ -88,7 +88,7 @@ pub use net::{
     InstallAutomationAppResponse, InstalledAutomationApp, ListAutomationAppsQuery,
     ListAutomationAppsResponse, ListInstalledAutomationAppsResponse, PublishAutomationAppRequest,
     RecordAutomationRunRequest, RecordAutomationRunResponse, UninstallAutomationAppResponse,
-    AUTOMATION_APP_SCHEMA_VERSION_V1, OrcaClient, OrcaClientError,
+    AUTOMATION_APP_SCHEMA_VERSION_V1, FabushiClient, FabushiClientError, OrcaClient, OrcaClientError,
     count_bsky_graphemes, decompress_jetstream_payload, extract_bsky_facets,
     format_accept_labelers, format_jetstream_ws_url, image_proxy_url, resolve_atproto_base_url,
     validate_atproto_proxy, validate_xrpc_header_value, validate_xrpc_nsid, AcceptLabelerSpec,
@@ -149,4 +149,3 @@ pub use r#main::*;
 pub mod dialogs;
 pub mod history;
 pub use history::*;
-pub mod wallet;

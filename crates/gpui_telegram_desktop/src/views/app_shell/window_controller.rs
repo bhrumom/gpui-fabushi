@@ -60,7 +60,7 @@ impl WindowController {
     pub fn with_id(id: WindowId) -> Self {
         Self {
             id,
-            title: "Telegram Desktop".to_string(),
+            title: "Fabushi".to_string(),
             is_visible: true,
             is_active: true,
             is_locked: false,

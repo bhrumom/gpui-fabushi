@@ -20,7 +20,6 @@ use gpui_telegram_desktop::views::content_hub::{
     ContentHubSection, ContentHubWorkspace, CustomServerFormDraft, MarketplaceHubState,
     MarketplaceNavTab, MarketplaceRoute,
 };
-use gpui_telegram_desktop::views::openbot::MarketplacePageState;
 use openbot_runtime::OpenBotHostRuntime;
 use openbot_runtime::agent_lifecycle::CreateAgentRequest;
 use openbot_runtime::platform::marketplace::{MarketplaceTab, openbot_marketplace_catalog};
@@ -162,9 +161,6 @@ fn test_openbot_marketplace_catalog_exact_266_connectors_29_agents_40_skills() {
     let total_apps: usize = counts.values().sum();
     assert_eq!(total_apps, 266);
 
-    // Verify secondary OpenBot MarketplacePageState is also backed by the full 335-item catalog
-    let secondary = MarketplacePageState::new(false);
-    assert_eq!(secondary.items.len(), 9 + 257 + 29 + 40);
 }
 
 #[test]

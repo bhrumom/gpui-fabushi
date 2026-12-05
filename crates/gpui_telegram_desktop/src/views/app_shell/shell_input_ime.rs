@@ -111,14 +111,6 @@ impl AppShell {
         if self.channel_create_dialog.is_some() || self.global_search_modal.is_some() {
             return ShellInputTarget::Absorbed;
         }
-        // Z #15.8: Top-Z Non-Themable Orca SecuritySurfaceModal
-        if self.orca_security_modal.is_some() {
-            return ShellInputTarget::OrcaSecurityModal;
-        }
-        // Z #15.5: Top-Level Orca ScopedJumpPalette (`Cmd+J`)
-        if self.orca_jump_palette.is_some() {
-            return ShellInputTarget::OrcaJumpPalette;
-        }
         // Z #15: ComputerWorkbench (terminal/PTY or non-terminal absorber)
         if self.overlays.computer_overlay.is_some() {
             return match self.active_computer_terminal_overlay(cx) {
@@ -255,52 +247,6 @@ impl AppShell {
                 ShellInputTarget::Absorbed
             };
         }
-        // Z #1: Base Workspace — OrcaBotsWorkspace
-        if self.active_panel == ActiveWorkspacePanel::OrcaBots {
-            if self
-                .orca_bots_workspace
-                .as_ref()
-                .is_some_and(|w| w.read(cx).has_active_security_modal())
-            {
-                return ShellInputTarget::OrcaSecurityModal;
-            }
-            if sb.search_focused {
-                return ShellInputTarget::SidebarSearch;
-            }
-            let bots_focused = !self.main_menu_drawer.read(cx).is_open
-                && self
-                    .orca_bots_workspace
-                    .as_ref()
-                    .is_some_and(|w| w.read(cx).has_active_text_input());
-            return if bots_focused {
-                ShellInputTarget::OrcaBotsInput
-            } else {
-                ShellInputTarget::Absorbed
-            };
-        }
-        // Z #1: Base Workspace — OrcaIdeWorkspace
-        if self.active_panel == ActiveWorkspacePanel::OrcaIde {
-            if self
-                .orca_ide_workspace
-                .as_ref()
-                .is_some_and(|w| w.read(cx).has_active_security_modal())
-            {
-                return ShellInputTarget::OrcaSecurityModal;
-            }
-            if sb.search_focused {
-                return ShellInputTarget::SidebarSearch;
-            }
-            let ide_focused = !self.main_menu_drawer.read(cx).is_open
-                && self
-                    .orca_ide_workspace
-                    .as_ref()
-                    .is_some_and(|w| w.read(cx).has_active_text_input());
-            return if ide_focused {
-                ShellInputTarget::OrcaIdeInput
-            } else {
-                ShellInputTarget::Absorbed
-            };
-        }
         // Z #1: Base Workspace — OpenBotWorkspaceShell
         if self.active_panel == ActiveWorkspacePanel::OpenBot {
             return if !self.main_menu_drawer.read(cx).is_open && self.openbot_workspace.is_some() {
@@ -414,8 +360,6 @@ impl AppShell {
             || self.is_publish_review_modal_active(cx)
             || self.overlays.is_passcode_locked
             || self.overlays.whats_new.open
-            || self.orca_security_modal.is_some()
-            || self.orca_jump_palette.is_some()
             || self.rtc_talk.talk_mode_overlay.is_some()
             || self.overlays.media_viewer_overlay.is_some()
             || self.overlays.iv_viewer_overlay.is_some()
@@ -781,14 +725,7 @@ impl AppShell {
             ShellInputTarget::AuthWizard => self.auth_wizard.read(cx).active_text_and_preedit(),
             ShellInputTarget::PasscodeLock => (self.overlays.passcode_unlock_input.clone(), pre()),
             ShellInputTarget::OrcaSecurityModal => (String::new(), None),
-            ShellInputTarget::OrcaJumpPalette => {
-                let q = self
-                    .orca_jump_palette
-                    .as_ref()
-                    .map(|jp| jp.read(cx).state().query.clone())
-                    .unwrap_or_default();
-                (q, pre())
-            }
+            ShellInputTarget::OrcaJumpPalette => (String::new(), None),
             ShellInputTarget::ComputerTerminal(ov) => {
                 let (committed, term_pre) = ov.read(cx).terminal_text_and_preedit(cx);
                 (committed, term_pre.or_else(pre))
@@ -877,25 +814,7 @@ impl AppShell {
                 let txt = self
                     .openbot_workspace
                     .as_ref()
-                    .map(|ws| {
-                        let w = ws.read(cx);
-                        if w.global_search.open {
-                            w.global_search.query.clone()
-                        } else if w.show_channel_create_dialog {
-                            w.channel_editor.name.clone()
-                        } else if w.conversation.search.open {
-                            w.conversation.search.query.clone()
-                        } else if w.active_page == crate::views::openbot::OpenBotPage::Workflows {
-                            w.workflow_active_input_text().to_string()
-                        } else if w.active_page == crate::views::openbot::OpenBotPage::Agents
-                            && w.agents.is_empty()
-                            && w.active_target == crate::views::openbot::ActiveOpenBotTarget::None
-                        {
-                            w.first_agent_setup.purpose.clone()
-                        } else {
-                            w.composer.text.clone()
-                        }
-                    })
+                    .map(|ws| ws.read(cx).active_input_text().to_string())
                     .unwrap_or_default();
                 (txt, pre())
             }
@@ -980,15 +899,7 @@ impl AppShell {
                 self.overlays.passcode_unlock_error = None;
             }
             ShellInputTarget::OrcaSecurityModal => return,
-            ShellInputTarget::OrcaJumpPalette => {
-                if let Some(jp) = self.orca_jump_palette.clone() {
-                    let now_ms = chrono::Utc::now().timestamp_millis();
-                    jp.update(cx, |p, pcx| {
-                        p.state_mut().set_query(String::new(), now_ms);
-                        pcx.notify();
-                    });
-                }
-            }
+            ShellInputTarget::OrcaJumpPalette => {}
             ShellInputTarget::ComputerTerminal(ov) => {
                 ov.update(cx, |w, wcx| w.clear_terminal_input(wcx));
             }
@@ -1076,23 +987,7 @@ impl AppShell {
             ShellInputTarget::OpenBotInput => {
                 if let Some(ws) = self.openbot_workspace.clone() {
                     ws.update(cx, |w, wcx| {
-                        if w.global_search.open {
-                            w.global_search.set_query(String::new(), 0.0, w.now_ms);
-                        } else if w.show_channel_create_dialog {
-                            w.channel_editor.set_name(String::new());
-                        } else if w.conversation.search.open {
-                            w.conversation.run_search("");
-                        } else if w.active_page == crate::views::openbot::OpenBotPage::Workflows {
-                            w.clear_workflow_active_input();
-                        } else if w.active_page == crate::views::openbot::OpenBotPage::Agents
-                            && w.agents.is_empty()
-                            && w.active_target == crate::views::openbot::ActiveOpenBotTarget::None
-                        {
-                            let _ = w.first_agent_setup.set_purpose(String::new());
-                        } else {
-                            w.composer.text.clear();
-                            w.composer.close_picker();
-                        }
+                        w.clear_active_input();
                         wcx.notify();
                     });
                 }
@@ -1205,15 +1100,7 @@ impl AppShell {
                 }
             }
             ShellInputTarget::OrcaSecurityModal => {}
-            ShellInputTarget::OrcaJumpPalette => {
-                if !clean.is_empty()
-                    && let Some(jp) = self.orca_jump_palette.clone()
-                {
-                    jp.update(cx, |p, pcx| {
-                        let _ = p.insert_committed_text(&clean, pcx);
-                    });
-                }
-            }
+            ShellInputTarget::OrcaJumpPalette => {}
             ShellInputTarget::ComputerTerminal(ov) => {
                 if !clean.is_empty() {
                     ov.update(cx, |w, wcx| w.push_terminal_text(&clean, wcx));
@@ -1366,20 +1253,7 @@ impl AppShell {
                     });
                 }
             }
-            ShellInputTarget::OrcaBotsInput => {
-                if let Some(ob) = self.orca_bots_workspace.clone() {
-                    ob.update(cx, |w, wcx| {
-                        let _ = w.insert_committed_text(raw_text, wcx);
-                    });
-                }
-            }
-            ShellInputTarget::OrcaIdeInput => {
-                if let Some(oi) = self.orca_ide_workspace.clone() {
-                    oi.update(cx, |w, wcx| {
-                        let _ = w.insert_committed_text(raw_text, wcx);
-                    });
-                }
-            }
+            ShellInputTarget::OrcaBotsInput | ShellInputTarget::OrcaIdeInput => {}
             ShellInputTarget::OpenBotInput => {
                 if let Some(ws) = self.openbot_workspace.clone() {
                     ws.update(cx, |w, wcx| {
@@ -1530,15 +1404,6 @@ impl AppShell {
                 || (target.is_non_composer_ime_owner() && self.has_active_ime_preedit(cx)))
         {
             self.clear_all_ime_preedits(cx);
-            return true;
-        }
-        // Step 0.5 — Z #15.8 / #15.5: Top-Z Orca SecuritySurfaceModal & ScopedJumpPalette
-        if self.orca_security_modal.is_some() {
-            self.close_orca_security_modal(cx);
-            return true;
-        }
-        if self.orca_jump_palette.is_some() {
-            self.close_scoped_jump_palette(cx);
             return true;
         }
         // Step 1 — Z #15: ComputerWorkbench
@@ -1980,19 +1845,6 @@ impl AppShell {
                 });
                 return true;
             }
-            if let Some(ob) = self.orca_bots_workspace.clone() {
-                let esc_ev = KeyDownEvent {
-                    keystroke: Keystroke {
-                        modifiers: Modifiers::default(),
-                        key: "escape".to_string(),
-                        key_char: None,
-                    },
-                    is_held: false,
-                };
-                if ob.update(cx, |w, wcx| w.handle_key_down(&esc_ev, wcx)) {
-                    return true;
-                }
-            }
             self.active_panel = ActiveWorkspacePanel::Chats;
             self.last_handled_nav_dest = Some(NavDestination::Chats);
             self.sync_nav_rail_destination_silent(NavDestination::Chats, cx);
@@ -2008,19 +1860,6 @@ impl AppShell {
                     scx.notify();
                 });
                 return true;
-            }
-            if let Some(oi) = self.orca_ide_workspace.clone() {
-                let esc_ev = KeyDownEvent {
-                    keystroke: Keystroke {
-                        modifiers: Modifiers::default(),
-                        key: "escape".to_string(),
-                        key_char: None,
-                    },
-                    is_held: false,
-                };
-                if oi.update(cx, |w, wcx| w.handle_key_down(&esc_ev, wcx)) {
-                    return true;
-                }
             }
             self.active_panel = ActiveWorkspacePanel::Chats;
             self.last_handled_nav_dest = Some(NavDestination::Chats);
@@ -2272,31 +2111,7 @@ impl AppShell {
                     cx.notify();
                     return true;
                 }
-                if let Some(jp) = self.orca_jump_palette.clone() {
-                    if key == "tab" {
-                        self.clear_all_ime_preedits(cx);
-                        let handled = jp.update(cx, |p, pcx| p.handle_tab_chip(pcx));
-                        cx.notify();
-                        return handled;
-                    }
-                    let ev = KeyDownEvent {
-                        keystroke: Keystroke {
-                            modifiers: Modifiers {
-                                shift: is_shift,
-                                alt: is_alt,
-                                ..Default::default()
-                            },
-                            key: key.to_string(),
-                            key_char: None,
-                        },
-                        is_held: false,
-                    };
-                    let handled = jp.update(cx, |p, pcx| p.handle_key_down(&ev, pcx));
-                    self.drain_jump_palette_selection(cx);
-                    cx.notify();
-                    return handled;
-                }
-                true
+                false
             }
             ShellInputTarget::ComputerTerminal(ov) => {
                 if key == "backspace"
@@ -2875,28 +2690,6 @@ impl AppShell {
                     cx.notify();
                     return true;
                 }
-                if let Some(ob) = self.orca_bots_workspace.clone() {
-                    if key == "space" {
-                        let handled = ob.update(cx, |w, wcx| w.insert_committed_text(" ", wcx));
-                        cx.notify();
-                        return handled;
-                    }
-                    let ev = KeyDownEvent {
-                        keystroke: Keystroke {
-                            modifiers: Modifiers {
-                                shift: is_shift,
-                                alt: is_alt,
-                                ..Default::default()
-                            },
-                            key: key.to_string(),
-                            key_char: None,
-                        },
-                        is_held: false,
-                    };
-                    let handled = ob.update(cx, |w, wcx| w.handle_key_down(&ev, wcx));
-                    cx.notify();
-                    return handled;
-                }
                 false
             }
             ShellInputTarget::OrcaIdeInput => {
@@ -2909,28 +2702,6 @@ impl AppShell {
                 {
                     cx.notify();
                     return true;
-                }
-                if let Some(oi) = self.orca_ide_workspace.clone() {
-                    if key == "space" {
-                        let handled = oi.update(cx, |w, wcx| w.insert_committed_text(" ", wcx));
-                        cx.notify();
-                        return handled;
-                    }
-                    let ev = KeyDownEvent {
-                        keystroke: Keystroke {
-                            modifiers: Modifiers {
-                                shift: is_shift,
-                                alt: is_alt,
-                                ..Default::default()
-                            },
-                            key: key.to_string(),
-                            key_char: None,
-                        },
-                        is_held: false,
-                    };
-                    let handled = oi.update(cx, |w, wcx| w.handle_key_down(&ev, wcx));
-                    cx.notify();
-                    return handled;
                 }
                 false
             }

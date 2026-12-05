@@ -20,7 +20,6 @@ use openbot_runtime::platform::marketplace::{
 use openbot_storage::{McpServerConfig, McpTransport};
 
 use crate::components::bloub_avatar::plush_felt::render_plush_seed_avatar;
-use crate::components::bloub_avatar::MarketplaceNoMatchPlushState;
 use crate::i18n::tr_str;
 use crate::theme::{IconName, TdesktopThemePalette, tg_icon_rgba};
 use crate::views::content_hub::apple_primitives::{
@@ -376,7 +375,6 @@ fn render_no_match_plush_state(
     cx: &mut Context<ContentHubWorkspace>,
 ) -> Div {
     let ob = pal.openbot_palette();
-    let plush = MarketplaceNoMatchPlushState::new(false);
     div()
         .w_full()
         .py(px(36.0))
@@ -390,7 +388,7 @@ fn render_no_match_plush_state(
         .items_center()
         .justify_center()
         .gap(px(12.0))
-        .child(plush.render_element(124.0))
+        .child(render_plush_seed_avatar("fabushi-marketplace", None, None, openbot_contracts::avatar::AvatarMood::Idle, 0.0, false, 64.0))
         .child(
             div()
                 .text_size(px(13.5))

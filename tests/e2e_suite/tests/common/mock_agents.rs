@@ -7,7 +7,7 @@ use std::collections::HashSet;
 // Production Type Re-Exports (Migrated from M4 Mock Harnesses)
 // ============================================================================
 
-pub use gpui_telegram_agent::multi_agent::{
+pub use gpui_telegram_agent::{
     FloorControlQueue, FloorPriority, LoopBudget, LoopBudgetExceededError, ScopedCapabilityToken,
     SharedGroupWorkspace, DEFAULT_MAX_LOOP_HOPS,
 };

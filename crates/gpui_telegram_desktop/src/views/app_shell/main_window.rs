@@ -204,7 +204,7 @@ impl Render for MainWindow {
                     .flex()
                     .flex_1()
                     .size_full()
-                    .child(div().p(px(16.0)).child("Telegram Desktop App Stage"))
+                    .child(div().p(px(16.0)).child("Fabushi App Stage"))
             )
     }
 }

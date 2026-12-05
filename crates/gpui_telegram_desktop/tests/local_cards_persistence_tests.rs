@@ -642,6 +642,7 @@ async fn body_bg_history_fetch_preserves_cards(app: &mut gpui::AsyncApp) -> Resu
                     session_id: "local_chat_101_bot_9".to_string(),
                     reason: "请在微信公众平台扫码登录".to_string(),
                     paused_at_step: 1,
+                    takeover_reason: None,
                 },
                 cx,
             );
@@ -819,6 +820,7 @@ async fn body_full_restart_persistence_e2e(app: &mut gpui::AsyncApp) -> Result<(
                         session_id: "local_chat_101_bot_9".to_string(),
                         reason: "第 1 次扫码登录".to_string(),
                         paused_at_step: 1,
+                        takeover_reason: None,
                     },
                     cx,
                 );
@@ -848,6 +850,7 @@ async fn body_full_restart_persistence_e2e(app: &mut gpui::AsyncApp) -> Result<(
                         session_id: "local_chat_101_bot_9".to_string(),
                         reason: "第 2 次安全验证".to_string(),
                         paused_at_step: 2,
+                        takeover_reason: None,
                     },
                     cx,
                 );
@@ -960,6 +963,7 @@ async fn body_full_restart_persistence_e2e(app: &mut gpui::AsyncApp) -> Result<(
                     session_id: "local_chat_101_bot_9".to_string(),
                     reason: "重启后的第 3 次接管".to_string(),
                     paused_at_step: 1,
+                    takeover_reason: None,
                 },
                 cx,
             );
@@ -1326,6 +1330,7 @@ async fn body_browser_takeover_complete_wakes_bot_e2e(
                     session_id: sid.clone(),
                     reason: "请完成二次实名验证".to_string(),
                     paused_at_step: 2,
+                    takeover_reason: None,
                 },
                 cx,
             );
@@ -1402,6 +1407,7 @@ async fn body_browser_takeover_complete_wakes_bot_e2e(
                     session_id: sid.clone(),
                     reason: "请扫码确认申报提交".to_string(),
                     paused_at_step: 3,
+                    takeover_reason: None,
                 },
                 cx,
             );

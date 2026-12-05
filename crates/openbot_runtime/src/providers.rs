@@ -65,7 +65,6 @@ pub struct StartTurnRequest {
     pub thread_id: String,
     pub prompt: String,
     pub handoff_prompt: Option<String>,
-    pub simulate_primary_rate_limit: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1187,10 +1186,6 @@ impl ProviderRuntimeManager {
         let turn_id = format!("turn-{}", Uuid::new_v4());
         let primary_model = resolve_model_name(req.agent.provider, &req.agent.model);
 
-        if req.simulate_primary_rate_limit {
-            return self.perform_failover_outcome(req, &turn_id, FailoverCause::RateLimit);
-        }
-
         let primary_res = self.execute_single_provider_sync(
             &req.agent,
             req.agent.provider,
@@ -1226,12 +1221,6 @@ impl ProviderRuntimeManager {
         req: StartTurnRequest,
     ) -> RuntimeResult<TurnExecutionOutcome> {
         let turn_id = format!("turn-{}", Uuid::new_v4());
-        if req.simulate_primary_rate_limit {
-            return self
-                .perform_failover_outcome_async(&req, &turn_id, FailoverCause::RateLimit)
-                .await;
-        }
-
         let primary_model = resolve_model_name(req.agent.provider, &req.agent.model);
         let primary_res = self
             .execute_single_provider_async(

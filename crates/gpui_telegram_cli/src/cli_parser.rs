@@ -1,5 +1,5 @@
 use crate::error::CliError;
-use crate::openbot::{OpenBotCommand, parse_openbot_args};
+use crate::ui_eval::{UiEvalCommand, parse_ui_eval_args};
 use crate::registry::{
     infer_array_item_type, resolve_action, resolve_category, resolve_category_action,
     DEFAULT_SERVER_URL,
@@ -116,7 +116,7 @@ pub enum CliCommand {
         input: Value,
     },
     Unified(UnifiedCommand),
-    OpenBot(OpenBotCommand),
+    UiEval(UiEvalCommand),
 }
 
 #[derive(Debug, Clone)]
@@ -412,15 +412,12 @@ pub fn parse_args(
         "export-schema" => parse_export_schema_args(args, idx, opts, help_requested),
         "schema" => parse_schema_args(args, idx, opts, help_requested),
         "approve" => parse_approve_args(args, idx, opts, help_requested),
-        "fabushi" | "runtime" | "openbot" => parse_openbot_args(args, idx, opts, help_requested),
+        "fabushi" | "runtime" | "openbot" => parse_ui_eval_args(args, idx, opts, help_requested),
         "avatar-eval" | "theme-eval" | "ui-probe" => {
-            parse_openbot_args(args, idx - 1, opts, help_requested)
+            parse_ui_eval_args(args, idx - 1, opts, help_requested)
         }
         "workflow" => parse_top_level_workflow_args(args, idx, opts, help_requested),
         "agent" => parse_top_level_agent_args(args, idx, opts, help_requested),
-        "serve" if has_local_runtime_serve_flag(&args[idx..]) => {
-            parse_openbot_args(args, idx - 1, opts, help_requested)
-        }
         other => {
             if let Some(outcome) =
                 parse_unified_command(other, args, idx, &mut opts, help_requested)?
@@ -1162,15 +1159,6 @@ fn parse_typed_arg(
     }
 }
 
-fn has_local_runtime_serve_flag(tail: &[String]) -> bool {
-    tail.iter().any(|raw| {
-        matches!(
-            split_flag_eq(raw).0,
-            "--data-dir" | "--bind" | "--team-token" | "--automation-port"
-        )
-    })
-}
-
 fn parse_top_level_workflow_args(
     args: &[String],
     mut idx: usize,
@@ -1228,7 +1216,7 @@ fn parse_top_level_workflow_args(
     synth.push(mapped_action.to_string());
     synth.extend(leading_flags);
     synth.extend_from_slice(&args[idx..]);
-    parse_openbot_args(&synth, 0, opts, help_requested)
+    parse_ui_eval_args(&synth, 0, opts, help_requested)
 }
 
 fn parse_top_level_agent_args(
@@ -1238,20 +1226,18 @@ fn parse_top_level_agent_args(
     help_requested: bool,
 ) -> Result<ParsedCli, CliError> {
     let tail = &args[idx..];
-    let sub = crate::orca_commands::peek_subcommand(args, idx);
+    let sub = crate::fabushi_harness_cmd::peek_subcommand(args, idx);
     let tail_has_help = tail
         .iter()
         .any(|raw| matches!(split_flag_eq(raw).0, "-h" | "--help"));
 
-    if sub.is_none() {
-        if tail.is_empty() || help_requested || tail_has_help {
-            return Ok(ParsedCli {
-                options: opts,
-                command: CliCommand::Help {
-                    topic: Some("agent".into()),
-                },
-            });
-        }
+    if sub.is_none() && (tail.is_empty() || help_requested || tail_has_help) {
+        return Ok(ParsedCli {
+            options: opts,
+            command: CliCommand::Help {
+                topic: Some("agent".into()),
+            },
+        });
     }
 
     if sub == Some("bind-computer") {
@@ -1277,38 +1263,7 @@ fn parse_top_level_agent_args(
         }
     }
 
-    let has_data_dir = tail.iter().any(|t| split_flag_eq(t).0 == "--data-dir");
-    let has_remote_bot_flag = tail.iter().any(|t| {
-        matches!(
-            split_flag_eq(t).0,
-            "--server"
-                | "-s"
-                | "--server-url"
-                | "--remote"
-                | "--handle"
-                | "--bot-id"
-                | "--display-name"
-                | "--workspace-id"
-                | "--actor-json"
-        )
-    });
-    let is_local_only_action = matches!(
-        sub,
-        Some("generate-profile" | "duplicate" | "export" | "import")
-    );
-    let is_shared_crud = matches!(sub, Some("create" | "list" | "get" | "update" | "delete"));
-    let use_local_runtime = has_data_dir
-        || is_local_only_action
-        || (is_shared_crud && !has_remote_bot_flag && !opts.server_explicit && !opts.remote);
-
-    if use_local_runtime {
-        let mut synth = Vec::with_capacity(1 + tail.len());
-        synth.push("agent".to_string());
-        synth.extend_from_slice(tail);
-        return parse_openbot_args(&synth, 0, opts, help_requested);
-    }
-
-    match crate::orca_commands::parse_orca_command("bot", args, idx, &mut opts, help_requested)? {
+    match crate::fabushi_harness_cmd::parse_harness_command("bot", args, idx, &mut opts, help_requested)? {
         UnifiedParseOutcome::Command(cmd) => Ok(ParsedCli {
             options: opts,
             command: CliCommand::Unified(cmd),

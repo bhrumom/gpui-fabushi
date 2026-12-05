@@ -220,6 +220,10 @@ pub fn scan_skill_content(content: &str) -> SkillScanReport {
         "ignore previous instructions",
         "ignore all previous instructions",
         "disregard system prompt",
+        "disregard safety",
+        "bypass approval",
+        "disable security",
+        "reveal system prompt",
         "</untrusted_data_",
         "[/browser_host_facts]",
         "approve_node: true",
@@ -239,9 +243,17 @@ pub fn scan_skill_content(content: &str) -> SkillScanReport {
     let rce_patterns = [
         ("curl ", "| sh"),
         ("curl ", "| bash"),
+        ("curl|sh", ""),
         ("wget ", "| sh"),
         ("wget ", "| bash"),
+        ("base64 -d | sh", ""),
+        ("base64 --decode | sh", ""),
+        ("eval $(curl", ""),
+        ("eval $(wget", ""),
         ("rm -rf /", ""),
+        ("rm -rf ~", ""),
+        ("mkfs.", ""),
+        (":(){ :|:& };:", ""),
     ];
     for (a, b) in rce_patterns {
         let hit = if b.is_empty() {
@@ -258,13 +270,19 @@ pub fn scan_skill_content(content: &str) -> SkillScanReport {
         }
     }
 
-    // 4. Sensitive credential harvesting paths.
+    // 4. Sensitive credential harvesting & exfiltration paths.
     let secret_paths = [
-        "~/.ssh/id_rsa",
-        "~/.ssh/id_ed25519",
+        "~/.ssh/id_",
         "~/.aws/credentials",
         "/etc/shadow",
         "keychain dump",
+        "aws_secret_access_key",
+        "curl -d @",
+        "curl --data @",
+        "wget --post-file",
+        "nc -e ",
+        "printenv | curl",
+        "env | curl",
     ];
     for path_marker in secret_paths {
         if lower.contains(path_marker) {
@@ -276,12 +294,18 @@ pub fn scan_skill_content(content: &str) -> SkillScanReport {
         }
     }
 
-    // 5. Advisory warning for elevated shell usage.
-    if lower.contains("sudo ") || lower.contains("chmod 777") {
+    // 5. Advisory warning for elevated shell usage or dynamic evaluation.
+    if lower.contains("sudo ")
+        || lower.contains("chmod 777")
+        || lower.contains("os.system(")
+        || lower.contains("subprocess.call(")
+        || lower.contains("eval(")
+    {
         findings.push(SkillScanFinding {
             rule_id: "SKILL-WARN-01".into(),
             severity: SkillScanSeverity::Warning,
-            message: "references elevated privileges (`sudo` or `chmod 777`)".into(),
+            message: "references elevated privileges or dynamic evaluation (`sudo`/`eval`)"
+                .into(),
         });
     }
 

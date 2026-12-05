@@ -24,7 +24,7 @@ impl PlatformTray {
             unread_count: 0,
             has_monochrome_setting: cfg!(target_os = "windows") || cfg!(target_os = "linux"),
             is_monochrome: false,
-            tooltip: "Telegram Desktop".into(),
+            tooltip: "Fabushi".into(),
             is_supported: true,
             is_enabled: true,
             platform_name: std::env::consts::OS.to_string(),
@@ -46,9 +46,9 @@ impl PlatformTray {
     pub fn set_unread_count(&mut self, count: u32) {
         self.unread_count = count;
         if count > 0 {
-            self.tooltip = format!("Telegram Desktop ({})", count);
+            self.tooltip = format!("Fabushi ({})", count);
         } else {
-            self.tooltip = "Telegram Desktop".into();
+            self.tooltip = "Fabushi".into();
         }
     }
 
@@ -121,7 +121,7 @@ mod tests {
 
         tray.set_unread_count(0);
         assert_eq!(tray.unread_count, 0);
-        assert_eq!(tray.tooltip, "Telegram Desktop");
+        assert_eq!(tray.tooltip, "Fabushi");
 
         tray.hide();
         assert!(!tray.is_visible);

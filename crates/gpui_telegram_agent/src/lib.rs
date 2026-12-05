@@ -4,7 +4,6 @@ pub mod computer;
 pub mod fabushi_bot;
 pub mod hermes;
 pub mod mcp;
-pub mod multi_agent;
 pub mod opencode;
 pub mod talk;
 pub mod tasks;
@@ -52,7 +51,7 @@ pub use fabushi::{
     FabushiToolContext, FabushiToolExecutor, FabushiTurnRequest, FabushiTurnResult,
 };
 
-pub use multi_agent::{
+pub use fabushi_harness::group_coord::{
     evaluate_group_wake_gate, evaluate_outbound_turn_review, is_explicit_pass_sentinel,
     FloorControlQueue, FloorPriority, FloorTurnGrant, GroupWakeBotCandidate, GroupWakeBotScore,
     GroupWakeGateDecision, GroupWakeGateInput, GroupWakeReason, GroupWorkspaceBridge,

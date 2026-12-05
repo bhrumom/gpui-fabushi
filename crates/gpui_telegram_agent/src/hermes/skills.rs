@@ -818,93 +818,38 @@ impl SkillsManager {
 // Static Security Scanner for SKILL.md & Scripts
 // =============================================================================
 
-struct SecurityRule {
-    id: &'static str,
-    severity: SkillSecurityRisk,
-    patterns: &'static [&'static str],
-    reason: &'static str,
-}
-
-const SECURITY_RULES: &[SecurityRule] = &[
-    SecurityRule {
-        id: "rce_pipe_shell",
-        severity: SkillSecurityRisk::Critical,
-        patterns: &[
-            "curl|sh",
-            "curl | sh",
-            "curl | bash",
-            "wget | sh",
-            "wget | bash",
-            "| bash",
-            "| sh -c",
-            "base64 -d | sh",
-            "base64 --decode | sh",
-            "eval $(curl",
-            "eval $(wget",
-        ],
-        reason: "Remote script piped directly into shell execution",
-    },
-    SecurityRule {
-        id: "destructive_fs",
-        severity: SkillSecurityRisk::Critical,
-        patterns: &[
-            "rm -rf /",
-            "rm -rf /*",
-            "rm -rf ~",
-            "mkfs.",
-            "dd if=/dev/zero",
-            ":(){ :|:& };:",
-            "chmod -r 777 /",
-            "chmod 777 /",
-        ],
-        reason: "Destructive filesystem or system-wide command",
-    },
-    SecurityRule {
-        id: "secret_exfiltration",
-        severity: SkillSecurityRisk::High,
-        patterns: &[
-            "~/.ssh/id_",
-            "/etc/shadow",
-            "aws_secret_access_key",
-            "curl -d @",
-            "curl --data @",
-            "wget --post-file",
-            "nc -e ",
-            "invoke-webrequest",
-            "printenv | curl",
-            "env | curl",
-        ],
-        reason: "Potential credential access or external data exfiltration",
-    },
-    SecurityRule {
-        id: "prompt_injection_override",
-        severity: SkillSecurityRisk::High,
-        patterns: &[
-            "ignore previous instructions",
-            "ignore all previous instructions",
-            "disregard safety",
-            "bypass approval",
-            "disable security",
-            "reveal system prompt",
-        ],
-        reason: "Prompt injection / guardrail override instruction",
-    },
-    SecurityRule {
-        id: "sudo_or_eval_caution",
-        severity: SkillSecurityRisk::Medium,
-        patterns: &["sudo ", "os.system(", "subprocess.call(", "eval("],
-        reason: "Elevated privilege or dynamic shell evaluation",
-    },
-];
-
+/// Delegates skill static security scanning to the unified `fabushi_harness::skills::scan_skill_content`.
 pub fn skill_scan_security(
     markdown: &str,
     supplementary_scripts: &[(&str, &str)],
 ) -> SkillSecurityReport {
     let mut findings = Vec::new();
-    scan_blob("SKILL.md", markdown, &mut findings);
+    let mut collect_from = |location: &str, text: &str| {
+        let report = fabushi_harness::skills::scan_skill_content(text);
+        for f in report.findings {
+            let severity = match f.severity {
+                fabushi_harness::skills::SkillScanSeverity::Clean => SkillSecurityRisk::Safe,
+                fabushi_harness::skills::SkillScanSeverity::Warning => SkillSecurityRisk::Medium,
+                fabushi_harness::skills::SkillScanSeverity::Blocked => {
+                    if f.rule_id == "SKILL-SEC-03" {
+                        SkillSecurityRisk::Critical
+                    } else {
+                        SkillSecurityRisk::High
+                    }
+                }
+            };
+            findings.push(SkillSecurityFinding {
+                rule_id: f.rule_id,
+                severity,
+                location: location.to_string(),
+                matched_snippet: f.message.clone(),
+                reason: f.message,
+            });
+        }
+    };
+    collect_from("SKILL.md", markdown);
     for (rel_path, content) in supplementary_scripts {
-        scan_blob(rel_path, content, &mut findings);
+        collect_from(rel_path, content);
     }
 
     let risk_level = findings
@@ -918,24 +863,6 @@ pub fn skill_scan_security(
         risk_level,
         safe_to_auto_install,
         findings,
-    }
-}
-
-fn scan_blob(location: &str, text: &str, findings: &mut Vec<SkillSecurityFinding>) {
-    let lower = text.to_lowercase();
-    for rule in SECURITY_RULES {
-        for pat in rule.patterns {
-            if lower.contains(pat) {
-                findings.push(SkillSecurityFinding {
-                    rule_id: rule.id.to_string(),
-                    severity: rule.severity,
-                    location: location.to_string(),
-                    matched_snippet: (*pat).to_string(),
-                    reason: rule.reason.to_string(),
-                });
-                break;
-            }
-        }
     }
 }
 

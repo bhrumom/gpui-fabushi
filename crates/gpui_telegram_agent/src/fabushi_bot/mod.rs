@@ -33,7 +33,7 @@ use bot_browser::script_app::{
 use bot_browser::types::BotBrowserError;
 use browser_policy::OriginPolicyConfig;
 use crate::mcp::{McpRegistry, ToolPermissionDock};
-use crate::multi_agent::GroupWorkspaceBridge;
+use fabushi_harness::group_coord::GroupWorkspaceBridge;
 use chrono::Utc;
 use fabushi_messaging_core::actor::ActorId;
 use fabushi_messaging_core::bot::{BotCommand, BotInvocation, BotProfile, BotRegistry};

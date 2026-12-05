@@ -15,7 +15,7 @@ use gpui_telegram_proto::creations::CreationKind;
 use openbot_contracts::providers::AgentProviderId;
 use serde::{Deserialize, Serialize};
 
-use crate::components::bloub_avatar::{ServerPlushLogo, render_server_plush_logo};
+use crate::components::avatar::render_plush_bot_avatar;
 use crate::components::openbot_model_picker::render_provider_icon;
 use crate::i18n::tr_str;
 use crate::theme::{
@@ -1080,8 +1080,7 @@ impl Render for AppleAppSidebar {
         } else {
             "fabushi-workspace".to_string()
         };
-        let account_logo =
-            ServerPlushLogo::new(account_seed).with_size(layout.bottom_items.account_tile_px);
+        let account_logo_tile_px = layout.bottom_items.account_tile_px;
 
         let is_zh = self.language_id.starts_with("zh");
         let ring_spec = UsageRingSpec::DEFAULT;
@@ -1636,7 +1635,7 @@ impl Render for AppleAppSidebar {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(render_server_plush_logo(&account_logo))
+                            .child(render_plush_bot_avatar(&account_seed, None, None, None, account_logo_tile_px, openbot_contracts::avatar::AvatarMood::Idle, None))
                             .child(
                                 div()
                                     .absolute()

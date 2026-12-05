@@ -30,7 +30,7 @@ impl SpecificMacPMac {
         Self {
             appkit_version: 2200.0, // macOS 13+ AppKit milestone
             documents_path: "~/Documents".into(),
-            app_data_path: "~/Library/Application Support/Telegram Desktop".into(),
+            app_data_path: "~/Library/Application Support/Fabushi".into(),
             dock_menu_items: Vec::new(),
             ignore_activation_timeout_ms: Self::IGNORE_ACTIVATION_TIMEOUT_MS,
         }

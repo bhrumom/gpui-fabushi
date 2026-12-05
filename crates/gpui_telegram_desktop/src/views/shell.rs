@@ -60,10 +60,8 @@ use crate::views::composer::limit_tray::{
 use crate::views::composer::BotKeyboard;
 use crate::views::nav_rail::NavDestination;
 use crate::views::openbot::{
-    CreditLedgerEntry, OPENBOT_SYNTHETIC_DIALOG_PREFIX, OpenBotRuntimeBridge,
-    OpenBotWorkspaceEvent, OpenBotWorkspaceShell, TelegramBidirectionalProjection,
+    CreditLedgerEntry, OpenBotWorkspaceEvent, OpenBotWorkspaceShell,
     UsageAndCreditsState, UsageAndCreditsUiAction, load_openbot_host_analytics_scoped,
-    load_telegram_bidirectional_projection,
 };
 use crate::views::openbot::agent_studio::{
     GlobalSearchResultItem, GlobalSearchSectionKind, GlobalSearchTab,
@@ -82,10 +80,6 @@ use crate::views::stage::cards::models::MessageContent;
 use crate::views::stage::stage_bars::{
     render_openbot_conversation_header, render_openbot_right_panel_top_slot, OpenBotHeaderProps,
     TopBarUiAction,
-};
-use crate::views::orca::{
-    OrcaBotsWorkspace, OrcaDesktopRuntime, OrcaIdeWorkspace, ScopedJumpPalette,
-    SecuritySurfaceModal,
 };
 use crate::views::openbot::command_palette::{
     CommandPaletteAction, MOD_HOLD_TAB_HINT_DELAY_MS, ModHoldTabHintState, PaletteScope,
@@ -191,11 +185,6 @@ pub struct AppShell {
     /// Unified single local Fabushi Agent Harness anchor coordinating brand paths (`~/.fabushi/`),
     /// durable WAL state (`FabushiStateDb`), approval ledger, and per-account runtime roots.
     pub fabushi_harness: Option<Arc<FabushiLocalHarness>>,
-    pub orca_runtime: Option<Arc<OrcaDesktopRuntime>>,
-    pub orca_bots_workspace: Option<Entity<OrcaBotsWorkspace>>,
-    pub orca_ide_workspace: Option<Entity<OrcaIdeWorkspace>>,
-    pub orca_jump_palette: Option<Entity<ScopedJumpPalette>>,
-    pub orca_security_modal: Option<Entity<SecuritySurfaceModal>>,
     pub community_ime_preedit_input_gen: Option<u64>,
     pub community_pending_share: Option<(String, String)>,
     pub auth_wizard: Entity<AuthWizardView>,
@@ -448,11 +437,6 @@ impl AppShell {
             openbot_workspace: None,
             community_workspace: None,
             fabushi_harness: init_fabushi_harness,
-            orca_runtime: None,
-            orca_bots_workspace: None,
-            orca_ide_workspace: None,
-            orca_jump_palette: None,
-            orca_security_modal: None,
             community_ime_preedit_input_gen: None,
             community_pending_share: None,
             auth_wizard,
@@ -1550,11 +1534,6 @@ impl AppShell {
                 prev_harness.revoke_session_approvals(slug);
             }
         }
-        self.orca_runtime = None;
-        self.orca_bots_workspace = None;
-        self.orca_ide_workspace = None;
-        self.orca_jump_palette = None;
-        self.orca_security_modal = None;
         if let Some(orch) = self.bot_browser.orchestrator.clone() {
             let rt = self.client.runtime().clone();
             rt.spawn(async move {
@@ -2214,11 +2193,6 @@ impl AppShell {
             ws.set_window_width(width_px);
             if let Some(rt) = shared_runtime {
                 ws.set_workflow_runtime(rt);
-            }
-            if data_dir.join("openbot.db").is_file() {
-                if let Ok(bridge) = OpenBotRuntimeBridge::open(&data_dir) {
-                    let _ = bridge.hydrate_workspace_shell(&mut ws);
-                }
             }
             ws.hydrate_workflows_live();
             if let Some((stars, ton, ledger)) = cached_wallet {
@@ -3505,135 +3479,6 @@ impl AppShell {
         ws
     }
 
-    /// Bidirectionally projects live OpenBot Agents (`plush:<seed>`) and Multi-Bot Shared Channels
-    /// (`bloub:<id>`) from `data_dir/openbot.db` into `gpui-telegram`'s native `ChatSidebar` and
-    /// `CanonicalComposer` `@mention` candidates without disturbing baseline Telegram dialogs.
-    pub fn sync_openbot_peers_into_telegram_sidebar(
-        &mut self,
-        data_dir: &Path,
-        cx: &mut Context<Self>,
-    ) -> Result<TelegramBidirectionalProjection, String> {
-        let projection = if data_dir.join("openbot.db").is_file() {
-            let bridge = OpenBotRuntimeBridge::open(data_dir)?;
-            if let Some(ws) = self.openbot_workspace.clone() {
-                ws.update(cx, |shell, wcx| {
-                    let _ = bridge.hydrate_workspace_shell(shell);
-                    wcx.notify();
-                });
-            }
-            bridge.build_telegram_projection()?
-        } else {
-            load_telegram_bidirectional_projection(data_dir)?
-        };
-
-        let proj_clone = projection.clone();
-        self.sidebar.update(cx, |sb, sb_cx| {
-            let stale_ids: Vec<u64> = sb
-                .dialogs
-                .iter()
-                .filter(|d| (d.id & 0xFFFF_0000_0000_0000) == OPENBOT_SYNTHETIC_DIALOG_PREFIX)
-                .map(|d| d.id)
-                .collect();
-            for stale_id in stale_ids {
-                sb.bot_ids.remove(&stale_id);
-                sb.group_chat_ids.remove(&stale_id);
-                sb.bot_fabushi_visuals.remove(&stale_id);
-                sb.bot_grok_avatars.remove(&stale_id);
-            }
-            sb.dialogs.retain(|d| {
-                (d.id & 0xFFFF_0000_0000_0000) != OPENBOT_SYNTHETIC_DIALOG_PREFIX
-            });
-
-            for peer in &proj_clone.projected_agent_peers {
-                sb.dialogs.push(DialogItemModel {
-                    id: peer.synthetic_dialog_id,
-                    peer_name: peer.display_name.clone(),
-                    avatar_initials: peer.avatar_initials.clone(),
-                    avatar_color: peer.avatar_color_rgb,
-                    last_message: peer.subtitle.clone(),
-                    timestamp: "Fabushi".to_string(),
-                    unread_count: peer.unread_count,
-                    is_muted: false,
-                    is_pinned: false,
-                    is_online: true,
-                    typing_indicator: None,
-                    delivery_status: DialogDeliveryStatus::Read,
-                    folder: "Bots".to_string(),
-                });
-                sb.bot_ids.insert(peer.synthetic_dialog_id);
-                sb.bot_fabushi_visuals.insert(
-                    peer.synthetic_dialog_id,
-                    (peer.avatar_initials.clone(), peer.avatar_color_rgb),
-                );
-                sb.bot_grok_avatars.insert(
-                    peer.synthetic_dialog_id,
-                    BotGrokAvatarVisual {
-                        agent_id: peer.openbot_id.clone(),
-                        shape: peer.avatar_spec.clone(),
-                        color: peer.avatar_color_hex.clone(),
-                        execution_state: "idle".to_string(),
-                    },
-                );
-            }
-
-            for peer in &proj_clone.projected_channel_peers {
-                sb.dialogs.push(DialogItemModel {
-                    id: peer.synthetic_dialog_id,
-                    peer_name: peer.display_name.clone(),
-                    avatar_initials: peer.avatar_initials.clone(),
-                    avatar_color: peer.avatar_color_rgb,
-                    last_message: peer.subtitle.clone(),
-                    timestamp: "Fabushi".to_string(),
-                    unread_count: peer.unread_count,
-                    is_muted: false,
-                    is_pinned: false,
-                    is_online: true,
-                    typing_indicator: None,
-                    delivery_status: DialogDeliveryStatus::Read,
-                    folder: "Bots".to_string(),
-                });
-                sb.group_chat_ids.insert(peer.synthetic_dialog_id);
-                sb.bot_grok_avatars.insert(
-                    peer.synthetic_dialog_id,
-                    BotGrokAvatarVisual {
-                        agent_id: peer.openbot_id.clone(),
-                        shape: peer.avatar_spec.clone(),
-                        color: peer.avatar_color_hex.clone(),
-                        execution_state: "idle".to_string(),
-                    },
-                );
-            }
-            sb_cx.notify();
-        });
-
-        self.composer.update(cx, |comp, c_cx| {
-            let mut merged: Vec<(MentionRow, Option<String>)> = comp
-                .autocomplete
-                .all_mention_candidates
-                .iter()
-                .filter(|r| (r.user_id & 0xFFFF_0000_0000_0000) != OPENBOT_SYNTHETIC_DIALOG_PREFIX)
-                .cloned()
-                .map(|r| (r, None))
-                .collect();
-            for peer in &proj_clone.projected_agent_peers {
-                merged.push((
-                    MentionRow::new(
-                        peer.synthetic_dialog_id,
-                        peer.mention_handle.clone(),
-                        peer.display_name.clone(),
-                        true,
-                    ),
-                    Some("Fabushi".to_string()),
-                ));
-            }
-            comp.set_mention_candidates_with_roles(merged);
-            c_cx.notify();
-        });
-
-        cx.notify();
-        Ok(projection)
-    }
-
     /// Mutates `AppPreferences`, persists to disk + `Localstorage`, syncs `SettingsRouter`,
     /// updates locale flag, and propagates active theme/locale across child views.
     pub fn update_preferences<F>(&mut self, cx: &mut Context<Self>, f: F)
@@ -3733,7 +3578,6 @@ impl AppShell {
         self.tab_hint_state.cancel_tab_hints();
         self.flush_draft_journal_on_lifecycle(FlushReason::Hide, cx);
         self.channel_create_dialog = None;
-        self.orca_jump_palette = None;
         self.overlays.media_viewer_overlay = None;
         self.overlays.iv_viewer_overlay = None;
         let _ = self.rtc_talk.audio_player.pause();
@@ -5275,13 +5119,6 @@ impl Render for AppShell {
         let want_external_topbar = show_chat_sidebar && !is_narrow_viewport && pal.is_apple_style();
         let want_external_stage_header =
             want_external_topbar && !is_apple_compose_mode;
-        let want_external_workflow_topbar = self.active_panel == ActiveWorkspacePanel::OpenBot
-            && !is_narrow_viewport
-            && pal.is_apple_style()
-            && self
-                .openbot_workspace
-                .as_ref()
-                .is_some_and(|ws| ws.read(cx).active_page == crate::views::openbot::OpenBotPage::Workflows);
         if self.sidebar.read(cx).external_topbar_hosted != want_external_topbar {
             self.sidebar.update(cx, |sb, _| {
                 sb.external_topbar_hosted = want_external_topbar;
@@ -5291,13 +5128,6 @@ impl Render for AppShell {
             self.stage.update(cx, |st, _| {
                 st.external_header_hosted = want_external_stage_header;
             });
-        }
-        if let Some(ws) = self.openbot_workspace.clone() {
-            if ws.read(cx).workflow_canvas.window_topbar_hosted != want_external_workflow_topbar {
-                ws.update(cx, |w, _| {
-                    w.workflow_canvas.window_topbar_hosted = want_external_workflow_topbar;
-                });
-            }
         }
         let stage_agent_busy = {
             let st = self.stage.read(cx);
@@ -5584,7 +5414,7 @@ impl Render for AppShell {
             .w_full()
             .flex()
             .overflow_hidden()
-            .bg(if is_browser_full_view || want_external_workflow_topbar {
+            .bg(if is_browser_full_view {
                 ob_frame
             } else {
                 ob_canvas
@@ -5630,36 +5460,6 @@ impl Render for AppShell {
                             .h_full()
                             .overflow_hidden()
                             .child(cw.clone()),
-                    )
-                } else {
-                    row
-                }
-            })
-            .when(self.active_panel == ActiveWorkspacePanel::OrcaBots, |row| {
-                if let Some(ref ob_ws) = self.orca_bots_workspace {
-                    row.child(
-                        div()
-                            .id("app-shell-orca-bots-slot")
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .h_full()
-                            .overflow_hidden()
-                            .child(ob_ws.clone()),
-                    )
-                } else {
-                    row
-                }
-            })
-            .when(self.active_panel == ActiveWorkspacePanel::OrcaIde, |row| {
-                if let Some(ref oi) = self.orca_ide_workspace {
-                    row.child(
-                        div()
-                            .id("app-shell-orca-ide-slot")
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .h_full()
-                            .overflow_hidden()
-                            .child(oi.clone()),
                     )
                 } else {
                     row
@@ -6483,56 +6283,8 @@ impl Render for AppShell {
                                                     }
                                                 })
                                         })
-                                        .when(want_external_workflow_topbar, |strip| {
-                                            if let Some(ws_entity) = self.openbot_workspace.clone() {
-                                                let (wf_snap, wf_palette, wf_lang) = {
-                                                    let w = ws_entity.read(cx);
-                                                    (
-                                                        w.workflow_canvas.clone(),
-                                                        w.palette.clone(),
-                                                        w.lang_id.clone(),
-                                                    )
-                                                };
-                                                let ws_for_action = ws_entity.clone();
-                                                strip.child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w(px(0.0))
-                                                        .h_full()
-                                                        .child(
-                                                            crate::views::openbot::render_workflow_window_topbar(
-                                                                &wf_snap,
-                                                                &wf_palette,
-                                                                &wf_lang,
-                                                                sidebar_can_back,
-                                                                sidebar_can_forward,
-                                                                cx,
-                                                                |this, cx| {
-                                                                    this.navigate_chat_history(-1, cx)
-                                                                },
-                                                                |this, cx| {
-                                                                    this.navigate_chat_history(1, cx)
-                                                                },
-                                                                move |_this, action, cx| {
-                                                                    ws_for_action.update(
-                                                                        cx,
-                                                                        |w, wcx| {
-                                                                            w.dispatch_workflow_action(action);
-                                                                            wcx.notify();
-                                                                        },
-                                                                    );
-                                                                    cx.notify();
-                                                                },
-                                                            ),
-                                                        ),
-                                                )
-                                            } else {
-                                                strip
-                                            }
-                                        })
                                         .when(
-                                            !want_external_stage_header
-                                                && !want_external_workflow_topbar,
+                                            !want_external_stage_header,
                                             |strip| {
                                                 strip.child(
                                                     div()
@@ -6615,8 +6367,6 @@ impl Render for AppShell {
                 el.child(self.render_publish_review_modal_overlay(cx))
             })
             .when_some(self.overlays.computer_overlay.clone(), |el, ov| el.child(self.render_remote_computer_overlay(ov)))
-            .when_some(self.orca_jump_palette.clone(), |el, ov| el.child(ov))
-            .when_some(self.orca_security_modal.clone(), |el, ov| el.child(ov))
             .when_some(self.global_search_modal.clone(), |el, ov| el.child(ov))
             .when_some(self.usage_dialog.clone(), |el, ov| {
                 el.child(self.render_usage_dialog_overlay(ov, cx))
@@ -6680,9 +6430,6 @@ impl AppShell {
                 browser_workspace: self.browser_workspace.as_ref(),
                 openbot_workspace: self.openbot_workspace.as_ref(),
                 community_workspace: self.community_workspace.as_ref(),
-                orca_bots_workspace: self.orca_bots_workspace.as_ref(),
-                orca_ide_workspace: self.orca_ide_workspace.as_ref(),
-                orca_jump_palette: self.orca_jump_palette.as_ref(),
                 talk_mode_overlay: self.rtc_talk.talk_mode_overlay.as_ref(),
                 computer_overlay: self.overlays.computer_overlay.as_ref(),
                 media_viewer_overlay: self.overlays.media_viewer_overlay.as_ref(),

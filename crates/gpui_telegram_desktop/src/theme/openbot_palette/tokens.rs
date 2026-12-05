@@ -1,13 +1,14 @@
-//! OpenBot semantic design tokens, custom palette derivation (`paletteTokens`),
-//! CSS Color 4 premultiplied sRGB mixing, OKLab chat-background readability clamping,
-//! file-reference tones, bubble contrast math, and brand/scale constants (`OB-F05`).
-//!
-//! 1:1 port of upstream OpenBot (`23183891`):
-//! - `src/renderer/src/theme-palette.ts`
-//! - `packages/brand/src/{tokens.css, tokens-light.css, chat-colors.ts, file-reference.ts}`
-//! - `src/renderer/src/styles/window-glass.css`
-//! - `packages/contracts/src/{app-appearance.ts, app-interface-size.ts}`
-//! - `packages/ui/src/features/conversation/own-bubble.ts`
+//! GPUI semantic palette (`OpenBotPalette`) and file-reference helpers; core color schemes,
+//! 58 token defaults, CSS Color 4 mixing, and OKLab presets re-exported from `fabushi_ui_specs::theme`.
+
+pub use fabushi_ui_specs::theme::oklab::{
+    CHAT_COLOR_PRESETS, ChatColorPreset, find_chat_color_preset, is_valid_app_font_family,
+    readable_chat_background,
+};
+pub use fabushi_ui_specs::theme::tokens::{
+    AppThemePalette, DARK_DEFAULT_TOKENS, LIGHT_DEFAULT_TOKENS, OpenBotColorScheme,
+    OpenBotThemeColors, ThemePaletteError, srgb_clear, srgb_mix,
+};
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -16,187 +17,6 @@ use std::path::Path;
 use gpui::Rgba;
 use serde::{Deserialize, Serialize};
 
-/// OpenBot base color scheme (`"dark"` or `"light"`).
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
-)]
-#[serde(rename_all = "lowercase")]
-pub enum OpenBotColorScheme {
-    #[default]
-    Dark,
-    Light,
-}
-
-impl OpenBotColorScheme {
-    /// Returns the canonical lowercase identifier (`"dark"` or `"light"`).
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Dark => "dark",
-            Self::Light => "light",
-        }
-    }
-
-    /// Parses `"dark"` or `"light"` strictly.
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw {
-            "dark" => Some(Self::Dark),
-            "light" => Some(Self::Light),
-            _ => None,
-        }
-    }
-
-    /// Returns `true` when the color scheme is `Dark`.
-    pub const fn is_dark(self) -> bool {
-        matches!(self, Self::Dark)
-    }
-
-    /// Returns `true` when the color scheme is `Light`.
-    pub const fn is_light(self) -> bool {
-        matches!(self, Self::Light)
-    }
-}
-
-impl fmt::Display for OpenBotColorScheme {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// The 12 required semantic color slots in a custom OpenBot JSON theme file
-/// (`APP_THEME_PALETTE_COLORS` in `@openbot/contracts/app-appearance`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OpenBotThemeColors {
-    pub canvas: String,
-    pub frame: String,
-    pub sidebar: String,
-    pub surface: String,
-    pub text: String,
-    pub text_muted: String,
-    pub border: String,
-    pub accent: String,
-    pub accent_foreground: String,
-    pub success: String,
-    pub warning: String,
-    pub danger: String,
-}
-
-impl OpenBotThemeColors {
-    /// Exact 12 JSON property keys required in `"colors"`.
-    pub const ALL_JSON_KEYS: [&'static str; 12] = [
-        "canvas",
-        "frame",
-        "sidebar",
-        "surface",
-        "text",
-        "textMuted",
-        "border",
-        "accent",
-        "accentForeground",
-        "success",
-        "warning",
-        "danger",
-    ];
-
-    /// Iterates `(json_key, value)` pairs across all 12 slots in canonical order.
-    pub fn iter_entries(&self) -> [(&'static str, &str); 12] {
-        [
-            ("canvas", self.canvas.as_str()),
-            ("frame", self.frame.as_str()),
-            ("sidebar", self.sidebar.as_str()),
-            ("surface", self.surface.as_str()),
-            ("text", self.text.as_str()),
-            ("textMuted", self.text_muted.as_str()),
-            ("border", self.border.as_str()),
-            ("accent", self.accent.as_str()),
-            ("accentForeground", self.accent_foreground.as_str()),
-            ("success", self.success.as_str()),
-            ("warning", self.warning.as_str()),
-            ("danger", self.danger.as_str()),
-        ]
-    }
-}
-
-/// Validated custom theme palette descriptor (`AppThemePalette`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AppThemePalette {
-    pub id: String,
-    pub name: String,
-    pub scheme: OpenBotColorScheme,
-    pub colors: OpenBotThemeColors,
-}
-
-/// Structured validation and I/O errors for OpenBot theme palettes, colors, and backdrops.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ThemePaletteError {
-    Io(String),
-    OversizedFile(String),
-    InvalidPaletteId(String),
-    InvalidJson(String),
-    InvalidName(String),
-    InvalidAppearance(String),
-    InvalidColor(String),
-    CssInjectionAttempt(String),
-    UnknownBackdropScene(String),
-    InvalidFontFamily(String),
-}
-
-impl ThemePaletteError {
-    /// Canonical error code (`"io_error"`, `"invalid_font_family"`, or `"validation_error"`).
-    pub const fn code(&self) -> &'static str {
-        match self {
-            Self::Io(_) => "io_error",
-            Self::InvalidFontFamily(_) => "invalid_font_family",
-            Self::OversizedFile(_)
-            | Self::InvalidPaletteId(_)
-            | Self::InvalidJson(_)
-            | Self::InvalidName(_)
-            | Self::InvalidAppearance(_)
-            | Self::InvalidColor(_)
-            | Self::CssInjectionAttempt(_)
-            | Self::UnknownBackdropScene(_) => "validation_error",
-        }
-    }
-
-    /// Returns `true` when this error represents a schema, security, or domain validation failure.
-    pub const fn is_validation_error(&self) -> bool {
-        !matches!(self, Self::Io(_))
-    }
-}
-
-impl fmt::Display for ThemePaletteError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Io(msg) => write!(f, "theme I/O error: {msg}"),
-            Self::OversizedFile(msg) => write!(f, "oversized theme palette file: {msg}"),
-            Self::InvalidPaletteId(msg) => write!(f, "invalid theme palette id: {msg}"),
-            Self::InvalidJson(msg) => write!(f, "invalid theme palette JSON: {msg}"),
-            Self::InvalidName(msg) => write!(f, "invalid theme palette name: {msg}"),
-            Self::InvalidAppearance(msg) => write!(f, "invalid theme appearance: {msg}"),
-            Self::InvalidColor(msg) => write!(f, "invalid theme color: {msg}"),
-            Self::CssInjectionAttempt(msg) => write!(f, "rejected CSS injection attempt: {msg}"),
-            Self::UnknownBackdropScene(msg) => write!(f, "unknown chat backdrop scene: {msg}"),
-            Self::InvalidFontFamily(msg) => write!(f, "invalid font family: {msg}"),
-        }
-    }
-}
-
-impl std::error::Error for ThemePaletteError {}
-
-impl From<std::io::Error> for ThemePaletteError {
-    fn from(err: std::io::Error) -> Self {
-        Self::Io(err.to_string())
-    }
-}
-
-impl From<serde_json::Error> for ThemePaletteError {
-    fn from(err: serde_json::Error) -> Self {
-        Self::InvalidJson(err.to_string())
-    }
-}
-
-/// Complete resolved OpenBot semantic palette with all 58 `--openbot-*` tokens
-/// both as canonical CSS strings and GPUI `Rgba` values.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OpenBotPalette {
     pub palette_id: String,
@@ -205,130 +25,6 @@ pub struct OpenBotPalette {
     pub tokens: BTreeMap<String, String>,
     pub rgba_tokens: BTreeMap<String, Rgba>,
 }
-
-/// Exact 58 `--openbot-*` dark defaults from `packages/brand/src/tokens.css`.
-pub const DARK_DEFAULT_TOKENS: [(&str, &str); 58] = [
-    ("--openbot-bg-canvas", "#1a1a1a"),
-    ("--openbot-bg-canvas-clear", "rgba(26, 26, 26, 0)"),
-    ("--openbot-bg-frame", "#0d0d0d"),
-    ("--openbot-bg-sidebar", "#1a1a1a"),
-    ("--openbot-bg-native-sidebar", "#141414"),
-    ("--openbot-bg-sheet", "#141414"),
-    ("--openbot-bg-sheet-inset", "#101010"),
-    ("--openbot-bg-grouped", "#212121"),
-    ("--openbot-bg-surface", "#212121"),
-    ("--openbot-bg-surface-raised", "#242424"),
-    ("--openbot-bg-control", "#212121"),
-    ("--openbot-bg-control-hover", "#242424"),
-    ("--openbot-bg-control-active", "#2a2a2a"),
-    ("--openbot-tabs-bar-bg", "#212121"),
-    ("--openbot-tabs-pill-bg", "#2a2a2a"),
-    ("--openbot-marketplace-detail-bg", "#111111"),
-    ("--openbot-bg-overlay", "rgba(26, 26, 26, 0.92)"),
-    ("--openbot-bg-glass", "rgba(33, 33, 33, 0.76)"),
-    ("--openbot-scroll-edge-overlay", "rgba(0, 0, 0, 0.72)"),
-    ("--openbot-border", "rgba(255, 255, 255, 0.035)"),
-    ("--openbot-border-strong", "rgba(255, 255, 255, 0.045)"),
-    ("--openbot-border-grouped", "#333335"),
-    ("--openbot-dialog-ring", "rgba(255, 255, 255, 0.1)"),
-    ("--openbot-image-outline", "rgba(255, 255, 255, 0.1)"),
-    ("--openbot-hover", "rgba(255, 255, 255, 0.06)"),
-    ("--openbot-text-primary", "#ffffff"),
-    ("--openbot-text-secondary", "#dcdcdc"),
-    ("--openbot-text-muted", "#979797"),
-    ("--openbot-text-dim", "#6a6a6a"),
-    ("--openbot-text-placeholder", "#bfbfbf"),
-    ("--openbot-text-readable", "rgba(255, 255, 255, 0.52)"),
-    ("--openbot-text-grouped-secondary", "#96969b"),
-    ("--openbot-settings-text-muted", "rgba(255, 255, 255, 0.59)"),
-    ("--openbot-surface-light", "#f0f0f0"),
-    ("--openbot-text-on-light", "#141414"),
-    ("--openbot-text-muted-on-light", "rgba(20, 20, 20, 0.52)"),
-    ("--openbot-text-dim-on-light", "rgba(20, 20, 20, 0.36)"),
-    ("--openbot-border-on-light", "rgba(20, 20, 20, 0.14)"),
-    ("--openbot-accent", "#007cf7"),
-    ("--openbot-accent-hover", "#1f8fff"),
-    ("--openbot-accent-text", "#42a0ff"),
-    ("--openbot-accent-soft", "rgba(0, 124, 247, 0.16)"),
-    ("--openbot-accent-strong", "rgba(0, 124, 247, 0.34)"),
-    ("--openbot-text-on-accent", "#ffffff"),
-    ("--openbot-success", "#31cf76"),
-    ("--openbot-success-text", "#31cf76"),
-    ("--openbot-success-soft", "rgba(49, 207, 118, 0.12)"),
-    ("--openbot-success-wash", "rgba(49, 207, 118, 0.045)"),
-    ("--openbot-warning", "#ff9412"),
-    ("--openbot-warning-text", "#ff9412"),
-    ("--openbot-warning-soft", "rgba(255, 148, 18, 0.12)"),
-    ("--openbot-danger", "#fd2f3b"),
-    ("--openbot-danger-hover", "#fd5d67"),
-    ("--openbot-danger-text", "#ff6069"),
-    ("--openbot-danger-soft", "rgba(253, 47, 59, 0.16)"),
-    ("--openbot-danger-soft-hover", "rgba(253, 47, 59, 0.28)"),
-    ("--openbot-danger-focus", "rgba(253, 47, 59, 0.4)"),
-    ("--openbot-danger-border", "rgba(253, 47, 59, 0.5)"),
-];
-
-/// Exact 58 `--openbot-*` light defaults from `packages/brand/src/tokens-light.css` & `tokens.css`.
-pub const LIGHT_DEFAULT_TOKENS: [(&str, &str); 58] = [
-    ("--openbot-bg-canvas", "#f5f5f6"),
-    ("--openbot-bg-canvas-clear", "rgba(245, 245, 246, 0)"),
-    ("--openbot-bg-frame", "#e8e8eb"),
-    ("--openbot-bg-sidebar", "#f5f5f6"),
-    ("--openbot-bg-native-sidebar", "#f5f5f6"),
-    ("--openbot-bg-sheet", "#ffffff"),
-    ("--openbot-bg-sheet-inset", "#f0f0f2"),
-    ("--openbot-bg-grouped", "#ffffff"),
-    ("--openbot-bg-surface", "#ffffff"),
-    ("--openbot-bg-surface-raised", "#fcfcfc"),
-    ("--openbot-bg-control", "#ffffff"),
-    ("--openbot-bg-control-hover", "#f0f0f2"),
-    ("--openbot-bg-control-active", "#e8e8eb"),
-    ("--openbot-tabs-bar-bg", "#ececee"),
-    ("--openbot-tabs-pill-bg", "#ffffff"),
-    ("--openbot-marketplace-detail-bg", "#ececee"),
-    ("--openbot-bg-overlay", "rgba(245, 245, 246, 0.92)"),
-    ("--openbot-bg-glass", "rgba(255, 255, 255, 0.76)"),
-    ("--openbot-scroll-edge-overlay", "rgba(245, 245, 246, 0.72)"),
-    ("--openbot-border", "rgba(20, 20, 20, 0.07)"),
-    ("--openbot-border-strong", "rgba(20, 20, 20, 0.1)"),
-    ("--openbot-border-grouped", "#e3e3e6"),
-    ("--openbot-dialog-ring", "rgba(20, 20, 20, 0.1)"),
-    ("--openbot-image-outline", "rgba(20, 20, 20, 0.1)"),
-    ("--openbot-hover", "rgba(20, 20, 20, 0.05)"),
-    ("--openbot-text-primary", "#141414"),
-    ("--openbot-text-secondary", "#3a3a3c"),
-    ("--openbot-text-muted", "#6b6b70"),
-    ("--openbot-text-dim", "#8e8e93"),
-    ("--openbot-text-placeholder", "#5c5c61"),
-    ("--openbot-text-readable", "rgba(20, 20, 20, 0.6)"),
-    ("--openbot-text-grouped-secondary", "#6b6b70"),
-    ("--openbot-settings-text-muted", "rgba(20, 20, 20, 0.6)"),
-    ("--openbot-surface-light", "#1c1c1e"),
-    ("--openbot-text-on-light", "#ffffff"),
-    ("--openbot-text-muted-on-light", "rgba(255, 255, 255, 0.64)"),
-    ("--openbot-text-dim-on-light", "rgba(255, 255, 255, 0.4)"),
-    ("--openbot-border-on-light", "rgba(255, 255, 255, 0.16)"),
-    ("--openbot-accent", "#007cf7"),
-    ("--openbot-accent-hover", "#006ad4"),
-    ("--openbot-accent-text", "#0064c8"),
-    ("--openbot-accent-soft", "rgba(0, 124, 247, 0.12)"),
-    ("--openbot-accent-strong", "rgba(0, 124, 247, 0.26)"),
-    ("--openbot-text-on-accent", "#ffffff"),
-    ("--openbot-success", "#1fa85a"),
-    ("--openbot-success-text", "#187a41"),
-    ("--openbot-success-soft", "rgba(31, 168, 90, 0.12)"),
-    ("--openbot-success-wash", "rgba(31, 168, 90, 0.06)"),
-    ("--openbot-warning", "#f08a00"),
-    ("--openbot-warning-text", "#9c5200"),
-    ("--openbot-warning-soft", "rgba(240, 138, 0, 0.14)"),
-    ("--openbot-danger", "#e8222d"),
-    ("--openbot-danger-hover", "#f04a53"),
-    ("--openbot-danger-text", "#c0141d"),
-    ("--openbot-danger-soft", "rgba(232, 34, 45, 0.12)"),
-    ("--openbot-danger-soft-hover", "rgba(232, 34, 45, 0.2)"),
-    ("--openbot-danger-focus", "rgba(232, 34, 45, 0.36)"),
-    ("--openbot-danger-border", "rgba(232, 34, 45, 0.45)"),
-];
 
 fn format_css_alpha(alpha: f64) -> String {
     let clamped = alpha.clamp(0.0, 1.0);
@@ -426,65 +122,6 @@ pub fn parse_css_color_to_rgba(value: &str) -> Option<Rgba> {
         b: (b as f32 / 255.0).clamp(0.0, 1.0),
         a: (a as f32).clamp(0.0, 1.0),
     })
-}
-
-/// CSS Color 4 premultiplied `color-mix(in srgb, <color> <percent>%, transparent)` (`theme-palette.ts:L3-L5`).
-///
-/// Preserves `(r, g, b)` of `color` unchanged and scales alpha by `percent / 100.0`.
-pub fn srgb_clear(color: &str, percent: f64) -> Result<String, ThemePaletteError> {
-    if !percent.is_finite() {
-        return Err(ThemePaletteError::InvalidColor(format!(
-            "non-finite clear percentage: {percent}"
-        )));
-    }
-    let (r, g, b, a) = parse_srgb_components(color)?;
-    let pct = (percent / 100.0).clamp(0.0, 1.0);
-    let a_out = (a * pct).clamp(0.0, 1.0);
-    let r_u8 = (r + 0.5).floor().clamp(0.0, 255.0) as u8;
-    let g_u8 = (g + 0.5).floor().clamp(0.0, 255.0) as u8;
-    let b_u8 = (b + 0.5).floor().clamp(0.0, 255.0) as u8;
-    if (a_out - 1.0).abs() <= 1e-9 {
-        Ok(format!("#{r_u8:02x}{g_u8:02x}{b_u8:02x}"))
-    } else {
-        Ok(format!(
-            "rgba({r_u8}, {g_u8}, {b_u8}, {})",
-            format_css_alpha(a_out)
-        ))
-    }
-}
-
-/// CSS Color 4 premultiplied `color-mix(in srgb, <color>, <other> <percent>%)` (`theme-palette.ts:L7-L9`).
-pub fn srgb_mix(color: &str, other: &str, percent: f64) -> Result<String, ThemePaletteError> {
-    if !percent.is_finite() {
-        return Err(ThemePaletteError::InvalidColor(format!(
-            "non-finite mix percentage: {percent}"
-        )));
-    }
-    let (r1, g1, b1, a1) = parse_srgb_components(color)?;
-    let (r2, g2, b2, a2) = parse_srgb_components(other)?;
-    let p2 = (percent / 100.0).clamp(0.0, 1.0);
-    let p1 = 1.0 - p2;
-    let a_out = (a1 * p1 + a2 * p2).clamp(0.0, 1.0);
-    if a_out <= 1e-9 {
-        return Ok("rgba(0, 0, 0, 0)".to_string());
-    }
-    let r_u8 = ((r1 * a1 * p1 + r2 * a2 * p2) / a_out + 0.5)
-        .floor()
-        .clamp(0.0, 255.0) as u8;
-    let g_u8 = ((g1 * a1 * p1 + g2 * a2 * p2) / a_out + 0.5)
-        .floor()
-        .clamp(0.0, 255.0) as u8;
-    let b_u8 = ((b1 * a1 * p1 + b2 * a2 * p2) / a_out + 0.5)
-        .floor()
-        .clamp(0.0, 255.0) as u8;
-    if (a_out - 1.0).abs() <= 1e-9 {
-        Ok(format!("#{r_u8:02x}{g_u8:02x}{b_u8:02x}"))
-    } else {
-        Ok(format!(
-            "rgba({r_u8}, {g_u8}, {b_u8}, {})",
-            format_css_alpha(a_out)
-        ))
-    }
 }
 
 impl OpenBotPalette {
@@ -1049,93 +686,6 @@ impl OpenBotPalette {
     }
 }
 
-/// Canonical OpenBot chat color preset (`packages/brand/src/chat-colors.ts:L3-L48`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct ChatColorPreset {
-    pub id: &'static str,
-    pub hex: &'static str,
-    pub light_swatch: &'static str,
-    pub dark_swatch: &'static str,
-}
-
-/// All 11 OpenBot chat color presets and static light/dark background swatches.
-pub const CHAT_COLOR_PRESETS: [ChatColorPreset; 11] = [
-    ChatColorPreset {
-        id: "red",
-        hex: "#f75d59",
-        light_swatch: "#ffefed",
-        dark_swatch: "#311b19",
-    },
-    ChatColorPreset {
-        id: "orange",
-        hex: "#eb7007",
-        light_swatch: "#fef0e9",
-        dark_swatch: "#2f1d12",
-    },
-    ChatColorPreset {
-        id: "yellow",
-        hex: "#e5a50a",
-        light_swatch: "#faf2e6",
-        dark_swatch: "#2a200d",
-    },
-    ChatColorPreset {
-        id: "green",
-        hex: "#07b655",
-        light_swatch: "#ebf7ed",
-        dark_swatch: "#152619",
-    },
-    ChatColorPreset {
-        id: "cyan",
-        hex: "#0eafa2",
-        light_swatch: "#e7f8f5",
-        dark_swatch: "#0a2724",
-    },
-    ChatColorPreset {
-        id: "sky",
-        hex: "#06a8d3",
-        light_swatch: "#e7f6fd",
-        dark_swatch: "#0c252e",
-    },
-    ChatColorPreset {
-        id: "blue",
-        hex: "#4699fe",
-        light_swatch: "#ecf4ff",
-        dark_swatch: "#162232",
-    },
-    ChatColorPreset {
-        id: "indigo",
-        hex: "#8688ff",
-        light_swatch: "#f1f2ff",
-        dark_swatch: "#1e2032",
-    },
-    ChatColorPreset {
-        id: "violet",
-        hex: "#b474f4",
-        light_swatch: "#f6f1fe",
-        dark_swatch: "#251d2f",
-    },
-    ChatColorPreset {
-        id: "magenta",
-        hex: "#dc63c6",
-        light_swatch: "#fceff8",
-        dark_swatch: "#2c1b28",
-    },
-    ChatColorPreset {
-        id: "pink",
-        hex: "#f05b93",
-        light_swatch: "#ffeff3",
-        dark_swatch: "#2f1a21",
-    },
-];
-
-/// Looks up one of the 11 `CHAT_COLOR_PRESETS` by preset `id` or `hex` (case-insensitive).
-pub fn find_chat_color_preset(id_or_hex: &str) -> Option<&'static ChatColorPreset> {
-    let needle = id_or_hex.trim();
-    CHAT_COLOR_PRESETS
-        .iter()
-        .find(|p| p.id.eq_ignore_ascii_case(needle) || p.hex.eq_ignore_ascii_case(needle))
-}
-
 #[inline]
 fn srgb_channel_to_linear(channel: f64) -> f64 {
     if channel <= 0.04045 {
@@ -1221,30 +771,6 @@ pub fn oklab_mix(c1_hex: &str, c2_hex: &str, weight_c1: f64) -> Result<String, T
 /// Computes the OKLab-clamped readable chat background color (`packages/brand/src/chat-colors.ts:L70-L96`).
 ///
 /// For `#f75d59`, produces `#fceae8` in `Light` (`L >= 0.95, C <= 0.02`) and `#442321` in `Dark` (`L <= 0.30, C <= 0.05`).
-pub fn readable_chat_background(
-    hex: &str,
-    scheme: OpenBotColorScheme,
-) -> Result<String, ThemePaletteError> {
-    let validated = super::watcher::validate_chat_background_hex(hex)?;
-    let (r_u8, g_u8, b_u8, _) = parse_hex_rgb_or_rgba(&validated)?;
-    let (lightness, a, b_axis) = srgb_u8_to_oklab(r_u8, g_u8, b_u8);
-    let chroma = a.hypot(b_axis);
-    let (next_lightness, next_chroma) = match scheme {
-        OpenBotColorScheme::Light => (lightness.max(0.95), chroma.min(0.02)),
-        OpenBotColorScheme::Dark => (lightness.min(0.30), chroma.min(0.05)),
-    };
-    let scale = if chroma == 0.0 {
-        0.0
-    } else {
-        next_chroma / chroma
-    };
-    let next_a = a * scale;
-    let next_b = b_axis * scale;
-    let (ro, go, bo) = oklab_to_srgb_bytes(next_lightness, next_a, next_b);
-    Ok(format!("#{ro:02x}{go:02x}{bo:02x}"))
-}
-
-/// Convenience wrapper for [`readable_chat_background`] accepting `is_dark: bool`.
 pub fn readable_chat_background_for_dark(
     hex: &str,
     is_dark: bool,
@@ -1310,20 +836,6 @@ pub fn is_app_interface_size(percent: u16) -> bool {
 }
 
 /// Validates an OpenBot custom font family name (`/^[^\p{Cc}"\\;{}<>]{1,128}$/u` trimmed, `app-appearance.ts:L35-L39`).
-pub fn is_valid_app_font_family(value: &str) -> bool {
-    if value.trim() != value {
-        return false;
-    }
-    let u16_len: usize = value.chars().map(char::len_utf16).sum();
-    if !(1..=128).contains(&u16_len) {
-        return false;
-    }
-    !value
-        .chars()
-        .any(|ch| ch.is_control() || matches!(ch, '"' | '\\' | ';' | '{' | '}' | '<' | '>'))
-}
-
-/// Supported OpenBot own-bubble styles (`own-bubble.ts:L7-L9`).
 pub const CHAT_BUBBLE_STYLES: [&str; 3] = ["solid", "tint", "classic"];
 /// Default OpenBot own-bubble style (`"solid"`).
 pub const DEFAULT_CHAT_BUBBLE_STYLE: &str = "solid";
@@ -1703,21 +1215,3 @@ pub fn is_file_reference(value: &str) -> bool {
     )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn frame_card_border_provides_crisp_light_contrast_and_preserves_hairline_tokens() {
-        let dark = OpenBotPalette::for_scheme(OpenBotColorScheme::Dark);
-        let light = OpenBotPalette::for_scheme(OpenBotColorScheme::Light);
-
-        assert_eq!(dark.token_count(), 58);
-        assert_eq!(light.token_count(), 58);
-        assert_eq!(dark.border_hairline(), gpui::rgb(0x262626));
-        assert_eq!(light.border_hairline(), gpui::rgb(0xE8E8EB));
-        assert_eq!(dark.frame_card_border(), gpui::rgb(0x262626));
-        assert_eq!(light.frame_card_border(), gpui::rgb(0xDCDCE0));
-        assert_ne!(light.frame_card_border(), light.bg_frame());
-    }
-}

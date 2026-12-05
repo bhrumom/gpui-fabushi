@@ -12,6 +12,7 @@ pub mod api_marketplace;
 pub mod api_miniapps;
 pub mod api_user_vault;
 pub mod billing_client;
+pub mod fabushi_client;
 pub mod hermes_client;
 pub mod http_client;
 pub mod http_client_m2_parity;
@@ -212,6 +213,7 @@ pub use integrations_client::{
     StartOAuthResponse,
 };
 pub use m2_dtos::*;
+pub use fabushi_client::{FabushiClient, FabushiClientError};
 pub use orca_client::{OrcaClient, OrcaClientError};
 pub use ws_channel::WsChannel;
 pub use ws_transport::{connect_ws_with_proxy, ConnectionStatus, WsConnectError, WsTransport};

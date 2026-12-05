@@ -30,9 +30,6 @@ magpie_gateway = { workspace = true }
 opencode_core = { path = "../opencode_core" }
 fabushi_subscription = { workspace = true }
 gpui_telegram_webrtc = { workspace = true }
-orca_core = { workspace = true }
-orca_bots = { workspace = true }
-orca_ide = { workspace = true }
 gpui = { workspace = true }
 image = { workspace = true }
 serde = { workspace = true }

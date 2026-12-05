@@ -18,7 +18,6 @@ pub mod conversation_stage;
 pub mod drawer;
 pub mod field_autocomplete;
 pub mod global_tasks_workspace;
-pub mod hermes_studio_panels;
 pub mod main_menu_drawer;
 pub mod media_viewer;
 pub mod modal_boxes_suite;
@@ -83,4 +82,3 @@ pub use drawer::inspector_tabs::{
 
 pub mod iv;
 pub use iv::*;
-pub mod orca;

@@ -33,7 +33,7 @@ impl SpecificMacMac {
             tray_icon_supported: true,
             skip_taskbar_supported: false,
             has_touchbar: true,
-            app_data_path: "~/Library/Application Support/Telegram Desktop".into(),
+            app_data_path: "~/Library/Application Support/Fabushi".into(),
             quarantine_attribute: Self::QUARANTINE_ATTR.into(),
         }
     }

@@ -492,11 +492,6 @@ pub(super) fn dispatch_agent_session_namespace(
                 .map(ToOwned::to_owned)
                 .unwrap_or_else(|| format!("op-{}", uuid::Uuid::new_v4().simple()));
             let mode = opt_str(params, "mode").unwrap_or("normal");
-            let simulate_working = params
-                .get("simulateWorking")
-                .or_else(|| params.get("simulate_working"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
             let attachments: Vec<Value> = params
                 .get("attachments")
                 .cloned()
@@ -546,9 +541,7 @@ pub(super) fn dispatch_agent_session_namespace(
                     }),
                     now_ms: Some(now_ms),
                 })?;
-                if !simulate_working {
-                    let _ = journal.complete_submission(session_id, &attempt.attempt_id, Some(now_ms));
-                }
+                let _ = journal.complete_submission(session_id, &attempt.attempt_id, Some(now_ms));
                 item.sequence
             } else {
                 let snap = journal.get_session(session_id)?;

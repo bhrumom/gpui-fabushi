@@ -1,4 +1,4 @@
-//! Typed async client for all Orca REST & Unified RPC v3 routes (`/api/v1/orca/*`).
+//! Typed async client for all Orca REST & Unified RPC v3 routes (`/api/v1/fabushi/*`).
 //!
 //! Preserves exact Orca `snake_case` error codes (`bot_name_taken`, `approval_required`,
 //! `system_shortcut_blocked`, `stale_dispatch`, etc.) extracted from nested JSON envelopes
@@ -34,152 +34,16 @@ use reqwest::Method;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Value};
-use thiserror::Error;
-
-use crate::net::http_client::{HttpClient, HttpClientError};
+use crate::net::fabushi_client::{build_query_path, send_fabushi_json};
+pub use crate::net::fabushi_client::{
+    extract_fabushi_error_fields as extract_orca_error_fields,
+    FabushiClientError as OrcaClientError,
+};
+use crate::net::http_client::HttpClient;
 use crate::net::http_helpers::percent_encode_rfc3986;
 
-/// Structured error returned by [`OrcaClient`], preserving Orca's exact `snake_case` error codes.
-#[derive(Debug, Error)]
-pub enum OrcaClientError {
-    #[error("Orca API error ({status}, {code}): {message}")]
-    Api {
-        status: u16,
-        code: String,
-        message: String,
-    },
-    #[error("Network error: {0}")]
-    Network(#[from] reqwest::Error),
-    #[error("Proxy error: {0}")]
-    Proxy(String),
-    #[error("Serialization error: {0}")]
-    Serialization(#[from] serde_json::Error),
-}
-
-impl OrcaClientError {
-    /// Extracts structured `(code, message)` from an Orca error response body in canonical
-    /// precedence order:
-    /// `error.code` -> `error_detail.code` -> `error` (string) -> `code` (string) -> HTTP default.
-    pub fn from_response(status: u16, body: &str) -> Self {
-        let trimmed = body.trim();
-        let (code, message) = extract_orca_error_fields(status, trimmed);
-        Self::Api {
-            status,
-            code,
-            message,
-        }
-    }
-
-    pub fn code(&self) -> Option<&str> {
-        match self {
-            Self::Api { code, .. } => Some(code.as_str()),
-            _ => None,
-        }
-    }
-
-    pub fn status(&self) -> Option<u16> {
-        match self {
-            Self::Api { status, .. } => Some(*status),
-            _ => None,
-        }
-    }
-
-    pub fn is_code(&self, expected: &str) -> bool {
-        self.code() == Some(expected)
-    }
-}
-
-impl From<OrcaClientError> for HttpClientError {
-    fn from(err: OrcaClientError) -> Self {
-        match err {
-            OrcaClientError::Network(e) => Self::Network(e),
-            OrcaClientError::Proxy(msg) => Self::Proxy(msg),
-            OrcaClientError::Serialization(e) => Self::Serialization(e),
-            OrcaClientError::Api {
-                status: 401,
-                message,
-                ..
-            } => Self::Unauthorized(message),
-            OrcaClientError::Api {
-                status: 409,
-                code,
-                message,
-            } => Self::Conflict(format!("{code}: {message}")),
-            OrcaClientError::Api {
-                status,
-                code,
-                message,
-            } => Self::Api {
-                status,
-                message: format!("{code}: {message}"),
-            },
-        }
-    }
-}
-
-fn default_code_for_status(status: u16) -> &'static str {
-    match status {
-        400 => "invalid_argument",
-        401 => "unauthorized",
-        403 => "forbidden",
-        404 => "not_found",
-        408 => "wait_timeout",
-        409 => "conflict",
-        410 => "expired",
-        413 => "payload_too_large",
-        422 => "unprocessable_entity",
-        429 => "rate_limited",
-        503 => "service_unavailable",
-        _ => "server_error",
-    }
-}
-
-/// Extracts `(code, message)` from an Orca JSON or plain-text HTTP error body.
-pub fn extract_orca_error_fields(status: u16, body: &str) -> (String, String) {
-    let trimmed = body.trim();
-    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-        let code = val
-            .get("error")
-            .and_then(|e| e.get("code"))
-            .and_then(Value::as_str)
-            .or_else(|| {
-                val.get("error_detail")
-                    .and_then(|e| e.get("code"))
-                    .and_then(Value::as_str)
-            })
-            .or_else(|| val.get("error").and_then(Value::as_str))
-            .or_else(|| val.get("code").and_then(Value::as_str))
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| default_code_for_status(status))
-            .to_string();
-
-        let message = val
-            .get("error")
-            .and_then(|e| e.get("message"))
-            .and_then(Value::as_str)
-            .or_else(|| {
-                val.get("error_detail")
-                    .and_then(|e| e.get("message"))
-                    .and_then(Value::as_str)
-            })
-            .or_else(|| val.get("message").and_then(Value::as_str))
-            .filter(|s| !s.trim().is_empty())
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| format!("HTTP {status}: {code}"));
-
-        return (code, message);
-    }
-
-    let code = default_code_for_status(status).to_string();
-    let message = if trimmed.is_empty() {
-        format!("HTTP {status} error")
-    } else {
-        trimmed.to_string()
-    };
-    (code, message)
-}
-
-/// Typed async client for Orca Bot OS, Multi-Agent Orchestration, and Agent IDE endpoints.
+/// Typed async client for Fabushi Bot OS, Multi-Agent Orchestration, and Agent IDE endpoints
+/// (`/api/v1/fabushi/*`), preserving the `OrcaClient` compatibility type name for existing callers.
 #[derive(Clone)]
 pub struct OrcaClient {
     http: HttpClient,
@@ -193,22 +57,6 @@ impl fmt::Debug for OrcaClient {
             .field("has_token", &self.token.is_some())
             .finish()
     }
-}
-
-fn build_query_path(base: &str, params: &[(&str, String)]) -> String {
-    if params.is_empty() {
-        return base.to_string();
-    }
-    let mut out = String::from(base);
-    let mut sep = if base.contains('?') { '&' } else { '?' };
-    for (k, v) in params {
-        out.push(sep);
-        out.push_str(&percent_encode_rfc3986(k));
-        out.push('=');
-        out.push_str(&percent_encode_rfc3986(v));
-        sep = '&';
-    }
-    out
 }
 
 impl OrcaClient {
@@ -242,54 +90,7 @@ impl OrcaClient {
         path: &str,
         body: Option<&B>,
     ) -> Result<R, OrcaClientError> {
-        let client = self.http.client.clone();
-        let url = self.http.endpoint_url(path);
-        let bearer = self.token.clone();
-        let json_body = match body {
-            Some(b) => Some(serde_json::to_value(b)?),
-            None => None,
-        };
-        let (status, text) = self
-            .http
-            .run_on_tokio(async move {
-                let mut req = client.request(method, &url);
-                if let Some(ref t) = bearer {
-                    req = req.bearer_auth(t);
-                }
-                if let Some(ref val) = json_body {
-                    req = req.json(val);
-                }
-                let resp = req.send().await?;
-                let status = resp.status().as_u16();
-                let text = resp.text().await?;
-                Ok((status, text))
-            })
-            .await
-            .map_err(|err| match err {
-                HttpClientError::Network(e) => OrcaClientError::Network(e),
-                HttpClientError::Proxy(msg) => OrcaClientError::Proxy(msg),
-                HttpClientError::Serialization(e) => OrcaClientError::Serialization(e),
-                HttpClientError::Unauthorized(msg) => OrcaClientError::Api {
-                    status: 401,
-                    code: "unauthorized".to_string(),
-                    message: msg,
-                },
-                HttpClientError::Conflict(msg) => OrcaClientError::Api {
-                    status: 409,
-                    code: "conflict".to_string(),
-                    message: msg,
-                },
-                HttpClientError::Api { status, message } => OrcaClientError::Api {
-                    status,
-                    code: default_code_for_status(status).to_string(),
-                    message,
-                },
-            })?;
-
-        if !(200..300).contains(&status) {
-            return Err(OrcaClientError::from_response(status, &text));
-        }
-        Ok(serde_json::from_str(&text)?)
+        send_fabushi_json(&self.http, self.token.as_deref(), method, path, body).await
     }
 
     // -----------------------------------------------------------------------
@@ -297,7 +98,7 @@ impl OrcaClient {
     // -----------------------------------------------------------------------
 
     pub async fn rpc(&self, req: &OrcaRpcRequest) -> Result<OrcaRpcResponse, OrcaClientError> {
-        self.send_json(Method::POST, "/api/v1/orca/rpc", Some(req))
+        self.send_json(Method::POST, "/api/v1/fabushi/rpc", Some(req))
             .await
     }
 
@@ -306,7 +107,7 @@ impl OrcaClient {
     // -----------------------------------------------------------------------
 
     pub async fn list_bots(&self) -> Result<Vec<OrcaBotRecord>, OrcaClientError> {
-        self.send_json(Method::GET, "/api/v1/orca/bots", None::<&()>)
+        self.send_json(Method::GET, "/api/v1/fabushi/bots", None::<&()>)
             .await
     }
 
@@ -314,12 +115,12 @@ impl OrcaClient {
         &self,
         req: &OrcaCreateBotRequest,
     ) -> Result<OrcaBotRecord, OrcaClientError> {
-        self.send_json(Method::POST, "/api/v1/orca/bots", Some(req))
+        self.send_json(Method::POST, "/api/v1/fabushi/bots", Some(req))
             .await
     }
 
     pub async fn get_bot(&self, bot_id: &str) -> Result<OrcaBotRecord, OrcaClientError> {
-        let path = format!("/api/v1/orca/bots/{}", percent_encode_rfc3986(bot_id));
+        let path = format!("/api/v1/fabushi/bots/{}", percent_encode_rfc3986(bot_id));
         self.send_json(Method::GET, &path, None::<&()>).await
     }
 
@@ -328,12 +129,12 @@ impl OrcaClient {
         bot_id: &str,
         req: &OrcaUpdateBotRequest,
     ) -> Result<OrcaBotRecord, OrcaClientError> {
-        let path = format!("/api/v1/orca/bots/{}", percent_encode_rfc3986(bot_id));
+        let path = format!("/api/v1/fabushi/bots/{}", percent_encode_rfc3986(bot_id));
         self.send_json(Method::PATCH, &path, Some(req)).await
     }
 
     pub async fn delete_bot(&self, bot_id: &str) -> Result<OrcaDeleteBotResponse, OrcaClientError> {
-        let path = format!("/api/v1/orca/bots/{}", percent_encode_rfc3986(bot_id));
+        let path = format!("/api/v1/fabushi/bots/{}", percent_encode_rfc3986(bot_id));
         self.send_json(Method::DELETE, &path, None::<&()>).await
     }
 
@@ -345,7 +146,7 @@ impl OrcaClient {
         if let Some(cat) = category.filter(|s| !s.trim().is_empty()) {
             q.push(("category", cat.to_string()));
         }
-        let path = build_query_path("/api/v1/orca/bots/templates", &q);
+        let path = build_query_path("/api/v1/fabushi/bots/templates", &q);
         self.send_json(Method::GET, &path, None::<&()>).await
     }
 
@@ -353,7 +154,7 @@ impl OrcaClient {
         &self,
         req: &OrcaFromTemplateRequest,
     ) -> Result<Value, OrcaClientError> {
-        self.send_json(Method::POST, "/api/v1/orca/bots/from-template", Some(req))
+        self.send_json(Method::POST, "/api/v1/fabushi/bots/from-template", Some(req))
             .await
     }
 
@@ -363,7 +164,7 @@ impl OrcaClient {
 
     pub async fn get_memory(&self, bot_id: &str) -> Result<Value, OrcaClientError> {
         let path = format!(
-            "/api/v1/orca/bots/{}/memory",
+            "/api/v1/fabushi/bots/{}/memory",
             percent_encode_rfc3986(bot_id)
         );
         self.send_json(Method::GET, &path, None::<&()>).await
@@ -375,7 +176,7 @@ impl OrcaClient {
         req: &OrcaMemoryWriteRequest,
     ) -> Result<Value, OrcaClientError> {
         let path = format!(
-            "/api/v1/orca/bots/{}/memory",
+            "/api/v1/fabushi/bots/{}/memory",
             percent_encode_rfc3986(bot_id)
         );
         self.send_json(Method::POST, &path, Some(req)).await
@@ -387,7 +188,7 @@ impl OrcaClient {
         req: &OrcaMemoryForgetRequest,
     ) -> Result<Value, OrcaClientError> {
         let path = format!(
-            "/api/v1/orca/bots/{}/memory/forget",
+            "/api/v1/fabushi/bots/{}/memory/forget",
             percent_encode_rfc3986(bot_id)
         );
         self.send_json(Method::POST, &path, Some(req)).await
@@ -399,7 +200,7 @@ impl OrcaClient {
         req: &OrcaMemoryUndoRequest,
     ) -> Result<Value, OrcaClientError> {
         let path = format!(
-            "/api/v1/orca/bots/{}/memory/undo",
+            "/api/v1/fabushi/bots/{}/memory/undo",
             percent_encode_rfc3986(bot_id)
         );
         self.send_json(Method::POST, &path, Some(req)).await
@@ -411,7 +212,7 @@ impl OrcaClient {
         req: &OrcaTidyUpRequest,
     ) -> Result<Value, OrcaClientError> {
         let path = format!(
-            "/api/v1/orca/bots/{}/tidy-up",
+            "/api/v1/fabushi/bots/{}/tidy-up",
             percent_encode_rfc3986(bot_id)
         );
         self.send_json(Method::POST, &path, Some(req)).await
@@ -423,7 +224,7 @@ impl OrcaClient {
         req: &OrcaTidyUpUndoRequest,
     ) -> Result<Value, OrcaClientError> {
         let path = format!(
-            "/api/v1/orca/bots/{}/tidy-up/undo",
+            "/api/v1/fabushi/bots/{}/tidy-up/undo",
             percent_encode_rfc3986(bot_id)
         );
         self.send_json(Method::POST, &path, Some(req)).await
@@ -459,7 +260,7 @@ impl OrcaClient {
             q.push(("offset", o.to_string()));
         }
         let base = format!(
-            "/api/v1/orca/bots/{}/items",
+            "/api/v1/fabushi/bots/{}/items",
             percent_encode_rfc3986(bot_id)
         );
         let path = build_query_path(&base, &q);
@@ -472,7 +273,7 @@ impl OrcaClient {
         req: &OrcaCreateItemRequest,
     ) -> Result<Value, OrcaClientError> {
         let path = format!(
-            "/api/v1/orca/bots/{}/items",
+            "/api/v1/fabushi/bots/{}/items",
             percent_encode_rfc3986(bot_id)
         );
         self.send_json(Method::POST, &path, Some(req)).await
@@ -480,7 +281,7 @@ impl OrcaClient {
 
     pub async fn get_item(&self, item_num_or_uid: &str) -> Result<Value, OrcaClientError> {
         let path = format!(
-            "/api/v1/orca/items/{}",
+            "/api/v1/fabushi/items/{}",
             percent_encode_rfc3986(item_num_or_uid)
         );
         self.send_json(Method::GET, &path, None::<&()>).await
@@ -492,7 +293,7 @@ impl OrcaClient {
         req: &OrcaUpdateItemRequest,
     ) -> Result<Value, OrcaClientError> {
         let path = format!(
-            "/api/v1/orca/items/{}",
+            "/api/v1/fabushi/items/{}",
             percent_encode_rfc3986(item_num_or_uid)
         );
         self.send_json(Method::PATCH, &path, Some(req)).await
@@ -504,7 +305,7 @@ impl OrcaClient {
         req: &OrcaItemCommentRequest,
     ) -> Result<Value, OrcaClientError> {
         let path = format!(
-            "/api/v1/orca/items/{}/comment",
+            "/api/v1/fabushi/items/{}/comment",
             percent_encode_rfc3986(item_num_or_uid)
         );
         self.send_json(Method::POST, &path, Some(req)).await
@@ -516,7 +317,7 @@ impl OrcaClient {
         req: &OrcaItemSnoozeRequest,
     ) -> Result<Value, OrcaClientError> {
         let path = format!(
-            "/api/v1/orca/items/{}/snooze",
+            "/api/v1/fabushi/items/{}/snooze",
             percent_encode_rfc3986(item_num_or_uid)
         );
         self.send_json(Method::POST, &path, Some(req)).await
@@ -538,13 +339,13 @@ impl OrcaClient {
         if let Some(c) = cap {
             q.push(("cap", c.to_string()));
         }
-        let path = build_query_path("/api/v1/orca/needs-you", &q);
+        let path = build_query_path("/api/v1/fabushi/needs-you", &q);
         self.send_json(Method::GET, &path, None::<&()>).await
     }
 
     pub async fn get_look_around(&self, bot_id: &str) -> Result<Value, OrcaClientError> {
         let path = format!(
-            "/api/v1/orca/bots/{}/look-around",
+            "/api/v1/fabushi/bots/{}/look-around",
             percent_encode_rfc3986(bot_id)
         );
         self.send_json(Method::GET, &path, None::<&()>).await
@@ -556,7 +357,7 @@ impl OrcaClient {
         req: &OrcaLookAroundRequest,
     ) -> Result<Value, OrcaClientError> {
         let path = format!(
-            "/api/v1/orca/bots/{}/look-around",
+            "/api/v1/fabushi/bots/{}/look-around",
             percent_encode_rfc3986(bot_id)
         );
         self.send_json(Method::POST, &path, Some(req)).await
@@ -564,7 +365,7 @@ impl OrcaClient {
 
     pub async fn get_up_next(&self, bot_id: &str) -> Result<Value, OrcaClientError> {
         let path = format!(
-            "/api/v1/orca/bots/{}/up-next",
+            "/api/v1/fabushi/bots/{}/up-next",
             percent_encode_rfc3986(bot_id)
         );
         self.send_json(Method::GET, &path, None::<&()>).await
@@ -576,7 +377,7 @@ impl OrcaClient {
         req: &OrcaUpNextActionRequest,
     ) -> Result<Value, OrcaClientError> {
         let path = format!(
-            "/api/v1/orca/bots/{}/up-next",
+            "/api/v1/fabushi/bots/{}/up-next",
             percent_encode_rfc3986(bot_id)
         );
         self.send_json(Method::POST, &path, Some(req)).await
@@ -587,7 +388,7 @@ impl OrcaClient {
     // -----------------------------------------------------------------------
 
     pub async fn list_groups(&self) -> Result<Vec<BotGroup>, OrcaClientError> {
-        self.send_json(Method::GET, "/api/v1/orca/groups", None::<&()>)
+        self.send_json(Method::GET, "/api/v1/fabushi/groups", None::<&()>)
             .await
     }
 
@@ -595,12 +396,12 @@ impl OrcaClient {
         &self,
         req: &OrcaCreateGroupRequest,
     ) -> Result<BotGroup, OrcaClientError> {
-        self.send_json(Method::POST, "/api/v1/orca/groups", Some(req))
+        self.send_json(Method::POST, "/api/v1/fabushi/groups", Some(req))
             .await
     }
 
     pub async fn get_group(&self, group_id: &str) -> Result<BotGroup, OrcaClientError> {
-        let path = format!("/api/v1/orca/groups/{}", percent_encode_rfc3986(group_id));
+        let path = format!("/api/v1/fabushi/groups/{}", percent_encode_rfc3986(group_id));
         self.send_json(Method::GET, &path, None::<&()>).await
     }
 
@@ -610,7 +411,7 @@ impl OrcaClient {
         req: &OrcaCreateGroupThreadRequest,
     ) -> Result<Value, OrcaClientError> {
         let path = format!(
-            "/api/v1/orca/groups/{}/threads",
+            "/api/v1/fabushi/groups/{}/threads",
             percent_encode_rfc3986(group_id)
         );
         self.send_json(Method::POST, &path, Some(req)).await
@@ -622,7 +423,7 @@ impl OrcaClient {
         req: &OrcaSendGroupMessageRequest,
     ) -> Result<Value, OrcaClientError> {
         let path = format!(
-            "/api/v1/orca/groups/{}/send",
+            "/api/v1/fabushi/groups/{}/send",
             percent_encode_rfc3986(group_id)
         );
         self.send_json(Method::POST, &path, Some(req)).await
@@ -638,7 +439,7 @@ impl OrcaClient {
             q.push(("thread_id", tid.to_string()));
         }
         let base = format!(
-            "/api/v1/orca/groups/{}/messages",
+            "/api/v1/fabushi/groups/{}/messages",
             percent_encode_rfc3986(group_id)
         );
         let path = build_query_path(&base, &q);
@@ -655,8 +456,8 @@ impl OrcaClient {
             q.push(("status", st.to_string()));
         }
         let base = match bot_id.filter(|s| !s.trim().is_empty()) {
-            Some(bid) => format!("/api/v1/orca/bots/{}/access", percent_encode_rfc3986(bid)),
-            None => "/api/v1/orca/access".to_string(),
+            Some(bid) => format!("/api/v1/fabushi/bots/{}/access", percent_encode_rfc3986(bid)),
+            None => "/api/v1/fabushi/access".to_string(),
         };
         let path = build_query_path(&base, &q);
         self.send_json(Method::GET, &path, None::<&()>).await
@@ -668,7 +469,7 @@ impl OrcaClient {
         req: &OrcaCreateAccessRequest,
     ) -> Result<Value, OrcaClientError> {
         let path = format!(
-            "/api/v1/orca/bots/{}/access",
+            "/api/v1/fabushi/bots/{}/access",
             percent_encode_rfc3986(bot_id)
         );
         self.send_json(Method::POST, &path, Some(req)).await
@@ -680,7 +481,7 @@ impl OrcaClient {
         req: &OrcaDecideAccessRequest,
     ) -> Result<Value, OrcaClientError> {
         let path = format!(
-            "/api/v1/orca/bots/{}/access/decide",
+            "/api/v1/fabushi/bots/{}/access/decide",
             percent_encode_rfc3986(bot_id)
         );
         self.send_json(Method::POST, &path, Some(req)).await
@@ -692,7 +493,7 @@ impl OrcaClient {
         req: &OrcaHandOverRequest,
     ) -> Result<Value, OrcaClientError> {
         let path = format!(
-            "/api/v1/orca/bots/{}/hand-over",
+            "/api/v1/fabushi/bots/{}/hand-over",
             percent_encode_rfc3986(bot_id)
         );
         self.send_json(Method::POST, &path, Some(req)).await
@@ -704,7 +505,7 @@ impl OrcaClient {
         req: Option<&OrcaChatTreeRequest>,
     ) -> Result<Value, OrcaClientError> {
         let path = format!(
-            "/api/v1/orca/bots/{}/chat-tree",
+            "/api/v1/fabushi/bots/{}/chat-tree",
             percent_encode_rfc3986(bot_id)
         );
         match req {
@@ -715,7 +516,7 @@ impl OrcaClient {
 
     pub async fn list_bot_chats(&self, bot_id: &str) -> Result<Value, OrcaClientError> {
         let path = format!(
-            "/api/v1/orca/bots/{}/chats",
+            "/api/v1/fabushi/bots/{}/chats",
             percent_encode_rfc3986(bot_id)
         );
         self.send_json(Method::GET, &path, None::<&()>).await
@@ -727,7 +528,7 @@ impl OrcaClient {
         req: &OrcaCreateBotChatRequest,
     ) -> Result<Value, OrcaClientError> {
         let path = format!(
-            "/api/v1/orca/bots/{}/chats",
+            "/api/v1/fabushi/bots/{}/chats",
             percent_encode_rfc3986(bot_id)
         );
         self.send_json(Method::POST, &path, Some(req)).await
@@ -739,7 +540,7 @@ impl OrcaClient {
         req: &OrcaBotChatReplyRequest,
     ) -> Result<Value, OrcaClientError> {
         let path = format!(
-            "/api/v1/orca/bots/{}/reply",
+            "/api/v1/fabushi/bots/{}/reply",
             percent_encode_rfc3986(bot_id)
         );
         self.send_json(Method::POST, &path, Some(req)).await
@@ -755,7 +556,7 @@ impl OrcaClient {
         req: &OrcaPackageExportRequest,
     ) -> Result<Value, OrcaClientError> {
         let path = format!(
-            "/api/v1/orca/bots/{}/package/export",
+            "/api/v1/fabushi/bots/{}/package/export",
             percent_encode_rfc3986(bot_id)
         );
         self.send_json(Method::POST, &path, Some(req)).await
@@ -765,12 +566,12 @@ impl OrcaClient {
         &self,
         req: &OrcaPackageImportRequest,
     ) -> Result<Value, OrcaClientError> {
-        self.send_json(Method::POST, "/api/v1/orca/bots/package/import", Some(req))
+        self.send_json(Method::POST, "/api/v1/fabushi/bots/package/import", Some(req))
             .await
     }
 
     pub async fn share_identity(&self) -> Result<TeamSharePublicIdentity, OrcaClientError> {
-        self.send_json(Method::GET, "/api/v1/orca/bots/share/identity", None::<&()>)
+        self.send_json(Method::GET, "/api/v1/fabushi/bots/share/identity", None::<&()>)
             .await
     }
 
@@ -780,7 +581,7 @@ impl OrcaClient {
         req: &OrcaShareSealRequest,
     ) -> Result<Value, OrcaClientError> {
         let path = format!(
-            "/api/v1/orca/bots/{}/share/seal",
+            "/api/v1/fabushi/bots/{}/share/seal",
             percent_encode_rfc3986(bot_id)
         );
         self.send_json(Method::POST, &path, Some(req)).await
@@ -790,14 +591,14 @@ impl OrcaClient {
         &self,
         req: &OrcaShareOpenRequest,
     ) -> Result<Value, OrcaClientError> {
-        self.send_json(Method::POST, "/api/v1/orca/bots/share/open", Some(req))
+        self.send_json(Method::POST, "/api/v1/fabushi/bots/share/open", Some(req))
             .await
     }
 
     pub async fn import_discover(&self) -> Result<Value, OrcaClientError> {
         self.send_json(
             Method::GET,
-            "/api/v1/orca/bots/import/discover",
+            "/api/v1/fabushi/bots/import/discover",
             None::<&()>,
         )
         .await
@@ -807,17 +608,17 @@ impl OrcaClient {
         &self,
         req: &OrcaImportDiscoverRequest,
     ) -> Result<Value, OrcaClientError> {
-        self.send_json(Method::POST, "/api/v1/orca/bots/import/discover", Some(req))
+        self.send_json(Method::POST, "/api/v1/fabushi/bots/import/discover", Some(req))
             .await
     }
 
     pub async fn relay_start(&self) -> Result<OrcaRelayStartResponse, OrcaClientError> {
-        self.send_json(Method::POST, "/api/v1/orca/relay/start", None::<&()>)
+        self.send_json(Method::POST, "/api/v1/fabushi/relay/start", None::<&()>)
             .await
     }
 
     pub async fn relay_status(&self) -> Result<OrcaRelayStatusResponse, OrcaClientError> {
-        self.send_json(Method::GET, "/api/v1/orca/relay/status", None::<&()>)
+        self.send_json(Method::GET, "/api/v1/fabushi/relay/status", None::<&()>)
             .await
     }
 
@@ -825,7 +626,7 @@ impl OrcaClient {
         &self,
         req: &OrcaRelayRegisterToolRequest,
     ) -> Result<Value, OrcaClientError> {
-        self.send_json(Method::POST, "/api/v1/orca/relay/tools", Some(req))
+        self.send_json(Method::POST, "/api/v1/fabushi/relay/tools", Some(req))
             .await
     }
 
@@ -833,7 +634,7 @@ impl OrcaClient {
         &self,
         req: &OrcaRelayRegisterGrantRequest,
     ) -> Result<Value, OrcaClientError> {
-        self.send_json(Method::POST, "/api/v1/orca/relay/grants", Some(req))
+        self.send_json(Method::POST, "/api/v1/fabushi/relay/grants", Some(req))
             .await
     }
 
@@ -841,13 +642,13 @@ impl OrcaClient {
         &self,
         req: &OrcaRelayRevokeRequest,
     ) -> Result<Value, OrcaClientError> {
-        self.send_json(Method::POST, "/api/v1/orca/relay/revoke", Some(req))
+        self.send_json(Method::POST, "/api/v1/fabushi/relay/revoke", Some(req))
             .await
     }
 
     pub async fn telegram_link_get(&self, bot_id: &str) -> Result<Value, OrcaClientError> {
         let path = format!(
-            "/api/v1/orca/bots/{}/telegram/link",
+            "/api/v1/fabushi/bots/{}/im/link",
             percent_encode_rfc3986(bot_id)
         );
         self.send_json(Method::GET, &path, None::<&()>).await
@@ -859,7 +660,7 @@ impl OrcaClient {
         req: &OrcaTelegramLinkRequest,
     ) -> Result<Value, OrcaClientError> {
         let path = format!(
-            "/api/v1/orca/bots/{}/telegram/link",
+            "/api/v1/fabushi/bots/{}/im/link",
             percent_encode_rfc3986(bot_id)
         );
         self.send_json(Method::POST, &path, Some(req)).await
@@ -871,7 +672,7 @@ impl OrcaClient {
         req: &OrcaTelegramCardPostRequest,
     ) -> Result<Value, OrcaClientError> {
         let path = format!(
-            "/api/v1/orca/bots/{}/telegram/card",
+            "/api/v1/fabushi/bots/{}/im/card",
             percent_encode_rfc3986(bot_id)
         );
         self.send_json(Method::POST, &path, Some(req)).await
@@ -889,7 +690,7 @@ impl OrcaClient {
         if let Some(b) = bot_id.filter(|s| !s.trim().is_empty()) {
             q.push(("bot_id", b.to_string()));
         }
-        let path = build_query_path("/api/v1/orca/webhooks", &q);
+        let path = build_query_path("/api/v1/fabushi/webhooks", &q);
         self.send_json(Method::GET, &path, None::<&()>).await
     }
 
@@ -897,13 +698,13 @@ impl OrcaClient {
         &self,
         req: &OrcaWebhookCreateRequest,
     ) -> Result<Value, OrcaClientError> {
-        self.send_json(Method::POST, "/api/v1/orca/webhooks", Some(req))
+        self.send_json(Method::POST, "/api/v1/fabushi/webhooks", Some(req))
             .await
     }
 
     pub async fn show_webhook(&self, hook_id: &str) -> Result<Value, OrcaClientError> {
         let path = format!(
-            "/api/v1/orca/webhooks/{}",
+            "/api/v1/fabushi/webhooks/{}",
             percent_encode_rfc3986(hook_id)
         );
         self.send_json(Method::GET, &path, None::<&()>).await
@@ -915,7 +716,7 @@ impl OrcaClient {
         req: &OrcaWebhookPatchRequest,
     ) -> Result<Value, OrcaClientError> {
         let path = format!(
-            "/api/v1/orca/webhooks/{}",
+            "/api/v1/fabushi/webhooks/{}",
             percent_encode_rfc3986(hook_id)
         );
         self.send_json(Method::PATCH, &path, Some(req)).await
@@ -923,7 +724,7 @@ impl OrcaClient {
 
     pub async fn rotate_webhook_secret(&self, hook_id: &str) -> Result<Value, OrcaClientError> {
         let path = format!(
-            "/api/v1/orca/webhooks/{}/rotate-secret",
+            "/api/v1/fabushi/webhooks/{}/rotate-secret",
             percent_encode_rfc3986(hook_id)
         );
         self.send_json(Method::POST, &path, None::<&()>).await
@@ -939,7 +740,7 @@ impl OrcaClient {
             q.push(("call_id", cid.to_string()));
         }
         let base = format!(
-            "/api/v1/orca/webhooks/{}/calls",
+            "/api/v1/fabushi/webhooks/{}/calls",
             percent_encode_rfc3986(hook_id)
         );
         let path = build_query_path(&base, &q);
@@ -958,7 +759,7 @@ impl OrcaClient {
         if local_only {
             q.push(("local_only", "true".to_string()));
         }
-        let path = build_query_path("/api/v1/orca/automations", &q);
+        let path = build_query_path("/api/v1/fabushi/automations", &q);
         self.send_json(Method::GET, &path, None::<&()>).await
     }
 
@@ -966,7 +767,7 @@ impl OrcaClient {
         &self,
         req: &OrcaAutomationCreateRequest,
     ) -> Result<Value, OrcaClientError> {
-        self.send_json(Method::POST, "/api/v1/orca/automations", Some(req))
+        self.send_json(Method::POST, "/api/v1/fabushi/automations", Some(req))
             .await
     }
 
@@ -975,23 +776,23 @@ impl OrcaClient {
         id: &str,
         req: &OrcaAutomationPatchRequest,
     ) -> Result<Value, OrcaClientError> {
-        let path = format!("/api/v1/orca/automations/{}", percent_encode_rfc3986(id));
+        let path = format!("/api/v1/fabushi/automations/{}", percent_encode_rfc3986(id));
         self.send_json(Method::PATCH, &path, Some(req)).await
     }
 
     pub async fn remove_automation(&self, id: &str) -> Result<Value, OrcaClientError> {
-        let path = format!("/api/v1/orca/automations/{}", percent_encode_rfc3986(id));
+        let path = format!("/api/v1/fabushi/automations/{}", percent_encode_rfc3986(id));
         self.send_json(Method::DELETE, &path, None::<&()>).await
     }
 
     pub async fn watch_pr(&self, req: &OrcaWatchPrRequest) -> Result<Value, OrcaClientError> {
-        self.send_json(Method::POST, "/api/v1/orca/automations/watch-pr", Some(req))
+        self.send_json(Method::POST, "/api/v1/fabushi/automations/watch-pr", Some(req))
             .await
     }
 
     pub async fn watch_pr_get(&self, watch_id: &str) -> Result<Value, OrcaClientError> {
         let path = format!(
-            "/api/v1/orca/automations/watch-pr/{}",
+            "/api/v1/fabushi/automations/watch-pr/{}",
             percent_encode_rfc3986(watch_id)
         );
         self.send_json(Method::GET, &path, None::<&()>).await
@@ -1003,7 +804,7 @@ impl OrcaClient {
         body: &Value,
     ) -> Result<Value, OrcaClientError> {
         let path = format!(
-            "/api/v1/orca/automations/watch-pr/{}/wake",
+            "/api/v1/fabushi/automations/watch-pr/{}/wake",
             percent_encode_rfc3986(watch_id)
         );
         self.send_json(Method::POST, &path, Some(body)).await
@@ -1014,7 +815,7 @@ impl OrcaClient {
     // -----------------------------------------------------------------------
 
     pub async fn create_run(&self, body: &Value) -> Result<Value, OrcaClientError> {
-        self.send_json(Method::POST, "/api/v1/orca/orchestration/runs", Some(body))
+        self.send_json(Method::POST, "/api/v1/fabushi/orchestration/runs", Some(body))
             .await
     }
 
@@ -1023,20 +824,20 @@ impl OrcaClient {
         if let Some(st) = status.filter(|s| !s.trim().is_empty()) {
             q.push(("status", st.to_string()));
         }
-        let path = build_query_path("/api/v1/orca/orchestration/runs", &q);
+        let path = build_query_path("/api/v1/fabushi/orchestration/runs", &q);
         self.send_json(Method::GET, &path, None::<&()>).await
     }
 
     pub async fn get_run(&self, run_id: &str) -> Result<Value, OrcaClientError> {
         let path = format!(
-            "/api/v1/orca/orchestration/runs/{}",
+            "/api/v1/fabushi/orchestration/runs/{}",
             percent_encode_rfc3986(run_id)
         );
         self.send_json(Method::GET, &path, None::<&()>).await
     }
 
     pub async fn create_task(&self, body: &Value) -> Result<Value, OrcaClientError> {
-        self.send_json(Method::POST, "/api/v1/orca/orchestration/tasks", Some(body))
+        self.send_json(Method::POST, "/api/v1/fabushi/orchestration/tasks", Some(body))
             .await
     }
 
@@ -1046,7 +847,7 @@ impl OrcaClient {
         body: &Value,
     ) -> Result<Value, OrcaClientError> {
         let path = format!(
-            "/api/v1/orca/orchestration/tasks/{}",
+            "/api/v1/fabushi/orchestration/tasks/{}",
             percent_encode_rfc3986(task_id)
         );
         self.send_json(Method::PATCH, &path, Some(body)).await
@@ -1055,7 +856,7 @@ impl OrcaClient {
     pub async fn start_worker(&self, body: &Value) -> Result<Value, OrcaClientError> {
         self.send_json(
             Method::POST,
-            "/api/v1/orca/orchestration/workers/start",
+            "/api/v1/fabushi/orchestration/workers/start",
             Some(body),
         )
         .await
@@ -1064,7 +865,7 @@ impl OrcaClient {
     pub async fn complete_worker(&self, body: &Value) -> Result<Value, OrcaClientError> {
         self.send_json(
             Method::POST,
-            "/api/v1/orca/orchestration/workers/done",
+            "/api/v1/fabushi/orchestration/workers/done",
             Some(body),
         )
         .await
@@ -1072,7 +873,7 @@ impl OrcaClient {
 
     pub async fn read_worker_archive(&self, dispatch_id: &str) -> Result<Value, OrcaClientError> {
         let path = format!(
-            "/api/v1/orca/orchestration/workers/{}/archive",
+            "/api/v1/fabushi/orchestration/workers/{}/archive",
             percent_encode_rfc3986(dispatch_id)
         );
         self.send_json(Method::GET, &path, None::<&()>).await
@@ -1084,7 +885,7 @@ impl OrcaClient {
         now_ms: Option<i64>,
     ) -> Result<Value, OrcaClientError> {
         let path = format!(
-            "/api/v1/orca/orchestration/workers/{}/release",
+            "/api/v1/fabushi/orchestration/workers/{}/release",
             percent_encode_rfc3986(dispatch_id)
         );
         let body = match now_ms {
@@ -1100,7 +901,7 @@ impl OrcaClient {
     ) -> Result<Value, OrcaClientError> {
         self.send_json(
             Method::POST,
-            "/api/v1/orca/orchestration/messages",
+            "/api/v1/fabushi/orchestration/messages",
             Some(body),
         )
         .await
@@ -1123,21 +924,21 @@ impl OrcaClient {
         if let Some(ms) = now_ms {
             q.push(("now_ms", ms.to_string()));
         }
-        let path = build_query_path("/api/v1/orca/orchestration/mailbox", &q);
+        let path = build_query_path("/api/v1/fabushi/orchestration/mailbox", &q);
         self.send_json(Method::GET, &path, None::<&()>).await
     }
 
     pub async fn ask_question(&self, body: &Value) -> Result<Value, OrcaClientError> {
         self.send_json(
             Method::POST,
-            "/api/v1/orca/orchestration/questions",
+            "/api/v1/fabushi/orchestration/questions",
             Some(body),
         )
         .await
     }
 
     pub async fn create_gate(&self, body: &Value) -> Result<Value, OrcaClientError> {
-        self.send_json(Method::POST, "/api/v1/orca/orchestration/gates", Some(body))
+        self.send_json(Method::POST, "/api/v1/fabushi/orchestration/gates", Some(body))
             .await
     }
 
@@ -1147,7 +948,7 @@ impl OrcaClient {
         body: &Value,
     ) -> Result<Value, OrcaClientError> {
         let path = format!(
-            "/api/v1/orca/orchestration/gates/{}/resolve",
+            "/api/v1/fabushi/orchestration/gates/{}/resolve",
             percent_encode_rfc3986(gate_id)
         );
         self.send_json(Method::POST, &path, Some(body)).await
@@ -1156,21 +957,21 @@ impl OrcaClient {
     pub async fn list_hosts(&self) -> Result<Value, OrcaClientError> {
         self.send_json(
             Method::GET,
-            "/api/v1/orca/orchestration/hosts",
+            "/api/v1/fabushi/orchestration/hosts",
             None::<&()>,
         )
         .await
     }
 
     pub async fn register_host(&self, body: &Value) -> Result<Value, OrcaClientError> {
-        self.send_json(Method::POST, "/api/v1/orca/orchestration/hosts", Some(body))
+        self.send_json(Method::POST, "/api/v1/fabushi/orchestration/hosts", Some(body))
             .await
     }
 
     pub async fn select_host(&self, body: &Value) -> Result<Value, OrcaClientError> {
         self.send_json(
             Method::POST,
-            "/api/v1/orca/orchestration/hosts/select",
+            "/api/v1/fabushi/orchestration/hosts/select",
             Some(body),
         )
         .await
@@ -1183,17 +984,17 @@ impl OrcaClient {
 
     pub async fn parse_orca_yaml(&self, yaml: &str) -> Result<OrcaYamlConfig, OrcaClientError> {
         let body = json!({ "yaml": yaml });
-        self.send_json(Method::POST, "/api/v1/orca/ide/orca-yaml/parse", Some(&body))
+        self.send_json(Method::POST, "/api/v1/fabushi/ide/config/parse", Some(&body))
             .await
     }
 
     pub async fn list_worktrees(&self) -> Result<Value, OrcaClientError> {
-        self.send_json(Method::GET, "/api/v1/orca/ide/worktrees", None::<&()>)
+        self.send_json(Method::GET, "/api/v1/fabushi/worktrees", None::<&()>)
             .await
     }
 
     pub async fn create_worktree(&self, body: &Value) -> Result<Value, OrcaClientError> {
-        self.send_json(Method::POST, "/api/v1/orca/ide/worktrees", Some(body))
+        self.send_json(Method::POST, "/api/v1/fabushi/worktrees", Some(body))
             .await
     }
 
@@ -1203,7 +1004,7 @@ impl OrcaClient {
         body: &Value,
     ) -> Result<Value, OrcaClientError> {
         let path = format!(
-            "/api/v1/orca/ide/worktrees/{}",
+            "/api/v1/fabushi/worktrees/{}",
             percent_encode_rfc3986(worktree_id)
         );
         self.send_json(Method::PATCH, &path, Some(body)).await
@@ -1212,21 +1013,21 @@ impl OrcaClient {
     pub async fn worktree_include_copy(&self, body: &Value) -> Result<Value, OrcaClientError> {
         self.send_json(
             Method::POST,
-            "/api/v1/orca/ide/worktrees/include-copy",
+            "/api/v1/fabushi/worktrees/include-copy",
             Some(body),
         )
         .await
     }
 
     pub async fn worktree_ports(&self) -> Result<Value, OrcaClientError> {
-        self.send_json(Method::GET, "/api/v1/orca/ide/worktrees/ports", None::<&()>)
+        self.send_json(Method::GET, "/api/v1/fabushi/worktrees/ports", None::<&()>)
             .await
     }
 
     pub async fn worktree_cleanup(&self, body: &Value) -> Result<Value, OrcaClientError> {
         self.send_json(
             Method::POST,
-            "/api/v1/orca/ide/worktrees/cleanup",
+            "/api/v1/fabushi/worktrees/cleanup",
             Some(body),
         )
         .await
@@ -1244,7 +1045,7 @@ impl OrcaClient {
         if include_resolved {
             q.push(("include_resolved", "true".to_string()));
         }
-        let path = build_query_path("/api/v1/orca/ide/diff-annotations", &q);
+        let path = build_query_path("/api/v1/fabushi/diff-annotations", &q);
         self.send_json(Method::GET, &path, None::<&()>).await
     }
 
@@ -1256,7 +1057,7 @@ impl OrcaClient {
         if let Some(fp) = file_path.filter(|s| !s.trim().is_empty()) {
             q.push(("file_path", fp.to_string()));
         }
-        let path = build_query_path("/api/v1/orca/ide/diff-annotations/batch", &q);
+        let path = build_query_path("/api/v1/fabushi/diff-annotations/batch", &q);
         self.send_json(Method::GET, &path, None::<&()>).await
     }
 
@@ -1264,7 +1065,7 @@ impl OrcaClient {
         &self,
         body: &Value,
     ) -> Result<DiffAnnotation, OrcaClientError> {
-        self.send_json(Method::POST, "/api/v1/orca/ide/diff-annotations", Some(body))
+        self.send_json(Method::POST, "/api/v1/fabushi/diff-annotations", Some(body))
             .await
     }
 
@@ -1285,22 +1086,22 @@ impl OrcaClient {
         if let Some(l) = limit {
             q.push(("limit", l.to_string()));
         }
-        let path = build_query_path("/api/v1/orca/ide/vault/search", &q);
+        let path = build_query_path("/api/v1/fabushi/vault/search", &q);
         self.send_json(Method::GET, &path, None::<&()>).await
     }
 
     pub async fn vault_index(&self, body: &Value) -> Result<Value, OrcaClientError> {
-        self.send_json(Method::POST, "/api/v1/orca/ide/vault/index", Some(body))
+        self.send_json(Method::POST, "/api/v1/fabushi/vault/index", Some(body))
             .await
     }
 
     pub async fn list_plugins(&self) -> Result<Value, OrcaClientError> {
-        self.send_json(Method::GET, "/api/v1/orca/ide/plugins", None::<&()>)
+        self.send_json(Method::GET, "/api/v1/fabushi/plugins", None::<&()>)
             .await
     }
 
     pub async fn plugin_action(&self, body: &Value) -> Result<Value, OrcaClientError> {
-        self.send_json(Method::POST, "/api/v1/orca/ide/plugins", Some(body))
+        self.send_json(Method::POST, "/api/v1/fabushi/plugins", Some(body))
             .await
     }
 
@@ -1316,12 +1117,12 @@ impl OrcaClient {
         if let Some(aid) = artifact_id.filter(|s| !s.trim().is_empty()) {
             q.push(("artifact_id", aid.to_string()));
         }
-        let path = build_query_path("/api/v1/orca/ide/artifacts", &q);
+        let path = build_query_path("/api/v1/fabushi/artifacts", &q);
         self.send_json(Method::GET, &path, None::<&()>).await
     }
 
     pub async fn publish_artifact(&self, body: &Value) -> Result<Value, OrcaClientError> {
-        self.send_json(Method::POST, "/api/v1/orca/ide/artifacts", Some(body))
+        self.send_json(Method::POST, "/api/v1/fabushi/artifacts", Some(body))
             .await
     }
 
@@ -1334,7 +1135,7 @@ impl OrcaClient {
             Some(p) => json!({ "request": req, "policy": p }),
             None => serde_json::to_value(req)?,
         };
-        self.send_json(Method::POST, "/api/v1/orca/ide/computer/guard", Some(&body))
+        self.send_json(Method::POST, "/api/v1/fabushi/ide/computer/guard", Some(&body))
             .await
     }
 
@@ -1343,7 +1144,7 @@ impl OrcaClient {
         if let Some(ms) = now_ms {
             q.push(("now_ms", ms.to_string()));
         }
-        let path = build_query_path("/api/v1/orca/ide/usage", &q);
+        let path = build_query_path("/api/v1/fabushi/ide/usage", &q);
         self.send_json(Method::GET, &path, None::<&()>).await
     }
 
@@ -1353,14 +1154,14 @@ impl OrcaClient {
     ) -> Result<HibernationDecision, OrcaClientError> {
         self.send_json(
             Method::POST,
-            "/api/v1/orca/ide/hibernation/check",
+            "/api/v1/fabushi/ide/hibernation/check",
             Some(body),
         )
         .await
     }
 
     pub async fn e2ee_handshake(&self, body: &Value) -> Result<Value, OrcaClientError> {
-        self.send_json(Method::POST, "/api/v1/orca/ide/e2ee/handshake", Some(body))
+        self.send_json(Method::POST, "/api/v1/fabushi/ide/e2ee/handshake", Some(body))
             .await
     }
 
@@ -1369,12 +1170,12 @@ impl OrcaClient {
         if let Some(d) = domain.filter(|s| !s.trim().is_empty()) {
             q.push(("domain", d.to_string()));
         }
-        let path = build_query_path("/api/v1/orca/ide/profile-state", &q);
+        let path = build_query_path("/api/v1/fabushi/ide/profile-state", &q);
         self.send_json(Method::GET, &path, None::<&()>).await
     }
 
     pub async fn put_profile_state(&self, body: &Value) -> Result<Value, OrcaClientError> {
-        self.send_json(Method::PUT, "/api/v1/orca/ide/profile-state", Some(body))
+        self.send_json(Method::PUT, "/api/v1/fabushi/ide/profile-state", Some(body))
             .await
     }
 }

@@ -2,17 +2,14 @@ pub mod approval;
 pub mod cli_parser;
 pub mod envelope;
 pub mod error;
+pub mod fabushi_harness_cmd;
 pub mod help;
 pub mod http_client;
 pub mod ipc_client;
 pub mod mcp_config;
-pub mod openbot;
-pub mod orca_commands;
-pub mod orca_commands_bot;
-pub mod orca_commands_ide;
-pub mod orca_commands_orch;
 pub mod registry;
 pub mod session_store;
+pub mod ui_eval;
 pub mod unified_commands;
 pub mod unified_parser;
 
@@ -22,8 +19,8 @@ use crate::envelope::{format_json, ok_envelope, CliOutcome};
 use crate::error::CliError;
 use crate::help::{format_actions_table, format_topic_help};
 use crate::http_client::{ActionHttpClient, ActionHttpOutcome};
-use crate::openbot::execute_openbot;
 use crate::registry::{build_default_registry, default_cli_schema, resolve_action, PROGRAM_NAME};
+use crate::ui_eval::execute_ui_eval;
 use crate::unified_commands::execute_unified;
 use gpui_telegram_core::action_bus::{
     ActionContext, ActionError, ActionRegistry, CliExporter, CliSchemaExport, HermesToolExporter,
@@ -101,7 +98,7 @@ pub async fn execute_command_outcome(
             }
         }
         CliCommand::Unified(unified) => execute_unified(&opts, unified).await,
-        CliCommand::OpenBot(openbot_cmd) => execute_openbot(&opts, openbot_cmd).await,
+        CliCommand::UiEval(ui_cmd) => execute_ui_eval(&opts, ui_cmd).await,
         CliCommand::ExportSchema { format } => {
             let val = match format {
                 ExportFormat::Cli => {
@@ -519,34 +516,7 @@ mod tests {
         );
         assert_eq!(fab_schema.command, hermes_schema.command);
 
-        // 2. Unified top-level `fabushi agent` merges local lifecycle, bot bind-computer, and Bot OS remote ops
-        let local_agent = parse_args(
-            &[
-                "agent",
-                "create",
-                "--name",
-                "Nova",
-                "--data-dir",
-                "/tmp/fabushi-test",
-                "--json",
-            ]
-            .into_iter()
-            .map(String::from)
-            .collect::<Vec<_>>(),
-            &registry,
-            &schema,
-            None,
-        )
-        .unwrap();
-        match local_agent.command {
-            CliCommand::OpenBot(cmd) => {
-                assert_eq!(cmd.subcommand, "agent");
-                assert_eq!(cmd.action.as_deref(), Some("create"));
-                assert_eq!(cmd.flags.get("--name"), Some("Nova"));
-            }
-            other => panic!("expected local agent OpenBot command, got {other:?}"),
-        }
-
+        // 2. Unified top-level `fabushi agent` merges bot bind-computer and harness agent ops
         let bind_agent = parse_args(
             &["agent", "bind-computer", "42", "--m", "studio"]
                 .into_iter()
@@ -574,27 +544,11 @@ mod tests {
         .unwrap();
         assert!(matches!(
             remote_agent_os.command,
-            CliCommand::Unified(UnifiedCommand::Orca(ref o))
-                if o.namespace == "bot" && o.subcommand == "item-add"
+            CliCommand::Unified(UnifiedCommand::Harness(ref h))
+                if h.namespace == "bot" && h.subcommand == "item-add"
         ));
 
-        // Legacy `openbot agent` and `runtime agent` remain zero-regression aliases
-        let legacy_openbot = parse_args(
-            &["openbot", "agent", "list", "--data-dir", "/tmp/d"]
-                .into_iter()
-                .map(String::from)
-                .collect::<Vec<_>>(),
-            &registry,
-            &schema,
-            None,
-        )
-        .unwrap();
-        assert!(matches!(
-            legacy_openbot.command,
-            CliCommand::OpenBot(ref c) if c.subcommand == "agent" && c.action.as_deref() == Some("list")
-        ));
-
-        // 3. Top-level `fabushi workspace`, `fabushi workflow`, `fabushi serve`, and headless eval commands
+        // 3. Top-level `fabushi workspace`, `fabushi harness`, and headless UI eval commands
         let ws_wt = parse_args(
             &["workspace", "list"].into_iter().map(String::from).collect::<Vec<_>>(),
             &registry,
@@ -604,8 +558,8 @@ mod tests {
         .unwrap();
         assert!(matches!(
             ws_wt.command,
-            CliCommand::Unified(UnifiedCommand::Orca(ref o))
-                if o.namespace == "worktree" && o.subcommand == "list"
+            CliCommand::Unified(UnifiedCommand::Harness(ref h))
+                if h.namespace == "worktree" && h.subcommand == "list"
         ));
 
         let ws_ide = parse_args(
@@ -620,39 +574,21 @@ mod tests {
         .unwrap();
         assert!(matches!(
             ws_ide.command,
-            CliCommand::Unified(UnifiedCommand::Orca(ref o))
-                if o.namespace == "ide" && o.subcommand == "usage"
+            CliCommand::Unified(UnifiedCommand::Harness(ref h))
+                if h.namespace == "ide" && h.subcommand == "usage"
         ));
 
-        let wf_save = parse_args(
-            &["workflow", "save", "--data-dir", "/tmp/d", "--spec", "{}"]
-                .into_iter()
-                .map(String::from)
-                .collect::<Vec<_>>(),
+        let harness_status = parse_args(
+            &["harness", "status"].into_iter().map(String::from).collect::<Vec<_>>(),
             &registry,
             &schema,
             None,
         )
         .unwrap();
         assert!(matches!(
-            wf_save.command,
-            CliCommand::OpenBot(ref c)
-                if c.subcommand == "platform" && c.action.as_deref() == Some("workflow-save")
-        ));
-
-        let local_serve = parse_args(
-            &["serve", "--data-dir", "/tmp/d", "--bind", "127.0.0.1:0"]
-                .into_iter()
-                .map(String::from)
-                .collect::<Vec<_>>(),
-            &registry,
-            &schema,
-            None,
-        )
-        .unwrap();
-        assert!(matches!(
-            local_serve.command,
-            CliCommand::OpenBot(ref c) if c.subcommand == "serve"
+            harness_status.command,
+            CliCommand::Unified(UnifiedCommand::Harness(ref h))
+                if h.namespace == "harness" && h.subcommand == "status"
         ));
 
         let probe_top = parse_args(
@@ -667,7 +603,22 @@ mod tests {
         .unwrap();
         assert!(matches!(
             probe_top.command,
-            CliCommand::OpenBot(ref c) if c.subcommand == "ui-probe"
+            CliCommand::UiEval(ref c) if c.subcommand == "ui-probe"
+        ));
+
+        let legacy_openbot_probe = parse_args(
+            &["openbot", "ui-probe", "--scenario", "openbot-shell", "--json"]
+                .into_iter()
+                .map(String::from)
+                .collect::<Vec<_>>(),
+            &registry,
+            &schema,
+            None,
+        )
+        .unwrap();
+        assert!(matches!(
+            legacy_openbot_probe.command,
+            CliCommand::UiEval(ref c) if c.subcommand == "ui-probe"
         ));
 
         // 4. Help text reflects unified Fabushi brand, FABUSHI_* env vars, ~/.fabushi, and compat aliases
@@ -675,11 +626,10 @@ mod tests {
         assert!(top_help.contains("FABUSHI_SERVER_URL"));
         assert!(top_help.contains("FABUSHI_TOKEN"));
         assert!(top_help.contains("~/.fabushi"));
-        assert!(top_help.contains("workflow save|run"));
         assert!(top_help.contains("workspace [list|create"));
         assert!(top_help.contains("--format cli|openapi|mcp|fabushi"));
 
-        for topic in ["agent", "workspace", "workflow", "export-schema", "ui-probe"] {
+        for topic in ["agent", "workspace", "export-schema", "ui-probe"] {
             let text = format_topic_help(&schema, Some(topic))
                 .unwrap_or_else(|| panic!("missing help topic '{topic}'"));
             assert!(text.contains("Fabushi"), "topic '{topic}' missing Fabushi branding");

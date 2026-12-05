@@ -13,6 +13,7 @@ use crate::theme::palette::{TdesktopThemeMode, TdesktopThemePalette};
 use crate::views::openbot::agent_studio::{
     GlobalSearchResultItem, GlobalSearchSectionKind, GlobalSearchState, GlobalSearchTab,
 };
+use serde::{Deserialize, Serialize};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use opencode_core::{
@@ -1258,6 +1259,61 @@ impl Render for UnifiedCommandPalette {
 /// Builds a default dark theme palette for lightweight headless testing of the palette entity.
 pub fn default_palette_theme() -> TdesktopThemePalette {
     TdesktopThemePalette::build(TdesktopThemeMode::Night, 0x0A84FF, 14, 12)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShortcutChord {
+    #[serde(default)]
+    pub ctrl: bool,
+    #[serde(default)]
+    pub alt: bool,
+    #[serde(default)]
+    pub shift: bool,
+    #[serde(default)]
+    pub meta: bool,
+    pub code: String,
+}
+
+impl ShortcutChord {
+    pub fn new(ctrl: bool, alt: bool, shift: bool, meta: bool, code: impl Into<String>) -> Self {
+        Self {
+            ctrl,
+            alt,
+            shift,
+            meta,
+            code: code.into(),
+        }
+    }
+
+    pub fn normalized_key(&self) -> (bool, bool, bool, bool, String) {
+        (
+            self.ctrl,
+            self.alt,
+            self.shift,
+            self.meta,
+            self.code.trim().to_ascii_lowercase(),
+        )
+    }
+
+    pub fn matches(
+        &self,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+        meta: bool,
+        code: &str,
+        is_composing: bool,
+    ) -> bool {
+        if is_composing {
+            return false;
+        }
+        self.ctrl == ctrl
+            && self.alt == alt
+            && self.shift == shift
+            && self.meta == meta
+            && self.code.eq_ignore_ascii_case(code.trim())
+    }
 }
 
 #[cfg(test)]

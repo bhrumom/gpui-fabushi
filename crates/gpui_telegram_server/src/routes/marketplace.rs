@@ -1,5 +1,5 @@
 //! Live REST API and real executable `McpRegistry` bridge for the server-published
-//! OpenBot Marketplace (`/api/v1/marketplace/*`).
+//! Fabushi Marketplace (`/api/v1/marketplace/*`).
 //!
 //! Zero mock responses:
 //! - Catalog listings & real install counts are served from SQLite (`marketplace_apps`,
@@ -31,16 +31,16 @@ use gpui_telegram_proto::marketplace::{
     MarketplaceOAuthConfigResponse, MarketplaceToolSchemaDto, PublishMarketplaceAppRequest,
     StartConnectorOAuthRequest, StartConnectorOAuthResponse,
 };
-use openbot_runtime::{
+use crate::routes::marketplace_support::{
     GITHUB_ACCESS_TOKEN_URL, GITHUB_OAUTH_AUTHORIZE_URL, MCP_OAUTH_PREFERRED_PORT,
-    MCP_OAUTH_REDIRECT_PATH, McpDiscoveredTool, build_discord_oauth_authorize_url,
-    build_github_oauth_authorize_url_at, build_slack_oauth_authorize_url,
+    MCP_OAUTH_REDIRECT_PATH, MarketplaceDriverError, McpDiscoveredTool, McpKeyValue,
+    build_discord_oauth_authorize_url, build_github_oauth_authorize_url_at,
+    build_self_hosted_bot_link_url, build_slack_oauth_authorize_url,
     call_http_mcp_endpoint_jsonrpc, exchange_github_oauth_code_at, execute_native_connector_tool,
-    generate_pkce_s256, native_connector_tools, probe_http_mcp_endpoint,
+    generate_pkce_s256, native_connector_tools, probe_http_mcp_endpoint, redact_secrets,
     refresh_github_user_token_at, resolve_github_app_config, resolve_github_client_secret,
     verify_native_connector,
 };
-use openbot_storage::{McpKeyValue, redact_secrets};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -51,11 +51,7 @@ use crate::routes::{err_resp, map_telegram_err};
 use crate::server::{AppState, AuthBearer};
 
 fn build_http_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .user_agent(concat!("Fabushi/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+    crate::security::ssrf::shared_http_client().clone()
 }
 
 fn to_proto_tools(tools: &[McpDiscoveredTool]) -> Vec<MarketplaceToolSchemaDto> {
@@ -426,7 +422,7 @@ pub fn register_live_connection_in_mcp_registry_with_db(
                         .await
                     {
                         Ok(val) => Ok(val),
-                        Err(openbot_runtime::OpenBotRuntimeError::Unauthorized(err_detail)) => {
+                        Err(MarketplaceDriverError::Unauthorized(err_detail)) => {
                             if cid == "github" {
                                 if let (Some(db), Some(h)) = (&db_for_call, &mut live_hydrated) {
                                     if try_refresh_github_connection_and_persist(
@@ -1286,7 +1282,7 @@ pub async fn marketplace_connection_probe(
                     .into_response();
             }
             Err(err) => {
-                let is_unauth = matches!(err, openbot_runtime::OpenBotRuntimeError::Unauthorized(_));
+                let is_unauth = matches!(err, MarketplaceDriverError::Unauthorized(_));
                 let next_status = if is_unauth { "needs_reauth" } else { "error" };
                 let err_code = if is_unauth {
                     Some("http_401_bad_credentials")
@@ -1444,7 +1440,7 @@ pub async fn marketplace_connection_call(
         .await
         {
             Ok(val) => Ok(val),
-            Err(openbot_runtime::OpenBotRuntimeError::Unauthorized(err_detail)) => {
+            Err(MarketplaceDriverError::Unauthorized(err_detail)) => {
                 if connector_id == "github"
                     && try_refresh_github_connection_and_persist(
                         &client,
@@ -2128,7 +2124,7 @@ pub async fn marketplace_connector_oauth_start(
                 .place
                 .as_deref()
                 .is_some_and(|p| p.eq_ignore_ascii_case("group"));
-            let authorize_url = openbot_runtime::platform::connector_driver::build_self_hosted_bot_link_url(
+            let authorize_url = build_self_hosted_bot_link_url(
                 &oauth_public_base_url,
                 &bot_username,
                 &pair_code,

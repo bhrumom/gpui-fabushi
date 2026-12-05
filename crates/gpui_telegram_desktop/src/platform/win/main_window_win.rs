@@ -128,7 +128,7 @@ impl Render for MainWindowWinWin {
                     .h(px(32.0))
                     .px(px(8.0))
                     .bg(rgb(0xF5F5F5))
-                    .child(div().text_size(px(12.0)).child("Telegram Desktop (Win32 Custom Frame)"))
+                    .child(div().text_size(px(12.0)).child("Fabushi (Win32 Custom Frame)"))
                     .child(
                         div()
                             .flex()

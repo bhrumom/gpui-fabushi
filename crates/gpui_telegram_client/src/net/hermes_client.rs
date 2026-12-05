@@ -1505,7 +1505,7 @@ impl HermesClient {
         token: &str,
         bot_id: Option<u64>,
     ) -> Result<HermesStatusDto, HttpClientError> {
-        let path = with_bot_scope("/api/v1/hermes/status", bot_id);
+        let path = with_bot_scope("/api/v1/fabushi/status", bot_id);
         self.http
             .request_json(Method::GET, &path, Some(token), None::<&()>)
             .await
@@ -1517,7 +1517,7 @@ impl HermesClient {
         req: &HermesTurnRequest,
     ) -> Result<HermesTurnResponse, HttpClientError> {
         self.http
-            .request_json(Method::POST, "/api/v1/hermes/turns", Some(token), Some(req))
+            .request_json(Method::POST, "/api/v1/fabushi/turns", Some(token), Some(req))
             .await
     }
 
@@ -1527,7 +1527,7 @@ impl HermesClient {
         turn_id: &str,
     ) -> Result<Vec<Value>, HttpClientError> {
         let path = format!(
-            "/api/v1/hermes/turns/{}/events",
+            "/api/v1/fabushi/turns/{}/events",
             percent_encode_rfc3986(turn_id)
         );
         self.http
@@ -1541,7 +1541,7 @@ impl HermesClient {
         req: &HermesCommandRequest,
     ) -> Result<HermesCommandResponse, HttpClientError> {
         self.http
-            .request_json(Method::POST, "/api/v1/hermes/command", Some(token), Some(req))
+            .request_json(Method::POST, "/api/v1/fabushi/command", Some(token), Some(req))
             .await
     }
 
@@ -1552,9 +1552,9 @@ impl HermesClient {
     ) -> Result<Vec<HermesCommandDescriptor>, HttpClientError> {
         let path = match prefix {
             Some(p) if !p.is_empty() => {
-                format!("/api/v1/hermes/commands?prefix={}", percent_encode_rfc3986(p))
+                format!("/api/v1/fabushi/commands?prefix={}", percent_encode_rfc3986(p))
             }
-            _ => "/api/v1/hermes/commands".to_string(),
+            _ => "/api/v1/fabushi/commands".to_string(),
         };
         self.http
             .request_vec_or_field(Method::GET, &path, Some(token), &["commands", "items"])
@@ -1573,7 +1573,7 @@ impl HermesClient {
         token: &str,
         bot_id: Option<u64>,
     ) -> Result<Vec<HermesSessionDto>, HttpClientError> {
-        let path = with_bot_scope("/api/v1/hermes/sessions", bot_id);
+        let path = with_bot_scope("/api/v1/fabushi/sessions", bot_id);
         self.http
             .request_vec_or_field(Method::GET, &path, Some(token), &["sessions", "items"])
             .await
@@ -1585,7 +1585,7 @@ impl HermesClient {
         session_id: &str,
     ) -> Result<HermesSessionDetailDto, HttpClientError> {
         let path = format!(
-            "/api/v1/hermes/sessions/{}",
+            "/api/v1/fabushi/sessions/{}",
             percent_encode_rfc3986(session_id)
         );
         self.http
@@ -1602,7 +1602,7 @@ impl HermesClient {
             .http
             .request_json(
                 Method::POST,
-                "/api/v1/hermes/sessions/search",
+                "/api/v1/fabushi/sessions/search",
                 Some(token),
                 Some(req),
             )
@@ -1623,7 +1623,7 @@ impl HermesClient {
         req: &HermesSessionBranchRequest,
     ) -> Result<HermesSessionDto, HttpClientError> {
         let path = format!(
-            "/api/v1/hermes/sessions/{}/branch",
+            "/api/v1/fabushi/sessions/{}/branch",
             percent_encode_rfc3986(session_id)
         );
         self.http
@@ -1637,7 +1637,7 @@ impl HermesClient {
         session_id: &str,
     ) -> Result<Value, HttpClientError> {
         let path = format!(
-            "/api/v1/hermes/sessions/{}/compress",
+            "/api/v1/fabushi/sessions/{}/compress",
             percent_encode_rfc3986(session_id)
         );
         self.http
@@ -1651,7 +1651,7 @@ impl HermesClient {
         session_id: &str,
     ) -> Result<Value, HttpClientError> {
         let path = format!(
-            "/api/v1/hermes/sessions/{}/undo",
+            "/api/v1/fabushi/sessions/{}/undo",
             percent_encode_rfc3986(session_id)
         );
         self.http
@@ -1666,7 +1666,7 @@ impl HermesClient {
         format: Option<&str>,
     ) -> Result<HermesSessionExportResponse, HttpClientError> {
         let path = format!(
-            "/api/v1/hermes/sessions/{}/export",
+            "/api/v1/fabushi/sessions/{}/export",
             percent_encode_rfc3986(session_id)
         );
         let body = serde_json::json!({ "format": format.unwrap_or("markdown") });
@@ -1684,7 +1684,7 @@ impl HermesClient {
         token: &str,
         bot_id: Option<u64>,
     ) -> Result<HermesMemoryStateDto, HttpClientError> {
-        let path = with_bot_scope("/api/v1/hermes/memory", bot_id);
+        let path = with_bot_scope("/api/v1/fabushi/memory", bot_id);
         self.http
             .request_json(Method::GET, &path, Some(token), None::<&()>)
             .await
@@ -1707,7 +1707,7 @@ impl HermesClient {
         memory_markdown: &str,
         user_markdown: Option<&str>,
     ) -> Result<HermesMemoryStateDto, HttpClientError> {
-        let path = with_bot_scope("/api/v1/hermes/memory", bot_id);
+        let path = with_bot_scope("/api/v1/fabushi/memory", bot_id);
         let body = serde_json::json!({
             "bot_id": bot_id,
             "memory_markdown": memory_markdown,
@@ -1732,7 +1732,7 @@ impl HermesClient {
         bot_id: Option<u64>,
         req: &HermesMemoryMutationRequest,
     ) -> Result<HermesMemoryStateDto, HttpClientError> {
-        let path = with_bot_scope("/api/v1/hermes/memory/action", bot_id);
+        let path = with_bot_scope("/api/v1/fabushi/memory/action", bot_id);
         self.http
             .request_json(Method::POST, &path, Some(token), Some(req))
             .await
@@ -1743,7 +1743,7 @@ impl HermesClient {
         token: &str,
         bot_id: Option<u64>,
     ) -> Result<HermesSoulDto, HttpClientError> {
-        let path = with_bot_scope("/api/v1/hermes/soul", bot_id);
+        let path = with_bot_scope("/api/v1/fabushi/soul", bot_id);
         self.http
             .request_json(Method::GET, &path, Some(token), None::<&()>)
             .await
@@ -1755,7 +1755,7 @@ impl HermesClient {
         soul: &HermesSoulDto,
     ) -> Result<HermesSoulDto, HttpClientError> {
         self.http
-            .request_json(Method::PUT, "/api/v1/hermes/soul", Some(token), Some(soul))
+            .request_json(Method::PUT, "/api/v1/fabushi/soul", Some(token), Some(soul))
             .await
     }
 
@@ -1768,7 +1768,7 @@ impl HermesClient {
         token: &str,
         bot_id: Option<u64>,
     ) -> Result<HermesHonchoStateDto, HttpClientError> {
-        let path = with_bot_scope("/api/v1/hermes/honcho", bot_id);
+        let path = with_bot_scope("/api/v1/fabushi/honcho", bot_id);
         self.http
             .request_json(Method::GET, &path, Some(token), None::<&()>)
             .await
@@ -1788,7 +1788,7 @@ impl HermesClient {
         bot_id: Option<u64>,
         req: &HermesHonchoRequest,
     ) -> Result<HermesHonchoStateDto, HttpClientError> {
-        let path = with_bot_scope("/api/v1/hermes/honcho", bot_id);
+        let path = with_bot_scope("/api/v1/fabushi/honcho", bot_id);
         self.http
             .request_json(Method::POST, &path, Some(token), Some(req))
             .await
@@ -1803,7 +1803,7 @@ impl HermesClient {
         token: &str,
         bot_id: Option<u64>,
     ) -> Result<Vec<HermesSkillDto>, HttpClientError> {
-        let path = with_bot_scope("/api/v1/hermes/skills", bot_id);
+        let path = with_bot_scope("/api/v1/fabushi/skills", bot_id);
         self.http
             .request_vec_or_field(Method::GET, &path, Some(token), &["skills", "items"])
             .await
@@ -1814,7 +1814,7 @@ impl HermesClient {
         token: &str,
         name: &str,
     ) -> Result<HermesSkillDto, HttpClientError> {
-        let path = format!("/api/v1/hermes/skills/{}", percent_encode_rfc3986(name));
+        let path = format!("/api/v1/fabushi/skills/{}", percent_encode_rfc3986(name));
         self.http
             .request_json(Method::GET, &path, Some(token), None::<&()>)
             .await
@@ -1834,7 +1834,7 @@ impl HermesClient {
         bot_id: Option<u64>,
         req: &HermesSaveSkillRequest,
     ) -> Result<HermesSkillDto, HttpClientError> {
-        let path = with_bot_scope("/api/v1/hermes/skills", bot_id);
+        let path = with_bot_scope("/api/v1/fabushi/skills", bot_id);
         self.http
             .request_json(Method::POST, &path, Some(token), Some(req))
             .await
@@ -1856,7 +1856,7 @@ impl HermesClient {
         name: &str,
         patch: &Value,
     ) -> Result<HermesSkillDto, HttpClientError> {
-        let base = format!("/api/v1/hermes/skills/{}", percent_encode_rfc3986(name));
+        let base = format!("/api/v1/fabushi/skills/{}", percent_encode_rfc3986(name));
         let path = with_bot_scope(&base, bot_id);
         self.http
             .request_json(Method::PATCH, &path, Some(token), Some(patch))
@@ -1873,7 +1873,7 @@ impl HermesClient {
         bot_id: Option<u64>,
         name: &str,
     ) -> Result<(), HttpClientError> {
-        let base = format!("/api/v1/hermes/skills/{}", percent_encode_rfc3986(name));
+        let base = format!("/api/v1/fabushi/skills/{}", percent_encode_rfc3986(name));
         let path = with_bot_scope(&base, bot_id);
         self.http
             .request_empty(Method::DELETE, &path, Some(token), None::<&()>)
@@ -1895,7 +1895,7 @@ impl HermesClient {
         name: &str,
     ) -> Result<HermesSkillDto, HttpClientError> {
         let base = format!(
-            "/api/v1/hermes/skills/{}/approve",
+            "/api/v1/fabushi/skills/{}/approve",
             percent_encode_rfc3986(name)
         );
         let path = with_bot_scope(&base, bot_id);
@@ -1916,7 +1916,7 @@ impl HermesClient {
         token: &str,
         bot_id: Option<u64>,
     ) -> Result<Vec<HermesToolsetDto>, HttpClientError> {
-        let path = with_bot_scope("/api/v1/hermes/toolsets", bot_id);
+        let path = with_bot_scope("/api/v1/fabushi/toolsets", bot_id);
         self.http
             .request_vec_or_field(Method::GET, &path, Some(token), &["toolsets", "items"])
             .await
@@ -1936,7 +1936,7 @@ impl HermesClient {
         bot_id: Option<u64>,
         req: &HermesUpdateToolsetsRequest,
     ) -> Result<Vec<HermesToolsetDto>, HttpClientError> {
-        let path = with_bot_scope("/api/v1/hermes/toolsets", bot_id);
+        let path = with_bot_scope("/api/v1/fabushi/toolsets", bot_id);
         let resp: Value = self
             .http
             .request_json(Method::PUT, &path, Some(token), Some(req))
@@ -1960,7 +1960,7 @@ impl HermesClient {
         token: &str,
         bot_id: Option<u64>,
     ) -> Result<Vec<HermesApprovalDto>, HttpClientError> {
-        let path = with_bot_scope("/api/v1/hermes/approvals", bot_id);
+        let path = with_bot_scope("/api/v1/fabushi/approvals", bot_id);
         self.http
             .request_vec_or_field(Method::GET, &path, Some(token), &["approvals", "items"])
             .await
@@ -1973,7 +1973,7 @@ impl HermesClient {
         req: &HermesApprovalDecisionRequest,
     ) -> Result<HermesApprovalDto, HttpClientError> {
         let path = format!(
-            "/api/v1/hermes/approvals/{}/decide",
+            "/api/v1/fabushi/approvals/{}/decide",
             percent_encode_rfc3986(approval_id)
         );
         self.http
@@ -1990,7 +1990,7 @@ impl HermesClient {
         token: &str,
         bot_id: Option<u64>,
     ) -> Result<Vec<HermesCronJobDto>, HttpClientError> {
-        let path = with_bot_scope("/api/v1/hermes/cron", bot_id);
+        let path = with_bot_scope("/api/v1/fabushi/cron", bot_id);
         self.http
             .request_vec_or_field(
                 Method::GET,
@@ -2015,7 +2015,7 @@ impl HermesClient {
         bot_id: Option<u64>,
         req: &HermesSaveCronRequest,
     ) -> Result<HermesCronJobDto, HttpClientError> {
-        let path = with_bot_scope("/api/v1/hermes/cron", bot_id.or(req.bot_id));
+        let path = with_bot_scope("/api/v1/fabushi/cron", bot_id.or(req.bot_id));
         self.http
             .request_json(Method::POST, &path, Some(token), Some(req))
             .await
@@ -2037,7 +2037,7 @@ impl HermesClient {
         job_id: &str,
         patch: &Value,
     ) -> Result<HermesCronJobDto, HttpClientError> {
-        let base = format!("/api/v1/hermes/cron/{}", percent_encode_rfc3986(job_id));
+        let base = format!("/api/v1/fabushi/cron/{}", percent_encode_rfc3986(job_id));
         let path = with_bot_scope(&base, bot_id);
         self.http
             .request_json(Method::PATCH, &path, Some(token), Some(patch))
@@ -2054,7 +2054,7 @@ impl HermesClient {
         bot_id: Option<u64>,
         job_id: &str,
     ) -> Result<(), HttpClientError> {
-        let base = format!("/api/v1/hermes/cron/{}", percent_encode_rfc3986(job_id));
+        let base = format!("/api/v1/fabushi/cron/{}", percent_encode_rfc3986(job_id));
         let path = with_bot_scope(&base, bot_id);
         self.http
             .request_empty(Method::DELETE, &path, Some(token), None::<&()>)
@@ -2071,7 +2071,7 @@ impl HermesClient {
         bot_id: Option<u64>,
         job_id: &str,
     ) -> Result<Value, HttpClientError> {
-        let base = format!("/api/v1/hermes/cron/{}/run", percent_encode_rfc3986(job_id));
+        let base = format!("/api/v1/fabushi/cron/{}/run", percent_encode_rfc3986(job_id));
         let path = with_bot_scope(&base, bot_id);
         self.http
             .request_json(Method::POST, &path, Some(token), Some(&serde_json::json!({})))
@@ -2090,7 +2090,7 @@ impl HermesClient {
         token: &str,
         bot_id: Option<u64>,
     ) -> Result<HermesHeartbeatConfigDto, HttpClientError> {
-        let path = with_bot_scope("/api/v1/hermes/heartbeat", bot_id);
+        let path = with_bot_scope("/api/v1/fabushi/heartbeat", bot_id);
         self.http
             .request_json(Method::GET, &path, Some(token), None::<&()>)
             .await
@@ -2110,7 +2110,7 @@ impl HermesClient {
         bot_id: Option<u64>,
         cfg: &HermesHeartbeatConfigDto,
     ) -> Result<HermesHeartbeatConfigDto, HttpClientError> {
-        let path = with_bot_scope("/api/v1/hermes/heartbeat", bot_id.or(cfg.bot_id));
+        let path = with_bot_scope("/api/v1/fabushi/heartbeat", bot_id.or(cfg.bot_id));
         self.http
             .request_json(Method::POST, &path, Some(token), Some(cfg))
             .await
@@ -2128,7 +2128,7 @@ impl HermesClient {
         token: &str,
         bot_id: Option<u64>,
     ) -> Result<Vec<HermesKanbanBoardDto>, HttpClientError> {
-        let path = with_bot_scope("/api/v1/hermes/kanban/boards", bot_id);
+        let path = with_bot_scope("/api/v1/fabushi/kanban/boards", bot_id);
         self.http
             .request_vec_or_field(
                 Method::GET,
@@ -2145,7 +2145,7 @@ impl HermesClient {
         board_id: &str,
     ) -> Result<HermesKanbanBoardDto, HttpClientError> {
         let path = format!(
-            "/api/v1/hermes/kanban/boards/{}",
+            "/api/v1/fabushi/kanban/boards/{}",
             percent_encode_rfc3986(board_id)
         );
         self.http
@@ -2167,7 +2167,7 @@ impl HermesClient {
         bot_id: Option<u64>,
         req: &HermesCreateKanbanBoardRequest,
     ) -> Result<HermesKanbanBoardDto, HttpClientError> {
-        let path = with_bot_scope("/api/v1/hermes/kanban/boards", bot_id);
+        let path = with_bot_scope("/api/v1/fabushi/kanban/boards", bot_id);
         self.http
             .request_json(Method::POST, &path, Some(token), Some(req))
             .await
@@ -2187,7 +2187,7 @@ impl HermesClient {
         bot_id: Option<u64>,
         req: &HermesCreateKanbanCardRequest,
     ) -> Result<HermesKanbanCardDto, HttpClientError> {
-        let path = with_bot_scope("/api/v1/hermes/kanban/cards", bot_id);
+        let path = with_bot_scope("/api/v1/fabushi/kanban/cards", bot_id);
         self.http
             .request_json(Method::POST, &path, Some(token), Some(req))
             .await
@@ -2210,7 +2210,7 @@ impl HermesClient {
         req: &HermesMoveKanbanCardRequest,
     ) -> Result<HermesKanbanCardDto, HttpClientError> {
         let base = format!(
-            "/api/v1/hermes/kanban/cards/{}",
+            "/api/v1/fabushi/kanban/cards/{}",
             percent_encode_rfc3986(card_id)
         );
         let path = with_bot_scope(&base, bot_id);
@@ -2234,7 +2234,7 @@ impl HermesClient {
         card_id: &str,
     ) -> Result<(), HttpClientError> {
         let base = format!(
-            "/api/v1/hermes/kanban/cards/{}",
+            "/api/v1/fabushi/kanban/cards/{}",
             percent_encode_rfc3986(card_id)
         );
         let path = with_bot_scope(&base, bot_id);
@@ -2255,7 +2255,7 @@ impl HermesClient {
         token: &str,
         bot_id: Option<u64>,
     ) -> Result<HermesUsageSummaryDto, HttpClientError> {
-        let path = with_bot_scope("/api/v1/hermes/usage", bot_id);
+        let path = with_bot_scope("/api/v1/fabushi/usage", bot_id);
         self.http
             .request_json(Method::GET, &path, Some(token), None::<&()>)
             .await
@@ -2268,7 +2268,7 @@ impl HermesClient {
         days: u32,
     ) -> Result<HermesUsageSummaryDto, HttpClientError> {
         let clamped_days = days.clamp(1, 90);
-        let base = format!("/api/v1/hermes/usage?days={clamped_days}");
+        let base = format!("/api/v1/fabushi/usage?days={clamped_days}");
         let path = with_bot_scope(&base, bot_id);
         self.http
             .request_json(Method::GET, &path, Some(token), None::<&()>)
@@ -2282,7 +2282,7 @@ impl HermesClient {
         self.http
             .request_vec_or_field(
                 Method::GET,
-                "/api/v1/hermes/providers",
+                "/api/v1/fabushi/providers",
                 Some(token),
                 &["providers", "items"],
             )
@@ -2297,7 +2297,7 @@ impl HermesClient {
         self.http
             .request_json(
                 Method::PUT,
-                "/api/v1/hermes/providers",
+                "/api/v1/fabushi/providers",
                 Some(token),
                 Some(req),
             )
@@ -2312,7 +2312,7 @@ impl HermesClient {
         self.http
             .request_json(
                 Method::POST,
-                "/api/v1/hermes/rollback",
+                "/api/v1/fabushi/rollback",
                 Some(token),
                 Some(req),
             )
@@ -2331,7 +2331,7 @@ impl HermesClient {
         token: &str,
         bot_id: Option<u64>,
     ) -> Result<Vec<HermesTerminalProcessDto>, HttpClientError> {
-        let path = with_bot_scope("/api/v1/hermes/terminal/processes", bot_id);
+        let path = with_bot_scope("/api/v1/fabushi/terminal/processes", bot_id);
         self.http
             .request_vec_or_field(
                 Method::GET,
@@ -2362,7 +2362,7 @@ impl HermesClient {
         self.http
             .request_json(
                 Method::POST,
-                "/api/v1/hermes/acp",
+                "/api/v1/fabushi/acp",
                 Some(token),
                 Some(rpc_payload),
             )
@@ -2377,7 +2377,7 @@ impl HermesClient {
         self.http
             .request_json(
                 Method::POST,
-                "/api/v1/hermes/talk/turn",
+                "/api/v1/fabushi/talk/turn",
                 Some(token),
                 Some(req),
             )
@@ -2436,7 +2436,7 @@ impl HermesClient {
         self.http
             .request_json(
                 Method::GET,
-                "/api/v1/hermes/magpie/state",
+                "/api/v1/fabushi/magpie/state",
                 Some(token),
                 None::<&()>,
             )
@@ -2451,7 +2451,7 @@ impl HermesClient {
         self.http
             .request_json(
                 Method::POST,
-                "/api/v1/hermes/magpie/providers",
+                "/api/v1/fabushi/magpie/providers",
                 Some(token),
                 Some(req),
             )
@@ -2464,7 +2464,7 @@ impl HermesClient {
         provider_id: &str,
     ) -> Result<MagpieDeleteProviderResponse, HttpClientError> {
         let path = format!(
-            "/api/v1/hermes/magpie/providers/{}",
+            "/api/v1/fabushi/magpie/providers/{}",
             percent_encode_rfc3986(provider_id)
         );
         self.http
@@ -2479,7 +2479,7 @@ impl HermesClient {
         req: Option<&MagpieProbeRequest>,
     ) -> Result<MagpieProbeResponse, HttpClientError> {
         let path = format!(
-            "/api/v1/hermes/magpie/providers/{}/probe",
+            "/api/v1/fabushi/magpie/providers/{}/probe",
             percent_encode_rfc3986(provider_id)
         );
         self.http
@@ -2494,7 +2494,7 @@ impl HermesClient {
         req: Option<&MagpieRefreshProviderRequest>,
     ) -> Result<MagpieRefreshProviderResponse, HttpClientError> {
         let path = format!(
-            "/api/v1/hermes/magpie/providers/{}/refresh",
+            "/api/v1/fabushi/magpie/providers/{}/refresh",
             percent_encode_rfc3986(provider_id)
         );
         self.http
@@ -2509,7 +2509,7 @@ impl HermesClient {
         self.http
             .request_json(
                 Method::POST,
-                "/api/v1/hermes/magpie/subscriptions/scan",
+                "/api/v1/fabushi/magpie/subscriptions/scan",
                 Some(token),
                 None::<&()>,
             )
@@ -2524,7 +2524,7 @@ impl HermesClient {
         self.http
             .request_json(
                 Method::POST,
-                "/api/v1/hermes/magpie/groups",
+                "/api/v1/fabushi/magpie/groups",
                 Some(token),
                 Some(req),
             )
@@ -2537,7 +2537,7 @@ impl HermesClient {
         group_id: &str,
     ) -> Result<MagpieGroupsResponse, HttpClientError> {
         let path = format!(
-            "/api/v1/hermes/magpie/groups/{}",
+            "/api/v1/fabushi/magpie/groups/{}",
             percent_encode_rfc3986(group_id)
         );
         self.http
@@ -2553,7 +2553,7 @@ impl HermesClient {
         self.http
             .request_json(
                 Method::PUT,
-                "/api/v1/hermes/magpie/masking",
+                "/api/v1/fabushi/magpie/masking",
                 Some(token),
                 Some(cfg),
             )
@@ -2568,7 +2568,7 @@ impl HermesClient {
         self.http
             .request_json(
                 Method::POST,
-                "/api/v1/hermes/magpie/masking/preview",
+                "/api/v1/fabushi/magpie/masking/preview",
                 Some(token),
                 Some(req),
             )
@@ -2583,7 +2583,7 @@ impl HermesClient {
         self.http
             .request_json(
                 Method::POST,
-                "/api/v1/hermes/magpie/import",
+                "/api/v1/fabushi/magpie/import",
                 Some(token),
                 Some(req),
             )

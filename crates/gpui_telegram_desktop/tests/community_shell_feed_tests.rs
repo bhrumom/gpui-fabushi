@@ -3037,9 +3037,9 @@ async fn body_r5_shell_occlusion_compose_modal_and_remote_hub_cleanup(mut app: A
             assert_eq!(s.active_panel, ActiveWorkspacePanel::Community);
             // 2a. Contacts modal -> Escape (and verify Cmd+J opens ScopedJumpPalette without stealing composer focus)
             assert!(s.handle_shortcut_key("j", false, cx));
-            assert!(s.orca_jump_palette.is_some());
+            assert!(s.global_search_modal.is_some());
             assert!(s.handle_non_char_key("escape", false, cx));
-            assert!(s.orca_jump_palette.is_none());
+            assert!(s.global_search_modal.is_none());
             assert!(!s.composer.read(cx).is_input_focused);
             s.open_modal_dialog("Contacts", ModalDialogKind::Contacts, 420.0, 500.0, cx);
             assert!(s.modal_container.read(cx).is_modal_active());

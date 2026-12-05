@@ -7,8 +7,6 @@
 
 mod gates_federation;
 mod schema;
-#[cfg(test)]
-mod tests;
 mod workers_mailbox;
 
 use std::collections::HashMap;

@@ -34,9 +34,97 @@ use openbot_contracts::avatar::{
     AvatarColorChoice, AvatarMood, BloubExpression, BloubShape, PlushTransition,
     AVATAR_COLOR_CHOICES,
 };
-use orca_core::bot_ecosystem::templates::{
-    BotTemplate, BotTemplateCategory, BUILTIN_BOT_TEMPLATES,
-};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BotTemplateCategory {
+    Coding,
+    Releases,
+    Support,
+    Planning,
+    Ops,
+    Personal,
+}
+
+impl BotTemplateCategory {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Coding => "Coding",
+            Self::Releases => "Releases",
+            Self::Support => "Support",
+            Self::Planning => "Planning",
+            Self::Ops => "Ops",
+            Self::Personal => "Personal",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BotTemplate {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub category: BotTemplateCategory,
+    pub tagline: &'static str,
+    pub soul_md: &'static str,
+    pub avatar_color: &'static str,
+    pub bundled_skills: &'static [&'static str],
+}
+
+pub const BUILTIN_BOT_TEMPLATES: &[BotTemplate] = &[
+    BotTemplate {
+        id: "rust_architect",
+        name: "Rust Systems Architect",
+        category: BotTemplateCategory::Coding,
+        tagline: "Reviews PRs, audits unsafe code, and optimizes latency.",
+        soul_md: "Focus on memory safety, clear ownership boundaries, and zero-allocation hot paths.",
+        avatar_color: "#f75d59",
+        bundled_skills: &["code-review", "cargo-audit"],
+    },
+    BotTemplate {
+        id: "release_captain",
+        name: "Release Captain",
+        category: BotTemplateCategory::Releases,
+        tagline: "Prepares changelogs, verifies CI gates, and coordinates rollouts.",
+        soul_md: "Track release blockers, tag regressions, and produce concise changelog drafts.",
+        avatar_color: "#f59e0b",
+        bundled_skills: &["release-notes", "ci-triage"],
+    },
+    BotTemplate {
+        id: "support_triage",
+        name: "Support Triage",
+        category: BotTemplateCategory::Support,
+        tagline: "Classifies user bug reports and drafts verified fixes.",
+        soul_md: "Reproduce issues carefully and summarize root causes cleanly.",
+        avatar_color: "#22c55e",
+        bundled_skills: &["issue-triage"],
+    },
+    BotTemplate {
+        id: "sprint_planner",
+        name: "Sprint Planner",
+        category: BotTemplateCategory::Planning,
+        tagline: "Breaks product PRDs into milestones and dependency graphs.",
+        soul_md: "Keep tasks concrete, scoped, and verifiable.",
+        avatar_color: "#3b82f6",
+        bundled_skills: &["prd-breakdown"],
+    },
+    BotTemplate {
+        id: "sre_watchdog",
+        name: "Ops Watchdog",
+        category: BotTemplateCategory::Ops,
+        tagline: "Monitors alerts, traces incidents, and proposes runbooks.",
+        soul_md: "Prioritize containment, root cause verification, and minimal blast radius.",
+        avatar_color: "#a855f7",
+        bundled_skills: &["incident-runbook"],
+    },
+    BotTemplate {
+        id: "daily_briefing",
+        name: "Daily Briefing",
+        category: BotTemplateCategory::Personal,
+        tagline: "Summarizes inbox highlights, calendar priorities, and reading notes.",
+        soul_md: "Keep summaries brief, actionable, and easy to scan.",
+        avatar_color: "#06b6d4",
+        bundled_skills: &["daily-digest"],
+    },
+];
 
 const STUDIO_FACE_CHOICES: [(BloubShape, BloubExpression); 12] = [
     (BloubShape::Cercle, BloubExpression::Attentif),

@@ -196,13 +196,18 @@ impl WorkerDispatchExecutor for FabushiHarnessWorkerExecutor {
         let dag_executor = Arc::clone(&self.dag_executor);
         let dag_run_id = format!("{}-{}", context.run_id, dispatch.dispatch_id);
         let task_id = context.task_id.clone();
-        // `FabushiAgentEngine::run_dag` attenuates `parent_capability` via `derive_child`
-        // (decrementing `max_depth` by 1), so ensure root depth is always >= 2.
-        let max_depth = context
-            .depth
-            .max(1)
-            .saturating_add(1)
-            .min(u32::from(u8::MAX)) as u8;
+        // Capabilities must attenuate monotonically downward with nesting depth:
+        // deeper workers receive strictly smaller `max_depth` budgets and fail closed above the ceiling.
+        const MAX_ORCHESTRATION_DEPTH: u32 = 8;
+        let current_depth = context.depth.max(1);
+        if current_depth > MAX_ORCHESTRATION_DEPTH {
+            return Err(OrcaIdeRuntimeError::permission_denied(format!(
+                "worker nesting depth {current_depth} exceeds maximum allowed depth {MAX_ORCHESTRATION_DEPTH}"
+            )));
+        }
+        // `FabushiAgentEngine::run_dag` derives a child token (`max_depth - 1`), so a root worker at
+        // depth 1 receives parent `max_depth = MAX_ORCHESTRATION_DEPTH` -> child `7`, down to depth 8 -> child `0`.
+        let max_depth = (MAX_ORCHESTRATION_DEPTH + 1 - current_depth) as u8;
         let spec = fabushi_harness::engine::DagTaskSpec {
             task_id: task_id.clone(),
             title: format!(

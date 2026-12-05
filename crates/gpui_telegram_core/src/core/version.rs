@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 pub const APP_ID: &str = "{53F49750-6209-4FBF-9CA8-7A333C87D1ED}";
-pub const APP_NAME: &str = "Telegram Desktop";
+pub const APP_NAME: &str = "Fabushi";
 pub const APP_FILE: &str = "Telegram";
 pub const APP_VERSION: u64 = 7003003;
 pub const APP_VERSION_STR: &str = "7.3.3";

@@ -57,7 +57,7 @@ pub struct FileUtilities {
 impl Default for FileUtilities {
     fn default() -> Self {
         Self {
-            default_download_folder_name: "Telegram Desktop".to_string(),
+            default_download_folder_name: "Fabushi".to_string(),
             custom_download_directory: None,
             last_file_dialog_path: dirs_fallback_download_dir(),
             ask_download_path_each_time: false,

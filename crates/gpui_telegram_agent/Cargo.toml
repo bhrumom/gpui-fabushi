@@ -12,7 +12,6 @@ gpui_telegram_media = { workspace = true }
 bot-browser = { workspace = true }
 browser-policy = { workspace = true }
 fabushi_harness = { workspace = true }
-orca_core = { workspace = true }
 mahayana-host-runtime = { path = "../../inherited/host" }
 mahayana-node-agent-coordinator = { path = "../../inherited/node-agent-coordinator" }
 fabushi-messaging-core = { path = "../../inherited/mahayana-messaging" }

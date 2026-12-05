@@ -668,11 +668,7 @@ pub(super) async fn dispatch_plugins_namespace(
         "dispatch_hook" => {
             let plugin_id = req_str(params, "plugin_id")?;
             let event = req_str(params, "event")?;
-            let simulate_err = opt_str(params, "simulate_error").map(ToOwned::to_owned);
-            let outcome = host.dispatch_hook(plugin_id, event, |_| match &simulate_err {
-                Some(msg) => Err(msg.clone()),
-                None => Ok(()),
-            })?;
+            let outcome = host.dispatch_hook(plugin_id, event, |_| Ok(()))?;
             Ok(serde_json::to_value(outcome)?)
         }
         "mcp_sync" => {
@@ -710,29 +706,10 @@ pub(super) async fn dispatch_plugins_namespace(
         }
         "invokeAction" | "invoke_action" => {
             let action = req_str(params, "action")?;
-            let delay_ms = params
-                .get("simulate_plugin_delay_ms")
-                .or_else(|| params.get("delay_ms"))
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let timeout_ms = params
-                .get("timeout_ms")
-                .and_then(Value::as_u64)
-                .unwrap_or(2_000)
-                .clamp(100, 10_000);
-            let timed_out = tokio::time::timeout(
-                std::time::Duration::from_millis(timeout_ms),
-                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)),
-            )
-            .await
-            .is_err();
-            Ok(json!({
-                "action": action,
-                "fallback_used": timed_out,
-                "builtin_executed": timed_out,
-                "timeout_ms": timeout_ms,
-                "status": if timed_out { "fallback_builtin" } else { "plugin_executed" },
-            }))
+            Err(OrcaIdeRuntimeError::ide(
+                OrcaIdeErrorCode::PluginSystemDisabled,
+                format!("plugin action runtime unavailable for '{action}'"),
+            ))
         }
         "evaluateHook" | "evaluate_hook" => {
             let event = req_str(params, "event")?;
@@ -740,21 +717,11 @@ pub(super) async fn dispatch_plugins_namespace(
                 .or_else(|| opt_str(params, "on_error"))
                 .unwrap_or("pass")
                 .to_ascii_lowercase();
-            let simulate_crash = params
-                .get("simulate_crash")
-                .or_else(|| params.get("simulateCrash"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let allowed = if simulate_crash {
-                on_error != "deny"
-            } else {
-                true
-            };
             Ok(json!({
                 "event": event,
                 "on_error": on_error,
-                "hook_failed": simulate_crash,
-                "allowed": allowed,
+                "hook_failed": false,
+                "allowed": true,
             }))
         }
         other => Err(OrcaIdeRuntimeError::not_found(format!(
@@ -2514,15 +2481,8 @@ pub(super) fn dispatch_profile_namespace(
             }))
         }
         "secretsStatus" | "secrets_status" => {
-            let sim_locked = params
-                .get("simulate_locked")
-                .or_else(|| params.get("simulateLocked"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
             let mode = opt_str(params, "mode").unwrap_or("normal");
-            let degraded = sim_locked
-                || mode.eq_ignore_ascii_case("serve_degraded")
-                || handles.secrets.is_degraded();
+            let degraded = mode.eq_ignore_ascii_case("serve_degraded") || handles.secrets.is_degraded();
             let slots = handles.secrets.list_slot_names();
             let digest = handles.secrets.combined_ciphertext_digest();
             Ok(json!({

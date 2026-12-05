@@ -62,17 +62,17 @@ impl Tray {
     /// "Telegram Desktop" or "Telegram Desktop (3)".
     pub fn tooltip(&self) -> String {
         if self.unread_counter > 0 {
-            format!("Telegram Desktop ({})", self.unread_counter)
+            format!("Fabushi ({})", self.unread_counter)
         } else {
-            "Telegram Desktop".to_string()
+            "Fabushi".to_string()
         }
     }
 }
 
 pub fn tray_icon_tooltip(unread_count: i32) -> String {
     if unread_count > 0 {
-        format!("Telegram Desktop ({})", unread_count)
+        format!("Fabushi ({})", unread_count)
     } else {
-        "Telegram Desktop".to_string()
+        "Fabushi".to_string()
     }
 }

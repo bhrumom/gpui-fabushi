@@ -366,7 +366,7 @@ pub fn calm_center_alpha_at(u: f64) -> f64 {
     BACKDROP_CALM_CENTER_ALPHA * stop_alpha
 }
 
-pub(crate) fn parse_backdrop_css_color(raw: &str) -> Option<[u8; 4]> {
+pub fn parse_backdrop_css_color(raw: &str) -> Option<[u8; 4]> {
     let s = raw.trim();
     if let Some(hex) = s.strip_prefix('#') {
         return match hex.len() {

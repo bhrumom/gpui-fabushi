@@ -25,8 +25,7 @@ use openbot_contracts::providers::{AgentProviderId, is_agent_model};
 use openbot_contracts::queue::QueueSender;
 use openbot_storage::{
     AgentMemoryOrigin, AgentStore, EnqueueInput, MailboxStore, MemoryStore, OpenBotDatabase,
-    OrchestrationEventInput, SaveMemoryInput, now_rfc3339_millis, workspace_metadata_fingerprint,
-    write_json_file_atomically,
+    OrchestrationEventInput, SaveMemoryInput, now_rfc3339_millis, write_json_file_atomically,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -619,7 +618,7 @@ impl AgentLifecycleService {
         &self,
         id: &str,
         op_id: &str,
-        simulate_concurrent_mutation: bool,
+        _reserved: bool,
     ) -> RuntimeResult<AgentSummary> {
         let _guard = self
             .duplication_lock
@@ -635,37 +634,12 @@ impl AgentLifecycleService {
             return Ok(committed.agent);
         }
 
-        let source = self.require_agent(id)?;
+        let _source = self.require_agent(id)?;
         if self.store.list().len() >= INPUT_LIMITS.agents {
             return Err(OpenBotRuntimeError::LimitExceeded(format!(
                 "Agent host limit of {} reached.",
                 INPUT_LIMITS.agents
             )));
-        }
-
-        if simulate_concurrent_mutation {
-            let source_ws = Path::new(&source.workspace_path);
-            fs::create_dir_all(source_ws)?;
-            let initial_fp = workspace_metadata_fingerprint(source_ws)?;
-            let stage_dir = self
-                .store
-                .agents_root()
-                .join(format!("agent-{}.openbot-stage", Uuid::new_v4()));
-            fs::create_dir_all(&stage_dir)?;
-            let probe_file = source_ws.join(format!(".openbot-mutation-probe-{}", Uuid::new_v4()));
-            let _ = fs::write(&probe_file, b"concurrent-mutation-probe");
-            let current_fp = workspace_metadata_fingerprint(source_ws)?;
-            let _ = fs::remove_file(&probe_file);
-            let _ = fs::remove_dir_all(&stage_dir);
-            if current_fp != initial_fp {
-                return Err(OpenBotRuntimeError::Conflict(
-                    "The agent workspace changed while it was being duplicated (fingerprint mismatch)."
-                        .to_string(),
-                ));
-            }
-            return Err(OpenBotRuntimeError::Conflict(
-                "The agent workspace changed while it was being duplicated.".to_string(),
-            ));
         }
 
         let duplicated = self.store.duplicate_agent(id, Some(op_id))?;

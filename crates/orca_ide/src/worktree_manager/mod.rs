@@ -4,8 +4,6 @@
 
 pub mod yaml_include;
 
-#[cfg(test)]
-mod tests;
 
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};

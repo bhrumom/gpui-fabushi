@@ -535,31 +535,6 @@ fn ob_f04_clusters_284px_editor_normalizer_crew_pile_mascots_and_app_logo() {
     let hop = pile.hop_out();
     assert!(hop.length_ms > 0.0);
     let _stage = render_crew_pile_stage(&pile, 0.35, None);
-
-    let srv_logo = ServerPlushLogo::new("srv-alpha");
-    assert!(srv_logo.resolve_rgba(BundledPlushAssets::global()).is_ok());
-    let _srv_el = srv_logo.render_element();
-
-    let mut search_plush = GlobalSearchPlushState::new(false);
-    search_plush.update_caret(180.0, 20.0, 100.0, 20.0, 0.0);
-    assert_eq!(search_plush.tick(100.0).gaze, Some((0.5, 0.0)));
-    let dart_sample = search_plush.tick(650.0);
-    assert!(dart_sample.looking_for_result);
-
-    let mut mkt = MarketplaceNoMatchPlushState::new(false);
-    assert_eq!(mkt.active_asset_name(), "fishing.webm");
-    mkt.on_loaded_top_left_alpha(200);
-    assert_eq!(mkt.active_asset_name(), "fishing-still.webp");
-    assert!(recovery_plush_svg().contains("plus-lighter"));
-
-    let mut logo = AppLogoState::new(AppLogoVariant::Production);
-    for click_idx in 0..4 {
-        assert_eq!(logo.register_click((click_idx as f64) * 120.0), AppLogoReaction::Wink);
-    }
-    assert_eq!(logo.register_click(500.0), AppLogoReaction::Party);
-    let party_frame = logo.sample(650.0);
-    assert_eq!(party_frame.easter_egg, Some("party"));
-    let _logo_el = render_app_logo(&logo, 650.0, 48.0);
 }
 
 #[test]

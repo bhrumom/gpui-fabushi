@@ -12,7 +12,6 @@ use crate::components::tool_permission_dock::{PendingToolApproval, ToolApprovalD
 use crate::i18n::tr_str;
 use crate::theme::assets::{tg_icon, IconName};
 use crate::theme::palette::{TdesktopThemeMode, TdesktopThemePalette};
-use crate::views::hermes_studio_panels;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TasksWorkspaceTab {
@@ -748,19 +747,129 @@ impl Render for GlobalTasksWorkspace {
             ),
         ];
 
+        let summary_row = |title: String, detail: String| -> AnyElement {
+            div()
+                .w_full()
+                .px(px(14.0))
+                .py(px(10.0))
+                .rounded(px(10.0))
+                .bg(rgb(pal.card_bg))
+                .border_1()
+                .border_color(rgb(pal.border_fg))
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(pal.text_primary))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(rgb(pal.text_secondary))
+                        .child(detail),
+                )
+                .into_any_element()
+        };
+
         let content: AnyElement = match self.tab {
             TasksWorkspaceTab::Tasks | TasksWorkspaceTab::Approvals => {
-                hermes_studio_panels::render_tasks_kanban_approvals_tab(self, cx)
+                let mut rows: Vec<AnyElement> = self
+                    .tasks
+                    .iter()
+                    .take(24)
+                    .map(|t| {
+                        summary_row(
+                            t.title.clone(),
+                            format!(
+                                "{} · {}",
+                                t.status,
+                                t.last_output.as_deref().unwrap_or("")
+                            ),
+                        )
+                    })
+                    .collect();
+                for appr in self.hermes_approvals.iter().take(12) {
+                    let detail = if !appr.command_preview.is_empty() {
+                        appr.command_preview.clone()
+                    } else {
+                        appr.reason.clone()
+                    };
+                    rows.push(summary_row(format!("Approval: {}", appr.tool_name), detail));
+                }
+                if rows.is_empty() {
+                    rows.push(summary_row(
+                        tr_str(&lang, "任务与审批队列", "Tasks & Approvals").to_string(),
+                        tr_str(&lang, "当前暂无待处理任务或审批。", "No pending tasks or approvals.").to_string(),
+                    ));
+                }
+                div().flex().flex_col().gap(px(8.0)).children(rows).into_any_element()
             }
-            TasksWorkspaceTab::Skills => hermes_studio_panels::render_skills_hub_tab(self, cx),
-            TasksWorkspaceTab::MemorySoul => hermes_studio_panels::render_memory_soul_tab(self, cx),
+            TasksWorkspaceTab::Skills => {
+                let rows: Vec<AnyElement> = if self.skills.is_empty() {
+                    vec![summary_row(
+                        tr_str(&lang, "技能中心", "Skills Hub").to_string(),
+                        tr_str(&lang, "已接入统一 Fabushi Harness 技能目录。", "Connected to unified Fabushi Harness skills catalog.").to_string(),
+                    )]
+                } else {
+                    self.skills
+                        .iter()
+                        .take(32)
+                        .map(|s| summary_row(s.name.clone(), s.description.clone()))
+                        .collect()
+                };
+                div().flex().flex_col().gap(px(8.0)).children(rows).into_any_element()
+            }
+            TasksWorkspaceTab::MemorySoul => summary_row(
+                tr_str(&lang, "记忆与人设", "Memory & Persona").to_string(),
+                format!(
+                    "Memory: {}/{} chars · Persona: {}",
+                    self.memory_state.total_chars,
+                    self.memory_state.char_limit,
+                    self.soul_state.persona_name
+                ),
+            ),
             TasksWorkspaceTab::McpTools => {
-                hermes_studio_panels::render_toolsets_terminal_tab(self, cx)
+                let rows: Vec<AnyElement> = self
+                    .toolsets
+                    .iter()
+                    .take(28)
+                    .map(|ts| {
+                        summary_row(
+                            format!("{} ({})", ts.name, if ts.enabled { "on" } else { "off" }),
+                            ts.description.clone(),
+                        )
+                    })
+                    .collect();
+                div().flex().flex_col().gap(px(8.0)).children(rows).into_any_element()
             }
-            TasksWorkspaceTab::Cron => hermes_studio_panels::render_cron_heartbeat_tab(self, cx),
-            TasksWorkspaceTab::Sessions => {
-                hermes_studio_panels::render_sessions_providers_tab(self, cx)
+            TasksWorkspaceTab::Cron => {
+                let rows: Vec<AnyElement> = if self.cron_jobs.is_empty() {
+                    vec![summary_row(
+                        tr_str(&lang, "定时与心跳", "Schedules & Heartbeat").to_string(),
+                        tr_str(&lang, "由 Fabushi 响应式调度器驱动。", "Driven by the unified Fabushi reactive scheduler.").to_string(),
+                    )]
+                } else {
+                    self.cron_jobs
+                        .iter()
+                        .take(24)
+                        .map(|j| summary_row(j.name.clone(), format!("{} · {}", j.schedule, j.prompt)))
+                        .collect()
+                };
+                div().flex().flex_col().gap(px(8.0)).children(rows).into_any_element()
             }
+            TasksWorkspaceTab::Sessions => summary_row(
+                tr_str(&lang, "会话与模型", "Sessions & Providers").to_string(),
+                format!(
+                    "Model: {} · Provider: {} · Active sessions: {}",
+                    self.status_summary.active_model,
+                    self.status_summary.active_provider,
+                    self.sessions.len()
+                ),
+            ),
         };
 
         div()

@@ -1,4 +1,4 @@
-//! Wire protocol DTOs for the live server-published OpenBot Marketplace
+//! Wire protocol DTOs for the live server-published Fabushi Marketplace
 //! (`/api/v1/marketplace/*`): published connectors, MCP plugins, agents, skills,
 //! user-published connectors, real live connection verification, and live tool calls.
 

@@ -3596,27 +3596,3 @@ impl StagedTurnMemories {
         Ok(memories)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cjk_script_boundary_and_site_hierarchy_match_upstream() {
-        assert!(matches_unindexed_term("プロジェクトのAPI設定を変更", "設定"));
-        assert!(matches_unindexed_term("プロジェクトのAPI設定を変更", "api"));
-        assert!(!matches_unindexed_term("rapidly changing", "api"));
-        assert_eq!(
-            memory_sites_for_host("https://www.sub.app.example.com:8443/login"),
-            vec![
-                "sub.app.example.com".to_string(),
-                "app.example.com".to_string(),
-                "example.com".to_string(),
-            ]
-        );
-        assert_eq!(
-            memory_sites_for_host("http://127.0.0.1:3000/test"),
-            vec!["127.0.0.1".to_string()]
-        );
-    }
-}

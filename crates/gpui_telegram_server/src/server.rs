@@ -1461,7 +1461,6 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
     let main_router: Router = Router::new()
         .merge(routes::community::router())
         .merge(routes::fabushi_harness_router())
-        .merge(routes::orca_router())
         .merge(routes::im_parity::router())
         .merge(routes::link_preview::router())
         .merge(routes::billing::router())
@@ -1746,61 +1745,8 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
         .route("/api/v1/fabushi/terminal/processes", get(routes::hermes::hermes_terminal_processes_get))
         .route("/api/v1/fabushi/talk/turn", post(routes::hermes::hermes_talk_turn))
         .route("/api/v1/fabushi/acp", post(routes::hermes::hermes_acp_rpc))
-        .route("/api/v1/hermes/status", get(routes::hermes::hermes_status))
-        .route("/api/v1/hermes/turns", post(routes::hermes::hermes_turns_create))
-        .route("/api/v1/hermes/turns/{id}/events", get(routes::hermes::hermes_turn_events))
-        .route("/api/v1/hermes/command", post(routes::hermes::hermes_command_run))
-        .route("/api/v1/hermes/commands", get(routes::hermes::hermes_commands_list))
-        .route("/api/v1/hermes/sessions", get(routes::hermes::hermes_sessions_list))
-        .route("/api/v1/hermes/sessions/search", post(routes::hermes::hermes_sessions_search))
-        .route("/api/v1/hermes/sessions/{id}", get(routes::hermes::hermes_session_get))
-        .route("/api/v1/hermes/sessions/{id}/branch", post(routes::hermes::hermes_session_branch))
-        .route("/api/v1/hermes/sessions/{id}/compress", post(routes::hermes::hermes_session_compress))
-        .route("/api/v1/hermes/sessions/{id}/undo", post(routes::hermes::hermes_session_undo))
-        .route("/api/v1/hermes/sessions/{id}/export", get(routes::hermes_opencode::session_export_get).post(routes::hermes::hermes_session_export))
-        .route("/api/v1/hermes/memory", get(routes::hermes::hermes_memory_get).put(routes::hermes::hermes_memory_put))
-        .route("/api/v1/hermes/memory/action", post(routes::hermes::hermes_memory_action))
-        .route("/api/v1/hermes/soul", get(routes::hermes::hermes_soul_get).put(routes::hermes::hermes_soul_put))
-        .route("/api/v1/hermes/honcho", get(routes::hermes::hermes_honcho_get).post(routes::hermes::hermes_honcho_post))
-        .route("/api/v1/hermes/skills", get(routes::hermes::hermes_skills_list).post(routes::hermes::hermes_skills_create))
-        .route("/api/v1/hermes/skills/{name}", get(routes::hermes::hermes_skill_get).patch(routes::hermes::hermes_skill_patch).delete(routes::hermes::hermes_skill_delete))
-        .route("/api/v1/hermes/skills/{name}/approve", post(routes::hermes::hermes_skill_approve))
-        .route("/api/v1/hermes/toolsets", get(routes::hermes::hermes_toolsets_get).put(routes::hermes::hermes_toolsets_put))
-        .route("/api/v1/hermes/approvals", get(routes::hermes::hermes_approvals_list))
-        .route("/api/v1/hermes/approvals/{id}/decide", post(routes::hermes::hermes_approval_decide))
-        .route("/api/v1/hermes/cron", get(routes::hermes::hermes_cron_list).post(routes::hermes::hermes_cron_create))
-        .route("/api/v1/hermes/cron/{id}", patch(routes::hermes::hermes_cron_patch).delete(routes::hermes::hermes_cron_delete))
-        .route("/api/v1/hermes/cron/{id}/run", post(routes::hermes::hermes_cron_run))
-        .route("/api/v1/hermes/heartbeat", get(routes::hermes::hermes_heartbeat_get).post(routes::hermes::hermes_heartbeat_post))
-        .route("/api/v1/hermes/kanban/boards", get(routes::hermes::hermes_kanban_boards_list).post(routes::hermes::hermes_kanban_boards_create))
-        .route("/api/v1/hermes/kanban/boards/{id}", get(routes::hermes::hermes_kanban_board_get))
-        .route("/api/v1/hermes/kanban/cards", post(routes::hermes::hermes_kanban_cards_create))
-        .route("/api/v1/hermes/kanban/cards/{id}", patch(routes::hermes::hermes_kanban_cards_patch).delete(routes::hermes::hermes_kanban_cards_delete))
-        .route("/api/v1/hermes/providers", get(routes::hermes::hermes_providers_get).put(routes::hermes::hermes_providers_put))
-        .route("/api/v1/hermes/magpie/state", get(routes::magpie_api::magpie_state_get))
-        .route("/api/v1/hermes/magpie/providers", get(routes::magpie_api::magpie_providers_list).post(routes::magpie_api::magpie_providers_upsert).put(routes::magpie_api::magpie_providers_upsert))
-        .route("/api/v1/hermes/magpie/providers/{id}", get(routes::magpie_api::magpie_provider_get).put(routes::magpie_api::magpie_provider_update).patch(routes::magpie_api::magpie_provider_update).delete(routes::magpie_api::magpie_provider_delete))
-        .route("/api/v1/hermes/magpie/providers/{id}/probe", post(routes::magpie_api::magpie_provider_probe))
-        .route("/api/v1/hermes/magpie/providers/{id}/refresh", post(routes::magpie_api::magpie_provider_refresh))
-        .route("/api/v1/hermes/magpie/subscriptions", get(routes::magpie_api::magpie_subscriptions_get))
-        .route("/api/v1/hermes/magpie/subscriptions/{id}/activate", post(routes::magpie_api::magpie_subscription_activate))
-        .route("/api/v1/hermes/magpie/subscriptions/scan", post(routes::magpie_api::magpie_subscriptions_scan))
-        .route("/api/v1/hermes/magpie/subscriptions/sync", post(routes::magpie_api::magpie_subscriptions_sync))
-        .route("/api/v1/hermes/magpie/models/catalog", get(routes::magpie_api::magpie_models_catalog_get))
-        .route("/api/v1/hermes/magpie/groups", get(routes::magpie_api::magpie_groups_get).post(routes::magpie_api::magpie_groups_upsert).put(routes::magpie_api::magpie_groups_upsert).delete(routes::magpie_api::magpie_groups_delete_query))
-        .route("/api/v1/hermes/magpie/groups/{id}", delete(routes::magpie_api::magpie_group_delete_path))
-        .route("/api/v1/hermes/magpie/masking", get(routes::magpie_api::magpie_masking_get).put(routes::magpie_api::magpie_masking_put).post(routes::magpie_api::magpie_masking_put))
-        .route("/api/v1/hermes/magpie/masking/preview", post(routes::magpie_api::magpie_masking_preview))
-        .route("/api/v1/hermes/magpie/import", post(routes::magpie_api::magpie_import))
-        .route("/api/v1/magpie/v1/models", get(routes::magpie_api::magpie_gateway_models))
-        .route("/api/v1/magpie/v1/chat/completions", post(routes::magpie_api::magpie_gateway_chat_completions))
-        .route("/api/v1/magpie/v1/responses", post(routes::magpie_api::magpie_gateway_responses))
-        .route("/api/v1/magpie/v1/messages", post(routes::magpie_api::magpie_gateway_messages))
-        .route("/api/v1/hermes/usage", get(routes::hermes::hermes_usage_get))
-        .route("/api/v1/hermes/rollback", post(routes::hermes::hermes_rollback_post))
-        .route("/api/v1/hermes/terminal/processes", get(routes::hermes::hermes_terminal_processes_get))
-        .route("/api/v1/hermes/talk/turn", post(routes::hermes::hermes_talk_turn))
-        .route("/api/v1/hermes/acp", post(routes::hermes::hermes_acp_rpc))
+        // Legacy `/api/v1/{hermes,orca,magpie,openbot}/*` prefixes rewrite automatically onto
+        // canonical `/api/v1/fabushi/*` via `attach_legacy_prefix_rewrite_fallback`.
         .route("/v1/chat/completions", post(routes::hermes::openai_chat_completions))
         .route("/v1/models", get(routes::hermes::openai_models_list))
         .route("/api/v1/tasks", get(routes::acp::tasks_list).post(routes::acp::tasks_create))
@@ -2309,8 +2255,7 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
 
     let atproto_router = crate::atproto_bridge::router::build_atproto_router(state.clone());
 
-    atproto_router
-        .merge(main_router)
+    routes::fabushi_harness::attach_legacy_prefix_rewrite_fallback(atproto_router.merge(main_router))
         // --- Tower Middleware Stack ---
         .layer(
             CompressionLayer::new().gzip(true).compress_when(
@@ -7470,145 +7415,10 @@ fn alipay_env_non_empty(var: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-/// Builds the canonical Alipay RSA2 signing string: excludes `sign`, `sign_type`, and empty values,
-/// orders keys ASCII-lexicographically (`BTreeMap`), and joins `k=v` pairs with `&`.
-pub(crate) fn alipay_canonical_sign_content(
-    params: &std::collections::BTreeMap<String, String>,
-) -> String {
-    params
-        .iter()
-        .filter(|(k, v)| k.as_str() != "sign" && k.as_str() != "sign_type" && !v.is_empty())
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect::<Vec<_>>()
-        .join("&")
-}
-
-/// Strips optional PEM `-----BEGIN ...-----` / `-----END ...-----` armor lines and all whitespace,
-/// then Base64-decodes the underlying DER bytes.
-pub(crate) fn decode_pem_or_base64_der(raw: &str) -> Result<Vec<u8>, String> {
-    use base64::Engine as _;
-    let normalized = raw.replace("\\n", "\n").replace("\\r", "");
-    let mut b64 = String::with_capacity(normalized.len());
-    for line in normalized.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty()
-            || (trimmed.starts_with("-----BEGIN ") && trimmed.ends_with("-----"))
-            || (trimmed.starts_with("-----END ") && trimmed.ends_with("-----"))
-        {
-            continue;
-        }
-        for ch in trimmed.chars() {
-            if !ch.is_ascii_whitespace() {
-                b64.push(ch);
-            }
-        }
-    }
-    if b64.is_empty() {
-        return Err("empty key material".to_string());
-    }
-    base64::engine::general_purpose::STANDARD
-        .decode(b64.as_bytes())
-        .map_err(|e| format!("invalid base64 key material: {e}"))
-}
-
-/// Extracts PKCS#1 `RSAPublicKey` DER bytes from an X.509 SPKI PEM/base64 public key
-/// (or raw PKCS#1 DER fallback), rejecting malformed or non-RSA keys.
-pub(crate) fn parse_alipay_public_key_pkcs1(
-    public_key_pem_or_b64: &str,
-) -> Result<Vec<u8>, String> {
-    let der = decode_pem_or_base64_der(public_key_pem_or_b64)?;
-    let pkcs1 = match spki::SubjectPublicKeyInfoRef::try_from(der.as_slice()) {
-        Ok(spki_ref) => {
-            if spki_ref.algorithm.oid.to_string() != "1.2.840.113549.1.1.1" {
-                return Err(format!(
-                    "expected RSA public key OID (1.2.840.113549.1.1.1), got {}",
-                    spki_ref.algorithm.oid
-                ));
-            }
-            spki_ref.subject_public_key.raw_bytes().to_vec()
-        }
-        Err(_) => der,
-    };
-    if pkcs1.len() < 128 || pkcs1.first() != Some(&0x30) {
-        return Err("malformed RSA public key DER structure".to_string());
-    }
-    Ok(pkcs1)
-}
-
-/// Signs a canonical Alipay payload with PKCS#8 RSA-SHA256 (`RSA2`) and returns Base64 signature.
-pub(crate) fn alipay_sign_rsa2(
-    canonical: &str,
-    private_key_pem_or_b64: &str,
-) -> Result<String, String> {
-    use base64::Engine as _;
-    let der = decode_pem_or_base64_der(private_key_pem_or_b64)?;
-    let key_pair = ring::signature::RsaKeyPair::from_pkcs8(&der)
-        .map_err(|e| format!("invalid PKCS#8 RSA private key: {e}"))?;
-    let mut sig = vec![0u8; key_pair.public().modulus_len()];
-    let rng = ring::rand::SystemRandom::new();
-    key_pair
-        .sign(
-            &ring::signature::RSA_PKCS1_SHA256,
-            &rng,
-            canonical.as_bytes(),
-            &mut sig,
-        )
-        .map_err(|e| format!("RSA2 signing failed: {e}"))?;
-    Ok(base64::engine::general_purpose::STANDARD.encode(&sig))
-}
-
-/// Verifies a Base64 Alipay `RSA2` (`SHA256withRSA`) signature over `canonical` against an
-/// X.509 SPKI (or PKCS#1 fallback) RSA public key.
-pub(crate) fn alipay_verify_rsa2(
-    canonical: &str,
-    signature_b64: &str,
-    public_key_pem_or_b64: &str,
-) -> Result<(), String> {
-    use base64::Engine as _;
-    let sig_clean: String = signature_b64
-        .chars()
-        .filter(|c| !c.is_ascii_whitespace())
-        .collect();
-    if sig_clean.is_empty() {
-        return Err("empty signature".to_string());
-    }
-    let pkcs1_der = parse_alipay_public_key_pkcs1(public_key_pem_or_b64)?;
-    let sig_bytes = base64::engine::general_purpose::STANDARD
-        .decode(sig_clean.as_bytes())
-        .map_err(|e| format!("invalid base64 signature: {e}"))?;
-    ring::signature::UnparsedPublicKey::new(
-        &ring::signature::RSA_PKCS1_2048_8192_SHA256,
-        &pkcs1_der,
-    )
-    .verify(canonical.as_bytes(), &sig_bytes)
-    .map_err(|_| "RSA2 signature verification failed".to_string())
-}
-
-fn parse_alipay_amount_cents(raw: &str) -> Option<i64> {
-    let s = raw.trim();
-    if s.is_empty() || s.starts_with('-') || s.starts_with('+') {
-        return None;
-    }
-    let (whole_str, frac_str) = match s.split_once('.') {
-        Some((w, f)) => (w, f),
-        None => (s, ""),
-    };
-    if whole_str.is_empty()
-        || !whole_str.bytes().all(|b| b.is_ascii_digit())
-        || !frac_str.bytes().all(|b| b.is_ascii_digit())
-        || frac_str.len() > 2
-    {
-        return None;
-    }
-    let whole: i64 = whole_str.parse().ok()?;
-    let frac: i64 = match frac_str.len() {
-        0 => 0,
-        1 => frac_str.parse::<i64>().ok()? * 10,
-        2 => frac_str.parse::<i64>().ok()?,
-        _ => return None,
-    };
-    whole.checked_mul(100)?.checked_add(frac)
-}
+pub(crate) use fabushi_subscription::payments::alipay::{
+    alipay_canonical_sign_content, alipay_sign_rsa2, alipay_verify_rsa2,
+    parse_alipay_amount_cents, parse_alipay_public_key_pkcs1,
+};
 
 async fn alipay_create_order(
     auth: AuthBearer,

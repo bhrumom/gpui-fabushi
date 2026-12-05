@@ -2080,6 +2080,17 @@ async fn observe_file_target(
     let mut last_size_change = Instant::now();
     let mut last_read_sig: Option<(u64, Option<std::time::SystemTime>)> = None;
 
+    let watch_dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let mut fs_watch = fabushi_harness::scheduler::watch_single_path(
+        format!("watch_{watch_id}"),
+        watch_dir,
+        false,
+    )
+    .ok();
+
     loop {
         match tokio::fs::metadata(&path).await {
             Ok(meta) => {
@@ -2174,8 +2185,42 @@ async fn observe_file_target(
                 last_size_change = Instant::now();
             }
         }
-        tokio::time::sleep(Duration::from_millis(600)).await;
+        // Wait reactively on OS notify events (with exact SizeStable deadline or slow NFS safety fallback).
+        let fallback_wait = match &condition {
+            FileWatchCondition::SizeStable { stable_secs } => {
+                let target_dur = Duration::from_secs((*stable_secs).max(1));
+                target_dur
+                    .saturating_sub(last_size_change.elapsed())
+                    .clamp(Duration::from_millis(50), Duration::from_secs(2))
+            }
+            _ => Duration::from_secs(2),
+        };
+        if let Some((_, ref mut rx)) = fs_watch {
+            tokio::select! {
+                _ = rx.recv() => {
+                    // Coalesce rapid bursts of OS write notifications.
+                    while rx.try_recv().is_ok() {}
+                }
+                _ = tokio::time::sleep(fallback_wait) => {}
+            }
+        } else {
+            tokio::time::sleep(fallback_wait).await;
+        }
     }
+}
+
+fn shared_watch_http_client() -> reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(5))
+                .pool_idle_timeout(Duration::from_secs(30))
+                .tcp_keepalive(Duration::from_secs(15))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        })
+        .clone()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2190,7 +2235,7 @@ async fn observe_http_target(
     wake_on_error: bool,
     poll_interval_ms: u64,
 ) {
-    let client = http_client.unwrap_or_else(reqwest::Client::new);
+    let client = http_client.unwrap_or_else(shared_watch_http_client);
     let interval = Duration::from_millis(poll_interval_ms.clamp(500, 15_000));
     let mut consecutive_errs = 0u32;
 

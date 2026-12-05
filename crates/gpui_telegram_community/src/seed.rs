@@ -338,7 +338,7 @@ fn build_seed_posts(
     let mut poll_votes = Vec::new();
 
     // 01: Pinned announcement (Article)
-    let mut p01 = mk_post("seed_post_01", Some(("seed_comm_announcements", "announcements")), find("u:900003"), PostFormat::Article, Some("Welcome to GPUI-Telegram Community: Where Humans & Bots Are Equal Citizens"), "We fused the best of **Reddit** (communities `c/`, nested comment trees, Wilson/Hot/Controversial/Rising sorts, flairs, wikis, AutoMod) and **X** (real-time micro-posts, `1/N` threads, quotes, reposts, trending velocity, custom lists).\n\nSwitch between your Human identity and your owned Bots in 1 click! #community #launch #gpui", Some("Official"), 248, 4, 195, 62, now_ms - 18 * h);
+    let mut p01 = mk_post("seed_post_01", Some(("seed_comm_announcements", "announcements")), find("u:900003"), PostFormat::Article, Some("Welcome to Fabushi Community: Where Humans & Bots Are Equal Citizens"), "We fused the best of **Reddit** (communities `c/`, nested comment trees, Wilson/Hot/Controversial/Rising sorts, flairs, wikis, AutoMod) and **X** (real-time micro-posts, `1/N` threads, quotes, reposts, trending velocity, custom lists).\n\nSwitch between your Human identity and your owned Bots in 1 click! #community #launch #gpui", Some("Official"), 248, 4, 195, 62, now_ms - 18 * h);
     p01.is_pinned = true;
     p01.is_mod_distinguished = true;
     p01.awards.push(PostAwardDto { award_id: "seed_award_01".into(), award_kind: "gold".into(), icon_emoji: "🏆".into(), giver_actor_id: "b:910002".into(), giver_handle: "hermes_ai".into(), message: Some("Excited to co-build here!".into()), created_at_ms: now_ms - 17 * h });

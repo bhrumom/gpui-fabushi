@@ -104,8 +104,8 @@ pub enum UnifiedCommand {
         op: McpOp,
     },
 
-    // Orca Bot OS, Orchestration, Webhooks/Automations, Worktrees & Agent IDE
-    Orca(crate::orca_commands::OrcaCliCommand),
+    // Unified Fabushi Harness, Bot OS, Orchestration, Webhooks/Automations, Worktrees & Agent IDE
+    Harness(crate::fabushi_harness_cmd::FabushiHarnessCliCommand),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -686,7 +686,7 @@ pub fn parse_unified_command(
             }
         }
         "bot" => {
-            let sub = crate::orca_commands::peek_subcommand(args, idx);
+            let sub = crate::fabushi_harness_cmd::peek_subcommand(args, idx);
             if sub == Some("bind-computer") {
                 parse_bot(args, idx, opts, help_requested)?
             } else if matches!(
@@ -697,7 +697,7 @@ pub fn parse_unified_command(
             } else if sub.is_none() || help_requested {
                 parse_bot(args, idx, opts, help_requested)?
             } else {
-                crate::orca_commands::parse_orca_command("bot", args, idx, opts, help_requested)?
+                crate::fabushi_harness_cmd::parse_harness_command("bot", args, idx, opts, help_requested)?
             }
         }
         "miniapp" => {
@@ -738,7 +738,11 @@ pub fn parse_unified_command(
                 return Ok(None);
             }
         }
-        "orchestration"
+        "harness"
+        | "rpc"
+        | "orca"
+        | "hermes"
+        | "orchestration"
         | "workspace"
         | "workspaces"
         | "webhooks"
@@ -756,7 +760,7 @@ pub fn parse_unified_command(
         | "plugins"
         | "serve"
         | "profile" => {
-            crate::orca_commands::parse_orca_command(head, args, idx, opts, help_requested)?
+            crate::fabushi_harness_cmd::parse_harness_command(head, args, idx, opts, help_requested)?
         }
         _ => return Ok(None),
     };

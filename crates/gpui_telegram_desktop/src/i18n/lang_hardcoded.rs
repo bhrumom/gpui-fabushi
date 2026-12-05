@@ -50,14 +50,14 @@ impl LangHardcoded {
         "Error accepting form."
     }
 
-    /// Upstream: `PassportCorrupted` -> "It seems your Telegram Passport data was corrupted.\n\nYou can reset your Telegram Passport and restart this authorization."
+    /// Upstream: `PassportCorrupted` -> "It seems your Fabushi Passport data was corrupted.\n\nYou can reset your Fabushi Passport and restart this authorization."
     pub fn passport_corrupted() -> &'static str {
-        "It seems your Telegram Passport data was corrupted.\n\nYou can reset your Telegram Passport and restart this authorization."
+        "It seems your Fabushi Passport data was corrupted.\n\nYou can reset your Fabushi Passport and restart this authorization."
     }
 
-    /// Upstream: `PassportCorruptedChange` -> "It seems your Telegram Passport data was corrupted.\n\nYou can reset your Telegram Passport and change your cloud password."
+    /// Upstream: `PassportCorruptedChange` -> "It seems your Fabushi Passport data was corrupted.\n\nYou can reset your Fabushi Passport and change your cloud password."
     pub fn passport_corrupted_change() -> &'static str {
-        "It seems your Telegram Passport data was corrupted.\n\nYou can reset your Telegram Passport and change your cloud password."
+        "It seems your Fabushi Passport data was corrupted.\n\nYou can reset your Fabushi Passport and change your cloud password."
     }
 
     /// Upstream: `PassportCorruptedReset` -> "Reset"
@@ -65,9 +65,9 @@ impl LangHardcoded {
         "Reset"
     }
 
-    /// Upstream: `PassportCorruptedResetSure` -> "Are you sure you want to reset your Telegram Passport data?"
+    /// Upstream: `PassportCorruptedResetSure` -> "Are you sure you want to reset your Fabushi Passport data?"
     pub fn passport_corrupted_reset_sure() -> &'static str {
-        "Are you sure you want to reset your Telegram Passport data?"
+        "Are you sure you want to reset your Fabushi Passport data?"
     }
 
     /// Upstream: `UnknownSecureScanError` -> "Unknown scan read error."

@@ -27,6 +27,7 @@ pub const FABUSHI_DEPRECATED_API_PREFIXES: &[&str] = &[
     "/api/v1/hermes",
     "/api/v1/orca",
     "/api/v1/magpie",
+    "/api/v1/openbot",
 ];
 
 /// HTTP response header naming the canonical replacement prefix for deprecated routes.

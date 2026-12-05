@@ -14,7 +14,7 @@ use gpui_telegram_agent::hermes::security::{
 use gpui_telegram_agent::hermes::toolsets::{HermesToolContext, HermesToolExecutor};
 use gpui_telegram_agent::hermes::{HermesEngine, HermesEngineConfig};
 use gpui_telegram_agent::mcp::{McpToolDefinition, ToolPermissionDock, ToolRiskLevel};
-use gpui_telegram_agent::multi_agent::{
+use gpui_telegram_agent::{
     evaluate_group_wake_gate, evaluate_outbound_turn_review, is_explicit_pass_sentinel,
     FloorControlQueue, FloorPriority, GroupWakeBotCandidate, GroupWakeGateInput, GroupWakeReason,
     GroupWorkspaceBridge, InMemoryGroupWorkspaceBridge, OutboundReviewReason,

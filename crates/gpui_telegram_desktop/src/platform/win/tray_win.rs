@@ -53,7 +53,7 @@ impl TrayWinWin {
         Self {
             is_registered: true,
             unread_counter: 0,
-            tooltip: "Telegram Desktop".into(),
+            tooltip: "Fabushi".into(),
             icon_clicks_count: 0,
             show_requests_count: 0,
             is_supported: true,
@@ -116,9 +116,9 @@ impl TrayWinWin {
                 )
             };
         } else if self.unread_counter > 0 {
-            self.tooltip = format!("Telegram Desktop ({} unread)", self.unread_counter);
+            self.tooltip = format!("Fabushi ({} unread)", self.unread_counter);
         } else {
-            self.tooltip = "Telegram Desktop".into();
+            self.tooltip = "Fabushi".into();
         }
         #[cfg(windows)]
         win_native::sync_notify_icon(&self.tooltip, self.is_registered);
@@ -470,7 +470,7 @@ mod tests {
         assert!(tray.tray().is_ok());
         assert!(tray.create_icon().is_ok());
         assert!(tray.tray_icon_tool_tip().is_ok());
-        assert_eq!(tray.tooltip, "Telegram Desktop");
+        assert_eq!(tray.tooltip, "Fabushi");
 
         tray.set_unread_counter(12);
         assert_eq!(tray.unread_counter, 12);

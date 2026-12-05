@@ -8,14 +8,12 @@ pub mod conversation;
 pub mod crm;
 pub mod dynamic_island;
 mod emoji_rgi;
-pub mod ipc;
 pub mod limits;
 pub mod mentions;
 pub mod providers;
 pub mod queue;
 pub mod routines;
 pub mod tags;
-pub mod team_protocol;
 pub mod ui_blocks;
 pub mod voice;
 pub mod workflows;
@@ -57,10 +55,6 @@ pub use dynamic_island::{
     DynamicIslandFileSystemPermissions, DynamicIslandMode, DynamicIslandPreference,
     DynamicIslandPresentation, DynamicIslandViewState, interaction_locks_presentation,
 };
-pub use ipc::{
-    AgentEvent, AgentIpcRequest, IPC_ENDPOINTS, IPC_NESTED_API_PATHS, IpcEndpointDescriptor,
-    IpcEndpointKind, IpcGroupName, ScopedAgentEvent, ScopedRequest, ServerArgument, ServerScope,
-};
 pub use limits::{
     ATTACHMENT_LIMITS, AVATAR_IMAGE_LIMITS, ContractError, INPUT_LIMITS, InputLimits, RequestId,
     double_option, forbid_field, is_bounded_string, is_identifier, non_null_option, utf16_len,
@@ -91,13 +85,6 @@ pub use tags::{
     ChatTagKind, ChatTagReference, EVERYONE_MENTION, FileQuoteTarget, LeadingAddress,
     chat_tag_references, expand_chat_tag_references, file_quote_id, file_quote_target,
     leading_address, serialize_chat_tag_reference,
-};
-pub use team_protocol::{
-    TEAM_ABSENT_CAPABILITIES_HEADER, TEAM_API_ROUTES, TEAM_APP_VERSION_HEADER,
-    TEAM_CAPABILITIES_HEADER, TEAM_CAPABILITY_REGISTRY, TEAM_PROTOCOL_VERSION_HEADER,
-    TeamCapabilitiesV10, TeamProtocolRange, TeamProtocolSupport, encode_team_capabilities_v10,
-    expand_team_capabilities_v10, highest_common_team_protocol, team_capabilities_for_protocol,
-    team_protocol_update_direction, to_current_agent_keys, to_wire_agent_keys,
 };
 pub use ui_blocks::{
     ConversationUiBlock, UI_BLOCK_LIMITS, UiBlockResponse, UiBlockSpec, UiBlockState,

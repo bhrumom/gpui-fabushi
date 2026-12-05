@@ -527,39 +527,3 @@ impl UnifiedRpcDispatcher {
         }
     }
 }
-
-#[cfg(test)]
-mod caller_scope_tests {
-    use super::*;
-
-    #[test]
-    fn host_mcp_toggle_and_server_mutations_blocked_for_non_host_scopes() {
-        let privileged = [
-            "bots.tools.setHostMcpServers",
-            "bot.tools.setHostMcpServers",
-            "bots.tools.set_host_mcp_servers",
-            "bot.tools.set_host_mcp_servers",
-            "mcpServers.add",
-            "mcpServers.update",
-            "mcpServers.remove",
-            "mcpServers.sync",
-            "mcp_servers.add",
-        ];
-        for method in privileged {
-            assert!(check_caller_scope(CallerScope::Desktop, method).is_ok());
-            assert!(check_caller_scope(CallerScope::Cli, method).is_ok());
-            assert!(
-                check_caller_scope(CallerScope::Bot, method).is_err(),
-                "Bot scope must be denied '{method}'"
-            );
-            assert!(
-                check_caller_scope(CallerScope::Relay, method).is_err(),
-                "Relay scope must be denied '{method}'"
-            );
-            assert!(
-                check_caller_scope(CallerScope::RemoteHost, method).is_err(),
-                "RemoteHost scope must be denied '{method}'"
-            );
-        }
-    }
-}

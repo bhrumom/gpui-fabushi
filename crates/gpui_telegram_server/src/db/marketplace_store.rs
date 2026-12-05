@@ -17,8 +17,9 @@ use gpui_telegram_proto::marketplace::{
     MarketplaceConnectionDto, MarketplaceEnvPairDto, MarketplacePromptDto,
     MarketplaceSkillListingDto, MarketplaceToolSchemaDto, PublishMarketplaceAppRequest,
 };
-use openbot_runtime::platform::connector_driver::native_connector_real_endpoint;
-use openbot_runtime::platform::marketplace::openbot_marketplace_catalog;
+use crate::routes::marketplace_support::{
+    fabushi_marketplace_catalog, native_connector_real_endpoint,
+};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -265,7 +266,7 @@ impl ServerDatabase {
     /// 257 MCP plugins, 29 agents, 40 skills) into SQLite while preserving real accumulated
     /// `install_count` and any user-published connector apps. Zero fake install counts!
     pub fn publish_openbot_marketplace_catalog(&self) -> Result<(usize, usize, usize)> {
-        let catalog = openbot_marketplace_catalog();
+        let catalog = fabushi_marketplace_catalog();
         let now_ms = Utc::now().timestamp_millis();
 
         self.pool.with_transaction(|tx| {

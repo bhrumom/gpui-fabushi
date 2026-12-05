@@ -48,6 +48,93 @@ pub fn is_deprecated_legacy_prefix(path: &str) -> bool {
     })
 }
 
+/// Rewrites a deprecated legacy API path (`/api/v1/{hermes,orca,magpie,openbot}/*`) into its
+/// canonical `/api/v1/fabushi/*` path so legacy clients stay 100% compatible without registering
+/// hundreds of duplicated Axum `.route(...)` entries.
+pub fn rewrite_legacy_api_path(path: &str) -> Option<String> {
+    if let Some(rest) = path.strip_prefix("/api/v1/magpie/v1/") {
+        return Some(format!("/api/v1/fabushi/gateway/v1/{rest}"));
+    }
+    if let Some(rest) = path.strip_prefix("/api/v1/magpie/") {
+        return Some(format!("/api/v1/fabushi/magpie/{rest}"));
+    }
+    if let Some(rest) = path.strip_prefix("/api/v1/hermes/") {
+        // Legacy `/api/v1/hermes/worktrees*` has its own dedicated handler on `opencode_runtime`.
+        if rest == "worktrees" || rest.starts_with("worktrees/") {
+            return None;
+        }
+        return Some(format!("/api/v1/fabushi/{rest}"));
+    }
+    if let Some(rest) = path.strip_prefix("/api/v1/openbot/") {
+        return Some(format!("/api/v1/fabushi/{rest}"));
+    }
+    if let Some(rest) = path.strip_prefix("/api/v1/orca/") {
+        if rest == "ide/orca-yaml/parse" {
+            return Some("/api/v1/fabushi/ide/config/parse".to_string());
+        }
+        for ide_top in [
+            "ide/worktrees",
+            "ide/artifacts",
+            "ide/diff-annotations",
+            "ide/vault",
+            "ide/plugins",
+        ] {
+            if rest == ide_top || rest.starts_with(&format!("{ide_top}/")) {
+                let stripped = rest.strip_prefix("ide/").unwrap_or(rest);
+                return Some(format!("/api/v1/fabushi/{stripped}"));
+            }
+        }
+        if let Some(after_bots) = rest.strip_prefix("bots/") {
+            if let Some(bot_id) = after_bots.strip_suffix("/telegram/link") {
+                return Some(format!("/api/v1/fabushi/bots/{bot_id}/im/link"));
+            }
+            if let Some(bot_id) = after_bots.strip_suffix("/telegram/card") {
+                return Some(format!("/api/v1/fabushi/bots/{bot_id}/im/card"));
+            }
+        }
+        return Some(format!("/api/v1/fabushi/{rest}"));
+    }
+    None
+}
+
+/// Attaches a Tower fallback dispatcher that transparently rewrites deprecated legacy prefix
+/// requests (`/api/v1/{hermes,orca,magpie,openbot}/*`) onto the canonical `/api/v1/fabushi/*`
+/// router while preserving methods, query strings, bodies, headers, and WebSocket upgrades,
+/// and attaching `Deprecation: true` + `X-Fabushi-Canonical-Prefix: /api/v1/fabushi`.
+pub fn attach_legacy_prefix_rewrite_fallback(router: Router) -> Router {
+    use axum::http::Uri;
+    use tower::ServiceExt;
+
+    let canonical_target = router.clone();
+    router.fallback(move |mut req: Request<Body>| {
+        let target = canonical_target.clone();
+        async move {
+            let orig_path = req.uri().path().to_string();
+            let Some(new_path) = rewrite_legacy_api_path(&orig_path) else {
+                return StatusCode::NOT_FOUND.into_response();
+            };
+            let path_and_query = match req.uri().query() {
+                Some(q) => format!("{new_path}?{q}"),
+                None => new_path,
+            };
+            if let Ok(new_uri) = path_and_query.parse::<Uri>() {
+                *req.uri_mut() = new_uri;
+            }
+            let mut resp = match target.oneshot(req).await {
+                Ok(r) => r,
+                Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            };
+            let headers = resp.headers_mut();
+            headers.insert(HeaderName::from_static("deprecation"), HeaderValue::from_static("true"));
+            headers.insert(
+                HeaderName::from_static(FABUSHI_CANONICAL_PREFIX_HEADER),
+                HeaderValue::from_static(FABUSHI_CANONICAL_API_PREFIX),
+            );
+            resp
+        }
+    })
+}
+
 /// Lightweight Axum middleware attaching `Deprecation: true` and
 /// `X-Fabushi-Canonical-Prefix: /api/v1/fabushi` headers to legacy compatibility routes
 /// without altering response payloads or HTTP status codes.
@@ -267,6 +354,7 @@ mod tests {
         assert!(is_deprecated_legacy_prefix("/api/v1/orca/bots"));
         assert!(is_deprecated_legacy_prefix("/api/v1/orca/rpc"));
         assert!(is_deprecated_legacy_prefix("/api/v1/magpie/v1/models"));
+        assert!(is_deprecated_legacy_prefix("/api/v1/openbot/status"));
 
         assert!(!is_deprecated_legacy_prefix("/api/v1/fabushi/status"));
         assert!(!is_deprecated_legacy_prefix("/api/v1/fabushi/harness/status"));
@@ -274,6 +362,32 @@ mod tests {
         assert!(!is_deprecated_legacy_prefix("/api/v1/fabushi/magpie/state"));
         assert!(!is_deprecated_legacy_prefix("/api/v1/orcas/other"));
         assert!(!is_deprecated_legacy_prefix("/health"));
+
+        assert_eq!(
+            rewrite_legacy_api_path("/api/v1/orca/rpc").as_deref(),
+            Some("/api/v1/fabushi/rpc")
+        );
+        assert_eq!(
+            rewrite_legacy_api_path("/api/v1/orca/ide/worktrees").as_deref(),
+            Some("/api/v1/fabushi/worktrees")
+        );
+        assert_eq!(
+            rewrite_legacy_api_path("/api/v1/orca/ide/orca-yaml/parse").as_deref(),
+            Some("/api/v1/fabushi/ide/config/parse")
+        );
+        assert_eq!(
+            rewrite_legacy_api_path("/api/v1/orca/bots/b1/telegram/link").as_deref(),
+            Some("/api/v1/fabushi/bots/b1/im/link")
+        );
+        assert_eq!(
+            rewrite_legacy_api_path("/api/v1/magpie/v1/models").as_deref(),
+            Some("/api/v1/fabushi/gateway/v1/models")
+        );
+        assert_eq!(
+            rewrite_legacy_api_path("/api/v1/openbot/status").as_deref(),
+            Some("/api/v1/fabushi/status")
+        );
+        assert_eq!(rewrite_legacy_api_path("/api/v1/hermes/worktrees"), None);
     }
 
     #[tokio::test]

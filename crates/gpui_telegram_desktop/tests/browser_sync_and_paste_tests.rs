@@ -720,6 +720,7 @@ fn body_browser_live_preview_bot_profile_sync_and_clipboard_paste_e2e(cx: &mut A
                 session_id: session_id.clone(),
                 reason: "请扫码登录微信公众号".to_string(),
                 paused_at_step: 1,
+                takeover_reason: None,
             },
             scx,
         );
@@ -858,6 +859,7 @@ fn body_browser_live_preview_bot_profile_sync_and_clipboard_paste_e2e(cx: &mut A
                 session_id: cancel_sid.clone(),
                 reason: "请完成验证".to_string(),
                 paused_at_step: 2,
+                takeover_reason: None,
             },
             scx,
         );
@@ -1289,6 +1291,7 @@ fn body_codex_smart_search_browser_fit_and_takeover_preview_e2e(cx: &mut App) {
                 session_id: sid.clone(),
                 reason: "请扫码登录微信公众号".to_string(),
                 paused_at_step: 2,
+                takeover_reason: None,
             },
             scx,
         );
@@ -1340,6 +1343,7 @@ fn body_codex_smart_search_browser_fit_and_takeover_preview_e2e(cx: &mut App) {
                 session_id: sid2.clone(),
                 reason: "请完成登录".to_string(),
                 paused_at_step: 1,
+                takeover_reason: None,
             },
             scx,
         );
@@ -1501,6 +1505,7 @@ fn body_v2121_cef_respawn_rebind_and_tab_interactivity_isolation_e2e(cx: &mut Ap
                 session_id: bot_sid.clone(),
                 reason: "请扫码登录".to_string(),
                 paused_at_step: 2,
+                takeover_reason: None,
             },
             scx,
         );
@@ -1795,6 +1800,7 @@ fn body_v2127_fullscreen_bot_browser_does_not_switch_displayed_page_e2e(cx: &mut
                 session_id: bot_sid.clone(),
                 reason: "请扫码登录".to_string(),
                 paused_at_step: 1,
+                takeover_reason: None,
             },
             scx,
         );

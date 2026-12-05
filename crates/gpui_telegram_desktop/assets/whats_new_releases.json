@@ -1,5 +1,46 @@
 [
   {
+    "version": "2.2.7",
+    "date": "2026-12-05",
+    "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.2.7",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "统一 Fabushi Agent Harness 与双层内置浏览器子代理框架：全面融合统一内核（安全策略、值绑定审批、OS Keyring、3-Tier 记忆与工作树编排），内置浏览器升级双层沙盒隔离、宿主权威 `BrowserHostFacts`、分级接管卡片与伴生任务监控栏。",
+            "桌面端原生专业开发与订阅体验：新增语法高亮与 Diff 审阅面板、流式会话 HUD、命令面板与权限停靠栏、以及统一的 Fabushi 账单中心、配额用量与多供应商连接配置。"
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "按 Antigravity Harness 交互重构输入框上方排队消息托盘并彻底修复多行文本重叠问题：全面清洗换行符并裁剪单行行高，自动解析工作流步骤信封并展示语义徽章（工作流/定时任务/子代理/运行中）与干净摘要；支持折叠摘要栏、点击展开全文详情与复制、上移重排、一键清空、Bot 空闲时点击立即运行以及 `queue` 模式下轮次结束后自动消费下一条用户排队消息。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Unified Fabushi Agent Harness & Dual-Layer Browser Subagent Framework: consolidated agent kernel with value-bound approvals, OS keyring vault, 3-tier memory, and isolated browser subagent sandboxing with authoritative host facts and companion task monitoring.",
+            "Unified Fabushi Desktop UX & Billing Center: added syntax/diff viewer, streaming session HUD, command palette, tool permission dock, live billing/usage dashboard, and streamlined provider connection modals."
+          ]
+        },
+        {
+          "type": "fixed",
+          "items": [
+            "Redesigned the composer queue tray in Antigravity harness style and eliminated multi-line text overlap: single-line newline sanitization and row clipping across all queue surfaces, structured workflow/routine/agent badges and clean task summaries, collapsible summary bar, click-to-expand inline detail cards with copy/edit/run/remove, reorder & clear-all controls, direct dispatch when idle, and automatic user-queue drain after turn completion."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.2.6",
     "date": "2026-12-04",
     "url": "https://github.com/bhrumom/gpui-telegram/releases/tag/v2.2.6",

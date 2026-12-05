@@ -1080,7 +1080,8 @@ fn advance_workflow_run(
                 WorkflowNodeKind::Agent
                 | WorkflowNodeKind::Llm
                 | WorkflowNodeKind::Asset
-                | WorkflowNodeKind::Image => {
+                | WorkflowNodeKind::Image
+                | WorkflowNodeKind::Run => {
                     let out = workflow_field_text(node, "prompt")
                         .or_else(|| workflow_field_text(node, "label"))
                         .map(str::to_string)

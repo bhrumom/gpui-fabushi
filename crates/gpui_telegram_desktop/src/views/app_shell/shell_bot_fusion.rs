@@ -1831,6 +1831,7 @@ fn workflow_node_display_label(node: &WorkflowNode) -> String {
         WorkflowNodeKind::Text => "Text".to_string(),
         WorkflowNodeKind::Note => "Note".to_string(),
         WorkflowNodeKind::Shape => "Shape".to_string(),
+        WorkflowNodeKind::Run => "Run".to_string(),
     }
 }
 

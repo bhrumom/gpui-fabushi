@@ -20,8 +20,10 @@ use super::{attach_user_connections, build_http_client, validate_safe_upstream_u
 
 #[derive(Debug, Deserialize)]
 pub struct RegisterWellKnownRequest {
-    #[serde(alias = "url")]
-    pub origin: String,
+    #[serde(default)]
+    pub origin: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
     #[serde(default)]
     pub offline_fallback: Option<bool>,
 }
@@ -31,7 +33,14 @@ pub async fn register_wellknown(
     State(state): State<Arc<AppState>>,
     Json(req): Json<RegisterWellKnownRequest>,
 ) -> Response {
-    let normalized = match normalize_wellknown_origin(&req.origin) {
+    let raw_origin = req
+        .origin
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| req.url.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+        .unwrap_or("");
+    let normalized = match normalize_wellknown_origin(raw_origin) {
         Ok(o) => o,
         Err(e) => {
             return err_resp(
